@@ -169,6 +169,15 @@ correct: validate -> exact preimage backup + receipt -> atomic replacement
          -> readback -> guarded restore using the matching receipt
 ```
 
+### Editing or disabling an enabled Prompt
+
+Compare the live file bytes with the previous enabled library row before
+writing. Preserve differing UTF-8 content in a timestamped, disabled backup
+row with its own UUID. Editing returns a conflict and keeps the enabled row
+and live file intact. Disabling the last prompt commits the disabled flag and
+leaves the externally edited file in place. When the baseline matches, the
+usual write, clear and database-failure compensation rules apply.
+
 ### Prompt public import source-read boundary
 
 `PromptService::import_from_file` reads the natively resolved source directly

@@ -4,8 +4,9 @@
 //! old-PC -> `.fyagent-pack` (<=100 MiB) -> brand-new-PC restore, all inside
 //! completely isolated temporary `HOME` directories and in-memory SQLite DBs.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -46,10 +47,12 @@ use crate::{
             preview_workspace_pack_export,
             schema::{
                 decode_pack_container, encode_pack_container_from_json,
-                serialize_payload_with_sha256, SessionProjectionMode, HARD_LIMIT_BYTES, PACK_MAGIC,
+                serialize_payload_with_sha256, PackSectionCounts, ProjectedSkillEntry,
+                ProjectedSkillFile, SessionProjectionMode, WorkspacePackManifest,
+                WorkspacePackPayload, HARD_LIMIT_BYTES, PACK_MAGIC, PACK_SCHEMA,
             },
-            WorkspacePackExportOptions, WorkspacePackExportRequest, WorkspacePackImportRequest,
-            WorkspacePackInspectRequest,
+            WorkspacePackExportOptions, WorkspacePackExportRequest, WorkspacePackImportOutcome,
+            WorkspacePackImportRequest, WorkspacePackInspectRequest,
         },
     },
     store::AppState,
@@ -725,4 +728,232 @@ fn wave2_e2e_old_pc_to_encrypted_pack_under_100mib_to_fresh_new_pc() {
         let keyless_mcp = McpService::get_all_servers(&keyless_state).unwrap();
         assert!(keyless_mcp["fs-mcp"].server.get("env").is_none());
     }
+}
+
+fn pack_skill(directory: &str) -> ProjectedSkillEntry {
+    ProjectedSkillEntry {
+        metadata: InstalledSkill {
+            id: format!("local:{directory}"),
+            name: format!("Imported {directory}"),
+            description: None,
+            directory: directory.into(),
+            repo_owner: None,
+            repo_name: None,
+            repo_branch: None,
+            readme_url: None,
+            apps: SkillApps::default(),
+            installed_at: 1,
+            updated_at: 2,
+            content_hash: None,
+            path: None,
+        },
+        files: vec![ProjectedSkillFile {
+            relative_path: "SKILL.md".into(),
+            content: "from migration pack".into(),
+        }],
+        omitted_large_files: 0,
+    }
+}
+
+fn import_pack_skills(
+    state: &AppState,
+    skills: Vec<ProjectedSkillEntry>,
+) -> WorkspacePackImportOutcome {
+    let mut manifest = WorkspacePackManifest {
+        schema: PACK_SCHEMA.into(),
+        pack_id: "fypk-skills".into(),
+        exported_at: 1,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        platform: "macos".into(),
+        has_encrypted_secrets: false,
+        session_projection_mode: SessionProjectionMode::default(),
+        payload_sha256: String::new(),
+        uncompressed_bytes: 0,
+        compressed_bytes: 0,
+        budget_limit_bytes: HARD_LIMIT_BYTES,
+        counts: PackSectionCounts {
+            skills: skills.len(),
+            ..Default::default()
+        },
+        warnings: vec![],
+    };
+    let payload = WorkspacePackPayload {
+        skills,
+        ..Default::default()
+    };
+    let (json, hash) = serialize_payload_with_sha256(&payload).unwrap();
+    let pack = encode_pack_container_from_json(&mut manifest, &json, &hash, None).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("skills.fyagent-pack");
+    fs::write(&path, pack).unwrap();
+    apply_workspace_pack_import(
+        state,
+        WorkspacePackImportRequest {
+            path: path.to_str().unwrap().to_owned(),
+            passphrase: None,
+            import_models: false,
+            import_custom_templates: false,
+            import_mcp: false,
+            import_prompts: false,
+            import_skills: true,
+            import_sessions: false,
+        },
+    )
+    .unwrap()
+}
+
+fn saved_skill_tree(state: &AppState, ssot: &Path, skill: &ProjectedSkillEntry) -> PathBuf {
+    let path = ssot.join(&skill.metadata.directory);
+    fs::create_dir_all(path.join("assets")).unwrap();
+    fs::write(path.join("SKILL.md"), b"old instructions\r\n").unwrap();
+    fs::write(path.join("assets/data.bin"), [0xff, 0, 7]).unwrap();
+    let mut old = skill.metadata.clone();
+    old.name = format!("Original {}", old.directory);
+    old.content_hash = Some(SkillService::compute_dir_hash(&path).unwrap());
+    state.db.save_skill(&old).unwrap();
+    path
+}
+
+// Capture names, directories (including empty ones) and exact file bytes.
+fn skill_tree(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut tree = BTreeMap::new();
+    for child in fs::read_dir(path).unwrap() {
+        let child = child.unwrap();
+        let name = PathBuf::from(child.file_name());
+        if child.file_type().unwrap().is_dir() {
+            tree.insert(name.clone(), None);
+            for (relative, bytes) in skill_tree(&child.path()) {
+                tree.insert(name.join(relative), bytes);
+            }
+        } else {
+            tree.insert(name, Some(fs::read(child.path()).unwrap()));
+        }
+    }
+    tree
+}
+
+#[test]
+#[serial_test::serial]
+fn skill_import_failures_preserve_the_complete_tree_and_database() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-skill-rollback-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    assert!(ssot.starts_with(home.path()));
+    let mut write_failure = pack_skill("write-failure");
+    // The first write creates a regular file. The next write cannot create a
+    // child under it on any platform, even when the tests run as an admin.
+    write_failure.files.push(ProjectedSkillFile {
+        relative_path: "SKILL.md/child".into(),
+        content: "never written".into(),
+    });
+    let dao_failure = pack_skill("dao-failure");
+    saved_skill_tree(&state, &ssot, &write_failure);
+    saved_skill_tree(&state, &ssot, &dao_failure);
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_pack_skill BEFORE INSERT ON skills
+         WHEN NEW.directory = 'dao-failure'
+         BEGIN SELECT RAISE(ABORT, 'injected registration failure'); END;",
+        )
+        .unwrap();
+
+    let before = skill_tree(ssot.parent().unwrap());
+    let rows = json!(state.db.get_all_installed_skills().unwrap());
+    let outcome = import_pack_skills(&state, vec![write_failure, dao_failure]);
+    assert_eq!(outcome.skills_imported, 0);
+    for failure in [
+        "创建暂存目录失败：SKILL.md/child",
+        "injected registration failure",
+    ] {
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(failure)),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+    assert_eq!(skill_tree(ssot.parent().unwrap()), before);
+    assert_eq!(json!(state.db.get_all_installed_skills().unwrap()), rows);
+}
+
+#[test]
+#[serial_test::serial]
+fn skill_import_preserves_unowned_and_edited_trees_and_replaces_the_verified_one() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-skill-conflict-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    assert!(ssot.starts_with(home.path()));
+    let external = pack_skill("external");
+    let edited = pack_skill("edited");
+    let hidden = pack_skill("hidden");
+    let mut clean = pack_skill("clean");
+    let external_path = ssot.join("external");
+    fs::create_dir_all(external_path.join("empty")).unwrap();
+    fs::write(external_path.join("SKILL.md"), b"handmade\r\n").unwrap();
+    let edited_path = saved_skill_tree(&state, &ssot, &edited);
+    fs::write(edited_path.join("SKILL.md"), b"unrecorded edit\n").unwrap();
+    let hidden_path = saved_skill_tree(&state, &ssot, &hidden);
+    fs::write(hidden_path.join(".private-notes"), [0, 1, 255]).unwrap();
+    let clean_path = saved_skill_tree(&state, &ssot, &clean);
+    clean.metadata.apps.claude = true;
+    let projection = SkillService::get_app_skills_dir(&AppType::Claude)
+        .unwrap()
+        .join("clean");
+    assert!(projection.starts_with(home.path()));
+    fs::create_dir_all(&projection).unwrap();
+    fs::write(projection.join("SKILL.md"), "third-party instructions").unwrap();
+    let targets = [external_path, edited_path, hidden_path, projection];
+    let before = targets.each_ref().map(|path| skill_tree(path));
+    let rows = state.db.get_all_installed_skills().unwrap();
+
+    let outcome = import_pack_skills(&state, vec![external, edited, hidden, clean]);
+    assert_eq!(outcome.skills_imported, 1, "{:?}", outcome.warnings);
+    assert!(
+        outcome.warnings.iter().any(|warning| warning
+            .contains("同步 Skill「Imported clean」到 claude 失败")
+            && warning.contains("已保留原目录")),
+        "{:?}",
+        outcome.warnings
+    );
+    for (path, expected) in targets.iter().zip(before) {
+        assert_eq!(skill_tree(path), expected, "{}", path.display());
+    }
+    for name in ["external", "edited", "hidden"] {
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(name)),
+            "{:?}",
+            outcome.warnings
+        );
+        let id = format!("local:{name}");
+        assert_eq!(
+            json!(state.db.get_installed_skill(&id).unwrap()),
+            json!(rows.get(&id))
+        );
+    }
+    assert_eq!(
+        skill_tree(&clean_path),
+        BTreeMap::from([(
+            PathBuf::from("SKILL.md"),
+            Some(b"from migration pack".to_vec())
+        )])
+    );
+    let stored = state
+        .db
+        .get_installed_skill("local:clean")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.name, "Imported clean");
+    assert_eq!(
+        stored.content_hash,
+        Some(SkillService::compute_dir_hash(&clean_path).unwrap())
+    );
 }

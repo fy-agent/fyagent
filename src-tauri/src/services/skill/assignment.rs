@@ -21,6 +21,9 @@ pub(super) fn toggle_target(
     // Reject before adoption can create SSOT/SQLite state.
     let directory = if let Some(skill) = db.get_installed_skill(id)? {
         skill.directory
+    } else if !enabled {
+        log::warn!("Skill {id} 没有受管记录，保留 {app:?} 中的目录");
+        anyhow::bail!("无法停用未受管的 Skill {id}，已保留原目录");
     } else {
         SkillService::scan_unmanaged_unlocked(db)?
             .into_iter()
@@ -91,7 +94,11 @@ pub(super) fn sync_to_target_unlocked(db: &Arc<Database>, app: &SkillTargetId) -
 
             if let Some(skill) = indexed_skills.get(&dir_name.to_lowercase()) {
                 if !skill.apps.is_enabled_for_target(app) {
-                    SkillService::remove_path(&path)?;
+                    if entry.file_name() != std::ffi::OsStr::new(&skill.directory) {
+                        log::warn!("Skill {dir_name} 与受管目录名称仅大小写相近，保留 {path:?}");
+                    } else {
+                        SkillService::remove_from_target(&skill.directory, app)?;
+                    }
                 }
                 continue;
             }

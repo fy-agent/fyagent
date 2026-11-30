@@ -184,6 +184,10 @@ fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
     Ok(Some(std::mem::take(&mut *bytes)))
 }
 
+pub(crate) fn read_user_file(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
+    read_file(path, MAX_FILE_BYTES)
+}
+
 fn digest(bytes: Option<&[u8]>) -> Option<String> {
     bytes.map(|bytes| format!("{:x}", Sha256::digest(bytes)))
 }
