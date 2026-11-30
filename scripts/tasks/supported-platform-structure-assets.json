@@ -55,7 +55,7 @@
     ],
     [
       "src-tauri/Cargo.toml",
-      "7a4924d75aab6adc14743d9b9d0e1a91a2b656e418a2f4468b6843151c57f63c"
+      "a34c2f9ce66aa8f8214f5d13a4900b8d21b61ac692ce3249256ec2007a754610"
     ],
     [
       "src-tauri/src/agent_install/desktop.rs",
