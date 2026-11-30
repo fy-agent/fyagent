@@ -726,3 +726,232 @@ fn wave2_e2e_old_pc_to_encrypted_pack_under_100mib_to_fresh_new_pc() {
         assert!(keyless_mcp["fs-mcp"].server.get("env").is_none());
     }
 }
+
+fn mcp_row(id: &str, spec: Value) -> McpServer {
+    McpServer {
+        id: id.to_string(),
+        name: id.to_string(),
+        server: spec,
+        apps: McpApps::default(),
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: Vec::new(),
+    }
+}
+
+fn mcp_import(path: &std::path::Path, passphrase: Option<&str>) -> WorkspacePackImportRequest {
+    WorkspacePackImportRequest {
+        path: path.to_string_lossy().into_owned(),
+        passphrase: passphrase.map(str::to_owned),
+        import_models: false,
+        import_custom_templates: false,
+        import_mcp: true,
+        import_prompts: false,
+        import_skills: false,
+        import_sessions: false,
+    }
+}
+
+const MCP_CANARIES: &[&str] = &[
+    "canary-argv-448",
+    "canary-userinfo-448",
+    "canary-query-448",
+    "canary-env-448",
+    "canary-header-448",
+    "canary-http-header-448",
+    "canary-nested-448",
+];
+
+fn assert_no_mcp_canaries(bytes: &[u8]) {
+    for canary in MCP_CANARIES {
+        assert!(
+            !bytes
+                .windows(canary.len())
+                .any(|window| window == canary.as_bytes()),
+            "public surface contains {canary}"
+        );
+    }
+}
+
+// Scan the full inflated wire payload, including fields that typed deserialization might ignore.
+fn public_pack_payload(pack: &[u8]) -> Value {
+    assert_eq!(&pack[..8], b"FYPK0001");
+    let manifest_len = u32::from_le_bytes(pack[8..12].try_into().unwrap()) as usize;
+    let payload_start = 12 + manifest_len + 4;
+    let compressed_len =
+        u32::from_le_bytes(pack[payload_start - 4..payload_start].try_into().unwrap()) as usize;
+    assert_no_mcp_canaries(pack);
+    let payload =
+        zstd::stream::decode_all(&pack[payload_start..payload_start + compressed_len]).unwrap();
+    assert_no_mcp_canaries(&payload);
+    serde_json::from_slice(&payload).unwrap()
+}
+
+#[test]
+#[serial_test::serial]
+fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-mcp-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let stdio = mcp_row(
+        "cli-mcp",
+        json!({
+            "command":"fixture-tool",
+            "args":["serve", "--api-key", "canary-argv-448", "--label", "••••••"],
+            "env":{"TOKEN":"canary-env-448"},
+            "x-display":{"color":"green"}
+        }),
+    );
+    let http = mcp_row(
+        "http-mcp",
+        json!({
+            "type":"http",
+            "url":"https://user:canary-userinfo-448@example.invalid/rpc?access_token=canary-query-448",
+            "headers":{"X-Auth":"canary-header-448"},
+            "http_headers":{"X-Auth":"canary-http-header-448"}
+        }),
+    );
+    let unsafe_extension = mcp_row(
+        "unsupported-mcp",
+        json!({
+            "command":"fixture-tool",
+            "vendor":{"options":[{"Authorization":"Bearer canary-nested-448"}]}
+        }),
+    );
+    for row in [&stdio, &http, &unsafe_extension] {
+        McpService::upsert_server(&source, row.clone()).unwrap();
+    }
+    for (file, passphrase) in [("plain", None), ("encrypted", Some("test-mcp-pass"))] {
+        let path = home.path().join(format!("{file}.fyagent-pack"));
+        let options = WorkspacePackExportOptions {
+            include_models: false,
+            include_custom_templates: false,
+            include_mcp: true,
+            include_prompts: false,
+            include_skills: false,
+            include_sessions: false,
+            include_api_keys: passphrase.is_some(),
+            session_mode: SessionProjectionMode::FullDialogue,
+            session_max_age_days: None,
+            session_max_count: None,
+        };
+        let preview = preview_workspace_pack_export(&source, options.clone()).unwrap();
+        assert_eq!(preview.counts.mcp_servers, 2);
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains(&unsafe_extension.id)));
+        assert_no_mcp_canaries(&serde_json::to_vec(&preview).unwrap());
+        let outcome = export_workspace_pack(
+            &source,
+            WorkspacePackExportRequest {
+                target_path: path.to_string_lossy().into_owned(),
+                options,
+                passphrase: passphrase.map(str::to_owned),
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.has_encrypted_secrets, passphrase.is_some());
+        assert_no_mcp_canaries(&serde_json::to_vec(&outcome).unwrap());
+        let payload = public_pack_payload(&fs::read(&path).unwrap());
+        let rows = payload["mcpServers"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let cli = rows.iter().find(|entry| entry["id"] == stdio.id).unwrap();
+        let remote = rows.iter().find(|entry| entry["id"] == http.id).unwrap();
+        assert_eq!(cli["server"]["args"], json!(["••••••"]));
+        assert_eq!(remote["server"]["url"], "••••••");
+        let inspect = inspect_workspace_pack(WorkspacePackInspectRequest {
+            path: path.to_string_lossy().into_owned(),
+            passphrase: passphrase.map(str::to_owned),
+        })
+        .unwrap();
+        assert!(inspect
+            .warnings
+            .iter()
+            .any(|w| w.contains(&unsafe_extension.id)));
+        assert_no_mcp_canaries(&serde_json::to_vec(&inspect).unwrap());
+
+        // No password for either file. Leave an existing CLI row untouched and an absent HTTP row absent.
+        let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+        let existing = mcp_row(&stdio.id, json!({"command":"keep-my-local-command"}));
+        McpService::upsert_server(&dest, existing.clone()).unwrap();
+        let skipped = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+        assert_eq!(skipped.mcp_imported, 0);
+        for row in [&stdio, &http] {
+            assert!(
+                skipped.warnings.iter().any(|warning| {
+                    warning.contains(&row.id)
+                        && (warning.contains("口令")
+                            || warning.contains("补")
+                            || warning.contains("配置"))
+                }),
+                "missing recovery instructions for {}: {:?}",
+                row.id,
+                skipped.warnings
+            );
+        }
+        assert_no_mcp_canaries(&serde_json::to_vec(&skipped).unwrap());
+        assert_eq!(
+            dest.db.get_mcp_server(&stdio.id).unwrap().unwrap().server,
+            existing.server
+        );
+        assert!(dest.db.get_mcp_server(&http.id).unwrap().is_none());
+
+        if passphrase.is_some() {
+            let imported =
+                apply_workspace_pack_import(&dest, mcp_import(&path, passphrase)).unwrap();
+            assert_eq!(imported.mcp_imported, 2);
+            assert_no_mcp_canaries(&serde_json::to_vec(&imported).unwrap());
+            for row in [&stdio, &http] {
+                assert_eq!(
+                    dest.db.get_mcp_server(&row.id).unwrap().unwrap().server,
+                    row.server
+                );
+            }
+        }
+        assert!(dest
+            .db
+            .get_mcp_server(&unsafe_extension.id)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn mcp_import_restores_legacy_v1_env_and_headers_without_new_secret_fields() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    // Frozen FYPK0001 fixture built independently with zstd and Node crypto.
+    // Authenticated plaintext contains only serverId, env and headers in the MCP entry.
+    const LEGACY_PACK: &str = concat!(
+        "RllQSzAwMDHYAQAAeyJzY2hlbWEiOiJmeWFnZW50LXdvcmtzcGFjZS1wYWNrL3YxIiwicGFja0lkIjoidjEtZml4dHVyZSIs",
+        "ImV4cG9ydGVkQXQiOjE3NjM1NTAwMDAsImFwcFZlcnNpb24iOiIwLjQuMTYiLCJwbGF0Zm9ybSI6Im1hY29zIiwiaGFzRW5j",
+        "cnlwdGVkU2VjcmV0cyI6dHJ1ZSwic2Vzc2lvblByb2plY3Rpb25Nb2RlIjoiZnVsbF9kaWFsb2d1ZSIsInBheWxvYWRTaGEy",
+        "NTYiOiJlODY2MWE4NzMxNmJiNmNhNWIwYzEwZWFmODQ5ZjJjZDQ4OTAyNzZkZjdiMDc5ODUwNjI2YTBmOGQzZGE3NzBjIiwi",
+        "dW5jb21wcmVzc2VkQnl0ZXMiOjE4MiwiY29tcHJlc3NlZEJ5dGVzIjo5NzIsImJ1ZGdldExpbWl0Qnl0ZXMiOjEwNDg1NzYw",
+        "MCwiY291bnRzIjp7Im1vZGVscyI6MCwiY3VzdG9tVGVtcGxhdGVzIjowLCJtY3BTZXJ2ZXJzIjoxLCJwcm9tcHRzIjowLCJz",
+        "a2lsbHMiOjAsInNlc3Npb25zSW5jbHVkZWQiOjAsInNlc3Npb25zRXhjbHVkZWQiOjB9fYcAAAAotS/9BFjVAwAyiBgYgCdu",
+        "1BjBfSLcQJ5vQqUaauxYUMANmjsCrZB7pz3d2egQerGu4o/SGrs3M360cnLvQuHH0e4CJFRdc3bvwO+pmD5+MFgk+p04Z+Te",
+        "Kg0qBWw0FyLWHOiuLpiPQu6Nklg9CwcAHiNkH3LT1KhQbTfVWGc+ArozDyGKTBFZAQAAeyJrZGYiOiJwYmtkZjItaG1hYy1z",
+        "aGEyNTYiLCJpdGVyYXRpb25zIjo2MDAwMDAsImNpcGhlciI6ImFlcy0yNTYtZ2NtIiwic2FsdEI2NCI6IkFRRUJBUUVCQVFF",
+        "QkFRRUJBUUVCQVE9PSIsIm5vbmNlQjY0IjoiQWdJQ0FnSUNBZ0lDQWdJQyIsImNpcGhlcnRleHRCNjQiOiJmQnRJR1U5Sk1X",
+        "Q29ndmRZL3lkdXYwTWcwekNQUjI1NGdJb1BNZ3VlSTdHcDJOU3NOR3hENm5CTU4wNXpub2I2UFNDSE5NTlEwL2pmMDc4bXZi",
+        "NDFyQ3pMd2F3UmRmbUpYd0JlQklSSUE2N2RmL0NXNU9GcGI0OVEzQ0NmeXc2MFZXMFNWajZwRE9xaDFtb0F0VTExeGZqbmJy",
+        "dHgwZVdySFA1bXJpOWN5YkttcnNKR2hISkdmVVA3d3c9PSJ9",
+    );
+    let home = IsolatedHomeGuard::new("fyagent-legacy-mcp-");
+    let path = home.path().join("legacy.fyagent-pack");
+    fs::write(&path, STANDARD.decode(LEGACY_PACK).unwrap()).unwrap();
+    let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+    let imported =
+        apply_workspace_pack_import(&dest, mcp_import(&path, Some("legacy-pack-pass"))).unwrap();
+    assert_eq!(imported.mcp_imported, 1);
+    assert_eq!(
+        dest.db.get_mcp_server("legacy").unwrap().unwrap().server,
+        json!({
+            "command":"legacy-tool", "args":["serve"],
+            "env":{"TOKEN":"legacy-env"}, "headers":{"Authorization":"legacy-header"}
+        })
+    );
+}

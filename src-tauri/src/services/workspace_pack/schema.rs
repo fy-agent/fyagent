@@ -202,10 +202,16 @@ pub struct McpSecretEntry {
     pub headers: serde_json::Map<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub http_headers: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 impl Drop for McpSecretEntry {
     fn drop(&mut self) {
+        self.args.zeroize();
+        self.url.zeroize();
         for map in [&mut self.env, &mut self.headers, &mut self.http_headers] {
             for value in map.values_mut() {
                 if let serde_json::Value::String(s) = value {

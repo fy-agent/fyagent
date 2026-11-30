@@ -8,8 +8,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path};
 
+use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
+use super::mcp_secret_scan;
 use super::schema::{
     sha256_hex, McpSecretEntry, ProjectedDialogueTurn, ProjectedModelConfig, ProjectedPromptEntry,
     ProjectedSessionEntry, ProjectedSessionKind, ProjectedSkillEntry, ProjectedSkillFile,
@@ -187,58 +189,74 @@ pub fn collect_mcp_projections(state: &AppState) -> (Vec<McpServer>, Vec<String>
     }
 }
 
-/// Strips sensitive `env`, `headers`, and `http_headers` maps out of plaintext
-/// `McpServer` projections so MCP credentials are NEVER stored unencrypted in
-/// `.fyagent-pack`. When `include_secrets` is true, extracted maps are returned
-/// for AES-256-GCM encryption inside `WorkspacePackSecrets`.
+pub(super) const MCP_REDACTION_MARKER: &str = "••••••";
+
+/// Move whole fields so encryption preserves argument order, repeated flags and
+/// the exact URL spelling, including duplicate parameters and escaping.
+fn split_mcp_server(server: &mut McpServer) -> Result<Option<McpSecretEntry>, &'static str> {
+    let scan = mcp_secret_scan::scan(&server.server);
+    if let Some(reason) = scan.unsplittable {
+        return Err(reason);
+    }
+
+    let obj = server.server.as_object_mut().ok_or("MCP 配置不是对象")?;
+    let args = if scan.args {
+        let raw = obj.insert("args".into(), serde_json::json!([MCP_REDACTION_MARKER]));
+        Some(serde_json::from_value(raw.ok_or("缺少 args")?).map_err(|_| "args 不是字符串数组")?)
+    } else {
+        None
+    };
+    let url = if scan.url {
+        match obj.insert("url".into(), Value::String(MCP_REDACTION_MARKER.into())) {
+            Some(Value::String(original)) => Some(original),
+            _ => return Err("url 不是字符串"),
+        }
+    } else {
+        None
+    };
+    let mut take_map = |key| match obj.remove(key) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let entry = McpSecretEntry {
+        server_id: server.id.clone(),
+        env: take_map("env"),
+        headers: take_map("headers"),
+        http_headers: take_map("http_headers"),
+        args,
+        url,
+    };
+    Ok(scan.contains_secret().then_some(entry))
+}
+
 pub fn split_mcp_secrets(
     servers: Vec<McpServer>,
     include_secrets: bool,
 ) -> (Vec<McpServer>, Vec<McpSecretEntry>, Vec<String>) {
     let mut sanitized = Vec::with_capacity(servers.len());
     let mut extracted = Vec::new();
+    let mut warnings = Vec::new();
     let mut redacted_count = 0usize;
 
     for mut server in servers {
-        let mut entry = McpSecretEntry {
-            server_id: server.id.clone(),
-            env: serde_json::Map::new(),
-            headers: serde_json::Map::new(),
-            http_headers: serde_json::Map::new(),
-        };
-        if let Some(obj) = server.server.as_object_mut() {
-            if let Some(serde_json::Value::Object(map)) = obj.remove("env") {
-                if !map.is_empty() {
-                    entry.env = map;
-                }
-            }
-            if let Some(serde_json::Value::Object(map)) = obj.remove("headers") {
-                if !map.is_empty() {
-                    entry.headers = map;
-                }
-            }
-            if let Some(serde_json::Value::Object(map)) = obj.remove("http_headers") {
-                if !map.is_empty() {
-                    entry.http_headers = map;
-                }
-            }
-        }
-        let has_sensitive =
-            !entry.env.is_empty() || !entry.headers.is_empty() || !entry.http_headers.is_empty();
-        if has_sensitive {
-            if include_secrets {
-                extracted.push(entry);
-            } else {
-                redacted_count += 1;
+        match split_mcp_server(&mut server) {
+            Ok(Some(entry)) if include_secrets => extracted.push(entry),
+            Ok(Some(_)) => redacted_count += 1,
+            Ok(None) => {}
+            Err(reason) => {
+                warnings.push(format!(
+                    "已跳过 MCP「{}」（{}）：{reason}。",
+                    server.name, server.id
+                ));
+                continue;
             }
         }
         sanitized.push(server);
     }
 
-    let mut warnings = Vec::new();
     if redacted_count > 0 {
         warnings.push(format!(
-            "出于安全原因，已从非加密迁移包中自动剥离 {redacted_count} 个 MCP 的 env/headers 凭证字段（如需携带请勾选“包含 API Key”并设置加密口令）。"
+            "已从 {redacted_count} 个 MCP 配置中剥离凭据。若需迁移完整配置，请勾选“包含 API Key”并设置加密口令。"
         ));
     }
 

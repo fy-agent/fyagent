@@ -8,6 +8,7 @@
 pub mod crypto;
 #[cfg(test)]
 mod e2e_tests;
+pub(crate) mod mcp_secret_scan;
 pub mod projection;
 pub mod schema;
 
@@ -18,6 +19,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -37,7 +39,7 @@ use self::{
     },
 };
 use crate::{
-    app_config::{AppType, SkillTargetId},
+    app_config::{AppType, McpApps, SkillTargetId},
     config::{atomic_write, get_app_config_dir},
     services::{
         mcp::McpService,
@@ -534,7 +536,7 @@ pub fn inspect_workspace_pack(
     }
 
     if secrets_locked {
-        warnings.push("该迁移包包含加密的 API Key 与 MCP 凭证，输入口令后可一并导入；不输口令则自动转为自定义网关模板。".to_string());
+        warnings.push("输入口令可还原加密凭据。跳过口令时，缺少 API Key 的模型将保存为模板，含脱敏参数或 URL 的 MCP 将跳过导入。".to_string());
     }
 
     let model_targets = decoded.payload.models.iter().map(|m| m.target).collect();
@@ -664,22 +666,58 @@ const ALL_SKILL_SYNC_TARGETS: [SkillTargetId; 9] = [
     SkillTargetId::WorkBuddy,
 ];
 
-fn ensure_mcp_target_dirs_for_fresh_pc(servers: &[crate::app_config::McpServer]) {
-    let any_claude = servers.iter().any(|s| s.apps.claude);
-    let any_codex = servers.iter().any(|s| s.apps.codex);
-    let any_opencode = servers.iter().any(|s| s.apps.opencode);
-    let any_gemini = servers.iter().any(|s| s.apps.gemini);
+fn has_mcp_redaction_marker(value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            text.contains(projection::MCP_REDACTION_MARKER) || text.contains("REDACTED")
+        }
+        Value::Array(items) => items.iter().any(has_mcp_redaction_marker),
+        Value::Object(map) => map.values().any(has_mcp_redaction_marker),
+        _ => false,
+    }
+}
 
-    if any_claude {
+/// Refuse a redacted field unless this specific field can be restored. A v1
+/// envelope may contain only env/headers, even for a server with the same ID.
+fn restore_mcp_fields(spec: &mut Value, secrets: Option<&mut McpSecretEntry>) -> bool {
+    let can_restore_args = secrets.as_ref().is_some_and(|entry| entry.args.is_some());
+    let can_restore_url = secrets.as_ref().is_some_and(|entry| entry.url.is_some());
+    if (!can_restore_args && spec.get("args").is_some_and(has_mcp_redaction_marker))
+        || (!can_restore_url && spec.get("url").is_some_and(has_mcp_redaction_marker))
+    {
+        return false;
+    }
+    if let (Some(obj), Some(entry)) = (spec.as_object_mut(), secrets) {
+        for (field, map) in [
+            ("env", &mut entry.env),
+            ("headers", &mut entry.headers),
+            ("http_headers", &mut entry.http_headers),
+        ] {
+            if !map.is_empty() {
+                obj.insert(field.into(), Value::Object(std::mem::take(map)));
+            }
+        }
+        if let Some(args) = entry.args.take() {
+            obj.insert("args".into(), Value::from(args));
+        }
+        if let Some(url) = entry.url.take() {
+            obj.insert("url".into(), Value::String(url));
+        }
+    }
+    true
+}
+
+fn ensure_mcp_target_dirs_for_fresh_pc(apps: &McpApps) {
+    if apps.claude {
         let _ = fs::create_dir_all(crate::config::get_claude_config_dir());
     }
-    if any_codex {
+    if apps.codex {
         let _ = fs::create_dir_all(crate::codex_config::get_codex_config_dir());
     }
-    if any_opencode {
+    if apps.opencode {
         let _ = fs::create_dir_all(crate::opencode_config::get_opencode_dir());
     }
-    if any_gemini {
+    if apps.gemini {
         let _ = fs::create_dir_all(crate::gemini_config::get_gemini_dir());
     }
 }
@@ -706,17 +744,14 @@ pub fn apply_workspace_pack_import(
             for entry in &parsed.models {
                 secret_map.insert(entry.target, Zeroizing::new(entry.api_key.clone()));
             }
-            for entry in &parsed.mcp_secrets {
-                mcp_secret_map.insert(entry.server_id.clone(), entry.clone());
+            for entry in parsed.mcp_secrets {
+                mcp_secret_map.insert(entry.server_id.clone(), entry);
             }
         } else if (request.import_models
             && decoded.payload.models.iter().any(|m| m.has_secret_in_pack))
             || request.import_mcp
         {
-            warnings.push(
-                "未提供解密口令：模型端点已自动保存为“我的模板”（补充 API Key 即可一键应用），MCP 的 env/headers 敏感字段未解密还原。"
-                    .to_string(),
-            );
+            warnings.push("未提供解密口令，包内的加密凭据将跳过导入。".to_string());
         }
     }
 
@@ -848,34 +883,19 @@ pub fn apply_workspace_pack_import(
 
     let mut mcp_imported = 0usize;
     if request.import_mcp {
-        ensure_mcp_target_dirs_for_fresh_pc(&decoded.payload.mcp_servers);
-        for server in &decoded.payload.mcp_servers {
-            let mut hydrated = server.clone();
-            if let Some(sec) = mcp_secret_map.get(&hydrated.id) {
-                if let Some(obj) = hydrated.server.as_object_mut() {
-                    if !sec.env.is_empty() {
-                        obj.insert(
-                            "env".to_string(),
-                            serde_json::Value::Object(sec.env.clone()),
-                        );
-                    }
-                    if !sec.headers.is_empty() {
-                        obj.insert(
-                            "headers".to_string(),
-                            serde_json::Value::Object(sec.headers.clone()),
-                        );
-                    }
-                    if !sec.http_headers.is_empty() {
-                        obj.insert(
-                            "http_headers".to_string(),
-                            serde_json::Value::Object(sec.http_headers.clone()),
-                        );
-                    }
-                }
+        for mut server in decoded.payload.mcp_servers {
+            if !restore_mcp_fields(&mut server.server, mcp_secret_map.get_mut(&server.id)) {
+                warnings.push(format!(
+                    "已跳过 MCP「{}」（{}）：启动参数或 URL 含脱敏占位符，请补填凭据或使用口令导入完整配置。",
+                    server.name, server.id
+                ));
+                continue;
             }
-            match McpService::upsert_server(state, hydrated) {
+            ensure_mcp_target_dirs_for_fresh_pc(&server.apps);
+            let name = server.name.clone();
+            match McpService::upsert_server(state, server) {
                 Ok(()) => mcp_imported += 1,
-                Err(err) => warnings.push(format!("MCP「{}」导入失败：{err}", server.name)),
+                Err(err) => warnings.push(format!("MCP「{name}」导入失败：{err}")),
             }
         }
     }
@@ -1004,6 +1024,23 @@ pub fn apply_workspace_pack_import(
 mod tests {
     use super::*;
     use crate::services::workspace_pack::schema::{ProjectedDialogueTurn, ProjectedSessionEntry};
+
+    #[test]
+    fn a_partial_secret_entry_cannot_restore_other_redacted_fields() {
+        let mut entry: McpSecretEntry = serde_json::from_value(serde_json::json!({
+            "serverId": "fixture", "args": ["--token", "fixture"], "env": {"A": "B"}
+        }))
+        .unwrap();
+        let mut spec =
+            serde_json::json!({"args": ["••••••"], "url": "https://host/?token=[REDACTED]"});
+        let original = spec.clone();
+        assert!(!restore_mcp_fields(&mut spec, Some(&mut entry)));
+        assert_eq!(spec, original);
+        assert!(entry.args.is_some());
+
+        let mut malformed = serde_json::json!({"command": "fixture", "args": "[REDACTED]"});
+        assert!(!restore_mcp_fields(&mut malformed, None));
+    }
 
     #[test]
     fn container_roundtrips_with_zstd_sha256_and_encrypted_secrets() {
