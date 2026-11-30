@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { InlineModelProbeButton } from "@/shared/features/controls/InlineModelProbeButton";
 import { FeatureProvider } from "@/shared/features/provider";
+import type { SavedModelProbeResult } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 
 describe("InlineModelProbeButton", () => {
@@ -18,7 +19,9 @@ describe("InlineModelProbeButton", () => {
         ok: true,
         latencyMs: 184,
         httpStatus: 200,
-        message: "连接可用",
+        message: "端点有效响应 · 184ms",
+        verifiedAtMs: 1764000000000,
+        verificationStage: "endpoint_verified",
       })
       .mockResolvedValueOnce({
         category: "endpoint_or_model_mismatch",
@@ -26,6 +29,8 @@ describe("InlineModelProbeButton", () => {
         latencyMs: 92,
         httpStatus: 404,
         message: "模型 ID 不匹配或接口路径不兼容（未改动已保存配置）",
+        verifiedAtMs: 1764000001000,
+        verificationStage: "configured_only",
       });
 
     const { rerender } = render(
@@ -34,6 +39,7 @@ describe("InlineModelProbeButton", () => {
           target="codex"
           providerId="deepseek"
           modelId="deepseek-chat"
+          configRevision={1}
         />
       </FeatureProvider>,
     );
@@ -41,7 +47,13 @@ describe("InlineModelProbeButton", () => {
     await user.click(
       screen.getByRole("button", { name: "测试模型 deepseek-chat 连通性" }),
     );
-    expect(await screen.findByRole("status")).toHaveTextContent("✓ 184ms");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "✓ 端点有效响应 · 184ms",
+    );
+    expect(screen.getByRole("status")).toHaveAttribute(
+      "data-verification-stage",
+      "endpoint_verified",
+    );
     expect(ports.providers.probeSavedModel).toHaveBeenCalledWith({
       target: "codex",
       providerId: "deepseek",
@@ -54,6 +66,7 @@ describe("InlineModelProbeButton", () => {
         <InlineModelProbeButton
           target="workbuddy"
           modelId="missing-model-v9"
+          configRevision={2}
         />
       </FeatureProvider>,
     );
@@ -68,5 +81,63 @@ describe("InlineModelProbeButton", () => {
       ),
     );
     expect(screen.getByRole("status")).toHaveTextContent("未改动已保存配置");
+  });
+
+  it("drops late-arriving HTTP 200 probe results after configRevision changes", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    let resolveSlowProbe!: (value: SavedModelProbeResult) => void;
+    ports.providers.probeSavedModel = vi.fn(
+      () =>
+        new Promise<SavedModelProbeResult>((resolve) => {
+          resolveSlowProbe = resolve;
+        }),
+    );
+
+    const { rerender } = render(
+      <FeatureProvider ports={ports}>
+        <InlineModelProbeButton
+          target="codex"
+          providerId="deepseek"
+          modelId="deepseek-chat"
+          configRevision="rev-1"
+        />
+      </FeatureProvider>,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "测试模型 deepseek-chat 连通性" }),
+    );
+    expect(screen.getByRole("button")).toHaveTextContent("测速中…");
+
+    // User saves updated config before slow probe completes
+    rerender(
+      <FeatureProvider ports={ports}>
+        <InlineModelProbeButton
+          target="codex"
+          providerId="deepseek"
+          modelId="deepseek-chat"
+          configRevision="rev-2"
+        />
+      </FeatureProvider>,
+    );
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    // Late 200 arrives for rev-1: MUST be discarded and never resurrect green badge!
+    resolveSlowProbe({
+      category: "ok",
+      ok: true,
+      latencyMs: 101,
+      httpStatus: 200,
+      message: "端点有效响应 · 101ms",
+      verifiedAtMs: 1764000002000,
+      verificationStage: "endpoint_verified",
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("button")).toHaveTextContent("测速");
   });
 });

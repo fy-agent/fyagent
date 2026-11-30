@@ -592,6 +592,10 @@ fn openai_headers(api_key: &str, event_stream_accept: bool) -> Vec<(String, Stri
         headers.push(header("originator", "codex_cli_rs"));
     } else {
         headers.push(header("accept", "application/json"));
+        headers.push(header(
+            "user-agent",
+            concat!("FyAgent/", env!("CARGO_PKG_VERSION")),
+        ));
     }
     if !api_key.is_empty() {
         headers.push(header("authorization", format!("Bearer {api_key}")));
@@ -1199,8 +1203,13 @@ mod tests {
         assert!(opencode.body.get("max_tokens").is_none());
         assert_eq!(workbuddy.body["stream"], json!(true));
         assert_eq!(opencode.body["stream"], json!(true));
-        assert_eq!(spec_header(&workbuddy, "accept"), Some("application/json"));
-        assert_eq!(spec_header(&opencode, "accept"), Some("application/json"));
+        for spec in [&workbuddy, &opencode] {
+            assert_eq!(spec_header(spec, "accept"), Some("application/json"));
+            assert_eq!(
+                spec_header(spec, "user-agent"),
+                Some(concat!("FyAgent/", env!("CARGO_PKG_VERSION")))
+            );
+        }
         assert!(spec_header(&workbuddy, "originator").is_none());
     }
 

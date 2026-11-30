@@ -89,7 +89,9 @@ describe("upstream aggregation commands", () => {
       ok: true,
       latencyMs: 120,
       httpStatus: 200,
-      message: "连接可用",
+      message: "端点有效响应 · 120ms",
+      verifiedAtMs: 1764000000000,
+      verificationStage: "endpoint_verified",
     });
     expect(
       await port.probeSavedModel({
@@ -102,7 +104,9 @@ describe("upstream aggregation commands", () => {
       ok: true,
       latencyMs: 120,
       httpStatus: 200,
-      message: "连接可用",
+      message: "端点有效响应 · 120ms",
+      verifiedAtMs: 1764000000000,
+      verificationStage: "endpoint_verified",
     });
     expect(invoke).toHaveBeenLastCalledWith("probe_saved_model", {
       request: {

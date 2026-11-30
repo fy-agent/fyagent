@@ -122,6 +122,10 @@ async fn spawn_mock_gateway(
                 Json(json!({
                     "id": "resp_ok",
                     "choices": [{ "message": { "content": "ok" } }],
+                    "output": [{
+                        "type": "message",
+                        "content": [{ "type": "output_text", "text": "ok" }]
+                    }],
                     "content": [{ "type": "text", "text": "ok" }],
                 })),
             )

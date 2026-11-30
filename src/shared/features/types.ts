@@ -121,7 +121,11 @@ export type {
   TraeWorkModelRequest,
 } from "./agents";
 
-export { BATCH_SETUP_TARGET_IDS, SAVED_MODEL_PROBE_CATEGORIES } from "./models";
+export {
+  BATCH_SETUP_TARGET_IDS,
+  SAVED_MODEL_PROBE_CATEGORIES,
+  SAVED_MODEL_VERIFICATION_STAGES,
+} from "./models";
 export type {
   BatchProviderApplyRequest,
   BatchProviderApplyResult,
@@ -162,6 +166,7 @@ export type {
   SavedModelProbeCategory,
   SavedModelProbeRequest,
   SavedModelProbeResult,
+  SavedModelVerificationStage,
   ModelCredentialSource,
   TargetModelSnapshot,
   ModelHealthOverview,

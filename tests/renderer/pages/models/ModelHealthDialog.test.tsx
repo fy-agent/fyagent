@@ -152,13 +152,21 @@ describe("ModelHealthDialog", () => {
         category: req.target === "omp" ? ("invalid_key" as const) : ("ok" as const),
         httpStatus: req.target === "omp" ? 401 : 200,
         latencyMs: req.target === "omp" ? 95 : 180,
-        message: req.target === "omp" ? "API Key 无效或已过期" : "连接正常",
+        message: req.target === "omp" ? "API Key 无效或已过期" : "端点有效响应 · 180ms",
+        verifiedAtMs: 1764000000000,
+        verificationStage:
+          req.target === "omp"
+            ? ("configured_only" as const)
+            : ("endpoint_verified" as const),
       }),
     );
 
     const { onSaveAsTemplate, onOpenChange } = renderDialog(ports);
 
     expect(await screen.findByTestId("health-row-claude")).toBeVisible();
+    expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
+      "配置已写",
+    );
     expect(screen.getByTestId("health-row-opencode")).toHaveTextContent(
       "官方订阅",
     );
@@ -173,9 +181,15 @@ describe("ModelHealthDialog", () => {
     );
     expect(
       await within(screen.getByTestId("health-row-claude")).findByText(
-        "可用 · 180 ms",
+        "端点有效响应 · 180 ms",
       ),
     ).toBeVisible();
+    expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
+      "尚未在目标工具内验证",
+    );
+    expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
+      "上次核验",
+    );
     expect(
       await within(screen.getByTestId("health-row-omp")).findByText(
         "Key 无效 (401)",

@@ -2410,7 +2410,9 @@ export async function installRichTauriFeatureFixture(
               ok: true,
               latencyMs: 120,
               httpStatus: 200,
-              message: "连接可用",
+              message: "端点有效响应 · 120ms",
+              verifiedAtMs: 1764000000000,
+              verificationStage: "endpoint_verified",
             };
           case "read_omp_config":
             return {
