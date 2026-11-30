@@ -140,4 +140,59 @@ describe("InlineModelProbeButton", () => {
     });
     expect(screen.getByRole("button")).toHaveTextContent("测速");
   });
+
+  it("never resurrects an old green badge or stuck probing state when switching A -> B -> A", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.probeSavedModel = vi.fn().mockResolvedValueOnce({
+      category: "ok",
+      ok: true,
+      latencyMs: 92,
+      httpStatus: 200,
+      message: "端点有效响应 · 92ms",
+      verifiedAtMs: 1764000001000,
+      verificationStage: "endpoint_verified",
+    });
+
+    const { rerender } = render(
+      <FeatureProvider ports={ports}>
+        <InlineModelProbeButton
+          target="codex"
+          providerId="deepseek"
+          modelId="deepseek-chat"
+          configRevision="rev-a"
+        />
+      </FeatureProvider>,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "测试模型 deepseek-chat 连通性" }),
+    );
+    expect(await screen.findByText(/端点有效响应 · 92ms/)).toBeVisible();
+
+    // Switch to B, then back to A: old result must NOT reappear
+    rerender(
+      <FeatureProvider ports={ports}>
+        <InlineModelProbeButton
+          target="codex"
+          providerId="deepseek"
+          modelId="deepseek-reasoner"
+          configRevision="rev-b"
+        />
+      </FeatureProvider>,
+    );
+    rerender(
+      <FeatureProvider ports={ports}>
+        <InlineModelProbeButton
+          target="codex"
+          providerId="deepseek"
+          modelId="deepseek-chat"
+          configRevision="rev-a"
+        />
+      </FeatureProvider>,
+    );
+
+    expect(screen.queryByText(/端点有效响应/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button")).toHaveTextContent("测速");
+  });
 });

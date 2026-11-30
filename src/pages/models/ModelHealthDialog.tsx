@@ -41,13 +41,17 @@ interface ProbeEntry {
   error?: string;
 }
 
-function snapshotProbeKey(snapshot: TargetModelSnapshot): string {
+function snapshotProbeKey(
+  snapshot: TargetModelSnapshot,
+  overviewRevision: number,
+): string {
   return [
     snapshot.target,
     snapshot.providerId ?? "",
     snapshot.modelId ?? "",
     snapshot.baseUrl ?? "",
     snapshot.credentialSource,
+    String(overviewRevision),
   ].join("::");
 }
 
@@ -166,6 +170,7 @@ export function ModelHealthDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const overviewRevision = overviewQuery.dataUpdatedAt;
   const targets = useMemo(
     () => overviewQuery.data?.targets ?? [],
     [overviewQuery.data?.targets],
@@ -173,9 +178,12 @@ export function ModelHealthDialog({
   const currentScopeKeys = useMemo(
     () =>
       Object.fromEntries(
-        targets.map((item) => [item.target, snapshotProbeKey(item)]),
+        targets.map((item) => [
+          item.target,
+          snapshotProbeKey(item, overviewRevision),
+        ]),
       ) as Partial<Record<BatchSetupTargetId, string>>,
-    [targets],
+    [targets, overviewRevision],
   );
   useEffect(() => {
     latestScopeKeysRef.current = currentScopeKeys;
@@ -201,6 +209,7 @@ export function ModelHealthDialog({
 
   const invalidateModelQueries = async () => {
     probeGenRef.current += 1;
+    setProbeMap({});
     await Promise.all([
       queryClient.invalidateQueries({
         queryKey: featureKeys.modelHealthOverview,
@@ -233,7 +242,7 @@ export function ModelHealthDialog({
     gen = probeGenRef.current,
   ) => {
     if (!snapshot.canProbe || !snapshot.modelId) return;
-    const scopeKey = snapshotProbeKey(snapshot);
+    const scopeKey = snapshotProbeKey(snapshot, overviewRevision);
     setProbeMap((prev) => ({
       ...prev,
       [snapshot.target]: { scopeKey, status: "running" },
@@ -521,7 +530,11 @@ export function ModelHealthDialog({
             ) : null}
             <Button
               disabled={overviewQuery.isFetching || probingAll}
-              onClick={() => void overviewQuery.refetch()}
+              onClick={() => {
+                probeGenRef.current += 1;
+                setProbeMap({});
+                void overviewQuery.refetch();
+              }}
             >
               刷新状态
             </Button>
@@ -628,7 +641,10 @@ export function ModelHealthDialog({
               >
                 {targets.map((snapshot) => {
                   const badge = credentialBadge(snapshot);
-                  const rowScopeKey = snapshotProbeKey(snapshot);
+                  const rowScopeKey = snapshotProbeKey(
+                    snapshot,
+                    overviewRevision,
+                  );
                   const rawEntry = probeMap[snapshot.target];
                   const activeEntry =
                     rawEntry?.scopeKey === rowScopeKey ? rawEntry : undefined;

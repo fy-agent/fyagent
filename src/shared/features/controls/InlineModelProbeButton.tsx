@@ -52,12 +52,22 @@ export function InlineModelProbeButton({
 }: InlineModelProbeButtonProps) {
   const { ports } = useFeatures();
   const scopeKey = `${target}::${providerId ?? ""}::${modelId}::${configRevision}`;
+  const [trackedScopeKey, setTrackedScopeKey] = useState(scopeKey);
   const [state, setState] = useState<ProbeViewState>({
     scopeKey,
     phase: "idle",
     result: null,
     errorText: null,
   });
+  if (trackedScopeKey !== scopeKey) {
+    setTrackedScopeKey(scopeKey);
+    setState({
+      scopeKey,
+      phase: "idle",
+      result: null,
+      errorText: null,
+    });
+  }
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
   const scopeKeyRef = useRef(scopeKey);

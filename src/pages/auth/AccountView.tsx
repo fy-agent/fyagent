@@ -309,8 +309,11 @@ function AccountDetail({
                     pending: quotaPending,
                     reason: quotaReason,
                   });
-                  return activeQuota?.status === "available" && quotaVerifiedAt
-                    ? `${text}（核验于 ${formatVerifiedAt(quotaVerifiedAt)}）`
+                  const effectiveQuotaVerifiedAt =
+                    activeQuota?.checkedAt || quotaVerifiedAt;
+                  return activeQuota?.status === "available" &&
+                    effectiveQuotaVerifiedAt
+                    ? `${text}（核验于 ${formatVerifiedAt(effectiveQuotaVerifiedAt)}）`
                     : text;
                 })()
               : (account.quotaSummary ?? "暂时没有额度信息")}
