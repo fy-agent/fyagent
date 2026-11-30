@@ -1190,3 +1190,173 @@ fn skill_import_preserves_unowned_and_edited_trees_and_replaces_the_verified_one
         Some(SkillService::compute_dir_hash(&clean_path).unwrap())
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn e2e_seven_app_prompts_and_hermes_soul_round_trip_with_second_machine_conflict_backup() {
+    let pack_dir = tempfile::tempdir().expect("pack dir");
+    let pack_path = pack_dir.path().join("seven-app-prompts.fyagent-pack");
+
+    // ── Machine A: author prompts across all 7 apps (mix of DB-managed + live-file-only) ──
+    {
+        let home_a = IsolatedHomeGuard::new("fyagent-e2e-7prompts-a-");
+        let state_a = AppState::new(Arc::new(Database::memory().expect("machine A db")));
+
+        // DB-managed prompts for Claude, Codex, Gemini, OpenCode, GrokBuild
+        for (app, id, body) in [
+            (AppType::Claude, "rule-claude", "# Claude A\nBe concise.\n"),
+            (
+                AppType::Codex,
+                "rule-codex",
+                "# Codex A\nTest everything.\n",
+            ),
+            (
+                AppType::Gemini,
+                "rule-gemini",
+                "# Gemini A\nDesign clearly.\n",
+            ),
+            (
+                AppType::OpenCode,
+                "rule-opencode",
+                "# OpenCode A\nKeep diffs small.\n",
+            ),
+            (
+                AppType::GrokBuild,
+                "rule-grok",
+                "# GrokBuild A\nFast iteration.\n",
+            ),
+        ] {
+            PromptService::upsert_prompt(
+                &state_a,
+                app.clone(),
+                id,
+                Prompt {
+                    id: id.to_string(),
+                    name: format!("{} 规则", app.as_str()),
+                    content: body.to_string(),
+                    description: None,
+                    enabled: true,
+                    created_at: Some(1_700_000_000),
+                    updated_at: Some(1_700_000_000),
+                },
+            )
+            .expect("upsert machine A prompt");
+        }
+
+        // Live-file-only personas (never saved into DB before export): OpenClaw + Hermes SOUL.md
+        let openclaw_live = crate::prompt_files::prompt_file_path(&AppType::OpenClaw)
+            .expect("openclaw prompt path");
+        fs::create_dir_all(openclaw_live.parent().unwrap()).unwrap();
+        fs::write(&openclaw_live, "# OpenClaw A\nAutonomous worker rules.\n").unwrap();
+
+        let hermes_soul =
+            crate::prompt_files::prompt_file_path(&AppType::Hermes).expect("hermes SOUL.md path");
+        assert_eq!(
+            hermes_soul.file_name().and_then(|n| n.to_str()),
+            Some("SOUL.md")
+        );
+        fs::create_dir_all(hermes_soul.parent().unwrap()).unwrap();
+        fs::write(
+            &hermes_soul,
+            "# Hermes SOUL A\nYou are my portable digital persona.\n",
+        )
+        .unwrap();
+
+        let export_out = export_workspace_pack(
+            &state_a,
+            WorkspacePackExportRequest {
+                target_path: pack_path.to_string_lossy().to_string(),
+                options: WorkspacePackExportOptions {
+                    include_models: false,
+                    include_api_keys: false,
+                    include_custom_templates: false,
+                    include_mcp: false,
+                    include_prompts: true,
+                    include_skills: false,
+                    include_sessions: false,
+                    session_mode: SessionProjectionMode::FullDialogue,
+                    session_max_age_days: None,
+                    session_max_count: None,
+                },
+                passphrase: None,
+            },
+        )
+        .expect("export 7-app prompts pack");
+        assert_eq!(export_out.counts.prompts, 7);
+        assert!(export_out.compressed_bytes <= HARD_LIMIT_BYTES);
+
+        let inspected = inspect_workspace_pack(WorkspacePackInspectRequest {
+            path: pack_path.to_string_lossy().to_string(),
+            passphrase: None,
+        })
+        .expect("inspect 7-app prompts pack");
+        assert_eq!(inspected.manifest.counts.prompts, 7);
+        drop(home_a);
+    }
+
+    // ── Machine B: pre-existing custom Hermes SOUL.md conflict + full 7-app reread ──
+    {
+        let _home_b = IsolatedHomeGuard::new("fyagent-e2e-7prompts-b-");
+        let state_b = AppState::new(Arc::new(Database::memory().expect("machine B db")));
+
+        // Simulate existing custom SOUL.md on Machine B before import.
+        let hermes_soul_b =
+            crate::prompt_files::prompt_file_path(&AppType::Hermes).expect("hermes SOUL.md path");
+        fs::create_dir_all(hermes_soul_b.parent().unwrap()).unwrap();
+        fs::write(
+            &hermes_soul_b,
+            "# Machine B Local SOUL\nKeep this backup safe!\n",
+        )
+        .unwrap();
+
+        let outcome = apply_workspace_pack_import(
+            &state_b,
+            WorkspacePackImportRequest {
+                path: pack_path.to_string_lossy().to_string(),
+                passphrase: None,
+                import_models: false,
+                import_custom_templates: false,
+                import_mcp: false,
+                import_prompts: true,
+                import_skills: false,
+                import_sessions: false,
+            },
+        )
+        .expect("import 7-app prompts pack into Machine B");
+        assert_eq!(outcome.prompts_imported, 7);
+
+        // Verify exact live-file reread across all 7 apps
+        let expected_live = [
+            (AppType::Claude, "# Claude A\nBe concise.\n"),
+            (AppType::Codex, "# Codex A\nTest everything.\n"),
+            (AppType::Gemini, "# Gemini A\nDesign clearly.\n"),
+            (AppType::OpenCode, "# OpenCode A\nKeep diffs small.\n"),
+            (AppType::GrokBuild, "# GrokBuild A\nFast iteration.\n"),
+            (
+                AppType::OpenClaw,
+                "# OpenClaw A\nAutonomous worker rules.\n",
+            ),
+            (
+                AppType::Hermes,
+                "# Hermes SOUL A\nYou are my portable digital persona.\n",
+            ),
+        ];
+        for (app, expected_body) in expected_live {
+            let live_path = crate::prompt_files::prompt_file_path(&app).expect("live prompt path");
+            let actual = fs::read_to_string(&live_path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", live_path.display()));
+            assert_eq!(actual, expected_body, "mismatch for {}", app.as_str());
+        }
+
+        // Verify Machine B's pre-existing Hermes SOUL.md was preserved as a disabled backup entry in DB!
+        let hermes_prompts_b =
+            PromptService::get_prompts(&state_b, AppType::Hermes).expect("hermes prompts on B");
+        assert!(
+            hermes_prompts_b
+                .values()
+                .any(|p| { !p.enabled && p.content.contains("Machine B Local SOUL") }),
+            "pre-existing Machine B Hermes SOUL.md must be preserved in DB backup, got: {:?}",
+            hermes_prompts_b.keys().collect::<Vec<_>>()
+        );
+    }
+}
