@@ -113,6 +113,35 @@ describe("MCP secret redaction", () => {
     expect(redactedDeepRelative).toContain("next=••••••");
     expect(redactedDeepRelative).toContain("page=2");
 
+    // 4-hop vs 5-hop ending in a pure relative path (no trailing query) — consistent across query and fragment
+    const fourHopPurePath =
+      "https://a.example.com/mcp?next=/h1?to=/h2?to=/h3?to=/h4&page=2";
+    expect(redactMcpUrl(fourHopPurePath)).not.toContain("next=••••••");
+    expect(redactMcpUrl(fourHopPurePath)).toContain("page=2");
+
+    const fiveHopPurePath =
+      "https://a.example.com/mcp?next=/h1?to=/h2?to=/h3?to=/h4?to=/h5&page=2";
+    expect(redactMcpUrl(fiveHopPurePath)).toContain("next=••••••");
+    expect(redactMcpUrl(fiveHopPurePath)).toContain("page=2");
+
+    const fourHopFragment =
+      "https://a.example.com/mcp#next=/h1?to=/h2?to=/h3?to=/h4?view=1&section=tools";
+    expect(redactMcpUrl(fourHopFragment)).toBe(fourHopFragment);
+
+    const fiveHopFragment =
+      "https://a.example.com/mcp#next=/h1?to=/h2?to=/h3?to=/h4?to=/h5&section=tools";
+    expect(redactMcpUrl(fiveHopFragment)).toBe(
+      "https://a.example.com/mcp#next=••••••&section=tools",
+    );
+
+    // Standalone bare key=value list inside a query value (no ? or #) still redacts sensitive keys
+    const bareKvList =
+      "https://a.example.com/mcp?extra=foo%3D1%26sig%3Dbare_list_canary&page=2";
+    const redactedBareKv = redactMcpUrl(bareKvList);
+    expect(redactedBareKv).not.toContain("bare_list_canary");
+    expect(redactedBareKv).toContain("extra=••••••");
+    expect(redactedBareKv).toContain("page=2");
+
     // Sibling public URLs in a fragment must be counted independently and never over-redacted
     const fiveSiblingFragment =
       "https://a.example.com/mcp#d1=https://docs1.test&d2=https://docs2.test&d3=https://docs3.test&d4=https://docs4.test&d5=https://docs5.test";

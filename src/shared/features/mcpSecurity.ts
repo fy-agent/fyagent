@@ -106,7 +106,7 @@ function inspectParameterList(paramList: string, depth: number): boolean {
     if (rawVal === REDACTED_SECRET) continue;
     if (isSensitiveHeaderName(key)) return true;
     const decodedVal = decodeUrlPart(rawVal);
-    if (decodedVal !== rawVal || /[?&#]|\/\//.test(decodedVal)) {
+    if (decodedVal !== rawVal || /[?&#=]|\/\/|^\//.test(decodedVal)) {
       if (hasEmbeddedSensitiveUrl(decodedVal, depth + 1)) return true;
     }
   }
@@ -127,6 +127,10 @@ function hasEmbeddedSensitiveUrl(value: string, depth = 0): boolean {
     const queryIdx = beforeHash.indexOf("?");
     if (queryIdx >= 0) {
       if (inspectParameterList(beforeHash.slice(queryIdx + 1), depth)) {
+        return true;
+      }
+    } else if (beforeHash.includes("=")) {
+      if (inspectParameterList(beforeHash, depth)) {
         return true;
       }
     }
@@ -174,9 +178,13 @@ export function redactMcpUrl(url: string): string {
       )
       .join("/");
     const maskedHash = redactMcpUrlParameters(parsed.hash);
-    const fragment = hasEmbeddedSensitiveUrl(decodeUrlPart(maskedHash))
-      ? `#${REDACTED_SECRET}`
-      : maskedHash;
+    const decodedMaskedHash = decodeUrlPart(maskedHash);
+    const fragmentSensitive = maskedHash.includes("=")
+      ? containsCredential(decodedMaskedHash) ||
+        /\/\/[^/?#]*@/.test(decodedMaskedHash)
+      : maskedHash.length > 1 &&
+        hasEmbeddedSensitiveUrl(decodeUrlPart(maskedHash.slice(1)), 0);
+    const fragment = fragmentSensitive ? `#${REDACTED_SECRET}` : maskedHash;
     if (pairs.length === 0) {
       return `${parsed.origin}${path}${fragment}`;
     }
