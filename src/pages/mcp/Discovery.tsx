@@ -16,11 +16,9 @@ import {
   type McpInstallValues,
 } from "./catalog";
 import { InstallDialog } from "./InstallDialog";
-import { mcpInstallDestination } from "../../shared/features/helpers";
 import { currentMcpLaunchPlatform } from "../../shared/features/mcpLaunch";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
 import { FeatureSearch } from "../../shared/ui/FeatureSearch";
-import { InstallTargetDialog } from "../../shared/features/controls/InstallTargetDialog";
 import { Button } from "../../shared/ui/Button";
 import { ConfirmDialog } from "../../shared/ui/Dialog";
 import {
@@ -73,10 +71,6 @@ export function McpDiscovery({
   const [dialogItem, setDialogItem, dialogSession] =
     useDialogState<McpCatalogItem>();
   const [overwrite, setOverwrite] = useState(false);
-  const [pendingTarget, setPendingTarget, targetSession] = useDialogState<{
-    item: McpCatalogItem;
-    overwrite: boolean;
-  }>();
   const [confirmItem, setConfirmItem] = useState<McpCatalogItem | null>(null);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const installedById = useMemo(
@@ -144,12 +138,8 @@ export function McpDiscovery({
     if (!item.installable) return;
     const existing = installedById.get(item.id);
     if (existing && !replaceExisting) return;
-    if (item.fields.length > 0) {
-      setOverwrite(replaceExisting);
-      setDialogItem(item);
-      return;
-    }
-    setPendingTarget({ item, overwrite: replaceExisting });
+    setOverwrite(replaceExisting);
+    setDialogItem(item);
   };
 
   return (
@@ -293,6 +283,7 @@ export function McpDiscovery({
             item={dialogItem}
             busy={busy || installingId === dialogItem.id}
             overwrite={overwrite}
+            existingServer={installedById.get(dialogItem.id)}
             defaultTarget={defaultTarget}
             onClose={closeDialog}
             onInstall={(values, apps, event) =>
@@ -301,40 +292,11 @@ export function McpDiscovery({
           />
         )}
       </AnimatePresence>
-      <AnimatePresence>
-        {pendingTarget && (
-          <InstallTargetDialog
-            key={targetSession}
-            originRef={originRef}
-            title={
-              pendingTarget.overwrite
-                ? `重新配置 ${pendingTarget.item.name}`
-                : `安装 ${pendingTarget.item.name}`
-            }
-            busy={busy || installingId === pendingTarget.item.id}
-            defaultTarget={defaultTarget}
-            confirmVerb={pendingTarget.overwrite ? "确认覆盖安装" : "确认安装"}
-            pathForTarget={(target) => mcpInstallDestination(target, platform)}
-            onCancel={() => setPendingTarget(null)}
-            onConfirm={(target, event) => {
-              const { item } = pendingTarget;
-              if (target === "workbuddy")
-                captureDialogOrigin(
-                  originRef,
-                  event.currentTarget,
-                  catalogReturnRef.current,
-                );
-              setPendingTarget(null);
-              void installBuilt(item.build({}, [target], platform), target);
-            }}
-          />
-        )}
-      </AnimatePresence>
       <ConfirmDialog
         originRef={originRef}
         open={confirmItem !== null}
         title={`重新配置 ${confirmItem?.name ?? "MCP"}`}
-        description="将覆盖现有配置。已填写的密钥以外的手动修改不会保留。"
+        description="将用精选配方替换现有配置。下一步可选择安装目标，并在写入前查看受影响的配置文件。"
         pending={busy}
         onCancel={() => setConfirmItem(null)}
         onConfirm={(event) => {

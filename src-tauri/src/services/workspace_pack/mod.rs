@@ -8,16 +8,18 @@
 pub mod crypto;
 #[cfg(test)]
 mod e2e_tests;
+pub(crate) mod mcp_secret_scan;
 pub mod projection;
 pub mod schema;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -37,7 +39,7 @@ use self::{
     },
 };
 use crate::{
-    app_config::{AppType, SkillTargetId},
+    app_config::{AppType, McpApps},
     config::{atomic_write, get_app_config_dir},
     services::{
         mcp::McpService,
@@ -267,8 +269,11 @@ fn build_pack_payload(state: &AppState, options: &WorkspacePackExportOptions) ->
     if options.include_mcp {
         let (servers, w) = collect_mcp_projections(state);
         warnings.extend(w);
+        let stripped_maps = payload
+            .stripped_mcp_maps
+            .get_or_insert_with(Default::default);
         let (sanitized_servers, mcp_secrets, split_warnings) =
-            split_mcp_secrets(servers, options.include_api_keys);
+            split_mcp_secrets(servers, options.include_api_keys, stripped_maps);
         payload.mcp_servers = sanitized_servers;
         secrets.mcp_secrets = mcp_secrets;
         warnings.extend(split_warnings);
@@ -371,7 +376,8 @@ pub fn preview_workspace_pack_export(
 
     let models_bytes = json_len(&built.payload.models);
     let templates_bytes = json_len(&built.payload.custom_templates);
-    let mcp_bytes = json_len(&built.payload.mcp_servers);
+    let mcp_bytes = json_len(&built.payload.mcp_servers)
+        + built.payload.stripped_mcp_maps.as_ref().map_or(0, json_len);
     let prompts_bytes = json_len(&built.payload.prompts);
     let skills_bytes = json_len(&built.payload.skills);
     let sessions_bytes = json_len(&built.payload.sessions);
@@ -410,23 +416,27 @@ fn read_pack_file_bounded(raw_path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Atomic file write for skill files without leaving `.fyagent.undo.json` or
-/// `.fyagent.backup` sidecar files inside skill directories.
-fn write_skill_file_clean(dest: &Path, data: &[u8]) -> Result<(), String> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| "技能目标路径缺少父目录".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("创建技能目录失败: {e}"))?;
-    let tmp_name = format!(
-        ".{}.fyagent-tmp-{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("skill"),
-        Uuid::new_v4().simple()
-    );
-    let tmp_path = parent.join(tmp_name);
-    fs::write(&tmp_path, data).map_err(|e| format!("写入技能临时文件失败: {e}"))?;
-    if let Err(err) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("替换技能文件失败: {err}"));
+/// Only writes inside a newly allocated private staging tree.
+fn stage_skill_files(root: &Path, files: &[schema::ProjectedSkillFile]) -> anyhow::Result<()> {
+    use anyhow::{bail, Context};
+    for file in files {
+        let relative =
+            sanitize_relative_skill_path(&file.relative_path).map_err(anyhow::Error::msg)?;
+        if relative.split('/').any(|part| part.ends_with([' ', '.'])) {
+            bail!("技能路径包含跨平台不安全的末尾空格或点");
+        }
+        let path = root.join(&relative);
+        let parent = path.parent().expect("relative path has a staging root");
+        fs::create_dir_all(parent).with_context(|| format!("创建暂存目录失败：{relative}"))?;
+        // Exclusive creation also rejects paths that alias another pack entry
+        // on the destination filesystem (including case-insensitive volumes).
+        let mut output =
+            fs::File::create_new(&path).with_context(|| format!("创建暂存文件失败：{relative}"))?;
+        output.write_all(file.content.as_bytes())?;
+        output.sync_all()?;
+        if fs::read(&path)? != file.content.as_bytes() {
+            bail!("暂存文件校验失败：{relative}");
+        }
     }
     Ok(())
 }
@@ -534,7 +544,7 @@ pub fn inspect_workspace_pack(
     }
 
     if secrets_locked {
-        warnings.push("该迁移包包含加密的 API Key 与 MCP 凭证，输入口令后可一并导入；不输口令则自动转为自定义网关模板。".to_string());
+        warnings.push("输入口令可还原加密凭据。跳过口令时，缺少 API Key 的模型将保存为模板，含脱敏参数或 URL 的 MCP 将跳过导入。".to_string());
     }
 
     let model_targets = decoded.payload.models.iter().map(|m| m.target).collect();
@@ -652,34 +662,64 @@ fn write_imported_sessions_archive(
     Ok((archive_dir, native_pkg_path, truncation_warning))
 }
 
-const ALL_SKILL_SYNC_TARGETS: [SkillTargetId; 9] = [
-    SkillTargetId::Claude,
-    SkillTargetId::Codex,
-    SkillTargetId::Gemini,
-    SkillTargetId::GrokBuild,
-    SkillTargetId::OpenCode,
-    SkillTargetId::Hermes,
-    SkillTargetId::QoderWork,
-    SkillTargetId::TraeWork,
-    SkillTargetId::WorkBuddy,
-];
+fn has_mcp_redaction_marker(value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            text.contains(projection::MCP_REDACTION_MARKER) || text.contains("REDACTED")
+        }
+        Value::Array(items) => items.iter().any(has_mcp_redaction_marker),
+        Value::Object(map) => map.values().any(has_mcp_redaction_marker),
+        _ => false,
+    }
+}
 
-fn ensure_mcp_target_dirs_for_fresh_pc(servers: &[crate::app_config::McpServer]) {
-    let any_claude = servers.iter().any(|s| s.apps.claude);
-    let any_codex = servers.iter().any(|s| s.apps.codex);
-    let any_opencode = servers.iter().any(|s| s.apps.opencode);
-    let any_gemini = servers.iter().any(|s| s.apps.gemini);
+fn mcp_maps_restored(required: &[String], entry: Option<&McpSecretEntry>) -> bool {
+    required
+        .iter()
+        .all(|field| entry.is_some_and(|entry| entry.map_fields().any(|name| name == field)))
+}
 
-    if any_claude {
+/// Refuse a redacted field unless this specific field can be restored. A v1
+/// envelope may contain only env/headers, even for a server with the same ID.
+fn restore_mcp_fields(spec: &mut Value, secrets: Option<&mut McpSecretEntry>) -> bool {
+    let can_restore_args = secrets.as_ref().is_some_and(|entry| entry.args.is_some());
+    let can_restore_url = secrets.as_ref().is_some_and(|entry| entry.url.is_some());
+    if (!can_restore_args && spec.get("args").is_some_and(has_mcp_redaction_marker))
+        || (!can_restore_url && spec.get("url").is_some_and(has_mcp_redaction_marker))
+    {
+        return false;
+    }
+    if let (Some(obj), Some(entry)) = (spec.as_object_mut(), secrets) {
+        for (field, map) in [
+            ("env", &mut entry.env),
+            ("headers", &mut entry.headers),
+            ("http_headers", &mut entry.http_headers),
+        ] {
+            if !map.is_empty() {
+                obj.insert(field.into(), Value::Object(std::mem::take(map)));
+            }
+        }
+        if let Some(args) = entry.args.take() {
+            obj.insert("args".into(), Value::from(args));
+        }
+        if let Some(url) = entry.url.take() {
+            obj.insert("url".into(), Value::String(url));
+        }
+    }
+    true
+}
+
+fn ensure_mcp_target_dirs_for_fresh_pc(apps: &McpApps) {
+    if apps.claude {
         let _ = fs::create_dir_all(crate::config::get_claude_config_dir());
     }
-    if any_codex {
+    if apps.codex {
         let _ = fs::create_dir_all(crate::codex_config::get_codex_config_dir());
     }
-    if any_opencode {
+    if apps.opencode {
         let _ = fs::create_dir_all(crate::opencode_config::get_opencode_dir());
     }
-    if any_gemini {
+    if apps.gemini {
         let _ = fs::create_dir_all(crate::gemini_config::get_gemini_dir());
     }
 }
@@ -698,6 +738,7 @@ pub fn apply_workspace_pack_import(
     let mut warnings = Vec::new();
     let mut secret_map: HashMap<BatchSetupTargetId, Zeroizing<String>> = HashMap::new();
     let mut mcp_secret_map: HashMap<String, McpSecretEntry> = HashMap::new();
+    let mut secrets_decrypted = false;
     if let Some(envelope) = decoded.secrets.as_ref() {
         if let Some(pass) = request.passphrase.as_deref().filter(|s| !s.is_empty()) {
             let plain = decrypt_secrets_json(envelope, pass, &decoded.manifest.payload_sha256)?;
@@ -706,17 +747,15 @@ pub fn apply_workspace_pack_import(
             for entry in &parsed.models {
                 secret_map.insert(entry.target, Zeroizing::new(entry.api_key.clone()));
             }
-            for entry in &parsed.mcp_secrets {
-                mcp_secret_map.insert(entry.server_id.clone(), entry.clone());
+            for entry in parsed.mcp_secrets {
+                mcp_secret_map.insert(entry.server_id.clone(), entry);
             }
+            secrets_decrypted = true;
         } else if (request.import_models
             && decoded.payload.models.iter().any(|m| m.has_secret_in_pack))
             || request.import_mcp
         {
-            warnings.push(
-                "未提供解密口令：模型端点已自动保存为“我的模板”（补充 API Key 即可一键应用），MCP 的 env/headers 敏感字段未解密还原。"
-                    .to_string(),
-            );
+            warnings.push("未提供解密口令，包内的加密凭据将跳过导入。".to_string());
         }
     }
 
@@ -848,34 +887,38 @@ pub fn apply_workspace_pack_import(
 
     let mut mcp_imported = 0usize;
     if request.import_mcp {
-        ensure_mcp_target_dirs_for_fresh_pc(&decoded.payload.mcp_servers);
-        for server in &decoded.payload.mcp_servers {
-            let mut hydrated = server.clone();
-            if let Some(sec) = mcp_secret_map.get(&hydrated.id) {
-                if let Some(obj) = hydrated.server.as_object_mut() {
-                    if !sec.env.is_empty() {
-                        obj.insert(
-                            "env".to_string(),
-                            serde_json::Value::Object(sec.env.clone()),
-                        );
-                    }
-                    if !sec.headers.is_empty() {
-                        obj.insert(
-                            "headers".to_string(),
-                            serde_json::Value::Object(sec.headers.clone()),
-                        );
-                    }
-                    if !sec.http_headers.is_empty() {
-                        obj.insert(
-                            "http_headers".to_string(),
-                            serde_json::Value::Object(sec.http_headers.clone()),
-                        );
-                    }
-                }
+        // Legacy packs omit the index. Only an unlocked envelope tells us
+        // which servers originally carried secret maps.
+        let legacy_maps_unknown = decoded.payload.stripped_mcp_maps.is_none() && !secrets_decrypted;
+        for mut server in decoded.payload.mcp_servers {
+            let entry = mcp_secret_map.get_mut(&server.id);
+            let required_maps = decoded
+                .payload
+                .stripped_mcp_maps
+                .as_ref()
+                .and_then(|index| index.get(&server.id))
+                .map_or(&[][..], Vec::as_slice);
+            let maps_restored = mcp_maps_restored(required_maps, entry.as_deref());
+            if !restore_mcp_fields(&mut server.server, entry) {
+                warnings.push(format!(
+                    "已跳过 MCP「{}」（{}）：启动参数或 URL 含脱敏占位符，请补填凭据或使用口令导入完整配置。",
+                    server.name, server.id
+                ));
+                continue;
             }
-            match McpService::upsert_server(state, hydrated) {
-                Ok(()) => mcp_imported += 1,
-                Err(err) => warnings.push(format!("MCP「{}」导入失败：{err}", server.name)),
+            ensure_mcp_target_dirs_for_fresh_pc(&server.apps);
+            let name = server.name.clone();
+            let id = server.id.clone();
+            match McpService::upsert_server_if(state, server, !maps_restored || legacy_maps_unknown, |previous| {
+                maps_restored
+                    && !(legacy_maps_unknown
+                        && mcp_secret_scan::scan(&previous.server).contains_secret())
+            }) {
+                Ok(true) => mcp_imported += 1,
+                Ok(false) => warnings.push(format!(
+                    "已保留本机同 ID 的 MCP「{name}」（{id}）：无法确认此配置的凭据已完整还原。请使用含完整凭据的迁移包和口令重新导入。"
+                )),
+                Err(err) => warnings.push(format!("MCP「{name}」导入失败：{err}")),
             }
         }
     }
@@ -897,76 +940,36 @@ pub fn apply_workspace_pack_import(
 
     let mut skills_imported = 0usize;
     if request.import_skills {
-        if let Ok(ssot_dir) = SkillService::get_ssot_dir() {
-            let mut used_dirs: HashSet<String> = HashSet::new();
-            let mut targets_to_sync: Vec<SkillTargetId> = Vec::new();
-            for skill in &decoded.payload.skills {
-                if skill.files.is_empty() {
-                    warnings.push(format!(
-                        "跳过空文件 Skill「{}」，避免生成无效幽灵条目。",
-                        skill.metadata.name
-                    ));
-                    continue;
-                }
-                let base_dir = sanitize_single_segment(&skill.metadata.directory, "imported-skill");
-                let mut dir_name = base_dir.clone();
-                let mut suffix = 2usize;
-                while !used_dirs.insert(dir_name.clone()) {
-                    dir_name = format!("{base_dir}-{suffix}");
-                    suffix += 1;
-                }
-                let target_dir = ssot_dir.join(&dir_name);
-                if target_dir.exists() {
-                    let _ = fs::remove_dir_all(&target_dir);
-                }
-                let mut write_ok = true;
-                for file in &skill.files {
-                    match sanitize_relative_skill_path(&file.relative_path) {
-                        Ok(clean_rel) => {
-                            let dest = target_dir.join(clean_rel);
-                            if let Err(err) = write_skill_file_clean(&dest, file.content.as_bytes())
-                            {
-                                warnings.push(format!(
-                                    "写入 Skill「{}」文件失败：{err}",
-                                    skill.metadata.name
-                                ));
-                                write_ok = false;
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            warnings.push(format!(
-                                "跳过 Skill「{}」中的非法路径：{err}",
-                                skill.metadata.name
-                            ));
-                            write_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if write_ok {
-                    let mut meta = skill.metadata.clone();
-                    meta.directory = dir_name;
-                    if let Err(err) = state.db.save_skill(&meta) {
-                        warnings.push(format!("注册 Skill「{}」失败：{err}", meta.name));
-                    } else {
-                        skills_imported += 1;
-                        for target in ALL_SKILL_SYNC_TARGETS {
-                            if meta.apps.is_enabled_for_target(&target)
-                                && !targets_to_sync.contains(&target)
-                            {
-                                targets_to_sync.push(target);
-                            }
-                        }
-                    }
-                }
+        let mut used_dirs = HashSet::new();
+        for skill in &decoded.payload.skills {
+            if skill.files.is_empty() {
+                warnings.push(format!(
+                    "跳过空文件 Skill「{}」，避免生成无效幽灵条目。",
+                    skill.metadata.name
+                ));
+                continue;
             }
-            for target in targets_to_sync {
-                if let Err(err) = SkillService::sync_to_target(&state.db, &target) {
-                    warnings.push(format!(
-                        "同步 Skills 到 {} 目录失败：{err}",
-                        target.as_str()
-                    ));
+            let mut meta = skill.metadata.clone();
+            let base_dir = sanitize_single_segment(&meta.directory, "imported-skill");
+            meta.directory.clone_from(&base_dir);
+            let mut suffix = 2usize;
+            while !used_dirs.insert(meta.directory.to_ascii_lowercase()) {
+                meta.directory = format!("{base_dir}-{suffix}");
+                suffix += 1;
+            }
+            match SkillService::import_pack_skill(
+                &state.db,
+                meta,
+                skill.omitted_large_files,
+                skill.completeness_verified,
+                |stage| stage_skill_files(stage, &skill.files),
+            ) {
+                Ok(sync_warnings) => {
+                    skills_imported += 1;
+                    warnings.extend(sync_warnings);
+                }
+                Err(err) => {
+                    warnings.push(format!("跳过 Skill「{}」：{err:#}", skill.metadata.name))
                 }
             }
         }
@@ -1004,6 +1007,29 @@ pub fn apply_workspace_pack_import(
 mod tests {
     use super::*;
     use crate::services::workspace_pack::schema::{ProjectedDialogueTurn, ProjectedSessionEntry};
+
+    #[test]
+    fn a_partial_secret_entry_cannot_restore_other_redacted_fields() {
+        let mut entry: McpSecretEntry = serde_json::from_value(serde_json::json!({
+            "serverId": "fixture", "args": ["--token", "fixture"], "env": {"A": "B"}
+        }))
+        .unwrap();
+        assert!(mcp_maps_restored(&["env".into()], Some(&entry)));
+        assert!(!mcp_maps_restored(
+            &["env".into(), "headers".into()],
+            Some(&entry)
+        ));
+        assert!(!mcp_maps_restored(&["http_headers".into()], None));
+        let mut spec =
+            serde_json::json!({"args": ["••••••"], "url": "https://host/?token=[REDACTED]"});
+        let original = spec.clone();
+        assert!(!restore_mcp_fields(&mut spec, Some(&mut entry)));
+        assert_eq!(spec, original);
+        assert!(entry.args.is_some());
+
+        let mut malformed = serde_json::json!({"command": "fixture", "args": "[REDACTED]"});
+        assert!(!restore_mcp_fields(&mut malformed, None));
+    }
 
     #[test]
     fn container_roundtrips_with_zstd_sha256_and_encrypted_secrets() {

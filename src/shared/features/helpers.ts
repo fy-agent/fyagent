@@ -1,4 +1,5 @@
 import { currentMcpLaunchPlatform, type McpLaunchPlatform } from "./mcpLaunch";
+import type { McpImportSourceId } from "./mcp";
 import { mcpUrlSearchToken, redactMcpArgs } from "./mcpSecurity";
 import {
   SKILLHUB_MARKET_OWNER,
@@ -115,10 +116,16 @@ export function skillInstallDestination(
 }
 
 export function mcpInstallDestination(
-  target: SkillTargetId,
+  target: McpImportSourceId,
   platform: McpLaunchPlatform = currentMcpLaunchPlatform(),
 ): string {
   switch (target) {
+    case "gemini":
+      return "~/.gemini/settings.json";
+    case "hermes":
+      return platform === "windows"
+        ? "%LOCALAPPDATA%\\hermes\\config.yaml"
+        : "~/.hermes/config.yaml";
     case "qoderwork":
       return "~/.qoderworkcn/mcp.json";
     case "trae-work":

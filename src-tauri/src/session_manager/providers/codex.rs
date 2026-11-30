@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -243,9 +243,48 @@ const INJECTED_USER_PREFIXES: [&str; 4] = [
     "<turn_aborted>",
 ];
 
+// A history archive may be opened directly from the session list. Bound both
+// the decoder's window and total output, including concatenated zstd frames.
+const MAX_ROLLOUT_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(in crate::session_manager) fn is_compressed_rollout(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+        && path
+            .with_extension("")
+            .extension()
+            .is_some_and(|ext| ext == "jsonl")
+}
+
+pub(in crate::session_manager) fn read_compressed_rollout(path: &Path) -> io::Result<Vec<u8>> {
+    decode_rollout(File::open(path)?, MAX_ROLLOUT_BYTES)
+}
+
+fn decode_rollout(input: impl Read, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut decoder = zstd::Decoder::new(input)?;
+    decoder.window_log_max(26)?; // 64 MiB
+    let mut bytes = Vec::new();
+    decoder.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Codex rollout exceeds decompression limit",
+        ));
+    }
+    Ok(bytes)
+}
+
 pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
+    if is_compressed_rollout(path) {
+        let bytes = read_compressed_rollout(path)
+            .map_err(|e| format!("Failed to decompress session file: {e}"))?;
+        return parse_messages(io::Cursor::new(bytes));
+    }
     let file = File::open(path).map_err(|e| format!("Failed to open session file: {e}"))?;
-    let mut lines = LineSpans::new(BufReader::with_capacity(1 << 20, file));
+    parse_messages(BufReader::with_capacity(1 << 20, file))
+}
+
+fn parse_messages(reader: impl BufRead) -> Result<Vec<SessionMessage>, String> {
+    let mut lines = LineSpans::new(reader);
     let mut parser = RolloutParser::default();
     while let Some(line) = lines
         .next_line()
@@ -1866,6 +1905,9 @@ fn is_image_wrapper(text: &str) -> bool {
 }
 
 pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
+    if is_compressed_rollout(path) {
+        return Err("Compressed Codex history is read-only".into());
+    }
     let meta = parse_session(path)
         .ok_or_else(|| format!("Failed to parse Codex session metadata: {}", path.display()))?;
 
@@ -1893,15 +1935,29 @@ fn parse_session(path: &Path) -> Option<SessionMeta> {
 /// 列表扫描用：读不了返回 `Err`，不进解析缓存、下轮重试；读到了但不是会话返回 `Ok(None)`。
 /// 线程标题由调用方在拿到结果后覆盖，这里不带。
 fn scan_session_file(path: &Path) -> std::io::Result<Option<SessionMeta>> {
-    let (head, tail) = read_head_tail_lines(path, 10, 30)?;
+    let (head, tail) = rollout_head_tail(path)?;
     Ok(parse_session_lines(path, head, tail, &HashMap::new()))
+}
+
+fn rollout_head_tail(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
+    if is_compressed_rollout(path) {
+        let bytes = read_compressed_rollout(path)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let head = text.lines().take(10).map(str::to_owned).collect();
+        let mut tail: Vec<_> = text.lines().rev().take(30).map(str::to_owned).collect();
+        tail.reverse();
+        Ok((head, tail))
+    } else {
+        read_head_tail_lines(path, 10, 30)
+    }
 }
 
 fn parse_session_with_titles(
     path: &Path,
     thread_titles: &HashMap<String, String>,
 ) -> Option<SessionMeta> {
-    let (head, tail) = read_head_tail_lines(path, 10, 30).ok()?;
+    let (head, tail) = rollout_head_tail(path).ok()?;
     parse_session_lines(path, head, tail, thread_titles)
 }
 
@@ -2024,8 +2080,11 @@ fn parse_session_lines(
         created_at,
         last_active_at,
         source_path: Some(path.to_string_lossy().to_string()),
-        resume_command: session_resume_argument(&session_id)
-            .map(|argument| format!("codex resume {argument}")),
+        resume_command: if is_compressed_rollout(path) {
+            None
+        } else {
+            session_resume_argument(&session_id).map(|argument| format!("codex resume {argument}"))
+        },
     })
 }
 
@@ -2143,7 +2202,9 @@ fn collect_jsonl_files(root: &Path, files: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect_jsonl_files(&path, files);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+        } else if path.extension().is_some_and(|ext| ext == "jsonl")
+            || (is_compressed_rollout(&path) && !path.with_extension("").is_file())
+        {
             files.push(path);
         }
     }
@@ -2193,6 +2254,96 @@ mod tests {
 
         assert!(ids.contains(&"active-id".to_string()));
         assert!(ids.contains(&"archived-id".to_string()));
+    }
+
+    #[test]
+    fn compressed_rollout_is_browsable_but_read_only() {
+        use crate::session_manager::content::{
+            resolve_content_ref, SourceLocation, ValidatedSource,
+        };
+        use crate::session_manager::migrate::{capability, extract};
+
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("fixture.jsonl.zst");
+        let context = "synthetic context ".repeat(650);
+        let context_line = serde_json::json!({
+            "type": "response_item", "payload": {
+                "type": "message", "role": "developer", "content": context
+            }
+        });
+        let plain = format!(
+            "{}\n{context_line}\n{}\n{}\n",
+            r#"{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"archive-id","cwd":"/example","cli_version":"0.155.0"}}"#,
+            r#"{"timestamp":"2026-01-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":"测试问题"}}"#,
+            r#"{"timestamp":"2026-01-01T00:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":"测试回复"}}"#,
+        );
+        let archive = zstd::encode_all(plain.as_bytes(), 1).unwrap();
+        std::fs::write(&path, &archive).unwrap();
+        let roots = [temp.path().to_owned()];
+        let scan = || scan_sessions_in_roots_with_titles(&roots, &HashMap::new());
+        let sessions = scan();
+        assert_eq!(sessions.len(), 1);
+        let meta = &sessions[0];
+        assert_eq!(meta.source_path.as_deref(), path.to_str());
+        assert_eq!(meta.session_id, "archive-id");
+        assert_eq!(meta.title.as_deref(), Some("测试问题"));
+        assert_eq!(meta.summary.as_deref(), Some("测试回复"));
+        assert_eq!(meta.created_at, Some(1_767_225_600_000));
+        assert_eq!(meta.last_active_at, Some(1_767_225_602_000));
+        assert_eq!(meta.resume_command, None);
+
+        let messages = load_messages(&path).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].content, "测试问题");
+        assert_eq!(messages[2].content, "测试回复");
+        assert_eq!(messages[2].ts, meta.last_active_at);
+        let SessionBlock::Text {
+            full: Some(reference),
+            ..
+        } = &messages[0].blocks[0]
+        else {
+            panic!("expected lazy context reference")
+        };
+        let source = ValidatedSource {
+            provider_id: "codex".into(),
+            raw: path.to_string_lossy().into_owned(),
+            location: SourceLocation::Path {
+                path: path.clone(),
+                root: roots[0].clone(),
+            },
+        };
+        assert_eq!(resolve_content_ref(&source, reference).unwrap(), context);
+
+        assert_eq!(
+            extract::extract_session("codex", path.to_str().unwrap(), None)
+                .unwrap_err()
+                .code(),
+            "sourceUnreadable"
+        );
+        assert!(!capability::build_probe("codex", Some("0.155.0".into())).write_supported);
+        assert!(delete_session(temp.path(), &path, "archive-id").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), archive);
+
+        let plain_path = path.with_extension("");
+        write_codex_session(&plain_path, "archive-id", "Plain copy");
+        let sessions = scan();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].source_path.as_deref(), plain_path.to_str());
+        assert_eq!(sessions[0].title.as_deref(), Some("Plain copy"));
+        assert!(sessions[0].resume_command.is_some());
+    }
+
+    #[test]
+    fn compressed_rollout_rejects_corruption_and_bounds_all_frames_together() {
+        let mut archive = zstd::encode_all("first".as_bytes(), 1).unwrap();
+        archive.extend(zstd::encode_all("second".as_bytes(), 1).unwrap());
+        assert_eq!(
+            decode_rollout(archive.as_slice(), 11).unwrap(),
+            b"firstsecond"
+        );
+        assert!(decode_rollout(archive.as_slice(), 10).is_err());
+        archive.pop();
+        assert!(decode_rollout(archive.as_slice(), 11).is_err());
     }
 
     #[test]

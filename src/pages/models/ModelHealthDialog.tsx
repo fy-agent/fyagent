@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   BATCH_CONFIGURABLE_TARGETS,
@@ -35,9 +35,34 @@ const PROBE_CONCURRENCY = 3;
 type DialogView = "overview" | "clone" | "rotate";
 
 interface ProbeEntry {
+  scopeKey: string;
   status: "running" | "done" | "error";
   result?: SavedModelProbeResult;
   error?: string;
+}
+
+function snapshotProbeKey(
+  snapshot: TargetModelSnapshot,
+  overviewRevision: number,
+): string {
+  return [
+    snapshot.target,
+    snapshot.providerId ?? "",
+    snapshot.modelId ?? "",
+    snapshot.baseUrl ?? "",
+    snapshot.credentialSource,
+    String(overviewRevision),
+  ].join("::");
+}
+
+function formatVerifiedTime(ms: number | null | undefined): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return null;
+  return new Intl.DateTimeFormat("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(new Date(ms));
 }
 
 function credentialBadge(snapshot: TargetModelSnapshot): {
@@ -50,7 +75,7 @@ function credentialBadge(snapshot: TargetModelSnapshot): {
   if (snapshot.credentialSource === "env_or_command")
     return { label: "环境变量 / 命令", tone: "neutral" };
   if (snapshot.credentialSource === "api_key")
-    return { label: "已配置", tone: "accent" };
+    return { label: "配置已写", tone: "accent" };
   return { label: "无密钥", tone: "warning" };
 }
 
@@ -67,11 +92,13 @@ function formatProbeSummary(entry: ProbeEntry | undefined): {
   }
   const result = entry.result;
   if (!result) return null;
-  if (result.ok) {
+  if (result.ok && result.verificationStage === "endpoint_verified") {
     return {
       tone: "accent",
       text:
-        result.latencyMs !== null ? `可用 · ${result.latencyMs} ms` : "可用",
+        result.latencyMs !== null
+          ? `端点有效响应 · ${result.latencyMs} ms`
+          : "端点有效响应",
     };
   }
   const shortLabel =
@@ -117,6 +144,9 @@ export function ModelHealthDialog({
   >({});
   const [probingAll, setProbingAll] = useState(false);
   const probeGenRef = useRef(0);
+  const latestScopeKeysRef = useRef<
+    Partial<Record<BatchSetupTargetId, string>>
+  >({});
 
   // Clone state
   const [cloneSource, setCloneSource] = useState<BatchSetupTargetId | null>(
@@ -140,10 +170,24 @@ export function ModelHealthDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const overviewRevision = overviewQuery.dataUpdatedAt;
   const targets = useMemo(
     () => overviewQuery.data?.targets ?? [],
     [overviewQuery.data?.targets],
   );
+  const currentScopeKeys = useMemo(
+    () =>
+      Object.fromEntries(
+        targets.map((item) => [
+          item.target,
+          snapshotProbeKey(item, overviewRevision),
+        ]),
+      ) as Partial<Record<BatchSetupTargetId, string>>,
+    [targets, overviewRevision],
+  );
+  useEffect(() => {
+    latestScopeKeysRef.current = currentScopeKeys;
+  }, [currentScopeKeys]);
   const probeableTargets = useMemo(
     () => targets.filter((item) => item.canProbe && Boolean(item.modelId)),
     [targets],
@@ -165,6 +209,7 @@ export function ModelHealthDialog({
 
   const invalidateModelQueries = async () => {
     probeGenRef.current += 1;
+    setProbeMap({});
     await Promise.all([
       queryClient.invalidateQueries({
         queryKey: featureKeys.modelHealthOverview,
@@ -197,9 +242,10 @@ export function ModelHealthDialog({
     gen = probeGenRef.current,
   ) => {
     if (!snapshot.canProbe || !snapshot.modelId) return;
+    const scopeKey = snapshotProbeKey(snapshot, overviewRevision);
     setProbeMap((prev) => ({
       ...prev,
-      [snapshot.target]: { status: "running" },
+      [snapshot.target]: { scopeKey, status: "running" },
     }));
     try {
       const result = await ports.providers.probeSavedModel({
@@ -207,16 +253,27 @@ export function ModelHealthDialog({
         providerId: snapshot.providerId,
         modelId: snapshot.modelId,
       });
-      if (probeGenRef.current !== gen) return;
+      if (
+        probeGenRef.current !== gen ||
+        latestScopeKeysRef.current[snapshot.target] !== scopeKey
+      ) {
+        return;
+      }
       setProbeMap((prev) => ({
         ...prev,
-        [snapshot.target]: { status: "done", result },
+        [snapshot.target]: { scopeKey, status: "done", result },
       }));
     } catch (err) {
-      if (probeGenRef.current !== gen) return;
+      if (
+        probeGenRef.current !== gen ||
+        latestScopeKeysRef.current[snapshot.target] !== scopeKey
+      ) {
+        return;
+      }
       setProbeMap((prev) => ({
         ...prev,
         [snapshot.target]: {
+          scopeKey,
           status: "error",
           error: err instanceof Error ? err.message : "测速请求失败",
         },
@@ -473,7 +530,11 @@ export function ModelHealthDialog({
             ) : null}
             <Button
               disabled={overviewQuery.isFetching || probingAll}
-              onClick={() => void overviewQuery.refetch()}
+              onClick={() => {
+                probeGenRef.current += 1;
+                setProbeMap({});
+                void overviewQuery.refetch();
+              }}
             >
               刷新状态
             </Button>
@@ -569,118 +630,151 @@ export function ModelHealthDialog({
               无法读取全端模型状态，请刷新后重试。
             </InlineNotice>
           ) : (
-            <ul
-              className="fy-model-health-list"
-              aria-label="各软件模型状态总览"
-            >
-              {targets.map((snapshot) => {
-                const badge = credentialBadge(snapshot);
-                const probePill = formatProbeSummary(probeMap[snapshot.target]);
-                const rowProbing =
-                  probeMap[snapshot.target]?.status === "running";
-                return (
-                  <li
-                    key={snapshot.target}
-                    className="fy-model-health-row"
-                    data-testid={`health-row-${snapshot.target}`}
-                  >
-                    <div className="fy-model-health-main">
-                      <div className="fy-model-health-title">
-                        <strong>{TARGET_LABEL_MAP[snapshot.target]}</strong>
-                        <Badge tone={badge.tone}>{badge.label}</Badge>
-                        {probePill ? (
-                          <Badge tone={probePill.tone}>{probePill.text}</Badge>
+            <>
+              <p className="fy-model-health-meta">
+                三阶段状态：配置已写 → 端点有效响应（已校验 JSON 响应体）→
+                目标工具内验证。测速通过仅代表接口可用，不等同于目标工具已完成实机验证。
+              </p>
+              <ul
+                className="fy-model-health-list"
+                aria-label="各软件模型状态总览"
+              >
+                {targets.map((snapshot) => {
+                  const badge = credentialBadge(snapshot);
+                  const rowScopeKey = snapshotProbeKey(
+                    snapshot,
+                    overviewRevision,
+                  );
+                  const rawEntry = probeMap[snapshot.target];
+                  const activeEntry =
+                    rawEntry?.scopeKey === rowScopeKey ? rawEntry : undefined;
+                  const probePill = formatProbeSummary(activeEntry);
+                  const rowProbing = activeEntry?.status === "running";
+                  const verifiedTime = formatVerifiedTime(
+                    activeEntry?.result?.verifiedAtMs,
+                  );
+                  return (
+                    <li
+                      key={snapshot.target}
+                      className="fy-model-health-row"
+                      data-testid={`health-row-${snapshot.target}`}
+                    >
+                      <div className="fy-model-health-main">
+                        <div className="fy-model-health-title">
+                          <strong>{TARGET_LABEL_MAP[snapshot.target]}</strong>
+                          <Badge tone={badge.tone}>{badge.label}</Badge>
+                          {probePill ? (
+                            <Badge tone={probePill.tone}>
+                              {probePill.text}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <p className="fy-model-health-meta">
+                          {snapshot.configured ? (
+                            <>
+                              {snapshot.modelId ? (
+                                <code>{snapshot.modelId}</code>
+                              ) : (
+                                <span>{snapshot.providerName || "已启用"}</span>
+                              )}
+                              {snapshot.endpointHost ? (
+                                <span> · {snapshot.endpointHost}</span>
+                              ) : null}
+                              {snapshot.modelCount > 1 ? (
+                                <span> · 共 {snapshot.modelCount} 个模型</span>
+                              ) : null}
+                              {snapshot.statusNote ? (
+                                <span> · {snapshot.statusNote}</span>
+                              ) : null}
+                              {activeEntry?.status === "done" &&
+                              activeEntry.result ? (
+                                <>
+                                  {verifiedTime ? (
+                                    <span> · 上次核验 {verifiedTime}</span>
+                                  ) : null}
+                                  {activeEntry.result.ok &&
+                                  activeEntry.result.verificationStage ===
+                                    "endpoint_verified" ? (
+                                    <span> · 尚未在目标工具内验证</span>
+                                  ) : (
+                                    <span> · {activeEntry.result.message}</span>
+                                  )}
+                                </>
+                              ) : null}
+                            </>
+                          ) : (
+                            <span>
+                              {snapshot.statusNote || "尚未配置第三方模型"}
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="fy-model-health-actions">
+                        {snapshot.canProbe && snapshot.modelId ? (
+                          <Button
+                            disabled={rowProbing || probingAll}
+                            onClick={() => void probeSingle(snapshot)}
+                          >
+                            {rowProbing ? "测速中…" : "测速"}
+                          </Button>
+                        ) : null}
+                        {snapshot.canCloneSource ? (
+                          <Button
+                            disabled={probingAll}
+                            onClick={() => openCloneFlow(snapshot)}
+                          >
+                            克隆到其他端
+                          </Button>
+                        ) : null}
+                        {snapshot.canRotateKey ? (
+                          <Button
+                            disabled={probingAll}
+                            onClick={() => openRotateFlow(snapshot)}
+                          >
+                            轮换 Key
+                          </Button>
+                        ) : null}
+                        {snapshot.configured &&
+                        snapshot.baseUrl &&
+                        snapshot.modelId ? (
+                          <Button
+                            disabled={probingAll}
+                            onClick={() => {
+                              const isClaudeSource =
+                                snapshot.target === "claude";
+                              const rawUrl = snapshot.baseUrl!;
+                              const derivedOpenAiUrl = isClaudeSource
+                                ? rawUrl.replace(/\/anthropic\/?$/iu, "/v1")
+                                : rawUrl;
+                              const draft: Partial<SaveCustomGatewayTemplateRequest> =
+                                {
+                                  name:
+                                    snapshot.providerName ||
+                                    snapshot.endpointHost ||
+                                    "自定义网关",
+                                  baseUrl: derivedOpenAiUrl,
+                                  ...(isClaudeSource
+                                    ? { anthropicBaseUrl: rawUrl }
+                                    : {}),
+                                  defaultModelId: snapshot.modelId!,
+                                  codexProtocol:
+                                    snapshot.protocol === "chat"
+                                      ? "chat"
+                                      : "responses",
+                                };
+                              handleClose();
+                              onSaveAsTemplate(draft);
+                            }}
+                          >
+                            存为模板
+                          </Button>
                         ) : null}
                       </div>
-                      <p className="fy-model-health-meta">
-                        {snapshot.configured ? (
-                          <>
-                            {snapshot.modelId ? (
-                              <code>{snapshot.modelId}</code>
-                            ) : (
-                              <span>{snapshot.providerName || "已启用"}</span>
-                            )}
-                            {snapshot.endpointHost ? (
-                              <span> · {snapshot.endpointHost}</span>
-                            ) : null}
-                            {snapshot.modelCount > 1 ? (
-                              <span> · 共 {snapshot.modelCount} 个模型</span>
-                            ) : null}
-                            {snapshot.statusNote ? (
-                              <span> · {snapshot.statusNote}</span>
-                            ) : null}
-                          </>
-                        ) : (
-                          <span>
-                            {snapshot.statusNote || "尚未配置第三方模型"}
-                          </span>
-                        )}
-                      </p>
-                    </div>
-                    <div className="fy-model-health-actions">
-                      {snapshot.canProbe && snapshot.modelId ? (
-                        <Button
-                          disabled={rowProbing || probingAll}
-                          onClick={() => void probeSingle(snapshot)}
-                        >
-                          {rowProbing ? "测速中…" : "测速"}
-                        </Button>
-                      ) : null}
-                      {snapshot.canCloneSource ? (
-                        <Button
-                          disabled={probingAll}
-                          onClick={() => openCloneFlow(snapshot)}
-                        >
-                          克隆到其他端
-                        </Button>
-                      ) : null}
-                      {snapshot.canRotateKey ? (
-                        <Button
-                          disabled={probingAll}
-                          onClick={() => openRotateFlow(snapshot)}
-                        >
-                          轮换 Key
-                        </Button>
-                      ) : null}
-                      {snapshot.configured &&
-                      snapshot.baseUrl &&
-                      snapshot.modelId ? (
-                        <Button
-                          disabled={probingAll}
-                          onClick={() => {
-                            const isClaudeSource = snapshot.target === "claude";
-                            const rawUrl = snapshot.baseUrl!;
-                            const derivedOpenAiUrl = isClaudeSource
-                              ? rawUrl.replace(/\/anthropic\/?$/iu, "/v1")
-                              : rawUrl;
-                            const draft: Partial<SaveCustomGatewayTemplateRequest> =
-                              {
-                                name:
-                                  snapshot.providerName ||
-                                  snapshot.endpointHost ||
-                                  "自定义网关",
-                                baseUrl: derivedOpenAiUrl,
-                                ...(isClaudeSource
-                                  ? { anthropicBaseUrl: rawUrl }
-                                  : {}),
-                                defaultModelId: snapshot.modelId!,
-                                codexProtocol:
-                                  snapshot.protocol === "chat"
-                                    ? "chat"
-                                    : "responses",
-                              };
-                            handleClose();
-                            onSaveAsTemplate(draft);
-                          }}
-                        >
-                          存为模板
-                        </Button>
-                      ) : null}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
           )}
         </div>
       ) : view === "clone" ? (

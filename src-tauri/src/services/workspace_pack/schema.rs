@@ -9,7 +9,7 @@
 //!   [..+4]                       u32 secrets_len (0 if no encrypted secrets)
 //!   [..+secrets_len]             UTF-8 JSON `EncryptedSecretsEnvelope`
 
-use std::io::Read;
+use std::{collections::BTreeMap, io::Read};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -124,6 +124,9 @@ pub struct ProjectedSkillEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ProjectedSkillFile>,
     pub omitted_large_files: usize,
+    // Early v1 exporters did not count every skipped file.
+    #[serde(default)]
+    pub completeness_verified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +177,10 @@ pub struct WorkspacePackPayload {
     pub models: Vec<ProjectedModelConfig>,
     pub custom_templates: Vec<CustomGatewayTemplate>,
     pub mcp_servers: Vec<McpServer>,
+    /// Only field names are public. An empty index means no maps were stripped;
+    /// older v1 packs omitted the index and cannot make that distinction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripped_mcp_maps: Option<BTreeMap<String, Vec<String>>>,
     pub prompts: Vec<ProjectedPromptEntry>,
     pub skills: Vec<ProjectedSkillEntry>,
     pub sessions: Vec<ProjectedSessionEntry>,
@@ -202,10 +209,28 @@ pub struct McpSecretEntry {
     pub headers: serde_json::Map<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub http_headers: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl McpSecretEntry {
+    pub(super) fn map_fields(&self) -> impl Iterator<Item = &'static str> + '_ {
+        [
+            ("env", &self.env),
+            ("headers", &self.headers),
+            ("http_headers", &self.http_headers),
+        ]
+        .into_iter()
+        .filter_map(|(name, map)| (!map.is_empty()).then_some(name))
+    }
 }
 
 impl Drop for McpSecretEntry {
     fn drop(&mut self) {
+        self.args.zeroize();
+        self.url.zeroize();
         for map in [&mut self.env, &mut self.headers, &mut self.http_headers] {
             for value in map.values_mut() {
                 if let serde_json::Value::String(s) = value {

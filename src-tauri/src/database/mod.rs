@@ -46,8 +46,9 @@ use crate::config::get_app_config_dir;
 use crate::error::AppError;
 #[cfg(test)]
 use rusqlite::hooks::Action;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
+use std::path::Path;
 use std::sync::Mutex;
 
 // DAO 方法通过 impl Database 提供，无需额外导出
@@ -73,6 +74,78 @@ macro_rules! lock_conn {
 
 // 导出宏供子模块使用
 pub(crate) use lock_conn;
+
+/// Reserve the leaf before SQLite opens it, so its default creation mode never
+/// applies to a database or historical archive.
+fn create_database_file(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    drop(file);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn restrict_database_file(path: &Path) -> Result<(), AppError> {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| AppError::io(path, e))?;
+    if !metadata.is_file() {
+        return Err(AppError::InvalidInput("Invalid database file".into()));
+    }
+    if metadata.permissions().mode() & 0o7777 != 0o600 {
+        let filename = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| AppError::io(path, e.into()))?;
+        // Closing another descriptor to a live SQLite inode can release this
+        // process's POSIX locks. chmod the leaf without following a swapped link.
+        // SAFETY: filename is NUL-terminated and lives for the entire call.
+        let result = unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                filename.as_ptr(),
+                0o600,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result != 0 {
+            return Err(AppError::io(path, std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+/// Open the prepared leaf without recreating it if it was removed. SQLite's
+/// NOFOLLOW also checks parent components, so resolve legitimate directory
+/// aliases (e.g. macOS /var) without resolving a link at the database itself.
+fn open_existing_database(path: &Path, flags: OpenFlags) -> Result<Connection, AppError> {
+    #[cfg(target_os = "macos")]
+    let path = {
+        let name = path
+            .file_name()
+            .ok_or_else(|| AppError::InvalidInput("Invalid database path".into()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::canonicalize(parent)
+            .map_err(|e| AppError::io(parent, e))?
+            .join(name)
+    };
+    #[cfg(target_os = "macos")]
+    let flags = flags | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    Connection::open_with_flags(path, flags - OpenFlags::SQLITE_OPEN_CREATE)
+        .map_err(|e| AppError::Database(e.to_string()))
+}
 
 /// 数据库连接封装
 ///
@@ -139,13 +212,27 @@ impl Database {
         backend: Box<dyn crate::services::secret::SecretBackend>,
     ) -> Result<Self, AppError> {
         let db_path = get_app_config_dir().join("fyagent.db");
-        let db_exists = db_path.exists();
 
         // 确保父目录存在
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
         }
 
+        #[cfg(target_os = "macos")]
+        let db_exists = match create_database_file(&db_path) {
+            Ok(()) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                restrict_database_file(&db_path)?;
+                true
+            }
+            Err(e) => return Err(AppError::io(&db_path, e)),
+        };
+        #[cfg(windows)]
+        let db_exists = db_path.exists();
+
+        #[cfg(target_os = "macos")]
+        let conn = open_existing_database(&db_path, OpenFlags::default())?;
+        #[cfg(windows)]
         let conn = Connection::open(&db_path).map_err(|e| AppError::Database(e.to_string()))?;
 
         // 启用外键约束
@@ -223,7 +310,9 @@ impl Database {
         if !db_path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open(db_path).map_err(|e| AppError::Database(e.to_string()))?;
+        #[cfg(target_os = "macos")]
+        restrict_database_file(db_path)?;
+        let conn = open_existing_database(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let version = Self::get_user_version(&conn)?;
         Ok((version > SCHEMA_VERSION).then_some(version))
     }

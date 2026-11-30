@@ -25,6 +25,7 @@ mod assignment;
 mod discovery;
 mod marketplace;
 mod migration;
+mod pack_import;
 mod repository;
 mod update;
 
@@ -2635,6 +2636,27 @@ impl SkillService {
             Ok(_) => {}
         }
         Self::require_writable_skill_path(&skill_path)?;
+
+        let source = ssot_dir.join(&directory);
+        let matches_source = || -> Result<bool> {
+            Self::require_writable_skill_path(&source)?;
+            Self::validate_sync_source_dir(&source, &directory)?;
+            let source_tree = Self::scan_vendor_tree(&source)?;
+            Ok(source_tree.has_same_content(&Self::scan_vendor_tree(&skill_path)?))
+        };
+        match matches_source() {
+            Ok(true) => {}
+            Ok(false) => {
+                log::warn!(
+                    "Skill {directory} 在 {app:?} 的内容与 SSOT 不同，保留可能的外部目录或手改副本"
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                log::warn!("无法核验 Skill {directory} 在 {app:?} 的归属，保留目标: {err}");
+                return Err(err);
+            }
+        }
 
         if app.requires_copy() {
             Self::remove_vendor_dest(&crate::config::get_home_dir(), &skill_path)?;
@@ -5964,6 +5986,66 @@ mod tests {
         assert!(!stored.apps.workbuddy);
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn disabling_and_bulk_sync_preserve_external_and_edited_skill_directories() {
+        let temp = tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        for (target, directory) in [
+            (SkillTargetId::Claude, "external"),
+            (SkillTargetId::WorkBuddy, "edited-copy"),
+        ] {
+            let id = format!("local:{directory}");
+            let source = SkillService::get_ssot_dir().unwrap().join(directory);
+            write_skill(&source, "Managed");
+            let dest = SkillService::get_target_skills_dir(&target)
+                .unwrap()
+                .join(directory);
+            let mut skill = poisoned_skill(&id, directory);
+            skill.apps.set_enabled_for_target(&target, true);
+            db.save_skill(&skill).unwrap();
+            if target.requires_copy() {
+                SkillService::sync_to_app_dir(directory, &target).unwrap();
+                // A hidden user file is invisible to the legacy update hash.
+                fs::write(dest.join(".notes"), [0, 255]).unwrap();
+            } else {
+                write_skill(&dest, "User-created");
+            }
+            let original = SkillService::scan_vendor_tree(&dest).unwrap();
+            SkillService::toggle_target(&db, &id, &target, false).unwrap();
+            assert_eq!(original, SkillService::scan_vendor_tree(&dest).unwrap());
+            assert!(!db
+                .get_installed_skill(&id)
+                .unwrap()
+                .unwrap()
+                .apps
+                .is_enabled_for_target(&target));
+            SkillService::sync_to_target(&db, &target).unwrap();
+            assert_eq!(original, SkillService::scan_vendor_tree(&dest).unwrap());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn disabling_observed_only_skill_preserves_original_without_adopting_it() {
+        let temp = tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let target = SkillTargetId::WorkBuddy;
+        let dest = SkillService::get_target_skills_dir(&target)
+            .unwrap()
+            .join("mine");
+        write_skill(&dest, "Mine");
+        let original = SkillService::scan_vendor_tree(&dest).unwrap();
+        assert!(SkillService::toggle_target(&db, "local:mine", &target, false).is_err());
+        assert_eq!(original, SkillService::scan_vendor_tree(&dest).unwrap());
+        assert!(db.get_installed_skill("local:mine").unwrap().is_none());
+        assert!(!SkillService::get_ssot_dir().unwrap().join("mine").exists());
+    }
+
     const V2_SKILL_TARGETS: [SkillTargetId; 7] = [
         SkillTargetId::QoderWork,
         SkillTargetId::TraeWork,
@@ -6315,9 +6397,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn aliased_skill_roots_reject_sync_and_remove_without_deleting_the_source() {
-        let _location = StorageLocationGuard::set(SkillStorageLocation::Unified);
         let temp = tempdir().expect("tempdir");
         let _home = TestHomeGuard::set(temp.path());
+        let _location = StorageLocationGuard::set(SkillStorageLocation::Unified);
         let _config = ClaudeConfigDirGuard::set(&temp.path().join(".agents"));
 
         let source = SkillService::get_ssot_dir()
@@ -6406,9 +6488,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn migrate_storage_rejects_an_aliased_destination_before_moving_skills() {
-        let _location = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
         let temp = tempdir().expect("tempdir");
         let _home = TestHomeGuard::set(temp.path());
+        let _location = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
         let _config = ClaudeConfigDirGuard::set(&temp.path().join(".agents"));
 
         let db = std::sync::Arc::new(Database::memory().expect("memory db"));

@@ -24,7 +24,7 @@ use axum::{
     Router,
 };
 use hyper_util::rt::TokioIo;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{oneshot, RwLock};
 use tokio::task::JoinHandle;
@@ -33,6 +33,79 @@ pub(crate) fn validate_listen_address(address: &str) -> Result<std::net::IpAddr,
     address
         .parse()
         .map_err(|_| ProxyError::ConfigError("代理监听地址必须是有效 IP 地址".to_string()))
+}
+
+/// Host is an HTTP host and optional numeric port, never a URL with userinfo.
+fn allowed_gateway_host(value: &http::HeaderValue, loopback_address: Option<IpAddr>) -> bool {
+    let Ok(authority) = http::uri::Authority::try_from(value.as_bytes()) else {
+        return false;
+    };
+    let host = authority.host();
+    let Some(suffix) = authority.as_str().strip_prefix(host) else {
+        return false;
+    };
+    if host.is_empty()
+        || !(suffix.is_empty()
+            || suffix.strip_prefix(':').is_some_and(|port| {
+                port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+            }))
+    {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let host_ip = match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(literal) => literal.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
+        None => host.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+    };
+    if let Some(ip) = host_ip {
+        let ip = ip.to_canonical();
+        return loopback_address.is_none()
+            || Some(ip) == loopback_address
+            || ip == Ipv4Addr::LOCALHOST
+            || ip == Ipv6Addr::LOCALHOST;
+    }
+    loopback_address.is_none()
+        && host.rsplit_once('.').is_some_and(|(name, zone)| {
+            !name.is_empty()
+                && name.split('.').all(|label| {
+                    !label.is_empty()
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+                && ["localhost", "local", "internal"]
+                    .iter()
+                    .any(|allowed| zone.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn gateway_request_forbidden(
+    headers: &http::HeaderMap,
+    loopback_address: Option<IpAddr>,
+    loopback_peer: bool,
+) -> bool {
+    if headers
+        .get_all(http::header::ORIGIN)
+        .iter()
+        .any(|origin| !origin.as_bytes().is_empty())
+        || headers.get_all("sec-fetch-site").iter().any(|value| {
+            value
+                .as_bytes()
+                .split(|&b| b == b',')
+                .any(|site| site.trim_ascii().eq_ignore_ascii_case(b"cross-site"))
+        })
+    {
+        return true;
+    }
+    if loopback_address.is_some() || loopback_peer {
+        let mut hosts = headers.get_all(http::header::HOST).iter();
+        if let Some(host) = hosts.next() {
+            return hosts.next().is_some() || !allowed_gateway_host(host, loopback_address);
+        }
+    }
+    false
 }
 
 async fn authenticate_lan_request(
@@ -44,10 +117,13 @@ async fn authenticate_lan_request(
     use sha2::{Digest, Sha256};
     use subtle::ConstantTimeEq;
 
-    let loopback = request.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().is_some_and(|peer| {
-        peer.0.ip().is_loopback()
-            || matches!(peer.0.ip(), std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback()))
-    });
+    let loopback = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().to_canonical().is_loopback());
+    if gateway_request_forbidden(request.headers(), state.loopback_address, loopback) {
+        return http::StatusCode::FORBIDDEN.into_response();
+    }
     let path = request.uri().path();
     let workbuddy_route = path == "/workbuddy" || path.starts_with("/workbuddy/");
     let access_key = state.access_key.read().await.clone();
@@ -122,6 +198,7 @@ async fn authenticate_lan_request(
 #[derive(Clone)]
 pub struct ProxyState {
     pub db: Arc<Database>,
+    loopback_address: Option<IpAddr>,
     access_key: Arc<RwLock<Result<Option<String>, String>>>,
     pub config: Arc<RwLock<ProxyConfig>>,
     pub status: Arc<RwLock<ProxyStatus>>,
@@ -172,6 +249,11 @@ impl ProxyServer {
             .get_setting("proxy_access_key")
             .map_err(|error| error.to_string());
         let state = ProxyState {
+            // The live listener keeps its bind address across hot config updates.
+            loopback_address: validate_listen_address(&config.listen_address)
+                .ok()
+                .map(|ip| ip.to_canonical())
+                .filter(IpAddr::is_loopback),
             access_key: Arc::new(RwLock::new(access_key)),
             db,
             config: Arc::new(RwLock::new(config.clone())),
@@ -677,6 +759,187 @@ mod tests {
         let mut app = proxy.build_router(32);
         use tower::Service;
         app.call(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn browser_admission_precedes_cli_and_workbuddy_auth_on_all_listeners() {
+        for listener in ["127.0.0.1", "::1", "0.0.0.0", "::", "192.168.1.9"] {
+            let proxy = ProxyServer::new(
+                ProxyConfig {
+                    listen_address: listener.into(),
+                    ..Default::default()
+                },
+                Arc::new(Database::memory().unwrap()),
+                None,
+            );
+            for peer in ["127.0.0.1:1234", "[::1]:1234", "192.168.1.2:1234"] {
+                for path in [
+                    "/health",
+                    "/v1/responses",
+                    "/workbuddy/v1/models",
+                    "/unknown",
+                ] {
+                    for browser in [
+                        ("origin", "null"),
+                        ("origin", "http://localhost"),
+                        ("sec-fetch-site", "Cross-Site"),
+                    ] {
+                        assert_eq!(
+                            lan_test_request(&proxy, path, peer, Some(browser)).await,
+                            StatusCode::FORBIDDEN,
+                            "{listener} {peer} {path}"
+                        );
+                    }
+                }
+            }
+            for safe in [
+                None,
+                Some(("origin", "")),
+                Some(("sec-fetch-site", "same-site")),
+            ] {
+                assert_eq!(
+                    lan_test_request(&proxy, "/health", "127.0.0.1:1234", safe).await,
+                    StatusCode::OK
+                );
+                assert_eq!(
+                    lan_test_request(&proxy, "/workbuddy/v1/models", "127.0.0.1:1234", safe).await,
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workbuddy_accepts_native_credentials_and_rejects_browser_before_route() {
+        use tower::Service;
+        let db = Arc::new(Database::memory().unwrap());
+        let key = db.regenerate_proxy_access_key().unwrap();
+        let proxy = ProxyServer::new(ProxyConfig::default(), db, None);
+        let mut router = proxy.build_router(1024);
+        for (name, value) in [
+            ("authorization", format!("Bearer {key}")),
+            ("x-api-key", key),
+        ] {
+            for browser in [false, true] {
+                let mut request = http::Request::builder()
+                    .uri("/workbuddy/v1/models")
+                    .extension(axum::extract::ConnectInfo(
+                        "[::1]:8000".parse::<SocketAddr>().unwrap(),
+                    ))
+                    .header("host", "[::1]:15721")
+                    .header(name, &value);
+                if browser {
+                    request = request.header("origin", "null");
+                }
+                let response = router
+                    .call(request.body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                // Authenticated native clients reach WorkBuddy's closed unknown-route handler.
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap();
+                if browser {
+                    assert_eq!(status, StatusCode::FORBIDDEN);
+                    assert!(body.is_empty());
+                } else {
+                    assert_eq!(status, StatusCode::NOT_FOUND);
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(payload["error"]["code"], crate::services::workbuddy::error::WorkBuddySubscriptionErrorCode::UnknownRoute.as_str());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn host_admission_uses_bound_interface_and_actual_peer() {
+        for (listener, strict) in [
+            ("::1", true),
+            ("127.0.0.1", true),
+            ("127.0.0.2", true),
+            ("0.0.0.0", false),
+            ("::", false),
+            ("192.168.1.9", false),
+        ] {
+            let proxy = ProxyServer::new(
+                ProxyConfig {
+                    listen_address: listener.into(),
+                    ..Default::default()
+                },
+                Arc::new(Database::memory().unwrap()),
+                None,
+            );
+            for (host, expected) in [
+                ("LoCALhoST:15721", true),
+                ("127.0.0.1", true),
+                ("[::1]:80", true),
+                ("[0:0:0:0:0:0:0:1]:80", true),
+                ("127.0.0.2:8080", listener == "127.0.0.2" || !strict),
+                ("[::ffff:127.0.0.2]", listener == "127.0.0.2" || !strict),
+                ("127.0.0.3", !strict),
+                ("work.LOCALHOST:9000", !strict),
+                ("a.b.Local", !strict),
+                ("node.internal", !strict),
+                ("192.168.1.9:65535", !strict),
+                ("[fd00::1]", !strict),
+                ("evil.example.com", false),
+                ("localhost.evil.example", false),
+                ("evil@localhost:80", false),
+                ("localhost:wrong", false),
+                ("localhost:65536", false),
+            ] {
+                let status = lan_test_request(
+                    &proxy,
+                    "/health",
+                    "[::ffff:127.0.0.1]:1234",
+                    Some(("host", host)),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    if expected {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    },
+                    "{listener} {host}"
+                );
+            }
+            // For a remote peer on a LAN listener, the existing key check decides.
+            assert_eq!(
+                lan_test_request(
+                    &proxy,
+                    "/health",
+                    "192.168.1.2:1234",
+                    Some(("host", "gateway.example"))
+                )
+                .await,
+                if strict {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn admission_checks_every_header_value() {
+        for (name, first, second) in [
+            ("origin", "", "null"),
+            ("sec-fetch-site", "same-site", "cross-site"),
+            ("host", "localhost", "elsewhere.example"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(name, first.parse().unwrap());
+            headers.append(name, second.parse().unwrap());
+            assert!(gateway_request_forbidden(
+                &headers,
+                Some(Ipv4Addr::LOCALHOST.into()),
+                true
+            ));
+        }
     }
 
     #[tokio::test]

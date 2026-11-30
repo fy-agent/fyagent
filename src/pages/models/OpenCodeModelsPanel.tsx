@@ -795,6 +795,7 @@ export function OpenCodeModelsPanel({
                     target="opencode"
                     providerId={currentProvider.id}
                     modelId={modelId}
+                    configRevision={`${snapshotRevision ?? ""}:${snapshotQuery.dataUpdatedAt}:${currentProvider.id}`}
                     disabled={busy !== null || loading || readFailed}
                   />
                 )

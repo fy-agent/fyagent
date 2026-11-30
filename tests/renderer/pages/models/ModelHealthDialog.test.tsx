@@ -12,6 +12,7 @@ import type {
   CloneModelConfigRequest,
   ModelHealthOverview,
   SavedModelProbeRequest,
+  SavedModelProbeResult,
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 
@@ -149,16 +150,28 @@ describe("ModelHealthDialog", () => {
     ports.providers.probeSavedModel = vi.fn(
       async (req: SavedModelProbeRequest) => ({
         ok: req.target !== "omp",
-        category: req.target === "omp" ? ("invalid_key" as const) : ("ok" as const),
+        category:
+          req.target === "omp" ? ("invalid_key" as const) : ("ok" as const),
         httpStatus: req.target === "omp" ? 401 : 200,
         latencyMs: req.target === "omp" ? 95 : 180,
-        message: req.target === "omp" ? "API Key 无效或已过期" : "连接正常",
+        message:
+          req.target === "omp"
+            ? "API Key 无效或已过期"
+            : "端点有效响应 · 180ms",
+        verifiedAtMs: 1764000000000,
+        verificationStage:
+          req.target === "omp"
+            ? ("configured_only" as const)
+            : ("endpoint_verified" as const),
       }),
     );
 
     const { onSaveAsTemplate, onOpenChange } = renderDialog(ports);
 
     expect(await screen.findByTestId("health-row-claude")).toBeVisible();
+    expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
+      "配置已写",
+    );
     expect(screen.getByTestId("health-row-opencode")).toHaveTextContent(
       "官方订阅",
     );
@@ -173,9 +186,15 @@ describe("ModelHealthDialog", () => {
     );
     expect(
       await within(screen.getByTestId("health-row-claude")).findByText(
-        "可用 · 180 ms",
+        "端点有效响应 · 180 ms",
       ),
     ).toBeVisible();
+    expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
+      "尚未在目标工具内验证",
+    );
+    expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
+      "上次核验",
+    );
     expect(
       await within(screen.getByTestId("health-row-omp")).findByText(
         "Key 无效 (401)",
@@ -321,5 +340,101 @@ describe("ModelHealthDialog", () => {
       }),
     );
     expect(await screen.findAllByText("已生效")).toHaveLength(2);
+  });
+
+  it("discards late-arriving HTTP 200 probe responses when a target's model changes after refresh", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const initial = createSampleOverview();
+    const updated = createSampleOverview();
+    updated.targets = updated.targets.map((item) =>
+      item.target === "claude"
+        ? { ...item, modelId: "deepseek-reasoner-v2" }
+        : item,
+    );
+
+    ports.providers.getModelHealthOverview = vi
+      .fn()
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(updated);
+
+    let resolveLateProbe!: (value: SavedModelProbeResult) => void;
+    ports.providers.probeSavedModel = vi.fn(
+      () =>
+        new Promise<SavedModelProbeResult>((resolve) => {
+          resolveLateProbe = resolve;
+        }),
+    );
+
+    renderDialog(ports);
+
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    expect(claudeRow).toHaveTextContent("deepseek-chat");
+    await user.click(within(claudeRow).getByRole("button", { name: "测速" }));
+    expect(
+      within(claudeRow).getByRole("button", { name: "测速中…" }),
+    ).toBeDisabled();
+
+    // Refresh loads a different modelId for Claude while probe is still in flight
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    expect(
+      await within(screen.getByTestId("health-row-claude")).findByText(
+        "deepseek-reasoner-v2",
+      ),
+    ).toBeVisible();
+
+    // Late HTTP 200 for deepseek-chat arrives -> MUST be discarded and never paint green on deepseek-reasoner-v2
+    resolveLateProbe({
+      category: "ok",
+      ok: true,
+      latencyMs: 145,
+      httpStatus: 200,
+      message: "端点有效响应 · 145ms",
+      verifiedAtMs: 1764000003000,
+      verificationStage: "endpoint_verified",
+    });
+
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("health-row-claude")).queryByText(
+          /端点有效响应/,
+        ),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("clears prior green probe badges on refresh even when URL and model stay identical (e.g. rotated key)", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi
+      .fn()
+      .mockResolvedValue(createSampleOverview());
+    ports.providers.probeSavedModel = vi.fn().mockResolvedValueOnce({
+      category: "ok",
+      ok: true,
+      latencyMs: 88,
+      httpStatus: 200,
+      message: "端点有效响应 · 88ms",
+      verifiedAtMs: 1764000001000,
+      verificationStage: "endpoint_verified",
+    });
+
+    renderDialog(ports);
+
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(within(claudeRow).getByRole("button", { name: "测速" }));
+    expect(
+      await within(claudeRow).findByText("端点有效响应 · 88 ms"),
+    ).toBeVisible();
+
+    // Refresh overview (same URL + same modelId, e.g. after rotating API key externally)
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("health-row-claude")).queryByText(
+          /端点有效响应/,
+        ),
+      ).not.toBeInTheDocument();
+    });
   });
 });

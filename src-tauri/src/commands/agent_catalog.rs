@@ -1563,6 +1563,7 @@ mod tests {
             "allow-session-migration",
             "allow-model-management-loop",
             "allow-workspace-transfer",
+            "allow-mcp-remote-probe",
         ] {
             assert_eq!(
                 permissions
@@ -1623,6 +1624,15 @@ mod tests {
             allowed.extend(commands);
         }
 
+        let probe_commands =
+            allowed_commands(include_str!("../../permissions/mcp-remote-probe.toml"));
+        assert_eq!(
+            probe_commands,
+            BTreeSet::from(["probe_remote_mcp_server".to_owned()])
+        );
+        assert!(allowed.is_disjoint(&probe_commands));
+        allowed.extend(probe_commands);
+
         let handler = include_str!("../lib.rs");
         let registered = handler
             .lines()
@@ -1682,7 +1692,7 @@ mod tests {
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 430, "review intentional handler changes");
+        assert_eq!(registered.len(), 431, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

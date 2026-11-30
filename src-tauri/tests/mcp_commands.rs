@@ -18,6 +18,98 @@ use support::{
 };
 
 #[test]
+fn implicit_remote_reimport_preserves_legacy_sse_and_hermes_transport_default() {
+    let _guard = test_mutex().lock().unwrap();
+    reset_test_fs();
+    let fixture = tempfile::tempdir().unwrap();
+    let hermes_dir = fixture.path().join("hermes");
+    let opencode_dir = fixture.path().join("opencode");
+    fs::create_dir_all(&hermes_dir).unwrap();
+    fs::create_dir_all(&opencode_dir).unwrap();
+    update_settings(AppSettings {
+        hermes_config_dir: Some(hermes_dir.to_string_lossy().into_owned()),
+        opencode_config_dir: Some(opencode_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    let hermes = hermes_dir.join("config.yaml");
+    let opencode = opencode_dir.join("opencode.json");
+    let url = "https://example.test/mcp";
+    let state = create_test_state().unwrap();
+    let legacy = McpServer {
+        id: "legacy".into(),
+        name: "Existing server".into(),
+        server: json!({"type": "sse", "url": url}),
+        apps: Default::default(),
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: vec![],
+    };
+    state.db.save_mcp_server(&legacy).unwrap();
+    // Both clients used to infer SSE from this same unmarked native remote.
+    fs::write(
+        &hermes,
+        serde_yaml::to_string(&json!({"mcp_servers": {
+            "legacy": {"url": url}, "fresh": {"url": url}
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &opencode,
+        serde_json::to_vec(&json!({"mcp": {
+            "legacy": {"type":"remote", "url":url}, "fresh": {"type":"remote", "url":url}
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    let report =
+        McpService::import_from_sources(&state, vec![McpTargetId::Hermes, McpTargetId::OpenCode])
+            .unwrap();
+    assert!(report
+        .sources
+        .iter()
+        .all(|result| result.failure_code.is_none()));
+    assert_eq!(report.projection_failed, 0);
+    let rows = state.db.get_all_mcp_servers().unwrap();
+    assert_eq!(rows["legacy"].server, legacy.server);
+    assert!(rows["legacy"].apps.hermes && rows["legacy"].apps.opencode);
+    assert_eq!(rows["fresh"].server["type"], "http");
+    let projected: serde_json::Value = serde_yaml::from_slice(&fs::read(&hermes).unwrap()).unwrap();
+    assert_eq!(projected["mcp_servers"]["legacy"]["url"], url);
+    assert!(projected["mcp_servers"]["legacy"]
+        .get("transport")
+        .is_none());
+
+    // Neither an explicit protocol nor a differing URL qualifies for the legacy match.
+    for spec in [
+        json!({"transport":"http","url":url}),
+        json!({"url":"https://other.test/mcp"}),
+    ] {
+        fs::write(
+            &hermes,
+            serde_yaml::to_string(&json!({"mcp_servers":{"legacy":spec}})).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &opencode,
+            serde_json::to_vec(&json!({"mcp":{"legacy":spec}})).unwrap(),
+        )
+        .unwrap();
+        let report = McpService::import_from_sources(
+            &state,
+            vec![McpTargetId::Hermes, McpTargetId::OpenCode],
+        )
+        .unwrap();
+        assert!(report
+            .sources
+            .iter()
+            .all(|result| result.failure_code == Some("source_failed")));
+    }
+}
+
+#[test]
 fn i05_qoder_import_reports_disablements_and_provenance_survives_database_reopen() {
     let _guard = test_mutex().lock().unwrap();
     reset_test_fs();

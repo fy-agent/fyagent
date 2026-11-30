@@ -62,3 +62,27 @@ export interface McpImportReport {
   projectionFailed: number;
   projectionFailures: McpProjectionFailure[];
 }
+
+export const REMOTE_MCP_PROBE_CATEGORIES = [
+  "handshake_ok",
+  "auth_required",
+  "protocol_mismatch",
+  "timeout",
+  "network_error",
+] as const;
+
+export type RemoteMcpProbeCategory =
+  (typeof REMOTE_MCP_PROBE_CATEGORIES)[number];
+
+export interface RemoteMcpProbeResult {
+  category: RemoteMcpProbeCategory;
+  ok: boolean;
+  latencyMs: number | null;
+  httpStatus: number | null;
+  message: string;
+  serverName: string | null;
+  serverVersion: string | null;
+  protocolVersion: string | null;
+  verifiedAtMs: number;
+  plaintextHttp: boolean;
+}

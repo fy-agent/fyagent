@@ -11,7 +11,11 @@ import type {
   ClaudeQuickSetupOutcome,
 } from "./claude-quick-setup";
 import type { FirstUseGuideState } from "./first-use-guide";
-import type { McpImportReport, McpImportSourceId } from "./mcp";
+import type {
+  McpImportReport,
+  McpImportSourceId,
+  RemoteMcpProbeResult,
+} from "./mcp";
 import type {
   CodexInstallPreflight,
   JobSnapshot,
@@ -327,6 +331,7 @@ export interface McpPort {
     enabled: boolean,
   ): Promise<void>;
   importFromApps(sources?: McpImportSourceId[]): Promise<McpImportReport>;
+  probeRemote(id: string): Promise<RemoteMcpProbeResult>;
 }
 
 export interface SettingsPort {

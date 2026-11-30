@@ -974,7 +974,14 @@ test("Models health overview probes configured clients and saves a reusable cust
 
   await healthDialog.getByRole("button", { name: "一键全端测速 (2)" }).click();
   await expect(
-    healthDialog.getByTestId("health-row-codex").getByText("可用 · 120 ms"),
+    healthDialog
+      .getByTestId("health-row-codex")
+      .getByText("端点有效响应 · 120 ms"),
+  ).toBeVisible();
+  await expect(
+    healthDialog
+      .getByTestId("health-row-codex")
+      .getByText(/尚未在目标工具内验证/),
   ).toBeVisible();
 
   await healthDialog

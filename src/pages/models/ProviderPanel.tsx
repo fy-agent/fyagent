@@ -905,6 +905,7 @@ export function ProviderPanel({
                       target={app}
                       providerId={providerId}
                       modelId={savedModelId}
+                      configRevision={`${summaryQuery.dataUpdatedAt}:${savedConnection?.baseUrl ?? ""}:${savedConnection?.protocol ?? ""}:${savedConnection?.modelId ?? ""}`}
                       disabled={busy || fetchBusy || probeBusy}
                     />
                   </div>

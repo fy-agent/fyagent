@@ -28,6 +28,7 @@ import {
 import {
   connectionActionLabel,
   connectionPhaseCopy,
+  formatVerifiedAt,
   managedAuthConsumerLabel,
   managedAuthManagerLabel,
   managedAuthProviderLabel,
@@ -38,17 +39,21 @@ function ConnectionCard({
   originRef,
   connection,
   overview,
+  lastVerifiedAt,
   mutationBusy,
   onAction,
+  onRefreshOverview,
 }: {
   connection: ManagedAuthConnectionSummary;
   originRef?: DialogOriginRef;
   overview: ManagedAuthOverview;
+  lastVerifiedAt?: number | null;
   mutationBusy: boolean;
   onAction: (
     connection: ManagedAuthConnectionSummary,
     action: ManagedAuthConnectionAction,
   ) => void;
+  onRefreshOverview?: () => void;
 }) {
   const account = connection.accountId
     ? overview.accounts.find(
@@ -87,10 +92,20 @@ function ConnectionCard({
             : "尚未绑定受管账号"}
         </DefinitionRow>
         <DefinitionRow label="当前模型来源">
-          {requestModeLabel(
-            connection.requestMode,
-            connection.requestProviderLabel,
-          )}
+          <span className="fy-auth-source-value">
+            <span>
+              {requestModeLabel(
+                connection.requestMode,
+                connection.requestProviderLabel,
+              )}
+            </span>
+            {connection.requestMode === "unknown" ? (
+              <StatusBadge label="来源未知" tone="warning" />
+            ) : null}
+          </span>
+        </DefinitionRow>
+        <DefinitionRow label="上次核验">
+          {formatVerifiedAt(connection.checkedAt || lastVerifiedAt)}
         </DefinitionRow>
         {connection.officialSessionPreserved !== null ? (
           <DefinitionRow label="官方登录">
@@ -104,7 +119,8 @@ function ConnectionCard({
 
       <ReasonList reasons={connection.reasonCodes} />
 
-      {connection.allowedActions.length > 0 ? (
+      {connection.allowedActions.length > 0 ||
+      (connection.requestMode === "unknown" && onRefreshOverview) ? (
         <div className="fy-feature-actions">
           {connection.allowedActions.map((action) => (
             <Button
@@ -121,6 +137,13 @@ function ConnectionCard({
               {connectionActionLabel(action, connection)}
             </Button>
           ))}
+          {connection.requestMode === "unknown" &&
+          !connection.allowedActions.includes("refresh") &&
+          onRefreshOverview ? (
+            <Button disabled={mutationBusy} onClick={onRefreshOverview}>
+              刷新核验
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </article>
@@ -131,15 +154,18 @@ export function ConnectionsView({
   active = true,
   originRef,
   overview,
+  lastVerifiedAt,
   selectedConsumer,
   mutationBusy,
   onSelectConsumer,
   onClearSelection,
   onAction,
+  onRefreshOverview,
   codexSourceControls,
 }: {
   active?: boolean;
   overview: ManagedAuthOverview;
+  lastVerifiedAt?: number | null;
   selectedConsumer: ManagedAuthConsumer | null;
   originRef?: DialogOriginRef;
   mutationBusy: boolean;
@@ -150,6 +176,7 @@ export function ConnectionsView({
     connection: ManagedAuthConnectionSummary,
     action: ManagedAuthConnectionAction,
   ) => void;
+  onRefreshOverview?: () => void;
 }) {
   const selectedConnections = selectedConsumer
     ? overview.connections.filter(
@@ -221,8 +248,10 @@ export function ConnectionsView({
                     key={connection.connectionId}
                     connection={connection}
                     overview={overview}
+                    lastVerifiedAt={lastVerifiedAt}
                     mutationBusy={mutationBusy}
                     onAction={onAction}
+                    onRefreshOverview={onRefreshOverview}
                   />
                 ))}
               </div>

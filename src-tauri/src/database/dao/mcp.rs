@@ -8,6 +8,7 @@ use crate::error::AppError;
 use crate::mcp::McpImportCounts;
 use indexmap::IndexMap;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashSet;
 
 // Stable, credential-free provenance fits the existing portable settings store.
 // It is written in the same source transaction as the row/assignment changes.
@@ -330,6 +331,15 @@ impl Database {
         servers: &[McpServer],
         target: &McpTargetId,
     ) -> Result<McpImportCounts, AppError> {
+        self.import_mcp_servers_with_implicit_http(servers, target, &HashSet::new())
+    }
+
+    pub(crate) fn import_mcp_servers_with_implicit_http(
+        &self,
+        servers: &[McpServer],
+        target: &McpTargetId,
+        implicit_http: &HashSet<String>,
+    ) -> Result<McpImportCounts, AppError> {
         let column = mcp_target_column(target);
         let mut conn = lock_conn!(self.conn);
         let transaction = conn
@@ -353,7 +363,18 @@ impl Database {
                 .map_err(|e| AppError::Database(e.to_string()))?;
 
             if let Some(existing) = existing {
-                if !crate::mcp::server_specs_are_equivalent(&existing.server, &server.server) {
+                let mut comparable = existing.server;
+                // An unmarked URL can represent a stored SSE server on these targets.
+                // Compare only that inferred type as HTTP; retain the durable spec.
+                if implicit_http.contains(&server.id) && comparable["type"] == "sse" {
+                    comparable["type"] = "http".into();
+                }
+                let equivalent = if *target == McpTargetId::Codex {
+                    crate::mcp::codex_import_matches(&comparable, &server.server)
+                } else {
+                    crate::mcp::server_specs_are_equivalent(&comparable, &server.server)
+                };
+                if !equivalent {
                     return Err(AppError::McpValidation(format!(
                         "MCP 服务器 '{}' 在多个应用中的配置冲突；未合并 {} 分配",
                         server.id,
@@ -757,6 +778,78 @@ mod tests {
                 .expect("toggle unsupported app")
                 .expect("server exists");
             assert_eq!(returned.apps, original.apps);
+        }
+    }
+
+    #[test]
+    fn codex_reimport_matches_projected_fields_and_preserves_catalogue_extensions() {
+        let db = Database::memory().unwrap();
+        for (native, changes) in [
+            (
+                json!({"command":"echo", "args":["hello"], "enabled_tools":[],
+                    "tools":{"echo":{"approval_mode":"prompt"}}}),
+                vec![
+                    ("command", json!("other")),
+                    ("args", json!(["changed"])),
+                    ("enabled_tools", json!(["echo"])),
+                    ("tools", json!({"echo":{"approval_mode":"approve"}})),
+                ],
+            ),
+            (
+                json!({"type":"http", "url":"https://example.test", "headers":{"X-Test":"one"}}),
+                vec![
+                    ("url", json!("https://changed.test")),
+                    ("headers", json!({"X-Test":"two"})),
+                ],
+            ),
+        ] {
+            let mut stored = test_server();
+            stored.server = native.clone();
+            stored.server["timeout"] = json!(30);
+            db.save_mcp_server(&stored).unwrap();
+            let mut source = stored.clone();
+            source.apps.codex = true;
+            source.server = native;
+            let import = |row: &McpServer| {
+                db.import_mcp_servers_with_report(std::slice::from_ref(row), &McpTargetId::Codex)
+            };
+            assert_eq!(import(&source).unwrap().assignment_changed, 1);
+            assert_eq!(import(&source).unwrap().unchanged, 1);
+            for (key, value) in changes.into_iter().chain([("timeout", json!(45))]) {
+                let mut changed = source.clone();
+                changed.server[key] = value;
+                assert!(import(&changed).is_err(), "{key}");
+            }
+            let observed = db.get_mcp_server(&stored.id).unwrap().unwrap();
+            assert_eq!(observed.server, stored.server);
+            assert!(observed.apps.codex && observed.apps.gemini);
+        }
+    }
+
+    #[test]
+    fn codex_reimport_recognizes_url_only_and_implicitly_typed_sse() {
+        let db = Database::memory().unwrap();
+        let mut row = test_server();
+        let source = json!({"type":"http","url":"https://example.test"});
+        for stored in [
+            json!({"url":"https://example.test","timeout":30}),
+            json!({"type":"sse","url":"https://example.test","timeout":30}),
+        ] {
+            row.server = stored.clone();
+            db.save_mcp_server(&row).unwrap();
+            let mut incoming = row.clone();
+            incoming.apps.codex = true;
+            incoming.server = source.clone();
+            let batch = std::slice::from_ref(&incoming);
+            if stored["type"] == "sse" {
+                assert!(db
+                    .import_mcp_servers_with_report(batch, &McpTargetId::Codex)
+                    .is_err());
+            }
+            let implicit = HashSet::from([row.id.clone()]);
+            db.import_mcp_servers_with_implicit_http(batch, &McpTargetId::Codex, &implicit)
+                .unwrap();
+            assert_eq!(db.get_mcp_server(&row.id).unwrap().unwrap().server, stored);
         }
     }
 
