@@ -9,6 +9,7 @@ impl SkillService {
     pub(crate) fn import_pack_skill(
         db: &Database,
         mut skill: InstalledSkill,
+        omitted_large_files: usize,
         write_staged: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Vec<String>> {
         let _guard = skill_state_write_guard();
@@ -42,6 +43,9 @@ impl SkillService {
         }
 
         let before = match fs::symlink_metadata(&dest) {
+            Ok(_) if omitted_large_files > 0 => {
+                bail!("导入冲突：迁移包省略了 {omitted_large_files} 个文件，已保留现有 Skill 安装、应用副本和数据库记录");
+            }
             Ok(_) => {
                 let baseline = previous
                     .ok_or_else(|| anyhow!("同名目录未受 FyAgent 管理，已保留"))?

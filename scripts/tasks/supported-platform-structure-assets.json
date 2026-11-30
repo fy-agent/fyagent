@@ -323,7 +323,7 @@
     ],
     [
       "src-tauri/src/services/prompt.rs",
-      "c904e0a41a9f9582bf0457e8cff4d28acf06c91ba90770a6430eb3cb05034bc6"
+      "ef3dd21d96d062280991d8f898afda2afe6c93037b2df3236a44289823428b1b"
     ],
     [
       "src-tauri/src/services/provider/batch_setup.rs",
@@ -387,7 +387,7 @@
     ],
     [
       "src-tauri/src/services/skill/pack_import.rs",
-      "a18dc1006062afbb47e2518c0a6ce27ef2345d5bdbeb0ec8c26df231530e4cea"
+      "b196966048b41ad683a49b0fd498b3990275f77a8f262209bb4b2abbd432d27a"
     ],
     [
       "src-tauri/src/services/skill/update/tests.rs",

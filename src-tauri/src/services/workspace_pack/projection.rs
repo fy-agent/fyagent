@@ -17,7 +17,6 @@ use super::schema::{
 };
 use crate::{
     app_config::{AppType, McpServer},
-    prompt::Prompt,
     services::{
         mcp::McpService,
         prompt::PromptService,
@@ -256,31 +255,14 @@ pub fn collect_prompt_projections(state: &AppState) -> (Vec<ProjectedPromptEntry
     ];
 
     for app in apps {
-        match PromptService::get_prompts(state, app.clone()) {
-            Ok(map) if !map.is_empty() => {
+        match PromptService::get_prompts_for_projection_readonly(state, app.clone(), &mut warnings)
+        {
+            Ok(map) => {
                 for prompt in map.into_values() {
                     entries.push(ProjectedPromptEntry {
                         app: app.as_str().to_string(),
                         prompt,
                     });
-                }
-            }
-            Ok(_) => {
-                if let Ok(Some(content)) = PromptService::get_current_file_content(app.clone()) {
-                    if !content.trim().is_empty() {
-                        entries.push(ProjectedPromptEntry {
-                            app: app.as_str().to_string(),
-                            prompt: Prompt {
-                                id: format!("live-{}", app.as_str()),
-                                name: format!("{} 全局提示词", app.as_str()),
-                                content,
-                                description: Some("由当前生效文件自动投影".to_string()),
-                                enabled: true,
-                                created_at: None,
-                                updated_at: None,
-                            },
-                        });
-                    }
                 }
             }
             Err(err) => {
