@@ -15,7 +15,7 @@ pub mod schema;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,7 @@ use self::{
     },
 };
 use crate::{
-    app_config::{AppType, McpApps, SkillTargetId},
+    app_config::{AppType, McpApps},
     config::{atomic_write, get_app_config_dir},
     services::{
         mcp::McpService,
@@ -412,23 +412,27 @@ fn read_pack_file_bounded(raw_path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Atomic file write for skill files without leaving `.fyagent.undo.json` or
-/// `.fyagent.backup` sidecar files inside skill directories.
-fn write_skill_file_clean(dest: &Path, data: &[u8]) -> Result<(), String> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| "技能目标路径缺少父目录".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("创建技能目录失败: {e}"))?;
-    let tmp_name = format!(
-        ".{}.fyagent-tmp-{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("skill"),
-        Uuid::new_v4().simple()
-    );
-    let tmp_path = parent.join(tmp_name);
-    fs::write(&tmp_path, data).map_err(|e| format!("写入技能临时文件失败: {e}"))?;
-    if let Err(err) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("替换技能文件失败: {err}"));
+/// Only writes inside a newly allocated private staging tree.
+fn stage_skill_files(root: &Path, files: &[schema::ProjectedSkillFile]) -> anyhow::Result<()> {
+    use anyhow::{bail, Context};
+    for file in files {
+        let relative =
+            sanitize_relative_skill_path(&file.relative_path).map_err(anyhow::Error::msg)?;
+        if relative.split('/').any(|part| part.ends_with([' ', '.'])) {
+            bail!("技能路径包含跨平台不安全的末尾空格或点");
+        }
+        let path = root.join(&relative);
+        let parent = path.parent().expect("relative path has a staging root");
+        fs::create_dir_all(parent).with_context(|| format!("创建暂存目录失败：{relative}"))?;
+        // Exclusive creation also rejects paths that alias another pack entry
+        // on the destination filesystem (including case-insensitive volumes).
+        let mut output =
+            fs::File::create_new(&path).with_context(|| format!("创建暂存文件失败：{relative}"))?;
+        output.write_all(file.content.as_bytes())?;
+        output.sync_all()?;
+        if fs::read(&path)? != file.content.as_bytes() {
+            bail!("暂存文件校验失败：{relative}");
+        }
     }
     Ok(())
 }
@@ -653,18 +657,6 @@ fn write_imported_sessions_archive(
 
     Ok((archive_dir, native_pkg_path, truncation_warning))
 }
-
-const ALL_SKILL_SYNC_TARGETS: [SkillTargetId; 9] = [
-    SkillTargetId::Claude,
-    SkillTargetId::Codex,
-    SkillTargetId::Gemini,
-    SkillTargetId::GrokBuild,
-    SkillTargetId::OpenCode,
-    SkillTargetId::Hermes,
-    SkillTargetId::QoderWork,
-    SkillTargetId::TraeWork,
-    SkillTargetId::WorkBuddy,
-];
 
 fn has_mcp_redaction_marker(value: &Value) -> bool {
     match value {
@@ -917,76 +909,32 @@ pub fn apply_workspace_pack_import(
 
     let mut skills_imported = 0usize;
     if request.import_skills {
-        if let Ok(ssot_dir) = SkillService::get_ssot_dir() {
-            let mut used_dirs: HashSet<String> = HashSet::new();
-            let mut targets_to_sync: Vec<SkillTargetId> = Vec::new();
-            for skill in &decoded.payload.skills {
-                if skill.files.is_empty() {
-                    warnings.push(format!(
-                        "跳过空文件 Skill「{}」，避免生成无效幽灵条目。",
-                        skill.metadata.name
-                    ));
-                    continue;
-                }
-                let base_dir = sanitize_single_segment(&skill.metadata.directory, "imported-skill");
-                let mut dir_name = base_dir.clone();
-                let mut suffix = 2usize;
-                while !used_dirs.insert(dir_name.clone()) {
-                    dir_name = format!("{base_dir}-{suffix}");
-                    suffix += 1;
-                }
-                let target_dir = ssot_dir.join(&dir_name);
-                if target_dir.exists() {
-                    let _ = fs::remove_dir_all(&target_dir);
-                }
-                let mut write_ok = true;
-                for file in &skill.files {
-                    match sanitize_relative_skill_path(&file.relative_path) {
-                        Ok(clean_rel) => {
-                            let dest = target_dir.join(clean_rel);
-                            if let Err(err) = write_skill_file_clean(&dest, file.content.as_bytes())
-                            {
-                                warnings.push(format!(
-                                    "写入 Skill「{}」文件失败：{err}",
-                                    skill.metadata.name
-                                ));
-                                write_ok = false;
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            warnings.push(format!(
-                                "跳过 Skill「{}」中的非法路径：{err}",
-                                skill.metadata.name
-                            ));
-                            write_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if write_ok {
-                    let mut meta = skill.metadata.clone();
-                    meta.directory = dir_name;
-                    if let Err(err) = state.db.save_skill(&meta) {
-                        warnings.push(format!("注册 Skill「{}」失败：{err}", meta.name));
-                    } else {
-                        skills_imported += 1;
-                        for target in ALL_SKILL_SYNC_TARGETS {
-                            if meta.apps.is_enabled_for_target(&target)
-                                && !targets_to_sync.contains(&target)
-                            {
-                                targets_to_sync.push(target);
-                            }
-                        }
-                    }
-                }
+        let mut used_dirs = HashSet::new();
+        for skill in &decoded.payload.skills {
+            if skill.files.is_empty() {
+                warnings.push(format!(
+                    "跳过空文件 Skill「{}」，避免生成无效幽灵条目。",
+                    skill.metadata.name
+                ));
+                continue;
             }
-            for target in targets_to_sync {
-                if let Err(err) = SkillService::sync_to_target(&state.db, &target) {
-                    warnings.push(format!(
-                        "同步 Skills 到 {} 目录失败：{err}",
-                        target.as_str()
-                    ));
+            let mut meta = skill.metadata.clone();
+            let base_dir = sanitize_single_segment(&meta.directory, "imported-skill");
+            meta.directory.clone_from(&base_dir);
+            let mut suffix = 2usize;
+            while !used_dirs.insert(meta.directory.to_ascii_lowercase()) {
+                meta.directory = format!("{base_dir}-{suffix}");
+                suffix += 1;
+            }
+            match SkillService::import_pack_skill(&state.db, meta, |stage| {
+                stage_skill_files(stage, &skill.files)
+            }) {
+                Ok(sync_warnings) => {
+                    skills_imported += 1;
+                    warnings.extend(sync_warnings);
+                }
+                Err(err) => {
+                    warnings.push(format!("跳过 Skill「{}」：{err:#}", skill.metadata.name))
                 }
             }
         }

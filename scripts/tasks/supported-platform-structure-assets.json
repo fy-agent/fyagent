@@ -155,11 +155,11 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "190e9cff83e40366d807d60ce126f1aec75bc190abd2efd2fb18c78e27c98579"
+      "2c2520a2fc1188674c60adfedb6147425de300f0ad39427951b0aee8163d69f1"
     ],
     [
       "src-tauri/src/config/recovery.rs",
-      "89a7e866cf47c7a44e746a21e64ae4a74ea763f186fedb497d43814b5b83954a"
+      "3a7aa35055769c7c0a65ea2d674710304b904b1bf4077fa03d8f761640846d76"
     ],
     [
       "src-tauri/src/database/backup.rs",
@@ -323,7 +323,7 @@
     ],
     [
       "src-tauri/src/services/prompt.rs",
-      "ee7c4040f2e1c5ef5f80aae1db0da532d7208edfd72cee4985890709d880c626"
+      "c904e0a41a9f9582bf0457e8cff4d28acf06c91ba90770a6430eb3cb05034bc6"
     ],
     [
       "src-tauri/src/services/provider/batch_setup.rs",
@@ -379,11 +379,15 @@
     ],
     [
       "src-tauri/src/services/skill.rs",
-      "0666207a35b244e805ca31d4b2a91c283c92b63ef5c58184ef18c511368012d4"
+      "98e90d130af85b29376213e8dd16019167c0a434078c1132bb5e99c7c1eb7530"
     ],
     [
       "src-tauri/src/services/skill/linked_paths_tests.rs",
       "92cd56d4f3156b4929e345be8efa716d1c1161ffd6c21207412a571de991a59b"
+    ],
+    [
+      "src-tauri/src/services/skill/pack_import.rs",
+      "a18dc1006062afbb47e2518c0a6ce27ef2345d5bdbeb0ec8c26df231530e4cea"
     ],
     [
       "src-tauri/src/services/skill/update/tests.rs",
