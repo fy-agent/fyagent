@@ -73,6 +73,19 @@ describe("MCP secret redaction", () => {
     expect(redacted).not.toContain("opaque_signed_canary_9911");
     expect(redacted).not.toContain("hmac_canary_22");
     expect(redacted).toContain("next=••••••");
+
+    const multiHop =
+      "https://a.example.com/mcp?next=https%3A%2F%2Fb.example.com%2Fjump%3Fto%3Dhttps%253A%252F%252Fc.example.com%252Fsse%253Fsig%253Dmulti_hop_canary_77&page=2";
+    const redactedMulti = redactMcpUrl(multiHop);
+    expect(redactedMulti).not.toContain("multi_hop_canary_77");
+    expect(redactedMulti).toContain("next=••••••");
+    expect(redactedMulti).toContain("page=2");
+
+    const unencodedHop =
+      "https://a.example.com/mcp?next=https://b.example.com/jump?to=https://c.example.com/sse?sig=plain_hop_canary_88";
+    const redactedPlainHop = redactMcpUrl(unencodedHop);
+    expect(redactedPlainHop).not.toContain("plain_hop_canary_88");
+    expect(redactedPlainHop).toContain("next=••••••");
   });
 
   it("treats Windows cmd npx and Unix npx as the same recipe", () => {

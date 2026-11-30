@@ -95,20 +95,35 @@ export function mcpUrlSearchToken(url: string): string {
   }
 }
 
-function hasEmbeddedSensitiveUrl(value: string): boolean {
+const MAX_NESTED_URL_DEPTH = 4;
+
+function hasEmbeddedSensitiveUrl(value: string, depth = 0): boolean {
+  if (depth >= MAX_NESTED_URL_DEPTH) return true;
   let current = value;
-  for (let round = 0; round < 3; round += 1) {
+  for (let round = 0; round < MAX_NESTED_URL_DEPTH; round += 1) {
     if (containsCredential(current)) return true;
     if (/\/\/[^/?#]*@/.test(current)) return true;
-    const matcher = /([?&#])([^=?&#]+)=([^&#]*)/g;
-    for (const match of current.matchAll(matcher)) {
-      if (isSensitiveHeaderName(decodeUrlPart(match[2]))) {
-        return true;
+    const parts = current.split(/[?&#]/).slice(1);
+    for (const part of parts) {
+      const eq = part.indexOf("=");
+      if (eq <= 0) continue;
+      const key = decodeUrlPart(part.slice(0, eq));
+      const rawVal = part.slice(eq + 1);
+      if (isSensitiveHeaderName(key)) return true;
+      const decodedVal = decodeUrlPart(rawVal);
+      if (decodedVal !== rawVal || /[?&#]|\/\//.test(decodedVal)) {
+        if (hasEmbeddedSensitiveUrl(decodedVal, depth + 1)) return true;
       }
     }
     const decoded = decodeUrlPart(current);
     if (decoded === current) break;
     current = decoded;
+    if (
+      round + 1 === MAX_NESTED_URL_DEPTH &&
+      decodeUrlPart(current) !== current
+    ) {
+      return true;
+    }
   }
   return false;
 }
