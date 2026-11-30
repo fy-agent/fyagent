@@ -376,12 +376,21 @@ export interface SavedModelProbeRequest {
   modelId: string;
 }
 
+export const SAVED_MODEL_VERIFICATION_STAGES = [
+  "configured_only",
+  "endpoint_verified",
+] as const;
+export type SavedModelVerificationStage =
+  (typeof SAVED_MODEL_VERIFICATION_STAGES)[number];
+
 export interface SavedModelProbeResult {
   category: SavedModelProbeCategory;
   ok: boolean;
   latencyMs: number | null;
   httpStatus: number | null;
   message: string;
+  verifiedAtMs: number | null;
+  verificationStage: SavedModelVerificationStage;
 }
 
 export type ModelCredentialSource =

@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use reqwest::Client;
+use reqwest::{header, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -25,6 +25,8 @@ use crate::{
 };
 
 const QUICK_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
+const DEFAULT_USER_AGENT: &str = concat!("FyAgent/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +36,13 @@ pub enum SavedModelProbeCategory {
     QuotaExhausted,
     EndpointOrModelMismatch,
     NetworkUnreachable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedModelVerificationStage {
+    ConfiguredOnly,
+    EndpointVerified,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +62,9 @@ pub struct SavedModelProbeResult {
     pub latency_ms: Option<u64>,
     pub http_status: Option<u16>,
     pub message: String,
+    /// Completion time of this attempt (including failures), in Unix milliseconds.
+    pub verified_at_ms: Option<i64>,
+    pub verification_stage: SavedModelVerificationStage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,14 +76,16 @@ enum AnthropicAuthMode {
 struct ResolvedProbeSpec {
     url: String,
     api_key: Option<String>,
+    user_agent: header::HeaderValue,
     protocol: ApiProtocol,
     anthropic_auth: AnthropicAuthMode,
     model_id: String,
 }
 
-pub fn classify_http_probe_status(status: u16) -> (SavedModelProbeCategory, &'static str) {
+type ProbeVerdict = (SavedModelProbeCategory, &'static str);
+
+fn classify_http_failure(status: u16) -> ProbeVerdict {
     match status {
-        200..=299 => (SavedModelProbeCategory::Ok, "连接可用"),
         401 | 403 => (
             SavedModelProbeCategory::InvalidKey,
             "鉴权失败：API Key 无效、已过期或无该模型权限",
@@ -126,6 +140,7 @@ fn build_validated_spec(
     Ok(ResolvedProbeSpec {
         url,
         api_key,
+        user_agent: header::HeaderValue::from_static(DEFAULT_USER_AGENT),
         protocol,
         anthropic_auth,
         model_id,
@@ -245,7 +260,7 @@ fn extract_provider_probe_spec(
     requested_model_id: &str,
 ) -> Result<ResolvedProbeSpec, String> {
     let settings = &provider.settings_config;
-    match app_type {
+    let mut spec = match app_type {
         AppType::Claude => {
             let env = settings
                 .get("env")
@@ -381,7 +396,15 @@ fn extract_provider_probe_spec(
             )
         }
         _ => Err("不支持的目标类型".to_string()),
+    }?;
+    if let Some(user_agent) = provider
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.custom_user_agent_header().ok().flatten())
+    {
+        spec.user_agent = user_agent;
     }
+    Ok(spec)
 }
 
 pub(crate) fn build_target_endpoint_url(
@@ -436,19 +459,10 @@ fn is_loopback_url(raw: &str) -> bool {
         .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
 }
 
-async fn execute_lightweight_probe(
-    spec: ResolvedProbeSpec,
-) -> Result<SavedModelProbeResult, String> {
-    let mut builder = Client::builder()
-        .timeout(QUICK_PROBE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none());
-    if is_loopback_url(&spec.url) {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|_| "无法初始化网络探测客户端".to_string())?;
-
+fn build_probe_request(
+    client: &Client,
+    spec: &ResolvedProbeSpec,
+) -> Result<reqwest::RequestBuilder, String> {
     let body = match spec.protocol {
         ApiProtocol::Anthropic => json!({
             "model": spec.model_id,
@@ -469,7 +483,9 @@ async fn execute_lightweight_probe(
 
     let mut req = client
         .post(&spec.url)
-        .header("Content-Type", "application/json");
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .header(header::USER_AGENT, &spec.user_agent);
     if spec.protocol == ApiProtocol::Anthropic {
         req = req.header("anthropic-version", "2023-06-01");
         if let Some(key) = &spec.api_key {
@@ -484,28 +500,273 @@ async fn execute_lightweight_probe(
         req = req.header("Authorization", format!("Bearer {key}"));
     }
 
+    let bytes = serde_json::to_vec(&body).map_err(|_| "无法序列化探测请求".to_string())?;
+    Ok(req.body(bytes))
+}
+
+fn is_json_content_type(value: &str) -> bool {
+    let mime = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if mime == "application/json" {
+        return true;
+    }
+    let valid_name = |name: &str| {
+        name.as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+    };
+    mime.split_once('/').is_some_and(|(ty, subtype)| {
+        valid_name(ty) && subtype.strip_suffix("+json").is_some_and(valid_name)
+    })
+}
+
+fn nonempty_string(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn failed_status(status: &Value) -> bool {
+    nonempty_string(status).is_some_and(|s| {
+        ["failed", "failure", "error", "cancelled", "canceled"]
+            .iter()
+            .any(|v| s.eq_ignore_ascii_case(v))
+    })
+}
+
+fn has_protocol_output(protocol: ApiProtocol, body: &Value) -> bool {
+    match protocol {
+        ApiProtocol::Chat => body["choices"]
+            .as_array()
+            .and_then(|a| a.first())
+            .is_some_and(Value::is_object),
+        ApiProtocol::Responses => {
+            body["output"].as_array().is_some_and(|a| !a.is_empty())
+                || nonempty_string(&body["output_text"]).is_some()
+                || (body["object"] == "response"
+                    && nonempty_string(&body["id"]).is_some()
+                    && nonempty_string(&body["status"]).is_some())
+        }
+        ApiProtocol::Anthropic => {
+            body["content"].as_array().is_some_and(|a| !a.is_empty())
+                || (body["type"] == "message" && nonempty_string(&body["id"]).is_some())
+        }
+    }
+}
+
+fn has_error_value(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Object(obj) => !obj.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    }
+}
+
+fn error_code(value: &Value) -> Option<u16> {
+    let code = if let Some(s) = nonempty_string(value) {
+        s.parse().ok()?
+    } else {
+        u16::try_from(value.as_u64()?).ok()?
+    };
+    (400..=599).contains(&code).then_some(code)
+}
+
+fn classify_error_envelope(body: &Value) -> ProbeVerdict {
+    let error = &body["error"];
+    // Prefer the provider's structured reason over the gateway's wrapper code.
+    // Only return local messages; error fields may contain credentials or HTML.
+    for field in [
+        &error["code"],
+        &error["type"],
+        &body["code"],
+        &body["type"],
+        error,
+        &error["message"],
+        &error["msg"],
+        &body["message"],
+        &body["msg"],
+    ] {
+        if let Some(code @ (401 | 402 | 403 | 429)) = error_code(field) {
+            return classify_http_failure(code);
+        }
+        let Some(text) = nonempty_string(field) else {
+            continue;
+        };
+        let text = text.to_ascii_lowercase().replace(['_', '-'], " ");
+        if [
+            "quota",
+            "rate limit",
+            "too many requests",
+            "insufficient balance",
+            "billing",
+            "额度",
+            "余额不足",
+            "限流",
+        ]
+        .iter()
+        .any(|hint| text.contains(hint))
+        {
+            return classify_http_failure(429);
+        }
+        if [
+            "authentication",
+            "unauthorized",
+            "forbidden",
+            "permission denied",
+            "permission error",
+            "invalid api key",
+            "incorrect api key",
+            "invalid key",
+            "bad key",
+            "invalid token",
+            "鉴权失败",
+            "密钥无效",
+        ]
+        .iter()
+        .any(|hint| text.contains(hint))
+        {
+            return classify_http_failure(401);
+        }
+    }
+    (
+        SavedModelProbeCategory::EndpointOrModelMismatch,
+        "接口返回模型调用错误",
+    )
+}
+
+fn validate_probe_response_body(protocol: ApiProtocol, bytes: &[u8]) -> ProbeVerdict {
+    let Ok(body) = serde_json::from_slice::<Value>(bytes) else {
+        return (
+            SavedModelProbeCategory::EndpointOrModelMismatch,
+            "响应为空、截断或不是有效 JSON",
+        );
+    };
+    let valid_output = body.is_object() && has_protocol_output(protocol, &body);
+    if has_error_value(&body["error"])
+        || failed_status(&body["status"])
+        || body["success"] == false
+        || body["type"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        || (!valid_output
+            && error_code(&body["code"]).is_some()
+            && (nonempty_string(&body["message"]).is_some()
+                || nonempty_string(&body["msg"]).is_some()))
+    {
+        return classify_error_envelope(&body);
+    }
+    if valid_output {
+        (SavedModelProbeCategory::Ok, "连接可用")
+    } else {
+        (
+            SavedModelProbeCategory::EndpointOrModelMismatch,
+            "响应结构不符合模型接口协议",
+        )
+    }
+}
+
+async fn classify_response(protocol: ApiProtocol, mut resp: reqwest::Response) -> ProbeVerdict {
+    if !resp.status().is_success() {
+        return classify_http_failure(resp.status().as_u16());
+    }
+    let mut types = resp.headers().get_all(header::CONTENT_TYPE).iter();
+    if !types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_json_content_type)
+        || types.next().is_some()
+    {
+        return (
+            SavedModelProbeCategory::EndpointOrModelMismatch,
+            "接口返回非 JSON 内容（可能是网关登录页或错误页）",
+        );
+    }
+
+    let oversized = (
+        SavedModelProbeCategory::EndpointOrModelMismatch,
+        "响应体超过 64 KiB 上限",
+    );
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_PROBE_BODY_BYTES as u64)
+    {
+        return oversized;
+    }
+    let mut body = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_PROBE_BODY_BYTES - body.len() => {
+                body.extend_from_slice(&chunk)
+            }
+            Ok(Some(_)) => return oversized,
+            Ok(None) => return validate_probe_response_body(protocol, &body),
+            Err(e) if e.is_timeout() => {
+                return (SavedModelProbeCategory::NetworkUnreachable, "读取响应超时")
+            }
+            Err(_) => {
+                return (
+                    SavedModelProbeCategory::EndpointOrModelMismatch,
+                    "响应体不完整或无法解码",
+                )
+            }
+        }
+    }
+}
+
+fn finish_probe(
+    (category, detail): ProbeVerdict,
+    http_status: Option<u16>,
+    latency_ms: u64,
+) -> SavedModelProbeResult {
+    let ok = category == SavedModelProbeCategory::Ok;
+    let message = match http_status {
+        Some(_) if ok => format!("{detail} · {latency_ms}ms"),
+        Some(status @ 200..=299) => format!("HTTP {status} 但{detail}"),
+        Some(status) => format!("{detail} (HTTP {status})"),
+        None => detail.to_string(),
+    };
+    SavedModelProbeResult {
+        category,
+        ok,
+        latency_ms: Some(latency_ms),
+        http_status,
+        message,
+        verified_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+        verification_stage: if ok {
+            SavedModelVerificationStage::EndpointVerified
+        } else {
+            SavedModelVerificationStage::ConfiguredOnly
+        },
+    }
+}
+
+async fn execute_lightweight_probe(
+    spec: ResolvedProbeSpec,
+) -> Result<SavedModelProbeResult, String> {
+    let mut builder = Client::builder()
+        .timeout(QUICK_PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback_url(&spec.url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|_| "无法初始化网络探测客户端".to_string())?;
+    let request = build_probe_request(&client, &spec)?;
     let start = Instant::now();
-    match req.json(&body).send().await {
+    let (verdict, status) = match request.send().await {
         Ok(resp) => {
-            let latency_ms = start.elapsed().as_millis() as u64;
             let status = resp.status().as_u16();
-            let (category, base_msg) = classify_http_probe_status(status);
-            let ok = category == SavedModelProbeCategory::Ok;
-            let message = if ok {
-                format!("{base_msg} · {latency_ms}ms")
-            } else {
-                format!("{base_msg} (HTTP {status})")
-            };
-            Ok(SavedModelProbeResult {
-                category,
-                ok,
-                latency_ms: Some(latency_ms),
-                http_status: Some(status),
-                message,
-            })
+            (classify_response(spec.protocol, resp).await, Some(status))
         }
         Err(err) => {
-            let latency_ms = start.elapsed().as_millis() as u64;
             let detail = if err.is_timeout() {
                 "请求超时（超过 12 秒未响应）"
             } else if err.is_connect() {
@@ -513,49 +774,320 @@ async fn execute_lightweight_probe(
             } else {
                 "网络请求失败，请检查地址与 TLS 配置"
             };
-            Ok(SavedModelProbeResult {
-                category: SavedModelProbeCategory::NetworkUnreachable,
-                ok: false,
-                latency_ms: Some(latency_ms),
-                http_status: None,
-                message: detail.to_string(),
-            })
+            ((SavedModelProbeCategory::NetworkUnreachable, detail), None)
         }
-    }
+    };
+    Ok(finish_probe(
+        verdict,
+        status,
+        start.elapsed().as_millis() as u64,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn assert_outcome(
+        verdict: ProbeVerdict,
+        expected: SavedModelProbeCategory,
+    ) -> SavedModelProbeResult {
+        let result = finish_probe(verdict, Some(200), 5);
+        assert_eq!(result.category, expected);
+        let ok = expected == SavedModelProbeCategory::Ok;
+        assert_eq!(result.ok, ok);
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["httpStatus"], 200);
+        assert_eq!(
+            wire["verificationStage"],
+            if ok {
+                "endpoint_verified"
+            } else {
+                "configured_only"
+            }
+        );
+        assert!(wire["verifiedAtMs"].as_i64().unwrap() > 0);
+        result
+    }
+
     #[test]
-    fn classifies_http_statuses_into_five_actionable_categories() {
+    fn accepts_minimum_output_only_for_the_selected_protocol() {
+        use ApiProtocol::{Anthropic, Chat, Responses};
+        for (protocol, body) in [
+            (Chat, json!({"choices":[{"message":{"content":"ok"}}]})),
+            (
+                Chat,
+                json!({"choices":[{}], "error":false, "code":401, "msg":"metadata"}),
+            ),
+            (
+                Responses,
+                json!({"output":[{"type":"message"}], "error":null}),
+            ),
+            (Responses, json!({"output_text":"ok", "error":{}})),
+            (
+                Responses,
+                json!({"object":"response","id":"r","status":"completed"}),
+            ),
+            (Anthropic, json!({"content":[{"type":"text","text":"ok"}]})),
+            (Anthropic, json!({"type":"message","id":"m"})),
+        ] {
+            assert_outcome(
+                validate_probe_response_body(protocol, &serde_json::to_vec(&body).unwrap()),
+                SavedModelProbeCategory::Ok,
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_malformed_scalar_and_wrong_protocol_bodies() {
+        use ApiProtocol::{Anthropic, Chat, Responses};
+        for (protocol, bytes) in [
+            (Chat, ""),
+            (Responses, "{"),
+            (Anthropic, "<html>private</html>"),
+            (Chat, "[]"),
+            (Responses, "null"),
+            (Anthropic, r#""private""#),
+            (Chat, "{}"),
+            (Responses, "{}"),
+            (Anthropic, "{}"),
+            (Chat, r#"{"choices":[]}"#),
+            (Chat, r#"{"choices":[null,{}]}"#),
+            (Chat, r#"{"output":[{}]}"#),
+            (Responses, r#"{"choices":[{}]}"#),
+            (Responses, r#"{"object":"response","id":"r"}"#),
+            (Responses, r#"{"output_text":" "}"#),
+            (
+                Responses,
+                r#"{"object":"response","id":"","status":"completed","output":[]}"#,
+            ),
+            (Anthropic, r#"{"output_text":"ok"}"#),
+            (Anthropic, r#"{"content":[],"type":"message","id":" "}"#),
+        ] {
+            let result = assert_outcome(
+                validate_probe_response_body(protocol, bytes.as_bytes()),
+                SavedModelProbeCategory::EndpointOrModelMismatch,
+            );
+            assert!(!result.message.contains("private"));
+        }
+    }
+
+    #[test]
+    fn classifies_wrapped_errors_without_exposing_gateway_text() {
+        use SavedModelProbeCategory::{EndpointOrModelMismatch, InvalidKey, QuotaExhausted};
+        for (body, category) in [
+            (
+                json!({"error":{"type":"authentication_error","message":"invalid api key sk-private"}}),
+                InvalidKey,
+            ),
+            (
+                json!({"error":{"code":"insufficient_quota"}}),
+                QuotaExhausted,
+            ),
+            (
+                json!({"code":403,"error":{"code":"insufficient_quota"}}),
+                QuotaExhausted,
+            ),
+            (
+                json!({"success":false,"code":401,"message":"bad key"}),
+                InvalidKey,
+            ),
+            (json!({"code":"403","msg":"sk-private"}), InvalidKey),
+            (json!({"code":429,"message":"sk-private"}), QuotaExhausted),
+            (
+                json!({"code":404,"msg":"<html>sk-private</html>"}),
+                EndpointOrModelMismatch,
+            ),
+            (
+                json!({"choices":[{}],"error":"invalid_api_key sk-private"}),
+                InvalidKey,
+            ),
+            (
+                json!({"choices":[{}],"success":false}),
+                EndpointOrModelMismatch,
+            ),
+            (
+                json!({"output_text":"ok","status":"failed"}),
+                EndpointOrModelMismatch,
+            ),
+            (
+                json!({"type":"error","content":[{}]}),
+                EndpointOrModelMismatch,
+            ),
+        ] {
+            for protocol in [
+                ApiProtocol::Chat,
+                ApiProtocol::Responses,
+                ApiProtocol::Anthropic,
+            ] {
+                let result = assert_outcome(
+                    validate_probe_response_body(protocol, &serde_json::to_vec(&body).unwrap()),
+                    category,
+                );
+                assert!(!result.message.contains("sk-private"));
+                assert!(!result.message.contains("<html>"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requires_a_json_media_type_even_with_http_200() {
+        for content_type in [
+            None,
+            Some("text/plain"),
+            Some("text/html"),
+            Some("fake+json"),
+        ] {
+            let mut resp = http::Response::builder();
+            if let Some(value) = content_type {
+                resp = resp.header(header::CONTENT_TYPE, value);
+            }
+            let body = if content_type == Some("text/html") {
+                "<html>private login</html>"
+            } else {
+                r#"{"choices":[{}]}"#
+            };
+            let result = assert_outcome(
+                classify_response(ApiProtocol::Chat, resp.body(body).unwrap().into()).await,
+                SavedModelProbeCategory::EndpointOrModelMismatch,
+            );
+            assert!(result.message.contains("接口返回非 JSON 内容"));
+            assert!(!result.message.contains("private login"));
+        }
+        for content_type in [
+            "Application/JSON; charset=utf-8",
+            "application/vnd.gateway+JSON; charset=UTF-8",
+        ] {
+            let resp = http::Response::builder()
+                .header(header::CONTENT_TYPE, content_type)
+                .body(r#"{"choices":[{}]}"#)
+                .unwrap();
+            assert_outcome(
+                classify_response(ApiProtocol::Chat, resp.into()).await,
+                SavedModelProbeCategory::Ok,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounds_streamed_bodies_even_when_the_first_64_kib_is_valid_json() {
+        let mut exact = br#"{"choices":[{}]}"#.to_vec();
+        exact.resize(MAX_PROBE_BODY_BYTES, b' ');
+        for oversized in [false, true] {
+            let mut chunks = vec![Ok::<_, std::io::Error>(exact.clone())];
+            if oversized {
+                chunks.push(Ok(vec![b' ']));
+            }
+            let stream = reqwest::Body::wrap_stream(futures::stream::iter(chunks));
+            let resp = http::Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(stream)
+                .unwrap();
+            let verdict = classify_response(ApiProtocol::Chat, resp.into()).await;
+            if oversized {
+                assert!(
+                    assert_outcome(verdict, SavedModelProbeCategory::EndpointOrModelMismatch)
+                        .message
+                        .contains("64 KiB")
+                );
+            } else {
+                assert_outcome(verdict, SavedModelProbeCategory::Ok);
+            }
+        }
+    }
+
+    #[test]
+    fn request_has_one_json_content_type_user_agent_and_protocol_auth() {
+        use AnthropicAuthMode::{ApiKeyHeader, BearerToken};
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (protocol, mode) in [
+            (ApiProtocol::Chat, ApiKeyHeader),
+            (ApiProtocol::Responses, ApiKeyHeader),
+            (ApiProtocol::Anthropic, ApiKeyHeader),
+            (ApiProtocol::Anthropic, BearerToken),
+        ] {
+            let spec = ResolvedProbeSpec {
+                url: "https://example.test".into(),
+                api_key: Some("test-key".into()),
+                user_agent: header::HeaderValue::from_static(DEFAULT_USER_AGENT),
+                protocol,
+                anthropic_auth: mode,
+                model_id: "test-model".into(),
+            };
+            let req = build_probe_request(&client, &spec)
+                .unwrap()
+                .build()
+                .unwrap();
+            let headers = req.headers();
+            assert_eq!(headers.get_all(header::CONTENT_TYPE).iter().count(), 1);
+            assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+            assert_eq!(headers[header::ACCEPT], "application/json");
+            assert_eq!(
+                headers[header::USER_AGENT],
+                concat!("FyAgent/", env!("CARGO_PKG_VERSION"))
+            );
+            if protocol == ApiProtocol::Anthropic {
+                assert_eq!(headers["anthropic-version"], "2023-06-01");
+            }
+            if protocol == ApiProtocol::Anthropic && mode == ApiKeyHeader {
+                assert_eq!(headers["x-api-key"], "test-key");
+            } else {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer test-key");
+            }
+            let body: Value =
+                serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body["model"], "test-model");
+        }
+    }
+
+    #[test]
+    fn saved_provider_user_agent_takes_precedence_over_the_default() {
+        let provider = serde_json::from_value(json!({
+            "id": "test", "name": "test",
+            "settingsConfig": {"env": {"ANTHROPIC_BASE_URL": "https://example.test"}},
+            "meta": {"customUserAgent": "CustomGateway/1"}
+        }))
+        .unwrap();
+        let spec = extract_provider_probe_spec(
+            BatchSetupTargetId::Claude,
+            &AppType::Claude,
+            &provider,
+            "test",
+        )
+        .unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let req = build_probe_request(&client, &spec)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(req.headers().get_all(header::USER_AGENT).iter().count(), 1);
+        assert_eq!(req.headers()[header::USER_AGENT], "CustomGateway/1");
+    }
+
+    #[test]
+    fn classifies_non_success_http_statuses() {
         assert_eq!(
-            classify_http_probe_status(200).0,
-            SavedModelProbeCategory::Ok
-        );
-        assert_eq!(
-            classify_http_probe_status(401).0,
+            classify_http_failure(401).0,
             SavedModelProbeCategory::InvalidKey
         );
         assert_eq!(
-            classify_http_probe_status(403).0,
+            classify_http_failure(403).0,
             SavedModelProbeCategory::InvalidKey
         );
         assert_eq!(
-            classify_http_probe_status(402).0,
+            classify_http_failure(402).0,
             SavedModelProbeCategory::QuotaExhausted
         );
         assert_eq!(
-            classify_http_probe_status(429).0,
+            classify_http_failure(429).0,
             SavedModelProbeCategory::QuotaExhausted
         );
         assert_eq!(
-            classify_http_probe_status(404).0,
+            classify_http_failure(404).0,
             SavedModelProbeCategory::EndpointOrModelMismatch
         );
         assert_eq!(
-            classify_http_probe_status(502).0,
+            classify_http_failure(502).0,
             SavedModelProbeCategory::NetworkUnreachable
         );
     }

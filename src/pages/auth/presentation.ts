@@ -185,6 +185,39 @@ export function formatAuthenticatedAt(value: string | null): string {
   }).format(date);
 }
 
+export function formatVerifiedAt(
+  timestampMs: number | null | undefined,
+): string {
+  if (
+    typeof timestampMs !== "number" ||
+    !Number.isFinite(timestampMs) ||
+    timestampMs <= 0
+  ) {
+    return "尚未核验";
+  }
+  const date = new Date(timestampMs);
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  return new Intl.DateTimeFormat(
+    "zh-CN",
+    sameDay
+      ? {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false,
+        }
+      : {
+          dateStyle: "short",
+          timeStyle: "medium",
+          hour12: false,
+        },
+  ).format(date);
+}
+
 const quotaWindowLabels: Record<
   (typeof MANAGED_AUTH_QUOTA_WINDOW_IDS)[number],
   string
