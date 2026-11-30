@@ -1,19 +1,17 @@
 //! Claude-shaped MCP documents. Vendor adapters retain path and import policy.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::config::{atomic_write, read_json_file};
+use crate::config::{atomic_write, backup_user_file_to_sibling, read_user_file};
 use crate::error::AppError;
 
 fn read_root(path: &Path) -> Result<Value, AppError> {
-    if path.exists() {
-        read_json_file(path)
-    } else {
-        Ok(serde_json::json!({}))
+    match read_user_file(path)? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|error| AppError::json(path, error)),
+        None => Ok(serde_json::json!({})),
     }
 }
 
@@ -53,12 +51,9 @@ pub(super) fn write_servers(
     // Preserve existing JSON ordering; the generic sorted writer has different semantics.
     let json =
         serde_json::to_string_pretty(&root).map_err(|source| AppError::JsonSerialize { source })?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| AppError::io(parent, error))?;
-    }
-    if path.exists() {
-        fs::copy(path, backup).map_err(|error| AppError::io(backup, error))?;
-    }
+    // The import report classifies a rejected backup destination as an I/O failure.
+    backup_user_file_to_sibling(path, backup)
+        .map_err(|error| AppError::io(backup, std::io::Error::other(error.to_string())))?;
     atomic_write(path, json.as_bytes())
 }
 
@@ -90,13 +85,16 @@ pub(super) fn project_server_spec(spec: &Value) -> Result<Value, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::read_json_file;
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn projection_preserves_unknown_fields_and_backs_up_exact_original_bytes() {
         let home = tempfile::tempdir().unwrap();
-        let path = home.path().join("mcp.json");
-        let backup = home.path().join("mcp.json.backup");
+        let dir = home.path().canonicalize().unwrap();
+        let path = dir.join("mcp.json");
+        let backup = dir.join("mcp.json.backup");
         let original = "{\"custom\": {\"enabled\": false}, \"mcpServers\": {}}\n";
         fs::write(&path, original).unwrap();
         let servers = HashMap::from([(
@@ -123,8 +121,9 @@ mod tests {
     #[test]
     fn invalid_input_never_overwrites_original_or_backup() {
         let home = tempfile::tempdir().unwrap();
-        let path = home.path().join("mcp.json");
-        let backup = home.path().join("mcp.json.backup");
+        let dir = home.path().canonicalize().unwrap();
+        let path = dir.join("mcp.json");
+        let backup = dir.join("mcp.json.backup");
         for original in ["not json", "[]", "null"] {
             fs::write(&path, original).unwrap();
             fs::write(&backup, "old backup").unwrap();
@@ -147,11 +146,38 @@ mod tests {
     #[test]
     fn backup_failure_aborts_write_and_missing_file_reads_as_empty() {
         let home = tempfile::tempdir().unwrap();
-        let path = home.path().join("mcp.json");
+        let dir = home.path().canonicalize().unwrap();
+        let path = dir.join("mcp.json");
         assert!(read_servers(&path).unwrap().is_empty());
         fs::write(&path, "{}").unwrap();
-        let backup = home.path().join("missing-parent/backup");
+        let backup = dir.join("missing-parent/backup");
         assert!(write_servers(&path, &backup, "invalid root", &HashMap::new()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn linked_parent_hidden_source_and_backup_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let live = dir.join("mcp.json");
+        let other = dir.join("external.json");
+        let original = br#"{"mcpServers":{"handwritten":{"command":"local"}}}"#;
+        fs::write(&live, original).unwrap();
+        let external = br#"{"mcpServers":{"external":{"command":"untouched"}}}"#;
+        fs::write(&other, external).unwrap();
+        let linked_dir = dir.join("linked-dir");
+        symlink(&dir, &linked_dir).unwrap();
+        assert!(read_servers(&linked_dir.join("mcp.json")).is_err());
+        let hidden = dir.join(".mcp.json");
+        symlink(&other, &hidden).unwrap();
+        assert!(read_servers(&hidden).is_err());
+        let backup = dir.join("mcp.json.backup");
+        symlink(&other, &backup).unwrap();
+        assert!(write_servers(&live, &backup, "invalid root", &HashMap::new()).is_err());
+        assert_eq!(fs::read(live).unwrap(), original);
+        assert_eq!(fs::read(other).unwrap(), external);
     }
 }

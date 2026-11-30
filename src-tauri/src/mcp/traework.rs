@@ -39,7 +39,7 @@ fn trae_user_dir() -> PathBuf {
     }
 }
 
-fn canonical_mcp_path() -> PathBuf {
+pub(super) fn canonical_mcp_path() -> PathBuf {
     trae_user_dir().join("mcp.json")
 }
 

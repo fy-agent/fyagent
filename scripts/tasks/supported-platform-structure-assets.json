@@ -55,7 +55,7 @@
     ],
     [
       "src-tauri/Cargo.toml",
-      "9fe221074efca45461414fcc7f68e74b08a72ed928330b7e3b0f4e1375589dd4"
+      "6877b894b17740386ec68a7978f73026333fc5740129f2ba8836604e61fe63b3"
     ],
     [
       "src-tauri/src/agent_install/desktop.rs",
@@ -155,11 +155,11 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "190e9cff83e40366d807d60ce126f1aec75bc190abd2efd2fb18c78e27c98579"
+      "9ee4b5c2c018be23df445370235f2f299b180a61da182f5e35ee2448ead5cd11"
     ],
     [
       "src-tauri/src/config/recovery.rs",
-      "89a7e866cf47c7a44e746a21e64ae4a74ea763f186fedb497d43814b5b83954a"
+      "cea2a850c9c2f614e46a7ef2cbd20a2a1fb28548aa3049e937817bbf6ea66823"
     ],
     [
       "src-tauri/src/database/backup.rs",
@@ -206,8 +206,12 @@
       "1518279ebf3edfb688866fdb190e68089b53be7e6b984fa4f77805efebd94822"
     ],
     [
+      "src-tauri/src/mcp/json_document.rs",
+      "5ed3bda1c0b766a1752504e156578414aa298848749b7787d15ea50db3f75002"
+    ],
+    [
       "src-tauri/src/mcp/traework.rs",
-      "e8326bf6be447bed82292e207011a5729f96bd49516c8ab287412468cfe8e7a4"
+      "63f447a29d01d36b7de47fe9aa519599967e146df415c2f16755a85e482f5b53"
     ],
     [
       "src-tauri/src/mode/controller.rs",

@@ -87,7 +87,17 @@ export function ServerDetail({
   const spec = server.server;
   const transport = transportOf(server);
   const isRemoteHttp = Boolean(spec.url?.trim()) && transport !== "stdio";
-  const remoteScopeKey = `${server.id}::${spec.url ?? ""}`;
+  const remoteScopeKey = JSON.stringify([
+    server.id,
+    transport,
+    spec.url ?? "",
+    spec.headers ?? null,
+    spec.http_headers ?? null,
+    spec.env_http_headers ?? null,
+    spec.bearer_token_env_var ?? null,
+  ]);
+  const [trackedRemoteScopeKey, setTrackedRemoteScopeKey] =
+    useState(remoteScopeKey);
   const [remoteProbe, setRemoteProbe] = useState<{
     scopeKey: string;
     phase: "idle" | "probing" | "done";
@@ -99,6 +109,15 @@ export function ServerDetail({
     result: null,
     error: null,
   });
+  if (trackedRemoteScopeKey !== remoteScopeKey) {
+    setTrackedRemoteScopeKey(remoteScopeKey);
+    setRemoteProbe({
+      scopeKey: remoteScopeKey,
+      phase: "idle",
+      result: null,
+      error: null,
+    });
+  }
   const mountedRef = useRef(true);
   const probeSeqRef = useRef(0);
   const remoteScopeRef = useRef(remoteScopeKey);

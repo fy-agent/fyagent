@@ -59,3 +59,21 @@ pub(crate) use validation::{
 pub use workbuddy::{
     import_from_workbuddy, remove_server_from_workbuddy, sync_single_server_to_workbuddy,
 };
+
+/// Resolve the same primary file as the native single-server adapter.
+pub(crate) fn live_config_path(
+    target: crate::app_config::McpTargetId,
+) -> Result<std::path::PathBuf, crate::error::AppError> {
+    use crate::app_config::McpTargetId::*;
+    Ok(match target {
+        Claude => crate::config::get_claude_mcp_path(),
+        Codex => crate::codex_config::get_codex_config_path(),
+        Gemini => crate::gemini_config::get_gemini_settings_path(),
+        GrokBuild => crate::grok_config::get_grok_config_path(),
+        OpenCode => crate::opencode_config::try_get_opencode_config_path()?,
+        Hermes => crate::hermes_config::get_hermes_config_path(),
+        WorkBuddy => workbuddy::canonical_mcp_path(),
+        QoderWork => qoderwork::canonical_mcp_path(),
+        TraeWork => traework::canonical_mcp_path(),
+    })
+}
