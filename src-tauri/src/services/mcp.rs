@@ -290,7 +290,9 @@ impl McpService {
         let mut implicit_http = HashSet::new();
         match target {
             McpTargetId::Claude => mcp::import_from_claude(&mut config)?,
-            McpTargetId::Codex => mcp::import_from_codex(&mut config)?,
+            McpTargetId::Codex => {
+                mcp::import_from_codex_with_implicit_http(&mut config, &mut implicit_http)?
+            }
             McpTargetId::Gemini => mcp::import_from_gemini(&mut config)?,
             McpTargetId::GrokBuild => mcp::import_from_grokbuild(&mut config)?,
             McpTargetId::OpenCode => mcp::import_from_opencode(&mut config, &mut implicit_http)?,
@@ -392,27 +394,28 @@ impl McpService {
     /// 应用的 MCP 状态陈旧。全部跑完后若有失败，聚合成一个错误上报，
     /// 保留调用方的可见性。
     pub fn sync_all_enabled(state: &AppState) -> Result<(), AppError> {
-        Self::sync_all_enabled_with_locking(state, true)
+        Self::sync_all_enabled_with_locking(state, false)
     }
 
     pub(crate) fn sync_all_enabled_inner(state: &AppState) -> Result<(), AppError> {
-        Self::sync_all_enabled_with_locking(state, false)
+        Self::sync_all_enabled_with_locking(state, true)
     }
 
     fn sync_all_enabled_with_locking(
         state: &AppState,
-        lock_each_app: bool,
+        app_locks_held: bool,
     ) -> Result<(), AppError> {
-        let servers = Self::get_all_servers(state)?;
-
         let mut failures: Vec<String> = Vec::new();
         for target in McpTargetId::all() {
-            let _guard = lock_each_app.then(|| {
+            // Provider restore already owns the AppType locks, but not the MCP-only locks.
+            let _guard = (!app_locks_held || target.as_app_type().is_none()).then(|| {
                 futures::executor::block_on(
                     state.proxy_service.lock_switch_for_app(target.as_str()),
                 )
             });
-            if let Err(err) = Self::project_servers_to_target(&servers, &target) {
+            let result = Self::get_all_servers(state)
+                .and_then(|servers| Self::project_servers_to_target(&servers, &target));
+            if let Err(err) = result {
                 log::warn!("同步 MCP 到 {target:?} 失败: {err}");
                 failures.push(format!("{}: {err}", target.as_str()));
             }

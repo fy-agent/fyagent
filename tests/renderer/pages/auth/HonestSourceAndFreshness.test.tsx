@@ -58,7 +58,7 @@ function renderAuth(ports: FeaturePorts, route = "/auth") {
 }
 
 describe("AuthPage honest source, freshness, and stale-result guards (#454)", () => {
-  it("shows honest unknown-source badge, last verified time, and 1 direct repair action", async () => {
+  it("shows an unknown source despite a provider label, last verified time, and a repair action", async () => {
     const user = userEvent.setup();
     const overview = managedAuthOverviewFixture();
     overview.connections = overview.connections.map((item) =>
@@ -66,7 +66,7 @@ describe("AuthPage honest source, freshness, and stale-result guards (#454)", ()
         ? {
             ...item,
             requestMode: "unknown",
-            requestProviderLabel: null,
+            requestProviderLabel: "openai",
             allowedActions: [],
           }
         : item,
@@ -81,6 +81,7 @@ describe("AuthPage honest source, freshness, and stale-result guards (#454)", ()
     });
     expect(within(detail).getByText("暂时无法确认")).toBeVisible();
     expect(within(detail).getByText("来源未知")).toBeVisible();
+    expect(within(detail).queryByText("openai")).not.toBeInTheDocument();
     expect(within(detail).getByText("上次核验")).toBeVisible();
     expect(screen.getByTestId("managed-auth-last-verified")).toHaveTextContent(
       /上次核验：.*\d{2}:\d{2}:\d{2}/,

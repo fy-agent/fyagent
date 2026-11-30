@@ -217,6 +217,7 @@ export function redactMcpUrl(url: string): string {
     }
     const query = pairs
       .map(([key, value]) => {
+        if (hasEmbeddedSensitiveUrl(key)) return REDACTED_SECRET;
         const encodedValue =
           isSensitiveHeaderName(key) || hasEmbeddedSensitiveUrl(value)
             ? REDACTED_SECRET

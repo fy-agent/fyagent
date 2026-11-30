@@ -6,6 +6,7 @@ import type {
   McpInstallValues,
 } from "./catalog";
 import { mcpInstallDestination } from "../../shared/features/helpers";
+import { MCP_IMPORT_SOURCES } from "../../shared/features/mcp";
 import { currentMcpLaunchPlatform } from "../../shared/features/mcpLaunch";
 import { redactMcpArgs, redactMcpUrl } from "../../shared/features/mcpSecurity";
 import {
@@ -64,6 +65,7 @@ export function InstallDialog({
   item,
   busy,
   overwrite,
+  existingServer,
   defaultTarget,
   onClose,
   onInstall,
@@ -72,6 +74,7 @@ export function InstallDialog({
   originRef?: DialogOriginRef;
   busy: boolean;
   overwrite: boolean;
+  existingServer?: McpServer;
   defaultTarget: McpTargetId;
   onClose: () => void;
   onInstall: (
@@ -119,6 +122,10 @@ export function InstallDialog({
     }
   }, [picking, item, values, chosenTarget, platform]);
 
+  const removedTargets = MCP_IMPORT_SOURCES.filter(
+    ({ id }) =>
+      existingServer?.apps[id] && previewServer && !previewServer.apps[id],
+  );
   const previewSpec = previewServer?.server;
   const previewEnvKeys = previewSpec?.env ? Object.keys(previewSpec.env) : [];
   const previewHeaderKeys = previewSpec?.headers
@@ -145,7 +152,9 @@ export function InstallDialog({
       title={overwrite ? `重新配置 ${item.name}` : `安装 ${item.name}`}
       description={
         picking
-          ? "填写业务参数。下一步将确认启动命令或远程地址、目标配置路径与环境变量键名后再写入。"
+          ? item.fields.length > 0
+            ? "填写参数并选择安装目标。下一步可查看将写入的配置。"
+            : "选择安装目标。下一步可查看将写入的配置。"
           : `将安装到 ${skillTargetLabel(chosenTarget)}。确认以下配置事实与路径后再写入。`
       }
       actions={
@@ -170,7 +179,7 @@ export function InstallDialog({
             <Button
               className="fy-control-button-primary"
               onClick={submit}
-              disabled={busy}
+              disabled={busy || !previewServer}
             >
               {busy ? "安装中…" : overwrite ? "确认覆盖安装" : "确认安装"}
             </Button>
@@ -219,7 +228,20 @@ export function InstallDialog({
           ) : null}
           <InstallPathPreview
             path={mcpInstallDestination(chosenTarget, platform)}
+            note="路径按默认配置目录显示。若已自定义目录，将使用对应的配置文件。"
           />
+          {removedTargets.length > 0 && (
+            <section className="fy-feature-info-card" aria-label="将移除的目标">
+              <p>以下目标的配置文件将移除该 MCP 服务：</p>
+              <ul>
+                {removedTargets.map(({ id, label }) => (
+                  <li key={id}>
+                    {label} · <code>{mcpInstallDestination(id, platform)}</code>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           {previewSpec ? (
             <section
               className="fy-feature-info-card"

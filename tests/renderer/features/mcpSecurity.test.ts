@@ -44,6 +44,20 @@ describe("MCP secret redaction", () => {
     }
   });
 
+  it.each([
+    "sk-proj-secret123",
+    "%73k-proj-secret123",
+    "redirect%3Ftoken%3Dprivate-value",
+    "ghp_canary=other-private-value",
+  ])(
+    "redacts the entire query entry for a credential-bearing key: %s",
+    (entry) => {
+      expect(
+        redactMcpUrl(`https://mcp.example/sse?lang=zh&${entry}&page=1`),
+      ).toBe("https://mcp.example/sse?lang=zh&••••••&page=1");
+    },
+  );
+
   it("masks credential formats in decoded path segments and ordinary query values", () => {
     for (const value of [
       "%73k-path",

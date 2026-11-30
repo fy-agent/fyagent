@@ -10,6 +10,7 @@ impl SkillService {
         db: &Database,
         mut skill: InstalledSkill,
         omitted_large_files: usize,
+        completeness_verified: bool,
         write_staged: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Vec<String>> {
         let _guard = skill_state_write_guard();
@@ -24,6 +25,7 @@ impl SkillService {
         let backup = root.join(format!(".fyagent-import-backup-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&incoming)?;
         write_staged(&incoming)?;
+        Self::validate_sync_source_dir(&incoming, &skill.directory)?;
         let after = Self::scan_vendor_tree(&incoming)?;
         // Pack projection may have omitted binaries and large files. Record
         // the local installation, never the exporting machine's discovery hash.
@@ -45,6 +47,11 @@ impl SkillService {
         let before = match fs::symlink_metadata(&dest) {
             Ok(_) if omitted_large_files > 0 => {
                 bail!("导入冲突：迁移包省略了 {omitted_large_files} 个文件，已保留现有 Skill 安装、应用副本和数据库记录");
+            }
+            Ok(_) if !completeness_verified => {
+                bail!(
+                    "导入冲突：迁移包未确认 Skill 文件完整性，已保留现有安装、应用副本和数据库记录"
+                );
             }
             Ok(_) => {
                 let baseline = previous
@@ -142,6 +149,22 @@ impl SkillService {
                 ));
             }
         }
+        if let Some(previous) = previous {
+            for target in previous.apps.enabled_targets() {
+                if skill.apps.is_enabled_for_target(&target) {
+                    continue;
+                }
+                if let Err(error) =
+                    Self::remove_pre_import_copy(&root, &skill, &target, before.as_ref())
+                {
+                    warnings.push(format!(
+                        "清理 Skill「{}」在 {} 的旧副本失败：{error:#}",
+                        skill.name,
+                        target.as_str()
+                    ));
+                }
+            }
+        }
         if let Err(error) = stage.close() {
             warnings.push(format!(
                 "Skill「{}」已导入，暂存目录清理失败：{error}",
@@ -149,6 +172,37 @@ impl SkillService {
             ));
         }
         Ok(warnings)
+    }
+
+    fn remove_pre_import_copy(
+        root: &Path,
+        skill: &InstalledSkill,
+        target: &SkillTargetId,
+        before: Option<&VendorTreeSnapshot>,
+    ) -> Result<()> {
+        let app_dir = Self::get_distinct_app_skills_dir(root, target)?;
+        let dest = app_dir.join(&skill.directory);
+        match fs::symlink_metadata(&dest) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        // Different apps may share a custom skills root.
+        for enabled in skill.apps.enabled_targets() {
+            if Self::paths_alias(&app_dir, &Self::get_target_skills_dir(&enabled)?) {
+                return Ok(());
+            }
+        }
+        Self::require_writable_skill_path(&dest)?;
+        let old = before.ok_or_else(|| anyhow!("缺少原 Skill 目录，已保留应用副本"))?;
+        if !old.has_same_content(&Self::scan_vendor_tree(&dest)?) {
+            bail!("应用副本已有外部修改，已保留原目录");
+        }
+        if target.requires_copy() {
+            Self::remove_vendor_dest(&crate::config::get_home_dir(), &dest)
+        } else {
+            Self::remove_path(&dest)
+        }
     }
 
     fn project_imported_skill(

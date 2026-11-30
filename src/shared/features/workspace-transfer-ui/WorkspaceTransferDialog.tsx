@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { useFeatures } from "../provider";
 import { featureKeys } from "../queries";
@@ -8,6 +8,7 @@ import type {
   RemotePathMapping,
   RemotePushApplyResult,
   RemotePushPreviewResult,
+  RemotePushRequest,
   SessionProjectionMode,
   SshConnectionTestResult,
   SshHostEntry,
@@ -17,6 +18,7 @@ import type {
   WorkspacePackExportPreview,
   WorkspacePackImportOutcome,
   WorkspacePackImportPreview,
+  WslSyncRequest,
 } from "../workspace-transfer";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
@@ -156,6 +158,59 @@ function defaultExportOptions(): WorkspacePackExportOptions {
   };
 }
 
+function useTransferPreview<Request>(context: string | null) {
+  const generation = useRef(0);
+  const [state, setState] = useState<
+    | { status: "pending"; token: number }
+    | { status: "failed"; error: string }
+    | { status: "ready"; request: Request; result: RemotePushPreviewResult }
+    | null
+  >(null);
+  const [previousContext, setPreviousContext] = useState(context);
+
+  // A refreshed WSL list may select a different default without a form edit.
+  if (context !== previousContext) {
+    setPreviousContext(context);
+    setState(null);
+  }
+
+  const invalidate = () => {
+    setState(null);
+  };
+
+  const preview = async (
+    request: Request,
+    load: (request: Request) => Promise<RemotePushPreviewResult>,
+    fallbackError: string,
+  ) => {
+    const token = ++generation.current;
+    setState({ status: "pending", token });
+    let settled: NonNullable<typeof state>;
+    try {
+      const result = await load(request);
+      settled = { status: "ready", request, result };
+    } catch (err) {
+      settled = {
+        status: "failed",
+        error: err instanceof Error ? err.message : fallbackError,
+      };
+    }
+    setState((current) =>
+      current?.status === "pending" && current.token === token
+        ? settled
+        : current,
+    );
+  };
+
+  return {
+    accepted: state?.status === "ready" ? state : null,
+    error: state?.status === "failed" ? state.error : null,
+    pending: state?.status === "pending",
+    invalidate,
+    preview,
+  };
+}
+
 export function WorkspaceTransferDialog({
   open,
   originRef,
@@ -228,14 +283,11 @@ export function WorkspaceTransferDialog({
   });
   const [sshTestResult, setSshTestResult] =
     useState<SshConnectionTestResult | null>(null);
-  const [sshPreview, setSshPreview] = useState<RemotePushPreviewResult | null>(
-    null,
-  );
   const [sshOutcome, setSshOutcome] = useState<RemotePushApplyResult | null>(
     null,
   );
-  const [sshBusy, setSshBusy] = useState(false);
-  const [sshError, setSshError] = useState<string | null>(null);
+  const [sshActionBusy, setSshBusy] = useState(false);
+  const [sshActionError, setSshError] = useState<string | null>(null);
 
   // ── WSL sync state ──
   const wslDistrosQuery = useQuery({
@@ -252,14 +304,11 @@ export function WorkspaceTransferDialog({
     includePrompts: true,
     includeSkills: true,
   });
-  const [wslPreview, setWslPreview] = useState<RemotePushPreviewResult | null>(
-    null,
-  );
   const [wslOutcome, setWslOutcome] = useState<RemotePushApplyResult | null>(
     null,
   );
-  const [wslBusy, setWslBusy] = useState(false);
-  const [wslError, setWslError] = useState<string | null>(null);
+  const [wslActionBusy, setWslBusy] = useState(false);
+  const [wslActionError, setWslError] = useState<string | null>(null);
 
   const wslStatus = wslDistrosQuery.data;
   const effectiveWslDistro =
@@ -267,6 +316,18 @@ export function WorkspaceTransferDialog({
     wslStatus?.distros.find((d) => d.isDefault)?.name ||
     wslStatus?.distros[0]?.name ||
     "";
+
+  const sshPlan = useTransferPreview<RemotePushRequest>(open ? "ssh" : null);
+  const sshError = sshActionError ?? sshPlan.error;
+  const sshPreview = sshPlan.accepted?.result;
+  const sshBusy = sshActionBusy || sshPlan.pending;
+
+  const wslPlan = useTransferPreview<WslSyncRequest>(
+    open ? effectiveWslDistro : null,
+  );
+  const wslError = wslActionError ?? wslPlan.error;
+  const wslPreview = wslPlan.accepted?.result;
+  const wslBusy = wslActionBusy || wslPlan.pending;
 
   const updateExportOption = <K extends keyof WorkspacePackExportOptions>(
     key: K,
@@ -456,7 +517,7 @@ export function WorkspaceTransferDialog({
 
   const resetSshTransientState = () => {
     setSshTestResult(null);
-    setSshPreview(null);
+    sshPlan.invalidate();
     setSshOutcome(null);
     setSshError(null);
   };
@@ -579,42 +640,28 @@ export function WorkspaceTransferDialog({
       setSshError(validated.error);
       return;
     }
-    setSshBusy(true);
     setSshError(null);
     setSshOutcome(null);
-    try {
-      const pathMapping = toOptionalPathMapping(sshPathMapping);
-      const preview = await ports.workspaceTransfer.previewSshPush({
+    const pathMapping = toOptionalPathMapping(sshPathMapping);
+    await sshPlan.preview(
+      {
         target: validated.target,
-        selection: sshSelection,
+        selection: { ...sshSelection },
         ...(pathMapping ? { pathMapping } : {}),
-      });
-      setSshPreview(preview);
-    } catch (err) {
-      setSshError(
-        err instanceof Error ? err.message : "生成远端推送清单失败。",
-      );
-    } finally {
-      setSshBusy(false);
-    }
+      },
+      (request) => ports.workspaceTransfer.previewSshPush(request),
+      "生成远端推送清单失败。",
+    );
   };
 
   const handleApplySsh = async () => {
-    if (!sshHost.trim()) return;
-    const validated = buildValidatedSshTarget();
-    if (!validated.ok) {
-      setSshError(validated.error);
-      return;
-    }
+    if (!sshPlan.accepted) return;
     setSshBusy(true);
     setSshError(null);
     try {
-      const pathMapping = toOptionalPathMapping(sshPathMapping);
-      const outcome = await ports.workspaceTransfer.applySshPush({
-        target: validated.target,
-        selection: sshSelection,
-        ...(pathMapping ? { pathMapping } : {}),
-      });
+      const outcome = await ports.workspaceTransfer.applySshPush(
+        sshPlan.accepted.request,
+      );
       setSshOutcome(outcome);
     } catch (err) {
       setSshError(err instanceof Error ? err.message : "远程配置推送失败。");
@@ -624,7 +671,7 @@ export function WorkspaceTransferDialog({
   };
 
   const resetWslTransientState = () => {
-    setWslPreview(null);
+    wslPlan.invalidate();
     setWslOutcome(null);
     setWslError(null);
   };
@@ -634,37 +681,28 @@ export function WorkspaceTransferDialog({
       setWslError("请先选择或填写目标 WSL 发行版名称。");
       return;
     }
-    setWslBusy(true);
     setWslError(null);
     setWslOutcome(null);
-    try {
-      const pathMapping = toOptionalPathMapping(wslPathMapping);
-      const preview = await ports.workspaceTransfer.previewWslSync({
+    const pathMapping = toOptionalPathMapping(wslPathMapping);
+    await wslPlan.preview(
+      {
         distro: effectiveWslDistro,
-        selection: wslSelection,
+        selection: { ...wslSelection },
         ...(pathMapping ? { pathMapping } : {}),
-      });
-      setWslPreview(preview);
-    } catch (err) {
-      setWslError(
-        err instanceof Error ? err.message : "生成 WSL 同步清单失败。",
-      );
-    } finally {
-      setWslBusy(false);
-    }
+      },
+      (request) => ports.workspaceTransfer.previewWslSync(request),
+      "生成 WSL 同步清单失败。",
+    );
   };
 
   const handleApplyWsl = async () => {
-    if (!effectiveWslDistro) return;
+    if (!wslPlan.accepted) return;
     setWslBusy(true);
     setWslError(null);
     try {
-      const pathMapping = toOptionalPathMapping(wslPathMapping);
-      const outcome = await ports.workspaceTransfer.applyWslSync({
-        distro: effectiveWslDistro,
-        selection: wslSelection,
-        ...(pathMapping ? { pathMapping } : {}),
-      });
+      const outcome = await ports.workspaceTransfer.applyWslSync(
+        wslPlan.accepted.request,
+      );
       setWslOutcome(outcome);
     } catch (err) {
       setWslError(err instanceof Error ? err.message : "同步到 WSL 失败。");
@@ -741,7 +779,7 @@ export function WorkspaceTransferDialog({
                 <Button
                   disabled={sshBusy}
                   onClick={() => {
-                    setSshPreview(null);
+                    sshPlan.invalidate();
                     setSshOutcome(null);
                   }}
                 >
@@ -769,7 +807,7 @@ export function WorkspaceTransferDialog({
               <Button
                 disabled={wslBusy}
                 onClick={() => {
-                  setWslPreview(null);
+                  wslPlan.invalidate();
                   setWslOutcome(null);
                 }}
               >
@@ -1399,7 +1437,7 @@ export function WorkspaceTransferDialog({
                           ...prev,
                           [key]: Boolean(v),
                         }));
-                        setSshPreview(null);
+                        sshPlan.invalidate();
                         setSshOutcome(null);
                       }}
                       label={label}

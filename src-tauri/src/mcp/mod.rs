@@ -29,6 +29,9 @@ pub use claude::{
     import_from_claude, remove_server_from_claude, sync_enabled_to_claude,
     sync_single_server_to_claude,
 };
+pub(crate) use codex::{
+    codex_import_matches, codex_server_to_toml_table, import_from_codex_with_implicit_http,
+};
 pub use codex::{
     import_from_codex, remove_server_from_codex, sync_enabled_to_codex, sync_single_server_to_codex,
 };

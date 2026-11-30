@@ -539,22 +539,84 @@ fn failed_status(status: &Value) -> bool {
     })
 }
 
+fn any_item(value: &Value, predicate: impl Fn(&Value) -> bool) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().any(predicate))
+}
+
+fn text_field(value: &Value, field: &str) -> bool {
+    nonempty_string(&value[field]).is_some()
+}
+
+fn named_function_call(value: &Value) -> bool {
+    text_field(value, "name") && value["arguments"].is_string()
+}
+
+fn chat_choice_has_output(choice: &Value) -> bool {
+    let message = &choice["message"];
+    text_field(choice, "text")
+        || text_field(message, "content")
+        || text_field(message, "refusal")
+        || any_item(&message["content"], |part| match part["type"].as_str() {
+            Some("text") => text_field(part, "text"),
+            Some("refusal") => text_field(part, "refusal"),
+            _ => false,
+        })
+        || named_function_call(&message["function_call"])
+        || any_item(&message["tool_calls"], |tool| match tool["type"].as_str() {
+            Some("function") => named_function_call(&tool["function"]),
+            Some("custom") => {
+                text_field(&tool["custom"], "name") && tool["custom"]["input"].is_string()
+            }
+            _ => false,
+        })
+}
+
+fn responses_item_has_output(item: &Value) -> bool {
+    match item["type"].as_str() {
+        Some("message") => any_item(&item["content"], |part| match part["type"].as_str() {
+            Some("output_text") => text_field(part, "text"),
+            Some("refusal") => text_field(part, "refusal"),
+            _ => false,
+        }),
+        Some("function_call") => named_function_call(item),
+        Some("custom_tool_call") => text_field(item, "name") && item["input"].is_string(),
+        Some(
+            "web_search_call"
+            | "file_search_call"
+            | "computer_call"
+            | "code_interpreter_call"
+            | "image_generation_call"
+            | "local_shell_call"
+            | "mcp_call",
+        ) => text_field(item, "id") && item["status"] == "completed",
+        Some("reasoning") => {
+            text_field(item, "encrypted_content")
+                || any_item(&item["summary"], |part| {
+                    part["type"] == "summary_text" && text_field(part, "text")
+                })
+        }
+        _ => false,
+    }
+}
+
 fn has_protocol_output(protocol: ApiProtocol, body: &Value) -> bool {
     match protocol {
-        ApiProtocol::Chat => body["choices"]
-            .as_array()
-            .and_then(|a| a.first())
-            .is_some_and(Value::is_object),
+        ApiProtocol::Chat => any_item(&body["choices"], chat_choice_has_output),
         ApiProtocol::Responses => {
-            body["output"].as_array().is_some_and(|a| !a.is_empty())
-                || nonempty_string(&body["output_text"]).is_some()
-                || (body["object"] == "response"
-                    && nonempty_string(&body["id"]).is_some()
-                    && nonempty_string(&body["status"]).is_some())
+            text_field(body, "output_text") || any_item(&body["output"], responses_item_has_output)
         }
         ApiProtocol::Anthropic => {
-            body["content"].as_array().is_some_and(|a| !a.is_empty())
-                || (body["type"] == "message" && nonempty_string(&body["id"]).is_some())
+            any_item(&body["content"], |block| match block["type"].as_str() {
+                Some("text") => text_field(block, "text"),
+                Some("tool_use" | "server_tool_use") => {
+                    text_field(block, "name") && block["input"].is_object()
+                }
+                Some("thinking") => text_field(block, "thinking"),
+                Some("redacted_thinking") => text_field(block, "data"),
+                _ => false,
+            })
         }
     }
 }
@@ -817,19 +879,31 @@ mod tests {
             (Chat, json!({"choices":[{"message":{"content":"ok"}}]})),
             (
                 Chat,
-                json!({"choices":[{}], "error":false, "code":401, "msg":"metadata"}),
+                json!({"choices":[{"message":{"content":"ok"}}], "error":false, "code":401, "msg":"metadata"}),
             ),
             (
                 Responses,
-                json!({"output":[{"type":"message"}], "error":null}),
+                json!({"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}], "error":null}),
             ),
             (Responses, json!({"output_text":"ok", "error":{}})),
             (
                 Responses,
-                json!({"object":"response","id":"r","status":"completed"}),
+                json!({"output":[{"type":"function_call","name":"ping","arguments":"{}"}]}),
+            ),
+            (
+                Responses,
+                json!({"output":[{"type":"web_search_call","id":"ws_1","status":"completed",
+                    "action":{"type":"search","query":"ping"}}]}),
             ),
             (Anthropic, json!({"content":[{"type":"text","text":"ok"}]})),
-            (Anthropic, json!({"type":"message","id":"m"})),
+            (
+                Anthropic,
+                json!({"content":[{"type":"tool_use","id":"t","name":"ping","input":{}}]}),
+            ),
+            (
+                Chat,
+                json!({"choices":[{"message":{"content":null,"tool_calls":[{"type":"function","function":{"name":"ping","arguments":"{}"}}]}}]}),
+            ),
         ] {
             assert_outcome(
                 validate_probe_response_body(protocol, &serde_json::to_vec(&body).unwrap()),
@@ -852,6 +926,26 @@ mod tests {
             (Responses, "{}"),
             (Anthropic, "{}"),
             (Chat, r#"{"choices":[]}"#),
+            (Chat, r#"{"choices":[{}]}"#),
+            (Chat, r#"{"choices":[{"message":{}}]}"#),
+            (
+                Chat,
+                r#"{"choices":[{"message":{"content":" ","tool_calls":[{}]}}]}"#,
+            ),
+            (Responses, r#"{"output":[null]}"#),
+            (
+                Responses,
+                r#"{"object":"response","id":"r","status":"completed","output":[{}]}"#,
+            ),
+            (
+                Responses,
+                r#"{"output":[{"type":"message","content":[null]}]}"#,
+            ),
+            (Anthropic, r#"{"type":"message","id":"m","content":[null]}"#),
+            (
+                Anthropic,
+                r#"{"content":[{"type":"text","text":""},{"type":"tool_use"}]}"#,
+            ),
             (Chat, r#"{"choices":[null,{}]}"#),
             (Chat, r#"{"output":[{}]}"#),
             (Responses, r#"{"choices":[{}]}"#),
@@ -945,7 +1039,7 @@ mod tests {
             let body = if content_type == Some("text/html") {
                 "<html>private login</html>"
             } else {
-                r#"{"choices":[{}]}"#
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#
             };
             let result = assert_outcome(
                 classify_response(ApiProtocol::Chat, resp.body(body).unwrap().into()).await,
@@ -960,7 +1054,7 @@ mod tests {
         ] {
             let resp = http::Response::builder()
                 .header(header::CONTENT_TYPE, content_type)
-                .body(r#"{"choices":[{}]}"#)
+                .body(r#"{"choices":[{"message":{"content":"ok"}}]}"#)
                 .unwrap();
             assert_outcome(
                 classify_response(ApiProtocol::Chat, resp.into()).await,
@@ -971,7 +1065,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounds_streamed_bodies_even_when_the_first_64_kib_is_valid_json() {
-        let mut exact = br#"{"choices":[{}]}"#.to_vec();
+        let mut exact = br#"{"choices":[{"message":{"content":"ok"}}]}"#.to_vec();
         exact.resize(MAX_PROBE_BODY_BYTES, b' ');
         for oversized in [false, true] {
             let mut chunks = vec![Ok::<_, std::io::Error>(exact.clone())];

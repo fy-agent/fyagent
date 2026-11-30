@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { AgentModelsSection } from "@/pages/agents/AgentModelsSection";
 import { PRODUCT_DIRECTORY } from "@/shared/features/directory";
+import type { OmpConfigRead } from "@/shared/features/omp";
 import { FeatureProvider } from "@/shared/features/provider";
 import { featureKeys } from "@/shared/features/queries";
 import type {
@@ -13,6 +14,7 @@ import type {
   ProviderAppId,
   ProviderLiveSummary,
   ProviderSummaryQueryData,
+  SavedModelProbeResult,
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 
@@ -46,23 +48,11 @@ function summary(
   };
 }
 
-function setup(
-  data: ProviderSummaryQueryData,
-  target: ProviderAppId = "codex",
-  failed = false,
-  cached = false,
+function renderSection(
+  ports: ReturnType<typeof createBrowserFeaturePorts>,
+  queryClient: QueryClient,
+  agentId: "codex" | "claude-code" | "grokbuild" | "omp",
 ) {
-  const ports = createBrowserFeaturePorts();
-  ports.providers.getSummary = vi.fn(async () => {
-    if (failed) throw new Error("private-native-error-secret-do-not-render");
-    return data;
-  });
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  if (cached)
-    queryClient.setQueryData(featureKeys.providerSummary(target), data);
-  const agentId = target === "claude" ? "claude-code" : target;
   const entry = PRODUCT_DIRECTORY.find(
     (candidate) => candidate.agentId === agentId,
   )!;
@@ -81,13 +71,6 @@ function setup(
       },
     ],
   };
-  const forbiddenCalls = [
-    vi.spyOn(ports.providers, "fetchModels"),
-    vi.spyOn(ports.providers, "checkModel"),
-    vi.spyOn(ports.providers, "checkReachability"),
-    vi.spyOn(ports.providers, "applyQuickSetupWithResult"),
-    vi.spyOn(ports.changePlans, "applyChangePlan"),
-  ];
   const onOpenManagement = vi.fn();
   render(
     <MemoryRouter>
@@ -102,6 +85,34 @@ function setup(
       </FeatureProvider>
     </MemoryRouter>,
   );
+  return onOpenManagement;
+}
+
+function setup(
+  data: ProviderSummaryQueryData,
+  target: ProviderAppId = "codex",
+  failed = false,
+  cached = false,
+) {
+  const ports = createBrowserFeaturePorts();
+  ports.providers.getSummary = vi.fn(async () => {
+    if (failed) throw new Error("private-native-error-secret-do-not-render");
+    return data;
+  });
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  if (cached)
+    queryClient.setQueryData(featureKeys.providerSummary(target), data);
+  const agentId = target === "claude" ? "claude-code" : target;
+  const forbiddenCalls = [
+    vi.spyOn(ports.providers, "fetchModels"),
+    vi.spyOn(ports.providers, "checkModel"),
+    vi.spyOn(ports.providers, "checkReachability"),
+    vi.spyOn(ports.providers, "applyQuickSetupWithResult"),
+    vi.spyOn(ports.changePlans, "applyChangePlan"),
+  ];
+  const onOpenManagement = renderSection(ports, queryClient, agentId);
   return { forbiddenCalls, ports, onOpenManagement };
 }
 
@@ -143,7 +154,9 @@ describe("AgentModelsSection actual files and saved plans", () => {
       setup(summary(live));
       expect(
         await screen.findByRole("region", { name: "实际配置文件" }),
-      ).toHaveTextContent(state === "missing" ? "配置文件尚未创建" : "尚未配置");
+      ).toHaveTextContent(
+        state === "missing" ? "配置文件尚未创建" : "尚未配置",
+      );
       expect(screen.getByText("saved-model")).toBeInTheDocument();
       expect(screen.queryByText("已生效")).not.toBeInTheDocument();
     },
@@ -168,7 +181,9 @@ describe("AgentModelsSection actual files and saved plans", () => {
     async (_label, live) => {
       const user = userEvent.setup();
       const { forbiddenCalls, onOpenManagement } = setup(summary(live));
-      expect(await screen.findByText(/无法读取当前配置文件/)).toBeInTheDocument();
+      expect(
+        await screen.findByText(/无法读取当前配置文件/),
+      ).toBeInTheDocument();
       expect(screen.getByText("saved-model")).toBeInTheDocument();
       expect(screen.queryByText("已生效")).not.toBeInTheDocument();
       await user.type(screen.getByRole("searchbox"), "saved-model");
@@ -203,4 +218,74 @@ describe("AgentModelsSection actual files and saved plans", () => {
       screen.queryByText(/private-native-error-secret/),
     ).not.toBeInTheDocument();
   });
+});
+
+it("invalidates completed and in-flight OMP probes when the same model configuration is refreshed", async () => {
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+  });
+  const snapshot: OmpConfigRead = {
+    profile: "default",
+    modelsPath: "models.yml",
+    configPath: "config.yml",
+    modelsRevision: "models-1",
+    configRevision: "config-1",
+    modelsFileStatus: "ok",
+    configFileStatus: "ok",
+    defaultModel: null,
+    providers: [
+      {
+        id: "saved",
+        baseUrl: "https://endpoint.example.test/v1",
+        api: "openai-completions",
+        auth: "apiKey",
+        hasApiKey: true,
+        hasCommandKey: false,
+        models: [{ id: "sample", name: null }],
+      },
+    ],
+  };
+  const ok: SavedModelProbeResult = {
+    category: "ok",
+    ok: true,
+    latencyMs: 25,
+    httpStatus: 200,
+    message: "端点有效响应",
+    verifiedAtMs: 1764000000000,
+    verificationStage: "endpoint_verified",
+  };
+  let finishProbe!: (result: SavedModelProbeResult) => void;
+  const pending = new Promise<SavedModelProbeResult>((resolve) => {
+    finishProbe = resolve;
+  });
+  ports.providers.probeSavedModel = vi
+    .fn()
+    .mockResolvedValueOnce(ok)
+    .mockReturnValueOnce(pending);
+  queryClient.setQueryData(featureKeys.ompConfig, snapshot, { updatedAt: 1 });
+  renderSection(ports, queryClient, "omp");
+  const button = screen.getByRole("button", { name: "测试模型 sample 连通性" });
+  await user.click(button);
+  expect(await screen.findByRole("status")).toHaveTextContent("端点有效响应");
+
+  // A key-only edit changes the native file revision but keeps redacted fields identical.
+  const rotated = { ...snapshot, modelsRevision: "models-2" };
+  act(() => {
+    queryClient.setQueryData(featureKeys.ompConfig, rotated, { updatedAt: 1 });
+  });
+  await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  await user.click(button);
+  expect(button).toBeDisabled();
+  // A newer read can also invalidate a probe without changing the visible snapshot.
+  act(() => {
+    queryClient.setQueryData(featureKeys.ompConfig, rotated, { updatedAt: 2 });
+  });
+  await waitFor(() => expect(button).toBeEnabled());
+  await act(async () => {
+    finishProbe(ok);
+    await pending;
+  });
+  expect(screen.queryByRole("status")).toBeNull();
 });

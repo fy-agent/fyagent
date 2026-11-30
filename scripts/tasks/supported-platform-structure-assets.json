@@ -394,12 +394,16 @@
       "98e90d130af85b29376213e8dd16019167c0a434078c1132bb5e99c7c1eb7530"
     ],
     [
+      "src-tauri/src/services/skill/assignment.rs",
+      "a524ec68891cb7825aeda645a3c62ef32b91f915c8228c66edc2030bccbcb16b"
+    ],
+    [
       "src-tauri/src/services/skill/linked_paths_tests.rs",
       "92cd56d4f3156b4929e345be8efa716d1c1161ffd6c21207412a571de991a59b"
     ],
     [
       "src-tauri/src/services/skill/pack_import.rs",
-      "b196966048b41ad683a49b0fd498b3990275f77a8f262209bb4b2abbd432d27a"
+      "1c341b2290c810113f6eb0e107a5e368e6750ffc3ac1e8327f497875601aac6f"
     ],
     [
       "src-tauri/src/services/skill/update/tests.rs",
@@ -507,7 +511,7 @@
     ],
     [
       "src-tauri/src/session_manager/providers/opencode.rs",
-      "339d783f578c7cbbbbe9c0f960116e7351b86462a8617e5a5420aadd360916a6"
+      "889b34aa8a07ae73d46f903928aaf9c43bdcdfa46c1ea4a025d3705057396ede"
     ],
     [
       "src-tauri/src/session_manager/terminal/mod.rs",

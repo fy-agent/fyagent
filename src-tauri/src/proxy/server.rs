@@ -24,7 +24,7 @@ use axum::{
     Router,
 };
 use hyper_util::rt::TokioIo;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{oneshot, RwLock};
 use tokio::task::JoinHandle;
@@ -36,7 +36,7 @@ pub(crate) fn validate_listen_address(address: &str) -> Result<std::net::IpAddr,
 }
 
 /// Host is an HTTP host and optional numeric port, never a URL with userinfo.
-fn allowed_gateway_host(value: &http::HeaderValue, loopback_listener: bool) -> bool {
+fn allowed_gateway_host(value: &http::HeaderValue, loopback_address: Option<IpAddr>) -> bool {
     let Ok(authority) = http::uri::Authority::try_from(value.as_bytes()) else {
         return false;
     };
@@ -52,17 +52,22 @@ fn allowed_gateway_host(value: &http::HeaderValue, loopback_listener: bool) -> b
     {
         return false;
     }
-    if host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]") {
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    if loopback_listener {
-        return false;
+    let host_ip = match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(literal) => literal.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
+        None => host.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+    };
+    if let Some(ip) = host_ip {
+        let ip = ip.to_canonical();
+        return loopback_address.is_none()
+            || Some(ip) == loopback_address
+            || ip == Ipv4Addr::LOCALHOST
+            || ip == Ipv6Addr::LOCALHOST;
     }
-    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return ip.parse::<std::net::Ipv6Addr>().is_ok();
-    }
-    host.parse::<std::net::Ipv4Addr>().is_ok()
-        || host.rsplit_once('.').is_some_and(|(name, zone)| {
+    loopback_address.is_none()
+        && host.rsplit_once('.').is_some_and(|(name, zone)| {
             !name.is_empty()
                 && name.split('.').all(|label| {
                     !label.is_empty()
@@ -78,7 +83,7 @@ fn allowed_gateway_host(value: &http::HeaderValue, loopback_listener: bool) -> b
 
 fn gateway_request_forbidden(
     headers: &http::HeaderMap,
-    loopback_listener: bool,
+    loopback_address: Option<IpAddr>,
     loopback_peer: bool,
 ) -> bool {
     if headers
@@ -94,10 +99,10 @@ fn gateway_request_forbidden(
     {
         return true;
     }
-    if loopback_listener || loopback_peer {
+    if loopback_address.is_some() || loopback_peer {
         let mut hosts = headers.get_all(http::header::HOST).iter();
         if let Some(host) = hosts.next() {
-            return hosts.next().is_some() || !allowed_gateway_host(host, loopback_listener);
+            return hosts.next().is_some() || !allowed_gateway_host(host, loopback_address);
         }
     }
     false
@@ -116,7 +121,7 @@ async fn authenticate_lan_request(
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .is_some_and(|peer| peer.0.ip().to_canonical().is_loopback());
-    if gateway_request_forbidden(request.headers(), state.loopback_listener, loopback) {
+    if gateway_request_forbidden(request.headers(), state.loopback_address, loopback) {
         return http::StatusCode::FORBIDDEN.into_response();
     }
     let path = request.uri().path();
@@ -193,7 +198,7 @@ async fn authenticate_lan_request(
 #[derive(Clone)]
 pub struct ProxyState {
     pub db: Arc<Database>,
-    loopback_listener: bool,
+    loopback_address: Option<IpAddr>,
     access_key: Arc<RwLock<Result<Option<String>, String>>>,
     pub config: Arc<RwLock<ProxyConfig>>,
     pub status: Arc<RwLock<ProxyStatus>>,
@@ -245,8 +250,10 @@ impl ProxyServer {
             .map_err(|error| error.to_string());
         let state = ProxyState {
             // The live listener keeps its bind address across hot config updates.
-            loopback_listener: validate_listen_address(&config.listen_address)
-                .is_ok_and(|ip| ip.to_canonical().is_loopback()),
+            loopback_address: validate_listen_address(&config.listen_address)
+                .ok()
+                .map(|ip| ip.to_canonical())
+                .filter(IpAddr::is_loopback),
             access_key: Arc::new(RwLock::new(access_key)),
             db,
             config: Arc::new(RwLock::new(config.clone())),
@@ -850,6 +857,7 @@ mod tests {
         for (listener, strict) in [
             ("::1", true),
             ("127.0.0.1", true),
+            ("127.0.0.2", true),
             ("0.0.0.0", false),
             ("::", false),
             ("192.168.1.9", false),
@@ -866,6 +874,10 @@ mod tests {
                 ("LoCALhoST:15721", true),
                 ("127.0.0.1", true),
                 ("[::1]:80", true),
+                ("[0:0:0:0:0:0:0:1]:80", true),
+                ("127.0.0.2:8080", listener == "127.0.0.2" || !strict),
+                ("[::ffff:127.0.0.2]", listener == "127.0.0.2" || !strict),
+                ("127.0.0.3", !strict),
                 ("work.LOCALHOST:9000", !strict),
                 ("a.b.Local", !strict),
                 ("node.internal", !strict),
@@ -922,7 +934,11 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.append(name, first.parse().unwrap());
             headers.append(name, second.parse().unwrap());
-            assert!(gateway_request_forbidden(&headers, true, true));
+            assert!(gateway_request_forbidden(
+                &headers,
+                Some(Ipv4Addr::LOCALHOST.into()),
+                true
+            ));
         }
     }
 

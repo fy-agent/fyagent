@@ -6,7 +6,7 @@
 //! - JSON 到 TOML 的转换逻辑
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::app_config::{McpApps, McpConfig, McpServer, MultiAppConfig};
 use crate::error::AppError;
@@ -99,6 +99,13 @@ fn toml_value_to_json(val: &toml::Value) -> Option<Value> {
 ///
 /// 已存在的服务器将启用 Codex 应用，不覆盖其他字段和应用状态
 pub fn import_from_codex(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+    import_from_codex_with_implicit_http(config, &mut HashSet::new())
+}
+
+pub(crate) fn import_from_codex_with_implicit_http(
+    config: &mut MultiAppConfig,
+    implicit_http: &mut HashSet<String>,
+) -> Result<usize, AppError> {
     let text = read_validated_config_text_for_mcp()?;
     if text.trim().is_empty() {
         return Ok(0);
@@ -229,6 +236,10 @@ pub fn import_from_codex(config: &mut MultiAppConfig) -> Result<usize, AppError>
                     log::info!("MCP 服务器 '{id}' 已启用 Codex 应用");
                 }
             } else {
+                // Record inference only for the entry whose spec was accepted.
+                if typ == "http" && !entry_tbl.contains_key("type") {
+                    implicit_http.insert(id.clone());
+                }
                 // 新建服务器：默认仅启用 Codex
                 servers.insert(
                     id.clone(),
@@ -728,9 +739,34 @@ pub(super) fn json_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table
     Ok(t)
 }
 
-/// Codex strict config accepts only the native RawMcpServerConfig keys.
-/// Keep filtering at the live TOML boundary so other clients retain extensions.
-fn codex_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table, AppError> {
+/// Compare the representation Codex can read back. Independently supplied
+/// vendor fields still participate in conflict detection if the source has them.
+pub(crate) fn codex_import_matches(stored: &Value, imported: &Value) -> bool {
+    let Ok(table) = codex_server_to_toml_table(stored) else {
+        return false;
+    };
+    let Ok(mut expected) =
+        toml_edit::de::from_document::<Value>(toml_edit::DocumentMut::from(table))
+    else {
+        return false;
+    };
+    expected["type"] = spec_transport_type(stored).into();
+    if let Some(source) = imported.as_object() {
+        for key in source.keys() {
+            if expected.get(key).is_none()
+                && !(key == "headers" && expected.get("http_headers").is_some())
+            {
+                if let Some(value) = stored.get(key) {
+                    expected[key] = value.clone();
+                }
+            }
+        }
+    }
+    super::validation::server_specs_are_equivalent(&expected, imported)
+}
+
+/// Project only native RawMcpServerConfig keys for both local and SSH output.
+pub(crate) fn codex_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table, AppError> {
     use serde::Serialize;
 
     let typ = spec_transport_type(spec);

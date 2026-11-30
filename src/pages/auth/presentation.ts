@@ -160,6 +160,7 @@ export function requestModeLabel(
   mode: ManagedAuthRequestMode,
   providerLabel: string | null,
 ): string {
+  if (mode === "unknown") return "暂时无法确认";
   if (providerLabel) return providerLabel;
   switch (mode) {
     case "official_subscription":
@@ -170,8 +171,6 @@ export function requestModeLabel(
       return "Provider 连接";
     case "none":
       return "未配置";
-    case "unknown":
-      return "暂时无法确认";
   }
 }
 

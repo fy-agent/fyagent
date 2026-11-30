@@ -353,7 +353,7 @@ fn append_codex_mcp_toml(
     mcp_servers: &[RemoteMcpServer],
     warnings: &mut Vec<String>,
 ) -> bool {
-    let mut used_keys: HashSet<String> = HashSet::new();
+    let mut tables = toml_edit::Table::new();
     let mut has_secrets = false;
 
     for server in mcp_servers {
@@ -383,82 +383,33 @@ fn append_codex_mcp_toml(
             continue;
         }
 
-        has_secrets |= server.contains_secret;
+        let Ok(table) = crate::mcp::codex_server_to_toml_table(&server.spec.server) else {
+            warnings.push(format!(
+                "Codex MCP「{}」无法转换为 TOML，已跳过远程渲染。",
+                server.spec.id
+            ));
+            continue;
+        };
+        has_secrets |= server.contains_secret
+            || table
+                .get("bearer_token_env_var")
+                .and_then(toml_edit::Item::as_str)
+                .is_some_and(|value| !value.trim().is_empty());
         let base_key = sanitize_toml_ident(&server.spec.id);
         let mut mcp_key = base_key.clone();
         let mut suffix = 2usize;
-        while !used_keys.insert(mcp_key.clone()) {
+        while tables.contains_key(&mcp_key) {
             mcp_key = format!("{base_key}-{suffix}");
             suffix += 1;
         }
 
-        out.push_str(&format!("\n[mcp_servers.{mcp_key}]\n"));
-        // Enforce strict stdio vs HTTP transport mutual exclusion for Codex TOML.
-        if let Some(cmd) = command {
-            out.push_str(&format!("command = {}\n", format_toml_string(cmd)));
-            if let Some(args) = obj.get("args").and_then(Value::as_array) {
-                let rendered_args: Vec<String> = args
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(format_toml_string)
-                    .collect();
-                out.push_str(&format!("args = [{}]\n", rendered_args.join(", ")));
-            }
-            if let Some(cwd) = obj
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                out.push_str(&format!("cwd = {}\n", format_toml_string(cwd)));
-            }
-            if let Some(env_map) = obj.get("env").and_then(Value::as_object) {
-                if !env_map.is_empty() {
-                    out.push_str(&format!("\n[mcp_servers.{mcp_key}.env]\n"));
-                    for (k, v) in env_map {
-                        if let Some(vs) = v.as_str() {
-                            out.push_str(&format!(
-                                "{} = {}\n",
-                                format_toml_string(k),
-                                format_toml_string(vs)
-                            ));
-                        }
-                    }
-                }
-            }
-        } else if let Some(u) = url {
-            out.push_str(&format!("url = {}\n", format_toml_string(u)));
-            if let Some(env_var) = obj
-                .get("bearer_token_env_var")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                has_secrets = true;
-                out.push_str(&format!(
-                    "bearer_token_env_var = {}\n",
-                    format_toml_string(env_var)
-                ));
-            }
-            let headers_map = obj
-                .get("http_headers")
-                .or_else(|| obj.get("headers"))
-                .and_then(Value::as_object);
-            if let Some(headers) = headers_map {
-                if !headers.is_empty() {
-                    out.push_str(&format!("\n[mcp_servers.{mcp_key}.http_headers]\n"));
-                    for (k, v) in headers {
-                        if let Some(vs) = v.as_str() {
-                            out.push_str(&format!(
-                                "{} = {}\n",
-                                format_toml_string(k),
-                                format_toml_string(vs)
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        tables.insert(&mcp_key, toml_edit::Item::Table(table));
+    }
+    if !tables.is_empty() {
+        let mut doc = toml_edit::DocumentMut::new();
+        doc["mcp_servers"] = toml_edit::Item::Table(tables);
+        out.push('\n');
+        out.push_str(&doc.to_string());
     }
 
     has_secrets
@@ -1035,6 +986,11 @@ mod tests {
                 true,
             ),
             (
+                "nested_signed_url",
+                json!({"type":"http", "url":"https://relay.test/?next=https%253A%252F%252Fsvc.test%252Fmcp%253Fsig%253Dnested_signed_canary_458"}),
+                true,
+            ),
+            (
                 "url_path",
                 json!({"type":"http", "url":"https://example.test/mcp/%73k-proj-path-canary"}),
                 true,
@@ -1145,6 +1101,9 @@ mod tests {
                     "command": "npx",
                     "args": ["-y", "mcp-a"],
                     "cwd": "/tmp",
+                    "enabled_tools": [], "disabled_tools": [],
+                    "tools": {"my.tool": {"approval_mode": "prompt"}},
+                    "timeout": 99,
                     "env": { "API_TOKEN": "tok-123" }
                 }),
                 apps: McpApps {
@@ -1200,7 +1159,17 @@ mod tests {
             .get("mcp_servers")
             .and_then(|v| v.as_table())
             .expect("mcp_servers table");
-        assert!(mcp_tables.contains_key("my-mcp"));
+        let local = crate::mcp::codex_server_to_toml_table(&mcp[0].spec.server).unwrap();
+        let local: toml::Table =
+            toml::from_str(&toml_edit::DocumentMut::from(local).to_string()).unwrap();
+        assert_eq!(mcp_tables["my-mcp"].as_table(), Some(&local));
+        assert_eq!(local["enabled_tools"].as_array().unwrap().len(), 0);
+        assert_eq!(local["disabled_tools"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            local["tools"]["my.tool"]["approval_mode"].as_str(),
+            Some("prompt")
+        );
+        assert!(!local.contains_key("timeout"));
         assert!(mcp_tables.contains_key("my-mcp-2"));
 
         let oc_model = ProjectedModelConfig {

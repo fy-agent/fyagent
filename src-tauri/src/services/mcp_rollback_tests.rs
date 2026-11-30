@@ -24,6 +24,53 @@ fn state() -> AppState {
     AppState::new(Arc::new(Database::memory().unwrap()))
 }
 
+#[test]
+#[serial_test::serial]
+fn full_sync_keeps_a_target_disabled_while_an_earlier_target_was_locked() {
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let claude = crate::config::get_claude_mcp_path();
+    fs::create_dir_all(crate::config::get_claude_config_dir()).unwrap();
+    let qoder = home.path().join(".qoderworkcn/mcp.json");
+    seed(&qoder, r#"{"mcpServers":{"managed":{"command":"echo"}}}"#);
+    state
+        .db
+        .save_mcp_server(&server("echo", &[Claude, QoderWork]))
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let codex = futures::executor::block_on(state.proxy_service.lock_switch_for_app("codex"));
+        let worker = scope.spawn(|| McpService::sync_all_enabled(&state));
+        // Claude is projected first. Codex holds up sync until the later Qoder disable commits.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !claude.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "full sync did not project Claude"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        McpService::toggle_target(&state, "managed", QoderWork, false).unwrap();
+        drop(codex);
+        worker.join().unwrap().unwrap();
+    });
+
+    let live: Value = serde_json::from_slice(&fs::read(qoder).unwrap()).unwrap();
+    assert!(live["mcpServers"].get("managed").is_none());
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .qoderwork
+    );
+}
+
 fn catalogue(state: &AppState) -> Value {
     serde_json::to_value(state.db.get_all_mcp_servers().unwrap()).unwrap()
 }

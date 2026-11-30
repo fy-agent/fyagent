@@ -751,6 +751,13 @@ fn delete_session_sqlite_at(
 
     let deleted = match schema {
         OpenCodeSchema::V2 => {
+            if sqlite_table_exists(&tx, "session_part") {
+                tx.execute(
+                    "DELETE FROM session_part WHERE session_id = ?1",
+                    [session_id],
+                )
+                .map_err(|e| format!("Failed to delete OpenCode V2 parts: {e}"))?;
+            }
             tx.execute(
                 "DELETE FROM session_message WHERE session_id = ?1",
                 [session_id],
@@ -2130,6 +2137,41 @@ mod tests {
             resolve_content_ref(&source, tool_ref).unwrap(),
             format!("Header\n{output}")
         );
+    }
+
+    #[test]
+    fn delete_session_sqlite_v2_removes_only_its_parts_before_messages() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("opencode.db");
+        let conn = Connection::open(&db_path).unwrap();
+        create_sqlite_schema_v2(&conn);
+        conn.execute_batch(
+            "CREATE TABLE session_part (
+                message_id TEXT REFERENCES session_message(id) ON DELETE RESTRICT,
+                session_id TEXT REFERENCES session_v2(id)
+             );
+             INSERT INTO session_v2 VALUES ('ses_a', NULL, '.', 1, 1), ('ses_b', NULL, '.', 2, 2);
+             INSERT INTO session_message VALUES
+                ('msg_a', 'ses_a', 'user', 1, '{}', 1, 1), ('msg_b', 'ses_b', 'user', 1, '{}', 2, 2);
+             INSERT INTO session_part VALUES ('msg_a', 'ses_a'), ('msg_b', 'ses_b');",
+        )
+        .unwrap();
+        let source = format!("sqlite:{}:ses_a", db_path.display());
+        assert!(delete_session_sqlite_at("ses_a", &source, &db_path).unwrap());
+        for (table, column) in [
+            ("session_v2", "id"),
+            ("session_message", "session_id"),
+            ("session_part", "session_id"),
+        ] {
+            let remaining: String = conn
+                .query_row(
+                    &format!("SELECT group_concat({column}) FROM {table}"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining, "ses_b", "{table}");
+        }
     }
 
     #[test]

@@ -58,10 +58,13 @@ describe("ServerDetail remote MCP handshake", () => {
     };
     ports.mcp.probeRemote = vi.fn(async () => probeResult);
 
+    const stdio = sampleStdioServer();
+    // Imported stdio configurations can carry extra fields of arbitrary type.
+    Object.assign(stdio.server, { url: false });
     const { rerender } = render(
       <FeatureProvider ports={ports}>
         <ServerDetail
-          server={sampleStdioServer()}
+          server={stdio}
           busy={false}
           onToggle={vi.fn()}
           onEdit={vi.fn()}
@@ -75,6 +78,9 @@ describe("ServerDetail remote MCP handshake", () => {
     expect(
       screen.queryByRole("button", { name: "测试远程连接" }),
     ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "安装信息" }));
+    expect(screen.getByText("npx")).toBeVisible();
+    expect(screen.queryByText("URL")).not.toBeInTheDocument();
 
     rerender(
       <FeatureProvider ports={ports}>
@@ -101,6 +107,30 @@ describe("ServerDetail remote MCP handshake", () => {
     expect(status).toHaveTextContent("docs-server 2.1.0");
     expect(status).toHaveTextContent("协议 2025-03-26");
     expect(status).toHaveTextContent("上次核验");
+  });
+
+  it("displays the native validation reason when the probe rejects with a string", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const reason = "远程 MCP URL 不能包含用户名或密码。";
+    ports.mcp.probeRemote = vi.fn().mockRejectedValue(reason);
+    render(
+      <FeatureProvider ports={ports}>
+        <ServerDetail
+          server={sampleRemoteServer({
+            server: { type: "sse", url: "https://user@mcp.example/sse" },
+          })}
+          busy={false}
+          onToggle={vi.fn()}
+          onEdit={vi.fn()}
+          onDelete={vi.fn()}
+          onInspect={vi.fn()}
+          showAssignment={false}
+        />
+      </FeatureProvider>,
+    );
+    await user.click(screen.getByRole("button", { name: "测试远程连接" }));
+    expect(await screen.findByText(reason)).toBeVisible();
   });
 
   it("warns on plaintext non-loopback http:// remote MCP and discards late responses after switching server", async () => {

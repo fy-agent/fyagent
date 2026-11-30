@@ -210,6 +210,7 @@ disabled_tools = []
 custom_client_option = true
 
 [mcp_servers.reviewed]
+type = "sse"
 url = "https://example.com/mcp"
 enabled_tools = ["read_file", "list_files"]
 disabled_tools = ["write_file"]
@@ -256,6 +257,15 @@ approval_mode = "approve"
     }
     assert_eq!(stored["restricted"].server["custom_client_option"], true);
     assert!(live["restricted"].get("custom_client_option").is_none());
+    assert!(live["reviewed"].get("type").is_none());
+
+    let reimport = McpService::import_from_sources(&state, vec![McpTargetId::Codex]).unwrap();
+    assert!(reimport.sources[0].failure_code.is_none());
+    assert_eq!(reimport.sources[0].counts.unchanged, 2);
+    assert_eq!(reimport.projection_failed, 0);
+    let reread = state.db.get_all_mcp_servers().unwrap();
+    assert_eq!(reread["restricted"].server, stored["restricted"].server);
+    assert_eq!(reread["reviewed"].server["type"], "sse");
 }
 
 fn wait_for_committed_server(state: &AppState, id: &str) {

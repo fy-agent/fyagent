@@ -780,6 +780,7 @@ const MCP_CANARIES: &[&str] = &[
     "canary-userinfo-448",
     "canary-query-448",
     "opaque_signed_canary_9911",
+    "nested_signed_canary_458",
     "canary-path-value-448",
     "canary-malformed-path-448",
     "canary-query-value-448",
@@ -844,6 +845,10 @@ fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows(
         (
             "signed-mcp",
             "https://mcp.example.com/sse?sig=opaque_signed_canary_9911",
+        ),
+        (
+            "nested-signed-mcp",
+            "https://relay.test/?next=https%253A%252F%252Fsvc.test%252Fmcp%253Fsig%253Dnested_signed_canary_458",
         ),
         (
             "path-mcp",
@@ -1193,6 +1198,7 @@ fn pack_skill(directory: &str) -> ProjectedSkillEntry {
             content: "from migration pack".into(),
         }],
         omitted_large_files: 0,
+        completeness_verified: true,
     }
 }
 
@@ -1200,6 +1206,10 @@ fn import_pack_skills(
     state: &AppState,
     skills: Vec<ProjectedSkillEntry>,
 ) -> WorkspacePackImportOutcome {
+    import_skill_entries(state, json!(skills))
+}
+
+fn import_skill_entries(state: &AppState, skills: Value) -> WorkspacePackImportOutcome {
     let mut manifest = WorkspacePackManifest {
         schema: PACK_SCHEMA.into(),
         pack_id: "fypk-skills".into(),
@@ -1213,16 +1223,15 @@ fn import_pack_skills(
         compressed_bytes: 0,
         budget_limit_bytes: HARD_LIMIT_BYTES,
         counts: PackSectionCounts {
-            skills: skills.len(),
+            skills: skills.as_array().unwrap().len(),
             ..Default::default()
         },
         warnings: vec![],
     };
-    let payload = WorkspacePackPayload {
-        skills,
-        ..Default::default()
-    };
-    let (json, hash) = serialize_payload_with_sha256(&payload).unwrap();
+    let mut payload = json!(WorkspacePackPayload::default());
+    payload["skills"] = skills;
+    let json = serde_json::to_vec(&payload).unwrap();
+    let hash = super::schema::sha256_hex(&json);
     let pack = encode_pack_container_from_json(&mut manifest, &json, &hash, None).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("skills.fyagent-pack");
@@ -1342,6 +1351,7 @@ fn assert_partial_skill_round_trip(asset: &str, bytes: &[u8]) {
     let decoded = decode_pack_container(&fs::read(&pack_path).unwrap()).unwrap();
     let projected = &decoded.payload.skills[0];
     assert_eq!(projected.omitted_large_files, 1);
+    assert!(!projected.completeness_verified);
     assert_eq!(projected.files.len(), 1);
     assert_eq!(projected.files[0].relative_path, "SKILL.md");
 
@@ -1360,6 +1370,128 @@ fn assert_partial_skill_round_trip(asset: &str, bytes: &[u8]) {
     assert_eq!(skill_tree(&installed), before);
     assert_eq!(skill_tree(&app_dir), before);
     assert_eq!(json!(state.db.get_all_installed_skills().unwrap()), rows);
+}
+
+#[test]
+#[serial_test::serial]
+fn legacy_v1_skill_entry_preserves_existing_install_and_allows_fresh_install() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-legacy-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    let mut skill = pack_skill("legacy");
+    skill.metadata.apps.claude = true;
+    let installed =
+        saved_skill_tree_with_asset(&state, &ssot, &skill, "dist/helper.js", b"required runtime");
+    let live = SkillService::get_app_skills_dir(&AppType::Claude)
+        .unwrap()
+        .join("legacy");
+    assert!(installed.starts_with(home.path()) && live.starts_with(home.path()));
+    fs::create_dir_all(live.join("dist")).unwrap();
+    for file in ["SKILL.md", "dist/helper.js"] {
+        fs::copy(installed.join(file), live.join(file)).unwrap();
+    }
+    let before = skill_tree(&installed);
+    let row = json!(state.db.get_installed_skill("local:legacy").unwrap());
+    let mut entries = json!([skill, pack_skill("fresh")]);
+    for entry in entries.as_array_mut().unwrap() {
+        entry
+            .as_object_mut()
+            .unwrap()
+            .remove("completenessVerified")
+            .unwrap();
+    }
+    let outcome = import_skill_entries(&state, entries);
+    assert_eq!(outcome.skills_imported, 1, "{:?}", outcome.warnings);
+    assert!(outcome
+        .warnings
+        .iter()
+        .any(|w| w.contains("未确认 Skill 文件完整性")));
+    assert_eq!(skill_tree(&installed), before);
+    assert_eq!(skill_tree(&live), before);
+    assert_eq!(
+        json!(state.db.get_installed_skill("local:legacy").unwrap()),
+        row
+    );
+    assert!(ssot.join("fresh/SKILL.md").is_file());
+    assert!(state
+        .db
+        .get_installed_skill("local:fresh")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+#[serial_test::serial]
+fn skill_import_without_manifest_preserves_existing_install_and_rejects_new_install() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-missing-manifest-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    assert!(ssot.starts_with(home.path()));
+    let mut existing = pack_skill("existing");
+    let mut fresh = pack_skill("fresh");
+    let installed = saved_skill_tree(&state, &ssot, &existing);
+    for entry in [&mut existing, &mut fresh] {
+        entry.files[0].relative_path = "README.md".into();
+    }
+    let before = skill_tree(&installed);
+    let rows = json!(state.db.get_all_installed_skills().unwrap());
+    let outcome = import_pack_skills(&state, vec![existing, fresh]);
+    assert_eq!(outcome.skills_imported, 0);
+    assert_eq!(
+        outcome
+            .warnings
+            .iter()
+            .filter(|w| w.contains("缺少 SKILL.md"))
+            .count(),
+        2
+    );
+    assert_eq!(skill_tree(&installed), before);
+    assert_eq!(json!(state.db.get_all_installed_skills().unwrap()), rows);
+    assert!(!ssot.join("fresh").exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn skill_import_removes_only_unchanged_newly_disabled_copies() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-disabled-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    let mut skill = pack_skill("changed-targets");
+    skill.metadata.apps.claude = true;
+    skill.metadata.apps.codex = true;
+    let installed = saved_skill_tree(&state, &ssot, &skill);
+    let [clean, edited] = [AppType::Claude, AppType::Codex].map(|app| {
+        let live = SkillService::get_app_skills_dir(&app)
+            .unwrap()
+            .join(&skill.metadata.directory);
+        assert!(live.starts_with(home.path()));
+        fs::create_dir_all(live.join("assets")).unwrap();
+        for file in ["SKILL.md", "assets/data.bin"] {
+            fs::copy(installed.join(file), live.join(file)).unwrap();
+        }
+        live
+    });
+    fs::write(edited.join(".notes"), b"user edit").unwrap();
+    let before = skill_tree(&edited);
+    skill.metadata.apps = SkillApps::default();
+    let outcome = import_pack_skills(&state, vec![skill]);
+    assert_eq!(outcome.skills_imported, 1, "{:?}", outcome.warnings);
+    assert!(!clean.exists());
+    assert_eq!(skill_tree(&edited), before);
+    assert!(outcome
+        .warnings
+        .iter()
+        .any(|w| w.contains("codex") && w.contains("外部修改")));
+    let row = state
+        .db
+        .get_installed_skill("local:changed-targets")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.apps, SkillApps::default());
+    assert_eq!(
+        fs::read_to_string(installed.join("SKILL.md")).unwrap(),
+        "from migration pack"
+    );
 }
 
 #[test]

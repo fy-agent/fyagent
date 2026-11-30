@@ -471,6 +471,7 @@ pub fn collect_skill_projections(state: &AppState) -> CollectedSkills {
             metadata: meta,
             files,
             omitted_large_files,
+            completeness_verified: omitted_large_files == 0,
         });
     }
 

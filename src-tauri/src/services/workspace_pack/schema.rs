@@ -124,6 +124,9 @@ pub struct ProjectedSkillEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ProjectedSkillFile>,
     pub omitted_large_files: usize,
+    // Early v1 exporters did not count every skipped file.
+    #[serde(default)]
+    pub completeness_verified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

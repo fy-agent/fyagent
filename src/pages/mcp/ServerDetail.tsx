@@ -46,10 +46,9 @@ function formatProbeTime(ms: number): string {
   }).format(new Date(ms));
 }
 
-function isPlaintextRemoteHttpUrl(raw: string | undefined): boolean {
-  if (!raw) return false;
+function isPlaintextRemoteHttpUrl(raw: string): boolean {
   try {
-    const parsed = new URL(raw.trim());
+    const parsed = new URL(raw);
     if (parsed.protocol !== "http:") return false;
     const host = parsed.hostname.toLowerCase();
     return (
@@ -86,11 +85,14 @@ export function ServerDetail({
   const [installationOpen, setInstallationOpen] = useState(false);
   const spec = server.server;
   const transport = transportOf(server);
-  const isRemoteHttp = Boolean(spec.url?.trim()) && transport !== "stdio";
+  const remoteUrl =
+    transport !== "stdio" && typeof spec.url === "string"
+      ? spec.url.trim()
+      : "";
   const remoteScopeKey = JSON.stringify([
     server.id,
     transport,
-    spec.url ?? "",
+    remoteUrl,
     spec.headers ?? null,
     spec.http_headers ?? null,
     spec.env_http_headers ?? null,
@@ -145,7 +147,7 @@ export function ServerDetail({
         };
 
   const runRemoteProbe = async () => {
-    if (!isRemoteHttp || busy || activeRemoteProbe.phase === "probing") return;
+    if (!remoteUrl || busy || activeRemoteProbe.phase === "probing") return;
     const reqScopeKey = remoteScopeKey;
     const seq = probeSeqRef.current + 1;
     probeSeqRef.current = seq;
@@ -178,13 +180,14 @@ export function ServerDetail({
       ) {
         return;
       }
+      const reason = caught instanceof Error ? caught.message : caught;
       setRemoteProbe({
         scopeKey: reqScopeKey,
         phase: "done",
         result: null,
         error:
-          caught instanceof Error && caught.message.trim()
-            ? caught.message.trim()
+          typeof reason === "string" && reason.trim()
+            ? reason.trim()
             : "无法发起远程握手测试",
       });
     }
@@ -229,7 +232,7 @@ export function ServerDetail({
           <Button dialogOriginRef={originRef} onClick={onEdit} disabled={busy}>
             编辑
           </Button>
-          {isRemoteHttp ? (
+          {remoteUrl ? (
             <Button
               onClick={() => void runRemoteProbe()}
               disabled={busy || activeRemoteProbe.phase === "probing"}
@@ -255,15 +258,15 @@ export function ServerDetail({
             删除
           </Button>
         </div>
-        {isRemoteHttp &&
+        {remoteUrl &&
         (activeRemoteProbe.result?.plaintextHttp ||
-          isPlaintextRemoteHttpUrl(spec.url)) ? (
+          isPlaintextRemoteHttpUrl(remoteUrl)) ? (
           <InlineNotice tone="warning">
             该远程 MCP 使用明文 HTTP 地址，自定义请求头与凭据未经 TLS
             加密，建议改用 HTTPS。
           </InlineNotice>
         ) : null}
-        {isRemoteHttp &&
+        {remoteUrl &&
         activeRemoteProbe.phase === "done" &&
         activeRemoteProbe.result ? (
           <div
@@ -302,7 +305,7 @@ export function ServerDetail({
             </span>
           </div>
         ) : null}
-        {isRemoteHttp &&
+        {remoteUrl &&
         activeRemoteProbe.phase === "done" &&
         activeRemoteProbe.error ? (
           <InlineNotice tone="warning">{activeRemoteProbe.error}</InlineNotice>
@@ -383,12 +386,12 @@ export function ServerDetail({
                     </dd>
                   </>
                 )}
-                {spec.url && (
+                {remoteUrl && (
                   <>
                     <dt>URL</dt>
                     <dd>
                       <code className="fy-feature-code">
-                        {redactMcpUrl(spec.url)}
+                        {redactMcpUrl(remoteUrl)}
                       </code>
                     </dd>
                   </>

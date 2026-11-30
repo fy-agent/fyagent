@@ -961,6 +961,7 @@ pub fn apply_workspace_pack_import(
                 &state.db,
                 meta,
                 skill.omitted_large_files,
+                skill.completeness_verified,
                 |stage| stage_skill_files(stage, &skill.files),
             ) {
                 Ok(sync_warnings) => {

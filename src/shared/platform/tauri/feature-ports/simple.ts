@@ -249,10 +249,9 @@ export function createSimpleFeaturePorts(): Pick<
         return parseMcpImportReport(result, sources);
       },
       probeRemote: async (id) => {
-        const trimmed = id.trim();
-        if (!trimmed) throw new Error("无效的 MCP 服务器标识");
+        if (!id.trim()) throw new Error("无效的 MCP 服务器标识");
         return parseRemoteMcpProbeResult(
-          await invoke<unknown>("probe_remote_mcp_server", { id: trimmed }),
+          await invoke<unknown>("probe_remote_mcp_server", { id }),
         );
       },
     },

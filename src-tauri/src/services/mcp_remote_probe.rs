@@ -150,13 +150,12 @@ fn rpc_reply(bytes: &[u8]) -> Option<RpcReply> {
         }));
     }
     let result = reply.get_mut("result")?;
-    let initialized = result["protocolVersion"]
-        .as_str()
-        .is_some_and(|version| !version.trim().is_empty())
-        || result["capabilities"]
-            .as_object()
-            .is_some_and(|caps| !caps.is_empty())
-        || result["serverInfo"]["name"]
+    let initialized = result["protocolVersion"].as_str().is_some_and(|version| {
+        version.len() == 10
+            && chrono::NaiveDate::parse_from_str(version, "%Y-%m-%d")
+                .is_ok_and(|date| date.to_string() == version)
+    }) && result["capabilities"].is_object()
+        && result["serverInfo"]["name"]
             .as_str()
             .is_some_and(|name| !name.trim().is_empty());
     Some(if initialized {
@@ -371,7 +370,7 @@ mod tests {
     use futures::{stream, StreamExt};
     use reqwest::Body;
 
-    const JSON_REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"test-mcp","version":"1.2"},"protocolVersion":"2025-11-25"}}"#;
+    const JSON_REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{},"serverInfo":{"name":"test-mcp","version":"1.2"},"protocolVersion":"2025-11-25"}}"#;
 
     fn response(status: u16, content_type: &str, body: impl Into<Body>) -> Response {
         http::Response::builder()
@@ -430,7 +429,8 @@ mod tests {
         let frames = [
             ": ping\n\n",
             "data: {\"jsonrpc\":\"2.0\",\r\n",
-            "data: \"id\":1,\"result\":{\"capabilities\":{\"tools\":{}}}}\r\n",
+            "data: \"id\":1,\"result\":{\"capabilities\":{\"tools\":{}},\r\n",
+            "data: \"protocolVersion\":\"2025-11-25\",\"serverInfo\":{\"name\":\"sse\"}}}\r\n",
             "\r",
             "\n",
         ];
@@ -443,33 +443,50 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result, Ok(json!({"capabilities":{"tools":{}}})));
+        assert_eq!(
+            result,
+            Ok(
+                json!({"capabilities":{"tools":{}},"protocolVersion":"2025-11-25","serverInfo":{"name":"sse"}})
+            )
+        );
     }
 
     #[test]
-    fn initialize_requires_at_least_one_valid_identity_or_capabilities_field() {
-        for (result, valid) in [
-            (json!({}), false),
-            (json!({"unrelated":"value"}), false),
+    fn initialize_requires_a_dated_protocol_capabilities_object_and_server_name() {
+        let complete = json!({"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"identity"}});
+        for (field, invalid_values) in [
             (
-                json!({"protocolVersion":" \t", "capabilities":[], "serverInfo":{}}),
-                false,
+                "protocolVersion",
+                vec![
+                    Value::Null,
+                    json!(7),
+                    json!(""),
+                    json!("latest"),
+                    json!("2025-02-30"),
+                    json!("2025-2-03"),
+                ],
             ),
-            (json!({"protocolVersion":7, "serverInfo":"name"}), false),
-            (json!({"protocolVersion":"2025-11-25"}), true),
-            (json!({"capabilities":{}}), false),
-            (json!({"serverInfo":{"name":" ", "version":"1"}}), false),
-            (json!({"serverInfo":{"name":"identity"}}), true),
+            ("capabilities", vec![Value::Null, json!([]), json!(true)]),
+            (
+                "serverInfo",
+                vec![Value::Null, json!("name"), json!({}), json!({"name":" "})],
+            ),
         ] {
-            let wire = json!({"id":1, "jsonrpc":"2.0", "result":result});
-            assert_eq!(
-                rpc_reply(&serde_json::to_vec(&wire).unwrap()),
-                Some(if valid {
-                    Ok(result)
-                } else {
-                    Err(ProtocolMismatch)
-                })
-            );
+            let mut missing = complete.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            let invalid = invalid_values.into_iter().map(|value| {
+                let mut result = complete.clone();
+                result[field] = value;
+                result
+            });
+            for result in std::iter::once(missing).chain(invalid) {
+                let wire = json!({"id":1,"jsonrpc":"2.0","result":result});
+                assert_eq!(
+                    rpc_reply(&serde_json::to_vec(&wire).unwrap()),
+                    Some(Err(ProtocolMismatch)),
+                    "{result}"
+                );
+            }
         }
     }
 
@@ -588,10 +605,12 @@ mod tests {
         assert_eq!(headers.len(), 3);
         assert_eq!(headers["x-test"], "replaced");
         assert!(headers["authorization"].is_sensitive());
-        let url = Url::parse("https://example.com?auth=query-secret").unwrap();
-        let reply = Ok(
-            json!({"serverInfo":{"name":"echo private-token","version":"secret-value"}, "protocolVersion":"query-secret"}),
-        );
+        let url = Url::parse("https://example.com?auth=2025-11-25").unwrap();
+        let wire = json!({"jsonrpc":"2.0","id":1,"result":{
+            "capabilities":{}, "protocolVersion":"2025-11-25",
+            "serverInfo":{"name":"echo private-token","version":"secret-value"}
+        }});
+        let reply = rpc_reply(&serde_json::to_vec(&wire).unwrap()).unwrap();
         let result = probe_result(reply, Some(200), Duration::ZERO, &headers, &url);
         assert_eq!(result.category, HandshakeOk);
         assert!(

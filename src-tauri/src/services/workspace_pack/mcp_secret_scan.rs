@@ -5,7 +5,7 @@ use once_cell::sync::Lazy;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::Value;
-use url::{form_urlencoded, Url};
+use url::Url;
 
 #[derive(Default)]
 pub(crate) struct Scan {
@@ -78,44 +78,68 @@ fn credential_value(value: &str) -> bool {
     CREDENTIAL.is_match(value)
 }
 
-// Fragments can contain a query after a route. Scan their parameter names and values
-// with the same form decoding as the URL parser, including on malformed URLs.
-fn sensitive_parameters(value: &str) -> bool {
-    value.split(['?', '&', '#']).skip(1).any(|pair| {
-        pair.contains('=')
-            && form_urlencoded::parse(pair.as_bytes())
-                .any(|(key, value)| sensitive_name(&key) || credential_value(&value))
+const MAX_URL_HOPS: usize = 4;
+
+fn decode_url_component(value: &str) -> String {
+    percent_decode_str(&value.replace('+', " "))
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+// Inspect names (including bare query keys) and values independently: a
+// redirect may be another URL, or just an encoded parameter assignment.
+fn sensitive_parameters(parameters: &str, depth: usize) -> bool {
+    parameters.split('&').any(|entry| {
+        let (key, raw) = entry.split_once('=').unwrap_or((entry, ""));
+        let key = decode_url_component(key);
+        if sensitive_name(&key) || credential_value(&key) {
+            return true;
+        }
+        let value = decode_url_component(raw);
+        (value != raw
+            || value.contains(['?', '#', '&', '='])
+            || value.contains("://")
+            || value.starts_with('/'))
+            && (depth >= MAX_URL_HOPS || sensitive_url_at(&value, depth + 1))
     })
 }
 
-fn sensitive_url(value: &str) -> bool {
-    static FALLBACK_USERINFO: Lazy<Regex> =
+fn sensitive_url_at(value: &str, depth: usize) -> bool {
+    static USERINFO: Lazy<Regex> =
         Lazy::new(|| Regex::new(r"//[^/?#]*@").expect("constant userinfo pattern"));
-    if credential_value(value) {
+    if credential_value(value) || USERINFO.is_match(value) {
         return true;
     }
-    if let Ok(url) = Url::parse(value) {
-        // Slashes delimit credential matches, so scanning the decoded path also
-        // covers every segment (including paths on URLs without an authority).
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || credential_value(&percent_decode_str(url.path()).decode_utf8_lossy())
-            || url
-                .query_pairs()
-                .any(|(key, value)| sensitive_name(&key) || credential_value(&value))
-            || url.fragment().is_some_and(|fragment| {
-                credential_value(&percent_decode_str(fragment).decode_utf8_lossy())
-            })
-        {
-            return true;
-        }
+    let (before_hash, fragment) = value.split_once('#').unwrap_or((value, ""));
+    let query = before_hash
+        .split_once('?')
+        .map(|(_, query)| query)
+        .or_else(|| {
+            (!before_hash.contains("://") && before_hash.contains('=')).then_some(before_hash)
+        });
+    if query.is_some_and(|query| sensitive_parameters(query, depth))
+        || (!fragment.is_empty()
+            && (sensitive_parameters(fragment, depth)
+                || fragment
+                    .split_once('?')
+                    .is_some_and(|(_, params)| sensitive_parameters(params, depth))))
+    {
+        return true;
     }
-    // The pack carries the original spelling, including malformed URLs and path
-    // segments removed by URL normalization. Check that spelling as well.
-    let decoded = percent_decode_str(value).decode_utf8_lossy();
-    FALLBACK_USERINFO.is_match(value)
-        || sensitive_parameters(value)
-        || (decoded != value && (credential_value(&decoded) || sensitive_parameters(&decoded)))
+
+    // Also inspect the original spelling before URL normalization can remove
+    // path segments. Treat an exhausted decoding budget as sensitive.
+    let decoded = decode_url_component(value);
+    decoded != value && (depth >= MAX_URL_HOPS || sensitive_url_at(&decoded, depth + 1))
+}
+
+fn sensitive_url(value: &str) -> bool {
+    sensitive_url_at(value, 0)
+        || Url::parse(value).is_ok_and(|url| {
+            !url.username().is_empty()
+                || url.password().is_some()
+                || (url.as_str() != value && sensitive_url_at(url.as_str(), 0))
+        })
 }
 
 fn sensitive_argument(argument: &str, has_next: bool) -> bool {
@@ -148,7 +172,7 @@ fn sensitive_extension_text(value: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
     (standalone_name && sensitive_extension_name(text))
         || sensitive_argument(value, true)
-        || sensitive_parameters(value)
+        || sensitive_url_at(value, 0)
         || ASSIGNMENT
             .captures_iter(value)
             .any(|pair| sensitive_extension_name(&pair[1]))
@@ -276,6 +300,17 @@ mod tests {
     fn classifies_url_userinfo_decoded_query_fragment_and_parse_fallback() {
         for url in [
             "https://mcp.example.com/sse?sig=opaque_signed_canary_9911",
+            "https://relay.test/?next=https%253A%252F%252Fsvc.test%252Fmcp%253Fsig%253Dnested_signed_canary_458",
+            "https://host/?next=sig%253Dfixture",
+            "https://host/#route?next=signature%253Dfixture",
+            "https://host/?next=https://svc.test/?next=https://last.test/?sig=fixture",
+            "https://host/?token",
+            "https://host/?sk-proj-opaque",
+            "https://host/?%73k-proj-opaque",
+            "https://host/?to\nken=fixture",
+            "https://host/#route?api_key",
+            "https://host/?next=%2525252525252578",
+            "https://a/?next=https://b/?next=https://c/?next=https://d/?next=https://e/?next=https://f/",
             "https://host/?signature=fixture",
             "https://host/?hmac=fixture",
             "https://host/?sas=fixture",
