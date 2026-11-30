@@ -313,7 +313,7 @@ fn build_provider_for_app(
         AppType::Codex => {
             let quote = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
             let config = format!(
-                "model_provider = \"custom\"\nmodel = {}\ndisable_response_storage = true\n\n[model_providers.custom]\nname = {}\nbase_url = {}\nwire_api = {}\nrequires_openai_auth = true",
+                "model_provider = \"custom\"\nmodel = {}\n\n[model_providers.custom]\nname = {}\nbase_url = {}\nwire_api = {}\nrequires_openai_auth = true",
                 quote(&model_id),
                 quote(&name),
                 quote(&base_url),
