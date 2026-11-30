@@ -142,12 +142,28 @@ describe("MCP secret redaction", () => {
     expect(redactedBareKv).toContain("extra=••••••");
     expect(redactedBareKv).toContain("page=2");
 
-    // Mixed-encoded fragment: encoded signed route segment is masked while public sibling field survives
+    // Mixed-encoded fragment: encoded signed route segment (with or without base64 '=' padding) and LHS credentials are masked while public sibling survives
     const mixedEncodedFragment =
       "https://a.example.com/mcp#%2Froute%3Fsig%3Dmixed_frag_canary&section=tools";
     const redactedMixedFrag = redactMcpUrl(mixedEncodedFragment);
     expect(redactedMixedFrag).not.toContain("mixed_frag_canary");
     expect(redactedMixedFrag).toBe(
+      "https://a.example.com/mcp#••••••&section=tools",
+    );
+
+    const paddedMixedEncodedFragment =
+      "https://a.example.com/mcp#%2Froute%3Fsig%3Dpadded_sig_canary==&section=tools";
+    const redactedPaddedFrag = redactMcpUrl(paddedMixedEncodedFragment);
+    expect(redactedPaddedFrag).not.toContain("padded_sig_canary");
+    expect(redactedPaddedFrag).toBe(
+      "https://a.example.com/mcp#••••••&section=tools",
+    );
+
+    const lhsCredentialFragment =
+      "https://a.example.com/mcp#sk-lhs_cred_canary_99=1&section=tools";
+    const redactedLhsCred = redactMcpUrl(lhsCredentialFragment);
+    expect(redactedLhsCred).not.toContain("sk-lhs_cred_canary_99");
+    expect(redactedLhsCred).toBe(
       "https://a.example.com/mcp#••••••&section=tools",
     );
 

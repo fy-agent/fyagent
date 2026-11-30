@@ -179,8 +179,12 @@ function redactMcpFragmentToken(token: string): string {
   if (eq > 0) {
     const key = token.slice(0, eq);
     const value = token.slice(eq + 1);
+    const decodedKey = decodeUrlPart(key);
+    if (hasEmbeddedSensitiveUrl(decodedKey, 0)) {
+      return REDACTED_SECRET;
+    }
     if (value === REDACTED_SECRET) return token;
-    return isSensitiveHeaderName(decodeUrlPart(key)) ||
+    return isSensitiveHeaderName(decodedKey) ||
       hasEmbeddedSensitiveUrl(decodeUrlPart(value), 0)
       ? `${key}=${REDACTED_SECRET}`
       : token;
