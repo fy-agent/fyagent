@@ -12,6 +12,7 @@ pub(crate) mod env_manager;
 pub(crate) mod external_agents;
 pub(crate) mod managed_auth;
 pub(crate) mod mcp;
+pub(crate) mod mcp_remote_probe;
 pub(crate) mod model_fetch;
 pub(crate) mod model_pricing;
 pub(crate) mod model_probe;

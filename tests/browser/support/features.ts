@@ -2179,6 +2179,33 @@ export async function installRichTauriFeatureFixture(
             if (server) server.apps[app] = Boolean(payload.enabled);
             return undefined;
           }
+          case "probe_remote_mcp_server": {
+            const id = String(payload.id ?? "");
+            const server = mcpServers[id as keyof typeof mcpServers];
+            const url =
+              server &&
+              "url" in server.server &&
+              typeof server.server.url === "string"
+                ? server.server.url
+                : "";
+            if (!url) {
+              throw new Error(
+                "仅支持对远程 HTTP/SSE MCP 服务器发起主动握手，本地 stdio 请使用本地协议诊断",
+              );
+            }
+            return {
+              category: "handshake_ok",
+              ok: true,
+              latencyMs: 142,
+              httpStatus: 200,
+              message: "远程 MCP initialize 握手通过 · 142ms",
+              serverName: "fixture-http-mcp",
+              serverVersion: "1.2.0",
+              protocolVersion: "2025-03-26",
+              verifiedAtMs: 1764000000000,
+              plaintextHttp: url.startsWith("http://"),
+            };
+          }
           case "get_skill_backups":
           case "scan_unmanaged_skills":
           case "discover_available_skills":
