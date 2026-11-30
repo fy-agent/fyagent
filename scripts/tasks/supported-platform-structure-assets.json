@@ -331,7 +331,7 @@
     ],
     [
       "src-tauri/src/services/provider/batch_setup.rs",
-      "6f23c86bae7591492200f5ec20d3292fb19105c7017c336602bc6f91d3a8f567"
+      "bf6200ee9d77ea1410c6bd102e3509b899ebbf0b4c16a0893a0a84a54d7b9b6f"
     ],
     [
       "src-tauri/src/services/provider/claude_write_projection.rs",
@@ -455,7 +455,7 @@
     ],
     [
       "src-tauri/src/session_manager/content.rs",
-      "30f3143e3b0df91343ae25273e4a28b1849787d738e26ccd166c8909e802f30f"
+      "1b5f3535ea8b72b48fef63c3e99c41a4def8034723aa0aa73348d1538b8512e0"
     ],
     [
       "src-tauri/src/session_manager/migrate/identity_platform.rs",
@@ -499,7 +499,7 @@
     ],
     [
       "src-tauri/src/session_manager/providers/opencode.rs",
-      "64c397ffad43f918f2cb27890ef1edd07d9241e628e3cced4d158a88cb578ab2"
+      "339d783f578c7cbbbbe9c0f960116e7351b86462a8617e5a5420aadd360916a6"
     ],
     [
       "src-tauri/src/session_manager/terminal/mod.rs",

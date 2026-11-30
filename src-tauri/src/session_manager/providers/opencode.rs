@@ -455,10 +455,79 @@ fn load_messages_sqlite_v1(
     Ok(messages)
 }
 
+type LocatedParts = Vec<(PartLocator, Value)>;
+
+/// OpenCode 2.4 stores assistant parts under (message_id, ordinal). The table
+/// can coexist with inline messages when the writer's part_rows flag changes.
+fn load_v2_part_rows(
+    conn: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<HashMap<String, LocatedParts>> {
+    let mut by_message = HashMap::<String, Vec<_>>::new();
+    if !sqlite_table_exists(conn, "session_part") {
+        return Ok(by_message);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT message_id, ordinal, type, call_id, data FROM session_part
+         WHERE session_id = ?1 ORDER BY message_id, ordinal",
+    )?;
+    let mut rows = stmt.query([session_id])?;
+    while let Some(row) = rows.next()? {
+        let message_id: String = row.get(0)?;
+        let ordinal: i64 = row.get(1)?;
+        let data: String = row.get(4)?;
+        let Ok(Value::Object(mut part)) = serde_json::from_str(&data) else {
+            continue;
+        };
+        let part_type: String = row.get(2)?;
+        if part_type == "tool" && !part.contains_key("id") {
+            if let Some(call_id) = row.get::<_, Option<String>>(3)? {
+                part.insert("id".into(), call_id.into());
+            }
+        }
+        part.insert("type".into(), part_type.into());
+        let locator = PartLocator::Sqlite {
+            table: "session_part",
+            id: format!("{message_id}:{ordinal}"),
+            base: String::new(),
+        };
+        by_message
+            .entry(message_id)
+            .or_default()
+            .push((locator, Value::Object(part)));
+    }
+    Ok(by_message)
+}
+
+/// OpenCode reads ordered rows before the inline tail. Discount copies across
+/// the two stores one for one so repeated parts within either store survive.
+fn merge_v2_parts(rows: &mut LocatedParts, mut inline: LocatedParts) {
+    if inline.is_empty() {
+        return;
+    }
+    let mut copies = HashMap::new();
+    for (_, part) in rows.iter() {
+        *copies.entry(part).or_insert(0usize) += 1;
+    }
+    inline.retain(|(_, part)| match copies.get_mut(part) {
+        Some(remaining) if *remaining > 0 => {
+            *remaining -= 1;
+            false
+        }
+        _ => true,
+    });
+    rows.append(&mut inline);
+}
+
 fn load_messages_sqlite_v2(
     conn: &Connection,
     session_id: &str,
 ) -> Result<Vec<SessionMessage>, String> {
+    // Read both tables at one snapshot while OpenCode is moving inline parts to rows.
+    let conn = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to start V2 message read: {e}"))?;
     let mut stmt = conn
         .prepare(
             "SELECT id, type, time_created, data \
@@ -478,6 +547,8 @@ fn load_messages_sqlite_v2(
         })
         .map_err(|e| format!("Failed to query V2 messages: {e}"))?;
 
+    let mut part_rows = load_v2_part_rows(&conn, session_id)
+        .map_err(|e| format!("Failed to read V2 session parts: {e}"))?;
     let mut messages = Vec::new();
     for (row_id, msg_type, ts, data) in rows.flatten() {
         let Ok(msg_value) = serde_json::from_str::<Value>(&data) else {
@@ -521,6 +592,13 @@ fn load_messages_sqlite_v2(
             (_, _, Some(Value::String(text))) if msg_type == "user" => vec![text_part(text)],
             (_, Some(text), _) => vec![text_part(text)],
             _ => Vec::new(),
+        };
+
+        let parts = if let Some(mut rows) = part_rows.remove(&row_id) {
+            merge_v2_parts(&mut rows, parts);
+            rows
+        } else {
+            parts
         };
 
         let message = message_from_parts(
@@ -1764,6 +1842,7 @@ mod tests {
         assert_eq!(messages[0].ts, Some(1000));
         assert_eq!(messages[1].role, "assistant");
         assert_eq!(messages[1].content, "[Tool: bash]\n\nDone");
+        assert_eq!(messages[1].blocks.len(), 3);
         assert_eq!(messages[1].ts, Some(2000));
     }
 
@@ -1966,7 +2045,91 @@ mod tests {
         assert_eq!(messages[0].ts, Some(1000));
         assert_eq!(messages[1].role, "assistant");
         assert_eq!(messages[1].content, "[Tool: shell] shell\n\nAll done in V2");
+        assert!(matches!(
+            messages[1].blocks.first(),
+            Some(crate::session_manager::model::SessionBlock::Thinking { text, .. })
+                if text == "thinking"
+        ));
         assert_eq!(messages[1].ts, Some(2000));
+    }
+
+    #[test]
+    fn sqlite_v2_reads_ordered_part_rows_and_inline_tail() {
+        use crate::session_manager::content::{
+            resolve_content_ref, SourceLocation, ValidatedSource,
+        };
+        use crate::session_manager::model::{SessionBlock, ToolStatus};
+        use serde_json::json;
+
+        let temp = tempdir().unwrap();
+        let db = temp.path().join("opencode.db");
+        let conn = Connection::open(&db).unwrap();
+        create_sqlite_schema_v2(&conn);
+        conn.execute_batch(r#"
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL REFERENCES session_message(id),
+                session_id TEXT NOT NULL REFERENCES session_v2(id),
+                ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal)
+            );
+            INSERT INTO session_v2 VALUES ('ses_fixture', '', '/project', 1000, 3000);
+            INSERT INTO session_message VALUES
+                ('msg_reply', 'ses_fixture', 'assistant', 2,
+                 '{"content":[{"type":"text","text":"Answer"},{"type":"text","text":"Inline tail"}]}', 1000, 3000),
+                ('msg_question', 'ses_fixture', 'user', 1, '{"text":"Question?"}', 2000, 2000),
+                ('msg_rows_only', 'ses_fixture', 'assistant', 3, '{"content":[]}', 3000, 3000);
+            INSERT INTO session_part VALUES
+                ('msg_reply', 'ses_fixture', 2, 'text', NULL, 1000, 1000, '{"type":"text","text":"Answer"}'),
+                ('msg_rows_only', 'ses_fixture', 0, 'text', NULL, 3000, 3000, '{"text":"Rows only"}');
+        "#).unwrap();
+        let thought = "long thought ".repeat(80);
+        let output = "tool output ".repeat(160);
+        let tool = json!({"name":"shell","state":{"status":"completed","input":{},
+            "content":[{"type":"text","text":"Header"},{"type":"text","text":output}]}});
+        conn.execute("INSERT INTO session_part VALUES ('msg_reply', 'ses_fixture', 1, 'tool', 'call_1', 1000, 1000, ?1)", [tool.to_string()]).unwrap();
+        conn.execute("INSERT INTO session_part VALUES ('msg_reply', 'ses_fixture', 0, 'reasoning', NULL, 3000, 3000, ?1)", [json!({"type":"reasoning","text":thought}).to_string()]).unwrap();
+        drop(conn);
+
+        let source = ValidatedSource {
+            provider_id: "opencode".into(),
+            raw: format!("sqlite:{}:ses_fixture", db.display()),
+            location: SourceLocation::Sqlite {
+                db,
+                session_id: "ses_fixture".into(),
+            },
+        };
+        let messages = load_messages_sqlite(&source.raw).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            (messages[0].role.as_str(), messages[0].content.as_str()),
+            ("user", "Question?")
+        );
+        assert_eq!(
+            (messages[2].role.as_str(), messages[2].content.as_str()),
+            ("assistant", "Rows only")
+        );
+        assert_eq!(messages[1].role, "assistant");
+        let [SessionBlock::Thinking {
+            full: Some(thought_ref),
+            ..
+        }, SessionBlock::ToolCall { id, .. }, SessionBlock::ToolResult {
+            call_id,
+            status: ToolStatus::Success,
+            full: Some(tool_ref),
+            ..
+        }, SessionBlock::Text { text: answer, .. }, SessionBlock::Text { text: tail, .. }] =
+            messages[1].blocks.as_slice()
+        else {
+            panic!("unexpected assistant blocks: {:?}", messages[1].blocks);
+        };
+        assert_eq!((id.as_str(), call_id.as_str()), ("call_1", "call_1"));
+        assert_eq!((answer.as_str(), tail.as_str()), ("Answer", "Inline tail"));
+        assert_eq!(resolve_content_ref(&source, thought_ref).unwrap(), thought);
+        assert_eq!(
+            resolve_content_ref(&source, tool_ref).unwrap(),
+            format!("Header\n{output}")
+        );
     }
 
     #[test]

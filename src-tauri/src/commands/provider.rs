@@ -413,7 +413,7 @@ impl ProviderQuickSetupRequest {
                 let websockets = codex_features.websockets.unwrap_or(false);
                 let requires_openai_auth = !image_extension;
                 let mut config = format!(
-                    "model_provider = \"custom\"\nmodel = {}\ndisable_response_storage = true\n\n[model_providers.custom]\nname = {}\nbase_url = {}\nwire_api = {}\nrequires_openai_auth = {}",
+                    "model_provider = \"custom\"\nmodel = {}\n\n[model_providers.custom]\nname = {}\nbase_url = {}\nwire_api = {}\nrequires_openai_auth = {}",
                     quote(&model_id),
                     quote(&name),
                     quote(&base_url),

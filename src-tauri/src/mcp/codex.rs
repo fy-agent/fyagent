@@ -353,7 +353,7 @@ pub fn sync_enabled_to_codex(config: &MultiAppConfig) -> Result<(), AppError> {
         for id in ids {
             let spec = enabled.get(&id).expect("spec must exist");
             // 复用通用转换函数（已包含扩展字段支持）
-            match json_server_to_toml_table(spec) {
+            match codex_server_to_toml_table(spec) {
                 Ok(table) => {
                     servers_tbl[&id[..]] = Item::Table(table);
                 }
@@ -476,7 +476,7 @@ pub fn sync_single_server_to_codex(id: &str, server_spec: &Value) -> Result<(), 
     }
 
     // 将 JSON 服务器规范转换为 TOML 表
-    let toml_table = json_server_to_toml_table(server_spec)?;
+    let toml_table = codex_server_to_toml_table(server_spec)?;
     upsert_mcp_server_table(&mut doc, id, toml_table)?;
 
     // 写回文件
@@ -647,88 +647,10 @@ fn spec_transport_type(spec: &Value) -> &str {
     explicit.unwrap_or("stdio")
 }
 
-/// Helper: 将 JSON MCP 服务器规范转换为 toml_edit::Table
-///
-/// 策略：
-/// 1. 核心字段（command, args, url, headers, env, cwd）使用强类型处理
-/// 2. 扩展字段（timeout、retry 等）通过白名单列表自动转换
-/// 3. 其他未知字段使用通用转换器尝试转换
-///
-/// 注意：**不向 Codex 写出 `type`**。`[mcp_servers.*]` 没有 `type` 字段，
-/// Codex 由 `command`（stdio）或 `url`（streamable HTTP）推断传输方式；
-/// 写出 `type = "stdio"` 会被 Codex 0.158+ 的配置校验当作未知字段告警
-/// （`unknown configuration field mcp_servers.<id>.type`）。DB 中仍保留 `type`
-/// 以便在各客户端之间共享同一份 server 规范。
-pub(super) fn json_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table, AppError> {
+/// Project just the transport fields shared by Codex and Grok Build.
+fn transport_table(spec: &Value, typ: &str, headers: Option<&Value>) -> toml_edit::Table {
     use toml_edit::{Array, Item, Table};
-
     let mut t = Table::new();
-    let typ = spec_transport_type(spec);
-
-    // 不走通用转换的字段：本传输方式里已在下方强类型处理的（`type` 仅为兼容 DB
-    // 规范而跳过），加上另一种传输方式专属的。Codex 先按 `command` / `url` 定下
-    // 传输方式，再逐个检查对面的专属字段，命中任何一个就拒绝加载整份配置
-    // （`<field> is not supported for stdio|streamable_http`），所以只能写所选
-    // 传输的字段。两份名单按 Codex 0.160 实测；`scopes` 两边都接受，不在其中。
-    let skipped_fields: &[&str] = match typ {
-        "stdio" => &[
-            "type",
-            "command",
-            "args",
-            "env",
-            "cwd",
-            // 只属于 url 条目
-            "url",
-            "headers",
-            "http_headers",
-            "env_http_headers",
-            "http_headers_helper",
-            "bearer_token_env_var",
-            "oauth_resource",
-        ],
-        "http" | "sse" => &[
-            "type",
-            "url",
-            "headers",
-            "http_headers",
-            // 只属于 stdio 条目
-            "command",
-            "args",
-            "env",
-            "env_vars",
-            "cwd",
-        ],
-        _ => &["type"],
-    };
-
-    // 定义扩展字段白名单（Codex 常见可选字段）
-    let extended_fields = [
-        // 通用字段
-        "timeout",
-        "timeout_ms",
-        "startup_timeout_ms",
-        "startup_timeout_sec",
-        "connection_timeout",
-        "read_timeout",
-        "debug",
-        "log_level",
-        "disabled",
-        // stdio 特有
-        "shell",
-        "encoding",
-        "working_dir",
-        "restart_on_exit",
-        "max_restart_count",
-        // http/sse 特有
-        "retry_count",
-        "max_retry_attempts",
-        "retry_delay",
-        "cache_tools_list",
-        "verify_ssl",
-        "insecure",
-        "proxy",
-    ];
-
     // 1. 处理核心字段（强类型）
     match typ {
         "stdio" => {
@@ -767,7 +689,7 @@ pub(super) fn json_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table
             let url = spec.get("url").and_then(|v| v.as_str()).unwrap_or("");
             t["url"] = toml_edit::value(url);
 
-            if let Some(headers) = spec.get("headers").and_then(|v| v.as_object()) {
+            if let Some(headers) = headers.and_then(Value::as_object) {
                 let mut h_tbl = Table::new();
                 for (k, v) in headers.iter() {
                     if let Some(s) = v.as_str() {
@@ -782,29 +704,105 @@ pub(super) fn json_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table
         _ => {}
     }
 
-    // 2. 处理扩展字段和其他未知字段
+    t
+}
+
+/// Grok Build accepts vendor extensions as well as the standard transport keys.
+pub(super) fn json_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table, AppError> {
+    let typ = spec_transport_type(spec);
+    let mut t = transport_table(spec, typ, spec.get("headers"));
+    let skipped_fields: &[&str] = match typ {
+        "stdio" => &[
+            "type",
+            "command",
+            "args",
+            "env",
+            "cwd",
+            // 只属于 url 条目
+            "url",
+            "headers",
+            "http_headers",
+            "env_http_headers",
+            "http_headers_helper",
+            "bearer_token_env_var",
+            "oauth_resource",
+        ],
+        "http" | "sse" => &[
+            "type",
+            "url",
+            "headers",
+            "http_headers",
+            // 只属于 stdio 条目
+            "command",
+            "args",
+            "env",
+            "env_vars",
+            "cwd",
+        ],
+        _ => &["type"],
+    };
+
     if let Some(obj) = spec.as_object() {
         for (key, value) in obj {
-            // 跳过已处理的字段和另一种传输方式专属的字段
-            if skipped_fields.contains(&key.as_str()) {
-                continue;
-            }
-
-            // 尝试使用通用转换器
-            if let Some(toml_item) = json_value_to_toml_item(value, key) {
-                t[&key[..]] = toml_item;
-
-                // 只记录字段名：未知字段同样可能携带 token / secret。
-                if extended_fields.contains(&key.as_str()) {
-                    log::debug!("已转换扩展字段 '{key}'（值已省略）");
-                } else {
-                    log::debug!("已转换自定义字段 '{key}'（值已省略）");
+            if !skipped_fields.contains(&key.as_str()) {
+                if let Some(item) = json_value_to_toml_item(value, key) {
+                    t.insert(key, item);
                 }
             }
         }
     }
-
     Ok(t)
+}
+
+/// Codex strict config accepts only the native RawMcpServerConfig keys.
+/// Keep filtering at the live TOML boundary so other clients retain extensions.
+fn codex_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table, AppError> {
+    use serde::Serialize;
+
+    let typ = spec_transport_type(spec);
+    let headers = spec.get("http_headers").or_else(|| spec.get("headers"));
+    let mut table = transport_table(spec, typ, headers);
+    let transport_options: &[&str] = match typ {
+        "stdio" => &["env_vars"],
+        "http" | "sse" => &[
+            "auth",
+            "bearer_token_env_var",
+            "env_http_headers",
+            "http_headers_helper",
+            "oauth",
+            "oauth_resource",
+        ],
+        _ => &[],
+    };
+    let common_options = [
+        "default_tools_approval_mode",
+        "disabled_tools",
+        "enabled",
+        "enabled_tools",
+        "environment_id",
+        "name",
+        "omit_tools_from",
+        "required",
+        "scopes",
+        "startup_readiness",
+        "startup_timeout_ms",
+        "startup_timeout_sec",
+        "supports_parallel_tool_calls",
+        "tool_input_schema_max_bytes",
+        "tool_timeout_sec",
+        "tools",
+    ];
+    for key in common_options.iter().chain(transport_options).copied() {
+        if let Some(value) = spec.get(key).filter(|v| !v.is_null()) {
+            let native = value
+                .serialize(toml_edit::ser::ValueSerializer::new())
+                .map_err(|_| {
+                    AppError::McpValidation(format!("Codex MCP 字段 '{key}' 无法转换为 TOML"))
+                })?;
+            table.insert(key, toml_edit::Item::Value(native));
+        }
+    }
+    Ok(table)
 }
 
 #[cfg(test)]
@@ -823,7 +821,7 @@ mod tests {
             let mut doc = malformed
                 .parse::<toml_edit::DocumentMut>()
                 .expect("fixture parses");
-            let table = json_server_to_toml_table(&json!({
+            let table = codex_server_to_toml_table(&json!({
                 "type": "stdio",
                 "command": "npx"
             }))
@@ -845,7 +843,7 @@ mod tests {
         let mut doc = "[mcp_servers.keep]\ncommand = \"keep\"\n"
             .parse::<toml_edit::DocumentMut>()
             .expect("fixture parses");
-        let table = json_server_to_toml_table(&json!({
+        let table = codex_server_to_toml_table(&json!({
             "type": "stdio",
             "command": "npx"
         }))
@@ -896,7 +894,7 @@ mod tests {
 
     #[test]
     fn http_headers_are_only_written_to_codex_http_headers() {
-        let table = json_server_to_toml_table(&json!({
+        let table = codex_server_to_toml_table(&json!({
             "type": "http",
             "url": "https://mcp.example.com",
             "headers": {
@@ -919,10 +917,53 @@ mod tests {
             table.get("headers").is_none(),
             "legacy headers must not be emitted a second time"
         );
-        assert_eq!(
-            table.get("timeout").and_then(|item| item.as_integer()),
-            Some(30)
-        );
+        assert!(table.get("timeout").is_none());
+    }
+
+    #[test]
+    fn strict_fields_are_filtered_only_for_codex_output() {
+        let mut spec = json!({
+            "type": "http", "url": "https://example.com/mcp",
+            "http_headers": {"X-Test": "test"}, "env_http_headers": {"X-Token": "API_TOKEN"},
+            "bearer_token_env_var": "API_TOKEN", "startup_timeout_sec": 2.5, "tool_timeout_sec": 60,
+            "enabled": false, "enabled_tools": [], "tools": {"echo": {"approval_mode": "prompt"}},
+        });
+        let extras = json!({
+            "timeout": 1, "timeout_ms": 1000, "connection_timeout": 1, "read_timeout": 5,
+            "autoApprove": ["echo"], "alwaysAllow": ["echo"], "custom_client_option": true,
+        });
+        for (key, value) in extras.as_object().unwrap() {
+            spec[key] = value.clone();
+        }
+        let codex = codex_server_to_toml_table(&spec).unwrap();
+        let other = json_server_to_toml_table(&spec).unwrap();
+        for (key, value) in extras.as_object().unwrap() {
+            assert!(!codex.contains_key(key), "{key} reached Codex");
+            assert!(
+                other.contains_key(key),
+                "{key} missing from shared projection"
+            );
+            assert_eq!(&spec[key], value);
+        }
+        let decoded: toml::Value =
+            toml::from_str(&toml_edit::DocumentMut::from(codex).to_string()).unwrap();
+        for key in [
+            "url",
+            "http_headers",
+            "env_http_headers",
+            "bearer_token_env_var",
+            "startup_timeout_sec",
+            "tool_timeout_sec",
+            "enabled",
+            "enabled_tools",
+            "tools",
+        ] {
+            assert_eq!(
+                serde_json::to_value(&decoded[key]).unwrap(),
+                spec[key],
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -933,7 +974,7 @@ mod tests {
             json!({ "type": "stdio", "command": "echo", "args": ["hi"] }),
             json!({ "type": "http", "url": "https://mcp.example.com/mcp" }),
         ] {
-            let table = json_server_to_toml_table(&spec).unwrap();
+            let table = codex_server_to_toml_table(&spec).unwrap();
             assert!(
                 table.get("type").is_none(),
                 "Codex MCP table must not contain a `type` field"
@@ -945,7 +986,7 @@ mod tests {
     fn spec_without_type_is_written_by_its_url_or_command() {
         // 面板 JSON 模式粘贴的 `{"url": …}` 不带 type：必须按 url 写，
         // 不能写成 `command = ""` + `url`（Codex 会拒绝加载整份配置）。
-        let remote = json_server_to_toml_table(&json!({
+        let remote = codex_server_to_toml_table(&json!({
             "url": "https://mcp.example.com/mcp",
             "headers": { "Authorization": "Bearer t" }
         }))
@@ -959,7 +1000,7 @@ mod tests {
         assert!(remote.get("headers").is_none());
 
         // 显式 stdio 却只有 url：同样按 url 写。
-        let mislabeled = json_server_to_toml_table(&json!({
+        let mislabeled = codex_server_to_toml_table(&json!({
             "type": "stdio",
             "command": "",
             "url": "https://mcp.example.com/mcp"
@@ -970,7 +1011,7 @@ mod tests {
 
         // 没有 type、只有 command：仍是 stdio。
         let local =
-            json_server_to_toml_table(&json!({ "command": "npx", "args": ["-y", "x"] })).unwrap();
+            codex_server_to_toml_table(&json!({ "command": "npx", "args": ["-y", "x"] })).unwrap();
         assert_eq!(
             local.get("command").and_then(|item| item.as_str()),
             Some("npx")
@@ -981,7 +1022,7 @@ mod tests {
     #[test]
     fn codex_mcp_table_only_carries_the_chosen_transports_fields() {
         // Codex 对同时带 command 和 url 的条目、带 args/env 的 url 条目都拒绝加载。
-        let stdio = json_server_to_toml_table(&json!({
+        let stdio = codex_server_to_toml_table(&json!({
             "type": "stdio",
             "command": "npx",
             "url": "https://stray.example.com",
@@ -992,7 +1033,7 @@ mod tests {
         assert!(stdio.get("headers").is_none());
         assert!(stdio.get("http_headers").is_none());
 
-        let remote = json_server_to_toml_table(&json!({
+        let remote = codex_server_to_toml_table(&json!({
             "type": "http",
             "url": "https://mcp.example.com/mcp",
             "command": "stray",
@@ -1036,8 +1077,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let stdio =
-            json_server_to_toml_table(&spec(json!({ "type": "stdio", "command": "npx" }))).unwrap();
+        let stdio = codex_server_to_toml_table(&spec(json!({ "type": "stdio", "command": "npx" })))
+            .unwrap();
         for key in keys(&stdio_only) {
             assert!(stdio.get(&key).is_some(), "{key} belongs to stdio entries");
         }
@@ -1049,7 +1090,7 @@ mod tests {
         }
         assert!(stdio.get("scopes").is_some());
 
-        let remote = json_server_to_toml_table(&spec(
+        let remote = codex_server_to_toml_table(&spec(
             json!({ "type": "http", "url": "https://mcp.example.com/mcp" }),
         ))
         .unwrap();
