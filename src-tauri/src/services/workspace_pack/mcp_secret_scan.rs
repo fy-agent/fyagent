@@ -2,6 +2,7 @@
 //! argument and URL rules mirror `src/shared/features/mcpSecurity.ts`.
 
 use once_cell::sync::Lazy;
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::Value;
 use url::{form_urlencoded, Url};
@@ -70,31 +71,44 @@ fn credential_value(value: &str) -> bool {
     CREDENTIAL.is_match(value)
 }
 
-// Fragments can contain a query after a route. Scan their parameter names
+// Fragments can contain a query after a route. Scan their parameter names and values
 // with the same form decoding as the URL parser, including on malformed URLs.
 fn sensitive_parameters(value: &str) -> bool {
     value.split(['?', '&', '#']).skip(1).any(|pair| {
-        let Some((key, _)) = pair.split_once('=') else {
-            return false;
-        };
-        form_urlencoded::parse(key.as_bytes())
-            .next()
-            .is_some_and(|(decoded, _)| sensitive_name(&decoded))
+        pair.contains('=')
+            && form_urlencoded::parse(pair.as_bytes())
+                .any(|(key, value)| sensitive_name(&key) || credential_value(&value))
     })
 }
 
 fn sensitive_url(value: &str) -> bool {
     static FALLBACK_USERINFO: Lazy<Regex> =
         Lazy::new(|| Regex::new(r"//[^/?#]*@").expect("constant userinfo pattern"));
+    if credential_value(value) {
+        return true;
+    }
     if let Ok(url) = Url::parse(value) {
+        // Slashes delimit credential matches, so scanning the decoded path also
+        // covers every segment (including paths on URLs without an authority).
         if !url.username().is_empty()
             || url.password().is_some()
-            || url.query_pairs().any(|(key, _)| sensitive_name(&key))
+            || credential_value(&percent_decode_str(url.path()).decode_utf8_lossy())
+            || url
+                .query_pairs()
+                .any(|(key, value)| sensitive_name(&key) || credential_value(&value))
+            || url.fragment().is_some_and(|fragment| {
+                credential_value(&percent_decode_str(fragment).decode_utf8_lossy())
+            })
         {
             return true;
         }
     }
-    FALLBACK_USERINFO.is_match(value) || sensitive_parameters(value)
+    // The pack carries the original spelling, including malformed URLs and path
+    // segments removed by URL normalization. Check that spelling as well.
+    let decoded = percent_decode_str(value).decode_utf8_lossy();
+    FALLBACK_USERINFO.is_match(value)
+        || sensitive_parameters(value)
+        || (decoded != value && (credential_value(&decoded) || sensitive_parameters(&decoded)))
 }
 
 fn sensitive_argument(argument: &str, has_next: bool) -> bool {
@@ -262,10 +276,19 @@ mod tests {
             "https://host/#proxy-authorization=fixture",
             "//fixture@bad host/",
             "bad path#prefix?%61ccess_token=fixture",
+            "https://bad host/mcp/%73k-proj-path-canary",
+            "https://bad host/mcp?p=%67hp_query_canary",
+            "https://bad host/mcp#%65yJfragment.canary",
+            "https://bad host/mcp#route?p=Bearer+fragment-canary",
+            "https://host/%73k-proj-normalized-canary/../mcp",
         ] {
             assert!(scan(&json!({"url":url})).url, "{url}");
         }
         assert!(!scan(&json!({"url":"https://host/?page=2#results"})).contains_secret());
+        assert!(!scan(
+            &json!({"url":"https://host/public%20path?q=hello+world#route?p=two+words"})
+        )
+        .contains_secret());
     }
 
     #[test]

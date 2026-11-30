@@ -269,8 +269,11 @@ fn build_pack_payload(state: &AppState, options: &WorkspacePackExportOptions) ->
     if options.include_mcp {
         let (servers, w) = collect_mcp_projections(state);
         warnings.extend(w);
+        let stripped_maps = payload
+            .stripped_mcp_maps
+            .get_or_insert_with(Default::default);
         let (sanitized_servers, mcp_secrets, split_warnings) =
-            split_mcp_secrets(servers, options.include_api_keys);
+            split_mcp_secrets(servers, options.include_api_keys, stripped_maps);
         payload.mcp_servers = sanitized_servers;
         secrets.mcp_secrets = mcp_secrets;
         warnings.extend(split_warnings);
@@ -373,7 +376,8 @@ pub fn preview_workspace_pack_export(
 
     let models_bytes = json_len(&built.payload.models);
     let templates_bytes = json_len(&built.payload.custom_templates);
-    let mcp_bytes = json_len(&built.payload.mcp_servers);
+    let mcp_bytes = json_len(&built.payload.mcp_servers)
+        + built.payload.stripped_mcp_maps.as_ref().map_or(0, json_len);
     let prompts_bytes = json_len(&built.payload.prompts);
     let skills_bytes = json_len(&built.payload.skills);
     let sessions_bytes = json_len(&built.payload.sessions);
@@ -669,6 +673,12 @@ fn has_mcp_redaction_marker(value: &Value) -> bool {
     }
 }
 
+fn mcp_maps_restored(required: &[String], entry: Option<&McpSecretEntry>) -> bool {
+    required
+        .iter()
+        .all(|field| entry.is_some_and(|entry| entry.map_fields().any(|name| name == field)))
+}
+
 /// Refuse a redacted field unless this specific field can be restored. A v1
 /// envelope may contain only env/headers, even for a server with the same ID.
 fn restore_mcp_fields(spec: &mut Value, secrets: Option<&mut McpSecretEntry>) -> bool {
@@ -728,6 +738,7 @@ pub fn apply_workspace_pack_import(
     let mut warnings = Vec::new();
     let mut secret_map: HashMap<BatchSetupTargetId, Zeroizing<String>> = HashMap::new();
     let mut mcp_secret_map: HashMap<String, McpSecretEntry> = HashMap::new();
+    let mut secrets_decrypted = false;
     if let Some(envelope) = decoded.secrets.as_ref() {
         if let Some(pass) = request.passphrase.as_deref().filter(|s| !s.is_empty()) {
             let plain = decrypt_secrets_json(envelope, pass, &decoded.manifest.payload_sha256)?;
@@ -739,6 +750,7 @@ pub fn apply_workspace_pack_import(
             for entry in parsed.mcp_secrets {
                 mcp_secret_map.insert(entry.server_id.clone(), entry);
             }
+            secrets_decrypted = true;
         } else if (request.import_models
             && decoded.payload.models.iter().any(|m| m.has_secret_in_pack))
             || request.import_mcp
@@ -875,8 +887,19 @@ pub fn apply_workspace_pack_import(
 
     let mut mcp_imported = 0usize;
     if request.import_mcp {
+        // Legacy packs omit the index. Only an unlocked envelope tells us
+        // which servers originally carried secret maps.
+        let legacy_maps_unknown = decoded.payload.stripped_mcp_maps.is_none() && !secrets_decrypted;
         for mut server in decoded.payload.mcp_servers {
-            if !restore_mcp_fields(&mut server.server, mcp_secret_map.get_mut(&server.id)) {
+            let entry = mcp_secret_map.get_mut(&server.id);
+            let required_maps = decoded
+                .payload
+                .stripped_mcp_maps
+                .as_ref()
+                .and_then(|index| index.get(&server.id))
+                .map_or(&[][..], Vec::as_slice);
+            let maps_restored = mcp_maps_restored(required_maps, entry.as_deref());
+            if !restore_mcp_fields(&mut server.server, entry) {
                 warnings.push(format!(
                     "已跳过 MCP「{}」（{}）：启动参数或 URL 含脱敏占位符，请补填凭据或使用口令导入完整配置。",
                     server.name, server.id
@@ -885,8 +908,16 @@ pub fn apply_workspace_pack_import(
             }
             ensure_mcp_target_dirs_for_fresh_pc(&server.apps);
             let name = server.name.clone();
-            match McpService::upsert_server(state, server) {
-                Ok(()) => mcp_imported += 1,
+            let id = server.id.clone();
+            match McpService::upsert_server_if(state, server, |previous| {
+                maps_restored
+                    && !(legacy_maps_unknown
+                        && mcp_secret_scan::scan(&previous.server).contains_secret())
+            }) {
+                Ok(true) => mcp_imported += 1,
+                Ok(false) => warnings.push(format!(
+                    "已保留本机同 ID 的 MCP「{name}」（{id}）：无法确认此配置的凭据已完整还原。请使用含完整凭据的迁移包和口令重新导入。"
+                )),
                 Err(err) => warnings.push(format!("MCP「{name}」导入失败：{err}")),
             }
         }
@@ -979,6 +1010,12 @@ mod tests {
             "serverId": "fixture", "args": ["--token", "fixture"], "env": {"A": "B"}
         }))
         .unwrap();
+        assert!(mcp_maps_restored(&["env".into()], Some(&entry)));
+        assert!(!mcp_maps_restored(
+            &["env".into(), "headers".into()],
+            Some(&entry)
+        ));
+        assert!(!mcp_maps_restored(&["http_headers".into()], None));
         let mut spec =
             serde_json::json!({"args": ["••••••"], "url": "https://host/?token=[REDACTED]"});
         let original = spec.clone();

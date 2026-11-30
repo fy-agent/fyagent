@@ -110,10 +110,22 @@ impl McpService {
 
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
+        Self::upsert_server_if(state, server, |_| true).map(|_| ())
+    }
+
+    /// Check replacement under the same writer lock as the DB and live-file changes.
+    pub(super) fn upsert_server_if(
+        state: &AppState,
+        server: McpServer,
+        allow_replace: impl FnOnce(&McpServer) -> bool,
+    ) -> Result<bool, AppError> {
         // Validate even library-only entries, before any DB or live-file mutation.
         mcp::validate_server_spec(&server.server)?;
         let _guards = Self::lock_all_targets(state);
         let prev_server = state.db.get_mcp_server(&server.id)?;
+        if prev_server.as_ref().is_some_and(|row| !allow_replace(row)) {
+            return Ok(false);
+        }
         if let Some(previous) = &prev_server {
             for target in previous.apps.enabled_targets() {
                 if !server.apps.is_enabled_for_target(&target) {
@@ -123,7 +135,8 @@ impl McpService {
         }
 
         Self::sync_server_to_apps(&server, prev_server.as_ref())?;
-        state.db.save_mcp_server(&server)
+        state.db.save_mcp_server(&server)?;
+        Ok(true)
     }
 
     /// 删除 MCP 服务器

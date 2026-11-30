@@ -760,10 +760,30 @@ fn mcp_import(path: &std::path::Path, passphrase: Option<&str>) -> WorkspacePack
     }
 }
 
+fn mcp_export_options(include_api_keys: bool) -> WorkspacePackExportOptions {
+    WorkspacePackExportOptions {
+        include_models: false,
+        include_custom_templates: false,
+        include_mcp: true,
+        include_prompts: false,
+        include_skills: false,
+        include_sessions: false,
+        include_api_keys,
+        session_mode: SessionProjectionMode::FullDialogue,
+        session_max_age_days: None,
+        session_max_count: None,
+    }
+}
+
 const MCP_CANARIES: &[&str] = &[
     "canary-argv-448",
     "canary-userinfo-448",
     "canary-query-448",
+    "canary-path-value-448",
+    "canary-malformed-path-448",
+    "canary-query-value-448",
+    "canary-fragment-448",
+    "canary-fragment-param-448",
     "canary-env-448",
     "canary-header-448",
     "canary-http-header-448",
@@ -818,6 +838,35 @@ fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows(
             "http_headers":{"X-Auth":"canary-http-header-448"}
         }),
     );
+    // Each URL-only row has one credential. Encode its prefix so a raw-string
+    // match cannot hide missing component decoding; leave its canary visible on the wire.
+    let url_only = [
+        (
+            "path-mcp",
+            "https://example.invalid/mcp/%73k-proj-canary-path-value-448/tools",
+        ),
+        (
+            "malformed-path-mcp",
+            "https://[bad-host/mcp/%73k-proj-canary-malformed-path-448/tools",
+        ),
+        (
+            "query-mcp",
+            "https://example.invalid/mcp?p=%67hp_canary-query-value-448",
+        ),
+        (
+            "fragment-mcp",
+            "https://example.invalid/mcp#%65yJcanary-fragment-448.payload.signature",
+        ),
+        (
+            "fragment-param-mcp",
+            "https://example.invalid/mcp#/route?p=Bearer+canary-fragment-param-448",
+        ),
+    ]
+    .map(|(id, url)| mcp_row(id, json!({"type":"http", "url":url})));
+    let http_rows: Vec<_> = std::iter::once(&http).chain(&url_only).collect();
+    let expected_rows: Vec<_> = std::iter::once(&stdio)
+        .chain(http_rows.iter().copied())
+        .collect();
     let unsafe_extension = mcp_row(
         "unsupported-mcp",
         json!({
@@ -825,25 +874,14 @@ fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows(
             "vendor":{"options":[{"Authorization":"Bearer canary-nested-448"}]}
         }),
     );
-    for row in [&stdio, &http, &unsafe_extension] {
+    for row in expected_rows.iter().copied().chain([&unsafe_extension]) {
         McpService::upsert_server(&source, row.clone()).unwrap();
     }
     for (file, passphrase) in [("plain", None), ("encrypted", Some("test-mcp-pass"))] {
         let path = home.path().join(format!("{file}.fyagent-pack"));
-        let options = WorkspacePackExportOptions {
-            include_models: false,
-            include_custom_templates: false,
-            include_mcp: true,
-            include_prompts: false,
-            include_skills: false,
-            include_sessions: false,
-            include_api_keys: passphrase.is_some(),
-            session_mode: SessionProjectionMode::FullDialogue,
-            session_max_age_days: None,
-            session_max_count: None,
-        };
+        let options = mcp_export_options(passphrase.is_some());
         let preview = preview_workspace_pack_export(&source, options.clone()).unwrap();
-        assert_eq!(preview.counts.mcp_servers, 2);
+        assert_eq!(preview.counts.mcp_servers, expected_rows.len());
         assert!(preview
             .warnings
             .iter()
@@ -862,11 +900,13 @@ fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows(
         assert_no_mcp_canaries(&serde_json::to_vec(&outcome).unwrap());
         let payload = public_pack_payload(&fs::read(&path).unwrap());
         let rows = payload["mcpServers"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), expected_rows.len());
         let cli = rows.iter().find(|entry| entry["id"] == stdio.id).unwrap();
-        let remote = rows.iter().find(|entry| entry["id"] == http.id).unwrap();
         assert_eq!(cli["server"]["args"], json!(["••••••"]));
-        assert_eq!(remote["server"]["url"], "••••••");
+        for row in &http_rows {
+            let remote = rows.iter().find(|entry| entry["id"] == row.id).unwrap();
+            assert_eq!(remote["server"]["url"], "••••••", "{}", row.id);
+        }
         let inspect = inspect_workspace_pack(WorkspacePackInspectRequest {
             path: path.to_string_lossy().into_owned(),
             passphrase: passphrase.map(str::to_owned),
@@ -884,7 +924,7 @@ fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows(
         McpService::upsert_server(&dest, existing.clone()).unwrap();
         let skipped = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
         assert_eq!(skipped.mcp_imported, 0);
-        for row in [&stdio, &http] {
+        for row in &expected_rows {
             assert!(
                 skipped.warnings.iter().any(|warning| {
                     warning.contains(&row.id)
@@ -902,14 +942,16 @@ fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows(
             dest.db.get_mcp_server(&stdio.id).unwrap().unwrap().server,
             existing.server
         );
-        assert!(dest.db.get_mcp_server(&http.id).unwrap().is_none());
+        for row in &http_rows {
+            assert!(dest.db.get_mcp_server(&row.id).unwrap().is_none());
+        }
 
         if passphrase.is_some() {
             let imported =
                 apply_workspace_pack_import(&dest, mcp_import(&path, passphrase)).unwrap();
-            assert_eq!(imported.mcp_imported, 2);
+            assert_eq!(imported.mcp_imported, expected_rows.len());
             assert_no_mcp_canaries(&serde_json::to_vec(&imported).unwrap());
-            for row in [&stdio, &http] {
+            for row in &expected_rows {
                 assert_eq!(
                     dest.db.get_mcp_server(&row.id).unwrap().unwrap().server,
                     row.server
@@ -921,6 +963,96 @@ fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows(
             .get_mcp_server(&unsafe_extension.id)
             .unwrap()
             .is_none());
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn mcp_import_preserves_existing_rows_when_only_secret_maps_are_missing() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-mcp-maps-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let protected = [
+        mcp_row(
+            "maps-env",
+            json!({"command":"fixture", "env":{"TOKEN":"canary-env-448"}}),
+        ),
+        mcp_row(
+            "maps-headers",
+            json!({"type":"http","url":"https://example.invalid/mcp","headers":{"Authorization":"canary-header-448"}}),
+        ),
+        mcp_row(
+            "maps-http-headers",
+            json!({"type":"http","url":"https://example.invalid/mcp","http_headers":{"X-Auth":"canary-http-header-448"}}),
+        ),
+    ];
+    let public = mcp_row("public-mcp", json!({"command":"updated-tool"}));
+    for row in protected.iter().chain([&public]) {
+        McpService::upsert_server(&source, row.clone()).unwrap();
+    }
+    let local_rows = protected.each_ref().map(|row| {
+        let mut local = mcp_row(
+            &row.id,
+            json!({"command":"local-tool","env":{"TOKEN":"local-canary-448"}}),
+        );
+        local.name = format!("Local {}", row.id);
+        local
+    });
+
+    for (file, passphrase) in [("plain", None), ("encrypted", Some("maps-test-pass"))] {
+        let path = home.path().join(format!("{file}.fyagent-pack"));
+        export_workspace_pack(
+            &source,
+            WorkspacePackExportRequest {
+                target_path: path.to_string_lossy().into_owned(),
+                options: mcp_export_options(passphrase.is_some()),
+                passphrase: passphrase.map(str::to_owned),
+            },
+        )
+        .unwrap();
+        let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+        for row in &local_rows {
+            McpService::upsert_server(&dest, row.clone()).unwrap();
+        }
+        McpService::upsert_server(
+            &dest,
+            mcp_row(
+                &public.id,
+                json!({"command":"old-tool","env":{"TOKEN":"old-local-canary-448"}}),
+            ),
+        )
+        .unwrap();
+        let result = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+        assert_eq!(result.mcp_imported, 1);
+        assert_eq!(
+            dest.db.get_mcp_server(&public.id).unwrap().unwrap().server,
+            public.server
+        );
+        for local in &local_rows {
+            let saved = dest.db.get_mcp_server(&local.id).unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(saved).unwrap(),
+                serde_json::to_value(local).unwrap()
+            );
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(&local.id) && warning.contains("保留")),
+                "{:?}",
+                result.warnings
+            );
+        }
+        if passphrase.is_some() {
+            let result = apply_workspace_pack_import(&dest, mcp_import(&path, passphrase)).unwrap();
+            assert_eq!(result.mcp_imported, protected.len() + 1);
+            for row in &protected {
+                let saved = dest.db.get_mcp_server(&row.id).unwrap().unwrap();
+                assert_eq!(
+                    serde_json::to_value(saved).unwrap(),
+                    serde_json::to_value(row).unwrap()
+                );
+            }
+        }
     }
 }
 
@@ -951,6 +1083,22 @@ fn mcp_import_restores_legacy_v1_env_and_headers_without_new_secret_fields() {
     let path = home.path().join("legacy.fyagent-pack");
     fs::write(&path, STANDARD.decode(LEGACY_PACK).unwrap()).unwrap();
     let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+    let local = mcp_row(
+        "legacy",
+        json!({"command":"local-tool","env":{"TOKEN":"legacy-local-canary-448"}}),
+    );
+    McpService::upsert_server(&dest, local.clone()).unwrap();
+    let locked = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+    assert_eq!(locked.mcp_imported, 0);
+    assert!(locked
+        .warnings
+        .iter()
+        .any(|warning| warning.contains(&local.id) && warning.contains("保留")));
+    let saved = dest.db.get_mcp_server(&local.id).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(saved).unwrap(),
+        serde_json::to_value(local).unwrap()
+    );
     let imported =
         apply_workspace_pack_import(&dest, mcp_import(&path, Some("legacy-pack-pass"))).unwrap();
     assert_eq!(imported.mcp_imported, 1);
