@@ -12,6 +12,7 @@ import type {
   CloneModelConfigRequest,
   ModelHealthOverview,
   SavedModelProbeRequest,
+  SavedModelProbeResult,
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 
@@ -335,5 +336,66 @@ describe("ModelHealthDialog", () => {
       }),
     );
     expect(await screen.findAllByText("已生效")).toHaveLength(2);
+  });
+
+  it("discards late-arriving HTTP 200 probe responses when a target's model changes after refresh", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const initial = createSampleOverview();
+    const updated = createSampleOverview();
+    updated.targets = updated.targets.map((item) =>
+      item.target === "claude"
+        ? { ...item, modelId: "deepseek-reasoner-v2" }
+        : item,
+    );
+
+    ports.providers.getModelHealthOverview = vi
+      .fn()
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(updated);
+
+    let resolveLateProbe!: (value: SavedModelProbeResult) => void;
+    ports.providers.probeSavedModel = vi.fn(
+      () =>
+        new Promise<SavedModelProbeResult>((resolve) => {
+          resolveLateProbe = resolve;
+        }),
+    );
+
+    renderDialog(ports);
+
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    expect(claudeRow).toHaveTextContent("deepseek-chat");
+    await user.click(within(claudeRow).getByRole("button", { name: "测速" }));
+    expect(
+      within(claudeRow).getByRole("button", { name: "测速中…" }),
+    ).toBeDisabled();
+
+    // Refresh loads a different modelId for Claude while probe is still in flight
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    expect(
+      await within(screen.getByTestId("health-row-claude")).findByText(
+        "deepseek-reasoner-v2",
+      ),
+    ).toBeVisible();
+
+    // Late HTTP 200 for deepseek-chat arrives -> MUST be discarded and never paint green on deepseek-reasoner-v2
+    resolveLateProbe({
+      category: "ok",
+      ok: true,
+      latencyMs: 145,
+      httpStatus: 200,
+      message: "端点有效响应 · 145ms",
+      verifiedAtMs: 1764000003000,
+      verificationStage: "endpoint_verified",
+    });
+
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("health-row-claude")).queryByText(
+          /端点有效响应/,
+        ),
+      ).not.toBeInTheDocument();
+    });
   });
 });

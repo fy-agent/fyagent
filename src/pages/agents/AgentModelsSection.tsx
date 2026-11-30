@@ -317,6 +317,7 @@ export function AgentModelsSection({
                   target={item.probe.target}
                   providerId={item.probe.providerId}
                   modelId={item.probe.modelId}
+                  configRevision={`${providerQuery?.dataUpdatedAt ?? 0}:${workBuddyModels.dataUpdatedAt}:${openCodeModels.dataUpdatedAt}:${item.detail}`}
                 />
               ) : null}
             </div>

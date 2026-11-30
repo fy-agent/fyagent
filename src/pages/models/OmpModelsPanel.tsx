@@ -523,6 +523,7 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
                               target="omp"
                               providerId={selectedProvider.id}
                               modelId={m.id}
+                              configRevision={`${baseKey}:${configQuery.dataUpdatedAt}:${selectedProvider.baseUrl}`}
                               disabled={busy}
                             />
                           ) : null}

@@ -34,6 +34,7 @@ import { LoginDialog } from "./LoginDialog";
 import { ConnectionActionDialog, RemoveAccountDialog } from "./MutationDialogs";
 import { ReasonList } from "./common";
 import {
+  formatVerifiedAt,
   managedAuthCommandErrorCopy,
   managedAuthConsumerLabel,
   managedAuthReasonCopy,
@@ -120,8 +121,11 @@ export function AuthPage() {
     setSourceBusy(busy);
   }, []);
   const [mutationError, setMutationError] = useState<string | null>(null);
+  type TrackedConnectionResult = ConnectionResult & {
+    observedRevision?: string;
+  };
   const [connectionResults, setConnectionResults] = useState<
-    Record<string, ConnectionResult>
+    Record<string, TrackedConnectionResult>
   >({});
   const [removalAccount, setRemovalAccount] =
     useState<ManagedAuthAccountSummary | null>(null);
@@ -238,14 +242,23 @@ export function AuthPage() {
     mutationBusyRef.current = true;
     setMutationBusy(true);
     setMutationError(null);
-    const record = (state: ConnectionResult["state"], message: string) => {
+    const record = (
+      state: ConnectionResult["state"],
+      message: string,
+      observedRevision?: string,
+    ) => {
       if (!target) return;
       setConnectionResults((current) => ({
         ...current,
-        [target.connection.connectionId]: { ...target, state, message },
+        [target.connection.connectionId]: {
+          ...target,
+          state,
+          message,
+          observedRevision,
+        },
       }));
     };
-    record("pending", "正在处理此连接并读取结果…");
+    record("pending", "正在处理此连接并读取结果…", target?.connection.revision);
     try {
       const result = await action();
       commitMutationResult(result, successTitle);
@@ -262,12 +275,13 @@ export function AuthPage() {
               : "此连接操作已完成并回读。"
           : (managedAuthReasonCopy(result.reasonCode) ??
               "此连接尚未确认完成，请检查当前状态后重试。"),
+        connection?.revision ?? target?.connection.revision,
       );
       return result;
     } catch (cause) {
       const message = managedAuthCommandErrorCopy(cause);
       setMutationError(message);
-      record("failed", message);
+      record("failed", message, target?.connection.revision);
       notify({ tone: "error", title: "账号操作未完成", description: message });
       if (target) await refetchOverview();
       return null;
@@ -434,6 +448,25 @@ export function AuthPage() {
   }
 
   const overview = overviewQuery.data;
+  const lastVerifiedAt =
+    overviewQuery.dataUpdatedAt > 0 ? overviewQuery.dataUpdatedAt : null;
+  const quotaVerifiedAt =
+    quotaQuery.dataUpdatedAt > 0 ? quotaQuery.dataUpdatedAt : null;
+  const activeConnectionResults: Record<string, ConnectionResult> = {};
+  for (const [connectionId, entry] of Object.entries(connectionResults)) {
+    const liveConnection = overview.connections.find(
+      (item) => item.connectionId === connectionId,
+    );
+    if (
+      entry.state !== "pending" &&
+      entry.observedRevision &&
+      liveConnection &&
+      liveConnection.revision !== entry.observedRevision
+    ) {
+      continue;
+    }
+    activeConnectionResults[connectionId] = entry;
+  }
   const selectedAccountId =
     overview.accounts.find(
       (account) => account.accountId === requestedAccountId,
@@ -493,12 +526,20 @@ export function AuthPage() {
             })
           }
         />
-        <span
-          data-testid="managed-auth-overview-summary"
-          data-attention={summary.needsAttention ? "true" : undefined}
-        >
-          {summary.label}
-        </span>
+        <div className="fy-auth-overview-meta">
+          <span
+            data-testid="managed-auth-overview-summary"
+            data-attention={summary.needsAttention ? "true" : undefined}
+          >
+            {summary.label}
+          </span>
+          <span
+            className="fy-auth-verified-at"
+            data-testid="managed-auth-last-verified"
+          >
+            上次核验：{formatVerifiedAt(lastVerifiedAt)}
+          </span>
+        </div>
       </div>
 
       {mutationError ? (
@@ -516,7 +557,7 @@ export function AuthPage() {
         </InlineNotice>
       ) : null}
       <ConnectionResults
-        results={connectionResults}
+        results={activeConnectionResults}
         connections={overview.connections}
         disabled={
           mutationBusy ||
@@ -575,6 +616,8 @@ export function AuthPage() {
         <AccountView
           originRef={dialogOriginRef}
           overview={overview}
+          lastVerifiedAt={lastVerifiedAt}
+          quotaVerifiedAt={quotaVerifiedAt}
           selectedAccountId={selectedAccountId}
           preferredConsumer={requestedConsumer}
           search={accountSearch}
@@ -628,6 +671,7 @@ export function AuthPage() {
           active={visible && view === "connections"}
           originRef={dialogOriginRef}
           overview={overview}
+          lastVerifiedAt={lastVerifiedAt}
           selectedConsumer={selectedConsumer}
           mutationBusy={
             mutationBusy ||
@@ -635,6 +679,7 @@ export function AuthPage() {
             sourceBusy ||
             overviewQuery.isError
           }
+          onRefreshOverview={() => void refetchOverview()}
           codexSourceControls={
             <CodexRequestSource
               active={

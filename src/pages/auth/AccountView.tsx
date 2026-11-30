@@ -36,6 +36,7 @@ import {
   loginRequiredConnectionsForAccount,
   formatAuthenticatedAt,
   formatManagedAuthQuotaWindow,
+  formatVerifiedAt,
   managedAuthConsumerLabel,
   managedAuthManagerLabel,
   managedAuthProviderLabel,
@@ -121,10 +122,17 @@ function AccountConnection({
       </p>
       <dl className="fy-feature-definition">
         <DefinitionRow label="当前请求">
-          {requestModeLabel(
-            connection.requestMode,
-            connection.requestProviderLabel,
-          )}
+          <span className="fy-auth-source-value">
+            <span>
+              {requestModeLabel(
+                connection.requestMode,
+                connection.requestProviderLabel,
+              )}
+            </span>
+            {connection.requestMode === "unknown" ? (
+              <StatusBadge label="来源未知" tone="warning" />
+            ) : null}
+          </span>
         </DefinitionRow>
         <DefinitionRow label="官方登录">
           {connection.officialSessionPreserved === null
@@ -170,6 +178,8 @@ function AccountDetail({
   account,
   connections,
   providers,
+  lastVerifiedAt,
+  quotaVerifiedAt,
   mutationBusy,
   quota,
   quotaPending,
@@ -186,6 +196,8 @@ function AccountDetail({
   originRef?: DialogOriginRef;
   connections: ManagedAuthConnectionSummary[];
   providers: ManagedAuthOverview["providers"];
+  lastVerifiedAt?: number | null;
+  quotaVerifiedAt?: number | null;
   mutationBusy: boolean;
   quota: ManagedAuthAccountQuota | null;
   quotaPending: boolean;
@@ -284,13 +296,23 @@ function AccountDetail({
           <DefinitionRow label="上次认证">
             {formatAuthenticatedAt(account.lastAuthenticatedAt)}
           </DefinitionRow>
+          <DefinitionRow label="上次核验">
+            {formatVerifiedAt(lastVerifiedAt)}
+          </DefinitionRow>
           <DefinitionRow label="额度状态">
             {supportsAccountQuota(account.provider)
-              ? accountQuotaCopy({
-                  quota: quota?.accountId === account.accountId ? quota : null,
-                  pending: quotaPending,
-                  reason: quotaReason,
-                })
+              ? (() => {
+                  const activeQuota =
+                    quota?.accountId === account.accountId ? quota : null;
+                  const text = accountQuotaCopy({
+                    quota: activeQuota,
+                    pending: quotaPending,
+                    reason: quotaReason,
+                  });
+                  return activeQuota?.status === "available" && quotaVerifiedAt
+                    ? `${text}（核验于 ${formatVerifiedAt(quotaVerifiedAt)}）`
+                    : text;
+                })()
               : (account.quotaSummary ?? "暂时没有额度信息")}
           </DefinitionRow>
         </dl>
@@ -388,6 +410,8 @@ function AccountDetail({
 export function AccountView({
   originRef,
   overview,
+  lastVerifiedAt,
+  quotaVerifiedAt,
   selectedAccountId,
   preferredConsumer,
   search,
@@ -410,6 +434,8 @@ export function AccountView({
 }: {
   overview: ManagedAuthOverview;
   originRef?: DialogOriginRef;
+  lastVerifiedAt?: number | null;
+  quotaVerifiedAt?: number | null;
   selectedAccountId: string | null;
   preferredConsumer: ManagedAuthConsumer | null;
   search: string;
@@ -568,6 +594,8 @@ export function AccountView({
           account={selectedAccount}
           connections={overview.connections}
           providers={overview.providers}
+          lastVerifiedAt={lastVerifiedAt}
+          quotaVerifiedAt={quotaVerifiedAt}
           mutationBusy={mutationBusy}
           quota={quota}
           quotaPending={quotaPending}
