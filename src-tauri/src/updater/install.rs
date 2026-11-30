@@ -62,11 +62,15 @@ impl AppUpdaterService {
             self.publish(&state);
         };
         let fetch = async {
+            let target = download::Target {
+                asset: &asset,
+                version: &version,
+            };
             #[cfg(test)]
             if let Some(url) = &self.manifest_url {
                 return download::download_test(
                     cache,
-                    &asset,
+                    target,
                     &format!("{url}/asset"),
                     &cancel,
                     Arc::clone(&self.verifier),
@@ -76,7 +80,7 @@ impl AppUpdaterService {
             }
             download::download(
                 cache,
-                &asset,
+                target,
                 source.0,
                 source.1.as_deref(),
                 &cancel,
@@ -179,36 +183,54 @@ impl AppUpdaterService {
         state: &crate::AppState,
         options: &ApplyAppUpdateOptions,
     ) -> Result<ApplyAppUpdateResult, String> {
-        self.apply_with(|cache, pending, verifier| {
-            handoff::apply(app, state, cache, pending, options, verifier)
+        self.apply_with(options, |cache, pending, confirmation, verifier| {
+            handoff::apply(app, state, cache, pending, options, confirmation, verifier)
         })
     }
 
     pub(super) fn apply_with(
         &self,
+        options: &ApplyAppUpdateOptions,
         action: impl FnOnce(
             &Cache,
             &PendingUpdate,
+            Option<&ApplyAppUpdateConfirmation>,
             &dyn verify::CodeSignatureVerifier,
         ) -> Result<ApplyAppUpdateResult, handoff::ApplyError>,
     ) -> Result<ApplyAppUpdateResult, String> {
         let cache = self.cache()?;
         let _writer = self.writer.blocking_lock();
-        let pending = {
+        let (pending, confirmation) = {
             let mut state = self.lock();
             if state.applying || state.view.status != AppUpdateStatus::ReadyToInstall {
                 return Err("当前没有已核验的安装包".into());
             }
             let pending = state.pending.clone().ok_or("缺少待安装记录")?;
+            let confirmation = match (options.confirmation_token, state.confirmation.take()) {
+                (Some(token), Some((issued, binding))) if token == issued => Some(binding),
+                _ => None,
+            };
             state.applying = true;
-            pending
+            (pending, confirmation)
         };
-        let result = action(cache, &pending, self.verifier.as_ref());
+        let result = action(
+            cache,
+            &pending,
+            confirmation.as_ref(),
+            self.verifier.as_ref(),
+        );
         let mut state = self.lock();
         state.applying = false;
         match result {
-            Ok(result) => {
+            Ok(mut result) => {
+                if result.outcome == ApplyAppUpdateOutcome::ConfirmationRequired {
+                    state.confirmation = options.request_id.zip(result.confirmation.take());
+                }
                 state.applying = result.outcome == ApplyAppUpdateOutcome::HandoffScheduled;
+                if state.view.error_stage.is_some() {
+                    state.clear_error();
+                    self.publish(&state);
+                }
                 Ok(result)
             }
             Err(error) => {
@@ -225,6 +247,10 @@ impl AppUpdaterService {
                     state.view.cache_info = info;
                 }
                 state.fail(UpdaterErrorStage::Apply, code, message.clone());
+                if code == "handoff_failed" {
+                    // The cache and pending record survived. Allow a new, fully verified apply.
+                    state.view.status = AppUpdateStatus::ReadyToInstall;
+                }
                 self.publish(&state);
                 Err(format!("{code}: {message}"))
             }

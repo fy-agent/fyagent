@@ -1,6 +1,16 @@
 use super::*;
 use semver::Version;
 
+pub(super) fn eligible_pending(
+    record: &PendingUpdate,
+    current: &Version,
+    skipped: Option<&str>,
+) -> bool {
+    skipped != Some(record.target_version.as_str())
+        && Version::parse(&record.target_version)
+            .is_ok_and(|target| target.cmp_precedence(current).is_gt())
+}
+
 impl AppUpdaterService {
     pub(super) async fn startup(&self) -> Result<(), String> {
         let writer = self.writer.lock().await;
@@ -31,7 +41,7 @@ impl AppUpdaterService {
                 return Ok(());
             }
             cache.read_pending()?.filter(|record| {
-                Some(&record.target_version) != state.view.skipped_version.as_ref()
+                eligible_pending(record, &current, state.view.skipped_version.as_deref())
             })
         };
         if let Some(pending) = pending {
@@ -44,6 +54,7 @@ impl AppUpdaterService {
                     &record.asset_name,
                     record.size_bytes,
                     &record.sha256,
+                    &record.target_version,
                     verifier.as_ref(),
                 )
             })

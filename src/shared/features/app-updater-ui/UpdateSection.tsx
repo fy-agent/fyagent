@@ -124,28 +124,34 @@ function InstallActions({
   dialogReturnRef: ReturnRef;
 }) {
   const originRef = useRef<HTMLElement | null>(null);
-  const [confirmation, setConfirmation] = useState<string | null>(null);
+  const [confirmation, setConfirmation] = useState<{
+    description: string;
+    token: string;
+  } | null>(null);
   const [pending, setPending] = useState(false);
   const windows = controller.snapshot.platform === "windows";
   async function apply(
     action: ApplyAppUpdateAction,
-    confirmActiveJobs?: boolean,
+    confirmationToken?: string,
   ) {
     setPending(true);
     try {
       const result = await controller.applyUpdate({
         action,
-        ...(confirmActiveJobs ? { confirmActiveJobs } : {}),
+        ...(confirmationToken ? { confirmationToken } : {}),
       });
       setConfirmation(
-        result?.outcome === "confirmationRequired"
-          ? [
-              result.message ||
-                "本机仍有安装作业在运行。确认后 FyAgent 将退出并覆盖安装。",
-              result.activeJobSummary,
-            ]
-              .filter(Boolean)
-              .join(" ")
+        result?.confirmationToken
+          ? {
+              token: result.confirmationToken,
+              description: [
+                result.message ||
+                  "本机仍有安装作业在运行。确认后 FyAgent 将退出并覆盖安装。",
+                result.activeJobSummary,
+              ]
+                .filter(Boolean)
+                .join(" "),
+            }
           : null,
       );
     } finally {
@@ -171,13 +177,15 @@ function InstallActions({
       <ConfirmDialog
         open={confirmation !== null}
         title="退出并覆盖安装？"
-        description={confirmation ?? ""}
+        description={confirmation?.description ?? ""}
         pending={pending}
         originRef={originRef}
         confirmLabel="确认安装"
         danger={false}
         onCancel={() => setConfirmation(null)}
-        onConfirm={() => void apply("install", true)}
+        onConfirm={() =>
+          confirmation && void apply("install", confirmation.token)
+        }
       />
     </>
   );

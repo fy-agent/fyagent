@@ -185,8 +185,17 @@ export function createAppUpdaterStore({
     applyUpdate: async (options?: ApplyAppUpdateOptions) => {
       const token = generation;
       try {
-        const result = await port.applyUpdate(options);
-        if (token === generation) return result;
+        const requestId =
+          options?.action === "install" ? crypto.randomUUID() : undefined;
+        const result = await port.applyUpdate(
+          requestId ? { ...options, requestId } : options,
+        );
+        if (token === generation)
+          return {
+            ...result,
+            confirmationToken:
+              result.outcome === "confirmationRequired" ? requestId : undefined,
+          };
       } catch (error) {
         if (token === generation) report(error);
       }

@@ -1,6 +1,9 @@
 use super::{UpdateChannel, UpdateSourceMode};
 use reqwest::redirect::Policy;
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 use url::{Host, Url};
 
 pub(super) const GH_PROXY: &str = "https://gh-proxy.com/";
@@ -85,8 +88,15 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-// Keep scoped clients on the installer proxy policy, including its self-loop guard.
-// Only custom destinations need DNS admission. Pin their answer for direct requests.
+// Proxy-side DNS resolution would bypass the admitted address list.
+fn pin_direct_route(
+    builder: reqwest::ClientBuilder,
+    host: &str,
+    addresses: &[SocketAddr],
+) -> reqwest::ClientBuilder {
+    builder.no_proxy().resolve_to_addrs(host, addresses)
+}
+
 pub(super) async fn client_for(
     channel: &UpdateChannel,
     target: &str,
@@ -134,10 +144,12 @@ pub(super) async fn client_for(
         if addresses.is_empty() || addresses.iter().any(|a| !public_ip(a.ip())) {
             return Err("镜像域名解析到了非公网地址".to_owned());
         }
-        builder = builder.resolve_to_addrs(&host, &addresses);
+        builder = pin_direct_route(builder, &host, &addresses);
+    } else {
+        builder = crate::proxy::http_client::apply_installer_proxy(builder)
+            .map_err(|_| "更新代理配置无效")?;
     }
-    crate::proxy::http_client::apply_installer_proxy(builder)
-        .map_err(|_| "更新代理配置无效")?
+    builder
         .build()
         .map_err(|_| "无法初始化更新 HTTP 客户端".to_owned())
 }
@@ -145,6 +157,39 @@ pub(super) async fn client_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pinned_route_ignores_a_configured_proxy() {
+        use reqwest::dns::{Name, Resolve, Resolving};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Resolver(Mutex<Vec<String>>);
+        impl Resolve for Resolver {
+            fn resolve(&self, name: Name) -> Resolving {
+                self.0.lock().unwrap().push(name.as_str().to_owned());
+                Box::pin(async { Err("unexpected DNS lookup".into()) })
+            }
+        }
+        let resolver = Arc::new(Resolver::default());
+        let client = || {
+            reqwest::Client::builder()
+                .dns_resolver(resolver.clone())
+                .proxy(reqwest::Proxy::all("http://proxy.invalid:8080").unwrap())
+        };
+        let url = "https://mirror.invalid/asset";
+        assert!(client().build().unwrap().get(url).send().await.is_err());
+        assert_eq!(*resolver.0.lock().unwrap(), ["proxy.invalid"]);
+        resolver.0.lock().unwrap().clear();
+
+        // An empty test override stops before connecting. Without either
+        // no_proxy or the pin, the resolver would see the proxy or mirror.
+        let direct = pin_direct_route(client(), "mirror.invalid", &[])
+            .build()
+            .unwrap();
+        assert!(direct.get(url).send().await.is_err());
+        assert!(resolver.0.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn custom_prefix_admission_and_asset_order() {
         for input in [

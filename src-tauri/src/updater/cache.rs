@@ -85,21 +85,36 @@ pub(super) enum StartupCleanup {
 
 #[derive(Clone, Debug)]
 pub(super) struct Cache {
-    root: PathBuf,
+    app_cache_dir: PathBuf,
 }
 
 impl Cache {
     pub(super) fn new(app_cache_dir: PathBuf) -> Self {
-        Self {
-            root: app_cache_dir.join("updater"),
-        }
+        Self { app_cache_dir }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.app_cache_dir.join("updater")
     }
 
     fn directory(&self) -> Result<Directory, String> {
-        Directory::at(&self.root).map_err(describe)
+        #[cfg(target_os = "macos")]
+        {
+            let base = Directory::at(&self.app_cache_dir).map_err(describe)?;
+            base.ensure_child("updater".as_ref()).map_err(describe)
+        }
+        #[cfg(target_os = "windows")]
+        Directory::at(&self.root()).map_err(describe)
     }
     fn downloads(&self) -> Result<Directory, String> {
-        Directory::at(&self.root.join("downloads")).map_err(describe)
+        #[cfg(target_os = "macos")]
+        {
+            self.directory()?
+                .ensure_child("downloads".as_ref())
+                .map_err(describe)
+        }
+        #[cfg(target_os = "windows")]
+        Directory::at(&self.root().join("downloads")).map_err(describe)
     }
 
     pub(super) fn open_download(&self, name: &str) -> Result<File, String> {
@@ -126,7 +141,7 @@ impl Cache {
 
     pub(super) fn download_path(&self, name: &str) -> Result<PathBuf, String> {
         self.open_download(name)?;
-        Ok(self.root.join("downloads").join(name))
+        Ok(self.root().join("downloads").join(name))
     }
 
     pub(super) fn remove_download(&self, name: &str) -> Result<(), String> {
@@ -140,13 +155,25 @@ impl Cache {
         let directory = self.downloads()?;
         let from = basename(part)?;
         let to = basename(name)?;
-        directory.file(from, Access::Read).map_err(describe)?;
+        let source = directory.file(from, Access::Read).map_err(describe)?;
+        #[cfg(target_os = "windows")]
+        drop(source); // Windows denies renames while a read handle is open.
         directory.rename(from, to).map_err(describe)?;
+        #[cfg(target_os = "macos")]
+        {
+            Self::protect_installer(&source)?;
+            self.file_reference(name, &source, &source.metadata().map_err(describe)?)?;
+        }
+        #[cfg(target_os = "windows")]
         directory.file(to, Access::Read).map_err(describe)?;
         Ok(())
     }
 
-    fn read_record_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+    fn read_record_bytes(
+        &self,
+        name: &str,
+        ignore_oversized: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
         let directory = self.directory()?;
         let file = match directory.file(name.as_ref(), Access::Read) {
             Ok(file) => file,
@@ -158,7 +185,7 @@ impl Cache {
             .read_to_end(&mut bytes)
             .map_err(describe)?;
         if bytes.len() as u64 > MAX_METADATA_BYTES {
-            return if name == ETAG {
+            return if ignore_oversized {
                 Ok(None)
             } else {
                 Err(describe("oversized cache record"))
@@ -187,7 +214,7 @@ impl Cache {
 
     pub(super) fn read_etag<T: DeserializeOwned>(&self) -> Result<Option<T>, String> {
         Ok(self
-            .read_record_bytes(ETAG)?
+            .read_record_bytes(ETAG, true)?
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
     }
     pub(super) fn write_etag<T: Serialize>(&self, etag: &T) -> Result<(), String> {
@@ -198,15 +225,14 @@ impl Cache {
         self.replace(ETAG, &bytes)
     }
     pub(super) fn read_pending(&self) -> Result<Option<PendingUpdate>, String> {
-        let record = self
-            .read_record_bytes(PENDING)?
-            .map(|bytes| serde_json::from_slice::<PendingUpdate>(&bytes))
+        self.read_record_bytes(PENDING, false)?
+            .map(|bytes| Self::decode_pending(&bytes))
             .transpose()
-            .map_err(describe)?;
-        if let Some(ref pending) = record {
-            validate_pending(pending)?;
-        }
-        Ok(record)
+    }
+    fn decode_pending(bytes: &[u8]) -> Result<PendingUpdate, String> {
+        let pending = serde_json::from_slice(bytes).map_err(describe)?;
+        validate_pending(&pending)?;
+        Ok(pending)
     }
     pub(super) fn remove_pending(&self) -> Result<(), String> {
         self.directory()?.remove(PENDING.as_ref()).map_err(describe)
@@ -218,7 +244,7 @@ impl Cache {
     #[cfg(target_os = "windows")]
     pub(super) fn write_handoff(&self, script: &str) -> Result<PathBuf, String> {
         self.replace(HANDOFF, script.as_bytes())?;
-        Ok(self.root.join(HANDOFF))
+        Ok(self.root().join(HANDOFF))
     }
     #[cfg(target_os = "windows")]
     pub(super) fn open_log(&self) -> Result<File, String> {
@@ -237,28 +263,61 @@ impl Cache {
         self.downloads()
     }
 
-    // Native macOS tools reopen a path rather than accepting our descriptor.
-    // While the caller holds the file open, its volume/inode reference cannot
-    // be redirected by replacing the basename (or an ancestor) with a link.
+    #[cfg(target_os = "macos")]
+    pub(super) fn protect_installer(file: &File) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(describe)?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(describe("expected a single-link installer"));
+        }
+        if metadata.mode() & 0o7777 != 0o444 {
+            rustix::fs::fchmod(file, rustix::fs::Mode::from_raw_mode(0o444)).map_err(describe)?;
+        }
+        Ok(())
+    }
+
+    // Native tools need the actual .dmg filename. Compare the descriptor's
+    // F_GETPATH result and the current directory entry against the saved identity.
     #[cfg(target_os = "macos")]
     pub(super) fn file_reference(
         &self,
         name: &str,
+        pin: &File,
         verified: &std::fs::Metadata,
     ) -> Result<PathBuf, String> {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::{ffi::OsStringExt, fs::MetadataExt};
+        let downloads = self.downloads()?;
+        let current = downloads
+            .file(basename(name)?, Access::Read)
+            .map_err(describe)?;
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            rustix::fs::getpath(pin).map_err(describe)?.into_bytes(),
+        ));
+        let expected_path = self
+            .app_cache_dir
+            .canonicalize()
+            .map_err(describe)?
+            .join("updater")
+            .join("downloads")
+            .join(name);
         let identity =
             |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
-        let reference = PathBuf::from(format!("/.vol/{}/{}", verified.dev(), verified.ino()));
-        let current = self.open_download(name)?.metadata().map_err(describe)?;
-        let referenced = std::fs::symlink_metadata(&reference).map_err(describe)?;
-        if !referenced.is_file()
-            || identity(&current) != identity(verified)
-            || identity(&referenced) != identity(verified)
+        let matches = |m: &std::fs::Metadata| {
+            m.is_file()
+                && m.nlink() == 1
+                && m.mode() & 0o7777 == 0o444
+                && identity(m) == identity(verified)
+        };
+        if path.extension() != Some(OsStr::new("dmg"))
+            || path != expected_path
+            || !matches(verified)
+            || !matches(&current.metadata().map_err(describe)?)
+            || !matches(&std::fs::symlink_metadata(&path).map_err(describe)?)
+            || !matches(&pin.metadata().map_err(describe)?)
         {
             return Err(describe("cached installer changed before native dispatch"));
         }
-        Ok(reference)
+        Ok(path)
     }
 
     pub(super) fn with_signature_path(
@@ -272,9 +331,12 @@ impl Cache {
             use std::io::{Seek, SeekFrom};
             let source_metadata = verified_file.metadata().map_err(describe)?;
             if !name.ends_with(".dmg.part") {
-                return check(&self.file_reference(name, &source_metadata)?);
+                let path = self.file_reference(name, verified_file, &source_metadata)?;
+                let result = check(&path);
+                self.file_reference(name, verified_file, &source_metadata)?;
+                return result;
             }
-            // stapler needs the referenced object to have a .dmg extension.
+            // Native signature tools need a real .dmg pathname for a partial download.
             let directory = self.downloads()?;
             let temporary = format!("verify-{}.dmg", uuid::Uuid::new_v4().simple());
             let mut copy = directory
@@ -288,10 +350,12 @@ impl Cache {
                     return Err(describe("signature verification source changed"));
                 }
                 copy.flush().map_err(describe)?;
+                Self::protect_installer(&copy)?;
                 let initial = copy.metadata().map_err(describe)?;
-                let path = self.file_reference(&temporary, &initial)?;
-                check(&path)?;
-                self.file_reference(&temporary, &initial).map(drop)
+                let path = self.file_reference(&temporary, &copy, &initial)?;
+                let result = check(&path);
+                self.file_reference(&temporary, &copy, &initial)?;
+                result
             })();
             directory.remove(temporary.as_ref()).map_err(describe)?;
             result
@@ -351,7 +415,11 @@ impl Cache {
         let mut info = UpdaterCacheInfo::default();
         let root = self.directory()?;
         let downloads = self.downloads()?;
-        let pending = self.read_pending()?;
+        // Inventory must remain available when a pending record cannot be decoded.
+        // collect_stats still checks every entry through the cache boundary.
+        let pending = self
+            .read_record_bytes(PENDING, true)?
+            .and_then(|bytes| Self::decode_pending(&bytes).ok());
         collect_stats(&root, false, 0, None, &mut info)?;
         collect_stats(&downloads, true, 0, pending.as_ref(), &mut info)?;
         Ok(info)

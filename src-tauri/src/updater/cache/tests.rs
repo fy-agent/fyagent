@@ -95,7 +95,7 @@ fn cleanup_removes_completed_upgrade_only_and_is_idempotent() {
         StartupCleanup::Continue
     );
     assert!(cache.open_download(&name).is_err());
-    assert!(!cache.root.join(HANDOFF).exists());
+    assert!(!cache.root().join(HANDOFF).exists());
     assert_eq!(cache.info().unwrap().file_count, 1);
 }
 
@@ -130,7 +130,7 @@ fn cache_rejects_aliases_and_external_hardlinks_before_truncation() {
     let external = external_temp.path().join("private");
     fs::write(&external, b"keep").unwrap();
     cache.downloads().unwrap();
-    fs::hard_link(&external, cache.root.join("downloads/alias.part")).unwrap();
+    fs::hard_link(&external, cache.root().join("downloads/alias.part")).unwrap();
     assert!(cache.open_part("alias.part", false).is_err());
     assert!(cache.open_download("alias.part").is_err());
     cache.clear().unwrap();
@@ -150,18 +150,33 @@ fn redirected_cache_and_external_symlink_are_never_read_or_followed_by_cleanup()
     symlink(outside.path(), temp.path().join("updater")).unwrap();
     assert!(cache.info().is_err() && cache.clear().is_err());
     fs::remove_file(temp.path().join("updater")).unwrap();
+    cache.directory().unwrap();
+    symlink(outside.path(), cache.root().join("downloads")).unwrap();
+    assert!(cache.info().is_err() && cache.clear().is_err());
+    assert_eq!(fs::read(&secret).unwrap(), b"external");
+    fs::remove_file(cache.root().join("downloads")).unwrap();
     cache.downloads().unwrap();
-    let alias = cache.root.join("downloads/escape.part");
+    let alias = cache.root().join("downloads/escape.part");
     symlink(&secret, &alias).unwrap();
     assert!(cache.info().is_err() && cache.open_part("escape.part", false).is_err());
     assert!(cache.open_download("escape.part").is_err());
-    symlink(outside.path(), cache.root.join("downloads/directory")).unwrap();
+    symlink(outside.path(), cache.root().join("downloads/directory")).unwrap();
     cache.clear().unwrap();
     assert_eq!(fs::read(&secret).unwrap(), b"external");
-    symlink(&secret, cache.root.join(ETAG)).unwrap();
+    symlink(&secret, cache.root().join(ETAG)).unwrap();
     assert!(cache.read_etag::<String>().is_err());
     cache.write_etag(&"only local").unwrap();
     assert_eq!(fs::read(&secret).unwrap(), b"external");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cache_directory_open_refuses_a_child_on_another_device() {
+    // macOS provides devfs at /dev, so exercise the actual device comparison
+    // used for updater/downloads as an ordinary user without creating a mount.
+    let root = Directory::at(Path::new("/")).unwrap();
+    let err = root.ensure_child(OsStr::new("dev")).err().unwrap();
+    assert_eq!(err.to_string(), "blocked mount point in updater cache");
 }
 
 #[cfg(target_os = "windows")]
@@ -173,7 +188,7 @@ fn updater_cache_blocks_external_directory_junction() {
     let secret = outside.path().join("secret");
     fs::write(&secret, b"keep").unwrap();
     cache.downloads().unwrap();
-    let link = cache.root.join("downloads/junction");
+    let link = cache.root().join("downloads/junction");
     let status = std::process::Command::new("cmd.exe")
         .args(["/d", "/c", "mklink", "/j"])
         .arg(&link)
@@ -222,7 +237,7 @@ fn malformed_etag_can_be_replaced_and_nested_cache_files_can_be_cleared() {
     assert!(cache.read_etag::<String>().unwrap().is_none());
     cache.write_etag(&"v2").unwrap();
     cache.downloads().unwrap();
-    let sub = cache.root.join("downloads/old");
+    let sub = cache.root().join("downloads/old");
     fs::create_dir(&sub).unwrap();
     fs::write(sub.join(".DS_Store"), b"finder").unwrap();
     let info = cache.info().unwrap();
@@ -233,7 +248,7 @@ fn malformed_etag_can_be_replaced_and_nested_cache_files_can_be_cleared() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn signature_tool_reads_the_pinned_image_if_its_cache_name_is_replaced() {
+fn signature_check_rejects_replacement_of_its_read_only_dmg() {
     use std::os::unix::fs::symlink;
     let (_home, cache) = fixture();
     let outside = tempfile::tempdir().unwrap();
@@ -247,18 +262,64 @@ fn signature_tool_reads_the_pinned_image_if_its_cache_name_is_replaced() {
         .write_all(b"original")
         .unwrap();
     let input = cache.open_download(part).unwrap();
-    let folder = cache.root.join("downloads");
+    let folder = cache.root().join("downloads");
     let result = cache.with_signature_path(part, &input, |native_reference| {
-        let image = fs::read_dir(&folder)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension() == Some(OsStr::new("dmg")))
-            .unwrap();
-        fs::rename(&image, folder.join("moved.dmg")).unwrap();
-        symlink(&other, &image).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(native_reference.parent(), Some(folder.as_path()));
+        assert_eq!(native_reference.extension(), Some(OsStr::new("dmg")));
         assert_eq!(fs::read(native_reference).unwrap(), b"original");
+        assert_eq!(
+            fs::metadata(native_reference).unwrap().permissions().mode() & 0o7777,
+            0o444
+        );
+        fs::rename(native_reference, folder.join("moved.dmg")).unwrap();
+        symlink(&other, native_reference).unwrap();
         Ok(())
     });
     assert!(result.is_err());
     assert_eq!(fs::read(&other).unwrap(), b"external");
+}
+
+#[test]
+fn malformed_pending_is_counted_without_marking_an_installer_verified() {
+    let (_home, cache) = fixture();
+    cache.replace(PENDING, b"{!").unwrap();
+    let part = "update.dmg.part";
+    cache
+        .open_part(part, false)
+        .unwrap()
+        .write_all(b"dmg")
+        .unwrap();
+    cache.promote(part, "update.dmg").unwrap();
+    let info = cache.info().unwrap();
+    assert_eq!(
+        (info.file_count, info.total_bytes, info.downloads_bytes),
+        (2, 5, 3)
+    );
+    assert!(!info.has_verified_installer);
+    assert!(cache.read_pending().is_err());
+    assert_eq!(cache.clear().unwrap(), UpdaterCacheInfo::default());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_reference_requires_the_original_single_link_read_only_image() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_home, cache) = fixture();
+    let name = "update.dmg";
+    let part = "update.dmg.part";
+    cache
+        .open_part(part, false)
+        .unwrap()
+        .write_all(b"image")
+        .unwrap();
+    cache.promote(part, name).unwrap();
+    let file = cache.open_download(name).unwrap();
+    let original = file.metadata().unwrap();
+    assert_eq!(original.permissions().mode() & 0o7777, 0o444);
+    let image = cache.file_reference(name, &file, &original).unwrap();
+    assert_eq!(image, cache.root().join("downloads").join(name));
+    fs::hard_link(&image, image.with_extension("alias")).unwrap();
+    assert!(cache.file_reference(name, &file, &original).is_err());
+    cache.clear().unwrap();
 }

@@ -26,6 +26,46 @@ fn fixture() -> serde_json::Value {
 }
 
 #[test]
+fn manifest_prefers_official_with_only_the_selected_fallback() {
+    for (mode, fallback) in [
+        (UpdateSourceMode::Auto, Some(UpdateChannel::GhProxy)),
+        (UpdateSourceMode::Custom, Some(UpdateChannel::CustomMirror)),
+        (UpdateSourceMode::Official, None),
+    ] {
+        let sources = manifest_sources(mode, Some("https://mirror.example.com")).unwrap();
+        assert_eq!(sources[0], (UpdateChannel::GithubOfficial, OFFICIAL.into()));
+        assert_eq!(sources.len(), 1 + usize::from(fallback.is_some()));
+        assert_eq!(sources.get(1).map(|(channel, _)| *channel), fallback);
+    }
+}
+
+#[tokio::test]
+async fn custom_manifest_falls_back_only_when_official_is_unavailable() {
+    for unavailable in [false, true] {
+        let sources =
+            manifest_sources(UpdateSourceMode::Custom, Some("https://mirror.example.com")).unwrap();
+        let mut attempted = Vec::new();
+        let result = check_sources(sources, |channel, _| {
+            attempted.push(channel);
+            std::future::ready(Err(
+                if channel == UpdateChannel::GithubOfficial && unavailable {
+                    ManifestError::Unavailable("unavailable".into())
+                } else {
+                    ManifestError::Invalid("invalid".into())
+                },
+            ))
+        })
+        .await;
+        assert_eq!(result.err().as_deref(), Some("invalid"));
+        let mut expected = vec![UpdateChannel::GithubOfficial];
+        if unavailable {
+            expected.push(UpdateChannel::CustomMirror);
+        }
+        assert_eq!(attempted, expected);
+    }
+}
+
+#[test]
 fn release_contract_admits_exact_target_and_rejects_corrupt_assets() {
     let value = fixture();
     let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();

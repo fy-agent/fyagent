@@ -9,8 +9,10 @@ const BYTES: &[u8] = b"test installer";
 
 struct AcceptSignature;
 impl verify::CodeSignatureVerifier for AcceptSignature {
-    fn verify(&self, _: &Path) -> Result<(), String> {
-        Ok(())
+    fn verify(&self, _: &Path, expected_version: &str) -> Result<(), String> {
+        (expected_version == VERSION)
+            .then_some(())
+            .ok_or("版本不符".into())
     }
 }
 
@@ -37,6 +39,19 @@ fn record(version: &str) -> PendingUpdate {
         verified_at: chrono::Utc::now().to_rfc3339(),
         source_channel: UpdateChannel::GithubOfficial,
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cache_requires_the_frozen_shell_users_local_app_data() {
+    let context =
+        crate::windows_runtime::WindowsInteractiveUserContext::for_test("S-1-5-21-123", 1);
+    let id = "com.fyagent.desktop";
+    assert_eq!(
+        windows_cache_dir(Some(&context), id).unwrap(),
+        context.user_local_app_data().join(id)
+    );
+    assert!(windows_cache_dir(None, id).is_err());
 }
 
 impl Fixture {
@@ -94,20 +109,30 @@ impl Fixture {
             server,
         }
     }
+}
 
-    fn save_package(&self, version: &str) -> PendingUpdate {
-        let p = record(version);
-        let cache = self.service.cache().unwrap();
-        let part = format!("{}.part", p.asset_name);
-        cache
-            .open_part(&part, false)
-            .unwrap()
-            .write_all(BYTES)
-            .unwrap();
-        cache.promote(&part, &p.asset_name).unwrap();
-        cache.write_pending(&p).unwrap();
-        p
-    }
+fn local_service(temp: &TempDir) -> AppUpdaterService {
+    let mut service = AppUpdaterService::new();
+    service
+        .cache
+        .set(Cache::new(temp.path().canonicalize().unwrap()))
+        .unwrap();
+    service.verifier = Arc::new(AcceptSignature);
+    service.manifest_url = Some("invalid URL".into());
+    service
+}
+
+fn save_package(cache: &Cache, version: &str) -> PendingUpdate {
+    let p = record(version);
+    let part = format!("{}.part", p.asset_name);
+    cache
+        .open_part(&part, false)
+        .unwrap()
+        .write_all(BYTES)
+        .unwrap();
+    cache.promote(&part, &p.asset_name).unwrap();
+    cache.write_pending(&p).unwrap();
+    p
 }
 
 fn good_asset() -> axum::routing::MethodRouter {
@@ -135,20 +160,34 @@ async fn startup_one_shot_and_settings_disabled() {
 
 #[tokio::test]
 async fn first_boot_and_local_verified_restore_do_not_fetch() {
-    let f = Fixture::new(StatusCode::OK, good_asset()).await;
-    let s = &f.service;
-    let p = f.save_package(&s.snapshot().current_version);
-    s.startup().await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let s = local_service(&temp);
     let cache = s.cache().unwrap();
+    let p = save_package(cache, &s.snapshot().current_version);
+    s.startup().await.unwrap();
+    assert!(!s.snapshot().has_checked);
     assert!(cache.read_pending().unwrap().is_none());
     assert!(cache.open_download(&p.asset_name).is_err());
-    f.save_package(VERSION);
+    save_package(cache, VERSION);
     s.startup().await.unwrap();
     assert_eq!(s.snapshot().status, AppUpdateStatus::ReadyToInstall);
     assert!(s.snapshot().cache_info.has_verified_installer);
-    assert_eq!(f.requests.load(Ordering::SeqCst), 0);
+    assert!(!s.snapshot().has_checked);
     assert_eq!(s.clear().await.unwrap().file_count, 0);
     assert_eq!(s.snapshot().status, AppUpdateStatus::Idle);
+}
+
+#[tokio::test]
+async fn startup_discards_cached_bytes_signed_for_another_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = local_service(&temp);
+    let cache = service.cache().unwrap();
+    // The test verifier recognizes these bytes only for VERSION (2.1.0).
+    let wrong = save_package(cache, "2.2.0");
+    service.startup().await.unwrap();
+    assert!(cache.read_pending().unwrap().is_none());
+    assert!(cache.open_download(&wrong.asset_name).is_err());
+    assert_ne!(service.snapshot().status, AppUpdateStatus::ReadyToInstall);
 }
 
 #[tokio::test]
@@ -198,14 +237,12 @@ async fn verified_download_then_tampered_apply_rejects_and_removes_installer() {
         events.contains(&AppUpdateStatus::Downloading)
             && events.contains(&AppUpdateStatus::Verifying)
     );
-    std::fs::write(
-        ready.verified_file_path.as_ref().unwrap(),
-        b"evil installer",
-    )
-    .unwrap();
+    let path = ready.verified_file_path.as_ref().unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, b"evil installer").unwrap();
     let apply = s.clone();
     let result = tokio::task::spawn_blocking(move || {
-        apply.apply_with(|cache, pending, v| {
+        apply.apply_with(&Default::default(), |cache, pending, _, v| {
             handoff::with_verified_installer(cache, pending, v, |_, _| {
                 panic!("tampered bytes reached launch")
             })
@@ -337,4 +374,84 @@ fn updater_wire_contract_uses_camel_case_and_distinguishes_omitted_from_null() {
         serde_json::to_value(ApplyAppUpdateOutcome::ConfirmationRequired).unwrap(),
         "confirmationRequired"
     );
+}
+
+#[test]
+fn recovery_requires_strictly_newer_semver_even_if_pending_changed_after_cleanup() {
+    let current = semver::Version::parse("1.0.0+build.a").unwrap();
+    for target in ["0.9.0", "1.0.0-rc.1", "1.0.0+build.z"] {
+        assert!(!check::eligible_pending(&record(target), &current, None));
+    }
+    let newer = record("1.0.1-rc.1");
+    assert!(check::eligible_pending(&newer, &current, None));
+    assert!(!check::eligible_pending(
+        &newer,
+        &current,
+        Some(&newer.target_version)
+    ));
+}
+
+#[test]
+fn confirmation_token_is_one_use_and_failed_handoff_keeps_the_installer_ready() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = local_service(&temp);
+    let cache = service.cache().unwrap();
+    let pending = save_package(cache, VERSION);
+    service
+        .set_ready(&mut service.lock(), pending.clone())
+        .unwrap();
+
+    let request_id = uuid::Uuid::new_v4();
+    let options = ApplyAppUpdateOptions {
+        request_id: Some(request_id),
+        ..Default::default()
+    };
+    let binding = ApplyAppUpdateConfirmation {
+        target_version: VERSION.into(),
+        codex_job_id: Some("codex-1".into()),
+        agent_job_id: Some("agent-2".into()),
+    };
+    let prompt = service
+        .apply_with(&options, |_, _, confirmed, _| {
+            assert!(confirmed.is_none());
+            Ok(ApplyAppUpdateResult {
+                outcome: ApplyAppUpdateOutcome::ConfirmationRequired,
+                active_job_summary: Some("作业正在运行".into()),
+                message: None,
+                confirmation: Some(binding.clone()),
+            })
+        })
+        .unwrap();
+    // The Tauri decoder accepts this closed result shape. Job IDs stay native.
+    assert_eq!(
+        serde_json::to_value(prompt).unwrap(),
+        serde_json::json!({
+            "outcome": "confirmationRequired", "activeJobSummary": "作业正在运行"
+        })
+    );
+    let retry = ApplyAppUpdateOptions {
+        request_id: Some(uuid::Uuid::new_v4()),
+        confirmation_token: Some(request_id),
+        ..Default::default()
+    };
+    let error = service
+        .apply_with(&retry, |_, _, confirmed, _| {
+            assert_eq!(confirmed, Some(&binding));
+            Err(handoff::ApplyError::Handoff("broken pipe".into()))
+        })
+        .unwrap_err();
+    assert!(error.starts_with("handoff_failed"));
+    assert_eq!(service.snapshot().status, AppUpdateStatus::ReadyToInstall);
+    assert!(cache.open_download(&pending.asset_name).is_ok());
+    assert_eq!(
+        cache.read_pending().unwrap().unwrap().target_version,
+        VERSION
+    );
+    let _ = service.apply_with(&retry, |_, _, confirmed, _| {
+        assert!(
+            confirmed.is_none(),
+            "a consumed token authorized another cancellation"
+        );
+        Err(handoff::ApplyError::Handoff("stale confirmation".into()))
+    });
 }

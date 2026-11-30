@@ -294,6 +294,10 @@ describe("application update card and shell", () => {
         outcome: "confirmationRequired",
         activeJobSummary: "Codex Desktop 安装任务",
       })
+      .mockResolvedValueOnce({
+        outcome: "confirmationRequired",
+        activeJobSummary: "新的 Agent 安装任务",
+      })
       .mockResolvedValueOnce({ outcome: "handoffScheduled" });
     await f.mount();
     expect(screen.getByText(/安装包已核验通过，退出后/u)).toBeVisible();
@@ -309,13 +313,27 @@ describe("application update card and shell", () => {
     expect(confirm).toHaveTextContent("Codex Desktop 安装任务");
     expect(f.native.applyUpdate).toHaveBeenCalledExactlyOnceWith({
       action: "install",
+      requestId: expect.any(String),
     });
+    const first = f.native.applyUpdate.mock.calls[0][0]?.requestId;
     await f.user.click(
       within(confirm).getByRole("button", { name: "确认安装" }),
     );
     expect(f.native.applyUpdate).toHaveBeenLastCalledWith({
       action: "install",
-      confirmActiveJobs: true,
+      requestId: expect.any(String),
+      confirmationToken: first,
+    });
+    const second = f.native.applyUpdate.mock.calls[1][0]?.requestId;
+    expect(second).not.toBe(first);
+    expect(confirm).toHaveTextContent("新的 Agent 安装任务");
+    await f.user.click(
+      within(confirm).getByRole("button", { name: "确认安装" }),
+    );
+    expect(f.native.applyUpdate).toHaveBeenLastCalledWith({
+      action: "install",
+      requestId: expect.any(String),
+      confirmationToken: second,
     });
     await waitFor(() => expect(host).toHaveFocus());
   });

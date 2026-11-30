@@ -127,11 +127,19 @@ pub enum ApplyAppUpdateAction {
     RevealInFinder,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ApplyAppUpdateConfirmation {
+    pub target_version: String,
+    pub codex_job_id: Option<String>,
+    pub agent_job_id: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ApplyAppUpdateOptions {
     pub action: Option<ApplyAppUpdateAction>,
-    pub confirm_active_jobs: Option<bool>,
+    pub request_id: Option<uuid::Uuid>,
+    pub confirmation_token: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +159,8 @@ pub struct ApplyAppUpdateResult {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_job_summary: Option<String>,
+    #[serde(skip)]
+    pub(super) confirmation: Option<ApplyAppUpdateConfirmation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -12,8 +12,10 @@ use std::{
 
 struct Signer(bool);
 impl CodeSignatureVerifier for Signer {
-    fn verify(&self, _path: &Path) -> Result<(), String> {
-        self.0.then_some(()).ok_or_else(|| "签名不匹配".into())
+    fn verify(&self, _path: &Path, version: &str) -> Result<(), String> {
+        (self.0 && version == "1.2.3")
+            .then_some(())
+            .ok_or_else(|| "签名不匹配".into())
     }
 }
 
@@ -45,10 +47,79 @@ async fn server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
+async fn complete_part_verifies_before_connecting_to_any_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Cache::new(temp.path().canonicalize().unwrap());
+    let pkg = asset();
+    cache
+        .open_part(&format!("{}.part", pkg.name), false)
+        .unwrap()
+        .write_all(b"good")
+        .unwrap();
+    let source = UpdateChannel::GithubOfficial;
+    let result = run(
+        &cache,
+        Target {
+            asset: &pkg,
+            version: "1.2.3",
+        },
+        vec![(source, "invalid URL".into())],
+        &CancellationToken::new(),
+        Arc::new(Signer(true)),
+        |_| {},
+        None,
+    )
+    .await;
+    assert_eq!(result.unwrap(), source);
+}
+
+#[tokio::test]
+async fn corrupt_complete_part_restarts_at_zero_on_the_first_source() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/",
+            get(
+                |State(n): State<Arc<AtomicUsize>>, headers: HeaderMap| async move {
+                    assert!(!headers.contains_key(header::RANGE));
+                    n.fetch_add(1, Ordering::Relaxed);
+                    "good"
+                },
+            ),
+        )
+        .with_state(requests.clone());
+    let (url, server) = server(app).await;
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Cache::new(temp.path().canonicalize().unwrap());
+    let pkg = asset();
+    cache
+        .open_part(&format!("{}.part", pkg.name), false)
+        .unwrap()
+        .write_all(b"evil")
+        .unwrap();
+    download_test(
+        &cache,
+        Target {
+            asset: &pkg,
+            version: "1.2.3",
+        },
+        &url,
+        &CancellationToken::new(),
+        Arc::new(Signer(true)),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn mirror_bad_gateway_bad_size_hash_or_signature_falls_back_and_reports_real_channel() {
     struct FirstSignatureFails(AtomicUsize);
     impl CodeSignatureVerifier for FirstSignatureFails {
-        fn verify(&self, _: &Path) -> Result<(), String> {
+        fn verify(&self, _: &Path, version: &str) -> Result<(), String> {
+            assert_eq!(version, "1.2.3");
             if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
                 Err("签名不符".into())
             } else {
@@ -87,7 +158,10 @@ async fn mirror_bad_gateway_bad_size_hash_or_signature_falls_back_and_reports_re
         ];
         let result = run(
             &cache,
-            &pkg,
+            Target {
+                asset: &pkg,
+                version: "1.2.3",
+            },
             sources,
             &CancellationToken::new(),
             signer,
@@ -122,7 +196,10 @@ async fn all_sources_rejected_leave_no_bad_installer() {
     let client = Client::builder().no_proxy().build().unwrap();
     let result = run(
         &cache,
-        &pkg,
+        Target {
+            asset: &pkg,
+            version: "1.2.3",
+        },
         sources,
         &CancellationToken::new(),
         Arc::new(Signer(false)),
@@ -181,7 +258,10 @@ async fn range_resumes_206_restarts_200_and_retries_416_once() {
         let sources = vec![(UpdateChannel::GithubOfficial, format!("{base}/{code}"))];
         run(
             &cache,
-            &pkg,
+            Target {
+                asset: &pkg,
+                version: "1.2.3",
+            },
             sources,
             &CancellationToken::new(),
             Arc::new(Signer(true)),
@@ -223,7 +303,10 @@ async fn cancel_during_stalled_response_keeps_partial() {
     let client = Client::builder().no_proxy().build().unwrap();
     let download = run(
         &cache,
-        &pkg,
+        Target {
+            asset: &pkg,
+            version: "1.2.3",
+        },
         vec![(UpdateChannel::GithubOfficial, url)],
         &token,
         Arc::new(Signer(true)),

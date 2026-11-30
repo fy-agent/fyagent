@@ -1,9 +1,11 @@
 param(
     [Parameter(Mandatory=$true)][int]$ParentPid,
+    [Parameter(Mandatory=$true)][string]$CommitMapping,
     [Parameter(Mandatory=$true)][string]$ShellUserSid,
     [Parameter(Mandatory=$true)][string]$InstallerPath,
     [Parameter(Mandatory=$true)][long]$ExpectedSize,
     [Parameter(Mandatory=$true)][string]$ExpectedHash,
+    [Parameter(Mandatory=$true)][string]$ExpectedVersion,
     [Parameter(Mandatory=$true)][string]$ExpectedPublisher,
     [Parameter(Mandatory=$true)][string]$ExpectedCertificate
 )
@@ -49,12 +51,24 @@ function Test-UserProcesses([string]$Sid) {
 
 $pin = $null
 $verificationFailed = $false
+$mapping = $null
+$commit = $null
 try {
     Assert-LocalInstaller
     $pin = [IO.File]::Open($InstallerPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $mapping = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting(
+        $CommitMapping, [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+    $commit = $mapping.CreateViewAccessor(0, 4, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+    if ($commit.ReadInt32(0) -ne 0) { throw 'Invalid initial handoff admission' }
     [Console]::Out.WriteLine('READY')
     [Console]::Out.Flush()
     if ([Console]::In.ReadLine() -cne 'CONTINUE') { throw 'Parent did not admit handoff' }
+
+    # EOF follows the parent's lifecycle decision. A rejected claim or a
+    # disconnected parent leaves the section zero, even after CONTINUE.
+    if ($null -ne [Console]::In.ReadLine() -or $commit.ReadInt32(0) -ne 1) {
+        throw 'Parent did not commit updater exit'
+    }
 
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -79,6 +93,13 @@ try {
     if ($fingerprint -ne $ExpectedCertificate -or $publisher -cne $ExpectedPublisher) {
         throw 'Installer signer identity mismatch'
     }
+    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($InstallerPath)
+    $ordinal = [StringComparison]::Ordinal
+    if (-not [string]::Equals($versionInfo.ProductName, 'FyAgent', $ordinal) -or
+        -not [string]::Equals($versionInfo.ProductVersion, $ExpectedVersion, $ordinal) -or
+        -not [string]::Equals($versionInfo.FileVersion, $ExpectedVersion, $ordinal)) {
+        throw 'Installer product name or signed version mismatch'
+    }
     $verificationFailed = $false
     Start-Process -FilePath $InstallerPath -ArgumentList @('/P', '/UPDATE', '/R')
 } catch {
@@ -91,5 +112,7 @@ try {
     }
     exit 1
 } finally {
+    if ($null -ne $commit) { $commit.Dispose() }
+    if ($null -ne $mapping) { $mapping.Dispose() }
     if ($null -ne $pin) { $pin.Dispose() }
 }

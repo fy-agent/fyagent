@@ -4,10 +4,13 @@ use std::{fs::File, io::Read, path::Path};
 use subtle::ConstantTimeEq;
 
 pub(super) trait CodeSignatureVerifier: Send + Sync {
-    fn verify(&self, path: &Path) -> Result<(), String>;
+    fn verify(&self, path: &Path, expected_version: &str) -> Result<(), String>;
 }
 
 pub(super) struct PlatformSignatureVerifier;
+
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(serde::Deserialize)]
@@ -26,7 +29,7 @@ pub(super) fn windows_policy() -> Result<WindowsPolicy, String> {
 }
 
 impl CodeSignatureVerifier for PlatformSignatureVerifier {
-    fn verify(&self, path: &Path) -> Result<(), String> {
+    fn verify(&self, path: &Path, expected_version: &str) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
             let policy = windows_policy()?;
@@ -34,11 +37,16 @@ impl CodeSignatureVerifier for PlatformSignatureVerifier {
                 path,
                 &policy.publisher,
                 &policy.certificate_sha256,
-            )
+            )?;
+            windows::verify_version_resource(path, expected_version)
         }
         #[cfg(target_os = "macos")]
         {
             use std::process::Command;
+            // Both tools print the path into the same line-oriented report as the identity.
+            if path.to_string_lossy().contains(['\r', '\n']) {
+                return Err("Unexpected newline in disk image path".into());
+            }
             let check = |program: &str, args: &[&str]| {
                 let output = Command::new(program)
                     .args(args)
@@ -56,28 +64,45 @@ impl CodeSignatureVerifier for PlatformSignatureVerifier {
                 Ok(output)
             };
             let info = check("/usr/bin/codesign", &["--display", "--verbose=4"])?;
-            check_mac_identity(&String::from_utf8_lossy(&info.stderr))?;
+            check_mac_identity(&String::from_utf8_lossy(&info.stderr), expected_version)?;
             check("/usr/bin/codesign", &["--verify", "--verbose=4"])?;
-            check("/usr/bin/xcrun", &["stapler", "validate"])?;
-            Ok(())
+            let assessment = check(
+                "/usr/sbin/spctl",
+                &[
+                    "--assess",
+                    "--type",
+                    "open",
+                    "--context",
+                    "context:primary-signature",
+                    "--verbose=4",
+                ],
+            )?;
+            check_mac_assessment(
+                &String::from_utf8_lossy(&assessment.stdout),
+                &String::from_utf8_lossy(&assessment.stderr),
+                path,
+            )
         }
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn check_mac_identity(info: &str) -> Result<(), String> {
+fn check_mac_identity(info: &str, expected_version: &str) -> Result<(), String> {
     // Only the first Authority is the leaf. Subsequent authorities are issuers.
     let primary = info
         .lines()
         .find_map(|line| line.strip_prefix("Authority="));
-    let team = info
-        .lines()
-        .find_map(|line| line.strip_prefix("TeamIdentifier="));
-    let timestamp = info
-        .lines()
-        .find_map(|line| line.strip_prefix("Timestamp="));
-    if primary == Some("Developer ID Application: William Wang (HY446996QX)")
-        && team == Some("HY446996QX")
+    let unique_field = |prefix| {
+        let mut fields = info.lines().filter_map(|line| line.strip_prefix(prefix));
+        let first = fields.next()?;
+        fields.next().is_none().then_some(first)
+    };
+    let identifier = format!("FyAgent-{expected_version}-macOS");
+    let timestamp = unique_field("Timestamp=");
+    if unique_field("Identifier=") == Some(identifier.as_str())
+        && unique_field("Notarization Ticket=") == Some("stapled")
+        && primary == Some("Developer ID Application: William Wang (HY446996QX)")
+        && unique_field("TeamIdentifier=") == Some("HY446996QX")
         && timestamp.is_some_and(|value| {
             !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("none")
         })
@@ -85,7 +110,37 @@ fn check_mac_identity(info: &str) -> Result<(), String> {
     {
         Ok(())
     } else {
-        Err("Unexpected Developer ID identity or missing secure timestamp".into())
+        Err("Unexpected disk image identity, timestamp, or notarization ticket".into())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn check_mac_assessment(stdout: &str, stderr: &str, path: &Path) -> Result<(), String> {
+    let accepted = format!("{}: accepted", path.display());
+    let mut lines = stdout.lines().chain(stderr.lines());
+    if lines.clone().any(|line| line == accepted)
+        && lines.any(|line| line == "source=Notarized Developer ID")
+    {
+        Ok(())
+    } else {
+        Err("Gatekeeper did not accept the notarized disk image".into())
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn check_windows_identity(
+    product: &str,
+    product_version: &str,
+    file_version: &str,
+    expected_version: &str,
+) -> Result<(), String> {
+    if product == "FyAgent"
+        && product_version == expected_version
+        && file_version == expected_version
+    {
+        Ok(())
+    } else {
+        Err("Unexpected installer product name or signed version".into())
     }
 }
 
@@ -110,9 +165,18 @@ pub(super) fn verify_installer_file(
     name: &str,
     expected_size: u64,
     expected_sha256: &str,
+    expected_version: &str,
     verifier: &dyn CodeSignatureVerifier,
 ) -> Result<(), VerifyError> {
-    verified_file(cache, name, expected_size, expected_sha256, verifier).map(drop)
+    verified_file(
+        cache,
+        name,
+        expected_size,
+        expected_sha256,
+        expected_version,
+        verifier,
+    )
+    .map(drop)
 }
 
 pub(super) fn verified_file(
@@ -120,12 +184,17 @@ pub(super) fn verified_file(
     name: &str,
     expected_size: u64,
     expected_sha256: &str,
+    expected_version: &str,
     verifier: &dyn CodeSignatureVerifier,
 ) -> Result<(File, std::fs::Metadata), VerifyError> {
     let check = || {
         #[cfg(target_os = "windows")]
         let _directories = cache.pin_download_directory().map_err(VerifyError::Cache)?;
         let mut file = cache.open_download(name).map_err(VerifyError::Cache)?;
+        #[cfg(target_os = "macos")]
+        if name.ends_with(".dmg") {
+            Cache::protect_installer(&file).map_err(VerifyError::Cache)?;
+        }
         let before = file.metadata().map_err(io_error)?;
         if expected_size == 0 || before.len() != expected_size {
             return Err(VerifyError::Size);
@@ -144,7 +213,7 @@ pub(super) fn verified_file(
             return Err(VerifyError::Hash);
         }
         cache
-            .with_signature_path(name, &file, |path| verifier.verify(path))
+            .with_signature_path(name, &file, |path| verifier.verify(path, expected_version))
             .map_err(VerifyError::Signature)?;
         let current = cache.open_download(name).map_err(VerifyError::Cache)?;
         let after = current.metadata().map_err(io_error)?;
@@ -156,12 +225,14 @@ pub(super) fn verified_file(
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::fs::MetadataExt;
-            if (
-                before.dev(),
-                before.ino(),
-                before.ctime(),
-                before.ctime_nsec(),
-            ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+            if before.nlink() != 1
+                || after.nlink() != 1
+                || (
+                    before.dev(),
+                    before.ino(),
+                    before.ctime(),
+                    before.ctime_nsec(),
+                ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
             {
                 return Err(VerifyError::Changed);
             }

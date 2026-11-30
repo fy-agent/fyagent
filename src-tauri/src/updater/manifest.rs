@@ -109,6 +109,22 @@ pub(super) struct CheckedRelease {
     pub channel: UpdateChannel,
 }
 
+fn manifest_sources(
+    mode: UpdateSourceMode,
+    custom: Option<&str>,
+) -> Result<Vec<(UpdateChannel, String)>, String> {
+    let mut sources = mirror::rewrite_asset_url(OFFICIAL, mode, custom)?;
+    // Asset transfers prefer the mirror. The small manifest has an official authority.
+    sources.reverse();
+    Ok(sources)
+}
+
+#[derive(Debug)]
+enum ManifestError {
+    Unavailable(String),
+    Invalid(String),
+}
+
 pub(super) async fn check(
     cache: &Cache,
     mode: UpdateSourceMode,
@@ -116,44 +132,54 @@ pub(super) async fn check(
     platform: &str,
     architecture: &str,
 ) -> Result<CheckedRelease, String> {
-    let official_first = matches!(mode, UpdateSourceMode::Auto);
-    let mut sources = mirror::rewrite_asset_url(OFFICIAL, mode, custom)?;
-    if official_first {
-        sources.reverse();
-    }
+    let sources = manifest_sources(mode, custom)?;
     let cached = cache.read_etag::<CachedManifest>()?;
+    let cached = cached.as_ref();
+    check_sources(sources, |channel, url| async move {
+        let client = mirror::client_for(&channel, &url)
+            .await
+            .map_err(ManifestError::Unavailable)?;
+        fetch(
+            &client,
+            &url,
+            RELEASE_API,
+            channel,
+            cached,
+            platform,
+            architecture,
+        )
+        .await
+    })
+    .await
+}
+
+async fn check_sources<F: std::future::Future<Output = Result<CheckedRelease, ManifestError>>>(
+    sources: Vec<(UpdateChannel, String)>,
+    mut read: impl FnMut(UpdateChannel, String) -> F,
+) -> Result<CheckedRelease, String> {
     let mut failures = Vec::new();
     for (channel, url) in sources {
-        let result = async {
-            let client = mirror::client_for(&channel, &url).await?;
-            fetch(
-                &client,
-                &url,
-                RELEASE_API,
-                channel,
-                cached.as_ref(),
-                platform,
-                architecture,
-            )
-            .await
-        }
-        .await;
-        match result {
+        match read(channel, url).await {
             Ok(release) => return Ok(release),
-            Err(error) => failures.push(error),
+            Err(ManifestError::Unavailable(error)) => failures.push(error),
+            Err(ManifestError::Invalid(error)) => return Err(error),
         }
     }
     Err(failures.join("；"))
 }
 
-async fn body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+async fn body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, ManifestError> {
     if response.content_length().is_some_and(|n| n > limit as u64) {
-        return Err("发布响应过大".into());
+        return Err(ManifestError::Invalid("发布响应过大".into()));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "读取发布信息失败")? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ManifestError::Unavailable("读取发布信息失败".into()))?
+    {
         if chunk.len() > limit - bytes.len() {
-            return Err("发布响应过大".into());
+            return Err(ManifestError::Invalid("发布响应过大".into()));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -196,7 +222,7 @@ async fn fetch(
     cached: Option<&CachedManifest>,
     platform: &str,
     architecture: &str,
-) -> Result<CheckedRelease, String> {
+) -> Result<CheckedRelease, ManifestError> {
     let cached = cached.filter(|e| {
         e.source_url == url && e.cached_manifest.select(platform, architecture).is_ok()
     });
@@ -210,21 +236,27 @@ async fn fetch(
         }
     }
     let response = request.send().await.map_err(|e| {
-        if e.is_timeout() {
-            "清单请求超时"
-        } else {
-            "无法连接更新清单"
-        }
+        ManifestError::Unavailable(
+            if e.is_timeout() {
+                "清单请求超时"
+            } else {
+                "无法连接更新清单"
+            }
+            .into(),
+        )
     })?;
     let not_modified = response.status() == StatusCode::NOT_MODIFIED;
     let cache = if not_modified {
         cached
             .filter(|c| c.etag.is_some() || c.last_modified.is_some())
             .cloned()
-            .ok_or("清单返回 304 但无可用的本地缓存")?
+            .ok_or_else(|| ManifestError::Invalid("清单返回 304 但无可用的本地缓存".into()))?
     } else {
         if response.status() != StatusCode::OK {
-            return Err(format!("清单请求返回 HTTP {}", response.status()));
+            return Err(ManifestError::Unavailable(format!(
+                "清单请求返回 HTTP {}",
+                response.status()
+            )));
         }
         let header_value = |key: header::HeaderName| {
             response
@@ -236,8 +268,10 @@ async fn fetch(
         let etag = header_value(header::ETAG);
         let last_modified = header_value(header::LAST_MODIFIED);
         let manifest: Manifest = serde_json::from_slice(&body(response, MANIFEST_LIMIT).await?)
-            .map_err(|_| "无法解析更新清单")?;
-        manifest.select(platform, architecture)?;
+            .map_err(|_| ManifestError::Invalid("无法解析更新清单".into()))?;
+        manifest
+            .select(platform, architecture)
+            .map_err(ManifestError::Invalid)?;
         let release_notes = notes(client, api, &manifest.tag).await;
         CachedManifest {
             etag,
@@ -252,7 +286,9 @@ async fn fetch(
         version: manifest.version.clone(),
         tag: manifest.tag.clone(),
         published_at: manifest.published_at.clone(),
-        asset: manifest.select(platform, architecture)?,
+        asset: manifest
+            .select(platform, architecture)
+            .map_err(ManifestError::Invalid)?,
         notes: cache.cached_release_notes.as_deref().map(notes_text),
         not_modified,
         channel,
@@ -279,6 +315,9 @@ pub(super) async fn check_test(
         architecture,
     )
     .await
+    .map_err(|error| match error {
+        ManifestError::Unavailable(message) | ManifestError::Invalid(message) => message,
+    })
 }
 
 #[cfg(test)]

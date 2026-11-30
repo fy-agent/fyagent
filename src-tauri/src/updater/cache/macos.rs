@@ -74,6 +74,20 @@ impl Directory {
         Ok(rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory)
     }
 
+    // Only updater-owned descendants must stay on the trusted app cache device.
+    pub(super) fn ensure_child(&self, name: &OsStr) -> io::Result<Self> {
+        match self.child(name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match mkdirat(&self.0, name, Mode::RWXU) {
+                    Ok(()) | Err(Errno::EXIST) => (),
+                    Err(error) => return Err(error.into()),
+                }
+                self.child(name)
+            }
+            result => result,
+        }
+    }
+
     pub(super) fn child(&self, name: &OsStr) -> io::Result<Self> {
         let child: File = openat(
             &self.0,

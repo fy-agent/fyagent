@@ -21,19 +21,25 @@ pub(super) enum DownloadEvent {
     },
     Verifying(UpdateChannel),
 }
+pub(super) struct Target<'a> {
+    pub asset: &'a Asset,
+    pub version: &'a str,
+}
+
 type Failure = (UpdaterErrorStage, String);
 
 pub(super) async fn download(
     cache: &Cache,
-    asset: &Asset,
+    target: Target<'_>,
     mode: UpdateSourceMode,
     custom: Option<&str>,
     cancel: &CancellationToken,
     verifier: Arc<dyn CodeSignatureVerifier>,
     progress: impl Fn(DownloadEvent),
 ) -> Result<UpdateChannel, Failure> {
-    let urls = mirror::rewrite_asset_url(&asset.url, mode, custom).map_err(download_error)?;
-    run(cache, asset, urls, cancel, verifier, progress, None).await
+    let urls =
+        mirror::rewrite_asset_url(&target.asset.url, mode, custom).map_err(download_error)?;
+    run(cache, target, urls, cancel, verifier, progress, None).await
 }
 
 fn download_error(message: impl Into<String>) -> Failure {
@@ -45,16 +51,62 @@ fn verify_error(message: impl Into<String>) -> Failure {
 
 async fn run(
     cache: &Cache,
-    asset: &Asset,
+    target: Target<'_>,
     sources: Vec<(UpdateChannel, String)>,
     cancel: &CancellationToken,
     verifier: Arc<dyn CodeSignatureVerifier>,
     progress: impl Fn(DownloadEvent),
     test_client: Option<&Client>,
 ) -> Result<UpdateChannel, Failure> {
+    let Target { asset, version } = target;
     let part = format!("{}.part", asset.name);
     let mut failures = Vec::new();
     let mut stage = UpdaterErrorStage::Download;
+    let verify = async |channel| {
+        progress(DownloadEvent::Verifying(channel));
+        let cache = cache.clone();
+        let asset = asset.clone();
+        let part = part.clone();
+        let version = version.to_owned();
+        let verifier = Arc::clone(&verifier);
+        // Hold the writer until the blocking verifier releases its file handles.
+        tokio::task::spawn_blocking(move || {
+            verify_installer_file(
+                &cache,
+                &part,
+                asset.size_bytes,
+                &asset.sha256,
+                &version,
+                verifier.as_ref(),
+            )
+            .map_err(|e| verify_error(e.to_string()))
+        })
+        .await
+        .map_err(|_| verify_error("安装包核验任务已中断"))?
+    };
+
+    if cancel.is_cancelled() {
+        return Err(download_error("下载已取消"));
+    }
+    let mut offset = cache
+        .open_part(&part, true)
+        .map_err(download_error)?
+        .metadata()
+        .map_err(|e| download_error(e.to_string()))?
+        .len();
+    if offset >= asset.size_bytes {
+        let &(channel, _) = sources
+            .first()
+            .ok_or_else(|| download_error("缺少下载源"))?;
+        if offset == asset.size_bytes && verify(channel).await.is_ok() {
+            return Ok(channel);
+        }
+        // An invalid local candidate must not consume the first network attempt.
+        cache
+            .remove_download(&part)
+            .map_err(|e| (UpdaterErrorStage::Cache, e))?;
+        offset = 0;
+    }
     for (channel, url) in sources {
         let transfer = async {
             let client = match test_client {
@@ -63,13 +115,21 @@ async fn run(
                     .await
                     .map_err(download_error)?,
             };
-            transfer(cache, asset, &part, &url, &client, &|downloaded, speed| {
-                progress(DownloadEvent::Progress {
-                    channel,
-                    downloaded,
-                    speed,
-                })
-            })
+            transfer(
+                cache,
+                asset,
+                &part,
+                offset,
+                &url,
+                &client,
+                &|downloaded, speed| {
+                    progress(DownloadEvent::Progress {
+                        channel,
+                        downloaded,
+                        speed,
+                    })
+                },
+            )
             .await
         };
         let result = tokio::select! {
@@ -81,26 +141,7 @@ async fn run(
             return Err(download_error("下载已取消"));
         }
         let result = match result {
-            Ok(()) => {
-                progress(DownloadEvent::Verifying(channel));
-                let cache = cache.clone();
-                let asset = asset.clone();
-                let part = part.clone();
-                let verifier = verifier.clone();
-                // Keep the per-download writer until the blocking verifier has finished using the file.
-                tokio::task::spawn_blocking(move || {
-                    verify_installer_file(
-                        &cache,
-                        &part,
-                        asset.size_bytes,
-                        &asset.sha256,
-                        verifier.as_ref(),
-                    )
-                    .map_err(|e| verify_error(e.to_string()))
-                })
-                .await
-                .unwrap_or_else(|_| Err(verify_error("安装包核验任务已中断")))
-            }
+            Ok(()) => verify(channel).await,
             Err(error) => Err(error),
         };
         match result {
@@ -110,6 +151,7 @@ async fn run(
                 cache
                     .remove_download(&part)
                     .map_err(|e| (UpdaterErrorStage::Cache, e))?;
+                offset = 0;
                 stage = failed_stage;
                 failures.push(format!("{}：{reason}", channel.display_label()));
             }
@@ -131,20 +173,11 @@ async fn transfer(
     cache: &Cache,
     asset: &Asset,
     part: &str,
+    mut offset: u64,
     url: &str,
     client: &Client,
     progress: &impl Fn(u64, u64),
 ) -> Result<(), Failure> {
-    let file = cache.open_part(part, true).map_err(download_error)?;
-    let mut offset = file
-        .metadata()
-        .map_err(|e| download_error(e.to_string()))?
-        .len();
-    drop(file);
-    if offset > asset.size_bytes {
-        cache.remove_download(part).map_err(download_error)?;
-        offset = 0;
-    }
     progress(offset, 0);
     let response = loop {
         let mut request = client.get(url).header(header::ACCEPT_ENCODING, "identity");
@@ -219,7 +252,7 @@ async fn transfer(
 #[cfg(test)]
 pub(super) async fn download_test(
     cache: &Cache,
-    asset: &Asset,
+    target: Target<'_>,
     url: &str,
     cancel: &CancellationToken,
     verifier: Arc<dyn CodeSignatureVerifier>,
@@ -228,7 +261,7 @@ pub(super) async fn download_test(
     let client = Client::builder().no_proxy().build().unwrap();
     run(
         cache,
-        asset,
+        target,
         vec![(UpdateChannel::GithubOfficial, url.to_owned())],
         cancel,
         verifier,

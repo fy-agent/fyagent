@@ -58,12 +58,15 @@ struct UpdateState {
     view: AppUpdateStateSnapshot,
     asset: Option<Asset>,
     pending: Option<PendingUpdate>,
+    // The renderer knows the request ID. Only native code owns the job IDs it authorized.
+    confirmation: Option<(uuid::Uuid, ApplyAppUpdateConfirmation)>,
     cancel: CancellationToken,
     applying: bool,
 }
 
 impl UpdateState {
     fn advance(&mut self) -> u64 {
+        self.confirmation = None;
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
         self.view.request_revision += 1;
@@ -161,6 +164,7 @@ impl AppUpdaterService {
                 view,
                 asset: None,
                 pending: None,
+                confirmation: None,
                 cancel: CancellationToken::new(),
                 applying: false,
             }),
@@ -174,7 +178,14 @@ impl AppUpdaterService {
     }
 
     pub(crate) fn attach(&self, app: &tauri::AppHandle) {
-        match app.path().app_cache_dir() {
+        #[cfg(windows)]
+        let base = windows_cache_dir(
+            crate::windows_runtime::interactive_user_context(),
+            &app.config().identifier,
+        );
+        #[cfg(target_os = "macos")]
+        let base = app.path().app_cache_dir();
+        match base {
             Ok(path) => {
                 let _ = self.cache.set(Cache::new(path));
             }
@@ -311,3 +322,12 @@ impl AppUpdaterService {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(windows)]
+fn windows_cache_dir(
+    user: Option<&crate::windows_runtime::WindowsInteractiveUserContext>,
+    identifier: &str,
+) -> Result<std::path::PathBuf, &'static str> {
+    user.map(|user| user.user_local_app_data().join(identifier))
+        .ok_or("缺少 Windows 交互用户目录")
+}

@@ -76,7 +76,8 @@ export type ApplyAppUpdateAction = "install" | "openDmg" | "revealInFinder";
 
 export interface ApplyAppUpdateOptions {
   action?: ApplyAppUpdateAction | null;
-  confirmActiveJobs?: boolean | null;
+  requestId?: string;
+  confirmationToken?: string;
 }
 
 export type ApplyAppUpdateOutcome =
