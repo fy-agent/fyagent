@@ -117,13 +117,14 @@ impl McpService {
 
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
-        Self::upsert_server_if(state, server, |_| true).map(|_| ())
+        Self::upsert_server_if(state, server, false, |_| true).map(|_| ())
     }
 
     /// Check replacement under the same writer lock as the DB and live-file changes.
     pub(super) fn upsert_server_if(
         state: &AppState,
         server: McpServer,
+        preserve_existing_live: bool,
         allow_replace: impl FnOnce(&McpServer) -> bool,
     ) -> Result<bool, AppError> {
         // Validate even library-only entries, before any DB or live-file mutation.
@@ -143,10 +144,12 @@ impl McpService {
             .enabled_targets()
             .into_iter()
             .map(|target| (target, true));
-        live_changes::apply_and_commit(&server, removals.chain(writes), || {
-            state.db.save_mcp_server(&server)
-        })?;
-        Ok(true)
+        live_changes::apply_and_commit(
+            &server,
+            removals.chain(writes),
+            preserve_existing_live,
+            || state.db.save_mcp_server(&server),
+        )
     }
 
     /// 删除 MCP 服务器
@@ -189,13 +192,14 @@ impl McpService {
         let Some(server) = state.db.get_mcp_server(server_id)? else {
             return Ok(());
         };
-        live_changes::apply_and_commit(&server, [(target, enabled)], || {
+        live_changes::apply_and_commit(&server, [(target, enabled)], false, || {
             state
                 .db
                 .update_mcp_server_target_enabled(server_id, &target, enabled)?
                 .map(|_| ())
                 .ok_or_else(|| AppError::Database("MCP 服务器记录已变更，未保存启用状态".into()))
         })
+        .map(|_| ())
     }
 
     /// 将 MCP 服务器同步到指定应用

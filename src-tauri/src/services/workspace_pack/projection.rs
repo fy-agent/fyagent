@@ -347,17 +347,22 @@ fn collect_skill_files_recursive(
     omitted_large: &mut usize,
 ) {
     let Ok(read_dir) = fs::read_dir(dir) else {
+        *omitted_large += 1;
         return;
     };
-    let mut entries: Vec<_> = read_dir.flatten().collect();
+    let mut entries: Vec<_> = read_dir
+        .filter_map(|entry| entry.inspect_err(|_| *omitted_large += 1).ok())
+        .collect();
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
         let Ok(file_type) = entry.file_type() else {
+            *omitted_large += 1;
             continue;
         };
         // Never follow symlinks when bundling portable skills.
         if file_type.is_symlink() {
+            *omitted_large += 1;
             continue;
         }
         let path = entry.path();
@@ -365,15 +370,18 @@ fn collect_skill_files_recursive(
         let name_str = name.to_string_lossy();
         if file_type.is_dir() {
             if IGNORED_SKILL_DIRS.contains(&name_str.as_ref()) {
+                *omitted_large += 1;
                 continue;
             }
             collect_skill_files_recursive(root, &path, remaining_budget, out, omitted_large);
             continue;
         }
         if !file_type.is_file() {
+            *omitted_large += 1;
             continue;
         }
         let Ok(meta) = entry.metadata() else {
+            *omitted_large += 1;
             continue;
         };
         let len = meta.len();
@@ -382,6 +390,7 @@ fn collect_skill_files_recursive(
             continue;
         }
         let Ok(bytes) = fs::read(&path) else {
+            *omitted_large += 1;
             continue;
         };
         // Skip binary files (NUL byte or invalid UTF-8).
@@ -394,9 +403,11 @@ fn collect_skill_files_recursive(
             continue;
         };
         let Ok(rel) = path.strip_prefix(root) else {
+            *omitted_large += 1;
             continue;
         };
         let Ok(clean_rel) = sanitize_relative_skill_path(&rel.to_string_lossy()) else {
+            *omitted_large += 1;
             continue;
         };
         *remaining_budget = remaining_budget.saturating_sub(content.len() as u64);
@@ -470,7 +481,7 @@ pub fn collect_skill_projections(state: &AppState) -> CollectedSkills {
     }
     if total_omitted > 0 {
         warnings.push(format!(
-            "Skills 投影自动跳过了 {total_omitted} 个二进制或超大文件（单文件上限 256 KiB / 总上限 15 MiB）。"
+            "Skills 导出省略了 {total_omitted} 个文件或目录（单文件上限 256 KiB / 总上限 15 MiB）。"
         ));
     }
 

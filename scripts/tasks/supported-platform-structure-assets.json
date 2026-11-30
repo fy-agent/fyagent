@@ -331,7 +331,7 @@
     ],
     [
       "src-tauri/src/services/prompt.rs",
-      "ef3dd21d96d062280991d8f898afda2afe6c93037b2df3236a44289823428b1b"
+      "a845c0ed53a415be907d998d49c73d50a5a9d87f25e3a9bd2bb921efcad2d5d8"
     ],
     [
       "src-tauri/src/services/provider/batch_setup.rs",

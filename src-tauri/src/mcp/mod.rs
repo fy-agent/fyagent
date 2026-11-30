@@ -78,3 +78,53 @@ pub(crate) fn live_config_path(
         TraeWork => traework::canonical_mcp_path(),
     })
 }
+
+/// Inspect the same preimage used by the guarded write, including disabled entries.
+pub(crate) fn live_config_contains_id(
+    target: crate::app_config::McpTargetId,
+    path: &std::path::Path,
+    before: Option<&[u8]>,
+    id: &str,
+) -> Result<bool, crate::error::AppError> {
+    use crate::app_config::McpTargetId::*;
+    let Some(bytes) = before else {
+        // WorkBuddy seeds a missing canonical file from its hidden configuration.
+        return if target == WorkBuddy {
+            Ok(json_document::read_servers(&path.with_file_name(".mcp.json"))?.contains_key(id))
+        } else {
+            Ok(false)
+        };
+    };
+    let invalid = || {
+        crate::error::AppError::McpValidation(format!("无法解析 {} 的 MCP 配置", target.as_str()))
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    Ok(match target {
+        Codex | GrokBuild => {
+            let root: toml::Table = toml::from_str(text).map_err(|_| invalid())?;
+            root.get("mcp_servers")
+                .and_then(|map| map.get(id))
+                .is_some()
+                || (target == Codex
+                    && root
+                        .get("mcp")
+                        .and_then(|mcp| mcp.get("servers"))
+                        .and_then(|map| map.get(id))
+                        .is_some())
+        }
+        Hermes => {
+            let root: serde_yaml::Value = serde_yaml::from_str(text).map_err(|_| invalid())?;
+            root.get("mcp_servers")
+                .and_then(|map| map.get(id))
+                .is_some()
+        }
+        OpenCode => {
+            let doc = crate::jsonc_document::JsoncDocument::parse(text).map_err(|_| invalid())?;
+            doc.value().get("mcp").and_then(|map| map.get(id)).is_some()
+        }
+        Claude | Gemini | QoderWork | TraeWork | WorkBuddy => {
+            let root: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+            root.get("mcpServers").and_then(|map| map.get(id)).is_some()
+        }
+    })
+}

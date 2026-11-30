@@ -35,8 +35,9 @@ impl LiveChange {
 pub(super) fn apply_and_commit(
     server: &McpServer,
     targets: impl IntoIterator<Item = (McpTargetId, bool)>,
+    preserve_existing_live: bool,
     commit: impl FnOnce() -> Result<(), AppError>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     // Capture every file before invoking even the first vendor adapter.
     let changes = targets
         .into_iter()
@@ -50,6 +51,18 @@ pub(super) fn apply_and_commit(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    if preserve_existing_live {
+        for change in changes.iter().filter(|change| change.enabled) {
+            if mcp::live_config_contains_id(
+                change.target,
+                &change.path,
+                change.before.as_deref(),
+                &server.id,
+            )? {
+                return Ok(false);
+            }
+        }
+    }
     let mut written = Vec::new();
     let result = (|| {
         for change in changes {
@@ -93,7 +106,7 @@ pub(super) fn apply_and_commit(
         commit()
     })();
 
-    result.map_err(|error| {
+    result.map(|()| true).map_err(|error| {
         let mut failures = Vec::new();
         for (change, postimage) in written.iter().rev() {
             if let Err(reason) = change.restore(postimage.as_deref()) {

@@ -1,5 +1,6 @@
 use indexmap::IndexMap;
 use sha2::{Digest, Sha256};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::app_config::AppType;
@@ -421,10 +422,15 @@ impl PromptService {
     ) -> Result<String, AppError> {
         let file_path = prompt_file_path(&app)?;
 
-        // Read directly: exists() would collapse metadata errors into absence.
-        // Preserve the source read kind before creating a disabled library row.
-        let content =
-            std::fs::read_to_string(&file_path).map_err(|e| AppError::io(&file_path, e))?;
+        let content = Self::read_prompt_file(&file_path)
+            .map_err(|error| match error {
+                AppError::Config(code) => AppError::io(
+                    &file_path,
+                    std::io::Error::new(ErrorKind::PermissionDenied, code),
+                ),
+                error => error,
+            })?
+            .ok_or_else(|| AppError::io(&file_path, ErrorKind::NotFound.into()))?;
 
         // Every explicit import is a new library entry, even within one second.
         let id = format!("imported-{}", uuid::Uuid::new_v4());
@@ -451,13 +457,16 @@ impl PromptService {
     }
 
     fn get_current_file_content_unlocked(app: &AppType) -> Result<Option<String>, AppError> {
-        let path = prompt_file_path(app)?;
-        crate::config::read_user_file(&path)?
+        Self::read_prompt_file(&prompt_file_path(app)?)
+    }
+
+    fn read_prompt_file(path: &Path) -> Result<Option<String>, AppError> {
+        crate::config::read_user_file(path)?
             .map(|bytes| {
                 String::from_utf8(bytes).map_err(|error| {
                     AppError::io(
-                        &path,
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error()),
+                        path,
+                        std::io::Error::new(ErrorKind::InvalidData, error.utf8_error()),
                     )
                 })
             })
@@ -525,18 +534,11 @@ impl PromptService {
             return Ok(0);
         }
 
-        let file_path = prompt_file_path(&app)?;
-
-        // 检查文件是否存在
-        if !file_path.exists() {
-            return Ok(0);
-        }
-
-        // 读取文件内容
-        let content = match std::fs::read_to_string(&file_path) {
-            Ok(c) => c,
+        let content = match Self::get_current_file_content_unlocked(&app) {
+            Ok(Some(content)) => content,
+            Ok(None) => return Ok(0),
             Err(e) => {
-                log::warn!("读取提示词文件失败: {file_path:?}, 错误: {e}");
+                log::warn!("读取 {} 提示词文件失败: {e}", app.as_str());
                 return Ok(0);
             }
         };
@@ -546,7 +548,7 @@ impl PromptService {
             return Ok(0);
         }
 
-        log::info!("发现提示词文件，自动导入: {file_path:?}");
+        log::info!("发现提示词文件，自动导入: {}", app.as_str());
 
         // 创建提示词对象
         let timestamp = get_unix_timestamp()?;
@@ -742,7 +744,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn public_import_directory_source_preserves_read_failure_kind_and_recovery() {
+    fn public_import_directory_source_returns_permission_denied_and_preserves_recovery() {
         let (_home, _guard, state, live) = setup();
         seed_live_with_recovery(&live);
         state
@@ -772,10 +774,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let recovery_before = recovery_snapshot();
-        let expected_kind = fs::read_to_string(&live).unwrap_err().kind();
         let error = PromptService::import_from_file(&state, AppType::Claude).unwrap_err();
         assert!(matches!(error, AppError::Io { ref source, .. }
-            if source.kind() == expected_kind));
+            if source.kind() == ErrorKind::PermissionDenied));
         let library = state.db.get_prompts("claude").unwrap();
         assert_eq!(library.len(), 1);
         assert_eq!(
@@ -936,17 +937,49 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     #[serial]
-    fn current_prompt_and_projection_refuse_linked_live_file() {
+    fn prompt_import_preview_and_export_refuse_linked_live_file() {
+        use crate::services::workspace_pack::{
+            export_workspace_pack, preview_workspace_pack_export, schema::decode_pack_container,
+            WorkspacePackExportRequest,
+        };
         let (home, _guard, state, live) = setup();
         let target = home.path().join("private.txt");
         std::os::unix::fs::symlink(&target, &live).unwrap();
         assert!(PromptService::get_current_file_content(AppType::Claude).is_err());
         fs::write(&target, "private instructions").unwrap();
         assert!(PromptService::get_current_file_content(AppType::Claude).is_err());
-        let (entries, warnings) =
-            crate::services::workspace_pack::projection::collect_prompt_projections(&state);
-        assert!(entries.iter().all(|entry| entry.app != "claude"));
-        assert!(warnings.iter().any(|warning| warning.contains("claude")));
+        assert_eq!(
+            PromptService::import_from_file_on_first_launch(&state, AppType::Claude).unwrap(),
+            0
+        );
+        assert!(state.db.get_prompts("claude").unwrap().is_empty());
+
+        let path = home.path().join("prompts.fyagent-pack");
+        let request: WorkspacePackExportRequest = serde_json::from_value(serde_json::json!({
+            "targetPath": path,
+            "options": {"includeModels":false, "includeCustomTemplates":false, "includeMcp":false,
+                        "includePrompts":true, "includeSkills":false, "includeSessions":false}
+        }))
+        .unwrap();
+        let preview = preview_workspace_pack_export(&state, request.options.clone()).unwrap();
+        assert_eq!(preview.counts.prompts, 0);
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("claude")));
+        assert!(!serde_json::to_string(&preview)
+            .unwrap()
+            .contains("private instructions"));
+        export_workspace_pack(&state, request).unwrap();
+        let pack = decode_pack_container(&fs::read(path).unwrap()).unwrap();
+        assert!(pack.payload.prompts.is_empty());
+        assert!(!serde_json::to_string(&pack.manifest)
+            .unwrap()
+            .contains("private instructions"));
+
+        let error = PromptService::import_from_file(&state, AppType::Claude).unwrap_err();
+        assert!(matches!(error, AppError::Io { source, .. }
+            if source.kind() == ErrorKind::PermissionDenied));
         assert!(state.db.get_prompts("claude").unwrap().is_empty());
     }
 

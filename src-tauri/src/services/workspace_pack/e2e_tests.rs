@@ -779,6 +779,7 @@ const MCP_CANARIES: &[&str] = &[
     "canary-argv-448",
     "canary-userinfo-448",
     "canary-query-448",
+    "opaque_signed_canary_9911",
     "canary-path-value-448",
     "canary-malformed-path-448",
     "canary-query-value-448",
@@ -838,9 +839,12 @@ fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows(
             "http_headers":{"X-Auth":"canary-http-header-448"}
         }),
     );
-    // Each URL-only row has one credential. Encode its prefix so a raw-string
-    // match cannot hide missing component decoding; leave its canary visible on the wire.
+    // Keep each canary visible on the wire, even when its credential prefix is encoded.
     let url_only = [
+        (
+            "signed-mcp",
+            "https://mcp.example.com/sse?sig=opaque_signed_canary_9911",
+        ),
         (
             "path-mcp",
             "https://example.invalid/mcp/%73k-proj-canary-path-value-448/tools",
@@ -1058,6 +1062,62 @@ fn mcp_import_preserves_existing_rows_when_only_secret_maps_are_missing() {
 
 #[test]
 #[serial_test::serial]
+fn stripped_mcp_import_preserves_handwritten_live_entry_without_database_row() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-handwritten-mcp-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut row = mcp_row(
+        "handwritten",
+        json!({"command":"packed-tool","env":{"TOKEN":"packed-token"}}),
+    );
+    row.apps.claude = true;
+    row.apps.qoderwork = true;
+    source.db.save_mcp_server(&row).unwrap();
+    let path = home.path().join("stripped.fyagent-pack");
+    export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: path.to_str().unwrap().into(),
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    let decoded = decode_pack_container(&fs::read(&path).unwrap()).unwrap();
+    assert!(decoded.payload.mcp_servers[0].server.get("env").is_none());
+
+    let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+    let claude = crate::config::get_claude_mcp_path();
+    assert!(claude.starts_with(home.path()));
+    fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    let unrelated = br#"{"mcpServers":{"other":{"command":"keep"}}}"#;
+    fs::write(&claude, unrelated).unwrap();
+    let qoder = home.path().join(".qoderworkcn/mcp.json");
+    fs::create_dir_all(qoder.parent().unwrap()).unwrap();
+    let handwritten =
+        br#"{"mcpServers":{"handwritten":{"command":"local-tool","env":{"TOKEN":"local-token"}}}}"#;
+    fs::write(&qoder, handwritten).unwrap();
+
+    let skipped = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+    assert_eq!(skipped.mcp_imported, 0);
+    assert!(skipped
+        .warnings
+        .iter()
+        .any(|warning| warning.contains(&row.id) && warning.contains("保留")));
+    assert_eq!(fs::read(&claude).unwrap(), unrelated);
+    assert_eq!(fs::read(&qoder).unwrap(), handwritten);
+    assert!(dest.db.get_mcp_server(&row.id).unwrap().is_none());
+
+    fs::remove_file(&qoder).unwrap();
+    let fresh = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+    assert_eq!(fresh.mcp_imported, 1, "{:?}", fresh.warnings);
+    assert_eq!(
+        dest.db.get_mcp_server(&row.id).unwrap().unwrap().server,
+        json!({"command":"packed-tool"})
+    );
+}
+
+#[test]
+#[serial_test::serial]
 fn mcp_import_restores_legacy_v1_env_and_headers_without_new_secret_fields() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -1188,10 +1248,21 @@ fn import_skills_from_path(state: &AppState, path: &Path) -> WorkspacePackImport
 }
 
 fn saved_skill_tree(state: &AppState, ssot: &Path, skill: &ProjectedSkillEntry) -> PathBuf {
+    saved_skill_tree_with_asset(state, ssot, skill, "assets/data.bin", &[0xff, 0, 7])
+}
+
+fn saved_skill_tree_with_asset(
+    state: &AppState,
+    ssot: &Path,
+    skill: &ProjectedSkillEntry,
+    asset: &str,
+    bytes: &[u8],
+) -> PathBuf {
     let path = ssot.join(&skill.metadata.directory);
-    fs::create_dir_all(path.join("assets")).unwrap();
+    let asset = path.join(asset);
+    fs::create_dir_all(asset.parent().unwrap()).unwrap();
     fs::write(path.join("SKILL.md"), b"old instructions\r\n").unwrap();
-    fs::write(path.join("assets/data.bin"), [0xff, 0, 7]).unwrap();
+    fs::write(asset, bytes).unwrap();
     let mut old = skill.metadata.clone();
     old.name = format!("Original {}", old.directory);
     old.content_hash = Some(SkillService::compute_dir_hash(&path).unwrap());
@@ -1220,6 +1291,16 @@ fn skill_tree(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 #[test]
 #[serial_test::serial]
 fn partial_skill_pack_round_trip_preserves_complete_install_and_app_copy() {
+    assert_partial_skill_round_trip("assets/data.bin", &[0xff, 0, 7]);
+}
+
+#[test]
+#[serial_test::serial]
+fn ignored_dist_runtime_survives_skill_pack_round_trip_in_both_copies() {
+    assert_partial_skill_round_trip("dist/runtime.js", b"export const loaded = true;\n");
+}
+
+fn assert_partial_skill_round_trip(asset: &str, bytes: &[u8]) {
     let home = IsolatedHomeGuard::new("fyagent-pack-partial-skill-");
     let state = AppState::new(Arc::new(Database::memory().unwrap()));
     let mut skill = pack_skill("with-assets");
@@ -1229,9 +1310,9 @@ fn partial_skill_pack_round_trip_preserves_complete_install_and_app_copy() {
         .unwrap()
         .join(&skill.metadata.directory);
     assert!(ssot.starts_with(home.path()) && app_dir.starts_with(home.path()));
-    let installed = saved_skill_tree(&state, &ssot, &skill);
-    fs::create_dir_all(app_dir.join("assets")).unwrap();
-    for file in ["SKILL.md", "assets/data.bin"] {
+    let installed = saved_skill_tree_with_asset(&state, &ssot, &skill, asset, bytes);
+    fs::create_dir_all(app_dir.join(asset).parent().unwrap()).unwrap();
+    for file in ["SKILL.md", asset] {
         fs::copy(installed.join(file), app_dir.join(file)).unwrap();
     }
     let before = skill_tree(&installed);

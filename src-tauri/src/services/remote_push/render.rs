@@ -1030,6 +1030,11 @@ mod tests {
                 true,
             ),
             (
+                "signed_url",
+                json!({"type":"http", "url":"https://mcp.example.com/sse?sig=opaque_signed_canary_9911"}),
+                true,
+            ),
+            (
                 "url_path",
                 json!({"type":"http", "url":"https://example.test/mcp/%73k-proj-path-canary"}),
                 true,

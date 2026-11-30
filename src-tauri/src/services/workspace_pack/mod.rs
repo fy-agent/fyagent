@@ -909,7 +909,7 @@ pub fn apply_workspace_pack_import(
             ensure_mcp_target_dirs_for_fresh_pc(&server.apps);
             let name = server.name.clone();
             let id = server.id.clone();
-            match McpService::upsert_server_if(state, server, |previous| {
+            match McpService::upsert_server_if(state, server, !maps_restored || legacy_maps_unknown, |previous| {
                 maps_restored
                     && !(legacy_maps_unknown
                         && mcp_secret_scan::scan(&previous.server).contains_secret())

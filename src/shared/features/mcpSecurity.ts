@@ -19,6 +19,7 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "cookie",
   "auth",
   "pat",
+  "sas",
   "client_secret",
   "client-secret",
   "app_secret",
@@ -42,19 +43,19 @@ const SENSITIVE_ARG_FLAGS = new Set([
   "--authorization",
 ]);
 
-const QUERY_FALLBACK_PATTERN =
-  /([?&](?:key|ak|api[_-]?key|token|access[_-]?token|secret|password|authorization|auth|pat|client[_-]?secret|app[_-]?secret)=)([^&#]*)/gi;
+function containsCredential(value: string): boolean {
+  return (
+    /\b(?:sk[-_]|gh[pousr]_|github_pat_|eyJ)[A-Za-z0-9_.-]+/.test(value) ||
+    /\bBearer\s+/i.test(value)
+  );
+}
 
 function normalizeFlag(value: string): string {
   return value.trim().replace(/[_-]/g, "").toLowerCase();
 }
 
-function decodeParameterName(key: string): string {
-  try {
-    return decodeURIComponent(key.replace(/\+/g, " "));
-  } catch {
-    return key;
-  }
+function decodeUrlPart(value: string): string {
+  return new URLSearchParams(`v=${value.replace(/&/g, "%26")}`).get("v") ?? "";
 }
 
 function isSensitiveHeaderName(name: string): boolean {
@@ -71,8 +72,8 @@ export function isSensitiveQueryKey(key: string): boolean {
       (candidate) => normalizeFlag(candidate) === normalizeFlag(key),
     ) ||
     /[_-](?:pass|pwd|creds|pat)$/i.test(key.trim()) ||
-    /(?:token|key|passphrase)$/.test(normalizeFlag(key)) ||
-    /(?:secret|password|passwd|credential|privatekey|bearertoken)/.test(
+    /(?:token|key|passphrase|sig|signature|hmac)$/.test(normalizeFlag(key)) ||
+    /(?:secret|password|passwd|credential|privatekey|bearertoken|signature)/.test(
       normalizeFlag(key),
     )
   );
@@ -96,9 +97,10 @@ export function mcpUrlSearchToken(url: string): string {
 
 function redactMcpUrlParameters(value: string): string {
   return value.replace(
-    /([?&#])([^=&#]+)=([^&#]*)/g,
-    (pair, separator: string, key: string) =>
-      isSensitiveHeaderName(decodeParameterName(key))
+    /([?&#])([^=?&#]+)=([^&#]*)/g,
+    (pair, separator: string, key: string, parameter: string) =>
+      isSensitiveHeaderName(decodeUrlPart(key)) ||
+      containsCredential(decodeUrlPart(parameter))
         ? `${separator}${key}=${REDACTED_SECRET}`
         : pair,
   );
@@ -108,25 +110,32 @@ export function redactMcpUrl(url: string): string {
   try {
     const parsed = new URL(url);
     const pairs = [...parsed.searchParams.entries()];
-    const fragment = redactMcpUrlParameters(parsed.hash);
+    const path = parsed.pathname
+      .split("/")
+      .map((segment) =>
+        containsCredential(decodeUrlPart(segment)) ? REDACTED_SECRET : segment,
+      )
+      .join("/");
+    const maskedHash = redactMcpUrlParameters(parsed.hash);
+    const fragment = containsCredential(decodeUrlPart(maskedHash))
+      ? `#${REDACTED_SECRET}`
+      : maskedHash;
     if (pairs.length === 0) {
-      return `${parsed.origin}${parsed.pathname}${fragment}`;
+      return `${parsed.origin}${path}${fragment}`;
     }
     const query = pairs
       .map(([key, value]) => {
-        const encodedValue = isSensitiveHeaderName(key)
-          ? REDACTED_SECRET
-          : encodeURIComponent(value);
+        const encodedValue =
+          isSensitiveHeaderName(key) || containsCredential(value)
+            ? REDACTED_SECRET
+            : encodeURIComponent(value);
         return `${encodeURIComponent(key)}=${encodedValue}`;
       })
       .join("&");
-    return `${parsed.origin}${parsed.pathname}?${query}${fragment}`;
+    return `${parsed.origin}${path}?${query}${fragment}`;
   } catch {
-    return redactMcpUrlParameters(
-      url
-        .replace(/(\/\/)[^/?#]*@/g, "$1")
-        .replace(QUERY_FALLBACK_PATTERN, `$1${REDACTED_SECRET}`),
-    );
+    const masked = redactMcpUrlParameters(url.replace(/(\/\/)[^/?#]*@/g, "$1"));
+    return containsCredential(decodeUrlPart(masked)) ? REDACTED_SECRET : masked;
   }
 }
 

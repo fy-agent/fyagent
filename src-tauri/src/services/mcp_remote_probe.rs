@@ -153,10 +153,12 @@ fn rpc_reply(bytes: &[u8]) -> Option<RpcReply> {
     let initialized = result["protocolVersion"]
         .as_str()
         .is_some_and(|version| !version.trim().is_empty())
-        || result["capabilities"].is_object()
-        || result["serverInfo"]
+        || result["capabilities"]
             .as_object()
-            .is_some_and(|info| !info.is_empty());
+            .is_some_and(|caps| !caps.is_empty())
+        || result["serverInfo"]["name"]
+            .as_str()
+            .is_some_and(|name| !name.trim().is_empty());
     Some(if initialized {
         Ok(result.take())
     } else {
@@ -428,7 +430,7 @@ mod tests {
         let frames = [
             ": ping\n\n",
             "data: {\"jsonrpc\":\"2.0\",\r\n",
-            "data: \"id\":1,\"result\":{\"capabilities\":{}}}\r\n",
+            "data: \"id\":1,\"result\":{\"capabilities\":{\"tools\":{}}}}\r\n",
             "\r",
             "\n",
         ];
@@ -441,7 +443,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result, Ok(json!({"capabilities":{}})));
+        assert_eq!(result, Ok(json!({"capabilities":{"tools":{}}})));
     }
 
     #[test]
@@ -455,7 +457,8 @@ mod tests {
             ),
             (json!({"protocolVersion":7, "serverInfo":"name"}), false),
             (json!({"protocolVersion":"2025-11-25"}), true),
-            (json!({"capabilities":{}}), true),
+            (json!({"capabilities":{}}), false),
+            (json!({"serverInfo":{"name":" ", "version":"1"}}), false),
             (json!({"serverInfo":{"name":"identity"}}), true),
         ] {
             let wire = json!({"id":1, "jsonrpc":"2.0", "result":result});

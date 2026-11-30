@@ -34,9 +34,15 @@ fn matches_name(name: &str, extension: bool) -> bool {
     let normalized = name.replace(['_', '-'], "");
     matches!(
         normalized.as_str(),
-        "ak" | "authorization" | "proxyauthorization" | "cookie" | "setcookie" | "auth" | "pat"
+        "ak" | "authorization"
+            | "proxyauthorization"
+            | "cookie"
+            | "setcookie"
+            | "auth"
+            | "pat"
+            | "sas"
     ) || normalized.starts_with("xauth")
-        || ["token", "key", "passphrase"]
+        || ["token", "key", "passphrase", "sig", "signature", "hmac"]
             .iter()
             .any(|s| normalized.ends_with(s))
         || [
@@ -44,6 +50,7 @@ fn matches_name(name: &str, extension: bool) -> bool {
             "password",
             "passwd",
             "credential",
+            "signature",
             "privatekey",
             "bearertoken",
         ]
@@ -268,6 +275,14 @@ mod tests {
     #[test]
     fn classifies_url_userinfo_decoded_query_fragment_and_parse_fallback() {
         for url in [
+            "https://mcp.example.com/sse?sig=opaque_signed_canary_9911",
+            "https://host/?signature=fixture",
+            "https://host/?hmac=fixture",
+            "https://host/?sas=fixture",
+            "https://host/?X-Amz-Signature=fixture",
+            "https://host/?request_sig=fixture",
+            "https://host/?x-hmac=fixture",
+            "https://host/?signatureValue=fixture",
             "https://fixture@localhost/",
             "https://:fixture@host/",
             "https://host/?%61pi_key=fixture",
