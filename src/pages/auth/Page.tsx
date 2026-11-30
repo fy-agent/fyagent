@@ -448,10 +448,22 @@ export function AuthPage() {
   }
 
   const overview = overviewQuery.data;
+  const overviewCheckedMs = Date.parse(overview.checkedAt);
   const lastVerifiedAt =
-    overviewQuery.dataUpdatedAt > 0 ? overviewQuery.dataUpdatedAt : null;
+    Number.isFinite(overviewCheckedMs) && overviewCheckedMs > 0
+      ? overviewCheckedMs
+      : overviewQuery.dataUpdatedAt > 0
+        ? overviewQuery.dataUpdatedAt
+        : null;
+  const quotaCheckedMs = quotaQuery.data?.checkedAt
+    ? Date.parse(quotaQuery.data.checkedAt)
+    : Number.NaN;
   const quotaVerifiedAt =
-    quotaQuery.dataUpdatedAt > 0 ? quotaQuery.dataUpdatedAt : null;
+    Number.isFinite(quotaCheckedMs) && quotaCheckedMs > 0
+      ? quotaCheckedMs
+      : quotaQuery.dataUpdatedAt > 0
+        ? quotaQuery.dataUpdatedAt
+        : null;
   const activeConnectionResults: Record<string, ConnectionResult> = {};
   for (const [connectionId, entry] of Object.entries(connectionResults)) {
     const liveConnection = overview.connections.find(
@@ -459,9 +471,9 @@ export function AuthPage() {
     );
     if (
       entry.state !== "pending" &&
-      entry.observedRevision &&
-      liveConnection &&
-      liveConnection.revision !== entry.observedRevision
+      (!liveConnection ||
+        (entry.observedRevision &&
+          liveConnection.revision !== entry.observedRevision))
     ) {
       continue;
     }

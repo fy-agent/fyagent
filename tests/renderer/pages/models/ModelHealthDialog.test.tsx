@@ -150,10 +150,14 @@ describe("ModelHealthDialog", () => {
     ports.providers.probeSavedModel = vi.fn(
       async (req: SavedModelProbeRequest) => ({
         ok: req.target !== "omp",
-        category: req.target === "omp" ? ("invalid_key" as const) : ("ok" as const),
+        category:
+          req.target === "omp" ? ("invalid_key" as const) : ("ok" as const),
         httpStatus: req.target === "omp" ? 401 : 200,
         latencyMs: req.target === "omp" ? 95 : 180,
-        message: req.target === "omp" ? "API Key 无效或已过期" : "端点有效响应 · 180ms",
+        message:
+          req.target === "omp"
+            ? "API Key 无效或已过期"
+            : "端点有效响应 · 180ms",
         verifiedAtMs: 1764000000000,
         verificationStage:
           req.target === "omp"
@@ -390,6 +394,41 @@ describe("ModelHealthDialog", () => {
       verificationStage: "endpoint_verified",
     });
 
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("health-row-claude")).queryByText(
+          /端点有效响应/,
+        ),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("clears prior green probe badges on refresh even when URL and model stay identical (e.g. rotated key)", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi
+      .fn()
+      .mockResolvedValue(createSampleOverview());
+    ports.providers.probeSavedModel = vi.fn().mockResolvedValueOnce({
+      category: "ok",
+      ok: true,
+      latencyMs: 88,
+      httpStatus: 200,
+      message: "端点有效响应 · 88ms",
+      verifiedAtMs: 1764000001000,
+      verificationStage: "endpoint_verified",
+    });
+
+    renderDialog(ports);
+
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(within(claudeRow).getByRole("button", { name: "测速" }));
+    expect(
+      await within(claudeRow).findByText("端点有效响应 · 88 ms"),
+    ).toBeVisible();
+
+    // Refresh overview (same URL + same modelId, e.g. after rotating API key externally)
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
     await waitFor(() => {
       expect(
         within(screen.getByTestId("health-row-claude")).queryByText(

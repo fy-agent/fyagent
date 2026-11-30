@@ -105,7 +105,7 @@ function ConnectionCard({
           </span>
         </DefinitionRow>
         <DefinitionRow label="上次核验">
-          {formatVerifiedAt(lastVerifiedAt)}
+          {formatVerifiedAt(connection.checkedAt || lastVerifiedAt)}
         </DefinitionRow>
         {connection.officialSessionPreserved !== null ? (
           <DefinitionRow label="官方登录">

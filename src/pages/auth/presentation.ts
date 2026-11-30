@@ -185,14 +185,24 @@ export function formatAuthenticatedAt(value: string | null): string {
   }).format(date);
 }
 
+export function parseVerifiedTimestampMs(
+  value: string | number | null | undefined,
+): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
 export function formatVerifiedAt(
-  timestampMs: number | null | undefined,
+  value: string | number | null | undefined,
 ): string {
-  if (
-    typeof timestampMs !== "number" ||
-    !Number.isFinite(timestampMs) ||
-    timestampMs <= 0
-  ) {
+  const timestampMs = parseVerifiedTimestampMs(value);
+  if (timestampMs === null) {
     return "尚未核验";
   }
   const date = new Date(timestampMs);
