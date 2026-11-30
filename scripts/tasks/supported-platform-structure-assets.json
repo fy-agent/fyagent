@@ -159,7 +159,7 @@
     ],
     [
       "src-tauri/src/config/recovery.rs",
-      "6badc3fd693f6cdd34abf68ed260dd0c6a994c886c53cda9acc30a4102418555"
+      "cea2a850c9c2f614e46a7ef2cbd20a2a1fb28548aa3049e937817bbf6ea66823"
     ],
     [
       "src-tauri/src/database/backup.rs",
