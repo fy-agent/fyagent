@@ -9,6 +9,13 @@ use crate::mcp::{
 };
 use crate::store::AppState;
 
+#[path = "mcp_live_changes.rs"]
+mod live_changes;
+
+#[cfg(test)]
+#[path = "mcp_rollback_tests.rs"]
+mod rollback_tests;
+
 #[cfg(test)]
 #[path = "mcp_import_tests.rs"]
 mod import_tests;
@@ -122,20 +129,23 @@ impl McpService {
         // Validate even library-only entries, before any DB or live-file mutation.
         mcp::validate_server_spec(&server.server)?;
         let _guards = Self::lock_all_targets(state);
-        let prev_server = state.db.get_mcp_server(&server.id)?;
-        if prev_server.as_ref().is_some_and(|row| !allow_replace(row)) {
+        let previous = state.db.get_mcp_server(&server.id)?;
+        if previous.as_ref().is_some_and(|row| !allow_replace(row)) {
             return Ok(false);
         }
-        if let Some(previous) = &prev_server {
-            for target in previous.apps.enabled_targets() {
-                if !server.apps.is_enabled_for_target(&target) {
-                    Self::disable_server_for_target(state, &server.id, target)?;
-                }
-            }
-        }
-
-        Self::sync_server_to_apps(&server, prev_server.as_ref())?;
-        state.db.save_mcp_server(&server)?;
+        let removals = previous
+            .iter()
+            .flat_map(|old| old.apps.enabled_targets())
+            .filter(|target| !server.apps.is_enabled_for_target(target))
+            .map(|target| (target, false));
+        let writes = server
+            .apps
+            .enabled_targets()
+            .into_iter()
+            .map(|target| (target, true));
+        live_changes::apply_and_commit(&server, removals.chain(writes), || {
+            state.db.save_mcp_server(&server)
+        })?;
         Ok(true)
     }
 
@@ -176,51 +186,16 @@ impl McpService {
     ) -> Result<(), AppError> {
         let lock_id = target.as_str();
         let _guard = futures::executor::block_on(state.proxy_service.lock_switch_for_app(lock_id));
-        if enabled {
-            if let Some(server) = state.db.get_mcp_server(server_id)? {
-                Self::sync_server_to_target(&server, &target)?;
-                state
-                    .db
-                    .update_mcp_server_target_enabled(server_id, &target, true)?;
-            }
-        } else if state.db.get_mcp_server(server_id)?.is_some() {
-            Self::disable_server_for_target(state, server_id, target)?;
-        }
-
-        Ok(())
-    }
-
-    /// 将 MCP 服务器同步到所有启用的应用
-    fn sync_server_to_apps(
-        server: &McpServer,
-        previous: Option<&McpServer>,
-    ) -> Result<(), AppError> {
-        let targets = server.apps.enabled_targets();
-        for (index, target) in targets.iter().enumerate() {
-            if Self::sync_server_to_target(server, target).is_err() {
-                let mut message = format!("写入 {} 的 MCP 配置失败", target.as_str());
-                let mut rollback_failures = Vec::new();
-                for written in targets[..index].iter().rev() {
-                    let restore =
-                        match previous.filter(|old| old.apps.is_enabled_for_target(written)) {
-                            Some(old) => Self::sync_server_to_target(old, written),
-                            None => Self::remove_server_from_target(&server.id, written),
-                        };
-                    if restore.is_err() {
-                        rollback_failures.push(written.as_str());
-                    }
-                }
-                if !rollback_failures.is_empty() {
-                    message.push_str(&format!(
-                        "，以下目标回滚失败：{}",
-                        rollback_failures.join("、")
-                    ));
-                }
-                return Err(AppError::Message(message));
-            }
-        }
-
-        Ok(())
+        let Some(server) = state.db.get_mcp_server(server_id)? else {
+            return Ok(());
+        };
+        live_changes::apply_and_commit(&server, [(target, enabled)], || {
+            state
+                .db
+                .update_mcp_server_target_enabled(server_id, &target, enabled)?
+                .map(|_| ())
+                .ok_or_else(|| AppError::Database("MCP 服务器记录已变更，未保存启用状态".into()))
+        })
     }
 
     /// 将 MCP 服务器同步到指定应用

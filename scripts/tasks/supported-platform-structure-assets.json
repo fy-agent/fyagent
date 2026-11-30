@@ -155,11 +155,11 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "2c2520a2fc1188674c60adfedb6147425de300f0ad39427951b0aee8163d69f1"
+      "9ee4b5c2c018be23df445370235f2f299b180a61da182f5e35ee2448ead5cd11"
     ],
     [
       "src-tauri/src/config/recovery.rs",
-      "3a7aa35055769c7c0a65ea2d674710304b904b1bf4077fa03d8f761640846d76"
+      "6badc3fd693f6cdd34abf68ed260dd0c6a994c886c53cda9acc30a4102418555"
     ],
     [
       "src-tauri/src/database/backup.rs",
@@ -210,8 +210,12 @@
       "1518279ebf3edfb688866fdb190e68089b53be7e6b984fa4f77805efebd94822"
     ],
     [
+      "src-tauri/src/mcp/json_document.rs",
+      "5ed3bda1c0b766a1752504e156578414aa298848749b7787d15ea50db3f75002"
+    ],
+    [
       "src-tauri/src/mcp/traework.rs",
-      "e8326bf6be447bed82292e207011a5729f96bd49516c8ab287412468cfe8e7a4"
+      "63f447a29d01d36b7de47fe9aa519599967e146df415c2f16755a85e482f5b53"
     ],
     [
       "src-tauri/src/mode/controller.rs",

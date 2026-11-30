@@ -25,7 +25,7 @@ fn qoderwork_home() -> PathBuf {
     get_home_dir().join(".qoderworkcn")
 }
 
-fn canonical_mcp_path() -> PathBuf {
+pub(super) fn canonical_mcp_path() -> PathBuf {
     qoderwork_home().join("mcp.json")
 }
 

@@ -149,10 +149,19 @@ fn rpc_reply(bytes: &[u8]) -> Option<RpcReply> {
             ProtocolMismatch
         }));
     }
-    reply
-        .get_mut("result")
-        .filter(|result| result.is_object())
-        .map(|result| Ok(result.take()))
+    let result = reply.get_mut("result")?;
+    let initialized = result["protocolVersion"]
+        .as_str()
+        .is_some_and(|version| !version.trim().is_empty())
+        || result["capabilities"].is_object()
+        || result["serverInfo"]
+            .as_object()
+            .is_some_and(|info| !info.is_empty());
+    Some(if initialized {
+        Ok(result.take())
+    } else {
+        Err(ProtocolMismatch)
+    })
 }
 
 /// Reassemble all data fields of one dispatched SSE event.
@@ -250,6 +259,17 @@ fn metadata(value: &Value, headers: &HeaderMap, url: &Url) -> Option<String> {
         .any(|(_, secret)| !secret.is_empty() && value.contains(secret.as_ref()))
     {
         return None;
+    }
+    for segment in url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+    {
+        let decoded = percent_encoding::percent_decode_str(segment).decode_utf8_lossy();
+        if value.contains(segment) || value.contains(decoded.as_ref()) {
+            return None;
+        }
     }
     Some(value.to_owned())
 }
@@ -408,7 +428,7 @@ mod tests {
         let frames = [
             ": ping\n\n",
             "data: {\"jsonrpc\":\"2.0\",\r\n",
-            "data: \"id\":1,\"result\":{}}\r\n",
+            "data: \"id\":1,\"result\":{\"capabilities\":{}}}\r\n",
             "\r",
             "\n",
         ];
@@ -421,7 +441,33 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result, Ok(json!({})));
+        assert_eq!(result, Ok(json!({"capabilities":{}})));
+    }
+
+    #[test]
+    fn initialize_requires_at_least_one_valid_identity_or_capabilities_field() {
+        for (result, valid) in [
+            (json!({}), false),
+            (json!({"unrelated":"value"}), false),
+            (
+                json!({"protocolVersion":" \t", "capabilities":[], "serverInfo":{}}),
+                false,
+            ),
+            (json!({"protocolVersion":7, "serverInfo":"name"}), false),
+            (json!({"protocolVersion":"2025-11-25"}), true),
+            (json!({"capabilities":{}}), true),
+            (json!({"serverInfo":{"name":"identity"}}), true),
+        ] {
+            let wire = json!({"id":1, "jsonrpc":"2.0", "result":result});
+            assert_eq!(
+                rpc_reply(&serde_json::to_vec(&wire).unwrap()),
+                Some(if valid {
+                    Ok(result)
+                } else {
+                    Err(ProtocolMismatch)
+                })
+            );
+        }
     }
 
     #[tokio::test]
@@ -549,6 +595,23 @@ mod tests {
             result.server_name.is_none()
                 && result.server_version.is_none()
                 && result.protocol_version.is_none()
+        );
+    }
+
+    #[test]
+    fn redacts_plain_and_percent_encoded_path_secrets_from_response_metadata() {
+        let url = Url::parse("https://example.com/mcp/path-secret/encoded%2Ftoken+/").unwrap();
+        let headers = HeaderMap::new();
+        for reflected in [
+            "echo path-secret",
+            "encoded%2Ftoken+",
+            "echo encoded/token+",
+        ] {
+            assert_eq!(metadata(&json!(reflected), &headers, &url), None);
+        }
+        assert_eq!(
+            metadata(&json!("1.2"), &headers, &url).as_deref(),
+            Some("1.2")
         );
     }
 }

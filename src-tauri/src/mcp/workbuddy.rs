@@ -25,7 +25,7 @@ fn workbuddy_home() -> PathBuf {
     get_home_dir().join(".workbuddy")
 }
 
-fn canonical_mcp_path() -> PathBuf {
+pub(super) fn canonical_mcp_path() -> PathBuf {
     workbuddy_home().join("mcp.json")
 }
 

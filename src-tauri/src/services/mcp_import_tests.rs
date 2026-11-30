@@ -12,13 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-struct HomeGuard {
+pub(super) struct HomeGuard {
     previous_home: Option<OsString>,
     previous_settings: crate::settings::AppSettings,
 }
 
 impl HomeGuard {
-    fn new(home: &Path) -> Self {
+    pub(super) fn new(home: &Path) -> Self {
         let guard = Self {
             previous_home: std::env::var_os("FYAGENT_TEST_HOME"),
             previous_settings: crate::settings::get_settings(),
@@ -41,7 +41,7 @@ impl Drop for HomeGuard {
     }
 }
 
-fn server(command: &str, targets: &[McpTargetId]) -> McpServer {
+pub(super) fn server(command: &str, targets: &[McpTargetId]) -> McpServer {
     let mut apps = crate::app_config::McpApps::default();
     for target in targets {
         apps.set_enabled_for_target(target, true);
