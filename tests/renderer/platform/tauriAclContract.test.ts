@@ -134,7 +134,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(191);
+    expect(renderer.commands.size).toBe(199);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -265,6 +265,18 @@ describe("Native ACL contract", () => {
 
     const modelLoop = permissions.get("allow-model-management-loop");
     const workspaceTransfer = permissions.get("allow-workspace-transfer");
+    expect(permissions.get("allow-app-updater")).toEqual(
+      new Set([
+        "get_app_update_state",
+        "check_app_update",
+        "skip_app_update_version",
+        "download_app_update",
+        "cancel_app_update_download",
+        "apply_app_update",
+        "get_updater_cache_info",
+        "clear_updater_cache",
+      ]),
+    );
     expect(modelLoop?.size).toBe(16);
     expect(workspaceTransfer?.size).toBe(16);
     for (const command of [

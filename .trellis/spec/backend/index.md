@@ -102,6 +102,7 @@ and reuse of Grok's npm mirrors and ordinary-user execution boundary.
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | [Windows Shell-user Runtime](./windows-runtime-security.md)           | Explorer-user authority, per-user paths/HKU, hidden Tauri paths, single-instance input, and interactive HTTP COM launch. |
 | [Windows Agent Runtime Security](./windows-agent-runtime-security.md) | Trusted Agent EXE launch, closed Claude/Grok helper routes, LocalProcess parity, and inventory registry rights.          |
+| [App Updater](./app-updater.md)                                       | Post-ready checks, download sources, release verification, installation handoff, updater cache and IPC.                  |
 | [Windows Installer](./windows-installer.md)                           | NSIS mechanics, bounded cleanup, signing evidence, uninstall ownership, and native diagnostics.                          |
 | [macOS Privileged System-Commit Helper](./macos-system-commit.md)     | Blessed helper, C ABI, product/slot integers, `MacSystemCommitPort`, and production enablement gates.                    |
 | [macOS Styled DMG Layout](./macos-dmg-layout.md)                      | DMG contents, Finder metadata, retries, byte preservation, and layout verification.                                      |

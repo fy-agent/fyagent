@@ -3,20 +3,11 @@
   gap: 20px;
 }
 
-.fy-about-version,
 .fy-about-links {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
-}
-
-.fy-about-version > span {
-  color: var(--text-muted);
-}
-
-.fy-about-version > strong {
-  font-variant-numeric: tabular-nums;
 }
 
 .fy-about-details {
@@ -34,8 +25,6 @@
   border-radius: var(--fy-radius-compact);
 }
 
-.fy-about-details > p {
-  color: var(--text-muted);
-  line-height: 1.6;
-  margin-block: 12px;
+.fy-about-details .fy-about-links {
+  margin-top: 12px;
 }

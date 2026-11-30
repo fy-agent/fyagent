@@ -7,6 +7,7 @@ use std::sync::Arc;
 /// 全局应用状态
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) app_updater: Arc<crate::updater::AppUpdaterService>,
     pub db: Arc<Database>,
     pub proxy_service: ProxyService,
     pub usage_cache: Arc<UsageCache>,
@@ -30,6 +31,7 @@ impl AppState {
         Self {
             db,
             proxy_service,
+            app_updater: Arc::new(crate::updater::AppUpdaterService::new()),
             usage_cache: Arc::new(UsageCache::new()),
             codex_desktop_service: Arc::new(production_service()),
             agent_action_jobs: Arc::new(crate::agent_install::AgentActionJobStore::new()),

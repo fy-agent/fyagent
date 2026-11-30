@@ -50,15 +50,28 @@ outside the native drag strip. ThemeToggle remains the first keyboard action
 in shell document order; the existing navigation follows unchanged. [Appearance](./appearance.md) owns
 the paired palettes, preference and radial transition.
 
-The About dialog is lazy-loaded on explicit opening and uses the shared Dialog
-focus/Escape lifecycle and external opener. `SettingsPort.getAppVersion()` reads
-the running Tauri package version through the deferred application adapter;
-there is no duplicated version literal or automatic remote update request.
-Browser preview has no native package version and reports the read as unavailable.
-Version errors use bounded copy with read-only retry. Release, feedback and legal
-links reuse the official project repository; release details stay collapsed until
-requested. Both the About dialog and application port remain outside bootstrap's
-static graph under the existing size budgets.
+The About action adds a small blue dot inside its existing button only for
+`available` and `readyToInstall`. Its accessible name includes the available
+version. The dot is decorative. The first Tab still lands on `ThemeToggle`.
+
+Opening About loads the comfortable shared Dialog and its lazy update card.
+The card shows the native snapshot's current version, with
+`SettingsPort.getAppVersion()` as a fallback. A failed version read offers a
+read-only retry. Backup/recovery and feedback remain immediately accessible.
+Project, manual release download and license links live under the release
+disclosure and use `ExternalLinkButton`.
+
+`FeatureProvider` shares one native snapshot subscription between the top bar
+and the card after React commits. Local actions and native events reconcile by
+request revision. Closing About keeps an admitted download running. Renderer
+startup has no remote update request or recurring timer. Native code owns the
+single post-`frontend_ready` check and the startup preference. The About dialog,
+update card and native updater adapter are dynamic entries outside the first
+screen's static graph. Browser preview disables native update actions and
+displays “仅桌面客户端支持应用内更新”. Manual release links use the same
+runtime-aware external opener and error feedback as the other About links.
+The [App Updater](../backend/app-updater.md) contract owns verification,
+installation and cache lifetime.
 
 Shared selection/motion APIs are:
 

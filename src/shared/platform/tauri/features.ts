@@ -17,6 +17,7 @@ function memoizePort<T>(load: () => Promise<T>): () => Promise<T> {
 }
 
 export function createTauriFeaturePorts(): FeaturePorts {
+  const appUpdater = memoizePort(() => import("./app-updater"));
   const codexDesktop = memoizePort(async () => {
     const { createCodexDesktopPort } = await import(
       "./feature-ports/codexDesktop"
@@ -75,6 +76,25 @@ export function createTauriFeaturePorts(): FeaturePorts {
   });
 
   return {
+    appUpdater: {
+      isSupported: true,
+      getState: async () => (await appUpdater()).appUpdaterPort.getState(),
+      checkForUpdate: async (options) =>
+        (await appUpdater()).appUpdaterPort.checkForUpdate(options),
+      skipVersion: async (version) =>
+        (await appUpdater()).appUpdaterPort.skipVersion(version),
+      downloadUpdate: async (options) =>
+        (await appUpdater()).appUpdaterPort.downloadUpdate(options),
+      cancelDownload: async () =>
+        (await appUpdater()).appUpdaterPort.cancelDownload(),
+      applyUpdate: async (options) =>
+        (await appUpdater()).appUpdaterPort.applyUpdate(options),
+      getCacheInfo: async () =>
+        (await appUpdater()).appUpdaterPort.getCacheInfo(),
+      clearCache: async () => (await appUpdater()).appUpdaterPort.clearCache(),
+      subscribe: async (listener) =>
+        (await appUpdater()).appUpdaterPort.subscribe(listener),
+    },
     configPack: {
       list: async (...args) => (await configPack()).list(...args),
       pickFile: async (...args) => (await configPack()).pickFile(...args),

@@ -361,6 +361,7 @@ export interface MemoryPort {
 }
 
 export interface FeaturePorts {
+  appUpdater: import("./app-updater").AppUpdaterPort;
   configPack: import("./config-pack").ConfigPackPort;
   databaseRecovery: import("./database-recovery").DatabaseRecoveryPort;
   catalog: AgentCatalogPort;

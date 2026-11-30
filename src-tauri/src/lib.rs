@@ -42,6 +42,7 @@ mod settings;
 mod store;
 
 mod tray;
+mod updater;
 mod usage_events;
 mod usage_script;
 mod window_layout;
@@ -743,6 +744,7 @@ fn mark_activation_renderer_ready(app: &tauri::AppHandle) {
     if with_activation_inbox(ActivationInbox::mark_ready) {
         drain_pending_activations(app);
     }
+    crate::updater::trigger_one_shot_startup_check(app);
 }
 
 fn activation_ready_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
@@ -1822,7 +1824,12 @@ pub fn run() {
             let _tray = tray_builder.build(app)?;
             // 将同一个实例注入到全局状态，避免重复创建导致的不一致
             app.manage(commands::ConfigPackState::default());
+            app_state.app_updater.attach(app.handle());
             app.manage(app_state);
+            // The webview may have signalled readiness while native setup was running.
+            if with_activation_inbox(|inbox| inbox.renderer_ready) {
+                crate::updater::trigger_one_shot_startup_check(app.handle());
+            }
 
             // 初始化 SkillService
             let skill_service = SkillService::new();
@@ -2174,6 +2181,14 @@ pub fn run() {
             commands::set_common_config_snippet,
             commands::extract_common_config_snippet,
             commands::read_live_provider_settings,
+            commands::get_app_update_state,
+            commands::check_app_update,
+            commands::skip_app_update_version,
+            commands::download_app_update,
+            commands::cancel_app_update_download,
+            commands::apply_app_update,
+            commands::get_updater_cache_info,
+            commands::clear_updater_cache,
             commands::get_settings,
             commands::get_first_use_guide_state,
             commands::dismiss_first_use_guide,

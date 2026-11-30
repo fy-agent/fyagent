@@ -14,6 +14,8 @@ import {
   type ReactNode,
 } from "react";
 
+import { AppUpdaterContext } from "./app-updater";
+import { createAppUpdaterStore } from "./app-updater-store";
 import { createFeaturePorts } from "../platform/features";
 import { detectRuntime } from "../platform/runtime";
 import { errorMessage } from "./helpers";
@@ -68,6 +70,8 @@ export function FeatureProvider({
     () => injectedPorts ?? createFeaturePorts(),
     [injectedPorts],
   );
+  const updater = useMemo(() => createAppUpdaterStore(ports), [ports]);
+  useEffect(() => updater.connect(), [updater]);
   const [queryClient] = useState(createFeatureQueryClient);
   const [installTarget, setInstallTarget] = useState<SkillTargetId>("claude");
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -123,7 +127,9 @@ export function FeatureProvider({
     <QueryClientProvider client={queryClient}>
       <FeatureContext.Provider value={value}>
         <ExternalOpenContext.Provider value={openValue}>
-          {children}
+          <AppUpdaterContext.Provider value={updater}>
+            {children}
+          </AppUpdaterContext.Provider>
           <ToastViewport messages={toasts} />
         </ExternalOpenContext.Provider>
       </FeatureContext.Provider>
@@ -131,8 +137,12 @@ export function FeatureProvider({
   );
 }
 
+export function useOptionalFeatures() {
+  return useContext(FeatureContext);
+}
+
 export function useFeatures(): FeatureContextValue {
-  const context = useContext(FeatureContext);
+  const context = useOptionalFeatures();
   if (!context)
     throw new Error("useFeatures must be used within FeatureProvider");
   return context;

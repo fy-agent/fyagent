@@ -161,6 +161,14 @@ pub struct CodexOfficialHistoryUnifyMigration {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub update_source_mode: crate::updater::UpdateSourceMode,
+    #[serde(default)]
+    pub custom_update_mirror_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub startup_check_update: bool,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
     // ===== 设备级 UI 设置 =====
     #[serde(default = "default_show_in_tray")]
     pub show_in_tray: bool,
@@ -355,6 +363,10 @@ fn default_session_auto_sync_enabled() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            update_source_mode: Default::default(),
+            custom_update_mirror_url: None,
+            startup_check_update: true,
+            skipped_version: None,
             show_in_tray: true,
             minimize_to_tray_on_close: true,
             enable_claude_plugin_integration: false,
@@ -740,6 +752,10 @@ where
     save_settings_file(&merged)?;
     *guard = merged.clone();
     Ok((existing, merged))
+}
+
+pub(crate) fn persist_skipped_update_version(version: &str) -> Result<(), AppError> {
+    mutate_settings(|settings| settings.skipped_version = Some(version.to_owned()))
 }
 
 fn mutate_settings<F>(mutator: F) -> Result<(), AppError>

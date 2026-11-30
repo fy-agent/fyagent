@@ -1,0 +1,13 @@
+[[permission]]
+identifier = "allow-app-updater"
+description = "Allows in-app update checking, mirror download with integrity verification, install handoff, and bounded updater cache management."
+commands.allow = [
+  "get_app_update_state",
+  "check_app_update",
+  "skip_app_update_version",
+  "download_app_update",
+  "cancel_app_update_download",
+  "apply_app_update",
+  "get_updater_cache_info",
+  "clear_updater_cache",
+]

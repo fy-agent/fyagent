@@ -10,6 +10,7 @@ fn merge_settings_for_save(
 ) -> crate::settings::AppSettings {
     // Cloud sync is retired. Ignore any renderer payload and preserve the
     // entire legacy JSON value, including credentials and unknown fields.
+    incoming.skipped_version = existing.skipped_version.clone();
     incoming.webdav_sync = existing.webdav_sync.clone();
     incoming.s3_sync = existing.s3_sync.clone();
     incoming.webdav_backup = existing.webdav_backup.clone();
@@ -61,12 +62,27 @@ pub async fn get_user_home_dir() -> Result<String, String> {
     Ok(crate::config::get_home_dir().to_string_lossy().into_owned())
 }
 
+fn validate_updater_settings(settings: &mut crate::settings::AppSettings) -> Result<(), String> {
+    settings.custom_update_mirror_url = settings
+        .custom_update_mirror_url
+        .as_deref()
+        .map(crate::updater::mirror::validate_custom_mirror_url)
+        .transpose()?;
+    if settings.update_source_mode == crate::updater::UpdateSourceMode::Custom
+        && settings.custom_update_mirror_url.is_none()
+    {
+        return Err("自定义更新源需要 HTTPS 镜像地址".into());
+    }
+    Ok(())
+}
+
 /// 保存设置
 #[tauri::command]
 pub async fn save_settings(
     state: tauri::State<'_, crate::store::AppState>,
-    settings: crate::settings::AppSettings,
+    mut settings: crate::settings::AppSettings,
 ) -> Result<bool, String> {
+    validate_updater_settings(&mut settings)?;
     // Configuration directory changes must not split a Provider mutation
     // across old/new live paths. Lock both affected apps in stable order,
     // persist the latest-merged settings, then release before any helper that
@@ -140,6 +156,7 @@ pub async fn save_settings(
             }
         }
     }
+    state.app_updater.refresh_preferences();
     Ok(true)
 }
 
@@ -270,6 +287,44 @@ mod tests {
         AppSettings, CodexOfficialHistoryUnifyMigration, CodexProviderTemplateMigration,
         CodexThirdPartyHistoryProviderBucketMigration, LocalMigrations,
     };
+
+    #[test]
+    fn updater_settings_legacy_defaults_round_trip_and_protect_skip() {
+        use crate::updater::UpdateSourceMode;
+        let old: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(old.update_source_mode, UpdateSourceMode::Auto);
+        assert!(old.startup_check_update);
+        assert!(old.skipped_version.is_none() && old.custom_update_mirror_url.is_none());
+        let existing = AppSettings {
+            skipped_version: Some("2.0.0".into()),
+            ..old
+        };
+        let mut incoming: AppSettings = serde_json::from_value(serde_json::json!({
+            "updateSourceMode":"custom", "customUpdateMirrorUrl":"https://mirror.example.com/proxy",
+            "startupCheckUpdate":false, "skippedVersion":"1.0.0"
+        }))
+        .unwrap();
+        super::validate_updater_settings(&mut incoming).unwrap();
+        let merged = merge_settings_for_save(incoming, &existing);
+        let wire = serde_json::to_value(&merged).unwrap();
+        assert_eq!(wire["skippedVersion"], "2.0.0");
+        assert_eq!(
+            wire["customUpdateMirrorUrl"],
+            "https://mirror.example.com/proxy/"
+        );
+        assert_eq!(wire["updateSourceMode"], "custom");
+        assert_eq!(wire["startupCheckUpdate"], false);
+        let mut settings = serde_json::from_value::<AppSettings>(wire).unwrap();
+        for invalid in [
+            "http://example.com",
+            "https://127.0.0.1",
+            "https://localhost",
+            "https://user:pass@mirror.example.com",
+        ] {
+            settings.custom_update_mirror_url = Some(invalid.into());
+            assert!(super::validate_updater_settings(&mut settings).is_err());
+        }
+    }
 
     #[test]
     fn save_settings_preserves_retired_cloud_values_even_when_payload_replaces_them() {
