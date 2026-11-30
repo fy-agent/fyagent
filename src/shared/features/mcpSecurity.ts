@@ -97,9 +97,20 @@ export function mcpUrlSearchToken(url: string): string {
 
 const MAX_NESTED_URL_DEPTH = 4;
 
-function countUrlHops(value: string): number {
-  const matches = value.match(/(?:^|[?&#=])(?:[a-z][a-z0-9+.-]*:)?\/\//gi);
-  return matches ? matches.length : 0;
+function inspectParameterList(paramList: string, depth: number): boolean {
+  for (const entry of paramList.split("&")) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) continue;
+    const key = decodeUrlPart(entry.slice(0, eq));
+    const rawVal = entry.slice(eq + 1);
+    if (rawVal === REDACTED_SECRET) continue;
+    if (isSensitiveHeaderName(key)) return true;
+    const decodedVal = decodeUrlPart(rawVal);
+    if (decodedVal !== rawVal || /[?&#]|\/\//.test(decodedVal)) {
+      if (hasEmbeddedSensitiveUrl(decodedVal, depth + 1)) return true;
+    }
+  }
+  return false;
 }
 
 function hasEmbeddedSensitiveUrl(value: string, depth = 0): boolean {
@@ -108,19 +119,30 @@ function hasEmbeddedSensitiveUrl(value: string, depth = 0): boolean {
   for (let round = 0; ; round += 1) {
     if (containsCredential(current)) return true;
     if (/\/\/[^/?#]*@/.test(current)) return true;
-    if (depth + countUrlHops(current) > MAX_NESTED_URL_DEPTH) return true;
-    const parts = current.split(/[?&#]/).slice(1);
-    for (const part of parts) {
-      const eq = part.indexOf("=");
-      if (eq <= 0) continue;
-      const key = decodeUrlPart(part.slice(0, eq));
-      const rawVal = part.slice(eq + 1);
-      if (isSensitiveHeaderName(key)) return true;
-      const decodedVal = decodeUrlPart(rawVal);
-      if (decodedVal !== rawVal || /[?&#]|\/\//.test(decodedVal)) {
-        if (hasEmbeddedSensitiveUrl(decodedVal, depth + 1)) return true;
+
+    const hashIdx = current.indexOf("#");
+    const beforeHash = hashIdx >= 0 ? current.slice(0, hashIdx) : current;
+    const hashPart = hashIdx >= 0 ? current.slice(hashIdx + 1) : null;
+
+    const queryIdx = beforeHash.indexOf("?");
+    if (queryIdx >= 0) {
+      if (inspectParameterList(beforeHash.slice(queryIdx + 1), depth)) {
+        return true;
       }
     }
+
+    if (hashPart !== null && hashPart.length > 0) {
+      const firstEq = hashPart.indexOf("=");
+      const firstQ = hashPart.indexOf("?");
+      const hashParams =
+        firstQ >= 0 && (firstEq < 0 || firstQ < firstEq)
+          ? hashPart.slice(firstQ + 1)
+          : hashPart;
+      if (inspectParameterList(hashParams, depth)) {
+        return true;
+      }
+    }
+
     const decoded = decodeUrlPart(current);
     if (decoded === current) return false;
     if (round >= MAX_NESTED_URL_DEPTH) return true;

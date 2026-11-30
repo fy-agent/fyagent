@@ -87,25 +87,36 @@ describe("MCP secret redaction", () => {
     expect(redactedPlainHop).not.toContain("plain_hop_canary_88");
     expect(redactedPlainHop).toContain("next=••••••");
 
-    // Boundary: revealed exactly on the 4th decode round must still be inspected and masked
-    let fourTimesEncoded =
-      "https://inner.example.com/sse?sig=boundary_4_canary";
-    for (let i = 0; i < 4; i += 1) {
-      fourTimesEncoded = encodeURIComponent(fourTimesEncoded);
+    // Boundary: 5x outer-encoded (4 inner decode rounds after URLSearchParams) must still be inspected and masked
+    let fiveTimesEncoded =
+      "https://inner.example.com/sse?sig=boundary_5_canary";
+    for (let i = 0; i < 5; i += 1) {
+      fiveTimesEncoded = encodeURIComponent(fiveTimesEncoded);
     }
     const boundaryRedacted = redactMcpUrl(
-      `https://a.example.com/mcp?next=${fourTimesEncoded}&page=2`,
+      `https://a.example.com/mcp?next=${fiveTimesEncoded}&page=2`,
     );
-    expect(boundaryRedacted).not.toContain("boundary_4_canary");
+    expect(boundaryRedacted).not.toContain("boundary_5_canary");
     expect(boundaryRedacted).toContain("next=••••••");
     expect(boundaryRedacted).toContain("page=2");
 
-    // Excessive unencoded redirect chain (>4 nested URL hops) fails closed while preserving public siblings
+    // Excessive unencoded redirect chains (>4 nested hops, both absolute and relative-path) fail closed
     const deepPlainChain =
       "https://a.example.com/mcp?next=https://h1.test/r?to=https://h2.test/r?to=https://h3.test/r?to=https://h4.test/r?to=https://h5.test/r?view=1&page=2";
     const redactedDeepPlain = redactMcpUrl(deepPlainChain);
     expect(redactedDeepPlain).toContain("next=••••••");
     expect(redactedDeepPlain).toContain("page=2");
+
+    const deepRelativeChain =
+      "https://a.example.com/mcp?next=/h1?to=/h2?to=/h3?to=/h4?to=/h5?view=1&page=2";
+    const redactedDeepRelative = redactMcpUrl(deepRelativeChain);
+    expect(redactedDeepRelative).toContain("next=••••••");
+    expect(redactedDeepRelative).toContain("page=2");
+
+    // Sibling public URLs in a fragment must be counted independently and never over-redacted
+    const fiveSiblingFragment =
+      "https://a.example.com/mcp#d1=https://docs1.test&d2=https://docs2.test&d3=https://docs3.test&d4=https://docs4.test&d5=https://docs5.test";
+    expect(redactMcpUrl(fiveSiblingFragment)).toBe(fiveSiblingFragment);
   });
 
   it("treats Windows cmd npx and Unix npx as the same recipe", () => {
