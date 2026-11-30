@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::app_config::{AppType, McpServer, McpTargetId};
 use crate::error::AppError;
@@ -8,6 +8,13 @@ use crate::mcp::{
     McpImportCounts, McpImportReport, McpImportSourceResult, McpProjectionFailure, McpServerView,
 };
 use crate::store::AppState;
+
+#[path = "mcp_live_changes.rs"]
+mod live_changes;
+
+#[cfg(test)]
+#[path = "mcp_rollback_tests.rs"]
+mod rollback_tests;
 
 #[cfg(test)]
 #[path = "mcp_import_tests.rs"]
@@ -96,50 +103,58 @@ impl McpService {
             .collect())
     }
 
+    // Whole-row writes must exclude every target's toggle/resync, including
+    // previously disabled targets. Acquire in the shared Claude -> Codex order.
+    fn lock_all_targets(state: &AppState) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        McpTargetId::all()
+            .map(|target| {
+                futures::executor::block_on(
+                    state.proxy_service.lock_switch_for_app(target.as_str()),
+                )
+            })
+            .collect()
+    }
+
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
+        Self::upsert_server_if(state, server, false, |_| true).map(|_| ())
+    }
+
+    /// Check replacement under the same writer lock as the DB and live-file changes.
+    pub(super) fn upsert_server_if(
+        state: &AppState,
+        server: McpServer,
+        preserve_existing_live: bool,
+        allow_replace: impl FnOnce(&McpServer) -> bool,
+    ) -> Result<bool, AppError> {
         // Validate even library-only entries, before any DB or live-file mutation.
         mcp::validate_server_spec(&server.server)?;
-        // Codex MCP and Provider settings share config.toml. Serialize every
-        // read-modify-write with Provider switching/quick setup.
-        let _codex_guard = futures::executor::block_on(
-            state
-                .proxy_service
-                .lock_switch_for_app(AppType::Codex.as_str()),
-        );
-        // 读取旧状态：用于处理“编辑时取消勾选某个应用”的场景（需要从对应 live 配置中移除）
-        let prev_apps = state
-            .db
-            .get_mcp_server(&server.id)?
-            .map(|s| s.apps)
-            .unwrap_or_default();
-
-        // 处理禁用：若旧版本启用但新版本取消，则需要从该应用的 live 配置移除
-        for target in McpTargetId::all() {
-            if prev_apps.is_enabled_for_target(&target)
-                && !server.apps.is_enabled_for_target(&target)
-            {
-                Self::disable_server_for_target(state, &server.id, target)?;
-            }
+        let _guards = Self::lock_all_targets(state);
+        let previous = state.db.get_mcp_server(&server.id)?;
+        if previous.as_ref().is_some_and(|row| !allow_replace(row)) {
+            return Ok(false);
         }
-
-        // 安全相关的取消分配必须先在 live 配置生效，才能提交数据库状态；
-        // 否则清理失败后，界面会显示已关闭，但 Agent 仍会加载旧命令。
-        state.db.save_mcp_server(&server)?;
-
-        // 同步到各个启用的应用
-        Self::sync_server_to_apps(&server)?;
-
-        Ok(())
+        let removals = previous
+            .iter()
+            .flat_map(|old| old.apps.enabled_targets())
+            .filter(|target| !server.apps.is_enabled_for_target(target))
+            .map(|target| (target, false));
+        let writes = server
+            .apps
+            .enabled_targets()
+            .into_iter()
+            .map(|target| (target, true));
+        live_changes::apply_and_commit(
+            &server,
+            removals.chain(writes),
+            preserve_existing_live,
+            || state.db.save_mcp_server(&server),
+        )
     }
 
     /// 删除 MCP 服务器
     pub fn delete_server(state: &AppState, id: &str) -> Result<bool, AppError> {
-        let _codex_guard = futures::executor::block_on(
-            state
-                .proxy_service
-                .lock_switch_for_app(AppType::Codex.as_str()),
-        );
+        let _guards = Self::lock_all_targets(state);
         let server = state.db.get_mcp_server(id)?;
 
         if let Some(server) = server {
@@ -174,27 +189,17 @@ impl McpService {
     ) -> Result<(), AppError> {
         let lock_id = target.as_str();
         let _guard = futures::executor::block_on(state.proxy_service.lock_switch_for_app(lock_id));
-        if enabled {
-            if let Some(server) = state
+        let Some(server) = state.db.get_mcp_server(server_id)? else {
+            return Ok(());
+        };
+        live_changes::apply_and_commit(&server, [(target, enabled)], false, || {
+            state
                 .db
-                .update_mcp_server_target_enabled(server_id, &target, true)?
-            {
-                Self::sync_server_to_target(&server, &target)?;
-            }
-        } else if state.db.get_mcp_server(server_id)?.is_some() {
-            Self::disable_server_for_target(state, server_id, target)?;
-        }
-
-        Ok(())
-    }
-
-    /// 将 MCP 服务器同步到所有启用的应用
-    fn sync_server_to_apps(server: &McpServer) -> Result<(), AppError> {
-        for target in server.apps.enabled_targets() {
-            Self::sync_server_to_target(server, &target)?;
-        }
-
-        Ok(())
+                .update_mcp_server_target_enabled(server_id, &target, enabled)?
+                .map(|_| ())
+                .ok_or_else(|| AppError::Database("MCP 服务器记录已变更，未保存启用状态".into()))
+        })
+        .map(|_| ())
     }
 
     /// 将 MCP 服务器同步到指定应用
@@ -282,13 +287,16 @@ impl McpService {
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(target.as_str()));
         let mut config = crate::app_config::MultiAppConfig::default();
+        let mut implicit_http = HashSet::new();
         match target {
             McpTargetId::Claude => mcp::import_from_claude(&mut config)?,
-            McpTargetId::Codex => mcp::import_from_codex(&mut config)?,
+            McpTargetId::Codex => {
+                mcp::import_from_codex_with_implicit_http(&mut config, &mut implicit_http)?
+            }
             McpTargetId::Gemini => mcp::import_from_gemini(&mut config)?,
             McpTargetId::GrokBuild => mcp::import_from_grokbuild(&mut config)?,
-            McpTargetId::OpenCode => mcp::import_from_opencode(&mut config)?,
-            McpTargetId::Hermes => mcp::import_from_hermes(&mut config)?,
+            McpTargetId::OpenCode => mcp::import_from_opencode(&mut config, &mut implicit_http)?,
+            McpTargetId::Hermes => mcp::import_from_hermes(&mut config, &mut implicit_http)?,
             McpTargetId::WorkBuddy => mcp::import_from_workbuddy(&mut config)?,
             McpTargetId::QoderWork => mcp::import_from_qoderwork(&mut config)?,
             McpTargetId::TraeWork => mcp::import_from_traework(&mut config)?,
@@ -299,7 +307,9 @@ impl McpService {
             .unwrap_or_default()
             .into_values()
             .collect::<Vec<_>>();
-        state.db.import_mcp_servers_with_report(&imported, &target)
+        state
+            .db
+            .import_mcp_servers_with_implicit_http(&imported, &target, &implicit_http)
     }
 
     /// Each selected source keeps its own atomic DAO transaction. Failures do
@@ -350,7 +360,7 @@ impl McpService {
             // A read failure after accepted transactions must not erase their
             // counts or prevent other targets from being attempted.
             let failures = match Self::get_all_servers(state) {
-                Ok(servers) => Self::project_servers_to_target_failures(&servers, &target),
+                Ok(servers) => Self::project_servers_to_target_failures(&servers, &target, true),
                 Err(error) => vec![(None, error)],
             };
             for (server_id, error) in failures {
@@ -384,27 +394,28 @@ impl McpService {
     /// 应用的 MCP 状态陈旧。全部跑完后若有失败，聚合成一个错误上报，
     /// 保留调用方的可见性。
     pub fn sync_all_enabled(state: &AppState) -> Result<(), AppError> {
-        Self::sync_all_enabled_with_locking(state, true)
+        Self::sync_all_enabled_with_locking(state, false)
     }
 
     pub(crate) fn sync_all_enabled_inner(state: &AppState) -> Result<(), AppError> {
-        Self::sync_all_enabled_with_locking(state, false)
+        Self::sync_all_enabled_with_locking(state, true)
     }
 
     fn sync_all_enabled_with_locking(
         state: &AppState,
-        lock_each_app: bool,
+        app_locks_held: bool,
     ) -> Result<(), AppError> {
-        let servers = Self::get_all_servers(state)?;
-
         let mut failures: Vec<String> = Vec::new();
         for target in McpTargetId::all() {
-            let _guard = lock_each_app.then(|| {
+            // Provider restore already owns the AppType locks, but not the MCP-only locks.
+            let _guard = (!app_locks_held || target.as_app_type().is_none()).then(|| {
                 futures::executor::block_on(
                     state.proxy_service.lock_switch_for_app(target.as_str()),
                 )
             });
-            if let Err(err) = Self::project_servers_to_target(&servers, &target) {
+            let result = Self::get_all_servers(state)
+                .and_then(|servers| Self::project_servers_to_target(&servers, &target));
+            if let Err(err) = result {
                 log::warn!("同步 MCP 到 {target:?} 失败: {err}");
                 failures.push(format!("{}: {err}", target.as_str()));
             }
@@ -448,7 +459,7 @@ impl McpService {
             return crate::claude_mcp::sync_collection(servers);
         }
         let mut failures: IndexMap<String, Vec<String>> = IndexMap::new();
-        for (server_id, error) in Self::project_servers_to_target_failures(servers, target) {
+        for (server_id, error) in Self::project_servers_to_target_failures(servers, target, false) {
             failures
                 .entry(error.to_string())
                 .or_default()
@@ -473,6 +484,7 @@ impl McpService {
     fn project_servers_to_target_failures(
         servers: &IndexMap<String, McpServer>,
         target: &McpTargetId,
+        after_import: bool,
     ) -> Vec<(Option<String>, AppError)> {
         if *target == McpTargetId::Claude {
             return crate::claude_mcp::sync_collection(servers)
@@ -482,10 +494,12 @@ impl McpService {
         }
         let mut failures = Vec::new();
         for server in servers.values() {
-            let result = if server.apps.is_enabled_for_target(target) {
-                Self::sync_server_to_target(server, target)
-            } else {
+            let result = if !server.apps.is_enabled_for_target(target) {
                 Self::remove_server_from_target(&server.id, target)
+            } else if after_import && *target == McpTargetId::Hermes {
+                mcp::sync_imported_server_to_hermes(&server.id, &server.server)
+            } else {
+                Self::sync_server_to_target(server, target)
             };
             if let Err(error) = result {
                 failures.push((Some(server.id.clone()), error));

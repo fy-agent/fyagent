@@ -12,8 +12,8 @@ mod recovery;
 
 pub(crate) use recovery::{
     file_mutation_expected_hash, file_mutation_scope, file_recovery, file_restore_scope,
-    restore_file_preimage_if_owned, restore_file_recovery, verified_file_recovery,
-    FileRestoreScope,
+    read_user_file, restore_file_preimage_if_owned, restore_file_recovery, validate_user_file_path,
+    verified_file_recovery, FileRestoreScope,
 };
 
 /// Native-resolved display metadata. It is deliberately Serialize-only: a
@@ -115,6 +115,20 @@ pub fn backup_existing_file_to(
     atomic_write_unbacked(backup_path, &bytes, true)?;
 
     Ok(Some(backup_path.to_path_buf()))
+}
+
+/// Publish a vendor's fixed adjacent MCP backup through the private writer.
+pub(crate) fn backup_user_file_to_sibling(path: &Path, backup: &Path) -> Result<(), AppError> {
+    if let Some(bytes) = read_user_file(path)? {
+        if path.parent() != backup.parent() {
+            return Err(AppError::Config(
+                "MCP 备份必须与配置文件位于同一目录".into(),
+            ));
+        }
+        validate_user_file_path(backup)?;
+        write_backup_file(backup, &bytes)?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]

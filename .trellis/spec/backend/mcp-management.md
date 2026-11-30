@@ -125,9 +125,9 @@ the unified commands.
   accepting or serializing their target representation. A non-object value,
   unknown connection type, missing stdio `command`, or missing HTTP/SSE `url`
   is rejected before an upsert mutation and independently at live adapter
-  boundaries. A valid durable row may still precede a failed target projection;
-  that failure does not imply the SQLite write was rolled back.
-- A valid direct native upsert with every target disabled saves only the
+  boundaries. Independent import and resync operations can report projection
+  failure after a valid row was saved.
+- A valid new native entry with every target disabled saves only the
   library row. It does not create target directories, start commands, or
   contact a server. Existing stored rows are not silently rewritten by this
   validation boundary.
@@ -137,6 +137,10 @@ the unified commands.
   `server_specs_are_equivalent` (`type=stdio`, empty args/env/headers/cwd, and
   matching `headers`/`http_headers`). Commands, arguments, environment, URLs,
   headers, and unknown fields otherwise remain exact.
+- Hermes and OpenCode previously inferred SSE for unmarked remote entries.
+  On reimport, an existing SSE row can match an implicitly inferred HTTP
+  entry with the same executable fields. Explicit protocol choices remain
+  strict. Reimport preserves the original Hermes transport omission.
 - Source-side enablement is active unless the imported entry contains the
   explicit boolean `enabled: false`.
 - SQLite is the durable FyAgent catalogue and stores all nine assignment flags.
@@ -148,21 +152,19 @@ the unified commands.
 - Single-server operations load the named row through
   `Database::get_mcp_server(id)`. Catalogue reads and full synchronization use
   `get_all_mcp_servers`.
-- `upsert_server` acquires the Codex/provider writer lock, removes every target
-  disabled relative to the previous row, saves the new row, and then projects
-  the server to every enabled target.
-- Disabled-target removal therefore happens before the database says disabled.
-  Enabled-target projection happens after the database save. A later projection
-  validation or write failure can leave the row enabled while one live file is
-  stale/missing; the command returns error and callers must present the result
-  as unconfirmed rather than claiming rollback.
-- `toggle_target(..., true)` acquires the target writer lock, updates the
-  database flag, then writes the target live file. A live-write failure can
-  leave the database flag true; this is a known non-atomic boundary, not an
-  implicit rollback contract.
-- `toggle_target(..., false)` removes the live entry first and updates the
-  database flag only after removal succeeds. A failed removal must not make the
-  UI/database claim the server is disabled.
+- `upsert_server` acquires all target writer locks in their shared order. It
+  removes assignments being disabled and projects every enabled target, then
+  calls `save_mcp_server` once. All locks cover the final SQLite write and any
+  compensation.
+- `toggle_target` holds the target writer lock while projecting or removing
+  the entry, then calls `update_mcp_server_target_enabled` for that target.
+- Before either operation mutates a live file, capture each affected file's
+  actual contents or absence. Reject symlink traversal. On live mutation or
+  SQLite write failure, restore changed files in reverse mutation order using
+  their exact preimages. This preserves hand-written entries even on a first
+  assignment. Compare each file against the operation's expected postimage
+  before restoration. Preserve external edits, continue restoring other files,
+  and report affected targets if rollback is incomplete.
 - `delete_server` removes the server from every previously enabled live target
   before deleting the durable row. If any owned live removal fails, keep the
   row so the operation remains discoverable and retryable.
@@ -178,7 +180,8 @@ the unified commands.
   serialize Claude JSON, Codex TOML, or vendor-specific files.
 - Codex MCP and provider settings share `config.toml`; all read-modify-write
   paths use the same proxy/provider switch lock and preserve unrelated valid
-  fields.
+  fields. Codex import preserves empty tool lists and nested per-tool approval
+  settings in SQLite. Projection writes these through the Codex field allowlist.
 - QoderWork, TRAE Work, and WorkBuddy adapters resolve their native roots,
   preserve unrelated entries, create the adapter-owned backup where specified,
   and skip creating a brand-new vendor file when the product/root is absent.
@@ -246,12 +249,11 @@ the unified commands.
 | Condition                                                                                               | Required result                                                                                                                      |
 | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | Unified upsert sees a non-object server, unknown type, missing stdio command, or missing HTTP/SSE URL   | Reject before assignment removal or SQLite mutation. Live-source and projection adapters independently retain validation.            |
-| Direct unified upsert has no enabled target                                                             | Validate before saving only the library row; do not create target directories or claim runtime connection.                           |
+| New library entry has no enabled target                                                                 | Validate before saving only the library row; do not create target directories or claim runtime connection.                           |
 | Unknown target ID                                                                                       | Reject before lock or mutation.                                                                                                      |
-| Upsert cannot remove a newly disabled live entry                                                        | Abort before saving the disabled row.                                                                                                |
-| Upsert saves row but an enabled-target projection fails                                                 | Return error; durable/live state may differ and requires repair/reread.                                                              |
-| Enable toggle writes DB but live projection fails                                                       | Return error; do not claim rollback or vendor activation.                                                                            |
-| Disable live removal fails                                                                              | Keep the database flag enabled and return error.                                                                                     |
+| Upsert or toggle fails to project or remove a live entry                                                | Keep the previous catalogue state and restore completed live changes in reverse order.                                               |
+| Final save or assignment flag update fails                                                              | Restore changed live files to their original bytes or absence.                                                                       |
+| A live file changes externally before rollback                                                          | Preserve the external change, report incomplete rollback for the target, and continue restoring the others.                          |
 | Delete cannot remove one owned live entry                                                               | Keep the database row and return error for retry.                                                                                    |
 | Imported ID has a materially different executable spec                                                  | Keep source conflict explicit; do not merge by ID alone.                                                                             |
 | Equivalent existing source changes only enabled                                                         | Change only that target flag; preserve metadata and other eight target flags.                                                        |
@@ -273,13 +275,12 @@ the unified commands.
   a vendor tree while other target projections continue.
 - **Base:** external TRAE validation resolves a command and returns findings
   without writing SQLite or the vendor file.
-- **Base:** an advanced/direct upsert saves a row, then the first enabled target
-  rejects its shape. Return an error, reread the durable catalogue, and present
-  repair as required; do not describe the row as rolled back.
-- **Bad:** merge conflicting commands because IDs match, mark an enable as
-  rolled back after the live write failed, claim every upsert was validated
-  before persistence, overwrite Codex `config.toml` without the shared lock,
-  or display `env`/authorization header values outside the editor.
+- **Base:** an upsert removes an old assignment and the next target rejects its
+  projection. Restore the old target's actual file and keep its stored flag.
+- **Bad:** recreate a user's hand-written entry from catalogue data, clear an
+  assignment flag before the remaining projections finish, overwrite an
+  externally edited file during rollback, or expose credentials outside the
+  editor.
 
 ## 6. Tests Required
 
@@ -290,10 +291,15 @@ assertion owners include:
   command/URL, representation-only equivalence, explicit-false source
   enablement, and validation before each live target parse/write;
 - `src-tauri/src/services/mcp.rs`: upsert/toggle/delete ordering, target locks,
-  the save-before-enabled-projection boundary, invalid all-disabled upsert
-  zero-write rejection and valid library-only saves, per-target atomic import, conflict handling, and aggregate
+  invalid all-disabled upsert zero-write rejection and valid library-only
+  saves, per-target atomic import, conflict handling, and aggregate
   synchronization failures, import projection failure counts/list serialization,
   successful-server/target continuation and unchanged failed-source files;
+- `src-tauri/src/services/mcp_rollback_tests.rs`: later target failure preserves
+  a same-ID hand-written entry and restores a removed assignment. Reject final
+  SQLite saves and flag updates after observing the projected files, then
+  verify exact byte restoration, original absence and unchanged catalogue data.
+  An external edit survives rollback while other targets are restored;
 - `src-tauri/src/mcp/**`: each adapter preserves unrelated entries, maps the
   supported transport correctly, removes only the owned ID, and keeps backup/
   absent-product behavior explicit;
@@ -354,6 +360,6 @@ await mcpServersQuery.refetch();
 Unified McpService::upsert_server reuses mcp::validate_server_spec before any
 assignment removal or SQLite mutation, including all-disabled entries. Such
 entries save to the library without creating target configuration directories,
-starting commands, or contacting servers. Native target projection retains its
-existing partial-failure semantics. Renderer defaults no longer authorize
+starting commands, or contacting servers. Editing an existing row to disable
+its last target still removes that live entry before saving. Renderer defaults no longer authorize
 seven-target fan-out; explicit selected targets remain ordinary user mutations.

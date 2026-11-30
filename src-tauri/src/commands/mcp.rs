@@ -11,6 +11,7 @@ use std::str::FromStr;
 use crate::app_config::{AppType, McpTargetId};
 use crate::claude_mcp;
 use crate::mcp::{McpImportReport, McpServerView};
+use crate::services::mcp_remote_probe::{self, RemoteMcpProbeResult};
 use crate::services::McpService;
 use crate::store::AppState;
 
@@ -163,6 +164,15 @@ pub async fn get_mcp_servers(
     state: State<'_, AppState>,
 ) -> Result<IndexMap<String, McpServerView>, String> {
     McpService::get_server_views(&state).map_err(|e| e.to_string())
+}
+
+/// 对已保存的远程 MCP 发送 initialize；请求凭据只在原生端使用。
+#[tauri::command]
+pub(crate) async fn probe_remote_mcp_server(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<RemoteMcpProbeResult, String> {
+    mcp_remote_probe::probe_remote_mcp_server(&state, &id).await
 }
 
 /// 添加或更新 MCP 服务器

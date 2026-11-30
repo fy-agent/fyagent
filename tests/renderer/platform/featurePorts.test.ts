@@ -1711,6 +1711,35 @@ describe("Renderer feature ports", () => {
     ]);
   });
 
+  it("keeps whitespace-distinct MCP server IDs when probing and rejects blank IDs", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const { mcp } = createTauriFeaturePorts();
+    await expect(mcp.probeRemote("   ")).rejects.toThrow(
+      "无效的 MCP 服务器标识",
+    );
+    expect(invoke).not.toHaveBeenCalled();
+    invoke.mockResolvedValue({
+      category: "handshake_ok",
+      ok: true,
+      latencyMs: 10,
+      httpStatus: 200,
+      message: "远程握手成功",
+      serverName: null,
+      serverVersion: null,
+      protocolVersion: null,
+      verifiedAtMs: 1764000000000,
+      plaintextHttp: false,
+    });
+    await mcp.probeRemote("server-a");
+    await mcp.probeRemote(" server-a ");
+    expect(invoke.mock.calls).toEqual([
+      ["probe_remote_mcp_server", { id: "server-a" }],
+      ["probe_remote_mcp_server", { id: " server-a " }],
+    ]);
+  });
+
   it("validates selected MCP import sources before invoking and parses closed credential-free results", async () => {
     const { createTauriFeaturePorts } = await import(
       "@/shared/platform/tauri/features"
@@ -2157,13 +2186,11 @@ describe("WorkBuddy subscription source contract", () => {
     const { createTauriFeaturePorts } = await import(
       "@/shared/platform/tauri/features"
     );
-    invoke
-      .mockResolvedValueOnce(result)
-      .mockResolvedValueOnce({
-        revision: null,
-        bindingVersion: null,
-        source: null,
-      });
+    invoke.mockResolvedValueOnce(result).mockResolvedValueOnce({
+      revision: null,
+      bindingVersion: null,
+      source: null,
+    });
     const port = createTauriFeaturePorts().workbuddy;
     expect(await port.getSubscriptionSource()).toEqual(result);
     expect(await port.getSubscriptionSource()).toEqual({

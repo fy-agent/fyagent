@@ -59,7 +59,14 @@ export type {
   UnmanagedSkill,
 } from "./skills";
 
-export type { McpServer, McpServersMap, McpServerSpec } from "./mcp";
+export { REMOTE_MCP_PROBE_CATEGORIES } from "./mcp";
+export type {
+  McpServer,
+  McpServersMap,
+  McpServerSpec,
+  RemoteMcpProbeCategory,
+  RemoteMcpProbeResult,
+} from "./mcp";
 export type { FeatureSettings } from "./settings";
 
 export {
@@ -121,7 +128,11 @@ export type {
   TraeWorkModelRequest,
 } from "./agents";
 
-export { BATCH_SETUP_TARGET_IDS, SAVED_MODEL_PROBE_CATEGORIES } from "./models";
+export {
+  BATCH_SETUP_TARGET_IDS,
+  SAVED_MODEL_PROBE_CATEGORIES,
+  SAVED_MODEL_VERIFICATION_STAGES,
+} from "./models";
 export type {
   BatchProviderApplyRequest,
   BatchProviderApplyResult,
@@ -162,6 +173,7 @@ export type {
   SavedModelProbeCategory,
   SavedModelProbeRequest,
   SavedModelProbeResult,
+  SavedModelVerificationStage,
   ModelCredentialSource,
   TargetModelSnapshot,
   ModelHealthOverview,

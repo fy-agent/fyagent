@@ -13,7 +13,7 @@
 //! | `url`                | `url`               |
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::app_config::{McpApps, McpServer, MultiAppConfig};
 use crate::error::AppError;
@@ -112,13 +112,19 @@ pub fn convert_to_opencode_format(spec: &Value) -> Result<Value, AppError> {
 ///
 /// Conversion rules:
 /// - `local` → `stdio`, command array → command+args, environment → env
-/// - `remote` → `sse`, url preserved
+/// - `remote` or URL-only → `http`; explicit legacy SSE is preserved on import
 pub fn convert_from_opencode_format(spec: &Value) -> Result<Value, AppError> {
     let obj = spec
         .as_object()
         .ok_or_else(|| AppError::McpValidation("OpenCode MCP spec must be a JSON object".into()))?;
 
-    let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("local");
+    let typ = obj.get("type").and_then(Value::as_str).unwrap_or_else(|| {
+        if obj.contains_key("url") {
+            "remote"
+        } else {
+            "local"
+        }
+    });
 
     let mut result = serde_json::Map::new();
 
@@ -150,9 +156,10 @@ pub fn convert_from_opencode_format(spec: &Value) -> Result<Value, AppError> {
                 }
             }
         }
-        "remote" => {
-            // Convert to "sse" type (default remote protocol)
-            result.insert("type".into(), json!("sse"));
+        "remote" | "http" | "sse" => {
+            let is_sse =
+                typ == "sse" || obj.get("transport").and_then(Value::as_str) == Some("sse");
+            result.insert("type".into(), json!(if is_sse { "sse" } else { "http" }));
 
             // Preserve url
             if let Some(url) = obj.get("url") {
@@ -208,7 +215,10 @@ pub fn remove_server_from_opencode(id: &str) -> Result<(), AppError> {
 /// Existing servers preserve the source OpenCode enable flag without
 /// overwriting other fields. Explicitly disabled source entries are carried to
 /// the persistence boundary only to clear an existing assignment.
-pub fn import_from_opencode(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+pub fn import_from_opencode(
+    config: &mut MultiAppConfig,
+    implicit_http: &mut HashSet<String>,
+) -> Result<usize, AppError> {
     let mcp_map = opencode_config::get_mcp_servers()?;
     if mcp_map.is_empty() {
         return Ok(0);
@@ -238,6 +248,13 @@ pub fn import_from_opencode(config: &mut MultiAppConfig) -> Result<usize, AppErr
             log::warn!("Skip invalid MCP server '{id}' after conversion: {e}");
             errors.push(format!("{id}: {e}"));
             continue;
+        }
+
+        if unified_spec["type"] == "http"
+            && spec.get("transport").is_none()
+            && (spec.get("type").is_none() || spec["type"] == "remote")
+        {
+            implicit_http.insert(id.clone());
         }
 
         if let Some(existing) = servers.get_mut(&id) {
@@ -338,16 +355,30 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_remote_to_sse() {
-        let spec = json!({
-            "type": "remote",
+    fn remote_http_round_trips_and_explicit_sse_imports() {
+        let source = json!({
             "url": "https://example.com/mcp",
-            "headers": { "Authorization": "Bearer xxx" }
+            "headers": { "X-Test": "test" }
         });
-
-        let result = convert_from_opencode_format(&spec).unwrap();
-        assert_eq!(result["type"], "sse");
-        assert_eq!(result["url"], "https://example.com/mcp");
-        assert_eq!(result["headers"]["Authorization"], "Bearer xxx");
+        for typ in [None, Some("remote"), Some("sse")] {
+            let mut native = source.clone();
+            if let Some(typ) = typ {
+                native["type"] = json!(typ);
+            }
+            let unified = convert_from_opencode_format(&native).unwrap();
+            assert_eq!(
+                unified["type"],
+                if typ == Some("sse") { "sse" } else { "http" }
+            );
+            assert_eq!(unified["url"], source["url"]);
+            assert_eq!(unified["headers"], source["headers"]);
+            // OpenCode's native remote type negotiates HTTP/SSE without a protocol marker.
+            let exported = convert_to_opencode_format(&unified).unwrap();
+            assert_eq!(exported["type"], "remote");
+            let reimported = convert_from_opencode_format(&exported).unwrap();
+            assert_eq!(reimported["type"], "http");
+            assert_eq!(reimported["url"], source["url"]);
+            assert_eq!(reimported["headers"], source["headers"]);
+        }
     }
 }

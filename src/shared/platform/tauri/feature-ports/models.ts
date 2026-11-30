@@ -19,6 +19,7 @@ import type { FeaturePorts } from "../../../features/ports";
 import {
   BATCH_SETUP_TARGET_IDS,
   SAVED_MODEL_PROBE_CATEGORIES,
+  SAVED_MODEL_VERIFICATION_STAGES,
   type ApiKeyRotationApplyRequest,
   type ApiKeyRotationPreviewRequest,
   type BatchProviderApplyRequest,
@@ -993,8 +994,11 @@ function parseSavedModelProbeResult(value: unknown): SavedModelProbeResult {
       "latencyMs",
       "httpStatus",
       "message",
+      "verifiedAtMs",
+      "verificationStage",
     ]) ||
     !isOneOf(value.category, SAVED_MODEL_PROBE_CATEGORIES) ||
+    !isOneOf(value.verificationStage, SAVED_MODEL_VERIFICATION_STAGES) ||
     typeof value.ok !== "boolean" ||
     typeof value.message !== "string" ||
     (value.latencyMs !== null &&
@@ -1003,7 +1007,11 @@ function parseSavedModelProbeResult(value: unknown): SavedModelProbeResult {
         value.latencyMs < 0)) ||
     (value.httpStatus !== null &&
       (typeof value.httpStatus !== "number" ||
-        !Number.isInteger(value.httpStatus)))
+        !Number.isInteger(value.httpStatus))) ||
+    (value.verifiedAtMs !== null &&
+      (typeof value.verifiedAtMs !== "number" ||
+        !Number.isInteger(value.verifiedAtMs) ||
+        value.verifiedAtMs < 0))
   ) {
     throw new Error("Saved model probe result is unavailable");
   }
@@ -1013,6 +1021,8 @@ function parseSavedModelProbeResult(value: unknown): SavedModelProbeResult {
     latencyMs: value.latencyMs,
     httpStatus: value.httpStatus,
     message: value.message,
+    verifiedAtMs: value.verifiedAtMs,
+    verificationStage: value.verificationStage,
   };
 }
 

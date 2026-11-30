@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::model::{ContentRef, ImageRef, ImageSource};
-use super::providers::{hermes, opencode};
+use super::providers::{codex, hermes, opencode};
 use super::{canonicalize_existing_path, provider_roots};
 
 /// 单次读取的全文上限
@@ -192,7 +192,7 @@ pub fn resolve_content_ref(
             pointer,
         } => {
             let path = jsonl_path(source)?;
-            let line = read_jsonl_line(&path, *offset, *len)?;
+            let line = read_jsonl_line(&source.provider_id, &path, *offset, *len)?;
             let value: Value = serde_json::from_slice(&line).map_err(|_| STALE.to_string())?;
             extract_text(&value, pointer)
         }
@@ -284,18 +284,33 @@ fn jsonl_path(source: &ValidatedSource) -> Result<PathBuf, String> {
 
 /// 读取 JSONL 的一行：区间必须在文件内、前一字节是换行（或文件开头）、
 /// 以换行或文件末尾结束且中间不含换行。`len` 是否包含结尾的 `\n` 都接受。
-fn read_jsonl_line(path: &Path, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+fn read_jsonl_line(provider: &str, path: &Path, offset: u64, len: u32) -> Result<Vec<u8>, String> {
     if len == 0 {
         return Err(STALE.to_string());
     }
     if u64::from(len) > MAX_TEXT_BYTES {
         return Err(TOO_LARGE_TEXT.to_string());
     }
-    let mut file = File::open(path).map_err(|_| "无法读取会话文件".to_string())?;
+    if provider == "codex" && codex::is_compressed_rollout(path) {
+        // JSONL references always use offsets in the decoded transcript.
+        let bytes = codex::read_compressed_rollout(path).map_err(|e| e.to_string())?;
+        let file_len = bytes.len() as u64;
+        return read_line_range(std::io::Cursor::new(bytes), file_len, offset, len);
+    }
+    let file = File::open(path).map_err(|_| "无法读取会话文件".to_string())?;
     let file_len = file
         .metadata()
         .map_err(|_| "无法读取会话文件".to_string())?
         .len();
+    read_line_range(file, file_len, offset, len)
+}
+
+fn read_line_range(
+    mut file: impl Read + Seek,
+    file_len: u64,
+    offset: u64,
+    len: u32,
+) -> Result<Vec<u8>, String> {
     let end = offset
         .checked_add(u64::from(len))
         .filter(|end| *end <= file_len)
@@ -371,6 +386,7 @@ fn pretty_json(value: &Value) -> Result<String, String> {
 /// 各 provider 允许回取的 (表, 列)；id 与 session_id 用参数绑定，确保只能读本会话的行
 fn sqlite_allowed(provider_id: &str, table: &str, column: &str) -> bool {
     let (tables, columns): (&[&str], &[&str]) = match provider_id {
+        "opencode" if table == "session_part" => return column == "data",
         "opencode" => (
             &["part", "message", "session_message"],
             &["data", "content"],
@@ -398,15 +414,25 @@ fn read_sqlite_cell(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| "无法打开会话数据库".to_string())?;
-    // 表名、列名来自上面的白名单，可以安全拼接
-    let sql = format!(
-        "SELECT length(CAST({column} AS BLOB)), {column} FROM {table} WHERE id = ?1 AND session_id = ?2"
-    );
-    let (size, cell): (Option<i64>, rusqlite::types::Value) = conn
-        .query_row(&sql, rusqlite::params![id, session_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .map_err(|_| STALE.to_string())?;
+    let read_cell = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+    let (size, cell): (Option<i64>, rusqlite::types::Value) = if table == "session_part" {
+        // OpenCode 2.4 identifies a part by (message_id, ordinal).
+        let (message_id, ordinal) = id.rsplit_once(':').ok_or(STALE)?;
+        let ordinal: i64 = ordinal.parse().map_err(|_| STALE)?;
+        conn.query_row(
+            "SELECT length(CAST(data AS BLOB)), data FROM session_part
+             WHERE session_id = ?1 AND message_id = ?2 AND ordinal = ?3",
+            rusqlite::params![session_id, message_id, ordinal],
+            read_cell,
+        )
+    } else {
+        // 表名、列名来自上面的白名单，可以安全拼接
+        let sql = format!(
+            "SELECT length(CAST({column} AS BLOB)), {column} FROM {table} WHERE id = ?1 AND session_id = ?2"
+        );
+        conn.query_row(&sql, rusqlite::params![id, session_id], read_cell)
+    }
+    .map_err(|_| STALE.to_string())?;
     if size.unwrap_or(0) as u64 > MAX_TEXT_BYTES {
         return Err(TOO_LARGE_TEXT.to_string());
     }
@@ -1121,7 +1147,10 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE part (id TEXT, session_id TEXT, data TEXT);
              INSERT INTO part VALUES ('p1', 'ses_1', '{\"state\":{\"output\":\"hello\"}}');
-             INSERT INTO part VALUES ('p2', 'ses_2', '{\"state\":{\"output\":\"other\"}}');",
+             INSERT INTO part VALUES ('p2', 'ses_2', '{\"state\":{\"output\":\"other\"}}');
+             CREATE TABLE session_part (session_id TEXT, message_id TEXT, ordinal INTEGER, data TEXT);
+             INSERT INTO session_part VALUES ('ses_1', 'm:1', 2, '{\"state\":{\"output\":\"matched\"}}');
+             INSERT INTO session_part VALUES ('ses_2', 'm2', 2, '{\"state\":{\"output\":\"other\"}}');",
         )
         .unwrap();
         drop(conn);
@@ -1149,6 +1178,17 @@ mod tests {
             STALE
         );
         // 表 / 列不在白名单
+        assert_eq!(
+            resolve_content_ref(&source, &sqlite("session_part", "m:1:2", "data")).unwrap(),
+            "matched"
+        );
+        for id in ["m2:2", "m:1:3", "bad", "m:1:bad"] {
+            assert_eq!(
+                resolve_content_ref(&source, &sqlite("session_part", id, "data")).unwrap_err(),
+                STALE
+            );
+        }
+        assert!(resolve_content_ref(&source, &sqlite("session_part", "m:1:2", "content")).is_err());
         assert!(resolve_content_ref(&source, &sqlite("sqlite_master", "p1", "sql")).is_err());
         assert!(
             resolve_content_ref(&source, &sqlite("part; DROP TABLE part", "p1", "data")).is_err()

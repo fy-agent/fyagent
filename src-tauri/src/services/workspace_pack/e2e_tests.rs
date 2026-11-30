@@ -4,8 +4,9 @@
 //! old-PC -> `.fyagent-pack` (<=100 MiB) -> brand-new-PC restore, all inside
 //! completely isolated temporary `HOME` directories and in-memory SQLite DBs.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -46,10 +47,12 @@ use crate::{
             preview_workspace_pack_export,
             schema::{
                 decode_pack_container, encode_pack_container_from_json,
-                serialize_payload_with_sha256, SessionProjectionMode, HARD_LIMIT_BYTES, PACK_MAGIC,
+                serialize_payload_with_sha256, PackSectionCounts, ProjectedSkillEntry,
+                ProjectedSkillFile, SessionProjectionMode, WorkspacePackManifest,
+                WorkspacePackPayload, HARD_LIMIT_BYTES, PACK_MAGIC, PACK_SCHEMA,
             },
-            WorkspacePackExportOptions, WorkspacePackExportRequest, WorkspacePackImportRequest,
-            WorkspacePackInspectRequest,
+            WorkspacePackExportOptions, WorkspacePackExportRequest, WorkspacePackImportOutcome,
+            WorkspacePackImportRequest, WorkspacePackInspectRequest,
         },
     },
     store::AppState,
@@ -122,6 +125,10 @@ async fn spawn_mock_gateway(
                 Json(json!({
                     "id": "resp_ok",
                     "choices": [{ "message": { "content": "ok" } }],
+                    "output": [{
+                        "type": "message",
+                        "content": [{ "type": "output_text", "text": "ok" }]
+                    }],
                     "content": [{ "type": "text", "text": "ok" }],
                 })),
             )
@@ -724,5 +731,1061 @@ fn wave2_e2e_old_pc_to_encrypted_pack_under_100mib_to_fresh_new_pc() {
         // Without passphrase, MCP env secret must NOT be populated!
         let keyless_mcp = McpService::get_all_servers(&keyless_state).unwrap();
         assert!(keyless_mcp["fs-mcp"].server.get("env").is_none());
+    }
+}
+
+fn mcp_row(id: &str, spec: Value) -> McpServer {
+    McpServer {
+        id: id.to_string(),
+        name: id.to_string(),
+        server: spec,
+        apps: McpApps::default(),
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: Vec::new(),
+    }
+}
+
+fn mcp_import(path: &std::path::Path, passphrase: Option<&str>) -> WorkspacePackImportRequest {
+    WorkspacePackImportRequest {
+        path: path.to_string_lossy().into_owned(),
+        passphrase: passphrase.map(str::to_owned),
+        import_models: false,
+        import_custom_templates: false,
+        import_mcp: true,
+        import_prompts: false,
+        import_skills: false,
+        import_sessions: false,
+    }
+}
+
+fn mcp_export_options(include_api_keys: bool) -> WorkspacePackExportOptions {
+    WorkspacePackExportOptions {
+        include_models: false,
+        include_custom_templates: false,
+        include_mcp: true,
+        include_prompts: false,
+        include_skills: false,
+        include_sessions: false,
+        include_api_keys,
+        session_mode: SessionProjectionMode::FullDialogue,
+        session_max_age_days: None,
+        session_max_count: None,
+    }
+}
+
+const MCP_CANARIES: &[&str] = &[
+    "canary-argv-448",
+    "canary-userinfo-448",
+    "canary-query-448",
+    "opaque_signed_canary_9911",
+    "nested_signed_canary_458",
+    "canary-path-value-448",
+    "canary-malformed-path-448",
+    "canary-query-value-448",
+    "canary-fragment-448",
+    "canary-fragment-param-448",
+    "canary-env-448",
+    "canary-header-448",
+    "canary-http-header-448",
+    "canary-nested-448",
+];
+
+fn assert_no_mcp_canaries(bytes: &[u8]) {
+    for canary in MCP_CANARIES {
+        assert!(
+            !bytes
+                .windows(canary.len())
+                .any(|window| window == canary.as_bytes()),
+            "public surface contains {canary}"
+        );
+    }
+}
+
+// Scan the full inflated wire payload, including fields that typed deserialization might ignore.
+fn public_pack_payload(pack: &[u8]) -> Value {
+    assert_eq!(&pack[..8], b"FYPK0001");
+    let manifest_len = u32::from_le_bytes(pack[8..12].try_into().unwrap()) as usize;
+    let payload_start = 12 + manifest_len + 4;
+    let compressed_len =
+        u32::from_le_bytes(pack[payload_start - 4..payload_start].try_into().unwrap()) as usize;
+    assert_no_mcp_canaries(pack);
+    let payload =
+        zstd::stream::decode_all(&pack[payload_start..payload_start + compressed_len]).unwrap();
+    assert_no_mcp_canaries(&payload);
+    serde_json::from_slice(&payload).unwrap()
+}
+
+#[test]
+#[serial_test::serial]
+fn mcp_credentials_are_private_and_incomplete_specs_never_replace_existing_rows() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-mcp-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let stdio = mcp_row(
+        "cli-mcp",
+        json!({
+            "command":"fixture-tool",
+            "args":["serve", "--api-key", "canary-argv-448", "--label", "••••••"],
+            "env":{"TOKEN":"canary-env-448"},
+            "x-display":{"color":"green"}
+        }),
+    );
+    let http = mcp_row(
+        "http-mcp",
+        json!({
+            "type":"http",
+            "url":"https://user:canary-userinfo-448@example.invalid/rpc?access_token=canary-query-448",
+            "headers":{"X-Auth":"canary-header-448"},
+            "http_headers":{"X-Auth":"canary-http-header-448"}
+        }),
+    );
+    // Keep each canary visible on the wire, even when its credential prefix is encoded.
+    let url_only = [
+        (
+            "signed-mcp",
+            "https://mcp.example.com/sse?sig=opaque_signed_canary_9911",
+        ),
+        (
+            "nested-signed-mcp",
+            "https://relay.test/?next=https%253A%252F%252Fsvc.test%252Fmcp%253Fsig%253Dnested_signed_canary_458",
+        ),
+        (
+            "path-mcp",
+            "https://example.invalid/mcp/%73k-proj-canary-path-value-448/tools",
+        ),
+        (
+            "malformed-path-mcp",
+            "https://[bad-host/mcp/%73k-proj-canary-malformed-path-448/tools",
+        ),
+        (
+            "query-mcp",
+            "https://example.invalid/mcp?p=%67hp_canary-query-value-448",
+        ),
+        (
+            "fragment-mcp",
+            "https://example.invalid/mcp#%65yJcanary-fragment-448.payload.signature",
+        ),
+        (
+            "fragment-param-mcp",
+            "https://example.invalid/mcp#/route?p=Bearer+canary-fragment-param-448",
+        ),
+    ]
+    .map(|(id, url)| mcp_row(id, json!({"type":"http", "url":url})));
+    let http_rows: Vec<_> = std::iter::once(&http).chain(&url_only).collect();
+    let expected_rows: Vec<_> = std::iter::once(&stdio)
+        .chain(http_rows.iter().copied())
+        .collect();
+    let unsafe_extension = mcp_row(
+        "unsupported-mcp",
+        json!({
+            "command":"fixture-tool",
+            "vendor":{"options":[{"Authorization":"Bearer canary-nested-448"}]}
+        }),
+    );
+    for row in expected_rows.iter().copied().chain([&unsafe_extension]) {
+        McpService::upsert_server(&source, row.clone()).unwrap();
+    }
+    for (file, passphrase) in [("plain", None), ("encrypted", Some("test-mcp-pass"))] {
+        let path = home.path().join(format!("{file}.fyagent-pack"));
+        let options = mcp_export_options(passphrase.is_some());
+        let preview = preview_workspace_pack_export(&source, options.clone()).unwrap();
+        assert_eq!(preview.counts.mcp_servers, expected_rows.len());
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains(&unsafe_extension.id)));
+        assert_no_mcp_canaries(&serde_json::to_vec(&preview).unwrap());
+        let outcome = export_workspace_pack(
+            &source,
+            WorkspacePackExportRequest {
+                target_path: path.to_string_lossy().into_owned(),
+                options,
+                passphrase: passphrase.map(str::to_owned),
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.has_encrypted_secrets, passphrase.is_some());
+        assert_no_mcp_canaries(&serde_json::to_vec(&outcome).unwrap());
+        let payload = public_pack_payload(&fs::read(&path).unwrap());
+        let rows = payload["mcpServers"].as_array().unwrap();
+        assert_eq!(rows.len(), expected_rows.len());
+        let cli = rows.iter().find(|entry| entry["id"] == stdio.id).unwrap();
+        assert_eq!(cli["server"]["args"], json!(["••••••"]));
+        for row in &http_rows {
+            let remote = rows.iter().find(|entry| entry["id"] == row.id).unwrap();
+            assert_eq!(remote["server"]["url"], "••••••", "{}", row.id);
+        }
+        let inspect = inspect_workspace_pack(WorkspacePackInspectRequest {
+            path: path.to_string_lossy().into_owned(),
+            passphrase: passphrase.map(str::to_owned),
+        })
+        .unwrap();
+        assert!(inspect
+            .warnings
+            .iter()
+            .any(|w| w.contains(&unsafe_extension.id)));
+        assert_no_mcp_canaries(&serde_json::to_vec(&inspect).unwrap());
+
+        // No password for either file. Leave an existing CLI row untouched and an absent HTTP row absent.
+        let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+        let existing = mcp_row(&stdio.id, json!({"command":"keep-my-local-command"}));
+        McpService::upsert_server(&dest, existing.clone()).unwrap();
+        let skipped = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+        assert_eq!(skipped.mcp_imported, 0);
+        for row in &expected_rows {
+            assert!(
+                skipped.warnings.iter().any(|warning| {
+                    warning.contains(&row.id)
+                        && (warning.contains("口令")
+                            || warning.contains("补")
+                            || warning.contains("配置"))
+                }),
+                "missing recovery instructions for {}: {:?}",
+                row.id,
+                skipped.warnings
+            );
+        }
+        assert_no_mcp_canaries(&serde_json::to_vec(&skipped).unwrap());
+        assert_eq!(
+            dest.db.get_mcp_server(&stdio.id).unwrap().unwrap().server,
+            existing.server
+        );
+        for row in &http_rows {
+            assert!(dest.db.get_mcp_server(&row.id).unwrap().is_none());
+        }
+
+        if passphrase.is_some() {
+            let imported =
+                apply_workspace_pack_import(&dest, mcp_import(&path, passphrase)).unwrap();
+            assert_eq!(imported.mcp_imported, expected_rows.len());
+            assert_no_mcp_canaries(&serde_json::to_vec(&imported).unwrap());
+            for row in &expected_rows {
+                assert_eq!(
+                    dest.db.get_mcp_server(&row.id).unwrap().unwrap().server,
+                    row.server
+                );
+            }
+        }
+        assert!(dest
+            .db
+            .get_mcp_server(&unsafe_extension.id)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn mcp_import_preserves_existing_rows_when_only_secret_maps_are_missing() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-mcp-maps-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let protected = [
+        mcp_row(
+            "maps-env",
+            json!({"command":"fixture", "env":{"TOKEN":"canary-env-448"}}),
+        ),
+        mcp_row(
+            "maps-headers",
+            json!({"type":"http","url":"https://example.invalid/mcp","headers":{"Authorization":"canary-header-448"}}),
+        ),
+        mcp_row(
+            "maps-http-headers",
+            json!({"type":"http","url":"https://example.invalid/mcp","http_headers":{"X-Auth":"canary-http-header-448"}}),
+        ),
+    ];
+    let public = mcp_row("public-mcp", json!({"command":"updated-tool"}));
+    for row in protected.iter().chain([&public]) {
+        McpService::upsert_server(&source, row.clone()).unwrap();
+    }
+    let local_rows = protected.each_ref().map(|row| {
+        let mut local = mcp_row(
+            &row.id,
+            json!({"command":"local-tool","env":{"TOKEN":"local-canary-448"}}),
+        );
+        local.name = format!("Local {}", row.id);
+        local
+    });
+
+    for (file, passphrase) in [("plain", None), ("encrypted", Some("maps-test-pass"))] {
+        let path = home.path().join(format!("{file}.fyagent-pack"));
+        export_workspace_pack(
+            &source,
+            WorkspacePackExportRequest {
+                target_path: path.to_string_lossy().into_owned(),
+                options: mcp_export_options(passphrase.is_some()),
+                passphrase: passphrase.map(str::to_owned),
+            },
+        )
+        .unwrap();
+        let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+        for row in &local_rows {
+            McpService::upsert_server(&dest, row.clone()).unwrap();
+        }
+        McpService::upsert_server(
+            &dest,
+            mcp_row(
+                &public.id,
+                json!({"command":"old-tool","env":{"TOKEN":"old-local-canary-448"}}),
+            ),
+        )
+        .unwrap();
+        let result = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+        assert_eq!(result.mcp_imported, 1);
+        assert_eq!(
+            dest.db.get_mcp_server(&public.id).unwrap().unwrap().server,
+            public.server
+        );
+        for local in &local_rows {
+            let saved = dest.db.get_mcp_server(&local.id).unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(saved).unwrap(),
+                serde_json::to_value(local).unwrap()
+            );
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(&local.id) && warning.contains("保留")),
+                "{:?}",
+                result.warnings
+            );
+        }
+        if passphrase.is_some() {
+            let result = apply_workspace_pack_import(&dest, mcp_import(&path, passphrase)).unwrap();
+            assert_eq!(result.mcp_imported, protected.len() + 1);
+            for row in &protected {
+                let saved = dest.db.get_mcp_server(&row.id).unwrap().unwrap();
+                assert_eq!(
+                    serde_json::to_value(saved).unwrap(),
+                    serde_json::to_value(row).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn stripped_mcp_import_preserves_handwritten_live_entry_without_database_row() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-handwritten-mcp-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut row = mcp_row(
+        "handwritten",
+        json!({"command":"packed-tool","env":{"TOKEN":"packed-token"}}),
+    );
+    row.apps.claude = true;
+    row.apps.qoderwork = true;
+    source.db.save_mcp_server(&row).unwrap();
+    let path = home.path().join("stripped.fyagent-pack");
+    export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: path.to_str().unwrap().into(),
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    let decoded = decode_pack_container(&fs::read(&path).unwrap()).unwrap();
+    assert!(decoded.payload.mcp_servers[0].server.get("env").is_none());
+
+    let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+    let claude = crate::config::get_claude_mcp_path();
+    assert!(claude.starts_with(home.path()));
+    fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    let unrelated = br#"{"mcpServers":{"other":{"command":"keep"}}}"#;
+    fs::write(&claude, unrelated).unwrap();
+    let qoder = home.path().join(".qoderworkcn/mcp.json");
+    fs::create_dir_all(qoder.parent().unwrap()).unwrap();
+    let handwritten =
+        br#"{"mcpServers":{"handwritten":{"command":"local-tool","env":{"TOKEN":"local-token"}}}}"#;
+    fs::write(&qoder, handwritten).unwrap();
+
+    let skipped = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+    assert_eq!(skipped.mcp_imported, 0);
+    assert!(skipped
+        .warnings
+        .iter()
+        .any(|warning| warning.contains(&row.id) && warning.contains("保留")));
+    assert_eq!(fs::read(&claude).unwrap(), unrelated);
+    assert_eq!(fs::read(&qoder).unwrap(), handwritten);
+    assert!(dest.db.get_mcp_server(&row.id).unwrap().is_none());
+
+    fs::remove_file(&qoder).unwrap();
+    let fresh = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+    assert_eq!(fresh.mcp_imported, 1, "{:?}", fresh.warnings);
+    assert_eq!(
+        dest.db.get_mcp_server(&row.id).unwrap().unwrap().server,
+        json!({"command":"packed-tool"})
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn mcp_import_restores_legacy_v1_env_and_headers_without_new_secret_fields() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    // Frozen FYPK0001 fixture built independently with zstd and Node crypto.
+    // Authenticated plaintext contains only serverId, env and headers in the MCP entry.
+    const LEGACY_PACK: &str = concat!(
+        "RllQSzAwMDHYAQAAeyJzY2hlbWEiOiJmeWFnZW50LXdvcmtzcGFjZS1wYWNrL3YxIiwicGFja0lkIjoidjEtZml4dHVyZSIs",
+        "ImV4cG9ydGVkQXQiOjE3NjM1NTAwMDAsImFwcFZlcnNpb24iOiIwLjQuMTYiLCJwbGF0Zm9ybSI6Im1hY29zIiwiaGFzRW5j",
+        "cnlwdGVkU2VjcmV0cyI6dHJ1ZSwic2Vzc2lvblByb2plY3Rpb25Nb2RlIjoiZnVsbF9kaWFsb2d1ZSIsInBheWxvYWRTaGEy",
+        "NTYiOiJlODY2MWE4NzMxNmJiNmNhNWIwYzEwZWFmODQ5ZjJjZDQ4OTAyNzZkZjdiMDc5ODUwNjI2YTBmOGQzZGE3NzBjIiwi",
+        "dW5jb21wcmVzc2VkQnl0ZXMiOjE4MiwiY29tcHJlc3NlZEJ5dGVzIjo5NzIsImJ1ZGdldExpbWl0Qnl0ZXMiOjEwNDg1NzYw",
+        "MCwiY291bnRzIjp7Im1vZGVscyI6MCwiY3VzdG9tVGVtcGxhdGVzIjowLCJtY3BTZXJ2ZXJzIjoxLCJwcm9tcHRzIjowLCJz",
+        "a2lsbHMiOjAsInNlc3Npb25zSW5jbHVkZWQiOjAsInNlc3Npb25zRXhjbHVkZWQiOjB9fYcAAAAotS/9BFjVAwAyiBgYgCdu",
+        "1BjBfSLcQJ5vQqUaauxYUMANmjsCrZB7pz3d2egQerGu4o/SGrs3M360cnLvQuHH0e4CJFRdc3bvwO+pmD5+MFgk+p04Z+Te",
+        "Kg0qBWw0FyLWHOiuLpiPQu6Nklg9CwcAHiNkH3LT1KhQbTfVWGc+ArozDyGKTBFZAQAAeyJrZGYiOiJwYmtkZjItaG1hYy1z",
+        "aGEyNTYiLCJpdGVyYXRpb25zIjo2MDAwMDAsImNpcGhlciI6ImFlcy0yNTYtZ2NtIiwic2FsdEI2NCI6IkFRRUJBUUVCQVFF",
+        "QkFRRUJBUUVCQVE9PSIsIm5vbmNlQjY0IjoiQWdJQ0FnSUNBZ0lDQWdJQyIsImNpcGhlcnRleHRCNjQiOiJmQnRJR1U5Sk1X",
+        "Q29ndmRZL3lkdXYwTWcwekNQUjI1NGdJb1BNZ3VlSTdHcDJOU3NOR3hENm5CTU4wNXpub2I2UFNDSE5NTlEwL2pmMDc4bXZi",
+        "NDFyQ3pMd2F3UmRmbUpYd0JlQklSSUE2N2RmL0NXNU9GcGI0OVEzQ0NmeXc2MFZXMFNWajZwRE9xaDFtb0F0VTExeGZqbmJy",
+        "dHgwZVdySFA1bXJpOWN5YkttcnNKR2hISkdmVVA3d3c9PSJ9",
+    );
+    let home = IsolatedHomeGuard::new("fyagent-legacy-mcp-");
+    let path = home.path().join("legacy.fyagent-pack");
+    fs::write(&path, STANDARD.decode(LEGACY_PACK).unwrap()).unwrap();
+    let dest = AppState::new(Arc::new(Database::memory().unwrap()));
+    let local = mcp_row(
+        "legacy",
+        json!({"command":"local-tool","env":{"TOKEN":"legacy-local-canary-448"}}),
+    );
+    McpService::upsert_server(&dest, local.clone()).unwrap();
+    let locked = apply_workspace_pack_import(&dest, mcp_import(&path, None)).unwrap();
+    assert_eq!(locked.mcp_imported, 0);
+    assert!(locked
+        .warnings
+        .iter()
+        .any(|warning| warning.contains(&local.id) && warning.contains("保留")));
+    let saved = dest.db.get_mcp_server(&local.id).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(saved).unwrap(),
+        serde_json::to_value(local).unwrap()
+    );
+    let imported =
+        apply_workspace_pack_import(&dest, mcp_import(&path, Some("legacy-pack-pass"))).unwrap();
+    assert_eq!(imported.mcp_imported, 1);
+    assert_eq!(
+        dest.db.get_mcp_server("legacy").unwrap().unwrap().server,
+        json!({
+            "command":"legacy-tool", "args":["serve"],
+            "env":{"TOKEN":"legacy-env"}, "headers":{"Authorization":"legacy-header"}
+        })
+    );
+}
+
+fn pack_skill(directory: &str) -> ProjectedSkillEntry {
+    ProjectedSkillEntry {
+        metadata: InstalledSkill {
+            id: format!("local:{directory}"),
+            name: format!("Imported {directory}"),
+            description: None,
+            directory: directory.into(),
+            repo_owner: None,
+            repo_name: None,
+            repo_branch: None,
+            readme_url: None,
+            apps: SkillApps::default(),
+            installed_at: 1,
+            updated_at: 2,
+            content_hash: None,
+            path: None,
+        },
+        files: vec![ProjectedSkillFile {
+            relative_path: "SKILL.md".into(),
+            content: "from migration pack".into(),
+        }],
+        omitted_large_files: 0,
+        completeness_verified: true,
+    }
+}
+
+fn import_pack_skills(
+    state: &AppState,
+    skills: Vec<ProjectedSkillEntry>,
+) -> WorkspacePackImportOutcome {
+    import_skill_entries(state, json!(skills))
+}
+
+fn import_skill_entries(state: &AppState, skills: Value) -> WorkspacePackImportOutcome {
+    let mut manifest = WorkspacePackManifest {
+        schema: PACK_SCHEMA.into(),
+        pack_id: "fypk-skills".into(),
+        exported_at: 1,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        platform: "macos".into(),
+        has_encrypted_secrets: false,
+        session_projection_mode: SessionProjectionMode::default(),
+        payload_sha256: String::new(),
+        uncompressed_bytes: 0,
+        compressed_bytes: 0,
+        budget_limit_bytes: HARD_LIMIT_BYTES,
+        counts: PackSectionCounts {
+            skills: skills.as_array().unwrap().len(),
+            ..Default::default()
+        },
+        warnings: vec![],
+    };
+    let mut payload = json!(WorkspacePackPayload::default());
+    payload["skills"] = skills;
+    let json = serde_json::to_vec(&payload).unwrap();
+    let hash = super::schema::sha256_hex(&json);
+    let pack = encode_pack_container_from_json(&mut manifest, &json, &hash, None).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("skills.fyagent-pack");
+    fs::write(&path, pack).unwrap();
+    import_skills_from_path(state, &path)
+}
+
+fn import_skills_from_path(state: &AppState, path: &Path) -> WorkspacePackImportOutcome {
+    apply_workspace_pack_import(
+        state,
+        WorkspacePackImportRequest {
+            path: path.to_str().unwrap().to_owned(),
+            passphrase: None,
+            import_models: false,
+            import_custom_templates: false,
+            import_mcp: false,
+            import_prompts: false,
+            import_skills: true,
+            import_sessions: false,
+        },
+    )
+    .unwrap()
+}
+
+fn saved_skill_tree(state: &AppState, ssot: &Path, skill: &ProjectedSkillEntry) -> PathBuf {
+    saved_skill_tree_with_asset(state, ssot, skill, "assets/data.bin", &[0xff, 0, 7])
+}
+
+fn saved_skill_tree_with_asset(
+    state: &AppState,
+    ssot: &Path,
+    skill: &ProjectedSkillEntry,
+    asset: &str,
+    bytes: &[u8],
+) -> PathBuf {
+    let path = ssot.join(&skill.metadata.directory);
+    let asset = path.join(asset);
+    fs::create_dir_all(asset.parent().unwrap()).unwrap();
+    fs::write(path.join("SKILL.md"), b"old instructions\r\n").unwrap();
+    fs::write(asset, bytes).unwrap();
+    let mut old = skill.metadata.clone();
+    old.name = format!("Original {}", old.directory);
+    old.content_hash = Some(SkillService::compute_dir_hash(&path).unwrap());
+    state.db.save_skill(&old).unwrap();
+    path
+}
+
+// Capture names, directories (including empty ones) and exact file bytes.
+fn skill_tree(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut tree = BTreeMap::new();
+    for child in fs::read_dir(path).unwrap() {
+        let child = child.unwrap();
+        let name = PathBuf::from(child.file_name());
+        if child.file_type().unwrap().is_dir() {
+            tree.insert(name.clone(), None);
+            for (relative, bytes) in skill_tree(&child.path()) {
+                tree.insert(name.join(relative), bytes);
+            }
+        } else {
+            tree.insert(name, Some(fs::read(child.path()).unwrap()));
+        }
+    }
+    tree
+}
+
+#[test]
+#[serial_test::serial]
+fn partial_skill_pack_round_trip_preserves_complete_install_and_app_copy() {
+    assert_partial_skill_round_trip("assets/data.bin", &[0xff, 0, 7]);
+}
+
+#[test]
+#[serial_test::serial]
+fn ignored_dist_runtime_survives_skill_pack_round_trip_in_both_copies() {
+    assert_partial_skill_round_trip("dist/runtime.js", b"export const loaded = true;\n");
+}
+
+fn assert_partial_skill_round_trip(asset: &str, bytes: &[u8]) {
+    let home = IsolatedHomeGuard::new("fyagent-pack-partial-skill-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut skill = pack_skill("with-assets");
+    skill.metadata.apps.claude = true;
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    let app_dir = SkillService::get_app_skills_dir(&AppType::Claude)
+        .unwrap()
+        .join(&skill.metadata.directory);
+    assert!(ssot.starts_with(home.path()) && app_dir.starts_with(home.path()));
+    let installed = saved_skill_tree_with_asset(&state, &ssot, &skill, asset, bytes);
+    fs::create_dir_all(app_dir.join(asset).parent().unwrap()).unwrap();
+    for file in ["SKILL.md", asset] {
+        fs::copy(installed.join(file), app_dir.join(file)).unwrap();
+    }
+    let before = skill_tree(&installed);
+    let rows = json!(state.db.get_all_installed_skills().unwrap());
+
+    let pack_path = home.path().join("with-assets.fyagent-pack");
+    export_workspace_pack(
+        &state,
+        WorkspacePackExportRequest {
+            target_path: pack_path.to_str().unwrap().into(),
+            options: WorkspacePackExportOptions {
+                include_models: false,
+                include_custom_templates: false,
+                include_mcp: false,
+                include_prompts: false,
+                include_skills: true,
+                include_sessions: false,
+                include_api_keys: false,
+                session_mode: SessionProjectionMode::default(),
+                session_max_age_days: None,
+                session_max_count: None,
+            },
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    let decoded = decode_pack_container(&fs::read(&pack_path).unwrap()).unwrap();
+    let projected = &decoded.payload.skills[0];
+    assert_eq!(projected.omitted_large_files, 1);
+    assert!(!projected.completeness_verified);
+    assert_eq!(projected.files.len(), 1);
+    assert_eq!(projected.files[0].relative_path, "SKILL.md");
+
+    let outcome = import_skills_from_path(&state, &pack_path);
+    assert_eq!(outcome.skills_imported, 0);
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Original with-assets")
+                && warning.contains("导入冲突")
+                && warning.contains("省略了 1 个文件")),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(skill_tree(&installed), before);
+    assert_eq!(skill_tree(&app_dir), before);
+    assert_eq!(json!(state.db.get_all_installed_skills().unwrap()), rows);
+}
+
+#[test]
+#[serial_test::serial]
+fn legacy_v1_skill_entry_preserves_existing_install_and_allows_fresh_install() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-legacy-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    let mut skill = pack_skill("legacy");
+    skill.metadata.apps.claude = true;
+    let installed =
+        saved_skill_tree_with_asset(&state, &ssot, &skill, "dist/helper.js", b"required runtime");
+    let live = SkillService::get_app_skills_dir(&AppType::Claude)
+        .unwrap()
+        .join("legacy");
+    assert!(installed.starts_with(home.path()) && live.starts_with(home.path()));
+    fs::create_dir_all(live.join("dist")).unwrap();
+    for file in ["SKILL.md", "dist/helper.js"] {
+        fs::copy(installed.join(file), live.join(file)).unwrap();
+    }
+    let before = skill_tree(&installed);
+    let row = json!(state.db.get_installed_skill("local:legacy").unwrap());
+    let mut entries = json!([skill, pack_skill("fresh")]);
+    for entry in entries.as_array_mut().unwrap() {
+        entry
+            .as_object_mut()
+            .unwrap()
+            .remove("completenessVerified")
+            .unwrap();
+    }
+    let outcome = import_skill_entries(&state, entries);
+    assert_eq!(outcome.skills_imported, 1, "{:?}", outcome.warnings);
+    assert!(outcome
+        .warnings
+        .iter()
+        .any(|w| w.contains("未确认 Skill 文件完整性")));
+    assert_eq!(skill_tree(&installed), before);
+    assert_eq!(skill_tree(&live), before);
+    assert_eq!(
+        json!(state.db.get_installed_skill("local:legacy").unwrap()),
+        row
+    );
+    assert!(ssot.join("fresh/SKILL.md").is_file());
+    assert!(state
+        .db
+        .get_installed_skill("local:fresh")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+#[serial_test::serial]
+fn skill_import_without_manifest_preserves_existing_install_and_rejects_new_install() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-missing-manifest-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    assert!(ssot.starts_with(home.path()));
+    let mut existing = pack_skill("existing");
+    let mut fresh = pack_skill("fresh");
+    let installed = saved_skill_tree(&state, &ssot, &existing);
+    for entry in [&mut existing, &mut fresh] {
+        entry.files[0].relative_path = "README.md".into();
+    }
+    let before = skill_tree(&installed);
+    let rows = json!(state.db.get_all_installed_skills().unwrap());
+    let outcome = import_pack_skills(&state, vec![existing, fresh]);
+    assert_eq!(outcome.skills_imported, 0);
+    assert_eq!(
+        outcome
+            .warnings
+            .iter()
+            .filter(|w| w.contains("缺少 SKILL.md"))
+            .count(),
+        2
+    );
+    assert_eq!(skill_tree(&installed), before);
+    assert_eq!(json!(state.db.get_all_installed_skills().unwrap()), rows);
+    assert!(!ssot.join("fresh").exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn skill_import_removes_only_unchanged_newly_disabled_copies() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-disabled-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    let mut skill = pack_skill("changed-targets");
+    skill.metadata.apps.claude = true;
+    skill.metadata.apps.codex = true;
+    let installed = saved_skill_tree(&state, &ssot, &skill);
+    let [clean, edited] = [AppType::Claude, AppType::Codex].map(|app| {
+        let live = SkillService::get_app_skills_dir(&app)
+            .unwrap()
+            .join(&skill.metadata.directory);
+        assert!(live.starts_with(home.path()));
+        fs::create_dir_all(live.join("assets")).unwrap();
+        for file in ["SKILL.md", "assets/data.bin"] {
+            fs::copy(installed.join(file), live.join(file)).unwrap();
+        }
+        live
+    });
+    fs::write(edited.join(".notes"), b"user edit").unwrap();
+    let before = skill_tree(&edited);
+    skill.metadata.apps = SkillApps::default();
+    let outcome = import_pack_skills(&state, vec![skill]);
+    assert_eq!(outcome.skills_imported, 1, "{:?}", outcome.warnings);
+    assert!(!clean.exists());
+    assert_eq!(skill_tree(&edited), before);
+    assert!(outcome
+        .warnings
+        .iter()
+        .any(|w| w.contains("codex") && w.contains("外部修改")));
+    let row = state
+        .db
+        .get_installed_skill("local:changed-targets")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.apps, SkillApps::default());
+    assert_eq!(
+        fs::read_to_string(installed.join("SKILL.md")).unwrap(),
+        "from migration pack"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn skill_import_failures_preserve_the_complete_tree_and_database() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-skill-rollback-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    assert!(ssot.starts_with(home.path()));
+    let mut write_failure = pack_skill("write-failure");
+    // The first write creates a regular file. The next write cannot create a
+    // child under it on any platform, even when the tests run as an admin.
+    write_failure.files.push(ProjectedSkillFile {
+        relative_path: "SKILL.md/child".into(),
+        content: "never written".into(),
+    });
+    let dao_failure = pack_skill("dao-failure");
+    saved_skill_tree(&state, &ssot, &write_failure);
+    saved_skill_tree(&state, &ssot, &dao_failure);
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_pack_skill BEFORE INSERT ON skills
+         WHEN NEW.directory = 'dao-failure'
+         BEGIN SELECT RAISE(ABORT, 'injected registration failure'); END;",
+        )
+        .unwrap();
+
+    let before = skill_tree(ssot.parent().unwrap());
+    let rows = json!(state.db.get_all_installed_skills().unwrap());
+    let outcome = import_pack_skills(&state, vec![write_failure, dao_failure]);
+    assert_eq!(outcome.skills_imported, 0);
+    for failure in [
+        "创建暂存目录失败：SKILL.md/child",
+        "injected registration failure",
+    ] {
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(failure)),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+    assert_eq!(skill_tree(ssot.parent().unwrap()), before);
+    assert_eq!(json!(state.db.get_all_installed_skills().unwrap()), rows);
+}
+
+#[test]
+#[serial_test::serial]
+fn skill_import_preserves_unowned_and_edited_trees_and_replaces_the_verified_one() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-skill-conflict-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    assert!(ssot.starts_with(home.path()));
+    let external = pack_skill("external");
+    let edited = pack_skill("edited");
+    let hidden = pack_skill("hidden");
+    let mut clean = pack_skill("clean");
+    let external_path = ssot.join("external");
+    fs::create_dir_all(external_path.join("empty")).unwrap();
+    fs::write(external_path.join("SKILL.md"), b"handmade\r\n").unwrap();
+    let edited_path = saved_skill_tree(&state, &ssot, &edited);
+    fs::write(edited_path.join("SKILL.md"), b"unrecorded edit\n").unwrap();
+    let hidden_path = saved_skill_tree(&state, &ssot, &hidden);
+    fs::write(hidden_path.join(".private-notes"), [0, 1, 255]).unwrap();
+    let clean_path = saved_skill_tree(&state, &ssot, &clean);
+    clean.metadata.apps.claude = true;
+    let projection = SkillService::get_app_skills_dir(&AppType::Claude)
+        .unwrap()
+        .join("clean");
+    assert!(projection.starts_with(home.path()));
+    fs::create_dir_all(&projection).unwrap();
+    fs::write(projection.join("SKILL.md"), "third-party instructions").unwrap();
+    let targets = [external_path, edited_path, hidden_path, projection];
+    let before = targets.each_ref().map(|path| skill_tree(path));
+    let rows = state.db.get_all_installed_skills().unwrap();
+
+    let outcome = import_pack_skills(&state, vec![external, edited, hidden, clean]);
+    assert_eq!(outcome.skills_imported, 1, "{:?}", outcome.warnings);
+    assert!(
+        outcome.warnings.iter().any(|warning| warning
+            .contains("同步 Skill「Imported clean」到 claude 失败")
+            && warning.contains("已保留原目录")),
+        "{:?}",
+        outcome.warnings
+    );
+    for (path, expected) in targets.iter().zip(before) {
+        assert_eq!(skill_tree(path), expected, "{}", path.display());
+    }
+    for name in ["external", "edited", "hidden"] {
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(name)),
+            "{:?}",
+            outcome.warnings
+        );
+        let id = format!("local:{name}");
+        assert_eq!(
+            json!(state.db.get_installed_skill(&id).unwrap()),
+            json!(rows.get(&id))
+        );
+    }
+    assert_eq!(
+        skill_tree(&clean_path),
+        BTreeMap::from([(
+            PathBuf::from("SKILL.md"),
+            Some(b"from migration pack".to_vec())
+        )])
+    );
+    let stored = state
+        .db
+        .get_installed_skill("local:clean")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.name, "Imported clean");
+    assert_eq!(
+        stored.content_hash,
+        Some(SkillService::compute_dir_hash(&clean_path).unwrap())
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn e2e_seven_app_prompts_and_hermes_soul_round_trip_with_second_machine_conflict_backup() {
+    let pack_dir = tempfile::tempdir().expect("pack dir");
+    let pack_path = pack_dir.path().join("seven-app-prompts.fyagent-pack");
+
+    // ── Machine A: author prompts across all 7 apps (mix of DB-managed + live-file-only) ──
+    {
+        let home_a = IsolatedHomeGuard::new("fyagent-e2e-7prompts-a-");
+        let state_a = AppState::new(Arc::new(Database::memory().expect("machine A db")));
+
+        // DB-managed prompts for Claude, Codex, Gemini, OpenCode, GrokBuild
+        for (app, id, body) in [
+            (AppType::Claude, "rule-claude", "# Claude A\nBe concise.\n"),
+            (
+                AppType::Codex,
+                "rule-codex",
+                "# Codex A\nTest everything.\n",
+            ),
+            (
+                AppType::Gemini,
+                "rule-gemini",
+                "# Gemini A\nDesign clearly.\n",
+            ),
+            (
+                AppType::OpenCode,
+                "rule-opencode",
+                "# OpenCode A\nKeep diffs small.\n",
+            ),
+            (
+                AppType::GrokBuild,
+                "rule-grok",
+                "# GrokBuild A\nFast iteration.\n",
+            ),
+        ] {
+            PromptService::upsert_prompt(
+                &state_a,
+                app.clone(),
+                id,
+                Prompt {
+                    id: id.to_string(),
+                    name: format!("{} 规则", app.as_str()),
+                    content: body.to_string(),
+                    description: None,
+                    enabled: true,
+                    created_at: Some(1_700_000_000),
+                    updated_at: Some(1_700_000_000),
+                },
+            )
+            .expect("upsert machine A prompt");
+        }
+
+        // Live-file-only personas (never saved into DB before export): OpenClaw + Hermes SOUL.md
+        let openclaw_live = crate::prompt_files::prompt_file_path(&AppType::OpenClaw)
+            .expect("openclaw prompt path");
+        fs::create_dir_all(openclaw_live.parent().unwrap()).unwrap();
+        fs::write(&openclaw_live, "# OpenClaw A\nAutonomous worker rules.\n").unwrap();
+
+        let hermes_soul =
+            crate::prompt_files::prompt_file_path(&AppType::Hermes).expect("hermes SOUL.md path");
+        assert_eq!(
+            hermes_soul.file_name().and_then(|n| n.to_str()),
+            Some("SOUL.md")
+        );
+        fs::create_dir_all(hermes_soul.parent().unwrap()).unwrap();
+        fs::write(
+            &hermes_soul,
+            "# Hermes SOUL A\nYou are my portable digital persona.\n",
+        )
+        .unwrap();
+
+        let export_out = export_workspace_pack(
+            &state_a,
+            WorkspacePackExportRequest {
+                target_path: pack_path.to_string_lossy().to_string(),
+                options: WorkspacePackExportOptions {
+                    include_models: false,
+                    include_api_keys: false,
+                    include_custom_templates: false,
+                    include_mcp: false,
+                    include_prompts: true,
+                    include_skills: false,
+                    include_sessions: false,
+                    session_mode: SessionProjectionMode::FullDialogue,
+                    session_max_age_days: None,
+                    session_max_count: None,
+                },
+                passphrase: None,
+            },
+        )
+        .expect("export 7-app prompts pack");
+        assert_eq!(export_out.counts.prompts, 7);
+        assert!(export_out.compressed_bytes <= HARD_LIMIT_BYTES);
+
+        let inspected = inspect_workspace_pack(WorkspacePackInspectRequest {
+            path: pack_path.to_string_lossy().to_string(),
+            passphrase: None,
+        })
+        .expect("inspect 7-app prompts pack");
+        assert_eq!(inspected.manifest.counts.prompts, 7);
+        drop(home_a);
+    }
+
+    // ── Machine B: pre-existing custom Hermes SOUL.md conflict + full 7-app reread ──
+    {
+        let _home_b = IsolatedHomeGuard::new("fyagent-e2e-7prompts-b-");
+        let state_b = AppState::new(Arc::new(Database::memory().expect("machine B db")));
+
+        // Simulate existing custom SOUL.md on Machine B before import.
+        let hermes_soul_b =
+            crate::prompt_files::prompt_file_path(&AppType::Hermes).expect("hermes SOUL.md path");
+        fs::create_dir_all(hermes_soul_b.parent().unwrap()).unwrap();
+        fs::write(
+            &hermes_soul_b,
+            "# Machine B Local SOUL\nKeep this backup safe!\n",
+        )
+        .unwrap();
+
+        let outcome = apply_workspace_pack_import(
+            &state_b,
+            WorkspacePackImportRequest {
+                path: pack_path.to_string_lossy().to_string(),
+                passphrase: None,
+                import_models: false,
+                import_custom_templates: false,
+                import_mcp: false,
+                import_prompts: true,
+                import_skills: false,
+                import_sessions: false,
+            },
+        )
+        .expect("import 7-app prompts pack into Machine B");
+        assert_eq!(outcome.prompts_imported, 7);
+
+        // Verify exact live-file reread across all 7 apps
+        let expected_live = [
+            (AppType::Claude, "# Claude A\nBe concise.\n"),
+            (AppType::Codex, "# Codex A\nTest everything.\n"),
+            (AppType::Gemini, "# Gemini A\nDesign clearly.\n"),
+            (AppType::OpenCode, "# OpenCode A\nKeep diffs small.\n"),
+            (AppType::GrokBuild, "# GrokBuild A\nFast iteration.\n"),
+            (
+                AppType::OpenClaw,
+                "# OpenClaw A\nAutonomous worker rules.\n",
+            ),
+            (
+                AppType::Hermes,
+                "# Hermes SOUL A\nYou are my portable digital persona.\n",
+            ),
+        ];
+        for (app, expected_body) in expected_live {
+            let live_path = crate::prompt_files::prompt_file_path(&app).expect("live prompt path");
+            let actual = fs::read_to_string(&live_path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", live_path.display()));
+            assert_eq!(actual, expected_body, "mismatch for {}", app.as_str());
+        }
+
+        // Verify Machine B's pre-existing Hermes SOUL.md was preserved as a disabled backup entry in DB!
+        let hermes_prompts_b =
+            PromptService::get_prompts(&state_b, AppType::Hermes).expect("hermes prompts on B");
+        assert!(
+            hermes_prompts_b
+                .values()
+                .any(|p| { !p.enabled && p.content.contains("Machine B Local SOUL") }),
+            "pre-existing Machine B Hermes SOUL.md must be preserved in DB backup, got: {:?}",
+            hermes_prompts_b.keys().collect::<Vec<_>>()
+        );
     }
 }

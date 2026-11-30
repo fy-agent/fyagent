@@ -159,8 +159,12 @@ filesystem/database result into success.
 
 - `SkillService::toggle_target` preflights the requested real target and any
   required adoption destination before adoption/DB writes, then adopts a safely
-  observed Skill when needed, changes the in-memory flag, performs the target copy/link or removal,
+  observed Skill when enabling it, changes the in-memory flag, performs the target copy/link or removal,
   and only then updates the SQLite flags.
+- Disabling an observed-only Skill preserves the external directory. Disabling
+  an installed Skill or cleaning its disabled projection compares a real
+  target directory with the complete SSOT tree, including hidden files and
+  empty directories. A differing copy stays on disk and produces a warning.
 - Therefore a live-target failure leaves the database flag unchanged. A rarer
   database failure after a successful live-target effect can leave filesystem
   and SQLite state divergent. The command returns an error; callers must
@@ -212,6 +216,16 @@ filesystem/database result into success.
   persists the record, and synchronizes the requested target. If persistence
   or target synchronization fails, the restore path performs the cleanup
   encoded in `SkillService` and returns an error.
+- Workspace-pack import stages and verifies each Skill under the selected
+  SSOT root. Replacing an existing directory requires the same installed ID
+  and directory, a matching local content baseline, and a pack with zero
+  omitted files. A partial pack may install into a new directory. For an
+  existing directory, report a conflict and preserve its files, target
+  copies, and database row. Legacy discovery hashes
+  omit hidden entries and empty directories, so either blocks replacement.
+  Keep the renamed original until publication and SQLite registration succeed.
+  Return per-Skill warnings for conflicts and preserve the backup if restoring
+  the original fails. Project only the imported Skill to its enabled targets.
 - Storage migration returns migrated/skipped counts plus individual errors.
   Partial migration is explicit; an empty `errors` array is the only evidence
   that no item failed.

@@ -247,6 +247,10 @@ export function AgentModelsSection({
       break;
   }
 
+  const probeRevision =
+    entry.agentId === "omp"
+      ? `${ompConfig.data?.modelsRevision}:${ompConfig.data?.configRevision}:${ompConfig.dataUpdatedAt}`
+      : `${providerQuery?.dataUpdatedAt ?? 0}:${workBuddyModels.dataUpdatedAt}:${openCodeModels.dataUpdatedAt}`;
   const normalizedSearch = search.trim().toLocaleLowerCase();
   const filtered = observations.filter((item) =>
     `${item.label} ${item.detail} ${item.id}`
@@ -317,6 +321,7 @@ export function AgentModelsSection({
                   target={item.probe.target}
                   providerId={item.probe.providerId}
                   modelId={item.probe.modelId}
+                  configRevision={`${probeRevision}:${item.detail}`}
                 />
               ) : null}
             </div>

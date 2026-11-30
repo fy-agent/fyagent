@@ -8,13 +8,83 @@ import {
 } from "../../../features/skills";
 import {
   MCP_IMPORT_SOURCES,
+  REMOTE_MCP_PROBE_CATEGORIES,
   type McpImportReport,
   type McpImportSourceId,
   type McpServersMap,
+  type RemoteMcpProbeCategory,
+  type RemoteMcpProbeResult,
 } from "../../../features/mcp";
 
 function isMcpImportSource(value: unknown): value is McpImportSourceId {
   return MCP_IMPORT_SOURCES.some((source) => source.id === value);
+}
+
+function isRemoteMcpProbeCategory(
+  value: unknown,
+): value is RemoteMcpProbeCategory {
+  return (
+    typeof value === "string" &&
+    (REMOTE_MCP_PROBE_CATEGORIES as readonly string[]).includes(value)
+  );
+}
+
+function parseRemoteMcpProbeResult(value: unknown): RemoteMcpProbeResult {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("远程 MCP 握手结果无效");
+  }
+  const record = value as Record<string, unknown>;
+  const expectedKeys = [
+    "category",
+    "ok",
+    "latencyMs",
+    "httpStatus",
+    "message",
+    "serverName",
+    "serverVersion",
+    "protocolVersion",
+    "verifiedAtMs",
+    "plaintextHttp",
+  ];
+  if (
+    Object.keys(record).length !== expectedKeys.length ||
+    !expectedKeys.every((key) =>
+      Object.prototype.hasOwnProperty.call(record, key),
+    ) ||
+    !isRemoteMcpProbeCategory(record.category) ||
+    typeof record.ok !== "boolean" ||
+    typeof record.message !== "string" ||
+    typeof record.plaintextHttp !== "boolean" ||
+    typeof record.verifiedAtMs !== "number" ||
+    !Number.isSafeInteger(record.verifiedAtMs) ||
+    record.verifiedAtMs < 0 ||
+    (record.latencyMs !== null &&
+      (typeof record.latencyMs !== "number" ||
+        !Number.isFinite(record.latencyMs) ||
+        record.latencyMs < 0)) ||
+    (record.httpStatus !== null &&
+      (typeof record.httpStatus !== "number" ||
+        !Number.isInteger(record.httpStatus))) ||
+    (record.serverName !== null && typeof record.serverName !== "string") ||
+    (record.serverVersion !== null &&
+      typeof record.serverVersion !== "string") ||
+    (record.protocolVersion !== null &&
+      typeof record.protocolVersion !== "string")
+  ) {
+    throw new Error("远程 MCP 握手结果格式无效");
+  }
+  return {
+    category: record.category,
+    ok: record.ok,
+    latencyMs: record.latencyMs,
+    httpStatus: record.httpStatus,
+    message: record.message,
+    serverName: record.serverName,
+    serverVersion: record.serverVersion,
+    protocolVersion: record.protocolVersion,
+    verifiedAtMs: record.verifiedAtMs,
+    plaintextHttp: record.plaintextHttp,
+  };
 }
 
 function validateImportSources(sources: McpImportSourceId[]): void {
@@ -177,6 +247,12 @@ export function createSimpleFeaturePorts(): Pick<
             ? await invoke<unknown>("import_mcp_from_apps")
             : await invoke<unknown>("import_mcp_from_apps", { sources });
         return parseMcpImportReport(result, sources);
+      },
+      probeRemote: async (id) => {
+        if (!id.trim()) throw new Error("无效的 MCP 服务器标识");
+        return parseRemoteMcpProbeResult(
+          await invoke<unknown>("probe_remote_mcp_server", { id }),
+        );
       },
     },
     settings: {

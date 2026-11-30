@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-mcp-remote-probe"
+description = "Allows an HTTP initialize handshake with a saved remote MCP server."
+commands.allow = ["probe_remote_mcp_server"]

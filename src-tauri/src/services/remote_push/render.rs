@@ -17,6 +17,7 @@ use crate::{
         provider::batch_setup::BatchSetupTargetId,
         provider_api::ApiProtocol,
         workspace_pack::{
+            mcp_secret_scan,
             projection::{
                 collect_mcp_projections, collect_model_projections, collect_prompt_projections,
                 collect_skill_projections, sanitize_relative_skill_path,
@@ -248,8 +249,8 @@ pub(crate) fn normalize_mcp_server_for_posix(
                     .collect();
                 next_obj.insert("args".to_string(), Value::Array(rest));
                 warnings.push(format!(
-                    "MCP「{}」已自动将 Windows cmd /c 包装转换为 POSIX 直接调用 `{}`。",
-                    server.id, real_cmd
+                    "MCP「{}」已自动将 Windows cmd /c 包装转换为 POSIX 直接调用。",
+                    server.id
                 ));
             }
         }
@@ -331,19 +332,35 @@ fn format_toml_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+struct RemoteMcpServer {
+    spec: McpServer,
+    contains_secret: bool,
+}
+
+impl RemoteMcpServer {
+    fn for_posix(raw: &McpServer, warnings: &mut Vec<String>) -> Option<Self> {
+        let contains_secret = mcp_secret_scan::scan(&raw.server).contains_secret();
+        let spec = normalize_mcp_server_for_posix(raw, warnings)?;
+        Some(Self {
+            spec,
+            contains_secret,
+        })
+    }
+}
+
 fn append_codex_mcp_toml(
     out: &mut String,
-    mcp_servers: &[McpServer],
+    mcp_servers: &[RemoteMcpServer],
     warnings: &mut Vec<String>,
 ) -> bool {
-    let mut used_keys: HashSet<String> = HashSet::new();
+    let mut tables = toml_edit::Table::new();
     let mut has_secrets = false;
 
     for server in mcp_servers {
-        if !server.apps.codex {
+        if !server.spec.apps.codex {
             continue;
         }
-        let Some(obj) = server.server.as_object() else {
+        let Some(obj) = server.spec.server.as_object() else {
             continue;
         };
 
@@ -361,88 +378,38 @@ fn append_codex_mcp_toml(
         if command.is_none() && url.is_none() {
             warnings.push(format!(
                 "Codex MCP「{}」缺少 command/url，已跳过远程渲染。",
-                server.id
+                server.spec.id
             ));
             continue;
         }
 
-        let base_key = sanitize_toml_ident(&server.id);
+        let Ok(table) = crate::mcp::codex_server_to_toml_table(&server.spec.server) else {
+            warnings.push(format!(
+                "Codex MCP「{}」无法转换为 TOML，已跳过远程渲染。",
+                server.spec.id
+            ));
+            continue;
+        };
+        has_secrets |= server.contains_secret
+            || table
+                .get("bearer_token_env_var")
+                .and_then(toml_edit::Item::as_str)
+                .is_some_and(|value| !value.trim().is_empty());
+        let base_key = sanitize_toml_ident(&server.spec.id);
         let mut mcp_key = base_key.clone();
         let mut suffix = 2usize;
-        while !used_keys.insert(mcp_key.clone()) {
+        while tables.contains_key(&mcp_key) {
             mcp_key = format!("{base_key}-{suffix}");
             suffix += 1;
         }
 
-        out.push_str(&format!("\n[mcp_servers.{mcp_key}]\n"));
-        // Enforce strict stdio vs HTTP transport mutual exclusion for Codex TOML.
-        if let Some(cmd) = command {
-            out.push_str(&format!("command = {}\n", format_toml_string(cmd)));
-            if let Some(args) = obj.get("args").and_then(Value::as_array) {
-                let rendered_args: Vec<String> = args
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(format_toml_string)
-                    .collect();
-                out.push_str(&format!("args = [{}]\n", rendered_args.join(", ")));
-            }
-            if let Some(cwd) = obj
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                out.push_str(&format!("cwd = {}\n", format_toml_string(cwd)));
-            }
-            if let Some(env_map) = obj.get("env").and_then(Value::as_object) {
-                if !env_map.is_empty() {
-                    has_secrets = true;
-                    out.push_str(&format!("\n[mcp_servers.{mcp_key}.env]\n"));
-                    for (k, v) in env_map {
-                        if let Some(vs) = v.as_str() {
-                            out.push_str(&format!(
-                                "{} = {}\n",
-                                format_toml_string(k),
-                                format_toml_string(vs)
-                            ));
-                        }
-                    }
-                }
-            }
-        } else if let Some(u) = url {
-            out.push_str(&format!("url = {}\n", format_toml_string(u)));
-            if let Some(env_var) = obj
-                .get("bearer_token_env_var")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                has_secrets = true;
-                out.push_str(&format!(
-                    "bearer_token_env_var = {}\n",
-                    format_toml_string(env_var)
-                ));
-            }
-            let headers_map = obj
-                .get("http_headers")
-                .or_else(|| obj.get("headers"))
-                .and_then(Value::as_object);
-            if let Some(headers) = headers_map {
-                if !headers.is_empty() {
-                    has_secrets = true;
-                    out.push_str(&format!("\n[mcp_servers.{mcp_key}.http_headers]\n"));
-                    for (k, v) in headers {
-                        if let Some(vs) = v.as_str() {
-                            out.push_str(&format!(
-                                "{} = {}\n",
-                                format_toml_string(k),
-                                format_toml_string(vs)
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        tables.insert(&mcp_key, toml_edit::Item::Table(table));
+    }
+    if !tables.is_empty() {
+        let mut doc = toml_edit::DocumentMut::new();
+        doc["mcp_servers"] = toml_edit::Item::Table(tables);
+        out.push('\n');
+        out.push_str(&doc.to_string());
     }
 
     has_secrets
@@ -454,7 +421,7 @@ fn render_codex_config_toml(
     base_url: &str,
     model_id: &str,
     protocol: Option<ApiProtocol>,
-    mcp_servers: &[McpServer],
+    mcp_servers: &[RemoteMcpServer],
     warnings: &mut Vec<String>,
 ) -> (String, bool) {
     let safe_id = sanitize_toml_ident(provider_id);
@@ -478,10 +445,10 @@ fn render_codex_config_toml(
 }
 
 fn render_codex_mcp_only_toml(
-    mcp_servers: &[McpServer],
+    mcp_servers: &[RemoteMcpServer],
     warnings: &mut Vec<String>,
 ) -> Option<(String, bool)> {
-    if !mcp_servers.iter().any(|s| s.apps.codex) {
+    if !mcp_servers.iter().any(|s| s.spec.apps.codex) {
         return None;
     }
     let mut out = String::from("# Generated by FyAgent remote MCP config push\n");
@@ -494,35 +461,35 @@ fn render_codex_mcp_only_toml(
     }
 }
 
+fn build_claude_mcp_map(mcp_servers: &[RemoteMcpServer]) -> (Map<String, Value>, bool) {
+    let mut mcp = Map::new();
+    let mut contains_secret = false;
+    for server in mcp_servers.iter().filter(|s| s.spec.apps.claude) {
+        contains_secret |= server.contains_secret;
+        mcp.insert(server.spec.id.clone(), server.spec.server.clone());
+    }
+    (mcp, contains_secret)
+}
+
 fn build_opencode_mcp_map(
-    mcp_servers: &[McpServer],
+    mcp_servers: &[RemoteMcpServer],
     warnings: &mut Vec<String>,
 ) -> (Map<String, Value>, bool) {
     let mut mcp_obj = Map::new();
     let mut has_secrets = false;
     for server in mcp_servers {
-        if !server.apps.opencode {
+        if !server.spec.apps.opencode {
             continue;
         }
-        match crate::mcp::convert_to_opencode_format(&server.server) {
+        match crate::mcp::convert_to_opencode_format(&server.spec.server) {
             Ok(converted) => {
-                if converted
-                    .get("environment")
-                    .and_then(Value::as_object)
-                    .is_some_and(|m| !m.is_empty())
-                    || converted
-                        .get("headers")
-                        .and_then(Value::as_object)
-                        .is_some_and(|m| !m.is_empty())
-                {
-                    has_secrets = true;
-                }
-                mcp_obj.insert(server.id.clone(), converted);
+                has_secrets |= server.contains_secret;
+                mcp_obj.insert(server.spec.id.clone(), converted);
             }
             Err(err) => {
                 warnings.push(format!(
                     "OpenCode MCP「{}」格式转换失败，已跳过：{err}",
-                    server.id
+                    server.spec.id
                 ));
             }
         }
@@ -533,7 +500,7 @@ fn build_opencode_mcp_map(
 fn render_opencode_json(
     model: &ProjectedModelConfig,
     api_key: &str,
-    mcp_servers: &[McpServer],
+    mcp_servers: &[RemoteMcpServer],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<u8>, String> {
     let mut models_obj = Map::new();
@@ -629,12 +596,12 @@ pub fn render_remote_push_bundle_with_mapping(
         selection.model_targets.clone()
     };
 
-    let mcp_servers: Vec<McpServer> = if selection.include_mcp {
+    let mcp_servers: Vec<RemoteMcpServer> = if selection.include_mcp {
         let (servers, w) = collect_mcp_projections(state);
         warnings.extend(w);
         servers
             .iter()
-            .filter_map(|server| normalize_mcp_server_for_posix(server, &mut warnings))
+            .filter_map(|server| RemoteMcpServer::for_posix(server, &mut warnings))
             .collect()
     } else {
         Vec::new()
@@ -694,7 +661,7 @@ pub fn render_remote_push_bundle_with_mapping(
                         &mcp_servers,
                         &mut warnings,
                     );
-                    let codex_mcp_count = mcp_servers.iter().filter(|s| s.apps.codex).count();
+                    let codex_mcp_count = mcp_servers.iter().filter(|s| s.spec.apps.codex).count();
                     codex_rendered = true;
                     files.push(RenderedRemoteFile {
                         remote_rel_path: format!("{}/config.toml", mapping.codex_dir),
@@ -731,7 +698,7 @@ pub fn render_remote_push_bundle_with_mapping(
                         &mcp_servers,
                         &mut warnings,
                     )?;
-                    let oc_mcp_count = mcp_servers.iter().filter(|s| s.apps.opencode).count();
+                    let oc_mcp_count = mcp_servers.iter().filter(|s| s.spec.apps.opencode).count();
                     opencode_rendered = true;
                     files.push(RenderedRemoteFile {
                         remote_rel_path: format!("{}/opencode.json", mapping.opencode_dir),
@@ -794,26 +761,7 @@ pub fn render_remote_push_bundle_with_mapping(
     // Standalone MCP rendering (supports MCP-only pushes when `include_models == false`
     // as well as Claude's separate `~/.claude/mcp.json` to preserve remote OAuth state).
     if selection.include_mcp {
-        let mut claude_mcp = Map::new();
-        let mut claude_mcp_has_secret = false;
-        for server in &mcp_servers {
-            if server.apps.claude {
-                if server
-                    .server
-                    .get("env")
-                    .and_then(Value::as_object)
-                    .is_some_and(|m| !m.is_empty())
-                    || server
-                        .server
-                        .get("headers")
-                        .and_then(Value::as_object)
-                        .is_some_and(|m| !m.is_empty())
-                {
-                    claude_mcp_has_secret = true;
-                }
-                claude_mcp.insert(server.id.clone(), server.server.clone());
-            }
-        }
+        let (claude_mcp, claude_mcp_has_secret) = build_claude_mcp_map(&mcp_servers);
         if !claude_mcp.is_empty() {
             let count = claude_mcp.len();
             let body = serde_json::to_vec_pretty(&json!({ "mcpServers": claude_mcp }))
@@ -837,7 +785,7 @@ pub fn render_remote_push_bundle_with_mapping(
             if let Some((toml_text, has_secrets)) =
                 render_codex_mcp_only_toml(&mcp_servers, &mut warnings)
             {
-                let count = mcp_servers.iter().filter(|s| s.apps.codex).count();
+                let count = mcp_servers.iter().filter(|s| s.spec.apps.codex).count();
                 files.push(RenderedRemoteFile {
                     remote_rel_path: format!("{}/config.toml", mapping.codex_dir),
                     category: RemoteFileCategory::McpConfig,
@@ -893,6 +841,9 @@ pub fn render_remote_push_bundle_with_mapping(
                 "codex" => (format!("{}/AGENTS.md", mapping.codex_dir), "Codex"),
                 "gemini" => (".gemini/GEMINI.md".to_string(), "Gemini"),
                 "opencode" => (format!("{}/AGENTS.md", mapping.opencode_dir), "OpenCode"),
+                "grokbuild" => (".grok/AGENTS.md".to_string(), "Grok Build"),
+                "openclaw" => (".openclaw/AGENTS.md".to_string(), "OpenClaw"),
+                "hermes" => (".hermes/SOUL.md".to_string(), "Hermes"),
                 _ => continue,
             };
             if files.iter().any(|f| f.remote_rel_path == rel_path) {
@@ -978,9 +929,171 @@ mod tests {
     use crate::app_config::McpApps;
 
     #[test]
+    #[serial_test::serial]
+    fn ssh_mcp_bundle_protects_files_with_credentials_in_the_original_server() {
+        // AppState initializes its OAuth store from the app config directory.
+        struct RestoreTestHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreTestHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(old) => std::env::set_var("FYAGENT_TEST_HOME", old),
+                    None => std::env::remove_var("FYAGENT_TEST_HOME"),
+                }
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _restore = RestoreTestHome(std::env::var_os("FYAGENT_TEST_HOME"));
+        std::env::set_var("FYAGENT_TEST_HOME", home.path());
+        let state = AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let selection = RemotePushSelection {
+            include_mcp: true,
+            include_models: false,
+            include_prompts: false,
+            include_skills: false,
+            model_targets: Vec::new(),
+        };
+        let cases = [
+            (
+                "plain",
+                json!({"command":"mcp", "args":["--verbose"]}),
+                false,
+            ),
+            (
+                "flag",
+                json!({"command":"mcp", "args":["--api-key", "fixture"]}),
+                true,
+            ),
+            (
+                "wrapped",
+                json!({"command":"cmd", "args":["/c", "sk-wrapper-fixture"]}),
+                true,
+            ),
+            (
+                "bearer_env_ref",
+                json!({"type":"http", "url":"https://example.test", "bearer_token_env_var":"API_TOKEN"}),
+                false,
+            ),
+            (
+                "query",
+                json!({"type":"http", "url":"https://example.test/mcp?token=fixture"}),
+                true,
+            ),
+            (
+                "signed_url",
+                json!({"type":"http", "url":"https://mcp.example.com/sse?sig=opaque_signed_canary_9911"}),
+                true,
+            ),
+            (
+                "nested_signed_url",
+                json!({"type":"http", "url":"https://relay.test/?next=https%253A%252F%252Fsvc.test%252Fmcp%253Fsig%253Dnested_signed_canary_458"}),
+                true,
+            ),
+            (
+                "url_path",
+                json!({"type":"http", "url":"https://example.test/mcp/%73k-proj-path-canary"}),
+                true,
+            ),
+            (
+                "url_query_value",
+                json!({"type":"http", "url":"https://example.test/?page=%67hp_query_canary"}),
+                true,
+            ),
+            (
+                "url_fragment",
+                json!({"type":"http", "url":"https://example.test/#%65yJfragment.canary"}),
+                true,
+            ),
+            (
+                "url_fragment_value",
+                json!({"type":"http", "url":"https://example.test/#route?p=Bearer+fragment-canary"}),
+                true,
+            ),
+            (
+                "malformed_url",
+                json!({"type":"http", "url":"https://bad host/mcp/%73k-proj-path-canary"}),
+                true,
+            ),
+            (
+                "env",
+                json!({"command":"mcp", "env":{"API_KEY":"fixture"}}),
+                true,
+            ),
+            (
+                "headers",
+                json!({"type":"http", "url":"https://example.test", "headers":{"Authorization":"Bearer fixture"}}),
+                true,
+            ),
+            (
+                "http_headers",
+                json!({"type":"http", "url":"https://example.test", "http_headers":{"Authorization":"Bearer fixture"}}),
+                true,
+            ),
+            (
+                "extra",
+                json!({"command":"mcp", "extension":{"client_secret":"fixture"}}),
+                true,
+            ),
+        ];
+        for (case, spec, expected) in cases {
+            state
+                .db
+                .save_mcp_server(&McpServer {
+                    id: "fixture".into(),
+                    name: "Fixture".into(),
+                    server: spec,
+                    apps: McpApps {
+                        claude: true,
+                        codex: true,
+                        opencode: true,
+                        ..Default::default()
+                    },
+                    description: None,
+                    homepage: None,
+                    docs: None,
+                    tags: Vec::new(),
+                })
+                .unwrap();
+            let bundle =
+                render_remote_push_bundle_with_mapping(&state, &selection, None, "backup").unwrap();
+            assert_eq!(bundle.files.len(), 3, "{case}");
+            for (path, expected_secret, expected_mode) in [
+                (".claude/mcp.json", expected, "600"),
+                (
+                    ".codex/config.toml",
+                    expected || case == "bearer_env_ref",
+                    if expected || case == "bearer_env_ref" {
+                        "600"
+                    } else {
+                        "644"
+                    },
+                ),
+                (
+                    ".config/opencode/opencode.json",
+                    expected,
+                    if expected { "600" } else { "644" },
+                ),
+            ] {
+                let file = bundle
+                    .files
+                    .iter()
+                    .find(|f| f.remote_rel_path == path)
+                    .unwrap();
+                assert_eq!(file.contains_secret, expected_secret, "{case} {path}");
+                assert_eq!(file.mode, expected_mode, "{case} {path}");
+            }
+            assert!(!bundle
+                .warnings
+                .iter()
+                .any(|w| w.contains("sk-wrapper-fixture")));
+        }
+    }
+
+    #[test]
     fn renders_valid_codex_toml_and_opencode_and_omp_configs() {
         let mut warnings = Vec::new();
-        let mcp = vec![
+        let mcp = [
             McpServer {
                 id: "my.mcp".to_string(),
                 name: "First".to_string(),
@@ -988,6 +1101,9 @@ mod tests {
                     "command": "npx",
                     "args": ["-y", "mcp-a"],
                     "cwd": "/tmp",
+                    "enabled_tools": [], "disabled_tools": [],
+                    "tools": {"my.tool": {"approval_mode": "prompt"}},
+                    "timeout": 99,
                     "env": { "API_TOKEN": "tok-123" }
                 }),
                 apps: McpApps {
@@ -1018,7 +1134,10 @@ mod tests {
                 docs: None,
                 tags: Vec::new(),
             },
-        ];
+        ]
+        .iter()
+        .filter_map(|s| RemoteMcpServer::for_posix(s, &mut warnings))
+        .collect::<Vec<_>>();
 
         let (toml_text, has_secrets) = render_codex_config_toml(
             "deepseek",
@@ -1040,7 +1159,17 @@ mod tests {
             .get("mcp_servers")
             .and_then(|v| v.as_table())
             .expect("mcp_servers table");
-        assert!(mcp_tables.contains_key("my-mcp"));
+        let local = crate::mcp::codex_server_to_toml_table(&mcp[0].spec.server).unwrap();
+        let local: toml::Table =
+            toml::from_str(&toml_edit::DocumentMut::from(local).to_string()).unwrap();
+        assert_eq!(mcp_tables["my-mcp"].as_table(), Some(&local));
+        assert_eq!(local["enabled_tools"].as_array().unwrap().len(), 0);
+        assert_eq!(local["disabled_tools"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            local["tools"]["my.tool"]["approval_mode"].as_str(),
+            Some("prompt")
+        );
+        assert!(!local.contains_key("timeout"));
         assert!(mcp_tables.contains_key("my-mcp-2"));
 
         let oc_model = ProjectedModelConfig {
@@ -1173,5 +1302,100 @@ mod tests {
         };
         assert!(normalize_mcp_server_for_posix(&local_exe, &mut warnings).is_none());
         assert!(warnings.iter().any(|w| w.contains("local-tool")));
+    }
+
+    #[test]
+    fn renders_all_seven_app_prompts_including_hermes_soul_openclaw_and_grokbuild() {
+        use crate::{app_config::AppType, database::Database, prompt::Prompt};
+        use std::sync::Arc;
+
+        let state = AppState::new(Arc::new(Database::memory().expect("memory db")));
+        let cases = [
+            (
+                AppType::Claude,
+                "p-claude",
+                ".claude/CLAUDE.md",
+                "# Claude persona\n",
+            ),
+            (
+                AppType::Codex,
+                "p-codex",
+                ".codex/AGENTS.md",
+                "# Codex persona\n",
+            ),
+            (
+                AppType::Gemini,
+                "p-gemini",
+                ".gemini/GEMINI.md",
+                "# Gemini persona\n",
+            ),
+            (
+                AppType::OpenCode,
+                "p-opencode",
+                ".config/opencode/AGENTS.md",
+                "# OpenCode persona\n",
+            ),
+            (
+                AppType::GrokBuild,
+                "p-grok",
+                ".grok/AGENTS.md",
+                "# Grok Build persona\n",
+            ),
+            (
+                AppType::OpenClaw,
+                "p-openclaw",
+                ".openclaw/AGENTS.md",
+                "# OpenClaw persona\n",
+            ),
+            (
+                AppType::Hermes,
+                "p-hermes",
+                ".hermes/SOUL.md",
+                "# Hermes SOUL persona\n",
+            ),
+        ];
+
+        for (app, id, _, body) in &cases {
+            state
+                .db
+                .save_prompt(
+                    app.as_str(),
+                    &Prompt {
+                        id: (*id).to_string(),
+                        name: format!("{} rule", app.as_str()),
+                        content: (*body).to_string(),
+                        description: None,
+                        enabled: true,
+                        created_at: Some(1_700_000_000),
+                        updated_at: Some(1_700_000_000),
+                    },
+                )
+                .expect("save prompt");
+        }
+
+        let selection = RemotePushSelection {
+            include_models: false,
+            include_mcp: false,
+            include_prompts: true,
+            include_skills: false,
+            model_targets: Vec::new(),
+        };
+        let bundle =
+            render_remote_push_bundle_with_mapping(&state, &selection, None, ".fyagent-backups")
+                .expect("render 7-app prompts bundle");
+
+        for (_, _, expected_rel, expected_body) in &cases {
+            let rendered = bundle
+                .files
+                .iter()
+                .find(|f| f.remote_rel_path == *expected_rel)
+                .unwrap_or_else(|| panic!("missing rendered prompt file: {expected_rel}"));
+            assert_eq!(rendered.category, RemoteFileCategory::GlobalPrompt);
+            assert_eq!(rendered.mode, "644");
+            assert_eq!(
+                std::str::from_utf8(rendered.content.as_slice()).unwrap(),
+                *expected_body
+            );
+        }
     }
 }

@@ -22,11 +22,16 @@ pub(super) fn toggle_target(
     let directory = if let Some(skill) = db.get_installed_skill(id)? {
         skill.directory
     } else {
-        SkillService::scan_unmanaged_unlocked(db)?
+        let observed = SkillService::scan_unmanaged_unlocked(db)?
             .into_iter()
             .find(|item| SkillService::observed_skill_id(&item.directory) == id)
             .ok_or_else(|| anyhow::anyhow!("Skill not found: {id}"))?
-            .directory
+            .directory;
+        if !enabled {
+            SkillService::require_writable_skill_resources(&observed)?;
+            anyhow::bail!("无法停用未受管的 Skill {id}，已保留原目录");
+        }
+        observed
     };
     SkillService::require_writable_skill_target(&directory, app)?;
     let mut skill = SkillService::adopt_observed_if_needed(db, id)?;
@@ -91,7 +96,11 @@ pub(super) fn sync_to_target_unlocked(db: &Arc<Database>, app: &SkillTargetId) -
 
             if let Some(skill) = indexed_skills.get(&dir_name.to_lowercase()) {
                 if !skill.apps.is_enabled_for_target(app) {
-                    SkillService::remove_path(&path)?;
+                    if entry.file_name() != std::ffi::OsStr::new(&skill.directory) {
+                        log::warn!("Skill {dir_name} 与受管目录名称仅大小写相近，保留 {path:?}");
+                    } else {
+                        SkillService::remove_from_target(&skill.directory, app)?;
+                    }
                 }
                 continue;
             }
@@ -121,4 +130,62 @@ pub(super) fn sync_to_app(db: &Arc<Database>, app: &AppType) -> Result<()> {
         return Ok(());
     };
     sync_to_target(db, &target)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    struct HomeGuard(Option<std::ffi::OsString>);
+    impl HomeGuard {
+        fn set(home: &Path) -> Self {
+            let guard = Self(std::env::var_os("FYAGENT_TEST_HOME"));
+            std::env::set_var("FYAGENT_TEST_HOME", home);
+            crate::settings::reload_settings().unwrap();
+            guard
+        }
+    }
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("FYAGENT_TEST_HOME", value),
+                None => std::env::remove_var("FYAGENT_TEST_HOME"),
+            }
+            crate::settings::reload_settings().unwrap();
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn disabling_unmanaged_skill_under_linked_parent_is_read_only() {
+        let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let _home = HomeGuard::set(temp.path());
+        let outside = temp.path().join("external");
+        let skill_dir = outside.join("linked-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Linked Skill\n---\nfixture body\n",
+        )
+        .unwrap();
+        let parent = SkillService::get_target_skills_dir(&SkillTargetId::Claude).unwrap();
+        assert!(parent.starts_with(temp.path()));
+        fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        let before = SkillService::scan_vendor_tree(&outside).unwrap();
+        let id = SkillService::observed_skill_id("linked-skill");
+        for target in [SkillTargetId::Claude, SkillTargetId::Codex] {
+            let error = SkillService::toggle_target(&db, &id, &target, false).unwrap_err();
+            assert!(
+                error.to_string().contains("SKILL_LINK_READ_ONLY"),
+                "{error:#}"
+            );
+        }
+        assert!(db.get_all_installed_skills().unwrap().is_empty());
+        assert!(!SkillService::get_ssot_dir().unwrap().exists());
+        assert_eq!(fs::read_link(&parent).unwrap(), outside);
+        assert_eq!(SkillService::scan_vendor_tree(&outside).unwrap(), before);
+    }
 }

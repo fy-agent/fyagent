@@ -646,6 +646,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
               <InlineModelProbeButton
                 target="workbuddy"
                 modelId={modelId}
+                configRevision={`${statusQuery.dataUpdatedAt}:${modelIdsQuery.dataUpdatedAt}`}
                 disabled={busy !== null || loading || readFailed}
               />
             )}

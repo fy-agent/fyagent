@@ -54,14 +54,30 @@
   margin-bottom: 0;
 }
 
+.fy-auth-overview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.fy-auth-overview-meta > span,
 .fy-auth-overview-strip > span {
   color: var(--fy-text-secondary);
   font-size: 12px;
 }
 
+.fy-auth-overview-meta > span[data-attention="true"],
 .fy-auth-overview-strip > span[data-attention="true"] {
   color: var(--fy-warning-text);
   font-weight: 650;
+}
+
+.fy-auth-source-value {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .fy-auth-results {

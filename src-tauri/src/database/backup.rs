@@ -2,13 +2,13 @@
 //!
 //! 提供 SQL 导出/导入和二进制快照备份功能。
 
-use super::{lock_conn, Database};
+use super::{lock_conn, open_existing_database, Database};
 use crate::config::get_app_config_dir;
 use crate::error::AppError;
 use chrono::{Local, Utc};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -327,8 +327,7 @@ impl Database {
             source: e,
         })?;
         let temp_path = temp_file.path().to_path_buf();
-        let temp_conn =
-            Connection::open(&temp_path).map_err(|e| AppError::Database(e.to_string()))?;
+        let temp_conn = open_existing_database(&temp_path, OpenFlags::default())?;
         // SQLite Backup copies the source database header into the destination.
         // Configure the empty staging database before creating any tables so a
         // SQL import cannot downgrade the main DB from incremental vacuum to NONE.
@@ -622,26 +621,30 @@ impl Database {
         fs::create_dir_all(&archive_dir).map_err(|e| AppError::io(&archive_dir, e))?;
 
         let base_id = format!("historical-fde-{}", Local::now().format("%Y%m%d_%H%M%S"));
-        let mut archive_id = base_id.clone();
-        let mut archive_path = archive_dir.join(format!("{archive_id}.db"));
-        let mut counter = 1;
-        while archive_path.exists() {
-            archive_id = format!("{base_id}_{counter}");
-            archive_path = archive_dir.join(format!("{archive_id}.db"));
-            counter += 1;
-        }
+        let mut counter = 0;
+        let archive_path = loop {
+            let name = if counter == 0 {
+                format!("{base_id}.db")
+            } else {
+                format!("{base_id}_{counter}.db")
+            };
+            let path = archive_dir.join(name);
+            match super::create_database_file(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => counter += 1,
+                Err(e) => return Err(AppError::io(&path, e)),
+            }
+        };
 
         let archived = (|| -> Result<(), AppError> {
             {
                 let conn = lock_conn!(self.conn);
-                let mut dest_conn = Connection::open(&archive_path)
-                    .map_err(|e| AppError::Database(e.to_string()))?;
+                let mut dest_conn = open_existing_database(&archive_path, OpenFlags::default())?;
                 let backup = Backup::new(&conn, &mut dest_conn)
                     .map_err(|e| AppError::Database(e.to_string()))?;
                 Self::complete_recovery_copy(&backup)?;
             }
-            let verify_conn =
-                Connection::open(&archive_path).map_err(|e| AppError::Database(e.to_string()))?;
+            let verify_conn = open_existing_database(&archive_path, OpenFlags::default())?;
             let verified = Self::retired_table_inventory(&verify_conn)?;
             if verified != inventory {
                 return Err(AppError::Database(
@@ -966,15 +969,22 @@ impl Database {
         // Build and validate the backup under a non-.db temporary name. Backup
         // discovery and retention only see the final path after the complete
         // SQLite image has been atomically published.
-        let mut temp_path = Builder::new()
+        let temp_file = Builder::new()
             .prefix(".fyagent-backup-")
             .suffix(".tmp")
             .tempfile_in(&backup_dir)
-            .map_err(|e| AppError::io(&backup_dir, e))?
-            .into_temp_path();
+            .map_err(|e| AppError::io(&backup_dir, e))?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp_file
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| AppError::io(temp_file.path(), e))?;
+        }
+        let mut temp_path = temp_file.into_temp_path();
         let temp_db_path: &Path = temp_path.as_ref();
-        let mut dest_conn =
-            Connection::open(temp_db_path).map_err(|e| AppError::Database(e.to_string()))?;
+        let mut dest_conn = open_existing_database(temp_db_path, OpenFlags::default())?;
         let backup = Backup::new(source_conn, &mut dest_conn)
             .map_err(|e| AppError::Database(e.to_string()))?;
         Self::complete_backup(&backup, "创建数据库安全备份")?;
@@ -1054,8 +1064,7 @@ impl Database {
     fn verify_binary_snapshot(path: &Path, expected_version: i32) -> Result<(), AppError> {
         #[cfg(test)]
         recovery_test_fault(RecoveryTestFault::SafetyVerification)?;
-        let verify = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|error| AppError::Database(error.to_string()))?;
+        let verify = open_existing_database(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let integrity: String = verify
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
             .map_err(|error| AppError::Database(error.to_string()))?;
@@ -1627,10 +1636,11 @@ impl Database {
             return Err(AppError::InvalidInput("Invalid backup file".into()));
         }
 
+        #[cfg(target_os = "macos")]
+        super::restrict_database_file(&backup_path)?;
+
         // Validate executable schema before creating a safety backup or touching the main DB.
-        let source_conn =
-            Connection::open_with_flags(&backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let source_conn = open_existing_database(&backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Self::reject_persistent_triggers(&source_conn)?;
         // Validate every new fallible migration before replacing the live database.
         // Keep the selected backup immutable as well.
@@ -1824,6 +1834,88 @@ mod tests {
     use crate::settings::{get_settings, update_settings, AppSettings};
     use rusqlite::Connection;
     use serial_test::serial;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial]
+    fn database_exports_and_binary_backups_are_owner_only() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = TestHomeGuard::new();
+        let db_path = crate::config::get_app_config_dir().join("fyagent.db");
+        // A directory alias is valid even though NOFOLLOW rejects a link at the leaf.
+        let app_dir = db_path.parent().unwrap();
+        let real_dir = home.path().join("database-location");
+        fs::rename(app_dir, &real_dir)?;
+        std::os::unix::fs::symlink(&real_dir, app_dir)?;
+        fs::remove_file(&db_path)?;
+        let db = Database::init()?;
+        let mode =
+            |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&db_path), 0o600);
+        db.set_setting("permission_fixture", "preserved")?;
+        drop(db);
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444))?;
+        let db = Database::init()?;
+        assert_eq!(mode(&db_path), 0o600);
+        assert_eq!(
+            db.get_setting("permission_fixture")?.as_deref(),
+            Some("preserved")
+        );
+
+        let export = home.path().join("export.sql");
+        fs::write(&export, "old export")?;
+        fs::set_permissions(&export, fs::Permissions::from_mode(0o644))?;
+        db.export_sql(&export)?;
+        assert_eq!(mode(&export), 0o600);
+        assert!(fs::read_to_string(&export)?.starts_with(FYAGENT_SQL_EXPORT_HEADER));
+
+        let backup = db.backup_database_file()?.expect("binary snapshot");
+        assert_eq!(mode(&backup), 0o600);
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o644))?;
+        db.restore_from_backup(backup.file_name().unwrap().to_str().unwrap())?;
+        assert_eq!(mode(&backup), 0o600);
+
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            conn.execute("CREATE TABLE fde_customers (id TEXT)", [])?;
+        }
+        db.archive_retired_customer_project_data_before_replace()?;
+        let dir = crate::config::get_app_config_dir()
+            .join(crate::database::retired_customer_projects::RETIRED_ARCHIVE_DIRNAME);
+        let archive = fs::read_dir(dir)?
+            .next()
+            .expect("historical archive")?
+            .path();
+        assert_eq!(mode(&archive), 0o600);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial]
+    fn database_open_rejects_symlink_without_changing_target(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let home = TestHomeGuard::new();
+        let db_path = crate::config::get_app_config_dir().join("fyagent.db");
+        let target = home.path().join("unrelated");
+        fs::write(&target, "unchanged")?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
+        fs::remove_file(&db_path)?;
+        symlink(&target, &db_path)?;
+
+        assert!(matches!(Database::init(), Err(AppError::InvalidInput(_))));
+        // A link swapped in after the permission check is also rejected by SQLite.
+        assert!(super::open_existing_database(&db_path, rusqlite::OpenFlags::default()).is_err());
+        assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o7777, 0o644);
+        assert_eq!(fs::read_to_string(&target)?, "unchanged");
+        Ok(())
+    }
 
     #[test]
     #[serial]

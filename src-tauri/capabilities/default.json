@@ -28,6 +28,7 @@
     "allow-session-migration",
     "allow-model-management-loop",
     "allow-workspace-transfer",
+    "allow-mcp-remote-probe",
     "allow-app-updater"
   ]
 }

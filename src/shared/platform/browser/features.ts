@@ -231,6 +231,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       delete: rejectNativeOnly,
       toggleApp: rejectNativeOnly,
       importFromApps: rejectNativeOnly,
+      probeRemote: rejectNativeOnly,
     },
     prompts: {
       getAll: rejectNativeOnly,

@@ -18,7 +18,7 @@ use super::utils::parse_timestamp_to_ms;
 /// 一个 part 在源存储里的位置，用来生成按需取全文的 [`ContentRef`]。
 #[derive(Debug, Clone)]
 pub(super) enum PartLocator {
-    /// SQLite 行：`table` 白名单内（`part` / `session_message`），`base` 是 part 在列 JSON 里的前缀
+    /// SQLite 行：`table` 白名单内（`part` / `session_message` / `session_part`），`base` 是 part 在列 JSON 里的前缀
     Sqlite {
         table: &'static str,
         id: String,
@@ -211,10 +211,21 @@ fn push_tool_blocks(blocks: &mut Vec<SessionBlock>, locator: &PartLocator, part:
     blocks.push(call);
 
     let status_raw = state.and_then(|s| s.get("status")).and_then(Value::as_str);
-    let error = state
-        .and_then(|s| s.get("error"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let is_part_row = matches!(
+        locator,
+        PartLocator::Sqlite {
+            table: "session_part",
+            ..
+        }
+    );
+    let error = state.and_then(|s| s.get("error"));
+    let (error, error_pointer) = match error {
+        Some(Value::Object(fields)) if is_part_row => (
+            fields.get("message").and_then(Value::as_str).unwrap_or(""),
+            "/state/error/message",
+        ),
+        _ => (error.and_then(Value::as_str).unwrap_or(""), "/state/error"),
+    };
     let status = match status_raw {
         Some("completed") => ToolStatus::Success,
         Some("error") if error.to_ascii_lowercase().contains("abort") => ToolStatus::Interrupted,
@@ -222,11 +233,23 @@ fn push_tool_blocks(blocks: &mut Vec<SessionBlock>, locator: &PartLocator, part:
         Some("running" | "pending") => ToolStatus::Pending,
         _ => ToolStatus::Unknown,
     };
+    let joined;
     let (text, pointer) = match state.and_then(|s| s.get("output")).and_then(Value::as_str) {
         Some(output) if status != ToolStatus::Error || error.is_empty() => {
             (output, "/state/output")
         }
-        _ if !error.is_empty() => (error, "/state/error"),
+        _ if !error.is_empty() => (error, error_pointer),
+        _ if is_part_row => {
+            joined = state
+                .and_then(|s| s.get("content"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (joined.as_str(), "/state/content")
+        }
         _ => ("", "/state/output"),
     };
     let mut result = tool_result_block(call_id, status, text, || locator.content_ref(pointer));

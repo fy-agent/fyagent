@@ -160,6 +160,7 @@ export function requestModeLabel(
   mode: ManagedAuthRequestMode,
   providerLabel: string | null,
 ): string {
+  if (mode === "unknown") return "暂时无法确认";
   if (providerLabel) return providerLabel;
   switch (mode) {
     case "official_subscription":
@@ -170,8 +171,6 @@ export function requestModeLabel(
       return "Provider 连接";
     case "none":
       return "未配置";
-    case "unknown":
-      return "暂时无法确认";
   }
 }
 
@@ -183,6 +182,49 @@ export function formatAuthenticatedAt(value: string | null): string {
     dateStyle: "medium",
     timeStyle: "short",
   }).format(date);
+}
+
+export function parseVerifiedTimestampMs(
+  value: string | number | null | undefined,
+): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+export function formatVerifiedAt(
+  value: string | number | null | undefined,
+): string {
+  const timestampMs = parseVerifiedTimestampMs(value);
+  if (timestampMs === null) {
+    return "尚未核验";
+  }
+  const date = new Date(timestampMs);
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  return new Intl.DateTimeFormat(
+    "zh-CN",
+    sameDay
+      ? {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false,
+        }
+      : {
+          dateStyle: "short",
+          timeStyle: "medium",
+          hour12: false,
+        },
+  ).format(date);
 }
 
 const quotaWindowLabels: Record<

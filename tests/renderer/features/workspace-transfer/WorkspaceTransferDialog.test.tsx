@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { FeatureProvider } from "@/shared/features/provider";
+import type { RemotePushPreviewResult } from "@/shared/features/workspace-transfer";
 import { WorkspaceTransferDialog } from "@/shared/features/workspace-transfer-ui/WorkspaceTransferDialog";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 
@@ -287,6 +288,118 @@ describe("WorkspaceTransferDialog", () => {
       ),
     );
     expect(await screen.findByText(/推送已完成/)).toBeVisible();
+  });
+
+  describe.each(["ssh", "wsl"] as const)("%s preview", (transport) => {
+    it.each(["target", "mapping", "selection"])(
+      "requires a fresh preview after editing the %s during a pending preview",
+      async (edit) => {
+        const user = userEvent.setup();
+        const ports = createBrowserFeaturePorts();
+        const ssh = transport === "ssh";
+        ports.workspaceTransfer.listWslDistros = vi.fn(async () => ({
+          supported: true,
+          available: true,
+          distros: [],
+        }));
+        const result: RemotePushPreviewResult = {
+          destination: "current",
+          reachable: true,
+          files: [
+            {
+              remotePath: "~/.codex/config.toml",
+              category: "model_config",
+              bytes: 1,
+              mode: "644",
+              containsSecret: false,
+              action: "create",
+            },
+          ],
+          totalBytes: 1,
+          warnings: [],
+        };
+        let finishOld!: (result: RemotePushPreviewResult) => void;
+        const oldPreview = new Promise<RemotePushPreviewResult>((resolve) => {
+          finishOld = resolve;
+        });
+        let finishNew!: (result: RemotePushPreviewResult) => void;
+        const newPreview = new Promise<RemotePushPreviewResult>((resolve) => {
+          finishNew = resolve;
+        });
+        const port = ports.workspaceTransfer;
+        const preview = vi
+          .spyOn(port, ssh ? "previewSshPush" : "previewWslSync")
+          .mockReturnValueOnce(oldPreview)
+          .mockReturnValueOnce(newPreview);
+        const apply = vi
+          .spyOn(port, ssh ? "applySshPush" : "applyWslSync")
+          .mockResolvedValue({
+            ok: true,
+            backupDir: "~",
+            outcomes: [],
+            warnings: [],
+          });
+        renderDialog(ports);
+        await user.click(
+          screen.getByRole("tab", {
+            name: ssh ? "推送到 SSH 远端" : "同步到 WSL",
+          }),
+        );
+        const panel = within(screen.getByRole("tabpanel"));
+        const target = ssh
+          ? panel.getByPlaceholderText("例如 dev-box 或 10.0.0.12")
+          : panel.getByRole("textbox", { name: "发行版名称" });
+        const previewName = ssh ? "预览远端推送清单" : "预览 WSL 同步清单";
+        const applyName = ssh ? "确认推送配置文件" : "确认同步到 WSL";
+        await user.type(target, "host-a");
+        await user.click(screen.getByRole("button", { name: previewName }));
+
+        if (edit === "target") {
+          await user.clear(target);
+          await user.type(target, "host-b");
+        } else if (edit === "mapping") {
+          await user.click(panel.getByText(/自定义目录映射/));
+          await user.type(
+            panel.getByRole("textbox", { name: "目标根目录" }),
+            "~/new",
+          );
+        } else {
+          await user.click(
+            panel.getByRole("checkbox", { name: /Skills 纯文本目录/ }),
+          );
+        }
+
+        if (edit === "mapping") {
+          await user.click(screen.getByRole("button", { name: previewName }));
+        }
+        await act(async () => finishOld({ ...result, destination: "stale" }));
+        expect(screen.queryByText(/目标 stale/)).toBeNull();
+        expect(screen.queryByRole("button", { name: applyName })).toBeNull();
+        expect(apply).not.toHaveBeenCalled();
+        if (edit === "mapping") {
+          expect(
+            screen.getByRole("button", { name: "正在探测…" }),
+          ).toBeDisabled();
+        } else {
+          await user.click(screen.getByRole("button", { name: previewName }));
+        }
+        await act(async () => finishNew(result));
+        await user.click(
+          await screen.findByRole("button", { name: applyName }),
+        );
+        expect(preview).toHaveBeenCalledTimes(2);
+        const submitted = apply.mock.calls[0]?.[0];
+        const expectedHost = edit === "target" ? "host-b" : "host-a";
+        expect(submitted).toBe(preview.mock.calls[1]?.[0]);
+        expect(submitted).toMatchObject({
+          ...(ssh
+            ? { target: { host: expectedHost } }
+            : { distro: expectedHost }),
+          ...(edit === "mapping" ? { pathMapping: { homeRoot: "~/new" } } : {}),
+          selection: { includeSkills: edit !== "selection" },
+        });
+      },
+    );
   });
 
   it("rejects invalid SSH ports instead of silently falling back and renders outcome warnings", async () => {

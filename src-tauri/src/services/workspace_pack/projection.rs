@@ -4,12 +4,14 @@
 //! text-only projections (zero raw database dumps, zero tool-output blobs,
 //! zero OAuth session tokens).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
 
+use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
+use super::mcp_secret_scan;
 use super::schema::{
     sha256_hex, McpSecretEntry, ProjectedDialogueTurn, ProjectedModelConfig, ProjectedPromptEntry,
     ProjectedSessionEntry, ProjectedSessionKind, ProjectedSkillEntry, ProjectedSkillFile,
@@ -17,7 +19,6 @@ use super::schema::{
 };
 use crate::{
     app_config::{AppType, McpServer},
-    prompt::Prompt,
     services::{
         mcp::McpService,
         prompt::PromptService,
@@ -187,58 +188,84 @@ pub fn collect_mcp_projections(state: &AppState) -> (Vec<McpServer>, Vec<String>
     }
 }
 
-/// Strips sensitive `env`, `headers`, and `http_headers` maps out of plaintext
-/// `McpServer` projections so MCP credentials are NEVER stored unencrypted in
-/// `.fyagent-pack`. When `include_secrets` is true, extracted maps are returned
-/// for AES-256-GCM encryption inside `WorkspacePackSecrets`.
+pub(super) const MCP_REDACTION_MARKER: &str = "••••••";
+
+/// Move whole fields so encryption preserves argument order, repeated flags and
+/// the exact URL spelling, including duplicate parameters and escaping.
+fn split_mcp_server(server: &mut McpServer) -> Result<Option<McpSecretEntry>, &'static str> {
+    let scan = mcp_secret_scan::scan(&server.server);
+    if let Some(reason) = scan.unsplittable {
+        return Err(reason);
+    }
+
+    let obj = server.server.as_object_mut().ok_or("MCP 配置不是对象")?;
+    let args = if scan.args {
+        let raw = obj.insert("args".into(), serde_json::json!([MCP_REDACTION_MARKER]));
+        Some(serde_json::from_value(raw.ok_or("缺少 args")?).map_err(|_| "args 不是字符串数组")?)
+    } else {
+        None
+    };
+    let url = if scan.url {
+        match obj.insert("url".into(), Value::String(MCP_REDACTION_MARKER.into())) {
+            Some(Value::String(original)) => Some(original),
+            _ => return Err("url 不是字符串"),
+        }
+    } else {
+        None
+    };
+    let mut take_map = |key| match obj.remove(key) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let entry = McpSecretEntry {
+        server_id: server.id.clone(),
+        env: take_map("env"),
+        headers: take_map("headers"),
+        http_headers: take_map("http_headers"),
+        args,
+        url,
+    };
+    Ok(scan.contains_secret().then_some(entry))
+}
+
 pub fn split_mcp_secrets(
     servers: Vec<McpServer>,
     include_secrets: bool,
+    stripped_maps: &mut BTreeMap<String, Vec<String>>,
 ) -> (Vec<McpServer>, Vec<McpSecretEntry>, Vec<String>) {
     let mut sanitized = Vec::with_capacity(servers.len());
     let mut extracted = Vec::new();
+    let mut warnings = Vec::new();
     let mut redacted_count = 0usize;
 
     for mut server in servers {
-        let mut entry = McpSecretEntry {
-            server_id: server.id.clone(),
-            env: serde_json::Map::new(),
-            headers: serde_json::Map::new(),
-            http_headers: serde_json::Map::new(),
-        };
-        if let Some(obj) = server.server.as_object_mut() {
-            if let Some(serde_json::Value::Object(map)) = obj.remove("env") {
-                if !map.is_empty() {
-                    entry.env = map;
+        match split_mcp_server(&mut server) {
+            Ok(Some(entry)) => {
+                let fields: Vec<_> = entry.map_fields().map(str::to_owned).collect();
+                if !fields.is_empty() {
+                    stripped_maps.insert(server.id.clone(), fields);
+                }
+                if include_secrets {
+                    extracted.push(entry);
+                } else {
+                    redacted_count += 1;
                 }
             }
-            if let Some(serde_json::Value::Object(map)) = obj.remove("headers") {
-                if !map.is_empty() {
-                    entry.headers = map;
-                }
-            }
-            if let Some(serde_json::Value::Object(map)) = obj.remove("http_headers") {
-                if !map.is_empty() {
-                    entry.http_headers = map;
-                }
-            }
-        }
-        let has_sensitive =
-            !entry.env.is_empty() || !entry.headers.is_empty() || !entry.http_headers.is_empty();
-        if has_sensitive {
-            if include_secrets {
-                extracted.push(entry);
-            } else {
-                redacted_count += 1;
+            Ok(None) => {}
+            Err(reason) => {
+                warnings.push(format!(
+                    "已跳过 MCP「{}」（{}）：{reason}。",
+                    server.name, server.id
+                ));
+                continue;
             }
         }
         sanitized.push(server);
     }
 
-    let mut warnings = Vec::new();
     if redacted_count > 0 {
         warnings.push(format!(
-            "出于安全原因，已从非加密迁移包中自动剥离 {redacted_count} 个 MCP 的 env/headers 凭证字段（如需携带请勾选“包含 API Key”并设置加密口令）。"
+            "已从 {redacted_count} 个 MCP 配置中剥离凭据。若需迁移完整配置，请勾选“包含 API Key”并设置加密口令。"
         ));
     }
 
@@ -253,34 +280,20 @@ pub fn collect_prompt_projections(state: &AppState) -> (Vec<ProjectedPromptEntry
         AppType::Codex,
         AppType::Gemini,
         AppType::OpenCode,
+        AppType::GrokBuild,
+        AppType::OpenClaw,
+        AppType::Hermes,
     ];
 
     for app in apps {
-        match PromptService::get_prompts(state, app.clone()) {
-            Ok(map) if !map.is_empty() => {
+        match PromptService::get_prompts_for_projection_readonly(state, app.clone(), &mut warnings)
+        {
+            Ok(map) => {
                 for prompt in map.into_values() {
                     entries.push(ProjectedPromptEntry {
                         app: app.as_str().to_string(),
                         prompt,
                     });
-                }
-            }
-            Ok(_) => {
-                if let Ok(Some(content)) = PromptService::get_current_file_content(app.clone()) {
-                    if !content.trim().is_empty() {
-                        entries.push(ProjectedPromptEntry {
-                            app: app.as_str().to_string(),
-                            prompt: Prompt {
-                                id: format!("live-{}", app.as_str()),
-                                name: format!("{} 全局提示词", app.as_str()),
-                                content,
-                                description: Some("由当前生效文件自动投影".to_string()),
-                                enabled: true,
-                                created_at: None,
-                                updated_at: None,
-                            },
-                        });
-                    }
                 }
             }
             Err(err) => {
@@ -334,17 +347,22 @@ fn collect_skill_files_recursive(
     omitted_large: &mut usize,
 ) {
     let Ok(read_dir) = fs::read_dir(dir) else {
+        *omitted_large += 1;
         return;
     };
-    let mut entries: Vec<_> = read_dir.flatten().collect();
+    let mut entries: Vec<_> = read_dir
+        .filter_map(|entry| entry.inspect_err(|_| *omitted_large += 1).ok())
+        .collect();
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
         let Ok(file_type) = entry.file_type() else {
+            *omitted_large += 1;
             continue;
         };
         // Never follow symlinks when bundling portable skills.
         if file_type.is_symlink() {
+            *omitted_large += 1;
             continue;
         }
         let path = entry.path();
@@ -352,15 +370,18 @@ fn collect_skill_files_recursive(
         let name_str = name.to_string_lossy();
         if file_type.is_dir() {
             if IGNORED_SKILL_DIRS.contains(&name_str.as_ref()) {
+                *omitted_large += 1;
                 continue;
             }
             collect_skill_files_recursive(root, &path, remaining_budget, out, omitted_large);
             continue;
         }
         if !file_type.is_file() {
+            *omitted_large += 1;
             continue;
         }
         let Ok(meta) = entry.metadata() else {
+            *omitted_large += 1;
             continue;
         };
         let len = meta.len();
@@ -369,6 +390,7 @@ fn collect_skill_files_recursive(
             continue;
         }
         let Ok(bytes) = fs::read(&path) else {
+            *omitted_large += 1;
             continue;
         };
         // Skip binary files (NUL byte or invalid UTF-8).
@@ -381,9 +403,11 @@ fn collect_skill_files_recursive(
             continue;
         };
         let Ok(rel) = path.strip_prefix(root) else {
+            *omitted_large += 1;
             continue;
         };
         let Ok(clean_rel) = sanitize_relative_skill_path(&rel.to_string_lossy()) else {
+            *omitted_large += 1;
             continue;
         };
         *remaining_budget = remaining_budget.saturating_sub(content.len() as u64);
@@ -447,6 +471,7 @@ pub fn collect_skill_projections(state: &AppState) -> CollectedSkills {
             metadata: meta,
             files,
             omitted_large_files,
+            completeness_verified: omitted_large_files == 0,
         });
     }
 
@@ -457,7 +482,7 @@ pub fn collect_skill_projections(state: &AppState) -> CollectedSkills {
     }
     if total_omitted > 0 {
         warnings.push(format!(
-            "Skills 投影自动跳过了 {total_omitted} 个二进制或超大文件（单文件上限 256 KiB / 总上限 15 MiB）。"
+            "Skills 导出省略了 {total_omitted} 个文件或目录（单文件上限 256 KiB / 总上限 15 MiB）。"
         ));
     }
 

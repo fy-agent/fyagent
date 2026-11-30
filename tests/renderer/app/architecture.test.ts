@@ -461,7 +461,7 @@ describe("FyAgent single renderer architecture boundary", () => {
       },
       {
         relative: "pages/mcp/Discovery.tsx",
-        owners: ["FeatureSearch", "InstallTargetDialog"],
+        owners: ["FeatureSearch"],
         forbidden: [
           "function InstallTargetPicker",
           'className="fy-feature-check-grid"',

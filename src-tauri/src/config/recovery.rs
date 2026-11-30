@@ -31,6 +31,13 @@ thread_local! {
 /// under WRITER, including later internal writes. Never cross an await.
 pub(crate) struct FileRestoreScope(PhantomData<Rc<()>>);
 
+impl FileRestoreScope {
+    /// Last image confirmed by the writer, including an admitted missing file.
+    pub(crate) fn expected_hash(&self, path: &Path) -> Option<Option<String>> {
+        RESTORE_EXPECTED.with(|state| state.borrow().as_ref()?.get(path).cloned())
+    }
+}
+
 pub(crate) fn file_restore_scope(
     expected: Vec<(PathBuf, Option<String>)>,
 ) -> Result<FileRestoreScope, AppError> {
@@ -121,25 +128,69 @@ fn path_digest(path: &Path) -> String {
     format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
 }
 
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
 pub(super) fn validate_file_leaf(path: &Path) -> Result<(), AppError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
+            if !metadata.is_file() || is_link(&metadata) {
                 return Err(failure("config_file_not_regular"));
-            }
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::fs::MetadataExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return Err(failure("config_file_not_regular"));
-                }
             }
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(AppError::io(path, error)),
     }
+}
+
+/// Inspect the lexical path before opening it. For ordinary config paths the
+/// frozen user home is the trusted root. Overrides can be outside that home.
+pub(crate) fn validate_user_file_path(path: &Path) -> Result<(), AppError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(failure("config_file_path_invalid"));
+    }
+    #[cfg(target_os = "macos")]
+    let home_dir = super::get_home_dir();
+    #[cfg(target_os = "macos")]
+    let home = Some(home_dir.as_path());
+    #[cfg(target_os = "windows")]
+    let home = crate::windows_runtime::interactive_user_context().map(|ctx| ctx.user_profile());
+    let root = home.filter(|home| path.starts_with(home));
+    let parents: Vec<_> = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.is_absolute() && root.is_none_or(|home| dir.starts_with(home)))
+        .collect();
+    for dir in parents.into_iter().rev() {
+        match fs::symlink_metadata(dir) {
+            Ok(metadata) if is_link(&metadata) || !metadata.is_dir() => {
+                return Err(failure("config_directory_not_regular"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(AppError::io(dir, error)),
+        }
+    }
+    validate_file_leaf(path)
+}
+
+pub(crate) fn read_user_file(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
+    validate_user_file_path(path)?;
+    read_file(path, MAX_FILE_BYTES)
 }
 
 fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
@@ -149,7 +200,7 @@ fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(target_os = "windows")]
     {
@@ -163,16 +214,8 @@ fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
         Err(error) => return Err(AppError::io(path, error)),
     };
     let metadata = file.metadata().map_err(|error| AppError::io(path, error))?;
-    if !metadata.is_file() || metadata.len() > limit {
+    if !metadata.is_file() || is_link(&metadata) || metadata.len() > limit {
         return Err(failure("config_file_size_or_type_invalid"));
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(failure("config_file_not_regular"));
-        }
     }
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(limit + 1)
@@ -453,7 +496,10 @@ pub(crate) fn restore_file_preimage_if_owned(
         .lock()
         .map_err(|_| failure("config_writer_unavailable"))?;
     let current = read_file(path, MAX_FILE_BYTES)?;
-    if current.as_deref() != bytes && digest(current.as_deref()).as_deref() != expected_hash {
+    if current.as_deref() == bytes {
+        return Ok(());
+    }
+    if digest(current.as_deref()).as_deref() != expected_hash {
         return Err(failure("config_external_change"));
     }
     replace(path, bytes, false)?;
