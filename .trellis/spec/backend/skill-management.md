@@ -218,7 +218,10 @@ filesystem/database result into success.
   encoded in `SkillService` and returns an error.
 - Workspace-pack import stages and verifies each Skill under the selected
   SSOT root. Replacing an existing directory requires the same installed ID
-  and directory and a matching local content baseline. Legacy discovery hashes
+  and directory, a matching local content baseline, and a pack with zero
+  omitted files. A partial pack may install into a new directory. For an
+  existing directory, report a conflict and preserve its files, target
+  copies, and database row. Legacy discovery hashes
   omit hidden entries and empty directories, so either blocks replacement.
   Keep the renamed original until publication and SQLite registration succeed.
   Return per-Skill warnings for conflicts and preserve the backup if restoring

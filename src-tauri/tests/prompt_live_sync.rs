@@ -5,7 +5,7 @@ use std::fs;
 use support::{create_test_state, ensure_test_home, reset_test_fs, test_mutex};
 
 #[test]
-fn prompt_list_refreshes_external_edits_without_changing_inactive_templates() {
+fn prompt_list_preserves_saved_baselines_while_live_reads_show_external_edits() {
     let _guard = test_mutex().lock().unwrap();
     reset_test_fs();
     let home = ensure_test_home();
@@ -36,7 +36,14 @@ fn prompt_list_refreshes_external_edits_without_changing_inactive_templates() {
         for content in ["externally edited\n", "another edit\n"] {
             fs::write(&path, content).unwrap();
             let prompts = PromptService::get_prompts(&state, app.clone()).unwrap();
-            assert_eq!(prompts["active"].content, content);
+            assert_eq!(prompts["active"].content, active.content);
+            assert_eq!(prompts["active"].updated_at, active.updated_at);
+            assert_eq!(
+                PromptService::get_current_file_content(app.clone())
+                    .unwrap()
+                    .as_deref(),
+                Some(content)
+            );
             assert_eq!(prompts["active"].name, active.name);
             assert_eq!(prompts["active"].description, active.description);
             assert_eq!(prompts["active"].created_at, active.created_at);
@@ -45,7 +52,7 @@ fn prompt_list_refreshes_external_edits_without_changing_inactive_templates() {
             assert_eq!(fs::read_to_string(&path).unwrap(), content);
             assert_eq!(
                 state.db.get_prompts(app.as_str()).unwrap()["active"].content,
-                content
+                active.content
             );
         }
 

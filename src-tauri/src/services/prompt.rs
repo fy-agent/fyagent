@@ -102,28 +102,53 @@ impl PromptService {
         state: &AppState,
         app: AppType,
     ) -> Result<IndexMap<String, Prompt>, AppError> {
-        // A restore replaces the DB before projecting it to live files. Keep
-        // backfill outside that window, including calls outside the UI command.
         let _mutation = prompt_mutation_lock();
-        let Ok(_sync_guard) = super::database_restore::restore_mutex().try_lock() else {
-            return state.db.get_prompts(app.as_str());
-        };
+        state.db.get_prompts(app.as_str())
+    }
+
+    /// Overlay the live text for export without advancing the managed baseline.
+    pub(crate) fn get_prompts_for_projection_readonly(
+        state: &AppState,
+        app: AppType,
+        warnings: &mut Vec<String>,
+    ) -> Result<IndexMap<String, Prompt>, AppError> {
+        let _mutation = prompt_mutation_lock();
+        let _restore = super::database_restore::restore_mutex()
+            .try_lock()
+            .map_err(|_| AppError::Message("数据库正在恢复，请稍后重试。".into()))?;
         let mut prompts = state.db.get_prompts(app.as_str())?;
-        // External editors change the live file without updating the saved
-        // selection. Refresh only that selection; inactive templates are separate.
-        if let Some(prompt) = prompts.values_mut().find(|prompt| prompt.enabled) {
-            match Self::get_current_file_content_unlocked(app.clone()) {
-                Ok(Some(content)) if !content.trim().is_empty() && prompt.content != content => {
-                    prompt.content = content;
-                    prompt.updated_at = Some(get_unix_timestamp()?);
-                    state.db.save_prompt(app.as_str(), prompt)?;
-                }
-                Ok(_) => {}
-                Err(error) => log::warn!(
-                    "Failed to refresh {} prompt from live file; keeping saved prompts: {error}",
+        let content = match Self::get_current_file_content_unlocked(&app) {
+            Ok(Some(content)) if !content.trim().is_empty() => content,
+            Ok(_) => return Ok(prompts),
+            Err(error) => {
+                warnings.push(format!(
+                    "无法读取 {} 当前提示词文件，仅使用已保存的模板：{error}",
                     app.as_str()
-                ),
+                ));
+                return Ok(prompts);
             }
+        };
+
+        if let Some(active) = prompts.values_mut().find(|prompt| prompt.enabled) {
+            active.content = content;
+        } else {
+            let base = format!("live-{}", app.as_str());
+            let mut id = base.clone();
+            let mut suffix = 1;
+            while prompts.contains_key(&id) {
+                id = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            let live = Prompt {
+                id: id.clone(),
+                name: format!("{} 全局提示词", app.as_str()),
+                content,
+                description: Some("由当前生效文件自动投影".to_string()),
+                enabled: true,
+                created_at: None,
+                updated_at: None,
+            };
+            prompts.insert(id, live);
         }
         Ok(prompts)
     }
@@ -422,17 +447,21 @@ impl PromptService {
 
     pub fn get_current_file_content(app: AppType) -> Result<Option<String>, AppError> {
         let _mutation = prompt_mutation_lock();
-        Self::get_current_file_content_unlocked(app)
+        Self::get_current_file_content_unlocked(&app)
     }
 
-    fn get_current_file_content_unlocked(app: AppType) -> Result<Option<String>, AppError> {
-        let file_path = prompt_file_path(&app)?;
-        if !file_path.exists() {
-            return Ok(None);
-        }
-        let content =
-            std::fs::read_to_string(&file_path).map_err(|e| AppError::io(&file_path, e))?;
-        Ok(Some(content))
+    fn get_current_file_content_unlocked(app: &AppType) -> Result<Option<String>, AppError> {
+        let path = prompt_file_path(app)?;
+        crate::config::read_user_file(&path)?
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|error| {
+                    AppError::io(
+                        &path,
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error()),
+                    )
+                })
+            })
+            .transpose()
     }
 
     /// Project the database SSOT without backfilling stale live files during restore.
@@ -871,7 +900,76 @@ mod tests {
 
     #[test]
     #[serial]
-    fn external_edits_are_snapshotted_before_rejecting_enabled_edit() {
+    fn projection_includes_unmanaged_live_file_alongside_disabled_templates() {
+        let (_home, _guard, state, live) = setup();
+        fs::write(&live, "unmanaged instructions\r\n").unwrap();
+
+        for template in [None, Some(prompt("live-claude", false))] {
+            if let Some(template) = &template {
+                state.db.save_prompt("claude", template).unwrap();
+            }
+            let saved = state.db.get_prompts("claude").unwrap();
+            let (entries, warnings) =
+                crate::services::workspace_pack::projection::collect_prompt_projections(&state);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let prompts: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.app == "claude")
+                .map(|entry| &entry.prompt)
+                .collect();
+            assert_eq!(prompts.len(), saved.len() + 1);
+            let active = prompts.iter().find(|p| p.enabled).unwrap();
+            assert_eq!(active.content, "unmanaged instructions\r\n");
+            if let Some(template) = template {
+                assert_ne!(active.id, template.id);
+                assert!(prompts
+                    .iter()
+                    .any(|p| !p.enabled && p.id == template.id && p.content == template.content));
+            }
+            assert_eq!(
+                serde_json::json!(state.db.get_prompts("claude").unwrap()),
+                serde_json::json!(saved)
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial]
+    fn current_prompt_and_projection_refuse_linked_live_file() {
+        let (home, _guard, state, live) = setup();
+        let target = home.path().join("private.txt");
+        std::os::unix::fs::symlink(&target, &live).unwrap();
+        assert!(PromptService::get_current_file_content(AppType::Claude).is_err());
+        fs::write(&target, "private instructions").unwrap();
+        assert!(PromptService::get_current_file_content(AppType::Claude).is_err());
+        let (entries, warnings) =
+            crate::services::workspace_pack::projection::collect_prompt_projections(&state);
+        assert!(entries.iter().all(|entry| entry.app != "claude"));
+        assert!(warnings.iter().any(|warning| warning.contains("claude")));
+        assert!(state.db.get_prompts("claude").unwrap().is_empty());
+    }
+
+    fn assert_preview_preserves_baseline(state: &AppState, baseline: &str, external: &str) {
+        let before = serde_json::json!(state.db.get_prompts("claude").unwrap());
+        let library = PromptService::get_prompts(state, AppType::Claude).unwrap();
+        assert_eq!(library["active"].content, baseline);
+        let (entries, warnings) =
+            crate::services::workspace_pack::projection::collect_prompt_projections(state);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let entry = entries
+            .iter()
+            .find(|entry| entry.app == "claude" && entry.prompt.enabled)
+            .unwrap();
+        assert_eq!(entry.prompt.id, "active");
+        assert_eq!(entry.prompt.content, external);
+        let saved = state.db.get_prompts("claude").unwrap();
+        assert_eq!(serde_json::json!(saved), before);
+    }
+
+    #[test]
+    #[serial]
+    fn external_edits_are_snapshotted_before_rejecting_enabled_edit_after_preview() {
         let (_home, _guard, state, live) = setup();
         let mut active = prompt("active", true);
         PromptService::upsert_prompt(&state, AppType::Claude, "active", active.clone()).unwrap();
@@ -880,10 +978,12 @@ mod tests {
         let external = ["外部修改一\r\n", "外部修改二\n"];
         for body in [external[0], external[1], external[1]] {
             fs::write(&live, body).unwrap();
+            assert_preview_preserves_baseline(&state, &baseline, body);
             let error =
                 PromptService::upsert_prompt(&state, AppType::Claude, "active", active.clone())
                     .unwrap_err();
             assert!(error.to_string().contains("外部修改"));
+            assert!(error.to_string().contains("本次编辑未写入"));
             assert_eq!(fs::read(&live).unwrap(), body.as_bytes());
         }
         let saved = state.db.get_prompts("claude").unwrap();
@@ -891,20 +991,22 @@ mod tests {
         assert!(saved["active"].enabled);
         assert_eq!(saved.len(), 3);
         for body in external {
-            assert!(saved
-                .values()
-                .any(|p| !p.enabled && p.created_at.is_some() && p.content == body));
+            assert!(saved.values().any(|p| !p.enabled
+                && p.id.starts_with("backup-")
+                && p.created_at.is_some()
+                && p.content == body));
         }
     }
 
     #[test]
     #[serial]
-    fn disabling_last_prompt_leaves_external_file_and_preserves_snapshot() {
+    fn disabling_last_prompt_after_preview_leaves_external_file_and_preserves_snapshot() {
         let (_home, _guard, state, live) = setup();
         let mut active = prompt("active", true);
         PromptService::upsert_prompt(&state, AppType::Claude, "active", active.clone()).unwrap();
         let external = "External content\r\n";
         fs::write(&live, external).unwrap();
+        assert_preview_preserves_baseline(&state, &active.content, external);
         let before = snapshot(live.parent().unwrap());
         active.enabled = false;
         PromptService::upsert_prompt(&state, AppType::Claude, "active", active).unwrap();
@@ -914,7 +1016,7 @@ mod tests {
         assert!(saved.values().all(|p| !p.enabled));
         assert!(saved
             .values()
-            .any(|p| p.id != "active" && p.content == external));
+            .any(|p| p.id.starts_with("backup-") && p.content == external));
     }
 
     #[test]

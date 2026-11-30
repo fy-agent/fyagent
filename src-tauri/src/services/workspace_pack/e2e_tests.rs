@@ -1167,6 +1167,10 @@ fn import_pack_skills(
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("skills.fyagent-pack");
     fs::write(&path, pack).unwrap();
+    import_skills_from_path(state, &path)
+}
+
+fn import_skills_from_path(state: &AppState, path: &Path) -> WorkspacePackImportOutcome {
     apply_workspace_pack_import(
         state,
         WorkspacePackImportRequest {
@@ -1211,6 +1215,70 @@ fn skill_tree(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         }
     }
     tree
+}
+
+#[test]
+#[serial_test::serial]
+fn partial_skill_pack_round_trip_preserves_complete_install_and_app_copy() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-partial-skill-");
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut skill = pack_skill("with-assets");
+    skill.metadata.apps.claude = true;
+    let ssot = SkillService::get_ssot_dir().unwrap();
+    let app_dir = SkillService::get_app_skills_dir(&AppType::Claude)
+        .unwrap()
+        .join(&skill.metadata.directory);
+    assert!(ssot.starts_with(home.path()) && app_dir.starts_with(home.path()));
+    let installed = saved_skill_tree(&state, &ssot, &skill);
+    fs::create_dir_all(app_dir.join("assets")).unwrap();
+    for file in ["SKILL.md", "assets/data.bin"] {
+        fs::copy(installed.join(file), app_dir.join(file)).unwrap();
+    }
+    let before = skill_tree(&installed);
+    let rows = json!(state.db.get_all_installed_skills().unwrap());
+
+    let pack_path = home.path().join("with-assets.fyagent-pack");
+    export_workspace_pack(
+        &state,
+        WorkspacePackExportRequest {
+            target_path: pack_path.to_str().unwrap().into(),
+            options: WorkspacePackExportOptions {
+                include_models: false,
+                include_custom_templates: false,
+                include_mcp: false,
+                include_prompts: false,
+                include_skills: true,
+                include_sessions: false,
+                include_api_keys: false,
+                session_mode: SessionProjectionMode::default(),
+                session_max_age_days: None,
+                session_max_count: None,
+            },
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    let decoded = decode_pack_container(&fs::read(&pack_path).unwrap()).unwrap();
+    let projected = &decoded.payload.skills[0];
+    assert_eq!(projected.omitted_large_files, 1);
+    assert_eq!(projected.files.len(), 1);
+    assert_eq!(projected.files[0].relative_path, "SKILL.md");
+
+    let outcome = import_skills_from_path(&state, &pack_path);
+    assert_eq!(outcome.skills_imported, 0);
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Original with-assets")
+                && warning.contains("导入冲突")
+                && warning.contains("省略了 1 个文件")),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(skill_tree(&installed), before);
+    assert_eq!(skill_tree(&app_dir), before);
+    assert_eq!(json!(state.db.get_all_installed_skills().unwrap()), rows);
 }
 
 #[test]

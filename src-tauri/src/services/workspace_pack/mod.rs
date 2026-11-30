@@ -957,9 +957,12 @@ pub fn apply_workspace_pack_import(
                 meta.directory = format!("{base_dir}-{suffix}");
                 suffix += 1;
             }
-            match SkillService::import_pack_skill(&state.db, meta, |stage| {
-                stage_skill_files(stage, &skill.files)
-            }) {
+            match SkillService::import_pack_skill(
+                &state.db,
+                meta,
+                skill.omitted_large_files,
+                |stage| stage_skill_files(stage, &skill.files),
+            ) {
                 Ok(sync_warnings) => {
                     skills_imported += 1;
                     warnings.extend(sync_warnings);

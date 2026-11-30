@@ -171,6 +171,11 @@ correct: validate -> exact preimage backup + receipt -> atomic replacement
 
 ### Editing or disabling an enabled Prompt
 
+The library list returns saved rows. Workspace pack and SSH previews read the
+live file through the recovery reader and overlay nonblank text in memory.
+With no enabled row, include the live text alongside any disabled templates.
+These reads preserve the saved content and timestamps used for conflict checks.
+
 Compare the live file bytes with the previous enabled library row before
 writing. Preserve differing UTF-8 content in a timestamped, disabled backup
 row with its own UUID. Editing returns a conflict and keeps the enabled row
