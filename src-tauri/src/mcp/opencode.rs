@@ -13,7 +13,7 @@
 //! | `url`                | `url`               |
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::app_config::{McpApps, McpServer, MultiAppConfig};
 use crate::error::AppError;
@@ -215,7 +215,10 @@ pub fn remove_server_from_opencode(id: &str) -> Result<(), AppError> {
 /// Existing servers preserve the source OpenCode enable flag without
 /// overwriting other fields. Explicitly disabled source entries are carried to
 /// the persistence boundary only to clear an existing assignment.
-pub fn import_from_opencode(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+pub fn import_from_opencode(
+    config: &mut MultiAppConfig,
+    implicit_http: &mut HashSet<String>,
+) -> Result<usize, AppError> {
     let mcp_map = opencode_config::get_mcp_servers()?;
     if mcp_map.is_empty() {
         return Ok(0);
@@ -245,6 +248,13 @@ pub fn import_from_opencode(config: &mut MultiAppConfig) -> Result<usize, AppErr
             log::warn!("Skip invalid MCP server '{id}' after conversion: {e}");
             errors.push(format!("{id}: {e}"));
             continue;
+        }
+
+        if unified_spec["type"] == "http"
+            && spec.get("transport").is_none()
+            && (spec.get("type").is_none() || spec["type"] == "remote")
+        {
+            implicit_http.insert(id.clone());
         }
 
         if let Some(existing) = servers.get_mut(&id) {

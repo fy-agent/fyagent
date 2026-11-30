@@ -137,6 +137,10 @@ the unified commands.
   `server_specs_are_equivalent` (`type=stdio`, empty args/env/headers/cwd, and
   matching `headers`/`http_headers`). Commands, arguments, environment, URLs,
   headers, and unknown fields otherwise remain exact.
+- Hermes and OpenCode previously inferred SSE for unmarked remote entries.
+  On reimport, an existing SSE row can match an implicitly inferred HTTP
+  entry with the same executable fields. Explicit protocol choices remain
+  strict. Reimport preserves the original Hermes transport omission.
 - Source-side enablement is active unless the imported entry contains the
   explicit boolean `enabled: false`.
 - SQLite is the durable FyAgent catalogue and stores all nine assignment flags.
@@ -178,7 +182,8 @@ the unified commands.
   serialize Claude JSON, Codex TOML, or vendor-specific files.
 - Codex MCP and provider settings share `config.toml`; all read-modify-write
   paths use the same proxy/provider switch lock and preserve unrelated valid
-  fields.
+  fields. Codex import preserves empty tool lists and nested per-tool approval
+  settings in SQLite. Projection writes these through the Codex field allowlist.
 - QoderWork, TRAE Work, and WorkBuddy adapters resolve their native roots,
   preserve unrelated entries, create the adapter-owned backup where specified,
   and skip creating a brand-new vendor file when the product/root is absent.

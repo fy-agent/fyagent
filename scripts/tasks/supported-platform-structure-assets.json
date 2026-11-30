@@ -343,7 +343,7 @@
     ],
     [
       "src-tauri/src/services/provider/opencode_tests.rs",
-      "7647f0ad4dfa875d8a1e8eef33645831acec307b66a47c107c989906b1b63075"
+      "9bc46abd09c5824fef9a66d90df6f0ce44b27736cebf0fb366adf6af98d51238"
     ],
     [
       "src-tauri/src/services/proxy.rs",

@@ -58,6 +58,72 @@ fn seed_sources(home: &Path) -> Vec<u8> {
     original
 }
 
+#[test]
+#[serial_test::serial]
+fn codex_first_import_preserves_tool_policies_through_sqlite_and_projection() {
+    let home = tempfile::tempdir().unwrap();
+    let _guard = HomeGuard::new(home.path());
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let path = crate::codex_config::get_codex_config_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        r#"
+[mcp_servers.restricted]
+command = "echo"
+enabled_tools = []
+disabled_tools = []
+custom_client_option = true
+
+[mcp_servers.reviewed]
+url = "https://example.com/mcp"
+enabled_tools = ["read_file", "list_files"]
+disabled_tools = ["write_file"]
+
+[mcp_servers.reviewed.tools.read_file]
+approval_mode = "approve"
+"#,
+    )
+    .unwrap();
+
+    let report = McpService::import_from_sources(&state, vec![McpTargetId::Codex]).unwrap();
+    assert!(report.sources[0].failure_code.is_none());
+    assert_eq!(report.sources[0].counts.added, 2);
+    assert_eq!(report.projection_failed, 0);
+
+    let stored = state.db.get_all_mcp_servers().unwrap();
+    let projected: toml::Table = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let live = &projected["mcp_servers"];
+    for (id, key, expected) in [
+        ("restricted", "enabled_tools", json!([])),
+        ("restricted", "disabled_tools", json!([])),
+        (
+            "reviewed",
+            "enabled_tools",
+            json!(["read_file", "list_files"]),
+        ),
+        ("reviewed", "disabled_tools", json!(["write_file"])),
+        (
+            "reviewed",
+            "tools",
+            json!({"read_file": {"approval_mode": "approve"}}),
+        ),
+    ] {
+        assert_eq!(
+            stored[id].server.get(key),
+            Some(&expected),
+            "SQLite {id}.{key}"
+        );
+        assert_eq!(
+            serde_json::to_value(&live[id][key]).unwrap(),
+            expected,
+            "TOML {id}.{key}"
+        );
+    }
+    assert_eq!(stored["restricted"].server["custom_client_option"], true);
+    assert!(live["restricted"].get("custom_client_option").is_none());
+}
+
 fn wait_for_committed_server(state: &AppState, id: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

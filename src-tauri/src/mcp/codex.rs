@@ -71,6 +71,26 @@ fn codex_entry_transport_type(entry_tbl: &toml::value::Table) -> &str {
     }
 }
 
+fn toml_value_to_json(val: &toml::Value) -> Option<Value> {
+    match val {
+        toml::Value::String(s) => Some(Value::String(s.clone())),
+        toml::Value::Integer(i) => Some((*i).into()),
+        toml::Value::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number),
+        toml::Value::Boolean(b) => Some(Value::Bool(*b)),
+        toml::Value::Array(items) => {
+            let values: Vec<_> = items.iter().filter_map(toml_value_to_json).collect();
+            (items.is_empty() || !values.is_empty()).then_some(Value::Array(values))
+        }
+        toml::Value::Table(table) => Some(Value::Object(
+            table
+                .iter()
+                .filter_map(|(key, val)| toml_value_to_json(val).map(|value| (key.clone(), value)))
+                .collect(),
+        )),
+        toml::Value::Datetime(_) => None,
+    }
+}
+
 /// 从 ~/.codex/config.toml 导入 MCP 到统一结构（v3.7.0+）
 ///
 /// 格式支持：
@@ -187,53 +207,7 @@ pub fn import_from_codex(config: &mut MultiAppConfig) -> Result<usize, AppError>
                     continue;
                 }
 
-                // 通用 TOML 值到 JSON 值转换
-                let json_val = match toml_val {
-                    toml::Value::String(s) => Some(json!(s)),
-                    toml::Value::Integer(i) => Some(json!(i)),
-                    toml::Value::Float(f) => Some(json!(f)),
-                    toml::Value::Boolean(b) => Some(json!(b)),
-                    toml::Value::Array(arr) => {
-                        // 只支持简单类型数组
-                        let json_arr: Vec<serde_json::Value> = arr
-                            .iter()
-                            .filter_map(|item| match item {
-                                toml::Value::String(s) => Some(json!(s)),
-                                toml::Value::Integer(i) => Some(json!(i)),
-                                toml::Value::Float(f) => Some(json!(f)),
-                                toml::Value::Boolean(b) => Some(json!(b)),
-                                _ => None,
-                            })
-                            .collect();
-                        if !json_arr.is_empty() {
-                            Some(serde_json::Value::Array(json_arr))
-                        } else {
-                            log::debug!("跳过复杂数组字段 '{key}' (TOML → JSON)");
-                            None
-                        }
-                    }
-                    toml::Value::Table(tbl) => {
-                        // 浅层表转为 JSON 对象（仅支持字符串值）
-                        let mut json_obj = serde_json::Map::new();
-                        for (k, v) in tbl.iter() {
-                            if let Some(s) = v.as_str() {
-                                json_obj.insert(k.clone(), json!(s));
-                            }
-                        }
-                        if !json_obj.is_empty() {
-                            Some(serde_json::Value::Object(json_obj))
-                        } else {
-                            log::debug!("跳过复杂对象字段 '{key}' (TOML → JSON)");
-                            None
-                        }
-                    }
-                    toml::Value::Datetime(_) => {
-                        log::debug!("跳过日期时间字段 '{key}' (TOML → JSON)");
-                        None
-                    }
-                };
-
-                if let Some(val) = json_val {
+                if let Some(val) = toml_value_to_json(toml_val) {
                     spec.insert(key.clone(), val);
                     log::debug!("导入扩展字段 '{key}'（值已省略）");
                 }
@@ -808,6 +782,24 @@ fn codex_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table, AppError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_converts_nested_values_and_skips_datetimes() {
+        let table: toml::Table = toml::from_str(
+            r#"
+            options = [{ flags = [true, 3, 2.5], empty = {}, list = [] }, 1979-05-27]
+            unsupported = [1979-05-27, nan, inf]
+            date = 1979-05-27
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            toml_value_to_json(&table["options"]),
+            Some(json!([{ "flags": [true, 3, 2.5], "empty": {}, "list": [] }]))
+        );
+        assert_eq!(toml_value_to_json(&table["unsupported"]), None);
+        assert_eq!(toml_value_to_json(&table["date"]), None);
+    }
 
     #[test]
     fn upsert_normalizes_non_table_mcp_servers_without_panicking() {
