@@ -1,3 +1,85 @@
+/// Bound the wire bytes of a single event (including its blank-line delimiter).
+pub(crate) const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct SseBuffer {
+    pending: Vec<u8>,
+    allow_json: bool,
+    holding_json: bool,
+}
+
+impl SseBuffer {
+    /// A few upstreams ignore stream:true and return a pretty-printed JSON body.
+    pub(crate) fn with_json_fallback() -> Self {
+        Self {
+            allow_json: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn blocks<'a>(
+        &'a mut self,
+        mut chunk: &'a [u8],
+    ) -> impl Iterator<Item = std::io::Result<String>> + 'a {
+        std::iter::from_fn(move || {
+            while !chunk.is_empty() {
+                let room = MAX_SSE_EVENT_BYTES - self.pending.len();
+                if room == 0 {
+                    chunk = &[];
+                    return Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "upstream SSE event exceeds 16 MiB",
+                    )));
+                }
+                let prefix = &chunk[..room.min(chunk.len())];
+                let len = if self.holding_json {
+                    prefix.len()
+                } else {
+                    prefix
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(prefix.len(), |n| n + 1)
+                };
+                let (part, rest) = chunk.split_at(len);
+                self.pending.extend_from_slice(part);
+                chunk = rest;
+                if self.holding_json || !part.ends_with(b"\n") {
+                    continue;
+                }
+                // The previous line and the blank line may independently end in LF or CRLF.
+                let end = if self.pending.ends_with(b"\n\n") {
+                    self.pending.len() - 2
+                } else if self.pending.ends_with(b"\n\r\n") {
+                    self.pending.len() - 3
+                } else {
+                    continue;
+                };
+                if self.allow_json
+                    && json_document_candidate(&String::from_utf8_lossy(&self.pending)).is_some()
+                {
+                    self.holding_json = true;
+                    continue;
+                }
+                let end = end - usize::from(self.pending[..end].ends_with(b"\r"));
+                self.pending.truncate(end);
+                return Some(Ok(self.take_tail()));
+            }
+            None
+        })
+    }
+
+    pub(crate) fn take_tail(&mut self) -> String {
+        let bytes = std::mem::take(&mut self.pending);
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    }
+}
+
+pub(crate) fn json_document_candidate(input: &str) -> Option<&str> {
+    let trimmed = input.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+    matches!(trimmed.as_bytes().first(), Some(b'{') | Some(b'[')).then_some(trimmed)
+}
+
 #[inline]
 pub(crate) fn strip_sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
     line.strip_prefix(&format!("{field}: "))
@@ -90,7 +172,84 @@ pub(crate) fn append_utf8_safe(buffer: &mut String, remainder: &mut Vec<u8>, new
 
 #[cfg(test)]
 mod tests {
-    use super::{append_utf8_safe, strip_sse_field, take_sse_block};
+    use super::{
+        append_utf8_safe, strip_sse_field, take_sse_block, SseBuffer, MAX_SSE_EVENT_BYTES,
+    };
+
+    #[test]
+    fn bounded_frames_preserve_utf8_and_mixed_delimiters_at_every_split() {
+        for separator in ["\n\n", "\r\n\r\n", "\n\r\n", "\r\n\n"] {
+            let stream = format!("data: 中文😀{separator}data: next{separator}tail");
+            for split in 0..=stream.len() {
+                let (a, b) = stream.as_bytes().split_at(split);
+                let mut decoder = SseBuffer::default();
+                let blocks: Vec<_> = [a, b]
+                    .into_iter()
+                    .flat_map(|chunk| decoder.blocks(chunk).collect::<Vec<_>>())
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert_eq!(blocks, ["data: 中文😀", "data: next"]);
+                assert_eq!(decoder.take_tail(), "tail");
+            }
+        }
+    }
+
+    #[test]
+    fn limit_is_per_event_even_when_one_chunk_contains_more_than_the_limit() {
+        let mut chunk = vec![b'x'; MAX_SSE_EVENT_BYTES - 2];
+        chunk.extend_from_slice(b"\n\ndata: next\n\n");
+        let mut buffer = SseBuffer::default();
+        let mut frames = buffer.blocks(&chunk);
+        assert_eq!(
+            frames.next().unwrap().unwrap().len(),
+            MAX_SSE_EVENT_BYTES - 2
+        );
+        assert_eq!(frames.next().unwrap().unwrap(), "data: next");
+        assert!(frames.next().is_none());
+    }
+
+    #[test]
+    fn oversized_unfinished_event_and_json_fallback_stop_before_copying_excess() {
+        let mut first = vec![b'x'; MAX_SSE_EVENT_BYTES];
+        first[..3].copy_from_slice(b"{\n\n");
+        let mut decoder = SseBuffer::with_json_fallback();
+        assert!(decoder.blocks(&first).next().is_none());
+        assert_eq!(
+            decoder.blocks(b"}").next().unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(decoder.pending.len(), MAX_SSE_EVENT_BYTES);
+
+        let mut decoder = SseBuffer::default();
+        first.fill(b'x');
+        first.extend_from_slice(b"\n\n");
+        assert_eq!(
+            decoder.blocks(&first).next().unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(decoder.pending.len(), MAX_SSE_EVENT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn oversized_event_terminates_the_converter_after_one_error() {
+        use crate::proxy::providers::codex_compaction::create_native_compaction_sse_stream;
+        use bytes::Bytes;
+        use futures::{stream, StreamExt};
+        let stream = stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"data: ok\n\n")),
+            Ok(Bytes::from(vec![b'x'; MAX_SSE_EVENT_BYTES])),
+            Ok(Bytes::from_static(b"x")),
+            Ok(Bytes::from_static(b"data: unseen\n\n")),
+        ]);
+        let output = create_native_compaction_sse_stream(stream);
+        futures::pin_mut!(output);
+        assert_eq!(output.next().await.unwrap().unwrap(), "data: ok\n\n");
+        assert_eq!(
+            output.next().await.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(output.next().await.is_none());
+    }
 
     #[test]
     fn strip_sse_field_accepts_optional_space() {

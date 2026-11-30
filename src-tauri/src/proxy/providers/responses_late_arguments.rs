@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde_json::Value;
 
-use crate::proxy::sse::{append_utf8_safe, strip_sse_field, take_sse_block};
+use crate::proxy::sse::{strip_sse_field, SseBuffer};
 
 /// 一个 SSE 块，解析出的事件（不是 JSON 的块为 None）。
 struct Block {
@@ -199,8 +199,7 @@ where
     E: std::error::Error + Send + 'static,
 {
     async_stream::stream! {
-        let mut buffer = String::new();
-        let mut utf8_remainder: Vec<u8> = Vec::new();
+        let mut buffer = SseBuffer::default();
         let mut repair = Repair::default();
 
         tokio::pin!(stream);
@@ -208,8 +207,14 @@ where
         while let Some(chunk) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
-                    append_utf8_safe(&mut buffer, &mut utf8_remainder, &bytes);
-                    while let Some(block) = take_sse_block(&mut buffer) {
+                    for block_result in buffer.blocks(&bytes) {
+                        let block = match block_result {
+                            Ok(block) => block,
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        };
                         if block.trim().is_empty() {
                             continue;
                         }
@@ -228,10 +233,7 @@ where
             }
         }
 
-        if !utf8_remainder.is_empty() {
-            buffer.push_str(&String::from_utf8_lossy(&utf8_remainder));
-        }
-        let tail = std::mem::take(&mut buffer);
+        let tail = buffer.take_tail();
         if !tail.trim().is_empty() {
             for out in repair.push(&tail) {
                 yield Ok(out);

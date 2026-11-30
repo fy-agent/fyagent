@@ -16,7 +16,7 @@ use super::transform_responses::{
     web_search_max_uses_exceeded_error, web_search_results_from_action,
     web_search_results_from_output_item, web_search_tool_result_error,
 };
-use crate::proxy::sse::{strip_sse_field, take_sse_block};
+use crate::proxy::sse::{json_document_candidate, strip_sse_field, SseBuffer};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde_json::{json, Value};
@@ -2403,8 +2403,7 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
     can_preserve_web_search_citations: bool,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
-        let mut buffer = String::new();
-        let mut utf8_remainder: Vec<u8> = Vec::new();
+        let mut buffer = SseBuffer::with_json_fallback();
         let mut message_id: Option<String> = None;
         let mut current_model: Option<String> = None;
         let mut has_sent_message_start = false;
@@ -2454,23 +2453,11 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
         'stream_loop: while let Some((chunk, is_eof)) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
-                    crate::proxy::sse::append_utf8_safe(&mut buffer, &mut utf8_remainder, &bytes);
-
-                    // A few compatible gateways ignore stream:true and return one
-                    // JSON document. Hold it intact until EOF, including any pretty-
-                    // printed blank lines that would otherwise look like SSE separators.
-                    let looks_like_json = matches!(
-                        buffer
-                            .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
-                            .as_bytes()
-                            .first(),
-                        Some(b'{') | Some(b'[')
-                    );
-                    if looks_like_json && !is_eof {
-                        continue;
-                    }
-                    if looks_like_json && is_eof {
-                        match serde_json::from_str::<Value>(buffer.trim()) {
+                    let tail = is_eof
+                        .then(|| buffer.take_tail())
+                        .filter(|tail| !tail.trim().is_empty());
+                    if let Some(document) = tail.as_deref().and_then(json_document_candidate) {
+                        match serde_json::from_str::<Value>(document) {
                             Ok(body) => {
                                 for event in responses_json_to_anthropic_sse(
                                     body,
@@ -2489,16 +2476,16 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
                                 terminated = true;
                             }
                         }
-                        buffer.clear();
                         continue;
                     }
-
-                    if is_eof && !buffer.trim().is_empty() {
-                        buffer.push_str("\n\n");
-                    }
-
-                    // SSE 事件由 \n\n 分隔
-                    while let Some(block) = take_sse_block(&mut buffer) {
+                    for block_result in buffer.blocks(&bytes).chain(tail.map(Ok)) {
+                        let block = match block_result {
+                            Ok(block) => block,
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        };
                         if block.trim().is_empty() {
                             continue;
                         }
