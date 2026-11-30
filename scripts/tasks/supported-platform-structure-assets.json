@@ -86,6 +86,10 @@
       "ccbd1bfd0aa1ceaa3b6ba530c18cc53531cb9a4efa4fdcde0410121db4f6b2ac"
     ],
     [
+      "src-tauri/src/app_config.rs",
+      "5739a46a16e28e79a113fd1a7664bb8043d7535a5a17c6b481777b48726ee4ae"
+    ],
+    [
       "src-tauri/src/app_store.rs",
       "620fa26c7849529b14247f5472b78b7296f62963d827ec62067e7db488c12f2a"
     ],

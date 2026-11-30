@@ -66,6 +66,15 @@ describe("MCP secret redaction", () => {
     expect(redactMcpArgs(["--token=github-pat"])).toEqual(["--token=••••••"]);
   });
 
+  it("masks nested signed URLs embedded inside ordinary query parameters or fragments", () => {
+    const nested =
+      "https://proxy.example.com/mcp?next=https%3A%2F%2Finner.example.com%2Fsse%3Fsig%3Dopaque_signed_canary_9911#redirect=https://inner.example.com/sse?hmac=hmac_canary_22";
+    const redacted = redactMcpUrl(nested);
+    expect(redacted).not.toContain("opaque_signed_canary_9911");
+    expect(redacted).not.toContain("hmac_canary_22");
+    expect(redacted).toContain("next=••••••");
+  });
+
   it("treats Windows cmd npx and Unix npx as the same recipe", () => {
     expect(
       mcpRecipeIdentity({

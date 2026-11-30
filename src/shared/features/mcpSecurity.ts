@@ -95,12 +95,30 @@ export function mcpUrlSearchToken(url: string): string {
   }
 }
 
+function hasEmbeddedSensitiveUrl(value: string): boolean {
+  let current = value;
+  for (let round = 0; round < 3; round += 1) {
+    if (containsCredential(current)) return true;
+    if (/\/\/[^/?#]*@/.test(current)) return true;
+    const matcher = /([?&#])([^=?&#]+)=([^&#]*)/g;
+    for (const match of current.matchAll(matcher)) {
+      if (isSensitiveHeaderName(decodeUrlPart(match[2]))) {
+        return true;
+      }
+    }
+    const decoded = decodeUrlPart(current);
+    if (decoded === current) break;
+    current = decoded;
+  }
+  return false;
+}
+
 function redactMcpUrlParameters(value: string): string {
   return value.replace(
     /([?&#])([^=?&#]+)=([^&#]*)/g,
     (pair, separator: string, key: string, parameter: string) =>
       isSensitiveHeaderName(decodeUrlPart(key)) ||
-      containsCredential(decodeUrlPart(parameter))
+      hasEmbeddedSensitiveUrl(decodeUrlPart(parameter))
         ? `${separator}${key}=${REDACTED_SECRET}`
         : pair,
   );
@@ -113,11 +131,13 @@ export function redactMcpUrl(url: string): string {
     const path = parsed.pathname
       .split("/")
       .map((segment) =>
-        containsCredential(decodeUrlPart(segment)) ? REDACTED_SECRET : segment,
+        hasEmbeddedSensitiveUrl(decodeUrlPart(segment))
+          ? REDACTED_SECRET
+          : segment,
       )
       .join("/");
     const maskedHash = redactMcpUrlParameters(parsed.hash);
-    const fragment = containsCredential(decodeUrlPart(maskedHash))
+    const fragment = hasEmbeddedSensitiveUrl(decodeUrlPart(maskedHash))
       ? `#${REDACTED_SECRET}`
       : maskedHash;
     if (pairs.length === 0) {
@@ -126,7 +146,7 @@ export function redactMcpUrl(url: string): string {
     const query = pairs
       .map(([key, value]) => {
         const encodedValue =
-          isSensitiveHeaderName(key) || containsCredential(value)
+          isSensitiveHeaderName(key) || hasEmbeddedSensitiveUrl(value)
             ? REDACTED_SECRET
             : encodeURIComponent(value);
         return `${encodeURIComponent(key)}=${encodedValue}`;

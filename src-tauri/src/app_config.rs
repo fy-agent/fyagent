@@ -1026,18 +1026,23 @@ impl MultiAppConfig {
     fn auto_import_prompt_if_exists(config: &mut Self, app: AppType) -> Result<bool, AppError> {
         let file_path = prompt_file_path(&app)?;
 
-        // 检查文件是否存在
-        if !file_path.exists() {
-            log::debug!("提示词文件不存在，跳过自动导入: {file_path:?}");
-            return Ok(false);
-        }
-
-        // 读取文件内容
-        let content = match std::fs::read_to_string(&file_path) {
-            Ok(c) => c,
+        // 读取文件内容（经由受限恢复读取器，拒绝软链接与重解析点）
+        let bytes = match crate::config::read_user_file(&file_path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                log::debug!("提示词文件不存在，跳过自动导入: {file_path:?}");
+                return Ok(false);
+            }
             Err(e) => {
                 log::warn!("读取提示词文件失败: {file_path:?}, 错误: {e}");
                 return Ok(false); // 失败时不中断，继续处理其他应用
+            }
+        };
+        let content = match String::from_utf8(bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("读取提示词文件失败: {file_path:?}, 错误: {e}");
+                return Ok(false);
             }
         };
 
@@ -1578,6 +1583,24 @@ mod tests {
                 .next()
                 .unwrap()
                 .enabled
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial]
+    fn legacy_auto_import_refuses_symlinked_prompt_file() {
+        let home = TempHome::new();
+        let target = home.dir.path().join("outside-secret-note.md");
+        fs::write(&target, "# OUTSIDE SECRET SHOULD NOT BE IMPORTED").unwrap();
+        let prompt_path = prompt_file_path(&AppType::Claude).unwrap();
+        fs::create_dir_all(prompt_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &prompt_path).unwrap();
+
+        let config = MultiAppConfig::load().expect("load config");
+        assert!(
+            config.prompts.claude.prompts.is_empty(),
+            "legacy config.json auto-import must refuse symlinked prompt files"
         );
     }
 }
