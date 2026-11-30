@@ -1,4 +1,4 @@
-import { useState, type MouseEvent } from "react";
+import { useMemo, useState, type MouseEvent } from "react";
 
 import type {
   McpCatalogItem,
@@ -7,7 +7,12 @@ import type {
 } from "./catalog";
 import { mcpInstallDestination } from "../../shared/features/helpers";
 import { currentMcpLaunchPlatform } from "../../shared/features/mcpLaunch";
-import { MCP_TARGETS, type McpTargetId } from "../../shared/features/types";
+import { redactMcpArgs, redactMcpUrl } from "../../shared/features/mcpSecurity";
+import {
+  MCP_TARGETS,
+  type McpServer,
+  type McpTargetId,
+} from "../../shared/features/types";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import {
   InstallPathPreview,
@@ -17,6 +22,23 @@ import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import { Checkbox, InlineNotice, Input } from "../../shared/ui/primitives";
+
+function isPlaintextRemoteHttpUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host !== "127.0.0.1" &&
+      host !== "localhost" &&
+      host !== "::1" &&
+      host !== "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
 
 function emptyValues(fields: readonly McpInstallField[]): McpInstallValues {
   return Object.fromEntries(
@@ -78,9 +100,31 @@ export function InstallDialog({
       setError(`请填写 ${missing.label}`);
       return;
     }
+    try {
+      item.build(values, [chosenTarget], platform);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "安装参数校验失败");
+      return;
+    }
     setError(null);
     setStep("path");
   };
+
+  const previewServer: McpServer | null = useMemo(() => {
+    if (picking) return null;
+    try {
+      return item.build(values, [chosenTarget], platform);
+    } catch {
+      return null;
+    }
+  }, [picking, item, values, chosenTarget, platform]);
+
+  const previewSpec = previewServer?.server;
+  const previewEnvKeys = previewSpec?.env ? Object.keys(previewSpec.env) : [];
+  const previewHeaderKeys = previewSpec?.headers
+    ? Object.keys(previewSpec.headers)
+    : [];
+  const previewPlaintextHttp = isPlaintextRemoteHttpUrl(previewSpec?.url);
 
   const submit = (event: MouseEvent<HTMLButtonElement>) => {
     try {
@@ -101,8 +145,8 @@ export function InstallDialog({
       title={overwrite ? `重新配置 ${item.name}` : `安装 ${item.name}`}
       description={
         picking
-          ? "只需填写业务参数。底层启动命令不会显示在此窗口。"
-          : `将安装到 ${skillTargetLabel(chosenTarget)}。确认路径后再写入。`
+          ? "填写业务参数。下一步将确认启动命令或远程地址、目标配置路径与环境变量键名后再写入。"
+          : `将安装到 ${skillTargetLabel(chosenTarget)}。确认以下配置事实与路径后再写入。`
       }
       actions={
         picking ? (
@@ -163,9 +207,86 @@ export function InstallDialog({
           </div>
         </>
       ) : (
-        <InstallPathPreview
-          path={mcpInstallDestination(chosenTarget, platform)}
-        />
+        <div
+          className="fy-mcp-install-facts"
+          data-testid="mcp-install-facts-preview"
+        >
+          {previewPlaintextHttp ? (
+            <InlineNotice tone="warning">
+              将连接明文 HTTP 远程 MCP 地址，认证请求头与传输内容未经 TLS
+              加密，请确认网络环境可信或改用 HTTPS。
+            </InlineNotice>
+          ) : null}
+          <InstallPathPreview
+            path={mcpInstallDestination(chosenTarget, platform)}
+          />
+          {previewSpec ? (
+            <section
+              className="fy-feature-info-card"
+              aria-label="安装前事实预览"
+            >
+              <dl className="fy-feature-definition">
+                <dt>目标工具</dt>
+                <dd>{skillTargetLabel(chosenTarget)}</dd>
+                {previewSpec.command ? (
+                  <>
+                    <dt>启动命令</dt>
+                    <dd>
+                      <code className="fy-feature-code">
+                        {[
+                          previewSpec.command,
+                          ...redactMcpArgs(previewSpec.args ?? []),
+                        ].join(" ")}
+                      </code>
+                    </dd>
+                  </>
+                ) : null}
+                {previewSpec.url ? (
+                  <>
+                    <dt>远程地址</dt>
+                    <dd>
+                      <code className="fy-feature-code">
+                        {redactMcpUrl(previewSpec.url)}
+                      </code>
+                    </dd>
+                  </>
+                ) : null}
+                <dt>环境变量键名</dt>
+                <dd>
+                  {previewEnvKeys.length > 0 ? (
+                    <>
+                      {previewEnvKeys.map((key) => (
+                        <code className="fy-feature-code" key={key}>
+                          {key}
+                        </code>
+                      ))}{" "}
+                      <span className="fy-mcp-card-note">
+                        （仅显示键名，不回显敏感值）
+                      </span>
+                    </>
+                  ) : (
+                    "无"
+                  )}
+                </dd>
+                {previewHeaderKeys.length > 0 ? (
+                  <>
+                    <dt>请求头键名</dt>
+                    <dd>
+                      {previewHeaderKeys.map((key) => (
+                        <code className="fy-feature-code" key={key}>
+                          {key}
+                        </code>
+                      ))}{" "}
+                      <span className="fy-mcp-card-note">
+                        （仅显示键名，不回显敏感值）
+                      </span>
+                    </dd>
+                  </>
+                ) : null}
+              </dl>
+            </section>
+          ) : null}
+        </div>
       )}
     </Dialog>
   );

@@ -1,9 +1,14 @@
 import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { mcpInstallDirectory } from "../../shared/features/helpers";
 import { redactMcpArgs, redactMcpUrl } from "../../shared/features/mcpSecurity";
-import { MCP_IMPORT_SOURCES } from "../../shared/features/mcp";
+import {
+  MCP_IMPORT_SOURCES,
+  type RemoteMcpProbeCategory,
+  type RemoteMcpProbeResult,
+} from "../../shared/features/mcp";
+import { useFeatures } from "../../shared/features/provider";
 import {
   MCP_TARGETS,
   type McpServer,
@@ -17,12 +22,46 @@ import {
   CollapsibleTrigger,
 } from "../../shared/ui/Collapsible";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
-import { Badge } from "../../shared/ui/primitives";
+import { Badge, InlineNotice } from "../../shared/ui/primitives";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
 import { findCatalogItem, MCP_PROVENANCE_LABEL } from "./catalog";
 import { transportOf } from "./constants";
+
+const REMOTE_PROBE_LABELS: Readonly<Record<RemoteMcpProbeCategory, string>> = {
+  handshake_ok: "远程握手通过",
+  auth_required: "需要鉴权",
+  protocol_mismatch: "协议不匹配",
+  timeout: "连接超时",
+  network_error: "网络异常",
+};
+
+function formatProbeTime(ms: number): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+function isPlaintextRemoteHttpUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host !== "127.0.0.1" &&
+      host !== "localhost" &&
+      host !== "::1" &&
+      host !== "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
 
 export function ServerDetail({
   originRef,
@@ -43,9 +82,95 @@ export function ServerDetail({
   onInspect: () => void;
   showAssignment: boolean;
 }) {
+  const { ports } = useFeatures();
   const [installationOpen, setInstallationOpen] = useState(false);
   const spec = server.server;
   const transport = transportOf(server);
+  const isRemoteHttp = Boolean(spec.url?.trim()) && transport !== "stdio";
+  const remoteScopeKey = `${server.id}::${spec.url ?? ""}`;
+  const [remoteProbe, setRemoteProbe] = useState<{
+    scopeKey: string;
+    phase: "idle" | "probing" | "done";
+    result: RemoteMcpProbeResult | null;
+    error: string | null;
+  }>({
+    scopeKey: remoteScopeKey,
+    phase: "idle",
+    result: null,
+    error: null,
+  });
+  const mountedRef = useRef(true);
+  const probeSeqRef = useRef(0);
+  const remoteScopeRef = useRef(remoteScopeKey);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    remoteScopeRef.current = remoteScopeKey;
+    probeSeqRef.current += 1;
+  }, [remoteScopeKey]);
+
+  const activeRemoteProbe =
+    remoteProbe.scopeKey === remoteScopeKey
+      ? remoteProbe
+      : {
+          scopeKey: remoteScopeKey,
+          phase: "idle" as const,
+          result: null,
+          error: null,
+        };
+
+  const runRemoteProbe = async () => {
+    if (!isRemoteHttp || busy || activeRemoteProbe.phase === "probing") return;
+    const reqScopeKey = remoteScopeKey;
+    const seq = probeSeqRef.current + 1;
+    probeSeqRef.current = seq;
+    setRemoteProbe({
+      scopeKey: reqScopeKey,
+      phase: "probing",
+      result: null,
+      error: null,
+    });
+    try {
+      const result = await ports.mcp.probeRemote(server.id);
+      if (
+        !mountedRef.current ||
+        probeSeqRef.current !== seq ||
+        remoteScopeRef.current !== reqScopeKey
+      ) {
+        return;
+      }
+      setRemoteProbe({
+        scopeKey: reqScopeKey,
+        phase: "done",
+        result,
+        error: null,
+      });
+    } catch (caught) {
+      if (
+        !mountedRef.current ||
+        probeSeqRef.current !== seq ||
+        remoteScopeRef.current !== reqScopeKey
+      ) {
+        return;
+      }
+      setRemoteProbe({
+        scopeKey: reqScopeKey,
+        phase: "done",
+        result: null,
+        error:
+          caught instanceof Error && caught.message.trim()
+            ? caught.message.trim()
+            : "无法发起远程握手测试",
+      });
+    }
+  };
+
   const catalogItem = findCatalogItem(server.id);
   const sourceLabel = server.sources?.length
     ? server.sources
@@ -85,6 +210,16 @@ export function ServerDetail({
           <Button dialogOriginRef={originRef} onClick={onEdit} disabled={busy}>
             编辑
           </Button>
+          {isRemoteHttp ? (
+            <Button
+              onClick={() => void runRemoteProbe()}
+              disabled={busy || activeRemoteProbe.phase === "probing"}
+            >
+              {activeRemoteProbe.phase === "probing"
+                ? "正在握手…"
+                : "测试远程连接"}
+            </Button>
+          ) : null}
           <Button
             dialogOriginRef={originRef}
             onClick={onInspect}
@@ -101,6 +236,58 @@ export function ServerDetail({
             删除
           </Button>
         </div>
+        {isRemoteHttp &&
+        (activeRemoteProbe.result?.plaintextHttp ||
+          isPlaintextRemoteHttpUrl(spec.url)) ? (
+          <InlineNotice tone="warning">
+            该远程 MCP 使用明文 HTTP 地址，自定义请求头与凭据未经 TLS
+            加密，建议改用 HTTPS。
+          </InlineNotice>
+        ) : null}
+        {isRemoteHttp &&
+        activeRemoteProbe.phase === "done" &&
+        activeRemoteProbe.result ? (
+          <div
+            className="fy-mcp-remote-probe-summary"
+            role="status"
+            data-testid="mcp-remote-probe-result"
+            data-probe-category={activeRemoteProbe.result.category}
+          >
+            <Badge tone={activeRemoteProbe.result.ok ? "accent" : "warning"}>
+              {REMOTE_PROBE_LABELS[activeRemoteProbe.result.category]}
+              {activeRemoteProbe.result.ok &&
+              activeRemoteProbe.result.latencyMs !== null
+                ? ` · ${activeRemoteProbe.result.latencyMs} ms`
+                : activeRemoteProbe.result.httpStatus !== null
+                  ? ` (${activeRemoteProbe.result.httpStatus})`
+                  : ""}
+            </Badge>
+            <span className="fy-mcp-card-note">
+              {[
+                activeRemoteProbe.result.serverName
+                  ? [
+                      activeRemoteProbe.result.serverName,
+                      activeRemoteProbe.result.serverVersion,
+                    ]
+                      .filter(Boolean)
+                      .join(" ")
+                  : null,
+                activeRemoteProbe.result.protocolVersion
+                  ? `协议 ${activeRemoteProbe.result.protocolVersion}`
+                  : null,
+                activeRemoteProbe.result.message,
+                `上次核验 ${formatProbeTime(activeRemoteProbe.result.verifiedAtMs)}`,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+          </div>
+        ) : null}
+        {isRemoteHttp &&
+        activeRemoteProbe.phase === "done" &&
+        activeRemoteProbe.error ? (
+          <InlineNotice tone="warning">{activeRemoteProbe.error}</InlineNotice>
+        ) : null}
       </div>
       <div className="fy-feature-info-grid">
         <Collapsible

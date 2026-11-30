@@ -96,50 +96,39 @@ impl McpService {
             .collect())
     }
 
+    // Whole-row writes must exclude every target's toggle/resync, including
+    // previously disabled targets. Acquire in the shared Claude -> Codex order.
+    fn lock_all_targets(state: &AppState) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        McpTargetId::all()
+            .map(|target| {
+                futures::executor::block_on(
+                    state.proxy_service.lock_switch_for_app(target.as_str()),
+                )
+            })
+            .collect()
+    }
+
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
         // Validate even library-only entries, before any DB or live-file mutation.
         mcp::validate_server_spec(&server.server)?;
-        // Codex MCP and Provider settings share config.toml. Serialize every
-        // read-modify-write with Provider switching/quick setup.
-        let _codex_guard = futures::executor::block_on(
-            state
-                .proxy_service
-                .lock_switch_for_app(AppType::Codex.as_str()),
-        );
-        // 读取旧状态：用于处理“编辑时取消勾选某个应用”的场景（需要从对应 live 配置中移除）
-        let prev_apps = state
-            .db
-            .get_mcp_server(&server.id)?
-            .map(|s| s.apps)
-            .unwrap_or_default();
-
-        // 处理禁用：若旧版本启用但新版本取消，则需要从该应用的 live 配置移除
-        for target in McpTargetId::all() {
-            if prev_apps.is_enabled_for_target(&target)
-                && !server.apps.is_enabled_for_target(&target)
-            {
-                Self::disable_server_for_target(state, &server.id, target)?;
+        let _guards = Self::lock_all_targets(state);
+        let prev_server = state.db.get_mcp_server(&server.id)?;
+        if let Some(previous) = &prev_server {
+            for target in previous.apps.enabled_targets() {
+                if !server.apps.is_enabled_for_target(&target) {
+                    Self::disable_server_for_target(state, &server.id, target)?;
+                }
             }
         }
 
-        // 安全相关的取消分配必须先在 live 配置生效，才能提交数据库状态；
-        // 否则清理失败后，界面会显示已关闭，但 Agent 仍会加载旧命令。
-        state.db.save_mcp_server(&server)?;
-
-        // 同步到各个启用的应用
-        Self::sync_server_to_apps(&server)?;
-
-        Ok(())
+        Self::sync_server_to_apps(&server, prev_server.as_ref())?;
+        state.db.save_mcp_server(&server)
     }
 
     /// 删除 MCP 服务器
     pub fn delete_server(state: &AppState, id: &str) -> Result<bool, AppError> {
-        let _codex_guard = futures::executor::block_on(
-            state
-                .proxy_service
-                .lock_switch_for_app(AppType::Codex.as_str()),
-        );
+        let _guards = Self::lock_all_targets(state);
         let server = state.db.get_mcp_server(id)?;
 
         if let Some(server) = server {
@@ -175,11 +164,11 @@ impl McpService {
         let lock_id = target.as_str();
         let _guard = futures::executor::block_on(state.proxy_service.lock_switch_for_app(lock_id));
         if enabled {
-            if let Some(server) = state
-                .db
-                .update_mcp_server_target_enabled(server_id, &target, true)?
-            {
+            if let Some(server) = state.db.get_mcp_server(server_id)? {
                 Self::sync_server_to_target(&server, &target)?;
+                state
+                    .db
+                    .update_mcp_server_target_enabled(server_id, &target, true)?;
             }
         } else if state.db.get_mcp_server(server_id)?.is_some() {
             Self::disable_server_for_target(state, server_id, target)?;
@@ -189,9 +178,33 @@ impl McpService {
     }
 
     /// 将 MCP 服务器同步到所有启用的应用
-    fn sync_server_to_apps(server: &McpServer) -> Result<(), AppError> {
-        for target in server.apps.enabled_targets() {
-            Self::sync_server_to_target(server, &target)?;
+    fn sync_server_to_apps(
+        server: &McpServer,
+        previous: Option<&McpServer>,
+    ) -> Result<(), AppError> {
+        let targets = server.apps.enabled_targets();
+        for (index, target) in targets.iter().enumerate() {
+            if Self::sync_server_to_target(server, target).is_err() {
+                let mut message = format!("写入 {} 的 MCP 配置失败", target.as_str());
+                let mut rollback_failures = Vec::new();
+                for written in targets[..index].iter().rev() {
+                    let restore =
+                        match previous.filter(|old| old.apps.is_enabled_for_target(written)) {
+                            Some(old) => Self::sync_server_to_target(old, written),
+                            None => Self::remove_server_from_target(&server.id, written),
+                        };
+                    if restore.is_err() {
+                        rollback_failures.push(written.as_str());
+                    }
+                }
+                if !rollback_failures.is_empty() {
+                    message.push_str(&format!(
+                        "，以下目标回滚失败：{}",
+                        rollback_failures.join("、")
+                    ));
+                }
+                return Err(AppError::Message(message));
+            }
         }
 
         Ok(())

@@ -59,7 +59,14 @@ export type {
   UnmanagedSkill,
 } from "./skills";
 
-export type { McpServer, McpServersMap, McpServerSpec } from "./mcp";
+export { REMOTE_MCP_PROBE_CATEGORIES } from "./mcp";
+export type {
+  McpServer,
+  McpServersMap,
+  McpServerSpec,
+  RemoteMcpProbeCategory,
+  RemoteMcpProbeResult,
+} from "./mcp";
 export type { FeatureSettings } from "./settings";
 
 export {

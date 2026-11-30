@@ -134,7 +134,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(191);
+    expect(renderer.commands.size).toBe(192);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -182,6 +182,7 @@ describe("Native ACL contract", () => {
       "preview_ssh_config_push",
       "apply_ssh_config_push",
       "probe_saved_model",
+      "probe_remote_mcp_server",
     ]) {
       expect(renderer.commands.has(command)).toBe(true);
     }
@@ -265,8 +266,11 @@ describe("Native ACL contract", () => {
 
     const modelLoop = permissions.get("allow-model-management-loop");
     const workspaceTransfer = permissions.get("allow-workspace-transfer");
+    const mcpRemoteProbe = permissions.get("allow-mcp-remote-probe");
     expect(modelLoop?.size).toBe(16);
     expect(workspaceTransfer?.size).toBe(16);
+    expect(mcpRemoteProbe?.size).toBe(1);
+    expect(mcpRemoteProbe?.has("probe_remote_mcp_server")).toBe(true);
     for (const command of [
       "list_ssh_push_profiles",
       "save_ssh_push_profile",

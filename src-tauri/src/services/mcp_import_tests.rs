@@ -41,6 +41,140 @@ impl Drop for HomeGuard {
     }
 }
 
+fn server(command: &str, targets: &[McpTargetId]) -> McpServer {
+    let mut apps = crate::app_config::McpApps::default();
+    for target in targets {
+        apps.set_enabled_for_target(target, true);
+    }
+    McpServer {
+        id: "managed".into(),
+        name: "Managed".into(),
+        server: json!({"command": command}),
+        apps,
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: vec![],
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn upsert_holds_non_codex_target_lock_through_sqlite_write() {
+    use futures::FutureExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let _guard = HomeGuard::new(home.path());
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let qoder = home.path().join(".qoderworkcn/mcp.json");
+    fs::create_dir_all(qoder.parent().unwrap()).unwrap();
+
+    // Pause the catalogue insert so the test thread can poll the exact lock
+    // used by toggle_target after the live write has finished.
+    let (ready, on_insert) = std::sync::mpsc::channel();
+    let wait = Duration::from_secs(10);
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Insert {
+                    table_name: "mcp_servers"
+                }
+            ) {
+                let (resume, paused) = std::sync::mpsc::channel::<()>();
+                if ready.send(resume).is_err() || paused.recv_timeout(wait).is_err() {
+                    return Authorization::Deny;
+                }
+            }
+            Authorization::Allow
+        }));
+    std::thread::scope(|scope| {
+        let worker = scope
+            .spawn(|| McpService::upsert_server(&state, server("echo", &[McpTargetId::QoderWork])));
+        let resume = on_insert.recv_timeout(wait).unwrap();
+        let held = state
+            .proxy_service
+            .lock_switch_for_app("qoderwork")
+            .now_or_never()
+            .is_none();
+        resume.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert!(held);
+    });
+    let live: serde_json::Value = serde_json::from_slice(&fs::read(qoder).unwrap()).unwrap();
+    assert_eq!(live["mcpServers"]["managed"]["command"], "echo");
+}
+
+#[test]
+#[serial_test::serial]
+fn failed_new_upsert_and_toggle_do_not_record_enabled_target() {
+    let home = tempfile::tempdir().unwrap();
+    let _guard = HomeGuard::new(home.path());
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let path = crate::codex_config::get_codex_config_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[broken").unwrap();
+
+    let error =
+        McpService::upsert_server(&state, server("echo", &[McpTargetId::Codex])).unwrap_err();
+    assert!(error.to_string().contains("codex"));
+    assert!(state.db.get_mcp_server("managed").unwrap().is_none());
+
+    McpService::upsert_server(&state, server("echo", &[])).unwrap();
+    assert!(McpService::toggle_target(&state, "managed", McpTargetId::Codex, true).is_err());
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "[broken");
+}
+
+#[test]
+#[serial_test::serial]
+fn failed_edit_restores_previous_projection_and_removes_new_projection() {
+    use McpTargetId::{Claude, Codex, QoderWork};
+
+    let home = tempfile::tempdir().unwrap();
+    let _guard = HomeGuard::new(home.path());
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let codex = crate::codex_config::get_codex_config_path();
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(&codex, "[mcp_servers.sibling]\ncommand = \"sibling\"\n").unwrap();
+    let qoder = home.path().join(".qoderworkcn/mcp.json");
+    fs::create_dir_all(qoder.parent().unwrap()).unwrap();
+    fs::write(&qoder, "{broken").unwrap();
+    let previous = server("old-command", &[Claude]);
+    McpService::upsert_server(&state, previous.clone()).unwrap();
+
+    let error =
+        McpService::upsert_server(&state, server("new-command", &[Claude, Codex, QoderWork]))
+            .unwrap_err();
+    assert!(error.to_string().contains("qoderwork"));
+    let saved = state.db.get_mcp_server("managed").unwrap().unwrap();
+    assert_eq!(saved.apps, previous.apps);
+    assert_eq!(saved.server, previous.server);
+    let live: serde_json::Value =
+        serde_json::from_slice(&fs::read(crate::config::get_claude_mcp_path()).unwrap()).unwrap();
+    assert_eq!(live["mcpServers"]["managed"]["command"], "old-command");
+    let live: toml::Value = toml::from_str(&fs::read_to_string(codex).unwrap()).unwrap();
+    assert!(live["mcp_servers"].get("managed").is_none());
+    assert_eq!(
+        live["mcp_servers"]["sibling"]["command"].as_str(),
+        Some("sibling")
+    );
+    assert_eq!(fs::read_to_string(qoder).unwrap(), "{broken");
+}
+
 fn seed_sources(home: &Path) -> Vec<u8> {
     let qoder = home.join(".qoderworkcn/mcp.json");
     fs::create_dir_all(qoder.parent().unwrap()).unwrap();

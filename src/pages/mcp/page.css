@@ -102,3 +102,16 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.fy-mcp-remote-probe-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.fy-mcp-install-facts {
+  display: grid;
+  gap: 10px;
+}
