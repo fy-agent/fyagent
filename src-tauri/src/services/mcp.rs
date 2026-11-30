@@ -98,6 +98,15 @@ impl McpService {
 
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
+        Self::upsert_server_if(state, server, |_| true).map(|_| ())
+    }
+
+    /// Check replacement under the same writer lock as the DB and live-file changes.
+    pub(super) fn upsert_server_if(
+        state: &AppState,
+        server: McpServer,
+        allow_replace: impl FnOnce(&McpServer) -> bool,
+    ) -> Result<bool, AppError> {
         // Validate even library-only entries, before any DB or live-file mutation.
         mcp::validate_server_spec(&server.server)?;
         // Codex MCP and Provider settings share config.toml. Serialize every
@@ -108,11 +117,11 @@ impl McpService {
                 .lock_switch_for_app(AppType::Codex.as_str()),
         );
         // 读取旧状态：用于处理“编辑时取消勾选某个应用”的场景（需要从对应 live 配置中移除）
-        let prev_apps = state
-            .db
-            .get_mcp_server(&server.id)?
-            .map(|s| s.apps)
-            .unwrap_or_default();
+        let previous = state.db.get_mcp_server(&server.id)?;
+        if previous.as_ref().is_some_and(|row| !allow_replace(row)) {
+            return Ok(false);
+        }
+        let prev_apps = previous.map(|s| s.apps).unwrap_or_default();
 
         // 处理禁用：若旧版本启用但新版本取消，则需要从该应用的 live 配置移除
         for target in McpTargetId::all() {
@@ -130,7 +139,7 @@ impl McpService {
         // 同步到各个启用的应用
         Self::sync_server_to_apps(&server)?;
 
-        Ok(())
+        Ok(true)
     }
 
     /// 删除 MCP 服务器

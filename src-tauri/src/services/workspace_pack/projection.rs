@@ -4,7 +4,7 @@
 //! text-only projections (zero raw database dumps, zero tool-output blobs,
 //! zero OAuth session tokens).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
 
@@ -232,6 +232,7 @@ fn split_mcp_server(server: &mut McpServer) -> Result<Option<McpSecretEntry>, &'
 pub fn split_mcp_secrets(
     servers: Vec<McpServer>,
     include_secrets: bool,
+    stripped_maps: &mut BTreeMap<String, Vec<String>>,
 ) -> (Vec<McpServer>, Vec<McpSecretEntry>, Vec<String>) {
     let mut sanitized = Vec::with_capacity(servers.len());
     let mut extracted = Vec::new();
@@ -240,8 +241,17 @@ pub fn split_mcp_secrets(
 
     for mut server in servers {
         match split_mcp_server(&mut server) {
-            Ok(Some(entry)) if include_secrets => extracted.push(entry),
-            Ok(Some(_)) => redacted_count += 1,
+            Ok(Some(entry)) => {
+                let fields: Vec<_> = entry.map_fields().map(str::to_owned).collect();
+                if !fields.is_empty() {
+                    stripped_maps.insert(server.id.clone(), fields);
+                }
+                if include_secrets {
+                    extracted.push(entry);
+                } else {
+                    redacted_count += 1;
+                }
+            }
             Ok(None) => {}
             Err(reason) => {
                 warnings.push(format!(

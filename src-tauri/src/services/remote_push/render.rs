@@ -1027,6 +1027,31 @@ mod tests {
                 true,
             ),
             (
+                "url_path",
+                json!({"type":"http", "url":"https://example.test/mcp/%73k-proj-path-canary"}),
+                true,
+            ),
+            (
+                "url_query_value",
+                json!({"type":"http", "url":"https://example.test/?page=%67hp_query_canary"}),
+                true,
+            ),
+            (
+                "url_fragment",
+                json!({"type":"http", "url":"https://example.test/#%65yJfragment.canary"}),
+                true,
+            ),
+            (
+                "url_fragment_value",
+                json!({"type":"http", "url":"https://example.test/#route?p=Bearer+fragment-canary"}),
+                true,
+            ),
+            (
+                "malformed_url",
+                json!({"type":"http", "url":"https://bad host/mcp/%73k-proj-path-canary"}),
+                true,
+            ),
+            (
                 "env",
                 json!({"command":"mcp", "env":{"API_KEY":"fixture"}}),
                 true,

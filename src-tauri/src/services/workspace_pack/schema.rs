@@ -9,7 +9,7 @@
 //!   [..+4]                       u32 secrets_len (0 if no encrypted secrets)
 //!   [..+secrets_len]             UTF-8 JSON `EncryptedSecretsEnvelope`
 
-use std::io::Read;
+use std::{collections::BTreeMap, io::Read};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -174,6 +174,10 @@ pub struct WorkspacePackPayload {
     pub models: Vec<ProjectedModelConfig>,
     pub custom_templates: Vec<CustomGatewayTemplate>,
     pub mcp_servers: Vec<McpServer>,
+    /// Only field names are public. An empty index means no maps were stripped;
+    /// older v1 packs omitted the index and cannot make that distinction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripped_mcp_maps: Option<BTreeMap<String, Vec<String>>>,
     pub prompts: Vec<ProjectedPromptEntry>,
     pub skills: Vec<ProjectedSkillEntry>,
     pub sessions: Vec<ProjectedSessionEntry>,
@@ -206,6 +210,18 @@ pub struct McpSecretEntry {
     pub args: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+impl McpSecretEntry {
+    pub(super) fn map_fields(&self) -> impl Iterator<Item = &'static str> + '_ {
+        [
+            ("env", &self.env),
+            ("headers", &self.headers),
+            ("http_headers", &self.http_headers),
+        ]
+        .into_iter()
+        .filter_map(|(name, map)| (!map.is_empty()).then_some(name))
+    }
 }
 
 impl Drop for McpSecretEntry {
