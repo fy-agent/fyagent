@@ -17,7 +17,7 @@
 //!   still preserved as the Hermes assignment state
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::app_config::{McpApps, McpServer, MultiAppConfig};
 use crate::error::AppError;
@@ -113,6 +113,13 @@ fn convert_to_hermes_format(spec: &Value) -> Result<Value, AppError> {
 // Format Conversion: Hermes -> FyAgent
 // ============================================================================
 
+fn has_implicit_http(spec: &Value) -> bool {
+    spec.get("url").is_some()
+        && spec.get("command").is_none()
+        && spec.get("transport").is_none()
+        && spec.get("type").is_none()
+}
+
 /// Convert Hermes format to FyAgent unified format
 ///
 /// Conversion rules:
@@ -184,6 +191,22 @@ fn convert_from_hermes_format(id: &str, spec: &Value) -> Result<Value, AppError>
 /// 3. Set `enabled: true`
 /// 4. Write back
 pub fn sync_single_server_to_hermes(id: &str, server_spec: &Value) -> Result<(), AppError> {
+    write_server_to_hermes(id, server_spec, false)
+}
+
+pub(crate) fn sync_imported_server_to_hermes(
+    id: &str,
+    server_spec: &Value,
+) -> Result<(), AppError> {
+    validate_server_spec(server_spec)?;
+    write_server_to_hermes(id, server_spec, true)
+}
+
+fn write_server_to_hermes(
+    id: &str,
+    server_spec: &Value,
+    after_import: bool,
+) -> Result<(), AppError> {
     if !should_sync_hermes_mcp() {
         return Ok(());
     }
@@ -196,6 +219,15 @@ pub fn sync_single_server_to_hermes(id: &str, server_spec: &Value) -> Result<(),
 
         let merged_json = if let Some(existing_yaml) = servers.get(&id_yaml) {
             let existing_json = hermes_config::yaml_to_json(existing_yaml)?;
+            // Older imports stored an unmarked remote as SSE. Retain Hermes'
+            // native HTTP default when projecting that same entry after import.
+            if after_import && server_spec["type"] == "sse" && has_implicit_http(&existing_json) {
+                let mut native_spec = convert_from_hermes_format(id, &existing_json)?;
+                native_spec["type"] = "sse".into();
+                if super::server_specs_are_equivalent(server_spec, &native_spec) {
+                    return Ok(());
+                }
+            }
             merge_hermes_spec(&existing_json, &hermes_spec)
         } else {
             hermes_spec.clone()
@@ -256,7 +288,10 @@ pub fn remove_server_from_hermes(id: &str) -> Result<(), AppError> {
 /// Existing servers preserve the source Hermes enable flag without overwriting
 /// other fields. Explicitly disabled source entries are carried to the
 /// persistence boundary only to clear an existing assignment.
-pub fn import_from_hermes(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+pub fn import_from_hermes(
+    config: &mut MultiAppConfig,
+    implicit_http: &mut HashSet<String>,
+) -> Result<usize, AppError> {
     let yaml_map = hermes_config::get_mcp_servers_yaml()?;
     if yaml_map.is_empty() {
         return Ok(0);
@@ -303,6 +338,10 @@ pub fn import_from_hermes(config: &mut MultiAppConfig) -> Result<usize, AppError
             log::warn!("Skip invalid MCP server '{id}' after conversion: {e}");
             errors.push(format!("{id}: {e}"));
             continue;
+        }
+
+        if has_implicit_http(&spec_json) {
+            implicit_http.insert(id.clone());
         }
 
         if let Some(existing) = servers.get_mut(&id) {

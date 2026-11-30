@@ -39,6 +39,7 @@ pub use gemini::{
 pub use grokbuild::{
     import_from_grokbuild, remove_server_from_grokbuild, sync_single_server_to_grokbuild,
 };
+pub(crate) use hermes::sync_imported_server_to_hermes;
 pub use hermes::{import_from_hermes, remove_server_from_hermes, sync_single_server_to_hermes};
 pub use import_result::{
     McpImportCounts, McpImportReport, McpImportSourceResult, McpProjectionFailure, McpServerView,

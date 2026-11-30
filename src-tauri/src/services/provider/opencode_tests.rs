@@ -287,7 +287,10 @@ fn opencode_jsonc_provider_and_mcp_workflows_preserve_comments() {
 
     let mut config = crate::app_config::MultiAppConfig::default();
     let before_import = fs::read(&path).unwrap();
-    assert_eq!(crate::mcp::import_from_opencode(&mut config).unwrap(), 1);
+    assert_eq!(
+        crate::mcp::import_from_opencode(&mut config, &mut Default::default()).unwrap(),
+        1
+    );
     assert_eq!(fs::read(&path).unwrap(), before_import);
     assert_eq!(
         config.mcp.servers.as_ref().unwrap()["existing"].server["command"],

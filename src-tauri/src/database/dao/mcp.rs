@@ -8,6 +8,7 @@ use crate::error::AppError;
 use crate::mcp::McpImportCounts;
 use indexmap::IndexMap;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashSet;
 
 // Stable, credential-free provenance fits the existing portable settings store.
 // It is written in the same source transaction as the row/assignment changes.
@@ -330,6 +331,15 @@ impl Database {
         servers: &[McpServer],
         target: &McpTargetId,
     ) -> Result<McpImportCounts, AppError> {
+        self.import_mcp_servers_with_implicit_http(servers, target, &HashSet::new())
+    }
+
+    pub(crate) fn import_mcp_servers_with_implicit_http(
+        &self,
+        servers: &[McpServer],
+        target: &McpTargetId,
+        implicit_http: &HashSet<String>,
+    ) -> Result<McpImportCounts, AppError> {
         let column = mcp_target_column(target);
         let mut conn = lock_conn!(self.conn);
         let transaction = conn
@@ -353,7 +363,13 @@ impl Database {
                 .map_err(|e| AppError::Database(e.to_string()))?;
 
             if let Some(existing) = existing {
-                if !crate::mcp::server_specs_are_equivalent(&existing.server, &server.server) {
+                let mut comparable = existing.server;
+                // Older adapters inferred SSE from unmarked Hermes/OpenCode URLs.
+                // Compare only that inferred type as HTTP; retain the durable spec.
+                if implicit_http.contains(&server.id) && comparable["type"] == "sse" {
+                    comparable["type"] = "http".into();
+                }
+                if !crate::mcp::server_specs_are_equivalent(&comparable, &server.server) {
                     return Err(AppError::McpValidation(format!(
                         "MCP 服务器 '{}' 在多个应用中的配置冲突；未合并 {} 分配",
                         server.id,

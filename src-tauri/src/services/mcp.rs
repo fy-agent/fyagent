@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::app_config::{AppType, McpServer, McpTargetId};
 use crate::error::AppError;
@@ -308,13 +308,14 @@ impl McpService {
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(target.as_str()));
         let mut config = crate::app_config::MultiAppConfig::default();
+        let mut implicit_http = HashSet::new();
         match target {
             McpTargetId::Claude => mcp::import_from_claude(&mut config)?,
             McpTargetId::Codex => mcp::import_from_codex(&mut config)?,
             McpTargetId::Gemini => mcp::import_from_gemini(&mut config)?,
             McpTargetId::GrokBuild => mcp::import_from_grokbuild(&mut config)?,
-            McpTargetId::OpenCode => mcp::import_from_opencode(&mut config)?,
-            McpTargetId::Hermes => mcp::import_from_hermes(&mut config)?,
+            McpTargetId::OpenCode => mcp::import_from_opencode(&mut config, &mut implicit_http)?,
+            McpTargetId::Hermes => mcp::import_from_hermes(&mut config, &mut implicit_http)?,
             McpTargetId::WorkBuddy => mcp::import_from_workbuddy(&mut config)?,
             McpTargetId::QoderWork => mcp::import_from_qoderwork(&mut config)?,
             McpTargetId::TraeWork => mcp::import_from_traework(&mut config)?,
@@ -325,7 +326,9 @@ impl McpService {
             .unwrap_or_default()
             .into_values()
             .collect::<Vec<_>>();
-        state.db.import_mcp_servers_with_report(&imported, &target)
+        state
+            .db
+            .import_mcp_servers_with_implicit_http(&imported, &target, &implicit_http)
     }
 
     /// Each selected source keeps its own atomic DAO transaction. Failures do
@@ -376,7 +379,7 @@ impl McpService {
             // A read failure after accepted transactions must not erase their
             // counts or prevent other targets from being attempted.
             let failures = match Self::get_all_servers(state) {
-                Ok(servers) => Self::project_servers_to_target_failures(&servers, &target),
+                Ok(servers) => Self::project_servers_to_target_failures(&servers, &target, true),
                 Err(error) => vec![(None, error)],
             };
             for (server_id, error) in failures {
@@ -474,7 +477,7 @@ impl McpService {
             return crate::claude_mcp::sync_collection(servers);
         }
         let mut failures: IndexMap<String, Vec<String>> = IndexMap::new();
-        for (server_id, error) in Self::project_servers_to_target_failures(servers, target) {
+        for (server_id, error) in Self::project_servers_to_target_failures(servers, target, false) {
             failures
                 .entry(error.to_string())
                 .or_default()
@@ -499,6 +502,7 @@ impl McpService {
     fn project_servers_to_target_failures(
         servers: &IndexMap<String, McpServer>,
         target: &McpTargetId,
+        after_import: bool,
     ) -> Vec<(Option<String>, AppError)> {
         if *target == McpTargetId::Claude {
             return crate::claude_mcp::sync_collection(servers)
@@ -508,10 +512,12 @@ impl McpService {
         }
         let mut failures = Vec::new();
         for server in servers.values() {
-            let result = if server.apps.is_enabled_for_target(target) {
-                Self::sync_server_to_target(server, target)
-            } else {
+            let result = if !server.apps.is_enabled_for_target(target) {
                 Self::remove_server_from_target(&server.id, target)
+            } else if after_import && *target == McpTargetId::Hermes {
+                mcp::sync_imported_server_to_hermes(&server.id, &server.server)
+            } else {
+                Self::sync_server_to_target(server, target)
             };
             if let Err(error) = result {
                 failures.push((Some(server.id.clone()), error));
