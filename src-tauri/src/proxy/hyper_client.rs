@@ -481,11 +481,11 @@ async fn send_raw_request(
     let stream = if let Some(proxy) = proxy_url {
         connect_via_proxy(proxy, host, port).await?
     } else {
-        ProxyStream::Tcp(
+        tokio::io::BufReader::new(ProxyStream::Tcp(
             tokio::net::TcpStream::connect((host, port))
                 .await
                 .map_err(|e| ProxyError::ForwardFailed(format!("TCP connect failed: {e}")))?,
-        )
+        ))
     };
 
     if scheme == "https" {
@@ -524,6 +524,85 @@ async fn send_raw_request(
     }
 }
 
+const MAX_CONNECT_LINE_BYTES: usize = 8 * 1024;
+const MAX_CONNECT_HEAD_BYTES: usize = 32 * 1024;
+const MAX_CONNECT_HEADER_LINES: usize = 64;
+
+/// URL userinfo uses percent escapes, while a literal '+' stays a plus.
+fn append_decoded_userinfo(field: &str, credentials: &mut Vec<u8>) {
+    let mut bytes = field.as_bytes();
+    while let Some((&byte, rest)) = bytes.split_first() {
+        if let [b'%', high, low, tail @ ..] = bytes {
+            if let (Some(high), Some(low)) = (
+                char::from(*high).to_digit(16),
+                char::from(*low).to_digit(16),
+            ) {
+                credentials.push(((high << 4) | low) as u8);
+                bytes = tail;
+                continue;
+            }
+        }
+        credentials.push(byte);
+        bytes = rest;
+    }
+}
+
+fn proxy_basic_authorization(parsed: &url::Url) -> Option<String> {
+    use base64::Engine;
+
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return None;
+    }
+    let mut credentials = Vec::new();
+    append_decoded_userinfo(parsed.username(), &mut credentials);
+    credentials.push(b':');
+    append_decoded_userinfo(parsed.password().unwrap_or_default(), &mut credentials);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
+    Some(format!("Proxy-Authorization: Basic {encoded}\r\n"))
+}
+
+async fn read_connect_response(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> Result<(), ProxyError> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    let mut remaining = MAX_CONNECT_HEAD_BYTES;
+    let mut line = Vec::new();
+    // Status line, up to 64 header fields, then the terminating empty line.
+    for index in 0..=MAX_CONNECT_HEADER_LINES + 1 {
+        line.clear();
+        let budget = remaining.min(MAX_CONNECT_LINE_BYTES);
+        let count = (&mut *reader)
+            .take(budget as u64)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|e| ProxyError::ForwardFailed(format!("CONNECT read failed: {e}")))?;
+        if !line.ends_with(b"\n") {
+            return Err(ProxyError::ForwardFailed(
+                "CONNECT response exceeded a byte limit or ended before a newline".into(),
+            ));
+        }
+        remaining -= count;
+        if index == 0 {
+            let mut fields = line.split(|byte| byte.is_ascii_whitespace());
+            match (fields.next(), fields.next()) {
+                (Some(b"HTTP/1.1" | b"HTTP/1.0"), Some(b"200")) => {}
+                (Some(b"HTTP/1.1" | b"HTTP/1.0"), Some(b"407")) => {
+                    return Err(ProxyError::AuthError(
+                        "Proxy authentication required (407)".into(),
+                    ));
+                }
+                _ => return Err(ProxyError::ForwardFailed("Proxy CONNECT rejected".into())),
+            }
+        } else if line == b"\r\n" || line == b"\n" {
+            return Ok(());
+        }
+    }
+    Err(ProxyError::ForwardFailed(
+        "Too many CONNECT response headers".into(),
+    ))
+}
+
 /// Establish a connection through an HTTP CONNECT proxy tunnel.
 ///
 /// 1. Connect TCP to the proxy server (TLS-wrapped when `https://` proxy)
@@ -534,9 +613,8 @@ async fn connect_via_proxy(
     proxy_url: &str,
     target_host: &str,
     target_port: u16,
-) -> Result<ProxyStream, ProxyError> {
-    use base64::Engine;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+) -> Result<tokio::io::BufReader<ProxyStream>, ProxyError> {
+    use tokio::io::{AsyncWriteExt, BufReader};
 
     let parsed = url::Url::parse(proxy_url)
         .map_err(|e| ProxyError::ForwardFailed(format!("Invalid proxy URL: {e}")))?;
@@ -547,16 +625,6 @@ async fn connect_via_proxy(
     let proxy_port = parsed
         .port()
         .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
-
-    // Build Proxy-Authorization header if credentials are present
-    let proxy_auth = if !parsed.username().is_empty() {
-        let password = parsed.password().unwrap_or("");
-        let credentials = format!("{}:{}", parsed.username(), password);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
-        Some(format!("Proxy-Authorization: Basic {encoded}\r\n"))
-    } else {
-        None
-    };
 
     // Connect to the proxy
     let tcp = tokio::net::TcpStream::connect((proxy_host, proxy_port))
@@ -582,8 +650,8 @@ async fn connect_via_proxy(
         "CONNECT {target_host}:{target_port} HTTP/1.1\r\n\
          Host: {target_host}:{target_port}\r\n"
     );
-    if let Some(auth) = &proxy_auth {
-        connect_req.push_str(auth);
+    if let Some(auth) = proxy_basic_authorization(&parsed) {
+        connect_req.push_str(&auth);
     }
     connect_req.push_str("\r\n");
 
@@ -596,49 +664,15 @@ async fn connect_via_proxy(
         .await
         .map_err(|e| ProxyError::ForwardFailed(format!("CONNECT flush failed: {e}")))?;
 
-    // Read the proxy's response status line
-    let mut reader = BufReader::new(&mut stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|e| ProxyError::ForwardFailed(format!("CONNECT read failed: {e}")))?;
-
-    // Expect "HTTP/1.1 200 ..." or "HTTP/1.0 200 ..."
-    if !status_line.contains(" 200 ") {
-        if status_line.contains(" 407 ") {
-            return Err(ProxyError::AuthError(format!(
-                "Proxy authentication required (407): {}",
-                status_line.trim()
-            )));
-        }
-        return Err(ProxyError::ForwardFailed(format!(
-            "Proxy CONNECT rejected: {}",
-            status_line.trim()
-        )));
-    }
-
-    // Drain remaining response headers (until empty line)
-    loop {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| ProxyError::ForwardFailed(format!("CONNECT header read: {e}")))?;
-        if line.trim().is_empty() {
-            break;
-        }
-    }
-    // BufReader might have buffered data; drop it to get raw stream back.
-    // Since CONNECT response is headers-only (no body), and we read until \r\n\r\n,
-    // the BufReader buffer should be empty at this point.
-    drop(reader);
+    // Keep any bytes read ahead after the header terminator for the tunnel.
+    let mut reader = BufReader::new(stream);
+    read_connect_response(&mut reader).await?;
 
     log::debug!(
         "[HyperClient] CONNECT tunnel established via {proxy_host}:{proxy_port} -> {target_host}:{target_port}"
     );
 
-    Ok(stream)
+    Ok(reader)
 }
 
 /// Lazily-initialized TLS connector for raw connections.
@@ -841,6 +875,78 @@ impl<S: Unpin> tokio::io::AsyncWrite for WriteFilter<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_basic_auth_decodes_userinfo_once_and_preserves_literal_plus() {
+        use base64::Engine;
+
+        for (url, expected) in [
+            ("http://user:pass@proxy.test", b"user:pass".as_slice()),
+            (
+                "http://u%40mail:p%25%23+%2540@proxy.test",
+                b"u@mail:p%#+%40",
+            ),
+            ("http://u:%ff@proxy.test", b"u:\xff"),
+        ] {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(expected);
+            assert_eq!(
+                proxy_basic_authorization(&url::Url::parse(url).unwrap()),
+                Some(format!("Proxy-Authorization: Basic {encoded}\r\n"))
+            );
+        }
+        assert!(
+            proxy_basic_authorization(&url::Url::parse("http://proxy.test").unwrap()).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_response_accepts_header_limit_and_preserves_tunnel_bytes() {
+        use tokio::io::AsyncReadExt;
+
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\n{}\r\ntunnel",
+            "X: y\r\n".repeat(MAX_CONNECT_HEADER_LINES)
+        );
+        let mut reader = tokio::io::BufReader::new(reply.as_bytes());
+        read_connect_response(&mut reader).await.unwrap();
+        let mut tunneled = String::new();
+        reader.read_to_string(&mut tunneled).await.unwrap();
+        assert_eq!(tunneled, "tunnel");
+    }
+
+    #[tokio::test]
+    async fn connect_response_rejects_unterminated_oversized_and_excess_headers() {
+        let status = "HTTP/1.1 200 OK\r\n";
+        let full_line = format!("X:{}\r\n", "a".repeat(MAX_CONNECT_LINE_BYTES - 4));
+        for reply in [
+            "x".repeat(MAX_CONNECT_LINE_BYTES + 1),
+            format!(
+                "{status}{full_line}{}",
+                "x".repeat(MAX_CONNECT_LINE_BYTES + 1)
+            ),
+            format!(
+                "{status}{}\r\n",
+                full_line.repeat(MAX_CONNECT_HEAD_BYTES / MAX_CONNECT_LINE_BYTES)
+            ),
+            format!(
+                "{status}{}\r\n",
+                "X: y\r\n".repeat(MAX_CONNECT_HEADER_LINES + 1)
+            ),
+            format!("{status}X: y\r\n"),
+        ] {
+            assert!(matches!(
+                read_connect_response(&mut reply.as_bytes()).await,
+                Err(ProxyError::ForwardFailed(_))
+            ));
+        }
+        assert!(matches!(
+            read_connect_response(
+                &mut b"HTTP/1.0 407 Proxy Authentication Required\r\n".as_slice()
+            )
+            .await,
+            Err(ProxyError::AuthError(_))
+        ));
+    }
 
     fn buffered_with_content_type(content_type: Option<&str>) -> ProxyResponse {
         let mut headers = http::HeaderMap::new();

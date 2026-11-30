@@ -39,11 +39,54 @@ use futures::StreamExt;
 use http::Extensions;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tauri::Manager;
 use tokio::sync::RwLock;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
+
+/// Reject a provider pointing back to this server before upstream auth or I/O.
+fn check_upstream_listener(base_url: &str, listener: SocketAddr) -> Result<(), ProxyError> {
+    let url = url::Url::parse(base_url)
+        .map_err(|_| ProxyError::ConfigError("上游供应商地址无效".into()))?;
+    if url.port_or_known_default() != Some(listener.port()) {
+        return Ok(());
+    }
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip).to_canonical()),
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            if !host.eq_ignore_ascii_case("localhost") && !host.ends_with(".localhost") {
+                return Ok(());
+            }
+            None
+        }
+        None => return Ok(()),
+    };
+    if let Some(ip) = ip {
+        let bound = listener.ip().to_canonical();
+        if !ip.is_loopback() && !ip.is_unspecified() && ip != bound {
+            if !bound.is_unspecified() || (bound.is_ipv4() && ip.is_ipv6()) {
+                return Ok(());
+            }
+            // A wildcard socket also listens on local interface addresses. Ask the
+            // OS whether this exact literal is assigned locally; no packets are sent.
+            if let Err(err) = std::net::UdpSocket::bind(SocketAddr::new(ip, 0)) {
+                if err.kind() == std::io::ErrorKind::AddrNotAvailable {
+                    return Ok(());
+                }
+                return Err(ProxyError::InvalidRequest(
+                    "无法确认上游地址是否指向本地代理".into(),
+                ));
+            }
+        }
+    }
+    Err(ProxyError::InvalidRequest(
+        "上游供应商地址指向本地代理监听端口，请修改供应商配置".into(),
+    ))
+}
 
 /// Whether the upstream belongs to the OpenCode gateway (`opencode.ai`).
 ///
@@ -1259,6 +1302,18 @@ impl RequestForwarder {
         // 使用适配器提取 base_url
         let mut base_url = adapter.extract_base_url(provider)?;
 
+        let listener = {
+            let status = self.status.read().await;
+            status
+                .address
+                .parse()
+                .ok()
+                .map(|ip| SocketAddr::new(ip, status.port))
+        };
+        if let Some(listener) = listener {
+            check_upstream_listener(&base_url, listener)?;
+        }
+
         let is_full_url = provider
             .meta
             .as_ref()
@@ -1524,6 +1579,9 @@ impl RequestForwarder {
 
                 // 只在动态 endpoint 与当前 base_url 不同时替换
                 if dynamic_endpoint != base_url {
+                    if let Some(listener) = listener {
+                        check_upstream_listener(&dynamic_endpoint, listener)?;
+                    }
                     log::debug!("[Copilot] 使用动态 API endpoint");
                     base_url = dynamic_endpoint;
                 }
@@ -3023,6 +3081,7 @@ impl RequestForwarder {
         let mut replay_chunks: Vec<Bytes> = Vec::new();
         let mut parse_buffer = String::new();
         let mut utf8_remainder = Vec::new();
+        let mut inspected = 0;
 
         loop {
             let next = if self.streaming_first_byte_timeout.is_zero() {
@@ -3061,7 +3120,17 @@ impl RequestForwarder {
                     "Failed while validating Responses stream start: {error}"
                 ))
             })?;
-            crate::proxy::sse::append_utf8_safe(&mut parse_buffer, &mut utf8_remainder, &chunk);
+            if chunk.is_empty() {
+                continue;
+            }
+            // Replay the original bytes, but copy only the remaining inspection budget.
+            let len = chunk.len().min(MAX_PRIME_BYTES - inspected);
+            crate::proxy::sse::append_utf8_safe(
+                &mut parse_buffer,
+                &mut utf8_remainder,
+                &chunk[..len],
+            );
+            inspected += len;
             replay_chunks.push(chunk);
 
             // Some compatible gateways ignore `stream:true` and return a complete
@@ -3083,7 +3152,7 @@ impl RequestForwarder {
                 }
             }
 
-            if replay_chunks.iter().map(Bytes::len).sum::<usize>() >= MAX_PRIME_BYTES {
+            if inspected == MAX_PRIME_BYTES {
                 log::warn!(
                     "[Claude/Responses] semantic stream priming exceeded {MAX_PRIME_BYTES} bytes; committing buffered stream"
                 );
@@ -5597,6 +5666,34 @@ mod tests {
     }
 
     #[test]
+    fn upstream_loop_guard_compares_parsed_host_and_effective_port() {
+        let listener = "192.168.1.20:80".parse().unwrap();
+        for url in [
+            "http://localhost/v1",
+            "http://LOCALHOST.:80",
+            "http://app.localhost",
+            "http://127.0.0.2",
+            "http://[::1]",
+            "http://[::ffff:127.0.0.1]",
+            "http://0.0.0.0",
+            "http://[::]",
+            "http://192.168.1.20/v1",
+        ] {
+            let error = check_upstream_listener(url, listener).unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:49152",
+            "https://localhost/v1",
+            "http://localhost.example",
+            "http://192.168.1.21",
+            "http://example.test/127.0.0.1:80",
+        ] {
+            check_upstream_listener(url, listener).unwrap();
+        }
+    }
+
+    #[test]
     fn invalid_client_history_is_not_retryable() {
         let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
         let provider = test_provider_with_type(None);
@@ -7340,6 +7437,44 @@ mod tests {
             );
             assert_eq!(breaker(&fwd, "p1").await, Some((1, 1)));
             assert_eq!(breaker(&fwd, "p2").await, Some((1, 0)));
+        }
+
+        #[tokio::test]
+        async fn self_target_stops_before_transport_failover_or_breaker_accounting() {
+            let fwd = forwarder(2, "p1");
+            {
+                let mut status = fwd.status.write().await;
+                status.running = true;
+                status.address = "::".into();
+                status.port = 49199;
+            }
+            let target = Upstream {
+                base_url: "http://[::1]:49199".into(),
+                requests: Default::default(),
+            };
+            let err = expect_err(
+                send(
+                    &fwd,
+                    vec![provider("p1", &target), provider("p2", &target)],
+                    plain_body(),
+                )
+                .await,
+            );
+            assert!(
+                matches!(err.error, ProxyError::InvalidRequest(ref message) if message.contains("本地代理监听端口"))
+            );
+            assert_eq!(err.provider.unwrap().id, "p1");
+            let stats = fwd
+                .router
+                .get_circuit_breaker_stats("p1", "claude")
+                .await
+                .unwrap();
+            assert_eq!((stats.total_requests, stats.failed_requests), (0, 0));
+            assert!(fwd
+                .router
+                .get_circuit_breaker_stats("p2", "claude")
+                .await
+                .is_none());
         }
 
         #[tokio::test]
