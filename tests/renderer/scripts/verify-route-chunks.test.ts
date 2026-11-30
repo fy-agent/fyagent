@@ -66,6 +66,11 @@ async function fixture(
   manifest[RENDERER_NESTED_SUBSCRIPTION_PORT.importer].dynamicImports = [
     RENDERER_NESTED_SUBSCRIPTION_PORT.entry,
   ];
+  const updateSection = "shared/features/app-updater-ui/UpdateSection.tsx";
+  manifest[updateSection] = { file: "assets/updates.js", isDynamicEntry: true };
+  manifest["widgets/app-shell/AboutDialog.tsx"].dynamicImports = [
+    updateSection,
+  ];
   patch?.(manifest);
   await Promise.all([
     writeFile(path.join(root, "assets/index.js"), "entry"),
@@ -110,6 +115,9 @@ describe("verifyRouteChunks", () => {
     expect(result.deferredPortChunks.map(({ key }) => key)).toContain(
       "shared/platform/tauri/feature-ports/sessionMigration.ts",
     );
+    expect(result.deferredPortChunks.map(({ key }) => key)).toContain(
+      "shared/platform/tauri/app-updater.ts",
+    );
     expect(result.deferredPortChunks).toHaveLength(
       RENDERER_DEFERRED_PORT_ENTRIES.length,
     );
@@ -122,6 +130,7 @@ describe("verifyRouteChunks", () => {
 
   it.each([
     RENDERER_ROUTE_ENTRIES[0],
+    "shared/features/app-updater-ui/UpdateSection.tsx",
     ...RENDERER_DEFERRED_PORT_ENTRIES,
     ...RENDERER_DEFERRED_SHELL_ENTRIES,
   ])("rejects %s if it leaks into the initial graph", async (key) => {
@@ -144,6 +153,17 @@ describe("verifyRouteChunks", () => {
     });
     await expect(verifyRouteChunks({ distributionDirectory })).rejects.toThrow(
       "must dynamically import exactly",
+    );
+  });
+
+  it("rejects an eager About update card", async () => {
+    const distributionDirectory = await fixture((manifest) => {
+      manifest["widgets/app-shell/AboutDialog.tsx"].imports = [
+        "shared/features/app-updater-ui/UpdateSection.tsx",
+      ];
+    });
+    await expect(verifyRouteChunks({ distributionDirectory })).rejects.toThrow(
+      "lazy-load the update section",
     );
   });
 

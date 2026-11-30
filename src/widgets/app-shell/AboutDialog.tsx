@@ -1,11 +1,14 @@
-import { useRef } from "react";
+import { lazy, Suspense, useRef } from "react";
 
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
-import { useAppVersion } from "../../shared/features/useAppVersion";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import "./about-dialog.css";
+
+const UpdateSection = lazy(
+  () => import("../../shared/features/app-updater-ui/UpdateSection"),
+);
 
 const projectUrl = "https://github.com/fy-agent/fyagent";
 
@@ -22,7 +25,6 @@ export default function AboutDialog({
   databaseRecoveryOriginRef: DialogOriginRef;
   onOpenDatabaseRecovery: () => void;
 }) {
-  const version = useAppVersion(open);
   const closeRef = useRef<HTMLButtonElement>(null);
 
   return (
@@ -31,6 +33,7 @@ export default function AboutDialog({
       onOpenChange={onOpenChange}
       originRef={originRef}
       initialFocusRef={closeRef}
+      size="comfortable"
       title="关于 FyAgent"
       description="在一个地方安装 AI 软件、连接模型，并管理项目所需的配置。"
       actions={
@@ -40,24 +43,9 @@ export default function AboutDialog({
       }
     >
       <div className="fy-about-content">
-        <div className="fy-about-version" aria-live="polite">
-          <span>当前版本</span>
-          {version.data ? (
-            <strong>{version.data}</strong>
-          ) : version.isError ? (
-            <>
-              <span>版本信息暂不可用</span>
-              <Button
-                onClick={() => void version.refetch()}
-                disabled={version.isFetching}
-              >
-                {version.isFetching ? "正在读取…" : "重新读取"}
-              </Button>
-            </>
-          ) : (
-            <span>正在读取…</span>
-          )}
-        </div>
+        <Suspense fallback={<p aria-live="polite">正在读取更新信息…</p>}>
+          <UpdateSection dialogReturnRef={closeRef} />
+        </Suspense>
         <div className="fy-about-links">
           <Button
             aria-haspopup="dialog"
@@ -67,9 +55,6 @@ export default function AboutDialog({
           >
             本机备份与恢复
           </Button>
-          <ExternalLinkButton url={`${projectUrl}/releases`}>
-            查看更新
-          </ExternalLinkButton>
           <ExternalLinkButton url={`${projectUrl}/issues`}>
             帮助与反馈
           </ExternalLinkButton>
@@ -78,6 +63,9 @@ export default function AboutDialog({
           <summary>发布与许可</summary>
           <div className="fy-about-links">
             <ExternalLinkButton url={projectUrl}>项目主页</ExternalLinkButton>
+            <ExternalLinkButton url={`${projectUrl}/releases`}>
+              GitHub Releases 手动下载
+            </ExternalLinkButton>
             <ExternalLinkButton url={`${projectUrl}/blob/main/LICENSING.md`}>
               软件许可
             </ExternalLinkButton>

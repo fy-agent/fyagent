@@ -8,3 +8,11 @@
   min-height: 36px;
   padding: 6px 12px;
 }
+
+.fy-about-update-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--fy-radius-circle);
+  background: var(--fy-accent);
+}

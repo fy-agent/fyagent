@@ -1,0 +1,113 @@
+.fy-about-update-card {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 18px 20px;
+  background: var(--fy-surface-soft);
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+}
+.fy-about-update-card .fy-control-button {
+  border-radius: var(--fy-radius-pill);
+}
+.fy-update-row,
+.fy-update-identity,
+.fy-update-version,
+.fy-update-actions,
+.fy-update-source-options,
+.fy-update-source-options label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.fy-update-row {
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.fy-update-version strong {
+  color: var(--fy-text);
+  font-size: var(--fy-font-section-title);
+  font-weight: var(--fy-weight-semibold);
+  overflow-wrap: anywhere;
+}
+.fy-update-description,
+.fy-update-progress,
+.fy-update-version span,
+.fy-update-notes,
+.fy-update-preferences {
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-control);
+  line-height: var(--fy-line-body);
+}
+.fy-update-description,
+.fy-update-error {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.fy-update-progress {
+  display: grid;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.fy-update-progress progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--fy-accent);
+}
+.fy-update-notes {
+  max-height: 8.5rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.fy-update-notes ul {
+  margin: 4px 0 0;
+  padding-inline-start: 1.35em;
+}
+.fy-update-settings {
+  border-top: 1px solid var(--fy-divider);
+  padding-top: 6px;
+}
+.fy-update-disclosure {
+  justify-content: space-between;
+  width: 100%;
+  padding-inline: 0;
+}
+.fy-update-preferences {
+  display: grid;
+  gap: 12px;
+  padding-top: 8px;
+}
+.fy-update-source {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.fy-update-source legend {
+  margin-bottom: 4px;
+  padding: 0;
+  font-weight: var(--fy-weight-medium);
+}
+.fy-update-source-options {
+  gap: 4px 16px;
+}
+.fy-update-source-options label {
+  min-height: 32px;
+  gap: 5px;
+}
+.fy-update-source-options input {
+  margin: 0;
+  accent-color: var(--fy-accent);
+}
+.fy-update-mirror {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  margin-top: 4px;
+}
+.fy-update-error {
+  grid-column: 1 / -1;
+  color: var(--fy-danger-text);
+  font-size: var(--fy-font-control);
+}

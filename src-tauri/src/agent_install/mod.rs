@@ -16,6 +16,9 @@ mod sources;
 mod types;
 mod windows;
 
+#[cfg(target_os = "windows")]
+pub(crate) use windows::verify_pinned_authenticode;
+
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 

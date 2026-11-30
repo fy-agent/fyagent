@@ -31,15 +31,17 @@ describe("About dialog", () => {
       await vi.dynamicImportSettled();
     });
     const dialog = await screen.findByRole("dialog", { name: "关于 FyAgent" });
-    expect(await within(dialog).findByText("9.8.7")).toBeVisible();
+    expect(await within(dialog).findByText("当前版本 v9.8.7")).toBeVisible();
     expect(readVersion).toHaveBeenCalledTimes(1);
     expect(openExternal).not.toHaveBeenCalled();
     const details = within(dialog).getByText("发布与许可").closest("details");
     expect(details).not.toHaveAttribute("open");
-    await user.click(within(dialog).getByRole("button", { name: "查看更新" }));
-    expect(openExternal).toHaveBeenLastCalledWith(
-      "https://github.com/fy-agent/fyagent/releases",
-    );
+    expect(
+      within(dialog).getByRole("button", { name: "检查更新" }),
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByText("仅桌面客户端支持应用内更新"),
+    ).toBeVisible();
     await user.click(
       within(dialog).getByRole("button", { name: "帮助与反馈" }),
     );
@@ -48,6 +50,12 @@ describe("About dialog", () => {
     );
     await user.click(within(dialog).getByText("发布与许可"));
     expect(details).toHaveAttribute("open");
+    await user.click(
+      within(dialog).getByRole("button", { name: "GitHub Releases 手动下载" }),
+    );
+    expect(openExternal).toHaveBeenLastCalledWith(
+      "https://github.com/fy-agent/fyagent/releases",
+    );
     await user.click(within(dialog).getByRole("button", { name: "软件许可" }));
     expect(openExternal).toHaveBeenLastCalledWith(
       "https://github.com/fy-agent/fyagent/blob/main/LICENSING.md",
@@ -69,7 +77,7 @@ describe("About dialog", () => {
     expect(await screen.findByText("版本信息暂不可用")).toBeVisible();
     expect(screen.queryByText("private diagnostic")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "重新读取" }));
-    expect(await screen.findByText("8.7.6")).toBeVisible();
+    expect(await screen.findByText("当前版本 v8.7.6")).toBeVisible();
     expect(readVersion).toHaveBeenCalledTimes(2);
     expect(openExternal).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "关闭" }));

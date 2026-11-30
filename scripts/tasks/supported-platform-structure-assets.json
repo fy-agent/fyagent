@@ -55,7 +55,7 @@
     ],
     [
       "src-tauri/Cargo.toml",
-      "6877b894b17740386ec68a7978f73026333fc5740129f2ba8836604e61fe63b3"
+      "7a4924d75aab6adc14743d9b9d0e1a91a2b656e418a2f4468b6843151c57f63c"
     ],
     [
       "src-tauri/src/agent_install/desktop.rs",
@@ -66,12 +66,16 @@
       "8da056f42f80f057d775a8a165e60dc5bc775475249682a9e6b9236935da8aea"
     ],
     [
+      "src-tauri/src/agent_install/jobs.rs",
+      "26620544fa7cdccdce3dce0f6bfd817da7ba69bc26effc64801d0167fddba8b4"
+    ],
+    [
       "src-tauri/src/agent_install/macos.rs",
       "d856f269698760b2853bd4292d754de79c41957716f5d268008c2cf35da6c859"
     ],
     [
       "src-tauri/src/agent_install/mod.rs",
-      "11e73bcf67bee19c83ed43248bf52ba69e314266f30570dde8e208f0e0c92097"
+      "05f8b9e761f7d016b48abc9aad27a98760948ece209e04ed2335213359faf7e5"
     ],
     [
       "src-tauri/src/agent_install/preflight.rs",
@@ -83,7 +87,7 @@
     ],
     [
       "src-tauri/src/agent_install/windows.rs",
-      "ccbd1bfd0aa1ceaa3b6ba530c18cc53531cb9a4efa4fdcde0410121db4f6b2ac"
+      "7f32ebf0aef02e46ed9207010653e7d8c2b7bcf99b3a684d291af9ff5798e0d4"
     ],
     [
       "src-tauri/src/app_config.rs",
@@ -187,7 +191,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "951e8269aa7010d14472db5c9260c7ea1860f482b439899fe052300723bccbeb"
+      "8f2e362267e2e849b74139cf982b188e68376868c1bc32e109fa3c94b0698367"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -519,11 +523,47 @@
     ],
     [
       "src-tauri/src/settings.rs",
-      "0983b964256b6b69510aa72bbb18f93605487676d8bfc2e7a0ce9c49f4053171"
+      "915e0cb52406beab480a9d59a9f1ca09b2c5841b6e6ec014461b0c97d68dd4a6"
     ],
     [
       "src-tauri/src/tray.rs",
       "67ad729790a8c8fb2396d7a2742c0023e1e4a1d3e8edf4550de37c8141a415e4"
+    ],
+    [
+      "src-tauri/src/updater/cache.rs",
+      "7fa74174d4969f65582989738679ea1939d562004382937acf3cc0b1cb0e9190"
+    ],
+    [
+      "src-tauri/src/updater/cache/tests.rs",
+      "6c730ae1d13526632d1fd6339867f56a7c83f622ff1ee0ec268b916a7bebdef5"
+    ],
+    [
+      "src-tauri/src/updater/handoff.rs",
+      "524abbea3743d1563a8f0dc1b08826e01366ac624a5a3aa656bedb57a1fd3f0a"
+    ],
+    [
+      "src-tauri/src/updater/handoff/tests.rs",
+      "f8e7e8a2b89e4e81d739c6386de93081a6de0c7fbdfc1cb5f376c30ccc1fcab1"
+    ],
+    [
+      "src-tauri/src/updater/mod.rs",
+      "441093ec87ab1aeb17d305f620e8915f653ef794e1681b83b4c55d93490a5a6a"
+    ],
+    [
+      "src-tauri/src/updater/tests.rs",
+      "22a1451ab1c42abbb4be6f23a3e562bf3a585223450b5e6743e7ceff2826de79"
+    ],
+    [
+      "src-tauri/src/updater/types.rs",
+      "e47918a08eccbbefbeb9e0e7053897ef94d357ac3c5d79b2b1445385296da2a1"
+    ],
+    [
+      "src-tauri/src/updater/verify.rs",
+      "9c8cae9d4e598b6d2d428943a648b7d18de4f77cb3e005f633db7329e30a733c"
+    ],
+    [
+      "src-tauri/src/updater/verify/tests.rs",
+      "55069fe1f3121ea99c270782102f76f9be22cc5a07ea50c4503b7cca4a6fcf70"
     ],
     [
       "src-tauri/src/windows_runtime/mod.rs",

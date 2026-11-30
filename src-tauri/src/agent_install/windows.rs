@@ -184,6 +184,16 @@ pub(super) fn verify_windows_installer(
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn verify_pinned_authenticode(
+    path: &Path,
+    publisher: &str,
+    certificate_sha256: &str,
+) -> Result<(), String> {
+    native::verify_pinned_signer(path, publisher, certificate_sha256)
+        .map_err(|error| format!("Windows installer signature rejected: {error:?}"))
+}
+
+#[cfg(target_os = "windows")]
 fn install_inspection_reason(failure: WindowsInspectionFailure) -> AgentReasonCode {
     match failure {
         WindowsInspectionFailure::Missing => AgentReasonCode::TargetNotExecutable,
@@ -747,7 +757,7 @@ mod native {
         }
         let machine = pe_machine(path)?;
         let wide = wide_path(path)?;
-        if !verify_authenticode(&wide) {
+        if !verify_authenticode(&wide, None) {
             return Err(WindowsInspectionFailure::SignatureInvalid);
         }
         let _ = policy.signer_subjects;
@@ -952,7 +962,7 @@ mod native {
         Ok(u16::from_le_bytes([header[4], header[5]]))
     }
 
-    fn verify_authenticode(wide_path: &[u16]) -> bool {
+    fn verify_authenticode(wide_path: &[u16], expected_certificate: Option<&str>) -> bool {
         let mut file = WINTRUST_FILE_INFO {
             cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
             pcwszFilePath: PCWSTR(wide_path.as_ptr()),
@@ -982,6 +992,10 @@ mod native {
                 (&mut data as *mut WINTRUST_DATA).cast::<c_void>(),
             )
         };
+        let trusted = status == 0
+            && expected_certificate.is_none_or(|expected| {
+                trusted_leaf_hash(data.hWVTStateData).as_deref() == Some(expected)
+            });
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         let _ = unsafe {
             WinVerifyTrust(
@@ -990,11 +1004,55 @@ mod native {
                 (&mut data as *mut WINTRUST_DATA).cast::<c_void>(),
             )
         };
-        status == 0
+        trusted
     }
 
-    #[allow(dead_code)]
-    fn signer_subject(wide_path: &[u16]) -> Result<String, WindowsInspectionFailure> {
+    fn trusted_leaf_hash(state: HANDLE) -> Option<String> {
+        use windows::Win32::Security::WinTrust::{
+            WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
+            WTHelperProvDataFromStateData,
+        };
+        // WinTrust owns this chain until WTD_STATEACTION_CLOSE.
+        unsafe {
+            let provider = WTHelperProvDataFromStateData(state).as_mut()?;
+            let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0).as_mut()?;
+            let leaf = WTHelperGetProvCertFromChain(signer, 0).as_ref()?;
+            certificate_hash(leaf.pCert.as_ref()?)
+        }
+    }
+
+    fn certificate_hash(context: &CERT_CONTEXT) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if context.pbCertEncoded.is_null() || context.cbCertEncoded == 0 {
+            return None;
+        }
+        let der = unsafe {
+            std::slice::from_raw_parts(context.pbCertEncoded, context.cbCertEncoded as usize)
+        };
+        Some(format!("{:x}", Sha256::digest(der)))
+    }
+
+    pub(super) fn verify_pinned_signer(
+        path: &Path,
+        publisher: &str,
+        certificate_sha256: &str,
+    ) -> Result<(), WindowsInspectionFailure> {
+        let wide = wide_path(path)?;
+        if !verify_authenticode(&wide, Some(certificate_sha256)) {
+            return Err(WindowsInspectionFailure::SignatureInvalid);
+        }
+        let signer = embedded_signer(&wide)?;
+        let context =
+            unsafe { signer.0.as_ref() }.ok_or(WindowsInspectionFailure::SignatureInvalid)?;
+        if certificate_simple_name(signer.0)? != publisher
+            || certificate_hash(context).as_deref() != Some(certificate_sha256)
+        {
+            return Err(WindowsInspectionFailure::SignerMismatch);
+        }
+        Ok(())
+    }
+
+    fn embedded_signer(wide_path: &[u16]) -> Result<OwnedCertContext, WindowsInspectionFailure> {
         let mut raw_store = HCERTSTORE::default();
         let mut raw_message = ptr::null_mut();
         unsafe {
@@ -1045,10 +1103,9 @@ mod native {
         if signer.0.is_null() {
             return Err(WindowsInspectionFailure::SignatureInvalid);
         }
-        certificate_simple_name(signer.0)
+        Ok(signer)
     }
 
-    #[allow(dead_code)]
     fn certificate_simple_name(
         context: *const CERT_CONTEXT,
     ) -> Result<String, WindowsInspectionFailure> {

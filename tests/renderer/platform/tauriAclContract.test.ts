@@ -134,7 +134,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(192);
+    expect(renderer.commands.size).toBe(200);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -267,6 +267,18 @@ describe("Native ACL contract", () => {
     const modelLoop = permissions.get("allow-model-management-loop");
     const workspaceTransfer = permissions.get("allow-workspace-transfer");
     const mcpRemoteProbe = permissions.get("allow-mcp-remote-probe");
+    expect(permissions.get("allow-app-updater")).toEqual(
+      new Set([
+        "get_app_update_state",
+        "check_app_update",
+        "skip_app_update_version",
+        "download_app_update",
+        "cancel_app_update_download",
+        "apply_app_update",
+        "get_updater_cache_info",
+        "clear_updater_cache",
+      ]),
+    );
     expect(modelLoop?.size).toBe(16);
     expect(workspaceTransfer?.size).toBe(16);
     expect(mcpRemoteProbe?.size).toBe(1);
@@ -287,9 +299,10 @@ describe("Native ACL contract", () => {
       const unused = [...commands].filter(
         (command) => !renderer.commands.has(command),
       );
-      expect(unused, `unused commands in scoped permission ${identifier}`).toEqual(
-        [],
-      );
+      expect(
+        unused,
+        `unused commands in scoped permission ${identifier}`,
+      ).toEqual([]);
       const overlappingLegacy = [...commands].filter((command) =>
         legacy!.has(command),
       );

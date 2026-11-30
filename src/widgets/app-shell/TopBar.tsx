@@ -1,5 +1,6 @@
 import { lazy, Suspense, useRef, useState } from "react";
 import { classNames } from "../../shared/design-system/classNames";
+import { useAppUpdaterBadge } from "../../shared/features/app-updater";
 import { useFeatures } from "../../shared/features/provider";
 import { shouldShowMacOverlayDragStrip } from "../../shared/platform";
 import { Button } from "../../shared/ui/Button";
@@ -43,6 +44,7 @@ function DatabaseRecoveryEntry({
 }
 
 export function TopBar() {
+  const { hasUpdateBadge, latestVersion } = useAppUpdaterBadge();
   const showMacOverlayDragStrip = shouldShowMacOverlayDragStrip();
   const [aboutOpen, setAboutOpen] = useState<boolean | null>(null);
   const aboutOrigin = useRef<HTMLElement | null>(null);
@@ -90,7 +92,11 @@ export function TopBar() {
           </Button>
           <Button
             className="fy-about-trigger"
-            aria-label="关于 FyAgent"
+            aria-label={
+              hasUpdateBadge && latestVersion
+                ? `关于 FyAgent（发现新版本 v${latestVersion}）`
+                : "关于 FyAgent"
+            }
             aria-haspopup="dialog"
             dialogOriginRef={aboutOrigin}
             onClick={() => {
@@ -98,6 +104,9 @@ export function TopBar() {
             }}
           >
             关于
+            {hasUpdateBadge && (
+              <span className="fy-about-update-dot" aria-hidden="true" />
+            )}
           </Button>
         </div>
       </div>

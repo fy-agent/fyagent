@@ -1,3 +1,4 @@
+import { createIdleUpdaterSnapshot } from "../../features/app-updater-contract";
 import type { FeaturePorts } from "../../features/ports";
 
 export const NATIVE_ONLY_ERROR = "此操作仅在 FyAgent 桌面应用中可用";
@@ -8,6 +9,18 @@ const rejectNativeOnly = async (): Promise<never> => {
 
 export function createBrowserFeaturePorts(): FeaturePorts {
   return {
+    appUpdater: {
+      isSupported: false,
+      getState: async () => createIdleUpdaterSnapshot(),
+      checkForUpdate: rejectNativeOnly,
+      skipVersion: rejectNativeOnly,
+      downloadUpdate: rejectNativeOnly,
+      cancelDownload: rejectNativeOnly,
+      applyUpdate: rejectNativeOnly,
+      getCacheInfo: rejectNativeOnly,
+      clearCache: rejectNativeOnly,
+      subscribe: rejectNativeOnly,
+    },
     configPack: {
       list: rejectNativeOnly,
       pickFile: rejectNativeOnly,

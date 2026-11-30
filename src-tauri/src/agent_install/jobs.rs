@@ -22,13 +22,12 @@ struct JobRecord {
 #[derive(Default)]
 pub struct AgentActionJobStore {
     inner: Mutex<Option<JobRecord>>,
+    update_exit_pending: AtomicBool,
 }
 
 impl AgentActionJobStore {
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(None),
-        }
+        Self::default()
     }
 
     pub fn get(&self, job_id: &str) -> Result<AgentActionJobSnapshot, AgentReasonCode> {
@@ -50,6 +49,29 @@ impl AgentActionJobStore {
             .map(|job| job.snapshot.clone())
     }
 
+    /// Admit the updater's desktop lifecycle claim while the external-agent
+    /// start slot is idle. A rejected claim leaves both slots available.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn claim_update_exit<T>(
+        &self,
+        claim: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let job = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if job
+            .as_ref()
+            .is_some_and(|job| !is_terminal(job.snapshot.stage))
+            || self.update_exit_pending.load(Ordering::Acquire)
+        {
+            return Err("An agent action or update exit is already active".into());
+        }
+        let result = claim()?;
+        self.update_exit_pending.store(true, Ordering::Release);
+        Ok(result)
+    }
+
     pub fn start(
         &self,
         agent_id: AgentCatalogId,
@@ -60,6 +82,9 @@ impl AgentActionJobStore {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.update_exit_pending.load(Ordering::Acquire) {
+            return Err(AgentReasonCode::OperationConflict);
+        }
         if let Some(existing) = guard.as_ref() {
             if existing.snapshot.agent_id == agent_id
                 && existing.snapshot.reason_code == Some(AgentReasonCode::RecoveryRequired)
@@ -227,6 +252,29 @@ fn is_terminal(stage: AgentActionJobStage) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updater_exit_claim_interlocks_with_new_agent_actions_and_releases_failed_claims() {
+        let jobs = AgentActionJobStore::new();
+        let start = || {
+            jobs.start(
+                AgentCatalogId::QoderWork,
+                AgentActionId::Install,
+                AgentSurface::Desktop,
+            )
+        };
+        assert!(jobs
+            .claim_update_exit(|| Err::<(), _>("desktop slot busy".into()))
+            .is_err());
+        let (job, _) = start().unwrap();
+        assert!(jobs
+            .claim_update_exit::<()>(|| panic!("active job admitted exit"))
+            .is_err());
+        jobs.transition(&job.job_id, AgentActionJobStage::Cancelled, None)
+            .unwrap();
+        assert!(jobs.claim_update_exit(|| Ok(())).is_ok());
+        assert!(start().is_err());
+    }
 
     #[test]
     fn uncertain_result_is_preserved_instead_of_replaced_by_retry() {

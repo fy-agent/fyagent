@@ -1564,6 +1564,7 @@ mod tests {
             "allow-model-management-loop",
             "allow-workspace-transfer",
             "allow-mcp-remote-probe",
+            "allow-app-updater",
         ] {
             assert_eq!(
                 permissions
@@ -1618,6 +1619,7 @@ mod tests {
             include_str!("../../permissions/session-migration.toml"),
             include_str!("../../permissions/model-management-loop.toml"),
             include_str!("../../permissions/workspace-transfer.toml"),
+            include_str!("../../permissions/allow-app-updater.toml"),
         ] {
             let commands = allowed_commands(manifest);
             assert!(allowed.is_disjoint(&commands));
@@ -1661,6 +1663,14 @@ mod tests {
         assert!(registered.contains("get_first_use_guide_state"));
         assert!(registered.contains("dismiss_first_use_guide"));
         for command in [
+            "get_app_update_state",
+            "check_app_update",
+            "skip_app_update_version",
+            "download_app_update",
+            "cancel_app_update_download",
+            "apply_app_update",
+            "get_updater_cache_info",
+            "clear_updater_cache",
             "read_omp_config",
             "preview_omp_save",
             "apply_omp_save",
@@ -1689,10 +1699,11 @@ mod tests {
             "list_wsl_distros",
             "preview_wsl_config_sync",
             "apply_wsl_config_sync",
+            "probe_remote_mcp_server",
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 431, "review intentional handler changes");
+        assert_eq!(registered.len(), 439, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

@@ -19,6 +19,7 @@ export const RENDERER_ROUTE_ENTRIES = Object.freeze([
 // These capability adapters are loaded only when their port is first used.
 // Keep the list explicit: additional lazy entries still require review.
 export const RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES = Object.freeze([
+  "shared/platform/tauri/app-updater.ts",
   "shared/platform/tauri/feature-ports/application.ts",
   "shared/platform/tauri/feature-ports/models.ts",
   "shared/platform/tauri/feature-ports/databaseRecovery.ts",
@@ -38,6 +39,8 @@ export const RENDERER_DEFERRED_SHELL_ENTRIES = Object.freeze([
   "shared/features/database-recovery-ui/DatabaseRecoveryDialog.tsx",
   "shared/features/workspace-transfer-ui/WorkspaceTransferDialog.tsx",
 ]);
+
+const updateSection = "shared/features/app-updater-ui/UpdateSection.tsx";
 
 export const RENDERER_NESTED_SUBSCRIPTION_PORT = Object.freeze({
   importer: "shared/platform/tauri/feature-ports/models.ts",
@@ -113,6 +116,7 @@ export async function verifyRouteChunks({
     ...RENDERER_ROUTE_ENTRIES,
     ...RENDERER_DEFERRED_PORT_ENTRIES,
     ...RENDERER_DEFERRED_SHELL_ENTRIES,
+    updateSection,
   ]) {
     if (initialKeys.has(key)) {
       throw new Error(
@@ -135,6 +139,18 @@ export async function verifyRouteChunks({
     throw new Error(
       `Renderer bootstrap must dynamically import exactly ${RENDERER_ROUTE_ENTRIES.length} product pages, ${RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES.length} deferred ports and ${RENDERER_DEFERRED_SHELL_ENTRIES.length} shell dialogs`,
     );
+  }
+
+  const about = "widgets/app-shell/AboutDialog.tsx";
+  const section = assertManifestRecord(manifest, updateSection);
+  if (
+    section.isDynamicEntry !== true ||
+    !assertManifestRecord(manifest, about).dynamicImports?.includes(
+      updateSection,
+    ) ||
+    collectStaticClosure(manifest, [about]).has(updateSection)
+  ) {
+    throw new Error("Renderer About dialog must lazy-load the update section");
   }
 
   const nested = RENDERER_NESTED_SUBSCRIPTION_PORT;
