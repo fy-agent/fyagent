@@ -142,6 +142,15 @@ describe("MCP secret redaction", () => {
     expect(redactedBareKv).toContain("extra=••••••");
     expect(redactedBareKv).toContain("page=2");
 
+    // Mixed-encoded fragment: encoded signed route segment is masked while public sibling field survives
+    const mixedEncodedFragment =
+      "https://a.example.com/mcp#%2Froute%3Fsig%3Dmixed_frag_canary&section=tools";
+    const redactedMixedFrag = redactMcpUrl(mixedEncodedFragment);
+    expect(redactedMixedFrag).not.toContain("mixed_frag_canary");
+    expect(redactedMixedFrag).toBe(
+      "https://a.example.com/mcp#••••••&section=tools",
+    );
+
     // Sibling public URLs in a fragment must be counted independently and never over-redacted
     const fiveSiblingFragment =
       "https://a.example.com/mcp#d1=https://docs1.test&d2=https://docs2.test&d3=https://docs3.test&d4=https://docs4.test&d5=https://docs5.test";

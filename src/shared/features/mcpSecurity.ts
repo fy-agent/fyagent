@@ -165,6 +165,36 @@ function redactMcpUrlParameters(value: string): string {
   );
 }
 
+function redactMcpFragmentToken(token: string): string {
+  const eq = token.indexOf("=");
+  const q = token.indexOf("?");
+  if (q >= 0 && (eq < 0 || q < eq)) {
+    const prefix = token.slice(0, q);
+    const rest = token.slice(q + 1);
+    const safePrefix = hasEmbeddedSensitiveUrl(decodeUrlPart(prefix), 0)
+      ? REDACTED_SECRET
+      : prefix;
+    return `${safePrefix}?${redactMcpFragmentToken(rest)}`;
+  }
+  if (eq > 0) {
+    const key = token.slice(0, eq);
+    const value = token.slice(eq + 1);
+    if (value === REDACTED_SECRET) return token;
+    return isSensitiveHeaderName(decodeUrlPart(key)) ||
+      hasEmbeddedSensitiveUrl(decodeUrlPart(value), 0)
+      ? `${key}=${REDACTED_SECRET}`
+      : token;
+  }
+  return hasEmbeddedSensitiveUrl(decodeUrlPart(token), 0)
+    ? REDACTED_SECRET
+    : token;
+}
+
+function redactMcpFragment(hash: string): string {
+  if (!hash || hash === "#") return hash;
+  return `#${hash.slice(1).split("&").map(redactMcpFragmentToken).join("&")}`;
+}
+
 export function redactMcpUrl(url: string): string {
   try {
     const parsed = new URL(url);
@@ -177,14 +207,7 @@ export function redactMcpUrl(url: string): string {
           : segment,
       )
       .join("/");
-    const maskedHash = redactMcpUrlParameters(parsed.hash);
-    const decodedMaskedHash = decodeUrlPart(maskedHash);
-    const fragmentSensitive = maskedHash.includes("=")
-      ? containsCredential(decodedMaskedHash) ||
-        /\/\/[^/?#]*@/.test(decodedMaskedHash)
-      : maskedHash.length > 1 &&
-        hasEmbeddedSensitiveUrl(decodeUrlPart(maskedHash.slice(1)), 0);
-    const fragment = fragmentSensitive ? `#${REDACTED_SECRET}` : maskedHash;
+    const fragment = redactMcpFragment(parsed.hash);
     if (pairs.length === 0) {
       return `${parsed.origin}${path}${fragment}`;
     }
