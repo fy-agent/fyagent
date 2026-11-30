@@ -3,6 +3,7 @@ import { useId, useState } from "react";
 
 import { useFeatures } from "../provider";
 import { featureKeys } from "../queries";
+import { PROMPT_APP_IDS } from "../types";
 import type {
   RemotePathMapping,
   RemotePushApplyResult,
@@ -401,30 +402,14 @@ export function WorkspaceTransferDialog({
         }),
         queryClient.invalidateQueries({ queryKey: featureKeys.mcp }),
         queryClient.invalidateQueries({ queryKey: featureKeys.skills }),
-        queryClient.invalidateQueries({
-          queryKey: featureKeys.prompts("claude"),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: featureKeys.prompts("codex"),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: featureKeys.prompts("gemini"),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: featureKeys.prompts("opencode"),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: featureKeys.promptLiveFile("claude"),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: featureKeys.promptLiveFile("codex"),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: featureKeys.promptLiveFile("gemini"),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: featureKeys.promptLiveFile("opencode"),
-        }),
+        ...PROMPT_APP_IDS.flatMap((app) => [
+          queryClient.invalidateQueries({
+            queryKey: featureKeys.prompts(app),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: featureKeys.promptLiveFile(app),
+          }),
+        ]),
       ]);
     } catch (err) {
       setImportError(
@@ -1399,7 +1384,10 @@ export function WorkspaceTransferDialog({
                       "CLI 模型配置 (Claude / Codex / OpenCode / omp)",
                     ],
                     ["includeMcp", "MCP 清单"],
-                    ["includePrompts", "全局提示词 (CLAUDE.md / AGENTS.md)"],
+                    [
+                      "includePrompts",
+                      "全局提示词与人格文件 (CLAUDE.md / AGENTS.md / GEMINI.md / SOUL.md)",
+                    ],
                     ["includeSkills", "Skills 纯文本目录"],
                   ] as const
                 ).map(([key, label]) => (
@@ -1609,7 +1597,7 @@ export function WorkspaceTransferDialog({
                         ["includeMcp", "MCP 清单（自动适配 POSIX 命令）"],
                         [
                           "includePrompts",
-                          "全局提示词 (CLAUDE.md / AGENTS.md)",
+                          "全局提示词与人格文件 (CLAUDE.md / AGENTS.md / GEMINI.md / SOUL.md)",
                         ],
                         ["includeSkills", "Skills 纯文本目录"],
                       ] as const

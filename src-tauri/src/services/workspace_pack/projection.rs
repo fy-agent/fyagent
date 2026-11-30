@@ -253,6 +253,9 @@ pub fn collect_prompt_projections(state: &AppState) -> (Vec<ProjectedPromptEntry
         AppType::Codex,
         AppType::Gemini,
         AppType::OpenCode,
+        AppType::GrokBuild,
+        AppType::OpenClaw,
+        AppType::Hermes,
     ];
 
     for app in apps {

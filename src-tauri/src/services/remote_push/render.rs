@@ -893,6 +893,9 @@ pub fn render_remote_push_bundle_with_mapping(
                 "codex" => (format!("{}/AGENTS.md", mapping.codex_dir), "Codex"),
                 "gemini" => (".gemini/GEMINI.md".to_string(), "Gemini"),
                 "opencode" => (format!("{}/AGENTS.md", mapping.opencode_dir), "OpenCode"),
+                "grokbuild" => (".grok/AGENTS.md".to_string(), "Grok Build"),
+                "openclaw" => (".openclaw/AGENTS.md".to_string(), "OpenClaw"),
+                "hermes" => (".hermes/SOUL.md".to_string(), "Hermes"),
                 _ => continue,
             };
             if files.iter().any(|f| f.remote_rel_path == rel_path) {
@@ -1173,5 +1176,100 @@ mod tests {
         };
         assert!(normalize_mcp_server_for_posix(&local_exe, &mut warnings).is_none());
         assert!(warnings.iter().any(|w| w.contains("local-tool")));
+    }
+
+    #[test]
+    fn renders_all_seven_app_prompts_including_hermes_soul_openclaw_and_grokbuild() {
+        use crate::{app_config::AppType, database::Database, prompt::Prompt};
+        use std::sync::Arc;
+
+        let state = AppState::new(Arc::new(Database::memory().expect("memory db")));
+        let cases = [
+            (
+                AppType::Claude,
+                "p-claude",
+                ".claude/CLAUDE.md",
+                "# Claude persona\n",
+            ),
+            (
+                AppType::Codex,
+                "p-codex",
+                ".codex/AGENTS.md",
+                "# Codex persona\n",
+            ),
+            (
+                AppType::Gemini,
+                "p-gemini",
+                ".gemini/GEMINI.md",
+                "# Gemini persona\n",
+            ),
+            (
+                AppType::OpenCode,
+                "p-opencode",
+                ".config/opencode/AGENTS.md",
+                "# OpenCode persona\n",
+            ),
+            (
+                AppType::GrokBuild,
+                "p-grok",
+                ".grok/AGENTS.md",
+                "# Grok Build persona\n",
+            ),
+            (
+                AppType::OpenClaw,
+                "p-openclaw",
+                ".openclaw/AGENTS.md",
+                "# OpenClaw persona\n",
+            ),
+            (
+                AppType::Hermes,
+                "p-hermes",
+                ".hermes/SOUL.md",
+                "# Hermes SOUL persona\n",
+            ),
+        ];
+
+        for (app, id, _, body) in &cases {
+            state
+                .db
+                .save_prompt(
+                    app.as_str(),
+                    &Prompt {
+                        id: (*id).to_string(),
+                        name: format!("{} rule", app.as_str()),
+                        content: (*body).to_string(),
+                        description: None,
+                        enabled: true,
+                        created_at: Some(1_700_000_000),
+                        updated_at: Some(1_700_000_000),
+                    },
+                )
+                .expect("save prompt");
+        }
+
+        let selection = RemotePushSelection {
+            include_models: false,
+            include_mcp: false,
+            include_prompts: true,
+            include_skills: false,
+            model_targets: Vec::new(),
+        };
+        let bundle =
+            render_remote_push_bundle_with_mapping(&state, &selection, None, ".fyagent-backups")
+                .expect("render 7-app prompts bundle");
+
+        for (_, _, expected_rel, expected_body) in &cases {
+            let rendered = bundle
+                .files
+                .iter()
+                .find(|f| f.remote_rel_path == *expected_rel)
+                .unwrap_or_else(|| panic!("missing rendered prompt file: {expected_rel}"));
+            assert_eq!(rendered.category, RemoteFileCategory::GlobalPrompt);
+            assert_eq!(rendered.mode, "644");
+            assert_eq!(
+                std::str::from_utf8(rendered.content.as_slice()).unwrap(),
+                *expected_body
+            );
+        }
     }
 }
