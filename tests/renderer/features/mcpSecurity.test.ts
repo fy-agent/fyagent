@@ -86,6 +86,26 @@ describe("MCP secret redaction", () => {
     const redactedPlainHop = redactMcpUrl(unencodedHop);
     expect(redactedPlainHop).not.toContain("plain_hop_canary_88");
     expect(redactedPlainHop).toContain("next=••••••");
+
+    // Boundary: revealed exactly on the 4th decode round must still be inspected and masked
+    let fourTimesEncoded =
+      "https://inner.example.com/sse?sig=boundary_4_canary";
+    for (let i = 0; i < 4; i += 1) {
+      fourTimesEncoded = encodeURIComponent(fourTimesEncoded);
+    }
+    const boundaryRedacted = redactMcpUrl(
+      `https://a.example.com/mcp?next=${fourTimesEncoded}&page=2`,
+    );
+    expect(boundaryRedacted).not.toContain("boundary_4_canary");
+    expect(boundaryRedacted).toContain("next=••••••");
+    expect(boundaryRedacted).toContain("page=2");
+
+    // Excessive unencoded redirect chain (>4 nested URL hops) fails closed while preserving public siblings
+    const deepPlainChain =
+      "https://a.example.com/mcp?next=https://h1.test/r?to=https://h2.test/r?to=https://h3.test/r?to=https://h4.test/r?to=https://h5.test/r?view=1&page=2";
+    const redactedDeepPlain = redactMcpUrl(deepPlainChain);
+    expect(redactedDeepPlain).toContain("next=••••••");
+    expect(redactedDeepPlain).toContain("page=2");
   });
 
   it("treats Windows cmd npx and Unix npx as the same recipe", () => {

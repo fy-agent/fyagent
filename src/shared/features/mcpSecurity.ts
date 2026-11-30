@@ -97,12 +97,18 @@ export function mcpUrlSearchToken(url: string): string {
 
 const MAX_NESTED_URL_DEPTH = 4;
 
+function countUrlHops(value: string): number {
+  const matches = value.match(/(?:^|[?&#=])(?:[a-z][a-z0-9+.-]*:)?\/\//gi);
+  return matches ? matches.length : 0;
+}
+
 function hasEmbeddedSensitiveUrl(value: string, depth = 0): boolean {
   if (depth >= MAX_NESTED_URL_DEPTH) return true;
   let current = value;
-  for (let round = 0; round < MAX_NESTED_URL_DEPTH; round += 1) {
+  for (let round = 0; ; round += 1) {
     if (containsCredential(current)) return true;
     if (/\/\/[^/?#]*@/.test(current)) return true;
+    if (depth + countUrlHops(current) > MAX_NESTED_URL_DEPTH) return true;
     const parts = current.split(/[?&#]/).slice(1);
     for (const part of parts) {
       const eq = part.indexOf("=");
@@ -116,16 +122,10 @@ function hasEmbeddedSensitiveUrl(value: string, depth = 0): boolean {
       }
     }
     const decoded = decodeUrlPart(current);
-    if (decoded === current) break;
+    if (decoded === current) return false;
+    if (round >= MAX_NESTED_URL_DEPTH) return true;
     current = decoded;
-    if (
-      round + 1 === MAX_NESTED_URL_DEPTH &&
-      decodeUrlPart(current) !== current
-    ) {
-      return true;
-    }
   }
-  return false;
 }
 
 function redactMcpUrlParameters(value: string): string {
