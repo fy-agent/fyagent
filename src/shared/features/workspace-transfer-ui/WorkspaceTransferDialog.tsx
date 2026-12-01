@@ -1,8 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { useFeatures } from "../provider";
 import { featureKeys } from "../queries";
+import { CopyablePath } from "../controls/CopyablePath";
 import { PROMPT_APP_IDS } from "../types";
 import type {
   RemotePathMapping,
@@ -36,11 +37,77 @@ import "./workspace-transfer.css";
 type TransferTab = "export" | "import" | "ssh" | "wsl";
 
 const TRANSFER_TABS: ReadonlyArray<{ id: TransferTab; label: string }> = [
-  { id: "export", label: "打包迁移包 (≤100MB)" },
-  { id: "import", label: "导入迁移包" },
-  { id: "ssh", label: "推送到 SSH 远端" },
+  { id: "export", label: "导出换机包" },
+  { id: "import", label: "导入换机包" },
+  { id: "ssh", label: "推送到 SSH" },
   { id: "wsl", label: "同步到 WSL" },
 ];
+
+type ImportFlags = {
+  importModels: boolean;
+  importCustomTemplates: boolean;
+  importMcp: boolean;
+  importPrompts: boolean;
+  importSkills: boolean;
+  importSessions: boolean;
+};
+
+const IMPORT_CATEGORY_META: ReadonlyArray<{
+  key: keyof ImportFlags;
+  label: string;
+  unit: string;
+  countOf: (counts: WorkspacePackImportPreview["manifest"]["counts"]) => number;
+}> = [
+  {
+    key: "importModels",
+    label: "模型配置",
+    unit: "端",
+    countOf: (counts) => counts.models,
+  },
+  {
+    key: "importCustomTemplates",
+    label: "自定义模板",
+    unit: "个",
+    countOf: (counts) => counts.customTemplates,
+  },
+  {
+    key: "importMcp",
+    label: "MCP 服务",
+    unit: "项",
+    countOf: (counts) => counts.mcpServers,
+  },
+  {
+    key: "importPrompts",
+    label: "全局提示词",
+    unit: "条",
+    countOf: (counts) => counts.prompts,
+  },
+  {
+    key: "importSkills",
+    label: "Skills",
+    unit: "个",
+    countOf: (counts) => counts.skills,
+  },
+  {
+    key: "importSessions",
+    label: "历史会话",
+    unit: "条",
+    countOf: (counts) => counts.sessionsIncluded,
+  },
+];
+
+function flagsForImportPreview(
+  counts: WorkspacePackImportPreview["manifest"]["counts"],
+): ImportFlags {
+  return {
+    importModels: counts.models > 0,
+    importCustomTemplates: counts.customTemplates > 0,
+    importMcp: counts.mcpServers > 0,
+    importPrompts: counts.prompts > 0,
+    importSkills: counts.skills > 0,
+    importSessions: counts.sessionsIncluded > 0,
+  };
+}
 
 interface PathMappingFormState {
   homeRoot: string;
@@ -231,17 +298,20 @@ export function WorkspaceTransferDialog({
   const [exportPassphrase, setExportPassphrase] = useState("");
   const [exportPreview, setExportPreview] =
     useState<WorkspacePackExportPreview | null>(null);
+  const [exportEstimating, setExportEstimating] = useState(false);
   const [exportOutcome, setExportOutcome] =
     useState<WorkspacePackExportOutcome | null>(null);
+  const [exportCancelled, setExportCancelled] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const exportEstimateTokenRef = useRef(0);
 
   // ── Import state ──
   const [importPath, setImportPath] = useState<string | null>(null);
   const [importPassphrase, setImportPassphrase] = useState("");
   const [importPreview, setImportPreview] =
     useState<WorkspacePackImportPreview | null>(null);
-  const [importFlags, setImportFlags] = useState({
+  const [importFlags, setImportFlags] = useState<ImportFlags>({
     importModels: true,
     importCustomTemplates: true,
     importMcp: true,
@@ -253,6 +323,7 @@ export function WorkspaceTransferDialog({
     useState<WorkspacePackImportOutcome | null>(null);
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const importInspectTokenRef = useRef(0);
 
   // ── SSH push state ──
   const sshHostsQuery = useQuery({
@@ -334,40 +405,62 @@ export function WorkspaceTransferDialog({
     value: WorkspacePackExportOptions[K],
   ) => {
     setExportOptions((prev) => ({ ...prev, [key]: value }));
-    setExportPreview(null);
     setExportOutcome(null);
+    setExportCancelled(false);
     setExportError(null);
   };
 
-  const handlePreviewExport = async () => {
-    setExportBusy(true);
-    setExportError(null);
-    setExportOutcome(null);
-    try {
-      const result = await ports.workspaceTransfer.previewExport(exportOptions);
-      setExportPreview(result);
-    } catch (err) {
-      setExportError(
-        err instanceof Error ? err.message : "估算迁移包体积失败，请重试。",
-      );
-    } finally {
-      setExportBusy(false);
-    }
-  };
+  // Auto-estimate pack size in the background whenever export options change.
+  useEffect(() => {
+    if (!open || tab !== "export") return;
+    const token = ++exportEstimateTokenRef.current;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setExportEstimating(true);
+      void ports.workspaceTransfer
+        .previewExport(exportOptions)
+        .then((result) => {
+          if (active && token === exportEstimateTokenRef.current) {
+            setExportPreview(result);
+          }
+        })
+        .catch(() => {
+          if (active && token === exportEstimateTokenRef.current) {
+            setExportPreview(null);
+          }
+        })
+        .finally(() => {
+          if (active && token === exportEstimateTokenRef.current) {
+            setExportEstimating(false);
+          }
+        });
+    }, 80);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [open, tab, exportOptions, ports.workspaceTransfer]);
 
   const handleRunExport = async () => {
     if (exportOptions.includeApiKeys && exportPassphrase.trim().length < 6) {
+      setExportOutcome(null);
+      setExportCancelled(false);
       setExportError("包含 API Key 导出时请设置至少 6 位加密口令。");
       return;
     }
     setExportBusy(true);
+    setExportOutcome(null);
+    setExportCancelled(false);
     setExportError(null);
     try {
       const today = new Date().toISOString().slice(0, 10);
       const targetPath = await ports.workspaceTransfer.pickExportPath(
         `fyagent-${today}.fyagent-pack`,
       );
-      if (!targetPath) return;
+      if (!targetPath) {
+        setExportCancelled(true);
+        return;
+      }
       const outcome = await ports.workspaceTransfer.exportPack({
         targetPath,
         options: exportOptions,
@@ -379,30 +472,51 @@ export function WorkspaceTransferDialog({
       setExportPassphrase("");
     } catch (err) {
       setExportError(
-        err instanceof Error ? err.message : "导出迁移包失败，请检查保存路径。",
+        err instanceof Error ? err.message : "导出换机包失败，请检查保存路径。",
       );
     } finally {
       setExportBusy(false);
     }
   };
 
-  const inspectFile = async (path: string, passphrase?: string) => {
+  const inspectFile = async (
+    path: string,
+    passphrase?: string,
+    options?: { clearPrevious?: boolean },
+  ) => {
+    const token = ++importInspectTokenRef.current;
+    const clearPrevious = options?.clearPrevious ?? true;
     setImportBusy(true);
     setImportError(null);
     setImportOutcome(null);
+    if (clearPrevious) {
+      setImportPath(null);
+      setImportPreview(null);
+    }
     try {
       const preview = await ports.workspaceTransfer.inspectPack({
         path,
         passphrase: passphrase?.trim() || null,
       });
+      if (token !== importInspectTokenRef.current) return;
       setImportPath(path);
       setImportPreview(preview);
+      if (clearPrevious) {
+        setImportFlags(flagsForImportPreview(preview.manifest.counts));
+      }
     } catch (err) {
+      if (token !== importInspectTokenRef.current) return;
+      if (clearPrevious) {
+        setImportPath(null);
+        setImportPreview(null);
+      }
       setImportError(
-        err instanceof Error ? err.message : "无法读取或校验该迁移包。",
+        err instanceof Error ? err.message : "无法读取或校验该换机包。",
       );
     } finally {
-      setImportBusy(false);
+      if (token === importInspectTokenRef.current) {
+        setImportBusy(false);
+      }
     }
   };
 
@@ -412,23 +526,55 @@ export function WorkspaceTransferDialog({
       const path = await ports.workspaceTransfer.pickImportFile();
       if (!path) return;
       setImportPassphrase("");
-      await inspectFile(path);
+      await inspectFile(path, undefined, { clearPrevious: true });
     } catch (err) {
       setImportError(
-        err instanceof Error ? err.message : "打开迁移包文件失败。",
+        err instanceof Error ? err.message : "打开换机包文件失败。",
       );
     }
   };
 
+  const selectedImportCategoryCount = importPreview
+    ? IMPORT_CATEGORY_META.filter(
+        (cat) =>
+          cat.countOf(importPreview.manifest.counts) > 0 &&
+          importFlags[cat.key],
+      ).length
+    : 0;
+
+  const hasAnyImportableItem = importPreview
+    ? IMPORT_CATEGORY_META.some(
+        (cat) => cat.countOf(importPreview.manifest.counts) > 0,
+      )
+    : false;
+
   const handleApplyImport = async () => {
-    if (!importPath) return;
+    if (!importPath || !importPreview || selectedImportCategoryCount === 0) {
+      return;
+    }
     setImportBusy(true);
     setImportError(null);
+    const effectiveFlags: ImportFlags = {
+      importModels:
+        importPreview.manifest.counts.models > 0 && importFlags.importModels,
+      importCustomTemplates:
+        importPreview.manifest.counts.customTemplates > 0 &&
+        importFlags.importCustomTemplates,
+      importMcp:
+        importPreview.manifest.counts.mcpServers > 0 && importFlags.importMcp,
+      importPrompts:
+        importPreview.manifest.counts.prompts > 0 && importFlags.importPrompts,
+      importSkills:
+        importPreview.manifest.counts.skills > 0 && importFlags.importSkills,
+      importSessions:
+        importPreview.manifest.counts.sessionsIncluded > 0 &&
+        importFlags.importSessions,
+    };
     try {
       const outcome = await ports.workspaceTransfer.applyImport({
         path: importPath,
         passphrase: importPassphrase.trim() || null,
-        ...importFlags,
+        ...effectiveFlags,
       });
       setImportOutcome(outcome);
       setImportPassphrase("");
@@ -717,16 +863,6 @@ export function WorkspaceTransferDialog({
     onOpenChange(false);
   };
 
-  const budgetPercent = exportPreview
-    ? Math.min(
-        100,
-        Math.round(
-          (exportPreview.breakdown.estimatedCompressedBytes /
-            exportPreview.breakdown.hardLimitBytes) *
-            100,
-        ),
-      )
-    : 0;
   const budgetWarning =
     exportPreview !== null &&
     exportPreview.breakdown.estimatedCompressedBytes >=
@@ -744,31 +880,27 @@ export function WorkspaceTransferDialog({
         }
         onOpenChange(next);
       }}
-      title="环境迁移与远程推送"
-      description="打包 ≤100 MiB 投影式迁移包带入新电脑，或免客户端直接同步配置至 SSH 远端主机与 Windows WSL 发行版。"
+      title="环境迁移与同步"
+      description="打包换机包带到新电脑，或直接同步配置到 SSH 远端主机与 WSL。"
       actions={
         <>
           <Button onClick={handleClose}>关闭</Button>
           {tab === "export" ? (
-            <>
-              <Button
-                disabled={exportBusy}
-                onClick={() => void handlePreviewExport()}
-              >
-                {exportBusy ? "正在估算…" : "估算体积预算"}
-              </Button>
-              <Button
-                className="fy-control-button-primary"
-                disabled={exportBusy}
-                onClick={() => void handleRunExport()}
-              >
-                {exportBusy ? "正在打包…" : "生成 .fyagent-pack 迁移包"}
-              </Button>
-            </>
+            <Button
+              className="fy-control-button-primary"
+              disabled={exportBusy}
+              onClick={() => void handleRunExport()}
+            >
+              {exportBusy ? "正在打包…" : "导出换机包"}
+            </Button>
           ) : tab === "import" ? (
             <Button
               className="fy-control-button-primary"
-              disabled={importBusy || !importPreview}
+              disabled={
+                importBusy ||
+                !importPreview ||
+                selectedImportCategoryCount === 0
+              }
               onClick={() => void handleApplyImport()}
             >
               {importBusy ? "正在导入…" : "确认导入所选内容"}
@@ -853,8 +985,51 @@ export function WorkspaceTransferDialog({
           layout="flow"
         >
           <div className="fy-transfer-body">
+            {exportError ? (
+              <InlineNotice tone="error">{exportError}</InlineNotice>
+            ) : null}
+
+            {exportCancelled ? (
+              <InlineNotice tone="info">
+                已取消保存，本次未生成文件。
+              </InlineNotice>
+            ) : null}
+
+            {exportOutcome ? (
+              <section
+                className="fy-transfer-outcome"
+                role="status"
+                aria-live="polite"
+                aria-label="换机包导出结果"
+              >
+                <div className="fy-transfer-outcome-header">
+                  <strong>
+                    换机包已导出 ·{" "}
+                    {exportOutcome.path.split(/[\\/]/).pop() ??
+                      exportOutcome.path}
+                  </strong>
+                  <Badge tone="accent">
+                    {formatBytes(exportOutcome.compressedBytes)}
+                  </Badge>
+                </div>
+                <CopyablePath label="保存位置" value={exportOutcome.path} />
+                <div className="fy-transfer-outcome-summary">
+                  包含 {exportOutcome.counts.models} 端模型、
+                  {exportOutcome.counts.prompts} 条提示词、
+                  {exportOutcome.counts.skills} 个 Skills、
+                  {exportOutcome.counts.mcpServers} 项 MCP、
+                  {exportOutcome.counts.sessionsIncluded} 条会话
+                </div>
+                {exportOutcome.warnings.map((w, idx) => (
+                  <InlineNotice key={`exp-w-${idx}`} tone="warning">
+                    {w}
+                  </InlineNotice>
+                ))}
+              </section>
+            ) : null}
+
             <div className="fy-transfer-card">
-              <strong>1. 选择要打包的配置与投影内容</strong>
+              <strong>1. 选择要打包的内容</strong>
               <div className="fy-transfer-checks">
                 <label className="fy-transfer-check-row">
                   <Checkbox
@@ -872,9 +1047,9 @@ export function WorkspaceTransferDialog({
                     onCheckedChange={(v) =>
                       updateExportOption("includeCustomTemplates", Boolean(v))
                     }
-                    label="我的自定义模板"
+                    label="自定义模板"
                   />
-                  <span>我的自定义模板</span>
+                  <span>自定义模板</span>
                 </label>
                 <label className="fy-transfer-check-row">
                   <Checkbox
@@ -882,9 +1057,9 @@ export function WorkspaceTransferDialog({
                     onCheckedChange={(v) =>
                       updateExportOption("includeMcp", Boolean(v))
                     }
-                    label="MCP 服务器清单"
+                    label="MCP 服务"
                   />
-                  <span>MCP 服务器清单</span>
+                  <span>MCP 服务</span>
                 </label>
                 <label className="fy-transfer-check-row">
                   <Checkbox
@@ -892,9 +1067,9 @@ export function WorkspaceTransferDialog({
                     onCheckedChange={(v) =>
                       updateExportOption("includePrompts", Boolean(v))
                     }
-                    label="全局提示词规则"
+                    label="全局提示词"
                   />
-                  <span>全局提示词规则</span>
+                  <span>全局提示词</span>
                 </label>
                 <label className="fy-transfer-check-row">
                   <Checkbox
@@ -902,9 +1077,9 @@ export function WorkspaceTransferDialog({
                     onCheckedChange={(v) =>
                       updateExportOption("includeSkills", Boolean(v))
                     }
-                    label="Skills 纯文本资产"
+                    label="Skills"
                   />
-                  <span>Skills 纯文本资产</span>
+                  <span>Skills</span>
                 </label>
                 <label className="fy-transfer-check-row">
                   <Checkbox
@@ -912,26 +1087,21 @@ export function WorkspaceTransferDialog({
                     onCheckedChange={(v) =>
                       updateExportOption("includeSessions", Boolean(v))
                     }
-                    label="历史会话轻量投影"
+                    label="历史会话"
                   />
-                  <span>历史会话轻量投影</span>
+                  <span>历史会话</span>
                 </label>
               </div>
             </div>
 
             {exportOptions.includeSessions ? (
               <div className="fy-transfer-card">
-                <strong>
-                  2. 会话轻量投影策略（剔除工具日志与附件，严格 ≤ 100 MiB）
-                </strong>
+                <strong>2. 历史会话范围</strong>
                 <div className="fy-transfer-chip-row">
                   {(
                     [
-                      ["full_dialogue", "完整对话投影（保留全部问答纯文本）"],
-                      [
-                        "compact_context",
-                        "硬件精简投影（开头目标 + 末尾 6 轮）",
-                      ],
+                      ["full_dialogue", "完整对话"],
+                      ["compact_context", "仅保留最近 6 轮（更小）"],
                     ] as ReadonlyArray<[SessionProjectionMode, string]>
                   ).map(([mode, label]) => (
                     <Button
@@ -981,10 +1151,10 @@ export function WorkspaceTransferDialog({
                   onCheckedChange={(v) =>
                     updateExportOption("includeApiKeys", Boolean(v))
                   }
-                  label="包含 API Key（AES-256-GCM 个人口令加密）"
+                  label="包含 API Key（设置口令加密，官方登录账号不导出）"
                 />
                 <strong>
-                  包含 API Key（个人口令加密，OAuth 账号永不导出）
+                  包含 API Key（设置口令加密，官方登录账号不导出）
                 </strong>
               </label>
               {exportOptions.includeApiKeys ? (
@@ -997,7 +1167,7 @@ export function WorkspaceTransferDialog({
                       setExportPassphrase(e.target.value);
                       setExportError(null);
                     }}
-                    placeholder="输入不少于 6 位的迁移口令"
+                    placeholder="输入不少于 6 位的加密口令"
                     autoComplete="new-password"
                   />
                 </label>
@@ -1006,62 +1176,33 @@ export function WorkspaceTransferDialog({
 
             {exportBusy ? (
               <div className="fy-transfer-loading">
-                <Spinner label="正在扫描并估算迁移包体积" />
-                <span>正在计算轻量投影与压缩体积…</span>
+                <Spinner label="正在打包换机包" />
+                <span>正在打包换机包…</span>
               </div>
-            ) : null}
-            {exportError ? (
-              <InlineNotice tone="error">{exportError}</InlineNotice>
-            ) : null}
-
-            {exportPreview ? (
+            ) : exportPreview ? (
               <section
                 className="fy-transfer-budget"
-                aria-label="100 MiB 体积预算仪"
+                aria-label="预计换机包体积"
               >
                 <div className="fy-transfer-budget-header">
                   <strong>
-                    预估压缩体积：
+                    预计体积：
                     {formatBytes(
                       exportPreview.breakdown.estimatedCompressedBytes,
-                    )}{" "}
-                    / 100.00 MiB 硬上限
+                    )}
+                    {exportEstimating ? "（更新中…）" : ""}
                   </strong>
-                  <Badge tone={budgetWarning ? "warning" : "accent"}>
-                    {budgetWarning ? "接近上限" : "硬件载体友好"}
-                  </Badge>
-                </div>
-                <div className="fy-transfer-meter" aria-hidden="true">
-                  <div
-                    className="fy-transfer-meter-fill"
-                    data-tone={budgetWarning ? "warning" : undefined}
-                    style={{ width: `${Math.max(budgetPercent, 2)}%` }}
-                  />
+                  {budgetWarning ? (
+                    <Badge tone="warning">接近 100 MiB 上限</Badge>
+                  ) : null}
                 </div>
                 <div className="fy-transfer-stats">
-                  <span>
-                    模型配置：{exportPreview.counts.models} 端（
-                    {formatBytes(exportPreview.breakdown.modelsBytes)}）
-                  </span>
-                  <span>
-                    自定义模板：{exportPreview.counts.customTemplates} 个
-                  </span>
-                  <span>
-                    MCP：{exportPreview.counts.mcpServers} 项（
-                    {formatBytes(exportPreview.breakdown.mcpBytes)}）
-                  </span>
-                  <span>
-                    提示词：{exportPreview.counts.prompts} 条（
-                    {formatBytes(exportPreview.breakdown.promptsBytes)}）
-                  </span>
-                  <span>
-                    Skills：{exportPreview.counts.skills} 个（
-                    {formatBytes(exportPreview.breakdown.skillsBytes)}）
-                  </span>
-                  <span>
-                    会话投影：{exportPreview.counts.sessionsIncluded} 条（原始{" "}
-                    {formatBytes(exportPreview.breakdown.sessionsBytes)}）
-                  </span>
+                  <span>模型：{exportPreview.counts.models} 端</span>
+                  <span>模板：{exportPreview.counts.customTemplates} 个</span>
+                  <span>MCP：{exportPreview.counts.mcpServers} 项</span>
+                  <span>提示词：{exportPreview.counts.prompts} 条</span>
+                  <span>Skills：{exportPreview.counts.skills} 个</span>
+                  <span>会话：{exportPreview.counts.sessionsIncluded} 条</span>
                 </div>
                 {exportPreview.warnings.map((w, idx) => (
                   <InlineNotice key={idx} tone="warning">
@@ -1069,25 +1210,6 @@ export function WorkspaceTransferDialog({
                   </InlineNotice>
                 ))}
               </section>
-            ) : null}
-
-            {exportOutcome ? (
-              <>
-                <InlineNotice tone="info">
-                  已生成迁移包 <code>{exportOutcome.path}</code>（压缩后{" "}
-                  <strong>{formatBytes(exportOutcome.compressedBytes)}</strong>
-                  ，SHA-256{" "}
-                  <code>{exportOutcome.fileSha256.slice(0, 16)}…</code>
-                  ，含 {exportOutcome.counts.models} 端模型、
-                  {exportOutcome.counts.skills} 个 Skills、
-                  {exportOutcome.counts.sessionsIncluded} 条会话投影）。
-                </InlineNotice>
-                {exportOutcome.warnings.map((w, idx) => (
-                  <InlineNotice key={`exp-w-${idx}`} tone="warning">
-                    {w}
-                  </InlineNotice>
-                ))}
-              </>
             ) : null}
           </div>
         </FeatureTabPanel>
@@ -1099,13 +1221,54 @@ export function WorkspaceTransferDialog({
           layout="flow"
         >
           <div className="fy-transfer-body">
+            {importError ? (
+              <InlineNotice tone="error">{importError}</InlineNotice>
+            ) : null}
+
+            {importOutcome ? (
+              <section
+                className="fy-transfer-outcome"
+                role="status"
+                aria-live="polite"
+                aria-label="换机包导入结果"
+              >
+                <strong>导入完成</strong>
+                <div className="fy-transfer-outcome-summary">
+                  模型写入 {importOutcome.modelsApplied} 端（跳过{" "}
+                  {importOutcome.modelsSkipped} 端）、模板{" "}
+                  {importOutcome.templatesImported} 个、MCP{" "}
+                  {importOutcome.mcpImported} 项、提示词{" "}
+                  {importOutcome.promptsImported} 条、Skills{" "}
+                  {importOutcome.skillsImported} 个、会话{" "}
+                  {importOutcome.sessionsArchived} 条。
+                </div>
+                {importOutcome.sessionArchiveDir ? (
+                  <CopyablePath
+                    label="会话档案位置"
+                    value={importOutcome.sessionArchiveDir}
+                  />
+                ) : null}
+                {importOutcome.nativeSessionPackagePath ? (
+                  <CopyablePath
+                    label="会话还原包"
+                    value={importOutcome.nativeSessionPackagePath}
+                  />
+                ) : null}
+                {importOutcome.warnings.map((w, idx) => (
+                  <InlineNotice key={`imp-w-${idx}`} tone="warning">
+                    {w}
+                  </InlineNotice>
+                ))}
+              </section>
+            ) : null}
+
             <div className="fy-transfer-card">
               <div className="fy-transfer-field-row">
                 <Button
                   disabled={importBusy}
                   onClick={() => void handlePickImportFile()}
                 >
-                  选择 .fyagent-pack 迁移包
+                  选择 .fyagent-pack 换机包
                 </Button>
                 {importPath ? <code>{importPath}</code> : null}
               </div>
@@ -1113,33 +1276,36 @@ export function WorkspaceTransferDialog({
               {importPreview ? (
                 <>
                   <div className="fy-transfer-stats">
-                    <span>来源版本：{importPreview.manifest.appVersion}</span>
-                    <span>来源平台：{importPreview.manifest.platform}</span>
+                    <span>
+                      来源：{importPreview.manifest.platform} · v
+                      {importPreview.manifest.appVersion}
+                    </span>
                     <span>
                       包体积：
                       {formatBytes(importPreview.manifest.compressedBytes)}
                     </span>
                     <span>模型：{importPreview.manifest.counts.models} 端</span>
                     <span>
-                      自定义模板：
-                      {importPreview.manifest.counts.customTemplates} 个
+                      模板：{importPreview.manifest.counts.customTemplates} 个
                     </span>
                     <span>
                       MCP：{importPreview.manifest.counts.mcpServers} 项
                     </span>
                     <span>
+                      提示词：{importPreview.manifest.counts.prompts} 条
+                    </span>
+                    <span>
                       Skills：{importPreview.manifest.counts.skills} 个
                     </span>
                     <span>
-                      会话：{importPreview.manifest.counts.sessionsIncluded}{" "}
-                      条（原生可还原 {importPreview.strictSessionCount} 条）
+                      会话：{importPreview.manifest.counts.sessionsIncluded} 条
                     </span>
                   </div>
 
                   {importPreview.secretsLocked ? (
                     <div className="fy-transfer-field-row">
                       <label className="fy-transfer-field">
-                        <span>该迁移包包含加密 API Key，请输入口令解锁</span>
+                        <span>该换机包包含加密 API Key，请输入口令解锁</span>
                         <Input
                           type="password"
                           value={importPassphrase}
@@ -1147,7 +1313,7 @@ export function WorkspaceTransferDialog({
                             setImportPassphrase(e.target.value);
                             setImportError(null);
                           }}
-                          placeholder="输入导出时设置的迁移口令"
+                          placeholder="输入导出时设置的加密口令"
                           autoComplete="off"
                         />
                       </label>
@@ -1155,7 +1321,9 @@ export function WorkspaceTransferDialog({
                         disabled={importBusy || !importPassphrase.trim()}
                         onClick={() =>
                           importPath &&
-                          void inspectFile(importPath, importPassphrase)
+                          void inspectFile(importPath, importPassphrase, {
+                            clearPrevious: false,
+                          })
                         }
                       >
                         解锁加密密钥
@@ -1164,91 +1332,72 @@ export function WorkspaceTransferDialog({
                   ) : importPreview.manifest.hasEncryptedSecrets ? (
                     <InlineNotice tone="info">
                       已解锁 {importPreview.decryptedApiKeyTargets.length}{" "}
-                      端加密 API Key，导入时将自动写入并生效。
+                      端加密 API Key，导入时将自动写入生效。
                     </InlineNotice>
                   ) : null}
 
                   <div className="fy-transfer-checks">
-                    {(
-                      [
-                        ["importModels", "导入模型配置"],
-                        ["importCustomTemplates", "导入自定义模板"],
-                        ["importMcp", "导入 MCP 清单"],
-                        ["importPrompts", "导入全局提示词"],
-                        ["importSkills", "导入 Skills"],
-                        ["importSessions", "导入历史会话档案"],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <label key={key} className="fy-transfer-check-row">
-                        <Checkbox
-                          checked={importFlags[key]}
-                          onCheckedChange={(v) =>
-                            setImportFlags((prev) => ({
-                              ...prev,
-                              [key]: Boolean(v),
-                            }))
+                    {IMPORT_CATEGORY_META.map((cat) => {
+                      const count = cat.countOf(importPreview.manifest.counts);
+                      const isEmpty = count === 0;
+                      const labelText = isEmpty
+                        ? `${cat.label}（0 项）`
+                        : `${cat.label}（${count} ${cat.unit}）`;
+                      return (
+                        <label
+                          key={cat.key}
+                          className={
+                            isEmpty
+                              ? "fy-transfer-check-row fy-transfer-check-row-empty"
+                              : "fy-transfer-check-row"
                           }
-                          label={label}
-                        />
-                        <span>{label}</span>
-                      </label>
-                    ))}
+                        >
+                          <Checkbox
+                            checked={!isEmpty && importFlags[cat.key]}
+                            disabled={isEmpty}
+                            onCheckedChange={(v) =>
+                              setImportFlags((prev) => ({
+                                ...prev,
+                                [cat.key]: Boolean(v),
+                              }))
+                            }
+                            label={labelText}
+                          />
+                          <span>{labelText}</span>
+                        </label>
+                      );
+                    })}
                   </div>
+
+                  {!hasAnyImportableItem ? (
+                    <InlineNotice tone="warning">
+                      该换机包不包含可导入的配置项。
+                    </InlineNotice>
+                  ) : selectedImportCategoryCount === 0 ? (
+                    <InlineNotice tone="info">
+                      请至少勾选一项要导入的内容。
+                    </InlineNotice>
+                  ) : null}
                 </>
               ) : (
                 <InlineNotice tone="info">
-                  选择来自旧电脑或硬件载体的 <code>.fyagent-pack</code>{" "}
-                  文件，系统将先校验 SHA-256 完整性再展示导入明细。
+                  选择之前导出的 <code>.fyagent-pack</code>{" "}
+                  文件，打开后可勾选要恢复的内容。
                 </InlineNotice>
               )}
             </div>
 
             {importBusy ? (
               <div className="fy-transfer-loading">
-                <Spinner label="正在处理迁移包" />
-                <span>正在校验或写入配置…</span>
+                <Spinner label="正在处理换机包" />
+                <span>正在读取或写入配置…</span>
               </div>
-            ) : null}
-            {importError ? (
-              <InlineNotice tone="error">{importError}</InlineNotice>
             ) : null}
             {importPreview?.warnings.map((w, idx) => (
               <InlineNotice key={idx} tone="warning">
                 {w}
               </InlineNotice>
             ))}
-
-            {importOutcome ? (
-              <>
-                <InlineNotice tone="info">
-                  导入完成：模型写入 {importOutcome.modelsApplied} 端（跳过{" "}
-                  {importOutcome.modelsSkipped} 端）、自定义模板{" "}
-                  {importOutcome.templatesImported} 个、MCP{" "}
-                  {importOutcome.mcpImported} 项、提示词{" "}
-                  {importOutcome.promptsImported} 条、Skills{" "}
-                  {importOutcome.skillsImported} 个、会话档案{" "}
-                  {importOutcome.sessionsArchived} 条。
-                  {importOutcome.sessionArchiveDir ? (
-                    <>
-                      {" "}
-                      档案位置：<code>{importOutcome.sessionArchiveDir}</code>
-                    </>
-                  ) : null}
-                  {importOutcome.nativeSessionPackagePath ? (
-                    <>
-                      {" "}
-                      原生还原包：
-                      <code>{importOutcome.nativeSessionPackagePath}</code>
-                    </>
-                  ) : null}
-                </InlineNotice>
-                {importOutcome.warnings.map((w, idx) => (
-                  <InlineNotice key={`imp-w-${idx}`} tone="warning">
-                    {w}
-                  </InlineNotice>
-                ))}
-              </>
-            ) : null}
           </div>
         </FeatureTabPanel>
 

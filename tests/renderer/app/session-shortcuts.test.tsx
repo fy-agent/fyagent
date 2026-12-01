@@ -258,7 +258,7 @@ describe("session shortcuts on the production keep-alive page", () => {
         document.activeElement?.tagName,
       ).toBe(true);
       expect(
-        await screen.findByRole("dialog", { name: "导入跨设备会话包" }),
+        await screen.findByRole("dialog", { name: "导入会话包" }),
       ).toBeVisible();
       expect(ports.sessions.readSessionPackage).not.toHaveBeenCalled();
       expectNoWrites(ports);
@@ -362,7 +362,7 @@ describe("session shortcuts on the production keep-alive page", () => {
     importButton.focus();
     shortcut(importButton, "i");
     const dialog = await screen.findByRole("dialog", {
-      name: "导入跨设备会话包",
+      name: "导入会话包",
     });
     const path = within(dialog).getByPlaceholderText(
       "/path/to/session-package.json",
@@ -386,7 +386,7 @@ describe("session shortcuts on the production keep-alive page", () => {
     expect(shortcut(document.body, "e").defaultPrevented).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "切回会话" }));
     const resumed = await screen.findByRole("dialog", {
-      name: "导入跨设备会话包",
+      name: "导入会话包",
     });
     expect(
       within(resumed).getByPlaceholderText("/path/to/session-package.json"),

@@ -328,6 +328,7 @@
 /* Workspace Bar */
 .fy-workspace-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 8px 12px;
@@ -335,18 +336,35 @@
   border: 1px solid var(--fy-border);
   border-radius: var(--fy-radius-compact);
   font-size: 12px;
-  gap: 12px;
+  gap: 8px 12px;
+}
+
+.fy-workspace-bar-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.fy-workspace-label {
+  color: var(--fy-text-tertiary);
+  font-weight: 550;
+  white-space: nowrap;
 }
 
 .fy-workspace-path {
   font-family: var(--font-mono, monospace);
   color: var(--fy-brand-blue);
   font-weight: 500;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
-.fy-workspace-fidelity-hint {
+.fy-workspace-origin-tag {
   font-size: 11px;
+  padding: 1px 6px;
+  border-radius: var(--fy-radius-compact);
+  background: var(--fy-surface-raised);
   color: var(--fy-text-tertiary);
   white-space: nowrap;
 }

@@ -317,10 +317,38 @@ export function ImportPackageDialog({
       };
       setFrozenRequest(frozenRequestRef.current);
 
-      const attempts = await onRestore(request);
+      const rawAttempts = await onRestore(request);
 
       // Protect against stale async updates if dialog was reset or re-executed
       if (executionToken !== activeExecutionTokenRef.current) return;
+
+      // Auto-verify readback immediately after native write so users don't have
+      // to click a separate "系统读回核验" button on the happy path.
+      let attempts = rawAttempts;
+      if (onVerifyReadback) {
+        const verified: RestoreAttempt[] = [];
+        for (const item of rawAttempts) {
+          if (item.stage === "nativeWritten") {
+            try {
+              const checked = await onVerifyReadback(item.attemptId);
+              if (executionToken !== activeExecutionTokenRef.current) return;
+              verified.push(checked);
+            } catch (readbackErr) {
+              if (executionToken !== activeExecutionTokenRef.current) return;
+              verified.push(item);
+              setRestoreError({
+                ...restoreAttemptFeedback(item),
+                phase: "自动读回校验未完成",
+                message: parseMigrationError(readbackErr).message,
+                nextStep: "会话已写入，可点击「重新校验」检查，无需重复写入。",
+              });
+            }
+          } else {
+            verified.push(item);
+          }
+        }
+        attempts = verified;
+      }
 
       setRestoreResult(attempts);
       setUnconfirmedRequest(
@@ -426,7 +454,7 @@ export function ImportPackageDialog({
           phase: "目标读回调用失败",
           message: parseMigrationError(error).message,
           nextStep:
-            "草稿和已写入事实已保留。重新执行系统读回核验，不再次写入。",
+            "草稿与已写入记录已保留，可点击「重新校验」，无需重复写入。",
         });
     } finally {
       if (token === activeExecutionTokenRef.current) setReviewing(false);
@@ -483,22 +511,24 @@ export function ImportPackageDialog({
       originRef={originRef}
       onOpenChange={handleSafeOpenChange}
       size="wide"
-      title="导入跨设备会话包"
-      description="解析会话迁移文件，选择目标客户端并安全恢复至本地存储。"
+      title="导入会话包"
+      description="选择会话迁移包并恢复到本机对应软件。"
       actions={
         restoreResult ? (
           <>
-            <Button
-              disabled={
-                unconfirmedRequest || reviewing || isRestoring || canRetry
-              }
-              onClick={() => {
-                setRestoreResult(null);
-                setRestoreError(null);
-              }}
-            >
-              重新配置
-            </Button>
+            {!classification.isAllCleanSuccess && (
+              <Button
+                disabled={
+                  unconfirmedRequest || reviewing || isRestoring || canRetry
+                }
+                onClick={() => {
+                  setRestoreResult(null);
+                  setRestoreError(null);
+                }}
+              >
+                重新配置
+              </Button>
+            )}
             {canRetry && (
               <Button
                 disabled={isRestoring || reviewing || !probeSupport.supported}
@@ -510,12 +540,12 @@ export function ImportPackageDialog({
                 {isRestoring ? "正在写入…" : "重试同一恢复"}
               </Button>
             )}
-            {onReviewRestore && (
+            {onReviewRestore && !classification.isAllCleanSuccess && (
               <Button
                 disabled={reviewing || isRestoring}
                 onClick={() => void handleReviewRestore()}
               >
-                {reviewing ? "正在核对…" : "核对恢复回执"}
+                {reviewing ? "正在核对…" : "刷新恢复状态"}
               </Button>
             )}
             <Button
@@ -622,7 +652,7 @@ export function ImportPackageDialog({
                 </Button>
               </div>
               <span className="fy-field-hint">
-                请指定由 FyAgent 导出的标准 JSON 会话迁移包文件绝对路径。
+                选择 FyAgent 导出的 .json 会话包文件，或直接粘贴文件路径。
               </span>
             </div>
           </div>
@@ -679,7 +709,7 @@ export function ImportPackageDialog({
                 ))}
               </select>
               <span className="fy-field-hint">
-                为防止跨软件数据错配，恢复写入仅支持还原至与会话来源相同的客户端。
+                恢复写入仅支持还原到与会话来源相同的客户端。
               </span>
             </div>
 
@@ -693,18 +723,13 @@ export function ImportPackageDialog({
                   <WarningIcon size={18} weight="bold" />
                   <strong>
                     {localProbes === null
-                      ? "正在核验目标软件"
-                      : "目标软件不可用或未经验证"}
+                      ? "正在检查目标软件"
+                      : "目标软件暂不支持写入恢复"}
                   </strong>
                 </div>
                 <p className="fy-conflict-desc">
                   {probeSupport.reason ||
-                    "当前客户端未安装或版本不受支持，禁止执行写入恢复。"}
-                </p>
-                <p className="fy-conflict-desc">
-                  {localProbes === null
-                    ? "等待本次探测结果，尚未调用目标恢复。"
-                    : "目标能力拒绝：未调用目标恢复，未写入目标会话。"}
+                    "当前客户端未安装或版本暂不支持写入恢复。"}
                 </p>
               </div>
             ) : (
@@ -715,10 +740,9 @@ export function ImportPackageDialog({
                   color="var(--fy-success-text)"
                 />
                 <span>
-                  客户端探测就绪：
                   {PROVIDER_LABELS[selectedTargetProviderId] ??
                     selectedTargetProviderId}{" "}
-                  已安装且支持写入恢复。源提取能力不影响已核验会话包的目标写入。
+                  已就绪，支持直接恢复写入。
                 </span>
               </div>
             )}
@@ -858,15 +882,13 @@ export function ImportPackageDialog({
                   weight="bold"
                   color="var(--fy-success-text)"
                 />
-                <span>
-                  安全保证：系统绝不提供“覆盖（Overwrite）”选项，杜绝误操作导致本地历史会话被篡改。
-                </span>
+                <span>仅新增或复用记录，不会覆盖本地已有会话。</span>
               </div>
             </div>
           </div>
         )}
 
-        {/* 第三阶段：恢复结果真实阶段反馈 */}
+        {/* 第三阶段：恢复结果反馈 */}
         {restoreResult && (
           <div className="fy-import-step-result">
             <div className={`fy-result-banner ${classification.bannerTone}`}>
@@ -888,8 +910,15 @@ export function ImportPackageDialog({
 
             <div className="fy-result-attempts-list">
               {restoreResult.map((attempt) => {
-                const stageLabel =
-                  RESTORE_STAGE_LABELS[attempt.stage] ?? attempt.stage;
+                const isVerified =
+                  attempt.stage === "nativeReadbackVerified" ||
+                  attempt.stage === "targetOpened" ||
+                  attempt.stage === "restartReadbackVerified" ||
+                  attempt.stage === "nextTurnRequestVerified" ||
+                  attempt.stage === "nextTurnReplyVerified";
+                const stageLabel = isVerified
+                  ? "已恢复并就绪"
+                  : (RESTORE_STAGE_LABELS[attempt.stage] ?? attempt.stage);
                 const attemptError = attempt.lastError
                   ? parseMigrationError(attempt.lastError).message
                   : null;
@@ -910,14 +939,16 @@ export function ImportPackageDialog({
                       </span>
                     </div>
                     <div className="fy-attempt-meta">
-                      <SessionEvidenceDetails attempt={attempt} />
-                      <div>工作区: {attempt.targetWorkspace || "默认"}</div>
-                      <div>阶段：{feedback.phase}</div>
-                      <div>{feedback.writeSummary}</div>
-                      <div>{feedback.nextStep}</div>
+                      <div>工作区：{attempt.targetWorkspace || "默认"}</div>
+                      {!isVerified && (
+                        <>
+                          <div>{feedback.writeSummary}</div>
+                          <div>{feedback.nextStep}</div>
+                        </>
+                      )}
                       {attemptError && (
                         <div style={{ color: "var(--fy-danger-text)" }}>
-                          失败原因: {attemptError}
+                          失败原因：{attemptError}
                         </div>
                       )}
                       {attempt.stage === "nativeWritten" &&
@@ -926,9 +957,10 @@ export function ImportPackageDialog({
                             disabled={reviewing || isRestoring}
                             onClick={() => void handleVerifyReadback(attempt)}
                           >
-                            系统读回核验
+                            重新校验
                           </Button>
                         )}
+                      <SessionEvidenceDetails attempt={attempt} />
                     </div>
                   </div>
                 );

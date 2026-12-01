@@ -82,8 +82,8 @@ export function restoreAttemptFeedback(
       return {
         phase: "目标读回",
         message,
-        writeSummary: "已写入目标会话，完整历史尚未通过目标读回。",
-        nextStep: "重新执行系统读回核验，不再次写入。",
+        writeSummary: "已写入目标会话，尚未完成读回校验。",
+        nextStep: "点击「重新校验」确认内容，无需重复写入。",
       };
     case "nativeReadbackVerified":
     case "targetOpened":
@@ -93,8 +93,8 @@ export function restoreAttemptFeedback(
       return {
         phase: RESTORE_STAGE_LABELS[attempt.stage],
         message,
-        writeSummary: "已写入，目标完整历史已通过系统读回。",
-        nextStep: "可打开目标会话继续；用户确认与系统阶段分别记录。",
+        writeSummary: "已写入并校验通过。",
+        nextStep: "打开目标软件即可继续对话。",
       };
     case "failed":
       return {

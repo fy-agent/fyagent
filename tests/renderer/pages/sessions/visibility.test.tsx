@@ -1,11 +1,10 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SessionsPage } from "@/pages/sessions/Page";
-import type { AttestationDialogProps } from "@/pages/sessions/components/AttestationDialog";
 import type { ImportPackageDialogProps } from "@/pages/sessions/components/ImportPackageDialog";
 import { FeatureProvider } from "@/shared/features/provider";
 import {
@@ -33,18 +32,10 @@ vi.mock("@/shared/platform/runtime", () => ({
 // of the dialog lifecycle already covered by failure-lifecycle.test.tsx.
 const delegates = vi.hoisted(() => ({
   import: null as ImportPackageDialogProps | null,
-  attestation: null as AttestationDialogProps | null,
 }));
 vi.mock("@/pages/sessions/components/ImportPackageDialog", () => ({
   ImportPackageDialog: (props: ImportPackageDialogProps) => {
     delegates.import = props;
-    return null;
-  },
-}));
-
-vi.mock("@/pages/sessions/components/AttestationDialog", () => ({
-  AttestationDialog: (props: AttestationDialogProps) => {
-    delegates.attestation = props;
     return null;
   },
 }));
@@ -141,7 +132,6 @@ async function openImportDelegates() {
 describe("Sessions visibility query ownership", () => {
   beforeEach(() => {
     delegates.import = null;
-    delegates.attestation = null;
   });
   it("defers hidden reads, stops stale observations, and resumes them with the same search draft", async () => {
     const user = userEvent.setup();
@@ -266,81 +256,42 @@ describe("Sessions visibility query ownership", () => {
     },
   );
 
-  it.each(["page-verify", "attestation"] as const)(
-    "rereads the persisted receipt when %s finishes while hidden",
-    async (operation) => {
-      const user = userEvent.setup();
-      const ports = pagePorts();
-      const before = restoreAttemptSchema.parse(restoreAttemptSample());
-      const after = restoreAttemptSchema.parse(
-        restoreAttemptSample(
-          operation === "page-verify"
-            ? { stage: "nativeReadbackVerified" }
-            : {
-                userAttestation: {
-                  attestedAt: 1795478402000,
-                  claimedStage: "nextTurnReplyVerified",
-                  note: "用户确认",
-                },
-              },
-        ),
-      );
-      vi.mocked(ports.sessions.listRestoreAttempts).mockResolvedValue([before]);
-      const view = renderPage(ports);
-      await settledReads(ports);
-      await user.click(screen.getByText("可见性样本", { exact: true }));
-      await screen.findByRole("button", { name: "系统读回核验" });
-      let release!: () => void;
-      const pending = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      ports.sessions.verifyNativeReadback = vi.fn(async () => {
-        await pending;
-        return after;
-      });
-      ports.sessions.recordUserAttestation = vi.fn(async () => {
-        await pending;
-        return after;
-      });
-      let attestationWork: Promise<void> | undefined;
-      if (operation === "page-verify") {
-        await user.click(screen.getByRole("button", { name: "系统读回核验" }));
-        expect(ports.sessions.verifyNativeReadback).toHaveBeenCalledTimes(1);
-      } else {
-        await user.click(
-          within(
-            screen.getByTestId("sessions-page").querySelector("footer")!,
-          ).getByRole("button", { name: "标记：我已手动续聊" }),
-        );
-        await waitFor(() =>
-          expect(delegates.attestation?.onRecord).toBeDefined(),
-        );
-        const callback = delegates.attestation?.onRecord;
-        if (!callback) throw new Error("Page attestation delegate missing");
-        await act(async () => {
-          attestationWork = callback(
-            before.attemptId,
-            "nextTurnReplyVerified",
-            "用户确认",
-          );
-        });
-      }
-      view.visibility(false);
-      vi.mocked(ports.sessions.listRestoreAttempts).mockResolvedValue([after]);
-      await act(async () => {
-        release();
-        await attestationWork;
-      });
-      await waitFor(() => {
-        expect(ports.sessions.listRestoreAttempts).toHaveBeenCalledTimes(2);
-        expect(view.client().getQueryData(["sessions-attempts"])).toEqual([
-          after,
-        ]);
-      });
-      expect(ports.sessions.listSessions).toHaveBeenCalledTimes(1);
-      expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(7);
-    },
-  );
+  it("rereads the persisted receipt when page-verify finishes while hidden", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts();
+    const before = restoreAttemptSchema.parse(restoreAttemptSample());
+    const after = restoreAttemptSchema.parse(
+      restoreAttemptSample({ stage: "nativeReadbackVerified" }),
+    );
+    vi.mocked(ports.sessions.listRestoreAttempts).mockResolvedValue([before]);
+    const view = renderPage(ports);
+    await settledReads(ports);
+    await user.click(screen.getByText("可见性样本", { exact: true }));
+    await screen.findByRole("button", { name: "重新校验" });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    ports.sessions.verifyNativeReadback = vi.fn(async () => {
+      await pending;
+      return after;
+    });
+    await user.click(screen.getByRole("button", { name: "重新校验" }));
+    expect(ports.sessions.verifyNativeReadback).toHaveBeenCalledTimes(1);
+    view.visibility(false);
+    vi.mocked(ports.sessions.listRestoreAttempts).mockResolvedValue([after]);
+    await act(async () => {
+      release();
+    });
+    await waitFor(() => {
+      expect(ports.sessions.listRestoreAttempts).toHaveBeenCalledTimes(2);
+      expect(view.client().getQueryData(["sessions-attempts"])).toEqual([
+        after,
+      ]);
+    });
+    expect(ports.sessions.listSessions).toHaveBeenCalledTimes(1);
+    expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(7);
+  });
 
   it.each([
     "restore",

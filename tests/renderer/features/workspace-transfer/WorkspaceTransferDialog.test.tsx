@@ -79,27 +79,25 @@ describe("WorkspaceTransferDialog", () => {
 
     renderDialog(ports);
 
-    await user.click(screen.getByRole("button", { name: /硬件精简投影/ }));
-    await user.click(screen.getByRole("button", { name: "估算体积预算" }));
+    await user.click(screen.getByRole("button", { name: /仅保留最近 6 轮/ }));
 
-    expect(await screen.findByText(/100\.00 MiB 硬上限/)).toBeVisible();
-    expect(screen.getByText(/硬件载体友好/)).toBeVisible();
-    expect(ports.workspaceTransfer.previewExport).toHaveBeenCalledWith(
-      expect.objectContaining({ sessionMode: "compact_context" }),
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.previewExport).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionMode: "compact_context" }),
+      ),
     );
+    expect(await screen.findByText(/预计体积：/)).toBeVisible();
 
     await user.click(
       screen.getByRole("checkbox", {
-        name: "包含 API Key（AES-256-GCM 个人口令加密）",
+        name: "包含 API Key（设置口令加密，官方登录账号不导出）",
       }),
     );
     await user.type(
-      screen.getByPlaceholderText("输入不少于 6 位的迁移口令"),
+      screen.getByPlaceholderText("输入不少于 6 位的加密口令"),
       "hardware-pass-2026",
     );
-    await user.click(
-      screen.getByRole("button", { name: "生成 .fyagent-pack 迁移包" }),
-    );
+    await user.click(screen.getByRole("button", { name: "导出换机包" }));
 
     await waitFor(() =>
       expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledWith(
@@ -109,7 +107,294 @@ describe("WorkspaceTransferDialog", () => {
         }),
       ),
     );
-    expect(await screen.findByText(/已生成迁移包/)).toBeVisible();
+    expect(await screen.findByText(/换机包已导出/)).toBeVisible();
+    expect(screen.getByText("/tmp/my-pc.fyagent-pack")).toBeVisible();
+  });
+
+  it("clears stale preview and blocks import when switching to an unreadable pack (#470)", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    const makePreview = (path: string, models: number, prompts: number) => ({
+      path,
+      manifest: {
+        schema: "fyagent-workspace-pack/v1",
+        packId: `pack-${path}`,
+        exportedAt: 1763550000,
+        appVersion: "0.4.18",
+        platform: "windows",
+        hasEncryptedSecrets: false,
+        sessionProjectionMode: "full_dialogue" as const,
+        payloadSha256: "a".repeat(64),
+        uncompressedBytes: 2048,
+        compressedBytes: 865,
+        budgetLimitBytes: 100 * 1024 * 1024,
+        counts: {
+          models,
+          customTemplates: 0,
+          mcpServers: 0,
+          prompts,
+          skills: 0,
+          sessionsIncluded: 0,
+          sessionsExcluded: 0,
+        },
+        warnings: [],
+      },
+      secretsLocked: false,
+      decryptedApiKeyTargets: [],
+      modelTargets: models > 0 ? (["codex"] as const).slice() : [],
+      strictSessionCount: 0,
+      portableSessionCount: 0,
+      warnings: [],
+    });
+
+    const pickQueue: Array<string | null> = [
+      "/tmp/pack-a.fyagent-pack",
+      null,
+      "/tmp/pack-b-missing.fyagent-pack",
+      "/tmp/pack-c.fyagent-pack",
+    ];
+    ports.workspaceTransfer.pickImportFile = vi.fn(
+      async () => pickQueue.shift() ?? null,
+    );
+    ports.workspaceTransfer.inspectPack = vi.fn(async (req) => {
+      if (req.path.includes("pack-b")) {
+        throw new Error("文件不存在：pack-b");
+      }
+      if (req.path.includes("pack-c")) {
+        return makePreview(req.path, 0, 2);
+      }
+      return makePreview(req.path, 1, 1);
+    });
+    ports.workspaceTransfer.applyImport = vi.fn(async () => ({
+      modelsApplied: 0,
+      modelsSkipped: 0,
+      templatesImported: 0,
+      mcpImported: 0,
+      promptsImported: 2,
+      skillsImported: 0,
+      sessionsArchived: 0,
+      warnings: [],
+    }));
+
+    renderDialog(ports);
+    await user.click(screen.getByRole("tab", { name: "导入换机包" }));
+
+    // 1. Pick valid pack A
+    await user.click(
+      screen.getByRole("button", { name: "选择 .fyagent-pack 换机包" }),
+    );
+    expect(await screen.findByText("提示词：1 条")).toBeVisible();
+    const confirmBtn = screen.getByRole("button", { name: "确认导入所选内容" });
+    expect(confirmBtn).toBeEnabled();
+
+    // 2. Open picker and cancel -> keeps A intact
+    await user.click(
+      screen.getByRole("button", { name: "选择 .fyagent-pack 换机包" }),
+    );
+    expect(screen.getByText("/tmp/pack-a.fyagent-pack")).toBeVisible();
+    expect(confirmBtn).toBeEnabled();
+
+    // 3. Switch to unreadable pack B -> clears A preview and disables confirm
+    await user.click(
+      screen.getByRole("button", { name: "选择 .fyagent-pack 换机包" }),
+    );
+    expect(await screen.findByText("文件不存在：pack-b")).toBeVisible();
+    expect(screen.queryByText("/tmp/pack-a.fyagent-pack")).toBeNull();
+    expect(confirmBtn).toBeDisabled();
+    expect(ports.workspaceTransfer.applyImport).not.toHaveBeenCalled();
+
+    // 4. Switch to valid pack C -> submits only C
+    await user.click(
+      screen.getByRole("button", { name: "选择 .fyagent-pack 换机包" }),
+    );
+    expect(await screen.findByText("提示词：2 条")).toBeVisible();
+    expect(confirmBtn).toBeEnabled();
+    await user.click(confirmBtn);
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.applyImport).toHaveBeenCalledTimes(1),
+    );
+    expect(ports.workspaceTransfer.applyImport).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: "/tmp/pack-c.fyagent-pack",
+        importPrompts: true,
+        importModels: false,
+      }),
+    );
+  });
+
+  it("shows prompts count and disables empty categories in import preview (#473)", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    ports.workspaceTransfer.pickImportFile = vi.fn(
+      async () => "/tmp/prompts-and-models.fyagent-pack",
+    );
+    ports.workspaceTransfer.inspectPack = vi.fn(async (req) => ({
+      path: req.path,
+      manifest: {
+        schema: "fyagent-workspace-pack/v1",
+        packId: "fypk-473",
+        exportedAt: 1763550000,
+        appVersion: "0.4.18",
+        platform: "windows",
+        hasEncryptedSecrets: false,
+        sessionProjectionMode: "full_dialogue" as const,
+        payloadSha256: "b".repeat(64),
+        uncompressedBytes: 1200,
+        compressedBytes: 865,
+        budgetLimitBytes: 100 * 1024 * 1024,
+        counts: {
+          models: 1,
+          customTemplates: 0,
+          mcpServers: 0,
+          prompts: 1,
+          skills: 0,
+          sessionsIncluded: 0,
+          sessionsExcluded: 0,
+        },
+        warnings: [],
+      },
+      secretsLocked: false,
+      decryptedApiKeyTargets: [],
+      modelTargets: (["codex"] as const).slice(),
+      strictSessionCount: 0,
+      portableSessionCount: 0,
+      warnings: [],
+    }));
+    ports.workspaceTransfer.applyImport = vi.fn(async () => ({
+      modelsApplied: 0,
+      modelsSkipped: 0,
+      templatesImported: 0,
+      mcpImported: 0,
+      promptsImported: 1,
+      skillsImported: 0,
+      sessionsArchived: 0,
+      warnings: [],
+    }));
+
+    renderDialog(ports);
+    await user.click(screen.getByRole("tab", { name: "导入换机包" }));
+    await user.click(
+      screen.getByRole("button", { name: "选择 .fyagent-pack 换机包" }),
+    );
+
+    expect(await screen.findByText("模型：1 端")).toBeVisible();
+    expect(screen.getByText("提示词：1 条")).toBeVisible();
+
+    // Empty categories are disabled and unchecked by default
+    const skillsCb = screen.getByRole("checkbox", { name: "Skills（0 项）" });
+    expect(skillsCb).toBeDisabled();
+    expect(skillsCb).not.toBeChecked();
+
+    // Unchecking models once leaves only prompts selected
+    const modelsCb = screen.getByRole("checkbox", { name: "模型配置（1 端）" });
+    const promptsCb = screen.getByRole("checkbox", {
+      name: "全局提示词（1 条）",
+    });
+    expect(modelsCb).toBeChecked();
+    expect(promptsCb).toBeChecked();
+
+    await user.click(modelsCb);
+    await user.click(promptsCb);
+    expect(screen.getByText("请至少勾选一项要导入的内容。")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "确认导入所选内容" }),
+    ).toBeDisabled();
+
+    await user.click(promptsCb);
+    await user.click(screen.getByRole("button", { name: "确认导入所选内容" }));
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.applyImport).toHaveBeenCalledWith(
+        expect.objectContaining({
+          importModels: false,
+          importPrompts: true,
+          importSkills: false,
+          importMcp: false,
+        }),
+      ),
+    );
+  });
+
+  it("shows export result status immediately and clears stale success on cancel or failure (#475)", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    ports.workspaceTransfer.previewExport = vi.fn(async () => ({
+      counts: {
+        models: 1,
+        customTemplates: 0,
+        mcpServers: 0,
+        prompts: 1,
+        skills: 0,
+        sessionsIncluded: 0,
+        sessionsExcluded: 0,
+      },
+      apiKeyCount: 0,
+      breakdown: {
+        modelsBytes: 512,
+        templatesBytes: 0,
+        mcpBytes: 0,
+        promptsBytes: 256,
+        skillsBytes: 0,
+        sessionsBytes: 0,
+        totalUncompressedBytes: 768,
+        estimatedCompressedBytes: 865,
+        softWarningBytes: 80 * 1024 * 1024,
+        hardLimitBytes: 100 * 1024 * 1024,
+        withinHardLimit: true,
+      },
+      warnings: [],
+    }));
+    const paths: Array<string | null> = [
+      "C:\\FyUAT\\first.fyagent-pack",
+      null,
+      "C:\\FyUAT\\fail.fyagent-pack",
+    ];
+    ports.workspaceTransfer.pickExportPath = vi.fn(
+      async () => paths.shift() ?? null,
+    );
+    ports.workspaceTransfer.exportPack = vi
+      .fn()
+      .mockResolvedValueOnce({
+        path: "C:\\FyUAT\\first.fyagent-pack",
+        packId: "pack-1",
+        compressedBytes: 865,
+        uncompressedBytes: 1024,
+        fileSha256: "a".repeat(64),
+        hasEncryptedSecrets: false,
+        counts: {
+          models: 1,
+          customTemplates: 0,
+          mcpServers: 0,
+          prompts: 1,
+          skills: 0,
+          sessionsIncluded: 0,
+          sessionsExcluded: 0,
+        },
+        warnings: [],
+      })
+      .mockRejectedValueOnce(new Error("磁盘写入失败"));
+
+    renderDialog(ports);
+
+    // 1. Success shows status region with filename and full path
+    await user.click(screen.getByRole("button", { name: "导出换机包" }));
+    const status = await screen.findByRole("status", {
+      name: "换机包导出结果",
+    });
+    expect(status).toHaveTextContent("first.fyagent-pack");
+    expect(status).toHaveTextContent("C:\\FyUAT\\first.fyagent-pack");
+
+    // 2. Cancel clears previous success
+    await user.click(screen.getByRole("button", { name: "导出换机包" }));
+    expect(await screen.findByText(/已取消保存/)).toBeVisible();
+    expect(screen.queryByText(/first\.fyagent-pack/)).toBeNull();
+
+    // 3. Failure clears previous status and shows error
+    await user.click(screen.getByRole("button", { name: "导出换机包" }));
+    expect(await screen.findByText("磁盘写入失败")).toBeVisible();
+    expect(screen.queryByText(/已取消保存/)).toBeNull();
   });
 
   it("inspects, unlocks passphrase-encrypted secrets, and imports a .fyagent-pack", async () => {
@@ -170,16 +455,16 @@ describe("WorkspaceTransferDialog", () => {
 
     renderDialog(ports);
 
-    await user.click(screen.getByRole("tab", { name: "导入迁移包" }));
+    await user.click(screen.getByRole("tab", { name: "导入换机包" }));
     await user.click(
-      screen.getByRole("button", { name: "选择 .fyagent-pack 迁移包" }),
+      screen.getByRole("button", { name: "选择 .fyagent-pack 换机包" }),
     );
 
     expect(
-      await screen.findByPlaceholderText("输入导出时设置的迁移口令"),
+      await screen.findByPlaceholderText("输入导出时设置的加密口令"),
     ).toBeVisible();
     await user.type(
-      screen.getByPlaceholderText("输入导出时设置的迁移口令"),
+      screen.getByPlaceholderText("输入导出时设置的加密口令"),
       "unlock-pass",
     );
     await user.click(screen.getByRole("button", { name: "解锁加密密钥" }));
@@ -194,7 +479,7 @@ describe("WorkspaceTransferDialog", () => {
         }),
       ),
     );
-    expect(await screen.findByText(/导入完成：模型写入 2 端/)).toBeVisible();
+    expect(await screen.findByText(/模型写入 2 端/)).toBeVisible();
   });
 
   it("discovers SSH config hosts, previews agentless target files, and pushes directly", async () => {
@@ -262,7 +547,7 @@ describe("WorkspaceTransferDialog", () => {
 
     renderDialog(ports);
 
-    await user.click(screen.getByRole("tab", { name: "推送到 SSH 远端" }));
+    await user.click(screen.getByRole("tab", { name: "推送到 SSH" }));
     const hostChip = await screen.findByRole("button", {
       name: /dev-box \(10\.0\.0\.12\)/,
     });
@@ -342,7 +627,7 @@ describe("WorkspaceTransferDialog", () => {
         renderDialog(ports);
         await user.click(
           screen.getByRole("tab", {
-            name: ssh ? "推送到 SSH 远端" : "同步到 WSL",
+            name: ssh ? "推送到 SSH" : "同步到 WSL",
           }),
         );
         const panel = within(screen.getByRole("tabpanel"));
@@ -413,7 +698,7 @@ describe("WorkspaceTransferDialog", () => {
     }));
 
     renderDialog(ports);
-    await user.click(screen.getByRole("tab", { name: "推送到 SSH 远端" }));
+    await user.click(screen.getByRole("tab", { name: "推送到 SSH" }));
     await user.type(
       screen.getByPlaceholderText("例如 dev-box 或 10.0.0.12"),
       "dev-box",
@@ -490,7 +775,7 @@ describe("WorkspaceTransferDialog", () => {
     renderDialog(ports);
 
     // 1. Save an SSH profile with custom path mapping
-    await user.click(screen.getByRole("tab", { name: "推送到 SSH 远端" }));
+    await user.click(screen.getByRole("tab", { name: "推送到 SSH" }));
     const sshPanel = screen.getByRole("tabpanel");
     await user.type(
       within(sshPanel).getByPlaceholderText("例如 dev-box 或 10.0.0.12"),
