@@ -37,15 +37,11 @@ for (const flow of ["discovery", "editor"] as const) {
       await card.getByRole("button", { name: "安装", exact: true }).click();
       await page
         .getByRole("dialog")
-        .getByRole("radio", { name: "WorkBuddy", exact: true })
-        .click();
+        .getByRole("checkbox", { name: "WorkBuddy", exact: true })
+        .check();
       await page
         .getByRole("dialog")
-        .getByRole("button", { name: "下一步", exact: true })
-        .click();
-      await page
-        .getByRole("dialog")
-        .getByRole("button", { name: "确认安装", exact: true })
+        .getByRole("button", { name: /^确认安装/ })
         .click();
     } else {
       await page
@@ -70,11 +66,9 @@ for (const flow of ["discovery", "editor"] as const) {
         .check();
       await editor.getByRole("button", { name: "保存", exact: true }).click();
     }
-    const notice = page.getByRole("dialog", {
-      name: "需要在 WorkBuddy 中信任 MCP",
-    });
-    await expect(notice).toHaveAttribute("data-motion-origin", "trigger");
-    await expect(notice).toHaveAttribute("data-motion-settled", "true");
+    const notice = page.getByText(/已同步到 WorkBuddy：首次使用请到/);
+    await expect(notice).toBeVisible();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect
       .poll(() =>
         page.evaluate(
@@ -85,8 +79,8 @@ for (const flow of ["discovery", "editor"] as const) {
         ),
       )
       .toBe(1);
-    await notice.getByRole("button", { name: "知道了" }).click();
-    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await page.getByRole("button", { name: "知道了", exact: true }).click();
+    await expect(notice).toHaveCount(0);
     await expectHealthyPage(page, health);
   });
 }

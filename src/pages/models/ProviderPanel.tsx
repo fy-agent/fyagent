@@ -849,7 +849,7 @@ export function ProviderPanel({
                   </div>
                 ) : null}
                 {app === "codex" && summaryQuery.data ? (
-                  <div className="fy-models-status-item">
+                  <div className="fy-models-status-item fy-models-source-entry">
                     <span>官方账号</span>
                     <Button
                       onClick={() => {

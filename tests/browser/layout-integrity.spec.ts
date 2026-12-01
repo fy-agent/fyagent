@@ -116,7 +116,7 @@ for (const populated of [false, true])
       await expect(editor).toHaveValue("Initial fixture draft");
       await editor.fill("Keep this unsaved draft");
       await page.setViewportSize({ width: 616, height: 800 });
-      await expect(page.locator(".fy-prompts-master-detail")).toHaveAttribute(
+      await expect(page.locator(".fy-prompts-split")).toHaveAttribute(
         "data-stacked",
         "true",
       );
@@ -141,8 +141,8 @@ test("real separators clamp pointer and keyboard resizing, reset, and preserve t
   await page.addStyleTag({
     content: "::-webkit-scrollbar { width: 15px; height: 15px; }",
   });
-  const rail = page.locator(".fy-prompts-app-rail");
-  const handle = page.getByRole("separator", { name: "调整目录与详情的宽度" });
+  const rail = page.locator(".fy-prompts-library-pane");
+  const handle = page.getByRole("separator", { name: "调整列表与编辑的宽度" });
   await expect(handle).toBeVisible();
   const drag = async (delta: number) => {
     const box = (await handle.boundingBox())!;
@@ -156,21 +156,21 @@ test("real separators clamp pointer and keyboard resizing, reset, and preserve t
   await drag(900);
   await expect
     .poll(async () => (await rail.boundingBox())!.width)
-    .toBeGreaterThan(400);
-  expect((await rail.boundingBox())!.width).toBeLessThanOrEqual(421);
+    .toBeGreaterThan(260);
+  expect((await rail.boundingBox())!.width).toBeLessThanOrEqual(281);
   await drag(-900);
   await expect
     .poll(async () => (await rail.boundingBox())!.width)
-    .toBeLessThan(240);
-  expect((await rail.boundingBox())!.width).toBeGreaterThanOrEqual(219);
+    .toBeLessThan(220);
+  expect((await rail.boundingBox())!.width).toBeGreaterThanOrEqual(199);
   await handle.focus();
   await page.keyboard.press("ArrowRight");
   await expect
     .poll(async () => (await rail.boundingBox())!.width)
-    .toBeGreaterThan(240);
+    .toBeGreaterThan(210);
   await handle.dblclick();
   await expect
-    .poll(async () => Math.abs((await rail.boundingBox())!.width - 268))
+    .poll(async () => Math.abs((await rail.boundingBox())!.width - 248))
     .toBeLessThan(2);
   await expect(
     page.getByRole("textbox", { name: "内容", exact: true }),
