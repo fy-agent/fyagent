@@ -787,9 +787,7 @@ function PromptsWorkspace({
                     <span className="fy-prompts-app-pill-label">
                       {APP_LABELS[id]}
                     </span>
-                    {count === null ? (
-                      <span className="fy-prompts-app-pill-count">…</span>
-                    ) : count > 0 ? (
+                    {count !== null && count > 0 ? (
                       <span className="fy-prompts-app-pill-count">{count}</span>
                     ) : null}
                   </PressableButton>
