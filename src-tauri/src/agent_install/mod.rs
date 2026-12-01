@@ -90,10 +90,20 @@ fn desktop_versions_equivalent(local: &str, remote: &str) -> bool {
 }
 
 pub async fn readiness_for(agent_id: AgentCatalogId, state: &AppState) -> AgentInstallReadinessDto {
-    let inventory = inventory_readiness_projection(agent_id, state).await;
+    let (inventory, observation) = match agent_id {
+        AgentCatalogId::GrokBuild | AgentCatalogId::ClaudeCode => {
+            let observation = observe_cli(agent_id).await;
+            let inventory =
+                inventory::cli_inventory_readiness_projection(agent_id, observation.as_ref());
+            (inventory, observation)
+        }
+        _ => (inventory_readiness_projection(agent_id, state).await, None),
+    };
     let mut readiness = match agent_id {
         AgentCatalogId::Codex => codex_readiness(state).await,
-        AgentCatalogId::GrokBuild | AgentCatalogId::ClaudeCode => cli_readiness(agent_id).await,
+        AgentCatalogId::GrokBuild | AgentCatalogId::ClaudeCode => {
+            cli_readiness(agent_id, observation.as_ref())
+        }
         AgentCatalogId::Omp => omp_readiness_from_inventory(&inventory),
         AgentCatalogId::OpenCode
         | AgentCatalogId::QoderWork
@@ -178,14 +188,16 @@ fn apply_inventory_overlay(
     }
 }
 
-async fn cli_readiness(agent_id: AgentCatalogId) -> AgentInstallReadinessDto {
-    let observation = observe_cli(agent_id).await;
+fn cli_readiness(
+    agent_id: AgentCatalogId,
+    observation: Option<&cli::CliObservation>,
+) -> AgentInstallReadinessDto {
     let auth_state = observe_auth_state(
         agent_id,
-        observation.as_ref().is_some_and(|value| value.detected),
-        observation.as_ref().is_some_and(|value| value.unavailable),
+        observation.is_some_and(|value| value.detected),
+        observation.is_some_and(|value| value.unavailable),
     );
-    cli_readiness_from_observation(agent_id, observation.as_ref(), auth_state)
+    cli_readiness_from_observation(agent_id, observation, auth_state)
 }
 
 fn omp_readiness_from_inventory(
@@ -232,8 +244,6 @@ fn cli_readiness_from_observation(
     auth_state: AgentAuthState,
 ) -> AgentInstallReadinessDto {
     let (install_state, local_version, remote_version, unavailable) = match &observation {
-        // The observation did not run: keep the product visible and installable
-        // as unknown instead of hiding it behind `unavailable`.
         Some(value) if value.unconfirmed => (
             AgentInstallState::Unknown,
             None,
@@ -334,6 +344,7 @@ fn cli_update_state(
 ) -> AgentUpdateState {
     match (install_state, local, remote) {
         (AgentInstallState::Unavailable, _, _) => AgentUpdateState::Unavailable,
+        (AgentInstallState::Unknown, _, _) => AgentUpdateState::Unknown,
         (_, _, None) => AgentUpdateState::Unknown,
         (
             AgentInstallState::Installed | AgentInstallState::InstalledNotRunnable,
@@ -1542,7 +1553,8 @@ mod tests {
             assert!(!readiness
                 .reason_codes
                 .contains(&AgentReasonCode::InteractiveUserUnavailable));
-            assert!(readiness.allowed_actions.contains(&AgentActionId::Install));
+            assert_eq!(readiness.update_state, AgentUpdateState::Unknown);
+            assert_eq!(readiness.allowed_actions, vec![AgentActionId::Install]);
         }
     }
 

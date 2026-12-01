@@ -27,7 +27,7 @@ pub struct CliObservation {
     pub local_version: Option<String>,
     pub latest_version: Option<String>,
     pub unavailable: bool,
-    /// The observation did not run (Windows helper busy or not launched).
+    /// The Windows helper could not confirm the observation.
     /// Readiness stays `unknown`; the CLI is neither unavailable nor absent.
     pub unconfirmed: bool,
     pub update_supported: bool,

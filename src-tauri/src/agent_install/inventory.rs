@@ -13,7 +13,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    cli::{observe_cli, observe_omp_cli, tooling_id_for},
+    cli::{observe_cli, observe_omp_cli, tooling_id_for, CliObservation},
     desktop::{
         discover_desktop_installation_inventory, discovered_update_eligible,
         DesktopInstallationDiscovery,
@@ -345,6 +345,17 @@ pub async fn inventory_for(
         surface,
         probe,
         &state.agent_installation_inventory,
+    )
+}
+
+pub(super) fn cli_inventory_readiness_projection(
+    agent_id: AgentCatalogId,
+    observation: Option<&CliObservation>,
+) -> InventoryReadinessProjection {
+    project_readiness(
+        agent_id,
+        AgentSurface::Cli,
+        project_cli_observation(agent_id, observation),
     )
 }
 
@@ -894,6 +905,13 @@ fn refresh_candidate_revision(candidate: &mut ProbeCandidate) {
 }
 
 async fn probe_cli(agent_id: AgentCatalogId) -> InventoryProbe {
+    project_cli_observation(agent_id, observe_cli(agent_id).await.as_ref())
+}
+
+fn project_cli_observation(
+    agent_id: AgentCatalogId,
+    observation: Option<&CliObservation>,
+) -> InventoryProbe {
     let Some(tool_id) = tooling_id_for(agent_id) else {
         return InventoryProbe {
             state_override: Some(InstallationInventoryState::Unsupported),
@@ -902,7 +920,7 @@ async fn probe_cli(agent_id: AgentCatalogId) -> InventoryProbe {
             reason_codes: vec![AgentReasonCode::PlatformUnsupported],
         };
     };
-    let Some(observation) = observe_cli(agent_id).await else {
+    let Some(observation) = observation else {
         return InventoryProbe {
             state_override: Some(InstallationInventoryState::Unknown),
             candidates: Vec::new(),
@@ -924,7 +942,7 @@ async fn probe_cli(agent_id: AgentCatalogId) -> InventoryProbe {
             scope: InstallationScope::CurrentUser,
             owner: InstallationOwner::PackageManager,
             package_kind: InstallationPackageKind::Unknown,
-            local_version: observation.local_version,
+            local_version: observation.local_version.clone(),
             launch_eligible: false,
             install_eligible: false,
             update_eligible: runnable && observation.update_supported,
@@ -956,14 +974,15 @@ async fn probe_cli(agent_id: AgentCatalogId) -> InventoryProbe {
         capability: FreshDestinationCapability::CliPackageManager,
     };
     InventoryProbe {
-        state_override: if observation.unavailable {
-            Some(InstallationInventoryState::Unknown)
-        } else {
-            None
-        },
+        state_override: (observation.unavailable || observation.unconfirmed)
+            .then_some(InstallationInventoryState::Unknown),
         candidates,
         destinations: vec![destination],
-        reason_codes: Vec::new(),
+        reason_codes: if observation.unconfirmed {
+            vec![AgentReasonCode::HelperObservationUnconfirmed]
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -1638,6 +1657,86 @@ mod tests {
                     .contains(&AgentReasonCode::NativeProjectionUnavailable)
                 && validate_opaque_target_revision(&destination.revision)
         }));
+    }
+
+    #[test]
+    fn windows_cli_probe_failures_project_honest_readiness_and_install_targets() {
+        use crate::codex_desktop::error::{InstallerError, InstallerErrorCode};
+        use crate::services::tooling::windows_helper_probe_failure_for_test;
+        use serde_json::json;
+
+        for (agent_id, tool) in [
+            (AgentCatalogId::GrokBuild, "grok"),
+            (AgentCatalogId::ClaudeCode, "claude"),
+        ] {
+            for (error_code, platform_code, recoverable) in [
+                (
+                    InstallerErrorCode::WindowsDeploymentFailed,
+                    Some("helper_handshake_interrupted"),
+                    true,
+                ),
+                (
+                    InstallerErrorCode::WindowsDeploymentFailed,
+                    Some("helper_pipe_interrupted"),
+                    true,
+                ),
+                (
+                    InstallerErrorCode::WindowsDeploymentFailed,
+                    Some("helper_quarantined"),
+                    true,
+                ),
+                (InstallerErrorCode::PlatformUnsupported, None, false),
+                (InstallerErrorCode::WindowsDeploymentFailed, None, false),
+            ] {
+                let mut error =
+                    InstallerError::new(error_code).with_diagnostic_message("private diagnostic");
+                if let Some(code) = platform_code {
+                    error = error.with_platform_error_code(code);
+                }
+                let version = windows_helper_probe_failure_for_test(tool, error);
+                let observation = CliObservation::from_tool_version(&version);
+                let observation = Some(&observation);
+                let mut readiness = super::super::cli_readiness(agent_id, observation);
+                super::super::apply_inventory_overlay(
+                    &mut readiness,
+                    &cli_inventory_readiness_projection(agent_id, observation),
+                );
+                let wire = serde_json::to_value(readiness).unwrap();
+                let inventory = project_and_store(
+                    agent_id,
+                    AgentSurface::Cli,
+                    project_cli_observation(agent_id, observation),
+                    &AgentInstallationInventoryStore::new(),
+                );
+
+                assert!(inventory.candidates.is_empty());
+                assert_eq!(inventory.fresh_destinations.len(), 1);
+                assert_eq!(inventory.fresh_destinations[0].eligible, recoverable);
+                assert!(!wire.to_string().contains("private diagnostic"));
+                if recoverable {
+                    assert_eq!(wire["installState"], "unknown");
+                    assert_eq!(wire["inventoryState"], "unknown");
+                    assert_eq!(wire["updateState"], "unknown");
+                    assert_eq!(wire["allowedActions"], json!(["install"]));
+                    assert_eq!(wire["configurationEligibility"]["state"], "unknown");
+                    assert_eq!(
+                        inventory.reason_codes,
+                        vec![AgentReasonCode::HelperObservationUnconfirmed]
+                    );
+                    assert!(wire["reasonCodes"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("helper_observation_unconfirmed")));
+                } else {
+                    assert_eq!(wire["installState"], "unavailable");
+                    assert_eq!(wire["allowedActions"], json!([]));
+                    assert!(wire["reasonCodes"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("interactive_user_unavailable")));
+                }
+            }
+        }
     }
 
     #[test]

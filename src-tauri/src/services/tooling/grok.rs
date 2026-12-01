@@ -1301,7 +1301,7 @@ pub(super) async fn run_windows_grok_helper_lifecycle(
                 None,
             )
             .map(|_| ())
-            .map_err(map_grok_helper_error);
+            .map_err(|error| map_grok_helper_error(tool_action, error));
         }
         let mut last_error = None;
         for plan in plans {
@@ -1316,6 +1316,7 @@ pub(super) async fn run_windows_grok_helper_lifecycle(
             }
         }
         Err(map_grok_helper_error(
+            tool_action,
             last_error.expect("at least one plan"),
         ))
     })
@@ -1384,7 +1385,7 @@ pub(super) async fn observe_windows_grok_via_helper(
             None,
             None,
         )
-        .map_err(map_grok_helper_error)
+        .map_err(|error| map_grok_helper_error(fyagent_user_helper::GrokToolAction::Observe, error))
     })
     .await
     .map_err(|error| format!("tool observe task join error: {error}"))?
@@ -1411,8 +1412,11 @@ fn grok_helper_request(
     }
 }
 
-#[cfg(target_os = "windows")]
-fn map_grok_helper_error(error: crate::codex_desktop::error::InstallerError) -> String {
+#[cfg(any(target_os = "windows", test))]
+fn map_grok_helper_error(
+    action: fyagent_user_helper::GrokToolAction,
+    error: crate::codex_desktop::error::InstallerError,
+) -> String {
     use fyagent_user_helper::HelperErrorCode;
     match error.to_dto().details.platform_error_code.as_deref() {
         Some("grok_tool_host_missing") => HelperErrorCode::ToolHostMissing.redacted_message(),
@@ -1430,7 +1434,7 @@ fn map_grok_helper_error(error: crate::codex_desktop::error::InstallerError) -> 
             HelperErrorCode::ToolCandidateConflict.redacted_message()
         }
         Some("tool_target_changed") => HelperErrorCode::ToolTargetChanged.redacted_message(),
-        code if super::windows_helper_left_state_unconfirmed(code) => {
+        code if super::windows_helper_left_state_unconfirmed(action, error.code(), code) => {
             super::WINDOWS_HELPER_UNCONFIRMED_MESSAGE
         }
         _ => "Grok Build is unavailable for the current Windows user.",
@@ -1439,8 +1443,37 @@ fn map_grok_helper_error(error: crate::codex_desktop::error::InstallerError) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::codex_desktop::error::{InstallerError, InstallerErrorCode};
+    use fyagent_user_helper::GrokToolAction;
+
+    pub(in crate::services::tooling) fn probe_failure(
+        error: InstallerError,
+    ) -> super::super::ToolVersion {
+        super::super::ToolVersion::failed_windows_probe(
+            "grok",
+            map_grok_helper_error(GrokToolAction::Observe, error),
+        )
+    }
+
+    #[test]
+    fn interrupted_write_keeps_lifecycle_failure() {
+        for code in [
+            "helper_pipe_interrupted",
+            "helper_handshake_interrupted",
+            "helper_quarantined",
+        ] {
+            for action in [GrokToolAction::Install, GrokToolAction::Update] {
+                let error = InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
+                    .with_platform_error_code(code);
+                assert_ne!(
+                    map_grok_helper_error(action, error),
+                    super::super::WINDOWS_HELPER_UNCONFIRMED_MESSAGE
+                );
+            }
+        }
+    }
 
     fn install(path: &str, real: &str, source: &str, is_default: bool) -> ToolInstallation {
         ToolInstallation {

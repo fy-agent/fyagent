@@ -63,7 +63,7 @@
     ],
     [
       "src-tauri/src/agent_install/inventory.rs",
-      "8da056f42f80f057d775a8a165e60dc5bc775475249682a9e6b9236935da8aea"
+      "ea0b9d4829a4b9a86945f7047e0cec723b9019d8e4b62b4bac28337a1bee1968"
     ],
     [
       "src-tauri/src/agent_install/jobs.rs",
@@ -75,7 +75,7 @@
     ],
     [
       "src-tauri/src/agent_install/mod.rs",
-      "05f8b9e761f7d016b48abc9aad27a98760948ece209e04ed2335213359faf7e5"
+      "40422b01733c21c37f6f88b8ac794acecf60c8bb14af79c7aed9a23119867749"
     ],
     [
       "src-tauri/src/agent_install/preflight.rs",
@@ -127,7 +127,7 @@
     ],
     [
       "src-tauri/src/codex_desktop/platform.rs",
-      "16e658a257e5c3ccbb44a437be62e0f525ad1c632f7da1a67a6a0f8acabc4585"
+      "d53e08e7cd04555c7d30519837a348fa3a6cada1d9f50257bbbeb590e4863fb0"
     ],
     [
       "src-tauri/src/codex_desktop/platform/macos/bundle.rs",
@@ -419,11 +419,11 @@
     ],
     [
       "src-tauri/src/services/tooling.rs",
-      "f3cf8fa9ba0ca67a99ac79135b6d6bb05c945f7cf8a8548a32b34d47a477e855"
+      "b86b6d36e826ee437aeb7c840ed5e048a13cc2811e853c4bc1c463809a2b4097"
     ],
     [
       "src-tauri/src/services/tooling/claude.rs",
-      "f58d96dc3b955b053c1a791c5f87b4b1b13a3a26612e2a1ad454bc863fece544"
+      "a4f64e5bfe0d9e633ba33110ff86aa0930d9796a0168d4d536b3867bdfc86808"
     ],
     [
       "src-tauri/src/services/tooling/discovery.rs",
@@ -435,11 +435,11 @@
     ],
     [
       "src-tauri/src/services/tooling/grok.rs",
-      "28d3063637276be6514a7384b103d5d36a57342cfdb55c3103f5ffdc337d6939"
+      "bb44a1dcd8df3a1f16ce47149f7ca018a9179eb27cf255de7499d460d7af2375"
     ],
     [
       "src-tauri/src/services/tooling/install_preflight.rs",
-      "4e04b5be068fd9e1938c22d2a0d4070283bf4af21817fdd035d779a4fd8e5dc4"
+      "6c481487cf624c86b3a586787412cc6c4f7b91b0789bcac665ec91ca63cb0f4f"
     ],
     [
       "src-tauri/src/services/tooling/lifecycle.rs",

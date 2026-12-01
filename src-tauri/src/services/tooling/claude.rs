@@ -23,7 +23,7 @@ pub(crate) enum ClaudeLifecycleError {
     TargetChanged,
     ExecutionFailed,
     VerificationFailed,
-    /// The Windows current-user helper did not run; nothing was executed.
+    /// The helper did not start or its read-only observation was interrupted.
     /// Only the Windows helper path constructs this variant.
     #[allow(dead_code)]
     HelperUnconfirmed,
@@ -133,14 +133,9 @@ pub(super) async fn version() -> ToolVersion {
                 )
                 .await;
             ToolVersion {
-                name: "claude".to_string(),
-                version: None,
                 latest_version,
-                error: Some(error.message().to_string()),
-                installed_but_broken: false,
-                distribution_owner: None,
-                latest_source: None,
                 latest_authority: latest_authority.map(|authority| authority.wire().to_string()),
+                ..ToolVersion::failed_windows_probe("claude", error.message().to_string())
             }
         }
     }
@@ -357,29 +352,65 @@ async fn windows_operation(
             action,
             plan,
         )
-        .map_err(
-            |error| match error.to_dto().details.platform_error_code.as_deref() {
-                Some("grok_tool_host_missing") => ClaudeLifecycleError::HostMissing,
-                Some("grok_tool_owner_mismatch") => ClaudeLifecycleError::OwnerUnsupported,
-                Some("grok_tool_not_detected") => ClaudeLifecycleError::VerificationFailed,
-                Some("grok_tool_execution_failed") => ClaudeLifecycleError::ExecutionFailed,
-                Some("tool_target_changed") => ClaudeLifecycleError::TargetChanged,
-                // The helper never ran, so no install side effect can exist.
-                code if super::windows_helper_left_state_unconfirmed(code) => {
-                    ClaudeLifecycleError::HelperUnconfirmed
-                }
-                // A lost/uncertain helper result must never trigger a second install.
-                _ => ClaudeLifecycleError::VerificationFailed,
-            },
-        )
+        .map_err(|error| map_claude_helper_error(action, error))
     })
     .await
     .map_err(|_| ClaudeLifecycleError::VerificationFailed)?
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn map_claude_helper_error(
+    action: fyagent_user_helper::GrokToolAction,
+    error: crate::codex_desktop::error::InstallerError,
+) -> ClaudeLifecycleError {
+    match error.to_dto().details.platform_error_code.as_deref() {
+        Some("grok_tool_host_missing") => ClaudeLifecycleError::HostMissing,
+        Some("grok_tool_owner_mismatch") => ClaudeLifecycleError::OwnerUnsupported,
+        Some("grok_tool_not_detected") => ClaudeLifecycleError::VerificationFailed,
+        Some("grok_tool_execution_failed") => ClaudeLifecycleError::ExecutionFailed,
+        Some("tool_target_changed") => ClaudeLifecycleError::TargetChanged,
+        code if super::windows_helper_left_state_unconfirmed(action, error.code(), code) => {
+            ClaudeLifecycleError::HelperUnconfirmed
+        }
+        // A lost/uncertain helper result must never trigger a second install.
+        _ => ClaudeLifecycleError::VerificationFailed,
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::codex_desktop::error::{InstallerError, InstallerErrorCode};
+    use fyagent_user_helper::GrokToolAction;
+
+    pub(in crate::services::tooling) fn probe_failure(
+        error: InstallerError,
+    ) -> super::super::ToolVersion {
+        super::super::ToolVersion::failed_windows_probe(
+            "claude",
+            map_claude_helper_error(GrokToolAction::Observe, error)
+                .message()
+                .to_owned(),
+        )
+    }
+
+    #[test]
+    fn interrupted_write_keeps_lifecycle_failure() {
+        for code in [
+            "helper_pipe_interrupted",
+            "helper_handshake_interrupted",
+            "helper_quarantined",
+        ] {
+            for action in [GrokToolAction::Install, GrokToolAction::Update] {
+                let error = InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
+                    .with_platform_error_code(code);
+                assert_eq!(
+                    map_claude_helper_error(action, error),
+                    ClaudeLifecycleError::VerificationFailed
+                );
+            }
+        }
+    }
 
     #[test]
     fn installation_owners_are_not_silently_converted_to_npm() {
