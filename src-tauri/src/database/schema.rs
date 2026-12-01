@@ -217,6 +217,8 @@ impl Database {
             pricing_model TEXT,
             input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
             cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            input_reported INTEGER NOT NULL DEFAULT 0, output_reported INTEGER NOT NULL DEFAULT 0,
+            cache_read_reported INTEGER NOT NULL DEFAULT 0, cache_creation_reported INTEGER NOT NULL DEFAULT 0,
             input_token_semantics INTEGER NOT NULL DEFAULT 0,
             input_cost_usd TEXT NOT NULL DEFAULT '0', output_cost_usd TEXT NOT NULL DEFAULT '0',
             cache_read_cost_usd TEXT NOT NULL DEFAULT '0', cache_creation_cost_usd TEXT NOT NULL DEFAULT '0',
@@ -304,6 +306,10 @@ impl Database {
                 output_tokens INTEGER NOT NULL DEFAULT 0,
                 cache_read_tokens INTEGER NOT NULL DEFAULT 0,
                 cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                input_reported INTEGER NOT NULL DEFAULT 0, output_reported INTEGER NOT NULL DEFAULT 0,
+                cache_read_reported INTEGER NOT NULL DEFAULT 0, cache_creation_reported INTEGER NOT NULL DEFAULT 0,
+                priced_count INTEGER, denominator_reported INTEGER,
+                fresh_input_reported INTEGER, total_reported INTEGER,
                 input_token_semantics INTEGER NOT NULL DEFAULT 0,
                 total_cost_usd TEXT NOT NULL DEFAULT '0',
                 avg_latency_ms INTEGER NOT NULL DEFAULT 0,
@@ -312,6 +318,8 @@ impl Database {
             [],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+        Self::create_usage_source_sync(conn)?;
 
         // 18. Session Log Sync 表 (会话日志同步状态)
         //
@@ -634,6 +642,10 @@ impl Database {
                         );
                         Self::migrate_v26_to_v27(conn)?;
                         Self::set_user_version(conn, 27)?;
+                    }
+                    27 => {
+                        Self::migrate_v27_to_v28(conn)?;
+                        Self::set_user_version(conn, 28)?;
                     }
                     _ => {
                         return Err(AppError::Database(format!(
@@ -1928,6 +1940,43 @@ impl Database {
             "#,
         )
         .map_err(|error| AppError::Database(format!("创建 Change Plan 表失败: {error}")))
+    }
+
+    fn create_usage_source_sync(conn: &Connection) -> Result<(), AppError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS usage_source_sync (
+            app_type TEXT PRIMARY KEY, readable INTEGER NOT NULL, last_success_at_ms INTEGER,
+            scan_status TEXT NOT NULL DEFAULT 'unobserved'
+        )",
+        )
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    fn migrate_v27_to_v28(conn: &Connection) -> Result<(), AppError> {
+        Self::create_usage_source_sync(conn)?;
+        for table in ["proxy_request_logs", "usage_daily_rollups"] {
+            if Self::table_exists(conn, table)? {
+                for column in [
+                    "input_reported",
+                    "output_reported",
+                    "cache_read_reported",
+                    "cache_creation_reported",
+                ] {
+                    Self::add_column_if_missing(conn, table, column, "INTEGER NOT NULL DEFAULT 0")?;
+                }
+            }
+        }
+        if Self::table_exists(conn, "usage_daily_rollups")? {
+            for column in [
+                "priced_count",
+                "denominator_reported",
+                "fresh_input_reported",
+                "total_reported",
+            ] {
+                Self::add_column_if_missing(conn, "usage_daily_rollups", column, "INTEGER")?;
+            }
+        }
+        Ok(())
     }
 
     /// Session migration receipts.
@@ -4834,6 +4883,27 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         assert_eq!(counts, (0, 1, 0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_v27_cache_evidence_keeps_unknown_zeroes() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "PRAGMA user_version=27;
+            CREATE TABLE proxy_request_logs (cache_read_tokens INTEGER);
+            CREATE TABLE usage_daily_rollups (cache_read_tokens INTEGER);
+            INSERT INTO proxy_request_logs VALUES (0);
+            INSERT INTO usage_daily_rollups VALUES (23);",
+        )?;
+        Database::apply_schema_migrations_on_conn(&conn)?;
+        for (table, value) in [("proxy_request_logs", 0), ("usage_daily_rollups", 23)] {
+            let sql = format!("SELECT cache_read_tokens, cache_read_reported, cache_creation_reported FROM {table}");
+            let row: (i64, i64, i64) =
+                conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            assert_eq!(row, (value, 0, 0));
+        }
+        assert!(Database::table_exists(&conn, "usage_source_sync")?);
         Ok(())
     }
 

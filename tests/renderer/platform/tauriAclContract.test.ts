@@ -134,7 +134,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(200);
+    expect(renderer.commands.size).toBe(206);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -262,7 +262,18 @@ describe("Native ACL contract", () => {
     const legacy = permissions.get("allow-legacy-application-commands");
     expect(legacy).toBeDefined();
     // Ratchet: new features must declare a scoped permission file instead of expanding legacy.
-    expect(legacy!.size).toBeLessThanOrEqual(337);
+    expect(legacy!.size).toBeLessThanOrEqual(335);
+
+    expect(permissions.get("allow-usage-quota-dashboard")).toEqual(
+      new Set([
+        "get_usage_dashboard",
+        "get_usage_day_breakdown",
+        "get_session_usage_summary",
+        "sync_session_usage",
+        "list_usage_quota_channels",
+        "get_usage_quota_channel",
+      ]),
+    );
 
     const modelLoop = permissions.get("allow-model-management-loop");
     const workspaceTransfer = permissions.get("allow-workspace-transfer");

@@ -80,9 +80,9 @@ struct Usage {
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
-    cached_tokens: u32,
+    cached_tokens: Option<u32>,
     #[serde(default)]
-    cache_write_tokens: u32,
+    cache_write_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,20 +105,20 @@ const INFINITE_WHITESPACE_THRESHOLD: usize = 500;
 fn build_anthropic_usage_json(usage: &Usage) -> Value {
     // OpenAI prompt_tokens 含缓存，Anthropic input_tokens 不含，需减去 cache_read 与 cache_creation
     // （三桶互斥，恒等 input + cache_read + cache_creation == prompt_tokens）。
-    let cached = extract_cache_read_tokens(usage).unwrap_or(0);
-    let cache_creation = extract_cache_write_tokens(usage).unwrap_or(0);
+    let cached = extract_cache_read_tokens(usage);
+    let cache_creation = extract_cache_write_tokens(usage);
     let input_tokens = usage
         .prompt_tokens
-        .saturating_sub(cached)
-        .saturating_sub(cache_creation);
+        .saturating_sub(cached.unwrap_or(0))
+        .saturating_sub(cache_creation.unwrap_or(0));
     let mut usage_json = json!({
         "input_tokens": input_tokens,
         "output_tokens": usage.completion_tokens
     });
-    if cached > 0 {
+    if let Some(cached) = cached {
         usage_json["cache_read_input_tokens"] = json!(cached);
     }
-    if cache_creation > 0 {
+    if let Some(cache_creation) = cache_creation {
         usage_json["cache_creation_input_tokens"] = json!(cache_creation);
     }
     usage_json
@@ -316,21 +316,8 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
                                                 "output_tokens": 0
                                             });
                                             if let Some(u) = &chunk.usage {
-                                                let cached = extract_cache_read_tokens(u).unwrap_or(0);
-                                                let cache_creation =
-                                                    extract_cache_write_tokens(u).unwrap_or(0);
-                                                let input = u
-                                                    .prompt_tokens
-                                                    .saturating_sub(cached)
-                                                    .saturating_sub(cache_creation);
-                                                start_usage["input_tokens"] = json!(input);
-                                                if cached > 0 {
-                                                    start_usage["cache_read_input_tokens"] = json!(cached);
-                                                }
-                                                if cache_creation > 0 {
-                                                    start_usage["cache_creation_input_tokens"] =
-                                                        json!(cache_creation);
-                                                }
+                                                start_usage = build_anthropic_usage_json(u);
+                                                start_usage["output_tokens"] = json!(0);
                                             }
 
                                             let event = json!({
@@ -789,8 +776,7 @@ fn extract_cache_read_tokens(usage: &Usage) -> Option<u32> {
     usage
         .prompt_tokens_details
         .as_ref()
-        .map(|d| d.cached_tokens)
-        .filter(|&v| v > 0)
+        .and_then(|d| d.cached_tokens)
 }
 
 /// Extract cache-write tokens from direct compatibility fields or OpenAI details.
@@ -801,8 +787,7 @@ fn extract_cache_write_tokens(usage: &Usage) -> Option<u32> {
     usage
         .prompt_tokens_details
         .as_ref()
-        .map(|details| details.cache_write_tokens)
-        .filter(|value| *value > 0)
+        .and_then(|details| details.cache_write_tokens)
 }
 
 /// 映射停止原因

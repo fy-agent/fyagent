@@ -29,6 +29,10 @@ use std::time::SystemTime;
 
 /// 从 opencode message.data JSON 中提取的 token 和费用数据
 struct OpenCodeMessageData {
+    input_reported: bool,
+    output_reported: bool,
+    cache_read_reported: bool,
+    cache_creation_reported: bool,
     input_tokens: u32,
     output_tokens: u32,
     reasoning_tokens: u32,
@@ -184,6 +188,7 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
         }
 
         if session_has_incomplete_usage {
+            result.deferred_files = 1;
             continue;
         }
 
@@ -197,7 +202,7 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
     }
 
     // 仅在本轮完全成功时推进文件级状态；否则保留下次重试入口。
-    if !has_sync_errors {
+    if !has_sync_errors && result.deferred_files == 0 {
         update_sync_state(db, &db_path_str, file_modified, 0)?;
     }
 
@@ -358,12 +363,28 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
 
-    // 跳过全零 token 的消息
+    let input_reported = tokens
+        .get("input")
+        .and_then(serde_json::Value::as_u64)
+        .is_some();
+    let output_reported = tokens
+        .get("output")
+        .and_then(serde_json::Value::as_u64)
+        .is_some();
+    let completed_measurement = input_reported
+        && output_reported
+        && (value
+            .pointer("/time/completed")
+            .and_then(serde_json::Value::as_i64)
+            .is_some()
+            || value.get("status").and_then(serde_json::Value::as_str) == Some("completed"));
+    // Empty in-progress snapshots do not measure zero.
     if input_tokens == 0
         && output_tokens == 0
         && reasoning_tokens == 0
         && cache_read_tokens == 0
         && cache_write_tokens == 0
+        && !completed_measurement
     {
         return None;
     }
@@ -390,6 +411,16 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
         .unwrap_or(0);
 
     Some(OpenCodeMessageData {
+        input_reported,
+        output_reported,
+        cache_read_reported: tokens
+            .pointer("/cache/read")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        cache_creation_reported: tokens
+            .pointer("/cache/write")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
         input_tokens,
         output_tokens,
         reasoning_tokens,
@@ -457,6 +488,7 @@ fn insert_opencode_message(
                 cache_creation_tokens: msg.cache_write_tokens,
                 model: Some(msg.model_id.clone()),
                 message_id: None,
+                ..Default::default()
             };
 
             match find_model_pricing(&conn, &msg.model_id) {
@@ -491,8 +523,8 @@ fn insert_opencode_message(
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, cache_read_reported, cache_creation_reported, input_reported, output_reported
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         rusqlite::params![
             request_id,
             "_opencode_session",   // provider_id
@@ -518,6 +550,10 @@ fn insert_opencode_message(
             "1.0",                 // cost_multiplier
             created_at,
             "opencode_session",    // data_source
+            msg.cache_read_reported,
+            msg.cache_creation_reported,
+            msg.input_reported,
+            msg.output_reported,
         ],
     )
     .map_err(|e| AppError::Database(format!("插入 OpenCode 会话日志失败: {e}")))?;

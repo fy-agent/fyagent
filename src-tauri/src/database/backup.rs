@@ -194,6 +194,7 @@ impl Database {
                 "provider_credentials",
                 "proxy_live_backup",
                 "session_restore_attempts",
+                "usage_source_sync",
             ],
         )
     }
@@ -702,6 +703,9 @@ impl Database {
             }
         }
         Self::restore_tables(main_conn, candidate, LOCAL_ONLY_RECEIPT_TABLES)?;
+        // A foreign scan cannot establish readability of logs on this machine.
+        // Re-observe after replacement, against the new DB and local filesystem.
+        candidate.execute("DELETE FROM usage_source_sync", [])?;
         let backup =
             Backup::new(candidate, main_conn).map_err(|e| AppError::Database(e.to_string()))?;
         Self::complete_backup(&backup, "替换数据库")

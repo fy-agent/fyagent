@@ -27,7 +27,7 @@ use super::{
             create_responses_sse_stream_from_anthropic_with_context,
             responses_sse_events_from_anthropic_message,
         },
-        streaming_codex_chat::create_responses_sse_stream_from_chat_with_context,
+        streaming_codex_chat::create_responses_sse_stream_with_usage_observer,
         streaming_gemini::create_anthropic_sse_stream_from_gemini,
         streaming_responses::{
             create_anthropic_sse_stream_from_responses,
@@ -463,8 +463,10 @@ fn prepare_claude_usage_log(
     status_code: u16,
     is_streaming: bool,
 ) -> Option<ClaudeUsageLog> {
-    let usage =
+    let mut usage =
         TokenUsage::from_claude_response(response).filter(TokenUsage::has_billable_tokens)?;
+    usage.input_reported = usage.input_tokens > 0;
+    usage.output_reported = usage.output_tokens > 0;
 
     let model = response
         .get("model")
@@ -619,7 +621,9 @@ async fn handle_claude_transform(
                 start_time,
                 Some(claude_stream_usage_event_filter),
                 move |events, first_token_ms| {
-                    if let Some(usage) = TokenUsage::from_claude_stream_events(&events) {
+                    if let Some(mut usage) = TokenUsage::from_claude_stream_events(&events) {
+                        usage.input_reported = usage.input_tokens > 0;
+                        usage.output_reported = usage.output_tokens > 0;
                         let model = usage
                             .model
                             .clone()
@@ -1742,7 +1746,18 @@ async fn handle_codex_chat_to_responses_transform(
 
     if is_stream || response.is_sse() {
         let stream = response.bytes_stream();
-        let sse_stream = create_responses_sse_stream_from_chat_with_context(stream, tool_context);
+        let raw_usage = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed = raw_usage.clone();
+        let logging = usage_logging_enabled(state);
+        let sse_stream =
+            create_responses_sse_stream_with_usage_observer(stream, tool_context, move |chunk| {
+                if logging {
+                    *observed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        TokenUsage::from_codex_response_auto(chunk);
+                }
+            });
         let sse_stream = record_responses_sse_stream(sse_stream, state.codex_chat_history.clone());
 
         let usage_collector = if usage_logging_enabled(state) {
@@ -1762,8 +1777,14 @@ async fn handle_codex_chat_to_responses_transform(
                 start_time,
                 Some(codex_stream_usage_event_filter),
                 move |events, first_token_ms| {
-                    let usage =
+                    let mut usage =
                         TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
+                    usage.copy_reported_fields(
+                        raw_usage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref(),
+                    );
                     // 上游遵守 OpenAI 语义省略 usage 时，Chat→Responses 转换器会合成一个
                     // 全 0 的 response.completed，from_codex_response 对 input/output 字段
                     // 存在（哪怕=0）即返回 Some。缺 nonzero 闸门会让全 0 usage 也被写入：
@@ -1870,6 +1891,7 @@ async fn handle_codex_chat_to_responses_transform(
             ));
         }
     };
+    let original_usage = TokenUsage::from_codex_response_auto(&chat_response);
     let responses_response = transform_codex_chat::chat_completion_to_response_with_context(
         chat_response,
         &tool_context,
@@ -1889,9 +1911,10 @@ async fn handle_codex_chat_to_responses_transform(
     // (transform_codex_chat.rs:1581)，from_codex_response 对 input/output 字段存在(哪怕=0)
     // 即返回 Some。用 has_billable_tokens 闸门跳过全 0，避免空行虚增请求数——与流式分支
     // 及 Claude transform handler 的 skip 行为对齐。
-    if let Some(usage) = TokenUsage::from_codex_response_auto(&responses_response)
+    if let Some(mut usage) = TokenUsage::from_codex_response_auto(&responses_response)
         .filter(TokenUsage::has_billable_tokens)
     {
+        usage.copy_reported_fields(original_usage.as_ref());
         let model = responses_response
             .get("model")
             .and_then(|m| m.as_str())
@@ -2048,6 +2071,7 @@ async fn handle_codex_anthropic_to_responses_transform(
     }
 
     let _connection_guard = connection_guard;
+    let original_usage = TokenUsage::from_claude_response(&anthropic_response);
     let responses_response =
         transform_codex_anthropic::anthropic_response_to_responses_with_context(
             anthropic_response,
@@ -2060,9 +2084,10 @@ async fn handle_codex_anthropic_to_responses_transform(
             );
         })?;
 
-    if let Some(usage) = TokenUsage::from_codex_response_auto(&responses_response)
+    if let Some(mut usage) = TokenUsage::from_codex_response_auto(&responses_response)
         .filter(TokenUsage::has_billable_tokens)
     {
+        usage.copy_reported_fields(original_usage.as_ref());
         let model = responses_response
             .get("model")
             .and_then(|m| m.as_str())
@@ -2150,7 +2175,10 @@ fn build_codex_anthropic_sse_response(
             start_time,
             Some(codex_stream_usage_event_filter),
             move |events, first_token_ms| {
-                let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
+                let mut usage =
+                    TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
+                usage.input_reported = usage.input_tokens > 0;
+                usage.output_reported = usage.output_tokens > 0;
                 if !usage.has_billable_tokens() {
                     log::debug!("[Codex] Anthropic streaming response usage is all-zero or missing, skipping usage recording");
                     return;

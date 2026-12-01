@@ -59,6 +59,9 @@ const SETTLE_WINDOW_SECONDS: i64 = 60;
 /// 单个模型的本轮用量（从 `modelUsage` 或顶层 usage 提取，均为逐轮口径）
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct GrokCounters {
+    input_reported: bool,
+    output_reported: bool,
+    cache_read_reported: bool,
     input: u64,
     output: u64,
     cached: u64,
@@ -246,7 +249,9 @@ fn sync_single_grok_file(
         };
 
         for (model, turn) in &event.per_model {
-            if turn.is_zero() {
+            if turn.is_zero()
+                && !(turn.input_reported && turn.output_reported && !event.prompt_id.is_empty())
+            {
                 continue;
             }
             if takeover_active {
@@ -281,10 +286,7 @@ fn sync_single_grok_file(
             ) {
                 Ok(true) => result.imported += 1,
                 Ok(false) => result.skipped += 1,
-                Err(_) => {
-                    log::warn!("[GROK-SYNC] 会话用量记录插入失败");
-                    result.skipped += 1;
-                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -376,6 +378,18 @@ fn parse_grok_usage_events(content: &str) -> Vec<GrokUsageEvent> {
 fn parse_grok_counters(value: &serde_json::Value) -> GrokCounters {
     let get = |key: &str| value.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
     GrokCounters {
+        input_reported: value
+            .get("inputTokens")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        output_reported: value
+            .get("outputTokens")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        cache_read_reported: value
+            .get("cachedReadTokens")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
         input: get("inputTokens"),
         output: get("outputTokens"),
         cached: get("cachedReadTokens"),
@@ -423,6 +437,7 @@ fn insert_grok_session_entry(
         cache_creation_tokens: 0,
         model: Some(model.to_string()),
         message_id: None,
+        ..Default::default()
     };
 
     let pricing = find_model_pricing(&conn, model);
@@ -514,9 +529,11 @@ fn insert_grok_session_entry(
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
             provider_type, is_streaming, cost_multiplier, created_at, data_source,
-            input_token_semantics
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+            input_token_semantics, cache_read_reported, input_reported, output_reported
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
         ON CONFLICT(request_id) DO UPDATE SET
+            cache_read_reported = excluded.cache_read_reported,
+            input_reported = excluded.input_reported, output_reported = excluded.output_reported,
             model = excluded.model,
             input_tokens = excluded.input_tokens,
             output_tokens = excluded.output_tokens,
@@ -532,6 +549,8 @@ fn insert_grok_session_entry(
            OR output_tokens != excluded.output_tokens
            OR cache_read_tokens != excluded.cache_read_tokens
            OR latency_ms != excluded.latency_ms
+           OR cache_read_reported != excluded.cache_read_reported
+           OR input_reported != excluded.input_reported OR output_reported != excluded.output_reported
            OR model != excluded.model)",
         rusqlite::params![
             request_id,
@@ -559,6 +578,9 @@ fn insert_grok_session_entry(
             created_at,
             "grok_session",      // data_source
             INPUT_TOKEN_SEMANTICS_TOTAL,
+            turn.cache_read_reported,
+            turn.input_reported,
+            turn.output_reported,
         ],
     )
     .map_err(|e| AppError::Database(format!("插入 Grok Build 会话日志失败: {e}")))?;
@@ -692,6 +714,9 @@ mod tests {
         assert_eq!(
             events[0].per_model[0].1,
             GrokCounters {
+                input_reported: true,
+                output_reported: true,
+                cache_read_reported: true,
                 input: 16632,
                 output: 104,
                 cached: 0,

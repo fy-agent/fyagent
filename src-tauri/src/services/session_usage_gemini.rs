@@ -32,6 +32,9 @@ use std::time::SystemTime;
 /// 从 Gemini message 中提取的 token 数据
 #[derive(Debug)]
 struct GeminiTokens {
+    input_reported: bool,
+    output_reported: bool,
+    cache_read_reported: bool,
     input: u32,
     output: u32,
     cached: u32,
@@ -185,8 +188,15 @@ fn sync_single_gemini_file(
         };
 
         let tokens = parse_gemini_tokens(tokens_obj);
-        if tokens.input == 0 && tokens.output == 0 && tokens.thoughts == 0 && tokens.cached == 0 {
-            continue; // 跳过全零的空 token 消息
+        if tokens.input == 0
+            && tokens.output == 0
+            && tokens.thoughts == 0
+            && tokens.cached == 0
+            && !(tokens.input_reported
+                && tokens.output_reported
+                && msg.get("id").and_then(serde_json::Value::as_str).is_some())
+        {
+            continue; // A placeholder without a measured message cannot establish zero.
         }
 
         gemini_msg_count += 1;
@@ -213,10 +223,7 @@ fn sync_single_gemini_file(
         ) {
             Ok(true) => imported += 1,
             Ok(false) => skipped += 1,
-            Err(_) => {
-                log::warn!("[GEMINI-SYNC] 会话用量记录插入失败");
-                skipped += 1;
-            }
+            Err(error) => return Err(error),
         }
     }
 
@@ -229,6 +236,18 @@ fn sync_single_gemini_file(
 /// 从 tokens JSON 对象中提取 token 数据
 fn parse_gemini_tokens(tokens: &serde_json::Value) -> GeminiTokens {
     GeminiTokens {
+        input_reported: tokens
+            .get("input")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        output_reported: tokens
+            .get("output")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        cache_read_reported: tokens
+            .get("cached")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
         input: tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         output: tokens.get("output").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         cached: tokens.get("cached").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
@@ -284,6 +303,7 @@ fn insert_gemini_session_entry(
         cache_creation_tokens: 0,
         model: Some(model.to_string()),
         message_id: None,
+        ..Default::default()
     };
 
     let pricing = find_gemini_pricing(&conn, model);
@@ -316,9 +336,11 @@ fn insert_gemini_session_entry(
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, cache_read_reported, input_reported, output_reported
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
         ON CONFLICT(request_id) DO UPDATE SET
+            cache_read_reported = excluded.cache_read_reported,
+            input_reported = excluded.input_reported, output_reported = excluded.output_reported,
             model = excluded.model,
             input_tokens = excluded.input_tokens,
             output_tokens = excluded.output_tokens,
@@ -331,6 +353,8 @@ fn insert_gemini_session_entry(
         WHERE input_tokens != excluded.input_tokens
            OR output_tokens != excluded.output_tokens
            OR cache_read_tokens != excluded.cache_read_tokens
+           OR cache_read_reported != excluded.cache_read_reported
+           OR input_reported != excluded.input_reported OR output_reported != excluded.output_reported
            OR model != excluded.model",
         rusqlite::params![
             request_id,
@@ -357,6 +381,9 @@ fn insert_gemini_session_entry(
             "1.0",               // cost_multiplier
             created_at,
             "gemini_session",    // data_source
+            tokens.cache_read_reported,
+            tokens.input_reported,
+            tokens.output_reported,
         ],
     )
     .map_err(|e| AppError::Database(format!("插入 Gemini 会话日志失败: {e}")))?;
@@ -413,6 +440,9 @@ mod tests {
         }
 
         let tokens = GeminiTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 10,
             output: 2,
             cached: 1,

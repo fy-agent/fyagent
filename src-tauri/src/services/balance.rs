@@ -24,22 +24,20 @@ enum BalanceProvider {
 }
 
 fn detect_provider(base_url: &str) -> Option<BalanceProvider> {
-    let url = base_url.to_lowercase();
-    if url.contains("api.deepseek.com") {
-        Some(BalanceProvider::DeepSeek)
-    } else if url.contains("api.stepfun.ai") || url.contains("api.stepfun.com") {
-        Some(BalanceProvider::StepFun)
-    } else if url.contains("api.siliconflow.cn") {
-        Some(BalanceProvider::SiliconFlow)
-    } else if url.contains("api.siliconflow.com") {
-        Some(BalanceProvider::SiliconFlowEn)
-    } else if url.contains("openrouter.ai") {
-        Some(BalanceProvider::OpenRouter)
-    } else if url.contains("api.novita.ai") {
-        Some(BalanceProvider::NovitaAI)
-    } else {
-        None
+    let url = super::coding_plan::quota_endpoint(base_url)?;
+    match url.host_str()? {
+        "api.deepseek.com" => Some(BalanceProvider::DeepSeek),
+        "api.stepfun.ai" | "api.stepfun.com" => Some(BalanceProvider::StepFun),
+        "api.siliconflow.cn" => Some(BalanceProvider::SiliconFlow),
+        "api.siliconflow.com" => Some(BalanceProvider::SiliconFlowEn),
+        "openrouter.ai" => Some(BalanceProvider::OpenRouter),
+        "api.novita.ai" => Some(BalanceProvider::NovitaAI),
+        _ => None,
     }
+}
+
+pub(super) fn supports_endpoint(base_url: &str) -> bool {
+    detect_provider(base_url).is_some()
 }
 
 fn make_error(msg: String) -> UsageResult {
@@ -107,28 +105,22 @@ async fn query_deepseek(api_key: &str) -> Result<UsageResult, String> {
         Err(e) => return Ok(make_error(format!("Failed to parse response: {e}"))),
     };
 
-    let is_available = body
-        .get("is_available")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let is_available = body.get("is_available").and_then(|v| v.as_bool());
     let mut data = Vec::new();
 
     if let Some(infos) = body.get("balance_infos").and_then(|v| v.as_array()) {
         for info in infos {
-            let currency = info
-                .get("currency")
-                .and_then(|v| v.as_str())
-                .unwrap_or("CNY");
+            let currency = info.get("currency").and_then(|v| v.as_str());
             let total = parse_f64_field(info, "total_balance");
 
             data.push(UsageData {
-                plan_name: Some(currency.to_string()),
+                plan_name: currency.map(str::to_string),
                 remaining: total,
                 total: None,
                 used: None,
-                unit: Some(currency.to_string()),
-                is_valid: Some(is_available),
-                invalid_message: if !is_available {
+                unit: currency.map(str::to_string),
+                is_valid: is_available,
+                invalid_message: if is_available == Some(false) {
                     Some("Insufficient balance".to_string())
                 } else {
                     None
@@ -185,7 +177,9 @@ async fn query_stepfun(api_key: &str) -> Result<UsageResult, String> {
         Err(e) => return Ok(make_error(format!("Failed to parse response: {e}"))),
     };
 
-    let balance = parse_f64_field(&body, "balance").unwrap_or(0.0);
+    let Some(balance) = parse_f64_field(&body, "balance") else {
+        return Ok(make_error("Missing or invalid balance".into()));
+    };
 
     Ok(UsageResult {
         success: true,
@@ -255,7 +249,9 @@ async fn query_siliconflow(api_key: &str, is_cn: bool) -> Result<UsageResult, St
         None => return Ok(make_error("Missing 'data' field in response".to_string())),
     };
 
-    let total_balance = parse_f64_field(data, "totalBalance").unwrap_or(0.0);
+    let Some(total_balance) = parse_f64_field(data, "totalBalance") else {
+        return Ok(make_error("Missing or invalid totalBalance".into()));
+    };
 
     let unit = if is_cn { "CNY" } else { "USD" };
     let plan_name = if is_cn {
@@ -321,8 +317,12 @@ async fn query_openrouter(api_key: &str) -> Result<UsageResult, String> {
     };
 
     let data = body.get("data").unwrap_or(&body);
-    let total_credits = parse_f64_field(data, "total_credits").unwrap_or(0.0);
-    let total_usage = parse_f64_field(data, "total_usage").unwrap_or(0.0);
+    let Some(total_credits) = parse_f64_field(data, "total_credits") else {
+        return Ok(make_error("Missing or invalid total_credits".into()));
+    };
+    let Some(total_usage) = parse_f64_field(data, "total_usage") else {
+        return Ok(make_error("Missing or invalid total_usage".into()));
+    };
     let remaining = total_credits - total_usage;
 
     Ok(UsageResult {
@@ -387,7 +387,10 @@ async fn query_novita(api_key: &str) -> Result<UsageResult, String> {
     };
 
     // Novita 金额单位为 0.0001 USD，需除以 10000 转为 USD
-    let available = parse_f64_field(&body, "availableBalance").unwrap_or(0.0) / 10000.0;
+    let Some(available) = parse_f64_field(&body, "availableBalance") else {
+        return Ok(make_error("Missing or invalid availableBalance".into()));
+    };
+    let available = available / 10000.0;
 
     Ok(UsageResult {
         success: true,
@@ -413,10 +416,12 @@ async fn query_novita(api_key: &str) -> Result<UsageResult, String> {
 
 /// 解析 JSON 字段为 f64，兼容数字和字符串格式
 fn parse_f64_field(obj: &serde_json::Value, field: &str) -> Option<f64> {
-    obj.get(field).and_then(|v| {
-        v.as_f64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-    })
+    obj.get(field)
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .filter(|value| value.is_finite())
 }
 
 // ── 公开入口 ────────────────────────────────────────────────

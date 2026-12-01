@@ -48,6 +48,8 @@ mod lightweight;
 mod managed_auth;
 mod updater;
 mod usage;
+#[cfg(test)]
+mod usage_ipc_tests;
 mod workbuddy;
 mod workspace;
 mod workspace_transfer;

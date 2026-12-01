@@ -9,6 +9,14 @@ const rejectNativeOnly = async (): Promise<never> => {
 
 export function createBrowserFeaturePorts(): FeaturePorts {
   return {
+    usageQuota: {
+      dashboard: rejectNativeOnly,
+      dayBreakdown: rejectNativeOnly,
+      session: rejectNativeOnly,
+      sync: rejectNativeOnly,
+      listQuotaChannels: rejectNativeOnly,
+      quota: rejectNativeOnly,
+    },
     appUpdater: {
       isSupported: false,
       getState: async () => createIdleUpdaterSnapshot(),

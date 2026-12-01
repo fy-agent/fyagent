@@ -2,6 +2,9 @@
 //!
 //! 提供使用量数据的聚合查询功能
 
+mod dashboard;
+pub use dashboard::{DayBreakdown, SessionUsageDetail, UsageDashboard};
+
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::proxy::usage::calculator::ModelPricing;
@@ -980,6 +983,14 @@ impl Database {
         session_id: &str,
     ) -> Result<UsageSummary, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::session_summary_from_conn(&conn, app_type, session_id)
+    }
+
+    fn session_summary_from_conn(
+        conn: &Connection,
+        app_type: &str,
+        session_id: &str,
+    ) -> Result<UsageSummary, AppError> {
         let fresh_input = fresh_input_sql("l");
         let app_type_expr = folded_app_type_sql("l.app_type");
         let data_source = data_source_expr("l");

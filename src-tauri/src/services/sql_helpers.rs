@@ -66,6 +66,50 @@ pub fn fresh_input_sql(alias: &str) -> String {
     )
 }
 
+/// Dashboard evidence predicates are also applied before compaction, while
+/// each request still has its original input semantics and field presence.
+fn inclusive_input_sql(alias: &str) -> String {
+    let apps = CACHE_INCLUSIVE_APP_TYPES
+        .iter()
+        .map(|app| format!("'{app}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("({alias}.app_type IN ({apps}) AND {alias}.input_token_semantics <> {INPUT_TOKEN_SEMANTICS_FRESH})")
+}
+
+pub(crate) fn usage_rate_denominator_reported_sql(alias: &str) -> String {
+    let inclusive = inclusive_input_sql(alias);
+    format!(
+        "(({alias}.input_reported OR {alias}.input_tokens > 0) AND
+            ({inclusive} OR {alias}.cache_creation_reported OR {alias}.cache_creation_tokens > 0))"
+    )
+}
+
+pub(crate) fn usage_priced_sql(alias: &str) -> String {
+    format!("(CAST({alias}.total_cost_usd AS REAL) > 0 OR
+        trim({alias}.cost_multiplier) = '0' OR
+        (trim({alias}.cost_multiplier) GLOB '0.0*' AND trim(substr(trim({alias}.cost_multiplier), 3), '0') = ''))")
+}
+
+pub(crate) fn usage_fresh_input_reported_sql(alias: &str) -> String {
+    let inclusive = inclusive_input_sql(alias);
+    format!(
+        "(({alias}.input_reported OR {alias}.input_tokens > 0) AND
+        (NOT {inclusive} OR {alias}.input_tokens = 0 OR
+            (({alias}.cache_read_reported OR {alias}.cache_read_tokens > 0)
+             AND ({alias}.input_token_semantics <> {INPUT_TOKEN_SEMANTICS_TOTAL}
+                  OR {alias}.cache_creation_reported OR {alias}.cache_creation_tokens > 0))))"
+    )
+}
+
+pub(crate) fn usage_total_reported_sql(alias: &str) -> String {
+    let inclusive = inclusive_input_sql(alias);
+    format!("(({alias}.input_reported OR {alias}.input_tokens > 0)
+        AND ({alias}.output_reported OR {alias}.output_tokens > 0)
+        AND ({inclusive} OR (({alias}.cache_read_reported OR {alias}.cache_read_tokens > 0)
+                         AND ({alias}.cache_creation_reported OR {alias}.cache_creation_tokens > 0))))")
+}
+
 /// 单行的「真实消耗 Tokens」：新增输入 + 输出 + 缓存写入 + 缓存命中。
 ///
 /// 与 `usage_stats::derive_real_total_and_hit_rate`（指标卡 / 趋势图）同口径，

@@ -110,6 +110,7 @@ import type { ManagedAuthPort } from "./managed-auth";
 import type { ChangePlansPort } from "./change-plans";
 import type { GrokToolingPort } from "./grok-tooling";
 import type { OmpModelsPort } from "./omp";
+import type { UsageQuotaPort } from "./usage-quota";
 
 export interface AgentCatalogPort {
   get(): Promise<AgentCatalogResult>;
@@ -366,6 +367,7 @@ export interface MemoryPort {
 }
 
 export interface FeaturePorts {
+  usageQuota: UsageQuotaPort;
   appUpdater: import("./app-updater").AppUpdaterPort;
   configPack: import("./config-pack").ConfigPackPort;
   databaseRecovery: import("./database-recovery").DatabaseRecoveryPort;

@@ -736,6 +736,16 @@ pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error +
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     tool_context: CodexToolContext,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    create_responses_sse_stream_with_usage_observer(stream, tool_context, |_| {})
+}
+
+pub(crate) fn create_responses_sse_stream_with_usage_observer<
+    E: std::error::Error + Send + 'static,
+>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    tool_context: CodexToolContext,
+    mut observe_usage: impl FnMut(&Value) + Send + 'static,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = SseBuffer::default();
         let mut state = ChatToResponsesState::with_tool_context(tool_context);
@@ -793,6 +803,9 @@ pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error +
                             break;
                         }
 
+                        if chunk.get("usage").is_some_and(Value::is_object) {
+                            observe_usage(&chunk);
+                        }
                         for event in state.handle_chat_chunk(&chunk) {
                             yield Ok(event);
                         }

@@ -18,6 +18,10 @@ function memoizePort<T>(load: () => Promise<T>): () => Promise<T> {
 
 export function createTauriFeaturePorts(): FeaturePorts {
   const appUpdater = memoizePort(() => import("./app-updater"));
+  const usageQuota = memoizePort(async () => {
+    const { createUsageQuotaPort } = await import("./feature-ports/usageQuota");
+    return createUsageQuotaPort();
+  });
   const codexDesktop = memoizePort(async () => {
     const { createCodexDesktopPort } = await import(
       "./feature-ports/codexDesktop"
@@ -76,6 +80,14 @@ export function createTauriFeaturePorts(): FeaturePorts {
   });
 
   return {
+    usageQuota: {
+      dashboard: async (...args) => (await usageQuota()).dashboard(...args),
+      dayBreakdown: async (...args) => (await usageQuota()).dayBreakdown(...args),
+      session: async (...args) => (await usageQuota()).session(...args),
+      sync: async () => (await usageQuota()).sync(),
+      listQuotaChannels: async () => (await usageQuota()).listQuotaChannels(),
+      quota: async (...args) => (await usageQuota()).quota(...args),
+    },
     appUpdater: {
       isSupported: true,
       getState: async () => (await appUpdater()).appUpdaterPort.getState(),

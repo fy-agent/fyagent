@@ -55,7 +55,7 @@
     ],
     [
       "src-tauri/Cargo.toml",
-      "a34c2f9ce66aa8f8214f5d13a4900b8d21b61ac692ce3249256ec2007a754610"
+      "b4db3dab4fcde37a75a4be21cbd8a8fe384ee87d6984ab26c20bea6d60b2eb01"
     ],
     [
       "src-tauri/src/agent_install/desktop.rs",
@@ -171,7 +171,7 @@
     ],
     [
       "src-tauri/src/database/backup.rs",
-      "00d69ee67469ab8176d394722a07e895789f29f2a36320950791e2a16433cf23"
+      "15b2666c49f94a3f74aadc32c33060012a18d1e0fe8e46c85c117ed1cf26b012"
     ],
     [
       "src-tauri/src/database/backup/recovery_tests.rs",
@@ -179,7 +179,7 @@
     ],
     [
       "src-tauri/src/database/mod.rs",
-      "6e918a01f361f53fb67c4433c8a7f5851c936c5fe546458ab551d4fd84ee8390"
+      "a43e85e2751eeabfc23ab181ace42af6d15c244dd704734203e990fb56469e50"
     ],
     [
       "src-tauri/src/gemini_config.rs",
@@ -191,7 +191,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "8f2e362267e2e849b74139cf982b188e68376868c1bc32e109fa3c94b0698367"
+      "da9c1dcb5f31cb882516cf5f021fee623a43bd05c01d44c5df3e316550342bdb"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -387,11 +387,11 @@
     ],
     [
       "src-tauri/src/services/session_usage_codex.rs",
-      "3682b6c8f06fb349495216f3c33fdaa8b09f63b8f815880d608396abd91cacb0"
+      "1e8b6fa93f4c541b9fca622f402fe53ca9fb73651bc321bfcb71fb97283b41dd"
     ],
     [
       "src-tauri/src/services/session_usage_grokbuild.rs",
-      "581aa3c00191fc4f79ecf4fec570fd33543f0b63f0393ff7c92a3fb8be2161c1"
+      "0592348176ddfe289fb303309d8fecf1f45d01200cad82d66b2cc849c40bdfe2"
     ],
     [
       "src-tauri/src/services/skill.rs",
@@ -415,7 +415,7 @@
     ],
     [
       "src-tauri/src/services/subscription.rs",
-      "f03670969c279bcddcc22dc70a4b4486b75ff416eaa88b226f01ee149212adba"
+      "58bbb5b746b29bf1236c0b89c10c8183e3b5d1288702fac111c44dca10fc974c"
     ],
     [
       "src-tauri/src/services/tooling.rs",
@@ -639,7 +639,7 @@
     ],
     [
       "tests/architecture/rustModuleBoundaries.test.ts",
-      "96a1cefb897a743d314a7c4578fcb766386c0bedccecbca96bb6cd8a4ceeaef6"
+      "9b60f9d9b5033adcbc020f6b33f54036b282e798b703150e3ef936e0ef3bf944"
     ],
     [
       "tests/codexUserHelperContract.test.ts",

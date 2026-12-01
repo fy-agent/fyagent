@@ -1,0 +1,11 @@
+[[permission]]
+identifier = "allow-usage-quota-dashboard"
+description = "Allows reading scoped usage, session totals and per-channel quota, and refreshing local session usage."
+commands.allow = [
+  "get_usage_dashboard",
+  "get_usage_day_breakdown",
+  "get_session_usage_summary",
+  "sync_session_usage",
+  "list_usage_quota_channels",
+  "get_usage_quota_channel",
+]

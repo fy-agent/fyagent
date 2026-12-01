@@ -2405,6 +2405,10 @@ pub fn run() {
             commands::get_auto_failover_enabled,
             commands::set_auto_failover_enabled,
             // Usage statistics
+            commands::get_usage_dashboard,
+            commands::get_usage_day_breakdown,
+            commands::list_usage_quota_channels,
+            commands::get_usage_quota_channel,
             commands::get_usage_summary,
             commands::get_session_usage_summary,
             commands::get_usage_summary_by_app,

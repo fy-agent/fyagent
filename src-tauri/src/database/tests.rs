@@ -1498,7 +1498,7 @@ fn fyagent_v27_reopens_and_future_schema_stays_rejected() -> Result<(), AppError
         let conn = Connection::open(&path)?;
         Database::create_tables_on_conn(&conn)?;
         Database::apply_schema_migrations_on_conn(&conn)?;
-        assert_eq!(Database::get_user_version(&conn)?, 27);
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
         assert_eq!(
             conn.query_row(
                 "SELECT value FROM settings WHERE key = 'migration-400'",
