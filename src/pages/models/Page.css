@@ -8,7 +8,17 @@
   gap: 12px;
 }
 .fy-models-source-entry {
-  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 12px 0;
+}
+.fy-models-source-entry p {
+  flex: 1 1 260px;
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
 }
 
 .fy-models-page-heading h1 {
@@ -112,19 +122,6 @@
   color: var(--fy-text);
   font-size: 13px;
   font-weight: 650;
-}
-
-.fy-models-collapsible-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.fy-models-collapsible-header > div:first-child {
-  flex: 1 1 240px;
-  min-width: 0;
 }
 
 .fy-models-section[data-invalid="true"],
@@ -950,4 +947,27 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 10px;
+}
+
+.fy-models-details {
+  font-size: 12px;
+  color: var(--fy-text-secondary);
+}
+
+.fy-models-details summary {
+  cursor: pointer;
+  color: var(--fy-accent-text);
+  font-weight: 500;
+}
+
+.fy-models-details[open] > :not(summary) {
+  margin-top: 6px;
+}
+
+.fy-models-secret-warning {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--fy-danger-text);
 }

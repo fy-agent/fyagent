@@ -1,9 +1,11 @@
+import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimple";
 import { FolderSimpleIcon } from "@phosphor-icons/react/dist/csr/FolderSimple";
 import { InfoIcon } from "@phosphor-icons/react/dist/csr/Info";
 import { PlayIcon } from "@phosphor-icons/react/dist/csr/Play";
 
 import { Button } from "../../../shared/ui/Button";
 import type { DialogOriginRef } from "../../../shared/ui/dialogOrigin";
+import { SessionUsageStrip } from "../../../shared/features/usage-quota-ui/SessionUsageStrip";
 import {
   PROVIDER_LABELS,
   RESTORE_STAGE_LABELS,
@@ -14,7 +16,10 @@ import {
   type SessionMessage,
   type SessionMeta,
 } from "../../../shared/features/session-migration";
-import type { SessionFailureFeedback } from "../failure-feedback";
+import {
+  restoreAttemptFeedback,
+  type SessionFailureFeedback,
+} from "../failure-feedback";
 import {
   ConversationStream,
   type ConversationTurn,
@@ -30,12 +35,14 @@ export interface SessionsDetailPaneProps {
   activeProviderProbe: LocalProviderProbe | undefined;
   canOpenTarget: boolean;
   isCapabilityVerified: boolean;
+  isProbeError?: boolean;
   capabilityReason?: string;
   targetWorkspace: string;
   sourceRead: "pending" | "available" | "failed";
   loadingDetail: boolean;
   migratableSession: MigratableSession | null;
-  structuredError: SessionFailureFeedback | null;
+  sourceReadError: SessionFailureFeedback | null;
+  extractionError: SessionFailureFeedback | null;
   hasIndeterminate: boolean;
   hasIncomplete: boolean;
   conversationTurns: ConversationTurn[];
@@ -43,8 +50,10 @@ export interface SessionsDetailPaneProps {
   readbackError: { attemptId: string; feedback: SessionFailureFeedback } | null;
   reviewingAttempts: boolean;
   verifyingReadback: boolean;
+  exportOriginRef?: DialogOriginRef;
   remapOriginRef: DialogOriginRef;
   guideOriginRef: DialogOriginRef;
+  onExportCurrent?: () => void;
   onOpenRemap: () => void;
   onOpenGuide: () => void;
   onResumeInTarget: () => void;
@@ -53,13 +62,6 @@ export interface SessionsDetailPaneProps {
   onVerifyReadback: () => void;
 }
 
-const EXTRACTION_SOFT_CODES = new Set([
-  "extractionRuleUnavailable",
-  "extractionRuleVersionMismatch",
-  "finalAnswerIndeterminate",
-  "runtimeInjectionUnclassified",
-]);
-
 export function SessionsDetailPane({
   viewMode,
   selectedSession,
@@ -67,12 +69,14 @@ export function SessionsDetailPane({
   activeProviderProbe,
   canOpenTarget,
   isCapabilityVerified,
+  isProbeError = false,
   capabilityReason,
   targetWorkspace,
   sourceRead,
   loadingDetail,
   migratableSession,
-  structuredError,
+  sourceReadError,
+  extractionError,
   hasIndeterminate,
   hasIncomplete,
   conversationTurns,
@@ -80,8 +84,10 @@ export function SessionsDetailPane({
   readbackError,
   reviewingAttempts,
   verifyingReadback,
+  exportOriginRef,
   remapOriginRef,
   guideOriginRef,
+  onExportCurrent,
   onOpenRemap,
   onOpenGuide,
   onResumeInTarget,
@@ -89,11 +95,43 @@ export function SessionsDetailPane({
   onReviewRestoreWithFeedback,
   onVerifyReadback,
 }: SessionsDetailPaneProps) {
-  const showHardSourceError =
-    structuredError !== null &&
-    (sourceRead === "failed" ||
-      rawMessages.length === 0 ||
-      !EXTRACTION_SOFT_CODES.has(structuredError.code ?? ""));
+  const activeReadbackFeedback =
+    activeAttempt && readbackError?.attemptId === activeAttempt.attemptId
+      ? readbackError.feedback
+      : undefined;
+
+  const hasUnresolvedActiveAttempt = Boolean(
+    activeAttempt &&
+      [
+        "failed",
+        "needsReconciliation",
+        "ambiguous",
+        "nativeWritePending",
+        "packageVerified",
+      ].includes(activeAttempt.stage),
+  );
+
+  const isAttemptAbnormal = Boolean(
+    activeAttempt &&
+      (["failed", "needsReconciliation", "ambiguous"].includes(
+        activeAttempt.stage,
+      ) ||
+        (activeAttempt.stage === "nativeWritten" &&
+          Boolean(activeAttempt.lastError))),
+  );
+
+  const hasAttemptDiagnosticAlert = Boolean(
+    activeReadbackFeedback || isProbeError || isAttemptAbnormal,
+  );
+
+  const hasSessionDiagnosticAlert = Boolean(
+    sourceReadError || extractionError || hasAttemptDiagnosticAlert,
+  );
+
+  const unresolvedAttemptFeedback =
+    hasUnresolvedActiveAttempt && activeAttempt
+      ? restoreAttemptFeedback(activeAttempt)
+      : null;
 
   return (
     <main className="fy-sessions-detail-pane" aria-label="会话详情">
@@ -113,13 +151,14 @@ export function SessionsDetailPane({
                       activeAttempt.targetProviderId}
                   </span>
                   <span>
+                    状态：
                     {RESTORE_STAGE_LABELS[
                       activeAttempt.stage as RestoreStage
                     ] ?? activeAttempt.stage}
                   </span>
                   <span>•</span>
                   <span>
-                    {new Date(activeAttempt.createdAt).toLocaleString()}
+                    创建于: {new Date(activeAttempt.createdAt).toLocaleString()}
                   </span>
                 </div>
               </div>
@@ -137,9 +176,17 @@ export function SessionsDetailPane({
             </div>
 
             <div className="fy-workspace-bar">
-              <span className="fy-workspace-label">工作区：</span>
+              <span
+                style={{
+                  color: "var(--fy-text-tertiary)",
+                  fontWeight: 550,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                目标工作区路径:
+              </span>
               <span className="fy-workspace-path">
-                {activeAttempt.targetWorkspace || "默认"}
+                {activeAttempt.targetWorkspace}
               </span>
             </div>
           </div>
@@ -148,11 +195,7 @@ export function SessionsDetailPane({
             <StatusBanners
               stage={activeAttempt.stage}
               activeAttempt={activeAttempt}
-              failureFeedback={
-                readbackError?.attemptId === activeAttempt.attemptId
-                  ? readbackError.feedback
-                  : undefined
-              }
+              failureFeedback={activeReadbackFeedback}
               onReviewRestore={() => onReviewRestoreWithFeedback(activeAttempt)}
               reviewingAttempts={reviewingAttempts}
               isCapabilityVerified={isCapabilityVerified}
@@ -161,18 +204,27 @@ export function SessionsDetailPane({
               verifyingReadback={verifyingReadback}
             />
 
-            <details className="fy-session-evidence-details">
-              <summary>诊断与验证详情</summary>
-              <SessionStages
-                probe={activeProviderProbe}
-                attempt={activeAttempt}
-              />
-              <SessionEvidenceDetails attempt={activeAttempt} />
+            <details className="fy-advanced-diagnostics">
+              <summary className="fy-advanced-diagnostics-summary">
+                <span>高级诊断</span>
+                {hasAttemptDiagnosticAlert && (
+                  <span className="fy-diagnostics-badge">存在异常</span>
+                )}
+              </summary>
+              <div className="fy-advanced-diagnostics-body">
+                <SessionStages
+                  probe={activeProviderProbe}
+                  attempt={activeAttempt}
+                />
+                <SessionEvidenceDetails attempt={activeAttempt} embedded />
+              </div>
             </details>
           </div>
 
           <footer className="fy-sessions-bottom-bar">
-            <div className="fy-bottom-info" />
+            <div className="fy-bottom-info">
+              <span>可在上方「高级诊断」中查看技术阶段与回执标识。</span>
+            </div>
             <div className="fy-bottom-actions">
               <Button dialogOriginRef={guideOriginRef} onClick={onOpenGuide}>
                 <InfoIcon size={16} />
@@ -200,7 +252,7 @@ export function SessionsDetailPane({
                     共{" "}
                     {conversationTurns.length > 0
                       ? `${conversationTurns.length} 轮问答`
-                      : `${rawMessages.length} 条消息`}
+                      : `${rawMessages.length} 条原始消息`}
                   </span>
                   {selectedSession.lastActiveAt && (
                     <>
@@ -218,32 +270,73 @@ export function SessionsDetailPane({
               <div className="fy-detail-actions">
                 <Button dialogOriginRef={remapOriginRef} onClick={onOpenRemap}>
                   <FolderSimpleIcon size={16} />
-                  <span>绑定目录</span>
+                  <span>绑定本机目录</span>
                 </Button>
+                {onExportCurrent && (
+                  <Button
+                    dialogOriginRef={exportOriginRef}
+                    onClick={onExportCurrent}
+                  >
+                    <DownloadSimpleIcon size={16} />
+                    <span>导出会话</span>
+                  </Button>
+                )}
                 <Button
                   className="fy-control-button-primary"
                   disabled={!canOpenTarget}
                   onClick={onResumeInTarget}
                 >
                   <PlayIcon size={14} weight="fill" />
-                  <span>{activeAttempt ? "打开目标会话" : "查看启动说明"}</span>
+                  <span>
+                    {activeAttempt ? "打开目标会话" : "查看目标启动说明"}
+                  </span>
                 </Button>
               </div>
             </div>
 
             <div className="fy-workspace-bar">
-              <div className="fy-workspace-bar-main">
-                <span className="fy-workspace-label">工作区：</span>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  overflow: "hidden",
+                }}
+              >
+                <span
+                  style={{
+                    color: "var(--fy-text-tertiary)",
+                    fontWeight: 550,
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  目标本地工作区:
+                </span>
                 <span className="fy-workspace-path">
-                  {targetWorkspace || "未指定本地目录"}
+                  {targetWorkspace || "尚未指定本地工程目录"}
                 </span>
               </div>
               {migratableSession?.workspaceLabel && (
-                <span className="fy-workspace-origin-tag">
+                <span
+                  style={{
+                    fontSize: "11px",
+                    padding: "1px 6px",
+                    borderRadius: "4px",
+                    background: "var(--fy-surface-inset)",
+                    color: "var(--fy-text-tertiary)",
+                  }}
+                >
                   原标签: {migratableSession.workspaceLabel}
                 </span>
               )}
+              <span className="fy-workspace-fidelity-hint">
+                （对话正文内的历史路径与代码保持原文不变）
+              </span>
             </div>
+            <SessionUsageStrip
+              appType={selectedSession.providerId}
+              sessionId={selectedSession.sessionId}
+            />
           </div>
 
           <div className="fy-sessions-stream-container">
@@ -252,25 +345,24 @@ export function SessionsDetailPane({
               isIndeterminate={hasIndeterminate}
               hasIncompleteTurn={hasIncomplete}
               isCapabilityVerified={
-                activeAttempt ||
-                activeProviderProbe?.reasonCode === "probeUnavailable" ||
-                activeProviderProbe?.reasonCode === "probe_error"
+                Boolean(activeAttempt) || isProbeError
                   ? isCapabilityVerified
                   : true
               }
               capabilityReason={capabilityReason}
               activeAttempt={activeAttempt}
-              structuredError={showHardSourceError ? structuredError : null}
-              onRetrySource={onRetrySource}
-              failureFeedback={
-                readbackError?.attemptId === activeAttempt?.attemptId
-                  ? readbackError?.feedback
-                  : undefined
+              sourceReadError={
+                sourceRead === "failed"
+                  ? (sourceReadError?.message ?? "无法读取本地会话内容")
+                  : null
               }
+              onRetrySource={onRetrySource}
+              failureFeedback={activeReadbackFeedback}
               onReviewRestore={() => onReviewRestoreWithFeedback(activeAttempt)}
               reviewingAttempts={reviewingAttempts}
               onVerifyReadback={onVerifyReadback}
               verifyingReadback={verifyingReadback}
+              compactUnresolvedAttempt
             />
 
             {loadingDetail ? (
@@ -281,7 +373,7 @@ export function SessionsDetailPane({
                   color: "var(--fy-text-tertiary)",
                 }}
               >
-                正在读取会话内容…
+                正在读取会话问答流…
               </div>
             ) : (
               <ConversationStream
@@ -290,34 +382,95 @@ export function SessionsDetailPane({
                 isRawFallback={!migratableSession}
               />
             )}
-          </div>
 
-          {(migratableSession || activeAttempt) && (
-            <footer className="fy-sessions-bottom-bar">
-              <div className="fy-bottom-info">
+            <details className="fy-advanced-diagnostics">
+              <summary className="fy-advanced-diagnostics-summary">
+                <span>高级诊断</span>
+                {hasSessionDiagnosticAlert && (
+                  <span className="fy-diagnostics-badge">存在异常</span>
+                )}
+              </summary>
+              <div className="fy-advanced-diagnostics-body">
+                {extractionError && (
+                  <div className="fy-diagnostic-note">
+                    <strong>{extractionError.phase}</strong>：
+                    {extractionError.message}
+                    <div className="fy-banner-action-row">
+                      <Button type="button" onClick={onRetrySource}>
+                        重新读取与提取
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {unresolvedAttemptFeedback && activeAttempt && (
+                  <div className="fy-diagnostic-note">
+                    <strong>
+                      {activeAttempt.stage === "needsReconciliation"
+                        ? "写入结果尚未确认"
+                        : activeAttempt.stage === "ambiguous"
+                          ? "恢复状态待确认"
+                          : activeAttempt.stage === "failed"
+                            ? "历史恢复未完成"
+                            : "恢复处理中"}
+                    </strong>
+                    <div>阶段：{unresolvedAttemptFeedback.phase}</div>
+                    {unresolvedAttemptFeedback.message && (
+                      <div>{unresolvedAttemptFeedback.message}</div>
+                    )}
+                    <div>{unresolvedAttemptFeedback.writeSummary}</div>
+                    <div>{unresolvedAttemptFeedback.nextStep}</div>
+                    <div className="fy-banner-action-row">
+                      <Button
+                        type="button"
+                        disabled={reviewingAttempts}
+                        onClick={() =>
+                          onReviewRestoreWithFeedback(activeAttempt)
+                        }
+                      >
+                        {reviewingAttempts ? "正在核对…" : "核对恢复回执"}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                <SessionStages
+                  sourceRead={sourceRead}
+                  extraction={
+                    loadingDetail
+                      ? "pending"
+                      : migratableSession
+                        ? "available"
+                        : "unavailable"
+                  }
+                  probe={activeProviderProbe}
+                  attempt={activeAttempt}
+                />
                 <SessionEvidenceDetails
                   session={selectedSession}
                   preview={migratableSession}
                   attempt={activeAttempt}
+                  embedded
                 />
               </div>
-              {activeAttempt && (
-                <div className="fy-bottom-actions">
-                  <Button
-                    dialogOriginRef={guideOriginRef}
-                    onClick={onOpenGuide}
-                  >
-                    <InfoIcon size={16} />
-                    <span>查看启动说明</span>
-                  </Button>
-                </div>
-              )}
-            </footer>
-          )}
+            </details>
+          </div>
+
+          <footer className="fy-sessions-bottom-bar">
+            <div className="fy-bottom-info">
+              <span>
+                导出保留用户提问与最终答复原文，不包含工具日志、思考过程及工作区文件。
+              </span>
+            </div>
+            <div className="fy-bottom-actions">
+              <Button dialogOriginRef={guideOriginRef} onClick={onOpenGuide}>
+                <InfoIcon size={16} />
+                <span>查看启动说明</span>
+              </Button>
+            </div>
+          </footer>
         </>
       ) : (
         <div className="fy-sessions-empty-state">
-          请从左侧选择一个会话查看内容
+          请从左侧选择一个会话以查看内容或导出迁移包
         </div>
       )}
     </main>

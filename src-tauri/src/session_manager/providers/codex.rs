@@ -2314,11 +2314,13 @@ mod tests {
         };
         assert_eq!(resolve_content_ref(&source, reference).unwrap(), context);
 
+        // The archive decoded successfully. Its display-only string messages
+        // carry neither user provenance nor a final-answer phase.
         assert_eq!(
             extract::extract_session("codex", path.to_str().unwrap(), None)
                 .unwrap_err()
                 .code(),
-            "sourceUnreadable"
+            "finalAnswerIndeterminate"
         );
         assert!(!capability::build_probe("codex", Some("0.155.0".into())).write_supported);
         assert!(delete_session(temp.path(), &path, "archive-id").is_err());

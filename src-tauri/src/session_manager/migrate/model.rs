@@ -401,7 +401,7 @@ pub struct LocalProviderProbe {
     pub installed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detected_version: Option<String>,
-    /// Safe to export from. Says nothing about restoring.
+    /// The extractor is available. Codex checks each selected rollout in preview.
     pub extraction_supported: bool,
     /// Safe to restore into.
     pub write_supported: bool,

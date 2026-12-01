@@ -40,7 +40,7 @@ test("a chained MCP overwrite dialog opens from its confirmation and returns to 
   await confirm.click();
   const next = page
     .getByRole("dialog")
-    .filter({ has: page.getByRole("button", { name: "确认覆盖安装", exact: true }) });
+    .filter({ has: page.getByRole("button", { name: "下一步", exact: true }) });
   await expect(next).toHaveAttribute("data-motion-origin", "trigger");
   await expect(next).toHaveAttribute("data-motion-settled", "true");
   await next.getByRole("button", { name: "取消", exact: true }).click();
@@ -70,7 +70,7 @@ test("transient Skill menu dialogs return to the explicitly owned persistent tri
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/skills");
   const trigger = page.getByRole("button", { name: "更多", exact: true });
-  for (const label of ["Skill 设置", "备份恢复", "导入本地 Skill"]) {
+  for (const label of ["Skill 设置", "备份恢复"]) {
     await trigger.click();
     const source = page.getByRole("button", { name: label, exact: true });
     await source.click();
@@ -129,63 +129,82 @@ test("transient Skill menu dialogs return to the explicitly owned persistent tri
   await expectHealthyPage(page, health);
 });
 
-for (const route of ["/agents?target=workbuddy&section=mcp"]) {
-  test(`WorkBuddy trust preserves the actual asynchronous switch source at ${route}`, async ({
-    page,
-  }, info) => {
-    await installRichTauriFeatureFixture(page);
-    const health = monitorPageHealth(page);
-    await openRendererPage(page, route);
-    const source = page
-      .getByRole("switch", {
-        name: route === "/mcp" ? "WorkBuddy MCP 分配" : /^在 WorkBuddy 中使用 /,
-      })
-      .first();
-    await expect(source).not.toBeChecked();
-    const before = await source.boundingBox();
-    const sourceHandle = await source.elementHandle();
-    await source.click();
-    const dialog = page.getByRole("dialog", {
-      name: "需要在 WorkBuddy 中信任 MCP",
-    });
-    await expect(dialog)
-      .toHaveAttribute("data-motion-origin", "trigger")
-      .catch(async (error) => {
-        await info.attach("async-source-geometry", {
-          contentType: "application/json",
-          body: JSON.stringify({
-            before,
-            after: await sourceHandle?.evaluate((node) => {
-              const ancestors = [];
-              for (
-                let element: HTMLElement | null = node as HTMLElement;
-                element;
-                element = element.parentElement
-              ) {
-                const style = getComputedStyle(element);
-                ancestors.push({
-                  tag: element.tagName,
-                  class: element.className,
-                  box: element.getBoundingClientRect().toJSON(),
-                  overflow: style.overflow,
-                  opacity: style.opacity,
-                  inert: element.inert,
-                });
-              }
-              return ancestors;
-            }),
-          }),
-        });
-        throw error;
-      });
-    await expect(dialog).toHaveAttribute("data-motion-settled", "true");
-    await dialog.getByRole("button", { name: "知道了" }).click();
-    await expect(dialog).toHaveCount(0);
-    await expect(source).toBeChecked();
-    await expect(source).toBeFocused();
-    await expectHealthyPage(page, health);
+test("WorkBuddy trust preserves the actual asynchronous switch source at /agents?target=workbuddy&section=mcp", async ({
+  page,
+}, info) => {
+  const route = "/agents?target=workbuddy&section=mcp";
+  await installRichTauriFeatureFixture(page);
+  const health = monitorPageHealth(page);
+  await openRendererPage(page, route);
+  const source = page
+    .getByRole("switch", {
+      name: /^在 WorkBuddy 中使用 /,
+    })
+    .first();
+  await expect(source).not.toBeChecked();
+  const before = await source.boundingBox();
+  const sourceHandle = await source.elementHandle();
+  await source.click();
+  const dialog = page.getByRole("dialog", {
+    name: "需要在 WorkBuddy 中信任 MCP",
   });
-}
+  await expect(dialog)
+    .toHaveAttribute("data-motion-origin", "trigger")
+    .catch(async (error) => {
+      await info.attach("async-source-geometry", {
+        contentType: "application/json",
+        body: JSON.stringify({
+          before,
+          after: await sourceHandle?.evaluate((node) => {
+            const ancestors = [];
+            for (
+              let element: HTMLElement | null = node as HTMLElement;
+              element;
+              element = element.parentElement
+            ) {
+              const style = getComputedStyle(element);
+              ancestors.push({
+                tag: element.tagName,
+                class: element.className,
+                box: element.getBoundingClientRect().toJSON(),
+                overflow: style.overflow,
+                opacity: style.opacity,
+                inert: element.inert,
+              });
+            }
+            return ancestors;
+          }),
+        }),
+      });
+      throw error;
+    });
+  await expect(dialog).toHaveAttribute("data-motion-settled", "true");
+  await dialog.getByRole("button", { name: "知道了" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(source).toBeChecked();
+  await expect(source).toBeFocused();
+  await expectHealthyPage(page, health);
+});
+
+test("WorkBuddy trust uses a non-blocking banner instead of a modal at /mcp", async ({
+  page,
+}) => {
+  await installRichTauriFeatureFixture(page);
+  const health = monitorPageHealth(page);
+  await openRendererPage(page, "/mcp");
+  const source = page
+    .getByRole("switch", { name: "WorkBuddy MCP 分配" })
+    .first();
+  await expect(source).not.toBeChecked();
+  await source.click();
+  await expect(source).toBeChecked();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const banner = page.getByRole("status", { name: "WorkBuddy 信任提示" });
+  await expect(banner).toBeVisible();
+  await banner.getByRole("button", { name: "知道了" }).click();
+  await expect(banner).toHaveCount(0);
+  await expectHealthyPage(page, health);
+});
 
 test("a cancelled removal preview cannot overwrite the next removal session", async ({
   page,

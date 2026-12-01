@@ -198,15 +198,16 @@ mod tests {
             }
         }
 
-        let _ = crate::initialize_windows_user_context();
-
-        let run_key = crate::windows_runtime::open_shell_user_run_update().unwrap_or_else(|_| {
-            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-            let (key, _) = hkcu
-                .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
-                .expect("无法打开或创建 HKCU Run 注册表键");
-            key
-        });
+        let run_key = crate::initialize_windows_user_context()
+            .ok()
+            .and_then(|()| crate::windows_runtime::open_shell_user_run_update().ok())
+            .unwrap_or_else(|| {
+                let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+                let (key, _) = hkcu
+                    .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+                    .expect("无法打开或创建 HKCU Run 注册表键");
+                key
+            });
 
         let _guard = RunEntryGuard(&run_key);
 

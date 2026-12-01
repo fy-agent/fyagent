@@ -329,6 +329,7 @@ describe("macOS lifecycle state copy", () => {
       "source_changed",
       "target_slot_invalid",
       "helper_removal_failed",
+      "helper_observation_unconfirmed",
     ];
     for (const code of codes) {
       const copy = reasonCopy(code);
@@ -349,6 +350,9 @@ describe("macOS lifecycle state copy", () => {
       "系统应用程序文件夹",
     );
     expect(reasonCopy("action_not_supported")).toBe("当前产品不支持此操作。");
+    expect(reasonCopy("helper_observation_unconfirmed")).toContain(
+      "重启 FyAgent",
+    );
     expect(reasonCopy("action_not_supported")).not.toMatch(/https?:\/\//u);
     expect(reasonCopy("action_not_supported")).not.toContain("~/");
   });

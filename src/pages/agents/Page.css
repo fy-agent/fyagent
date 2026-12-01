@@ -316,6 +316,11 @@
   color: var(--fy-success);
 }
 
+.fy-agent-directory-status[data-status="not-installed"] {
+  border-color: var(--fy-border);
+  color: var(--fy-text-secondary);
+}
+
 .fy-agent-directory-status[data-status="warning"],
 .fy-agent-directory-status[data-status="unknown"] {
   border-color: var(--fy-selected-border);
@@ -1161,4 +1166,92 @@
   color: var(--fy-text);
   font-size: 11px;
   font-weight: 600;
+}
+
+.fy-agent-overview-card {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-panel);
+  background: var(--fy-surface-raised);
+}
+
+.fy-agent-overview-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.fy-agent-overview-heading > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.fy-agent-overview-heading h2 {
+  margin: 0;
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+
+.fy-agent-overview-heading p {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.fy-agent-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.fy-agent-overview-grid div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-inset);
+}
+
+.fy-agent-overview-grid dt {
+  color: var(--fy-text-secondary);
+  font-size: 11px;
+}
+
+.fy-agent-overview-grid dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--fy-text);
+  font-size: 13px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.fy-agent-source-details,
+.fy-agent-install-details,
+.fy-agent-install-troubleshooting {
+  font-size: 12px;
+  color: var(--fy-text-secondary);
+}
+
+.fy-agent-source-details > summary,
+.fy-agent-install-details > summary,
+.fy-agent-install-troubleshooting > summary {
+  cursor: pointer;
+  color: var(--fy-accent-text);
+  font-weight: 500;
+}
+
+.fy-agent-install-details[open] > :not(summary),
+.fy-agent-install-troubleshooting[open] > :not(summary) {
+  margin-top: 6px;
 }

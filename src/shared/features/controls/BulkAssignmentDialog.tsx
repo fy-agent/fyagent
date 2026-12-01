@@ -77,7 +77,7 @@ export function BulkAssignmentDialog({
       originRef={originRef}
       title={`${kind} 批量分配`}
       size="comfortable"
-      description="只调整所选资源在一个软件中的分配。既有保护性写入仍由原生服务执行；结果不代表外部软件已加载。"
+      description="批量启用或停用所选资源在目标软件中的分配。"
       onOpenChange={(open) => {
         if (!open && !locked && !pending.current) onClose();
       }}

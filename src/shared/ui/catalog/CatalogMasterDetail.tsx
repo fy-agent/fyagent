@@ -17,13 +17,11 @@ const CATALOG_PANE_VARS = ["--fy-catalog-rail-width"];
 interface CatalogMasterDetailProps {
   children: ReactNode;
   className?: string;
-  defaultRailWidth?: number;
 }
 
 export function CatalogMasterDetail({
   children,
   className,
-  defaultRailWidth,
 }: CatalogMasterDetailProps) {
   const panes = Children.toArray(children);
   const rail = panes[0];
@@ -34,9 +32,6 @@ export function CatalogMasterDetail({
       className={classNames("fy-catalog-master-detail", className)}
       minWidths={CATALOG_MIN_WIDTHS}
       maxWidths={CATALOG_MAX_WIDTHS}
-      defaultWidths={
-        defaultRailWidth !== undefined ? [defaultRailWidth] : undefined
-      }
       separatorLabels={CATALOG_SEPARATOR_LABELS}
       paneCssVars={CATALOG_PANE_VARS}
     >

@@ -12,7 +12,7 @@ import {
   RouterProvider,
   useNavigate,
 } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PersistentPrimaryOutlet } from "@/app/PersistentPrimaryOutlet";
 import { FeatureProvider } from "@/shared/features/provider";
@@ -21,13 +21,18 @@ import type {
   SessionMeta,
 } from "@/shared/features/session-migration";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import type { RuntimeEnvironment } from "@/shared/platform/types";
 import { Dialog } from "@/shared/ui/Dialog";
+
+const runtimeMock = vi.hoisted(() => ({
+  current: { isNative: true, platform: "windows" } as RuntimeEnvironment,
+}));
 
 // Actual production session page, dialogs and keep-alive outlet; only the
 // neighboring route and data/OS boundaries are controlled renderer fixtures.
 vi.mock("@/shared/platform/runtime", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/shared/platform/runtime")>()),
-  detectRuntime: () => ({ isNative: true, platform: "windows" }),
+  detectRuntime: () => runtimeMock.current,
 }));
 vi.mock("@/shared/platform/useFrontendReady", () => ({
   useFrontendReady: () => undefined,
@@ -210,9 +215,46 @@ async function selectAlpha() {
 }
 
 describe("session shortcuts on the production keep-alive page", () => {
-  it.each(["ctrlKey", "metaKey"] as const)(
-    "ignores hidden I/E and keeps selection/search on return (%s)",
-    async (modifier) => {
+  beforeEach(() => {
+    runtimeMock.current = { isNative: true, platform: "windows" };
+  });
+
+  it("displays Ctrl+I / Ctrl+E on Windows and ⌘I / ⌘E on macOS", async () => {
+    const winView = await renderSessions();
+    expect(
+      screen.getByRole("button", { name: "导入会话包 (Ctrl+I)" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "导出迁移包 (Ctrl+E)" }),
+    ).toBeVisible();
+    expect(screen.getByTestId("sessions-page").textContent).not.toContain("⌘");
+    winView.unmount();
+
+    runtimeMock.current = { isNative: true, platform: "macos" };
+    await renderSessions();
+    expect(
+      screen.getByRole("button", { name: "导入会话包 (⌘I)" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "导出迁移包 (⌘E)" }),
+    ).toBeVisible();
+  });
+
+  it.each([
+    {
+      platform: "windows" as const,
+      modifier: "ctrlKey" as const,
+      exportLabel: "导出迁移包 (Ctrl+E)",
+    },
+    {
+      platform: "macos" as const,
+      modifier: "metaKey" as const,
+      exportLabel: "导出迁移包 (⌘E)",
+    },
+  ])(
+    "ignores hidden I/E and keeps selection/search on return ($platform / $modifier)",
+    async ({ platform, modifier, exportLabel }) => {
+      runtimeMock.current = { isNative: true, platform };
       const { ports } = await renderSessions();
       await selectAlpha();
       fireEvent.change(screen.getByRole("searchbox", { name: "搜索会话" }), {
@@ -241,37 +283,51 @@ describe("session shortcuts on the production keep-alive page", () => {
       expect(screen.getByRole("searchbox", { name: "搜索会话" })).toHaveValue(
         "Alpha",
       );
-      expect(
-        screen.getByRole("button", { name: "导出迁移包 (⌘E)" }),
-      ).toBeEnabled();
+      expect(screen.getByRole("button", { name: exportLabel })).toBeEnabled();
       expect(screen.getByText("fixture question")).toBeVisible();
       expectNoWrites(ports);
     },
   );
 
-  it.each(["ctrlKey", "metaKey"] as const)(
-    "opens the existing import dialog without a file action (%s)",
-    async (modifier) => {
+  it.each([
+    { platform: "windows" as const, modifier: "ctrlKey" as const },
+    { platform: "macos" as const, modifier: "metaKey" as const },
+  ])(
+    "opens the existing import dialog without a file action ($platform / $modifier)",
+    async ({ platform, modifier }) => {
+      runtimeMock.current = { isNative: true, platform };
       const { ports } = await renderSessions();
       expect(
         shortcut(document.body, "i", modifier).defaultPrevented,
         document.activeElement?.tagName,
       ).toBe(true);
       expect(
-        await screen.findByRole("dialog", { name: "导入会话包" }),
+        await screen.findByRole("dialog", { name: "导入跨设备会话包" }),
       ).toBeVisible();
       expect(ports.sessions.readSessionPackage).not.toHaveBeenCalled();
       expectNoWrites(ports);
     },
   );
 
-  it.each(["ctrlKey", "metaKey"] as const)(
-    "opens the existing export preview for the selected session (%s)",
-    async (modifier) => {
+  it.each([
+    {
+      platform: "windows" as const,
+      modifier: "ctrlKey" as const,
+      exportLabel: "导出迁移包 (Ctrl+E)",
+    },
+    {
+      platform: "macos" as const,
+      modifier: "metaKey" as const,
+      exportLabel: "导出迁移包 (⌘E)",
+    },
+  ])(
+    "opens the existing export preview for the selected session ($platform / $modifier)",
+    async ({ platform, modifier, exportLabel }) => {
+      runtimeMock.current = { isNative: true, platform };
       const { ports } = await renderSessions();
       await selectAlpha();
       const pageButton = screen.getByRole("button", {
-        name: "导出迁移包 (⌘E)",
+        name: exportLabel,
       });
       pageButton.focus();
       expect(shortcut(pageButton, "e", modifier).defaultPrevented).toBe(true);
@@ -286,6 +342,44 @@ describe("session shortcuts on the production keep-alive page", () => {
       expect(
         within(dialog).getByRole("button", { name: "确认导出迁移包" }),
       ).toBeDisabled();
+      expectNoWrites(ports);
+    },
+  );
+
+  it.each([
+    {
+      platform: "macos" as const,
+      label: "Ctrl+⌘I / Ctrl+I on macOS",
+      chords: [
+        { modifier: "metaKey" as const, extra: { ctrlKey: true } },
+        { modifier: "ctrlKey" as const, extra: {} },
+      ],
+    },
+    {
+      platform: "windows" as const,
+      label: "Ctrl+Meta+I / Meta+I on Windows",
+      chords: [
+        { modifier: "ctrlKey" as const, extra: { metaKey: true } },
+        { modifier: "metaKey" as const, extra: {} },
+      ],
+    },
+  ])(
+    "rejects mismatched or extra primary modifiers ($label)",
+    async ({ platform, chords }) => {
+      runtimeMock.current = { isNative: true, platform };
+      const { ports } = await renderSessions();
+      await selectAlpha();
+      for (const chord of chords) {
+        expect(
+          shortcut(document.body, "i", chord.modifier, chord.extra)
+            .defaultPrevented,
+        ).toBe(false);
+        expect(
+          shortcut(document.body, "e", chord.modifier, chord.extra)
+            .defaultPrevented,
+        ).toBe(false);
+      }
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
       expectNoWrites(ports);
     },
   );
@@ -357,12 +451,12 @@ describe("session shortcuts on the production keep-alive page", () => {
   it("does not open a second dialog or reset an unsaved import path", async () => {
     const { ports, router } = await renderSessions();
     const importButton = screen.getByRole("button", {
-      name: "导入会话包 (⌘I)",
+      name: "导入会话包 (Ctrl+I)",
     });
     importButton.focus();
     shortcut(importButton, "i");
     const dialog = await screen.findByRole("dialog", {
-      name: "导入会话包",
+      name: "导入跨设备会话包",
     });
     const path = within(dialog).getByPlaceholderText(
       "/path/to/session-package.json",
@@ -386,7 +480,7 @@ describe("session shortcuts on the production keep-alive page", () => {
     expect(shortcut(document.body, "e").defaultPrevented).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "切回会话" }));
     const resumed = await screen.findByRole("dialog", {
-      name: "导入会话包",
+      name: "导入跨设备会话包",
     });
     expect(
       within(resumed).getByPlaceholderText("/path/to/session-package.json"),

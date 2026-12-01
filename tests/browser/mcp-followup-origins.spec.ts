@@ -7,7 +7,7 @@ import {
 } from "./support";
 
 for (const flow of ["discovery", "editor"] as const) {
-  test(`MCP ${flow} hands its actual submit source to the asynchronous trust notice`, async ({
+  test(`MCP ${flow} shows the non-blocking WorkBuddy trust notice after saving`, async ({
     page,
   }) => {
     await installRichTauriFeatureFixture(page);
@@ -35,14 +35,21 @@ for (const flow of ["discovery", "editor"] as const) {
         has: page.getByRole("heading", { name: "Time", exact: true }),
       });
       await card.getByRole("button", { name: "安装", exact: true }).click();
-      await page
-        .getByRole("dialog")
-        .getByRole("checkbox", { name: "WorkBuddy", exact: true })
-        .check();
-      await page
-        .getByRole("dialog")
-        .getByRole("button", { name: /^确认安装/ })
-        .click();
+      const dialog = page.getByRole("dialog", { name: "安装 Time" });
+      await expect(
+        dialog.getByRole("button", { name: "下一步", exact: true }),
+      ).toHaveCount(0);
+      await expect(
+        dialog.getByTestId("mcp-unmanaged-overwrite-warning"),
+      ).toBeVisible();
+      const workbuddy = dialog.getByRole("checkbox", {
+        name: "WorkBuddy",
+        exact: true,
+      });
+      if ((await workbuddy.getAttribute("aria-checked")) !== "true") {
+        await workbuddy.click();
+      }
+      await dialog.getByRole("button", { name: "安装", exact: true }).click();
     } else {
       await page
         .getByRole("button", { name: "添加 MCP", exact: true })
@@ -66,9 +73,13 @@ for (const flow of ["discovery", "editor"] as const) {
         .check();
       await editor.getByRole("button", { name: "保存", exact: true }).click();
     }
-    const notice = page.getByText(/已同步到 WorkBuddy：首次使用请到/);
-    await expect(notice).toBeVisible();
     await expect(page.getByRole("dialog")).toHaveCount(0);
+    const notice = page.getByRole("status", {
+      name: "WorkBuddy 信任提示",
+      exact: true,
+    });
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText("连接器 → 自定义连接器");
     await expect
       .poll(() =>
         page.evaluate(
@@ -79,7 +90,7 @@ for (const flow of ["discovery", "editor"] as const) {
         ),
       )
       .toBe(1);
-    await page.getByRole("button", { name: "知道了", exact: true }).click();
+    await notice.getByRole("button", { name: "知道了", exact: true }).click();
     await expect(notice).toHaveCount(0);
     await expectHealthyPage(page, health);
   });

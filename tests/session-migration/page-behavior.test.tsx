@@ -294,9 +294,7 @@ describe("session migration page batch export behavior", () => {
     expect(first.getByRole("button", restore)).toBeDisabled();
     expect(first.getByText(/正在重新核验/u)).toBeVisible();
     finishToolbar(codex(false));
-    expect(
-      await first.findByText(/启动 Codex，完成首次初始化/u),
-    ).toBeVisible();
+    expect(await first.findByText(/启动 Codex，完成首次初始化/u)).toBeVisible();
     expect(first.getByRole("button", restore)).toBeDisabled();
 
     await user.keyboard("{Escape}");
@@ -306,7 +304,9 @@ describe("session migration page batch export behavior", () => {
     expect(reopened.getByRole("button", restore)).toBeDisabled();
     expect(nextCodexProbe).toHaveBeenCalledTimes(3);
     finishShortcut(codex(true));
-    await waitFor(() => expect(reopened.getByRole("button", restore)).toBeEnabled());
+    await waitFor(() =>
+      expect(reopened.getByRole("button", restore)).toBeEnabled(),
+    );
     expect(ports.sessions.restoreSessionPackage).not.toHaveBeenCalled();
   });
 
@@ -329,13 +329,17 @@ describe("session migration page batch export behavior", () => {
     expect(
       await within(dialog).findByText(/目标存储身份尚未确认/u),
     ).toBeVisible();
-    expect(within(dialog).queryByText(/完成首次初始化/u)).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/完成首次初始化/u),
+    ).not.toBeInTheDocument();
     const [request] = restore.mock.calls[0];
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await user.click(screen.getByRole("button", { name: /导入会话包/u }));
     const reopened = within(await screen.findByRole("dialog"));
-    const confirm = reopened.getByRole("button", { name: "确认恢复至目标软件" });
+    const confirm = reopened.getByRole("button", {
+      name: "确认恢复至目标软件",
+    });
     expect(confirm).toBeDisabled();
     expect(reopened.getByLabelText("绑定目标机器工作区目录：")).toBeDisabled();
     expect(restore).toHaveBeenCalledTimes(1);
@@ -431,7 +435,7 @@ describe("session migration page batch export behavior", () => {
     expect(screen.queryByText(/探测服务暂时不可用/u)).toBeNull();
     expect(screen.queryByText(/本地未安装/u)).toBeNull();
     expect(
-      screen.getByRole("button", { name: "查看启动说明" }),
+      screen.getByRole("button", { name: "查看目标启动说明" }),
     ).toBeDisabled();
   });
 
@@ -466,13 +470,331 @@ describe("session migration page batch export behavior", () => {
     await screen.findByText("来源 A", { exact: true });
     await user.click(screen.getByText("来源 A", { exact: true }));
     expect(
-      await screen.findByText("写入结果待核对", {
+      await screen.findByText("写入结果尚未确认", {
         exact: true,
         selector: ".fy-status-banner-title",
       }),
     ).toBeVisible();
     expect(
-      screen.queryByText("已写入，待校验", { exact: true }),
+      screen.queryByText("已写入目标存储 · 待读回验证", { exact: true }),
     ).not.toBeInTheDocument();
+  });
+
+  it("keeps ordinary local session view clean with collapsed advanced diagnostics and no manual attestation form", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => {
+        throw { code: "extractionRuleVersionMismatch" };
+      },
+    });
+    ports.sessions.getSessionMessages = vi.fn(async () => [
+      { role: "user", content: "普通本地会话提问" },
+      { role: "assistant", content: "普通本地会话回复" },
+    ]);
+    renderPage(ports);
+
+    await screen.findByText("来源 A", { exact: true });
+    await user.click(screen.getByText("来源 A", { exact: true }));
+
+    expect(await screen.findByText("普通本地会话提问")).toBeVisible();
+    expect(screen.getByText("普通本地会话回复")).toBeVisible();
+
+    // No noisy red writeSummary alert or default-expanded 8-row audit table above dialogue
+    expect(screen.queryByText(/未调用目标恢复，未写入目标会话/u)).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "标记：我已手动续聊" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "返回列表", hidden: true }),
+    ).not.toBeInTheDocument();
+
+    const diagnosticsSummary = screen.getByText("高级诊断");
+    const details = diagnosticsSummary.closest("details");
+    expect(details).not.toBeNull();
+    expect(details).not.toHaveAttribute("open");
+  });
+
+  it("automatically verifies readback during page import and displays restored target guidance", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    const written = restoreAttemptSchema.parse(
+      restoreAttemptSample({ stage: "nativeWritten" }),
+    );
+    const verified = restoreAttemptSchema.parse(
+      restoreAttemptSample({ stage: "nativeReadbackVerified" }),
+    );
+    configureSupportedImport(ports, [written]);
+    ports.sessions.verifyNativeReadback = vi.fn(async () => verified);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    await waitFor(() =>
+      expect(ports.sessions.verifyNativeReadback).toHaveBeenCalledWith(
+        written.attemptId,
+      ),
+    );
+    expect(
+      await within(dialog).findByText("已恢复到 Codex", {
+        exact: true,
+        selector: "strong",
+      }),
+    ).toBeVisible();
+    expect(
+      within(dialog).queryByRole("button", { name: "系统读回核验" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("treats resolved nativeWritten+lastError as readback failure and keeps per-attempt retry across session switches", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const previewB = migrationPreview("codex", "session-b", 2);
+    const ports = pagePorts({
+      preview: async (_providerId, sourcePath) =>
+        sourcePath === sourceA ? previewA : previewB,
+    });
+
+    const attemptA = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-a",
+        origin: previewA.origin,
+        snapshotId: previewA.snapshotId,
+        targetProviderId: "codex",
+        targetNativeId: "session-a",
+        stage: "nativeWritten",
+      }),
+    );
+    const attemptAFailedReadback = restoreAttemptSchema.parse({
+      ...attemptA,
+      lastError: { code: "nativeProtocolFailed", detail: { reason: "SECRET" } },
+    });
+    const attemptAVerified = restoreAttemptSchema.parse({
+      ...attemptA,
+      stage: "nativeReadbackVerified",
+      lastError: undefined,
+    });
+    const attemptB = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-b",
+        origin: previewB.origin,
+        snapshotId: previewB.snapshotId,
+        targetProviderId: "codex",
+        targetNativeId: "session-b",
+        stage: "nativeWritten",
+      }),
+    );
+    const attemptBVerified = restoreAttemptSchema.parse({
+      ...attemptB,
+      stage: "nativeReadbackVerified",
+    });
+
+    let currentAttempts = [attemptA, attemptB];
+    ports.sessions.listRestoreAttempts = vi.fn(async () => currentAttempts);
+    let aCalls = 0;
+    ports.sessions.verifyNativeReadback = vi.fn(async (attemptId: string) => {
+      if (attemptId === "attempt-a") {
+        aCalls += 1;
+        if (aCalls === 1) {
+          currentAttempts = [attemptAFailedReadback, currentAttempts[1]];
+          return attemptAFailedReadback;
+        }
+        currentAttempts = [attemptAVerified, currentAttempts[1]];
+        return attemptAVerified;
+      }
+      currentAttempts = [currentAttempts[0], attemptBVerified];
+      return attemptBVerified;
+    });
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // Select A: auto-verify resolves with nativeWritten + lastError (no throw)
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    await screen.findByText("目标读回校验失败");
+    expect(screen.getByRole("button", { name: "重新校验" })).toBeVisible();
+    expect(screen.queryByText(/SECRET/u)).toBeNull();
+
+    // Switch to B: B auto-verifies and succeeds, must NOT clear A's retry button
+    await user.click(screen.getByText("来源 B", { exact: true }));
+    await screen.findByText("已恢复到 Codex", {
+      exact: true,
+      selector: ".fy-status-banner-title",
+    });
+
+    // Switch back to A: A still retains its failure feedback and retry button
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    expect(await screen.findByText("目标读回校验失败")).toBeVisible();
+    const retryBtn = screen.getByRole("button", { name: "重新校验" });
+    expect(retryBtn).toBeVisible();
+
+    await user.click(retryBtn);
+    await screen.findByText("已恢复到 Codex", {
+      exact: true,
+      selector: ".fy-status-banner-title",
+    });
+    expect(aCalls).toBe(2);
+  });
+
+  it("binds startup guide to the newly restored attempt instead of the main list selection on launch failure", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+
+    const rawPkg = structuredClone(sessionPackageSample());
+    const opencodeSession = (
+      rawPkg.sessions as Array<Record<string, unknown>>
+    )[0];
+    opencodeSession.origin = {
+      ...(opencodeSession.origin as Record<string, unknown>),
+      providerId: "opencode",
+      originId: "origin-opencode-restored",
+      sessionId: "src-opencode-1",
+    };
+
+    const restoredOpencode = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-opencode-restored",
+        origin: opencodeSession.origin,
+        targetProviderId: "opencode",
+        targetNativeId: "opencode-native-777",
+        stage: "nativeReadbackVerified",
+      }),
+    );
+
+    ports.sessions.probeLocalProvider = vi.fn(async (providerId) => ({
+      providerId,
+      installed: true,
+      detectedVersion: "1.0.0",
+      extractionSupported: true,
+      writeSupported: true,
+    }));
+    ports.sessions.pickPackageFile = vi.fn(
+      async () => "/tmp/opencode-pkg.json",
+    );
+    ports.sessions.readSessionPackage = vi.fn(async () => ({
+      package: sessionPackageSchema.parse(rawPkg),
+      attempts: [],
+    }));
+    ports.sessions.restoreSessionPackage = vi.fn(async () => [
+      restoredOpencode,
+    ]);
+    ports.sessions.openRestoredSession = vi.fn(async () => false);
+
+    renderPage(ports);
+    // Deliberately select Codex session A on the main list before importing OpenCode B
+    await screen.findByText("来源 A", { exact: true });
+    await user.click(screen.getByText("来源 A", { exact: true }));
+
+    const importDialog = await executePageImport(user);
+    const openTargetBtn = await within(importDialog).findByRole("button", {
+      name: "打开目标软件",
+    });
+    await user.click(openTargetBtn);
+
+    const guideDialog = await screen.findByRole("dialog", {
+      name: "目标软件启动说明",
+    });
+    expect(within(guideDialog).getByText("OpenCode")).toBeVisible();
+    expect(within(guideDialog).getByText("opencode-native-777")).toBeVisible();
+    expect(within(guideDialog).queryByText("session-a")).toBeNull();
+  });
+
+  it("folds historical failed restore details inside collapsed diagnostics on local session view and clears stale extraction alerts on attempt view", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    previewA.messages[0].text = "正文正常问题";
+    previewA.messages[1].text = "正文正常回复";
+    const ports = pagePorts({
+      preview: async (_providerId, sourcePath) => {
+        if (sourcePath === sourceB) {
+          throw { code: "extractionRuleVersionMismatch" };
+        }
+        return previewA;
+      },
+    });
+    ports.sessions.probeLocalProvider = vi.fn(async (providerId) => ({
+      providerId,
+      installed: true,
+      detectedVersion: "0.154.0",
+      extractionSupported: true,
+      writeSupported: true,
+    }));
+    ports.sessions.getSessionMessages = vi.fn(async () => [
+      { role: "user", content: "正文正常问题" },
+      { role: "assistant", content: "正文正常回复" },
+    ]);
+
+    const failedAttempt = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-failed-history",
+        origin: previewA.origin,
+        snapshotId: previewA.snapshotId,
+        targetProviderId: "codex",
+        targetNativeId: "session-a",
+        stage: "failed",
+        lastError: { code: "database_locked" },
+      }),
+    );
+    const cleanVerifiedAttempt = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-clean-verified",
+        targetProviderId: "codex",
+        targetNativeId: "restored-clean-1",
+        stage: "nativeReadbackVerified",
+      }),
+    );
+    ports.sessions.listRestoreAttempts = vi.fn(async () => [
+      failedAttempt,
+      cleanVerifiedAttempt,
+    ]);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // 1. Ordinary local session with historical failed attempt:
+    //    must NOT expand the 4-line failure banner above the transcript
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    await screen.findByText("正文正常问题");
+    expect(
+      screen.queryByText("会话恢复未完成", { exact: true }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "会话状态与验证提示" }),
+    ).toBeNull();
+
+    const diagnosticsSummary = screen.getByText("高级诊断").closest("summary");
+    expect(diagnosticsSummary).not.toBeNull();
+    expect(
+      within(diagnosticsSummary as HTMLElement).getByText("存在异常"),
+    ).toBeVisible();
+    const details = diagnosticsSummary?.closest("details");
+    expect(details).not.toHaveAttribute("open");
+    // The 4-line failure details live inside the collapsed <details> element
+    expect(
+      within(details as HTMLElement).getByText(/失败阶段未记录/u),
+    ).toBeInTheDocument();
+
+    // 2. Open source B (extraction error), then switch to clean verified attempt:
+    //    source B's extraction error must NOT leak an anomaly badge onto the verified attempt
+    await user.click(screen.getByText("来源 B", { exact: true }));
+    await waitFor(() => {
+      const summary = screen.getByText("高级诊断").closest("summary");
+      expect(summary).toHaveTextContent("存在异常");
+    });
+
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(screen.getByText("目标存储读回核验通过", { exact: true }));
+    await screen.findByText("已恢复到 Codex", {
+      exact: true,
+      selector: ".fy-status-banner-title",
+    });
+
+    const attemptSummary = screen.getByText("高级诊断").closest("summary");
+    expect(attemptSummary).not.toBeNull();
+    expect(attemptSummary).not.toHaveTextContent("存在异常");
   });
 });

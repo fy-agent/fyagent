@@ -1,12 +1,125 @@
-.fy-prompts-page .fy-feature-header {
-  margin-bottom: 12px;
+.fy-prompts-page > .fy-feature-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 10px 16px;
+  margin-bottom: 10px;
 }
 
 .fy-prompts-page-title {
+  grid-column: 1 / -1;
   margin: 0;
+  color: var(--fy-text);
   font-size: var(--fy-font-page-title);
   line-height: 1.25;
   letter-spacing: -0.015em;
+}
+
+.fy-prompts-page > .fy-feature-header > .fy-feature-tabs {
+  grid-column: 1;
+  margin-bottom: 0;
+}
+
+.fy-prompts-page > .fy-feature-header > .fy-feature-actions {
+  grid-column: 2;
+  justify-content: flex-end;
+}
+
+.fy-prompts-app-switcher {
+  flex: 0 0 auto;
+  margin-bottom: 10px;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+.fy-prompts-app-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 100%;
+  padding: 4px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-soft);
+}
+
+.fy-prompts-app-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+  min-height: 34px;
+  padding: 5px 11px;
+  border: 1px solid transparent;
+  border-radius: var(--fy-radius-pill);
+  color: var(--fy-text-secondary);
+  font: inherit;
+  font-size: var(--fy-font-control);
+  font-weight: var(--fy-weight-medium);
+  white-space: nowrap;
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color var(--fy-motion-control) var(--fy-motion-ease),
+    border-color var(--fy-motion-control) var(--fy-motion-ease),
+    color var(--fy-motion-control) var(--fy-motion-ease);
+}
+
+.fy-prompts-app-pill:hover:not(:disabled) {
+  color: var(--fy-text);
+  background: var(--fy-surface-hover);
+}
+
+.fy-prompts-app-pill[aria-current="true"],
+.fy-prompts-app-pill[aria-current="true"]:hover:not(:disabled) {
+  border-color: var(--fy-selected-border);
+  color: var(--fy-accent-text);
+  font-weight: var(--fy-weight-semibold);
+  background-color: var(--fy-selected-bg);
+  box-shadow: var(--fy-selected-shadow);
+}
+
+.fy-prompts-app-pill:focus-visible {
+  outline: 2px solid var(--fy-focus);
+  outline-offset: 2px;
+}
+
+.fy-prompts-app-pill:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.fy-prompts-app-pill-icon {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  border-radius: var(--fy-radius-brand);
+}
+
+.fy-prompts-app-pill-name {
+  line-height: 1.2;
+}
+
+.fy-prompts-app-pill-count {
+  padding: 1px 6px;
+  border-radius: var(--fy-radius-pill);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fy-text-secondary);
+  background: var(--fy-surface-inset);
+}
+
+.fy-prompts-app-pill-count[data-active-count="true"] {
+  color: var(--fy-accent-text);
+  background: var(--fy-selected);
+}
+
+.fy-prompts-page .fy-control-empty {
+  min-height: 150px;
+  padding: 24px 20px;
 }
 
 .fy-prompts-page .fy-feature-workspace,
@@ -14,95 +127,12 @@
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  gap: 10px;
   min-height: 0;
 }
 
-.fy-prompts-app-bar {
-  flex: 0 0 auto;
-  min-width: 0;
-}
-
-.fy-prompts-app-pills {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.fy-prompts-app-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 34px;
-  padding: 5px 11px;
-  border: 1px solid var(--fy-border);
-  border-radius: var(--fy-radius-pill);
-  background: var(--fy-surface-inset);
-  color: var(--fy-text-secondary);
-  font-size: 12.5px;
-  font-weight: 550;
-  cursor: pointer;
-}
-
-.fy-prompts-app-pill[aria-current="true"] {
-  border-color: var(--fy-accent);
-  background: var(--fy-accent-soft);
-  color: var(--fy-text);
-  font-weight: 650;
-}
-
-.fy-prompts-app-pill-icon {
-  width: 16px;
-  height: 16px;
-  object-fit: contain;
-  flex: 0 0 16px;
-}
-
-.fy-prompts-app-pill-label {
-  white-space: nowrap;
-}
-
-.fy-prompts-app-pill-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: var(--fy-radius-pill);
-  background: var(--fy-surface-inset);
-  color: var(--fy-text);
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.fy-prompts-main-detail {
-  display: flex;
-  flex: 1 1 0;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.fy-prompts-topbar-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+.fy-prompts-search-toolbar {
   flex: 0 0 auto;
   margin-bottom: 10px;
-}
-
-.fy-prompts-topbar-row > .fy-feature-tabs {
-  margin-bottom: 0;
-}
-
-.fy-prompts-search-inline {
-  flex: 1 1 220px;
-  max-width: 340px;
-  min-width: 160px;
 }
 
 .fy-prompts-preset-browser {
@@ -179,21 +209,10 @@
   container: fy-prompt-editor / inline-size;
 }
 
-/* In a stacked prompt workspace, the split viewport must receive wheel input
-   after its inner pane reaches a boundary (including an empty wrapper).
-   Editable body/description and read-only live keep their own containment. */
 .fy-prompts-split[data-stacked="true"] .fy-split-pane,
 .fy-prompts-split[data-stacked="true"] .fy-prompts-library-pane,
 .fy-prompts-split[data-stacked="true"] .fy-prompts-editor-pane {
   overscroll-behavior-y: auto;
-}
-
-.fy-prompts-editor-form {
-  display: flex;
-  flex: 1 0 auto;
-  flex-direction: column;
-  gap: 12px;
-  min-height: 0;
 }
 
 .fy-prompts-editor-head {
@@ -240,21 +259,29 @@
 
 .fy-prompts-editor-toggle-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 8px 12px;
   font-size: 13px;
   color: var(--fy-text-secondary);
-}
-
-.fy-prompts-editor-toggle-state {
-  white-space: nowrap;
-  font-weight: 500;
 }
 
 .fy-prompts-editor-meta {
   margin: 0;
   color: var(--fy-text-secondary);
   font-size: 12px;
+}
+
+.fy-prompts-detail-desc {
+  margin: 2px 0 0;
+  max-height: 84px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--fy-text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .fy-prompts-editor-actions {
@@ -265,15 +292,11 @@
   margin-left: auto;
 }
 
-.fy-prompts-editor-content-field {
+.fy-prompts-detail-body {
   display: flex;
   flex: 1 0 160px;
   flex-direction: column;
-  gap: 6px;
   min-height: 160px;
-  color: var(--fy-text-secondary);
-  font-size: 13px;
-  font-weight: 550;
 }
 
 .fy-prompts-editor-content,
@@ -297,32 +320,11 @@
 }
 
 .fy-prompts-editor-content:focus-visible,
-.fy-prompts-live-content:focus-visible {
+.fy-prompts-live-content:focus-visible,
+.fy-prompts-dialog-content:focus-visible {
   border-color: var(--fy-focus);
   outline: 2px solid var(--fy-focus);
   outline-offset: 1px;
-}
-
-.fy-prompts-editor-identity {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 12px;
-  flex: 0 0 auto;
-}
-
-.fy-prompts-editor-identity .fy-control-field {
-  font-size: 13px;
-  font-weight: 550;
-  color: var(--fy-text-secondary);
-  min-width: 0;
-}
-
-.fy-prompts-editor-description {
-  min-height: 56px;
-  max-height: 84px;
-  overflow: auto;
-  overscroll-behavior: contain;
-  resize: none;
 }
 
 .fy-prompts-live {
@@ -349,8 +351,143 @@
   max-height: 180px;
 }
 
-@container fy-prompt-editor (max-width: 420px) {
-  .fy-prompts-editor-identity {
+/* Prompt Editor Wide Dialog */
+.fy-prompts-dialog-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fy-prompts-dialog-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.fy-prompts-dialog-description {
+  min-height: 38px;
+  max-height: 84px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  resize: vertical;
+}
+
+.fy-prompts-dialog-content-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fy-prompts-dialog-content {
+  width: 100%;
+  height: clamp(160px, 32vh, 300px);
+  min-height: 160px;
+  padding: 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  resize: none;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.fy-prompts-dialog-targets {
+  display: grid;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.fy-prompts-dialog-targets-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fy-prompts-dialog-targets-label {
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.fy-prompts-target-quick-btn {
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.fy-prompts-target-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fy-prompts-target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 4px 10px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-soft);
+  color: var(--fy-text);
+  font-size: 12px;
+  font-weight: var(--fy-weight-medium);
+  cursor: pointer;
+}
+
+.fy-prompts-target-chip:hover {
+  background: var(--fy-surface-hover);
+}
+
+.fy-prompts-target-chip[data-selected="true"] {
+  border-color: var(--fy-selected-border);
+  background: var(--fy-selected-bg);
+  color: var(--fy-accent-text);
+}
+
+.fy-prompts-target-chip-icon {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+  border-radius: var(--fy-radius-brand);
+}
+
+.fy-prompts-target-current {
+  padding: 1px 5px;
+  border-radius: var(--fy-radius-pill);
+  font-size: 10px;
+  color: var(--fy-text-secondary);
+  background: var(--fy-surface-inset);
+}
+
+.fy-prompts-dialog-hint {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.fy-prompts-dialog-footer {
+  display: flex;
+  width: 100%;
+  justify-content: flex-end;
+}
+
+.fy-prompts-dialog-footer-buttons {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+}
+
+@container fy-dialog (max-width: 520px) {
+  .fy-prompts-dialog-identity {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -360,21 +497,14 @@
     padding: 14px;
   }
 
-  .fy-prompts-page .fy-feature-header,
+  .fy-prompts-page > .fy-feature-header,
+  .fy-prompts-app-switcher,
   .fy-prompts-search-toolbar {
-    margin-bottom: 10px;
-  }
-
-  .fy-prompts-master-detail {
-    --fy-catalog-rail-width: clamp(170px, 20vw, 220px);
-    --fy-catalog-gap: 10px;
-    --fy-catalog-row-min-height: 50px;
-    --fy-catalog-list-frame-size: 28px;
-    --fy-catalog-list-artwork-size: 22px;
+    margin-bottom: 8px;
   }
 
   .fy-prompts-split {
-    --fy-split-pane-0: clamp(160px, 18vw, 200px);
+    --fy-split-pane-0: clamp(180px, 24vw, 240px);
     --fy-split-gap: 10px;
   }
 
@@ -393,11 +523,15 @@
 }
 
 @media (max-width: 760px) {
-  .fy-prompts-editor-identity {
+  .fy-prompts-page > .fy-feature-header {
     grid-template-columns: minmax(0, 1fr);
+    align-items: start;
   }
 
-  .fy-prompts-editor-content {
-    min-height: 160px;
+  .fy-prompts-page > .fy-feature-header > .fy-feature-tabs,
+  .fy-prompts-page > .fy-feature-header > .fy-feature-actions {
+    grid-column: 1;
+    justify-content: flex-start;
+    margin-left: 0;
   }
 }

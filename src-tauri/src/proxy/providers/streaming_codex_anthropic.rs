@@ -23,6 +23,7 @@ use super::transform_codex_chat::{
 use super::transform_responses::sanitize_anthropic_tool_use_input_json;
 use crate::proxy::json_canonical::canonicalize_tool_arguments_str;
 use crate::proxy::sse::{json_document_candidate, strip_sse_field, SseBuffer};
+use crate::proxy::usage::parser::ReportedTokenObserver;
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
@@ -53,6 +54,7 @@ struct BlockState {
 }
 
 struct AnthropicToResponsesState {
+    observer: ReportedTokenObserver,
     response_started: bool,
     completed: bool,
     response_id: String,
@@ -69,6 +71,7 @@ struct AnthropicToResponsesState {
 impl Default for AnthropicToResponsesState {
     fn default() -> Self {
         Self {
+            observer: ReportedTokenObserver::default(),
             response_started: false,
             completed: false,
             response_id: "resp_fyagent".to_string(),
@@ -123,6 +126,7 @@ impl AnthropicToResponsesState {
     }
 
     fn merge_usage(&mut self, usage: &Value) {
+        self.observer.observe_anthropic(usage);
         if let Some(obj) = usage.as_object() {
             for (key, value) in obj {
                 if value.is_null() {
@@ -626,7 +630,13 @@ pub(crate) fn responses_sse_events_from_anthropic_message(
     tool_context: CodexToolContext,
 ) -> Vec<Bytes> {
     let mut state = AnthropicToResponsesState::with_tool_context(tool_context);
+    responses_sse_events_from_message(body, &mut state)
+}
 
+fn responses_sse_events_from_message(
+    body: &Value,
+    state: &mut AnthropicToResponsesState,
+) -> Vec<Bytes> {
     // The whole conversion below assumes `body` is an Anthropic message object.
     // A misbehaving gateway can return a top-level JSON array (or scalar) with
     // HTTP 200 despite `stream:true`; index-assigning `message_start["content"]`
@@ -722,9 +732,23 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     tool_context: CodexToolContext,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    create_responses_sse_stream_from_anthropic_observed(
+        stream,
+        tool_context,
+        ReportedTokenObserver::default(),
+    )
+}
+
+pub(crate) fn create_responses_sse_stream_from_anthropic_observed<
+    E: std::error::Error + Send + 'static,
+>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    tool_context: CodexToolContext,
+    observer: ReportedTokenObserver,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = SseBuffer::with_json_fallback();
-        let mut state = AnthropicToResponsesState::with_tool_context(tool_context);
+        let mut state = AnthropicToResponsesState { observer, tool_context, ..Default::default() };
         let mut stream_failed = false;
 
         tokio::pin!(stream);
@@ -774,10 +798,7 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
             if !state.response_started {
                 if let Some(candidate) = json_document_candidate(&buffer) {
                     if let Ok(body) = serde_json::from_str::<Value>(candidate) {
-                        for event in responses_sse_events_from_anthropic_message(
-                            &body,
-                            state.tool_context.clone(),
-                        ) {
+                        for event in responses_sse_events_from_message(&body, &mut state) {
                             yield Ok(event);
                         }
                         state.completed = true;

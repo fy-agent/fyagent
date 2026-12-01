@@ -12,6 +12,12 @@ import type {
 } from "./claude-quick-setup";
 import type { FirstUseGuideState } from "./first-use-guide";
 import type {
+  CuratedSkillScene,
+  PreviewSkillRequest,
+  SkillPreview,
+  SkillsShSearchResult,
+} from "./skill-discovery";
+import type {
   McpImportReport,
   McpImportSourceId,
   RemoteMcpProbeResult,
@@ -108,8 +114,10 @@ import type { AgentInstallReadinessPort } from "./agent-install-readiness";
 import type { AgentAuthPort } from "./agent-auth";
 import type { ManagedAuthPort } from "./managed-auth";
 import type { ChangePlansPort } from "./change-plans";
+import type { ChangeSnapshotsPort } from "./change-snapshots";
 import type { GrokToolingPort } from "./grok-tooling";
 import type { OmpModelsPort } from "./omp";
+import type { UsageQuotaPort } from "./usage-quota";
 
 export interface AgentCatalogPort {
   get(): Promise<AgentCatalogResult>;
@@ -178,7 +186,7 @@ export interface ProvidersPort {
     stack?: boolean,
     route?: string | null,
   ): Promise<void>;
-  setRoute(app: "claude" | "codex", providerId: string): Promise<void>;
+  setRoute(app: "claude" | "codex", providerId: string): Promise<unknown>;
   getStack(app: "claude" | "codex"): Promise<ProxyStack>;
   setStackMember(
     app: "claude" | "codex",
@@ -280,6 +288,13 @@ export interface OpenCodeModelsPort {
 }
 
 export interface SkillsPort {
+  getCuratedScenes(): Promise<CuratedSkillScene[]>;
+  previewDiscoverableSkill(request: PreviewSkillRequest): Promise<SkillPreview>;
+  searchSkillsSh(
+    query: string,
+    limit: number,
+    offset: number,
+  ): Promise<SkillsShSearchResult>;
   getInstalled(): Promise<InstalledSkill[]>;
   getBackups(): Promise<SkillBackupEntry[]>;
   deleteBackup(backupId: string): Promise<boolean>;
@@ -366,6 +381,7 @@ export interface MemoryPort {
 }
 
 export interface FeaturePorts {
+  usageQuota: UsageQuotaPort;
   appUpdater: import("./app-updater").AppUpdaterPort;
   configPack: import("./config-pack").ConfigPackPort;
   databaseRecovery: import("./database-recovery").DatabaseRecoveryPort;
@@ -374,6 +390,7 @@ export interface FeaturePorts {
   managedAuth: ManagedAuthPort;
   agentInstallReadiness: AgentInstallReadinessPort;
   changePlans: ChangePlansPort;
+  changeSnapshots: ChangeSnapshotsPort;
   externalAgents: ExternalAgentsPort;
   qoderwork: QoderWorkPort;
   externalMcp: ExternalMcpPort;

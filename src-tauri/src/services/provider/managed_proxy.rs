@@ -23,6 +23,8 @@ pub struct BindXaiManagedRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BindXaiManagedResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
     pub provider_id: String,
     pub provider_name: String,
     pub app: String,
@@ -233,6 +235,41 @@ fn build_provider(
     provider
 }
 
+// The underlying activation owns its failure compensation, including retaining
+// recovery evidence when an external edit prevents rollback. Publish history
+// only once that transaction has verified its success.
+fn snapshotted_bind(
+    state: &AppState,
+    app: &AppType,
+    result: &mut BindManagedProxyResult,
+    name: &str,
+    write: impl FnOnce() -> Result<(), BindManagedProxyError>,
+) -> Result<(), BindManagedProxyError> {
+    if !super::snapshot::supported(app) {
+        return write();
+    }
+    let _scope = crate::config::file_mutation_scope();
+    let snapshot = super::snapshot::Capture::start(
+        state,
+        app.as_str(),
+        if result.activated {
+            "model_switch"
+        } else {
+            "model_save"
+        },
+        result.activated,
+        Some(name),
+        &[&result.provider_id],
+        !result.activated,
+    )
+    .map_err(|_| BindManagedProxyError::ApplyFailedRolledBack)?;
+    write()?;
+    result.snapshot_id = snapshot
+        .finish(state)
+        .map_err(|_| BindManagedProxyError::RollbackPartialStateUnknown)?;
+    Ok(())
+}
+
 impl ProviderService {
     /// Returns false for ordinary API providers so startup can keep its legacy
     /// path. Managed providers always reuse the exact binding transaction.
@@ -294,6 +331,8 @@ impl ProviderService {
             model_id: request.model_id.clone(),
         })?;
         let app = AppType::OpenCode;
+        let _transaction = crate::services::change_snapshot::transaction_lock()
+            .map_err(|_| BindManagedProxyError::ApplyFailedRolledBack)?;
         let _guard = Self::lock_provider_mutation(state, &app);
         let _activation =
             futures::executor::block_on(state.proxy_service.lock_managed_activation(&app));
@@ -330,14 +369,33 @@ impl ProviderService {
             .proxy_service
             .validate_opencode_managed_projection(&provider)
             .map_err(|_| BindManagedProxyError::ProviderConflict)?;
-        let result = BindManagedProxyResult {
+        let mut result = BindManagedProxyResult {
+            snapshot_id: None,
             provider_id: provider.id.clone(),
             provider_name: provider.name.clone(),
             app: app.as_str().into(),
             already_bound: existing.is_some(),
             activated: true,
         };
-        Self::apply_provider_activation_transaction_locked(state, app, provider)?;
+        if existing.is_some()
+            && futures::executor::block_on(
+                state
+                    .proxy_service
+                    .managed_binding_is_current(&app, &provider),
+            )
+            .map_err(|_| BindManagedProxyError::ProviderConflict)?
+        {
+            return Ok(result);
+        }
+        let name = if provider.is_xai_oauth() {
+            "xAI"
+        } else {
+            "OpenAI"
+        };
+        snapshotted_bind(state, &app, &mut result, name, || {
+            Self::apply_provider_activation_transaction_locked(state, app.clone(), provider)?;
+            Ok(())
+        })?;
         Ok(result)
     }
 
@@ -470,6 +528,10 @@ impl ProviderService {
         expected_source: Option<ManagedAuthProvider>,
     ) -> Result<BindManagedProxyResult, BindManagedProxyError> {
         let app = parse_request(&request)?;
+        let _transaction = super::snapshot::supported(&app)
+            .then(crate::services::change_snapshot::transaction_lock)
+            .transpose()
+            .map_err(|_| BindManagedProxyError::ApplyFailedRolledBack)?;
         let _guard = Self::lock_provider_mutation(state, &app);
         let credential = auth.proxy_account(&request.account_id).map_err(|err| {
             log_proxy_bind_unavailable(&app, managed_proxy_unavailable_reason(&err));
@@ -507,70 +569,93 @@ impl ProviderService {
                 return Err(BindXaiManagedError::ProviderConflict);
             }
         }
-        let result = BindXaiManagedResult {
+        let mut result = BindXaiManagedResult {
+            snapshot_id: None,
             provider_id: provider.id.clone(),
             provider_name: provider.name.clone(),
             app: app.as_str().into(),
             already_bound: existing.is_some(),
             activated: matches!(app, AppType::Claude | AppType::GrokBuild),
         };
-        if matches!(app, AppType::Claude | AppType::GrokBuild) {
-            Self::apply_quick_setup_locked(state, app, provider)?;
-        } else if existing.is_none() {
-            // Codex keeps the existing Change Plan confirmation. Desktop keeps
-            // its dedicated profile application; this command only saves it.
-            let current_before = state
-                .db
-                .get_current_provider(app.as_str())
-                .map_err(|_| BindXaiManagedError::ApplyFailedRolledBack)?;
-            let saved = Self::add_with_initial_activation(
-                state,
-                app.clone(),
-                provider.clone(),
-                false,
-                false,
-            );
-            let verified = saved.is_ok()
-                && state
-                    .db
-                    .get_provider_by_id(&provider.id, app.as_str())
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    .is_some_and(|row| {
-                        Self::quick_setup_persisted_provider_matches(&state.db, &provider, row)
-                            .unwrap_or(false)
-                    })
-                && state
+        let _activation = result.activated.then(|| {
+            futures::executor::block_on(state.proxy_service.lock_managed_activation(&app))
+        });
+        if existing.is_some()
+            && (!result.activated
+                || futures::executor::block_on(
+                    state
+                        .proxy_service
+                        .managed_binding_is_current(&app, &provider),
+                )
+                .map_err(|_| BindManagedProxyError::ProviderConflict)?)
+        {
+            return Ok(result);
+        }
+        let name = if provider.is_xai_oauth() {
+            "xAI"
+        } else {
+            "OpenAI"
+        };
+        snapshotted_bind(state, &app, &mut result, name, || {
+            if matches!(app, AppType::Claude | AppType::GrokBuild) {
+                Self::apply_provider_activation_transaction_locked(state, app.clone(), provider)?;
+            } else if existing.is_none() {
+                // Codex keeps the existing Change Plan confirmation. Desktop keeps
+                // its dedicated profile application; this command only saves it.
+                let current_before = state
                     .db
                     .get_current_provider(app.as_str())
-                    .is_ok_and(|current| current == current_before);
-            if !verified {
-                state
-                    .db
-                    .delete_provider(app.as_str(), &provider.id)
-                    .map_err(|_| BindXaiManagedError::RollbackPartialStateUnknown)?;
-                match current_before.as_deref() {
-                    Some(id) => state.db.set_current_provider(app.as_str(), id),
-                    None => state.db.clear_current_provider(app.as_str()),
-                }
-                .map_err(|_| BindXaiManagedError::RollbackPartialStateUnknown)?;
-                if state
-                    .db
-                    .get_provider_by_id(&provider.id, app.as_str())
-                    .map_err(|_| BindXaiManagedError::RollbackPartialStateUnknown)?
-                    .is_some()
-                    || state
+                    .map_err(|_| BindXaiManagedError::ApplyFailedRolledBack)?;
+                let saved = Self::add_with_initial_activation(
+                    state,
+                    app.clone(),
+                    provider.clone(),
+                    false,
+                    false,
+                );
+                let verified = saved.is_ok()
+                    && state
+                        .db
+                        .get_provider_by_id(&provider.id, app.as_str())
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .is_some_and(|row| {
+                            Self::quick_setup_persisted_provider_matches(&state.db, &provider, row)
+                                .unwrap_or(false)
+                        })
+                    && state
                         .db
                         .get_current_provider(app.as_str())
+                        .is_ok_and(|current| current == current_before);
+                if !verified {
+                    state
+                        .db
+                        .delete_provider(app.as_str(), &provider.id)
+                        .map_err(|_| BindXaiManagedError::RollbackPartialStateUnknown)?;
+                    match current_before.as_deref() {
+                        Some(id) => state.db.set_current_provider(app.as_str(), id),
+                        None => state.db.clear_current_provider(app.as_str()),
+                    }
+                    .map_err(|_| BindXaiManagedError::RollbackPartialStateUnknown)?;
+                    if state
+                        .db
+                        .get_provider_by_id(&provider.id, app.as_str())
                         .map_err(|_| BindXaiManagedError::RollbackPartialStateUnknown)?
-                        != current_before
-                {
-                    return Err(BindXaiManagedError::RollbackPartialStateUnknown);
+                        .is_some()
+                        || state
+                            .db
+                            .get_current_provider(app.as_str())
+                            .map_err(|_| BindXaiManagedError::RollbackPartialStateUnknown)?
+                            != current_before
+                    {
+                        return Err(BindXaiManagedError::RollbackPartialStateUnknown);
+                    }
+                    return Err(BindXaiManagedError::ApplyFailedRolledBack);
                 }
-                return Err(BindXaiManagedError::ApplyFailedRolledBack);
             }
-        }
+            Ok(())
+        })?;
         Ok(result)
     }
 }

@@ -172,8 +172,8 @@ impl<'a> UsageLogger<'a> {
                 input_token_semantics,
                 input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
                 latency_ms, first_token_ms, status_code, error_message, session_id,
-                provider_type, is_streaming, cost_multiplier, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+                provider_type, is_streaming, cost_multiplier, created_at, cache_read_reported, cache_creation_reported, input_reported, output_reported, cost_complete
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)"
         );
         let affected_rows = conn
             .execute(
@@ -204,6 +204,11 @@ impl<'a> UsageLogger<'a> {
                     log.is_streaming as i64,
                     log.cost_multiplier,
                     created_at,
+                    log.usage.cache_read_reported,
+                    log.usage.cache_creation_reported,
+                    log.usage.input_reported,
+                    log.usage.output_reported,
+                    log.cost.is_some(),
                 ],
             )
             .map_err(|e| AppError::Database(format!("记录请求日志失败: {e}")))?;
@@ -444,6 +449,7 @@ mod tests {
                 cache_creation_tokens: 0,
                 model: None,
                 message_id: Some("resp-1".to_string()),
+                ..Default::default()
             },
             cost: None,
             latency_ms: 10,
@@ -455,6 +461,34 @@ mod tests {
             is_streaming: true,
             cost_multiplier: "1".to_string(),
         }
+    }
+
+    #[test]
+    fn absent_usage_and_reported_zero_remain_distinct_in_storage() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let logger = UsageLogger::new(&db);
+        let measured = serde_json::json!({"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0}});
+        let absent = serde_json::json!({"id":"no-usage"});
+        for (id, body, status) in [
+            ("measured", &measured, 200),
+            ("absent", &absent, 200),
+            ("failed", &absent, 500),
+        ] {
+            let mut log = request_log(id, 0);
+            log.status_code = status;
+            log.usage = TokenUsage::from_claude_response(body).unwrap_or_default();
+            logger.log_request(&log)?;
+        }
+        let conn = crate::database::lock_conn!(db.conn);
+        for (id, expected) in [
+            ("measured", (true, true, true, false)),
+            ("absent", (false, false, false, false)),
+            ("failed", (false, false, false, false)),
+        ] {
+            let flags: (bool,bool,bool,bool) = conn.query_row("SELECT input_reported, output_reported, cache_read_reported, cache_creation_reported FROM proxy_request_logs WHERE request_id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+            assert_eq!(flags, expected);
+        }
+        Ok(())
     }
 
     #[test]
@@ -481,6 +515,7 @@ mod tests {
             cache_creation_tokens: 0,
             model: None,
             message_id: None,
+            ..Default::default()
         };
 
         logger.log_with_calculation(
@@ -633,6 +668,7 @@ mod tests {
             cache_creation_tokens: 1,
             model: Some("claude-sonnet-4-5".to_string()),
             message_id: Some("msg_desktop".to_string()),
+            ..Default::default()
         };
         let request_id = usage.dedup_request_id(crate::proxy::usage::parser::dedup_scope_for_app(
             "claude-desktop",

@@ -1,5 +1,6 @@
 //! Catalog → Tooling adapter. Do not copy lifecycle command construction.
 
+use super::types::AgentReasonCode;
 use crate::services::external_agents::AgentCatalogId;
 use crate::services::tooling::{self, ToolVersion};
 
@@ -27,7 +28,7 @@ pub struct CliObservation {
     pub local_version: Option<String>,
     pub latest_version: Option<String>,
     pub unavailable: bool,
-    /// The observation did not run (Windows helper busy or not launched).
+    /// The Windows helper could not confirm the observation.
     /// Readiness stays `unknown`; the CLI is neither unavailable nor absent.
     pub unconfirmed: bool,
     pub update_supported: bool,
@@ -114,13 +115,12 @@ pub async fn run_cli_lifecycle(
     action: super::types::AgentActionId,
     confirmed_manifest: Option<&crate::services::tooling::grok_npm::GrokNpmManifest>,
     confirmed_npm_target: Option<fyagent_user_helper::NpmTargetBinding>,
-) -> Result<(), super::types::AgentReasonCode> {
-    let tool =
-        tooling_id_for(agent_id).ok_or(super::types::AgentReasonCode::ExecutorNotImplemented)?;
+) -> Result<(), AgentReasonCode> {
+    let tool = tooling_id_for(agent_id).ok_or(AgentReasonCode::ExecutorNotImplemented)?;
     let lifecycle = match action {
         super::types::AgentActionId::Install => "install",
         super::types::AgentActionId::Update => "update",
-        _ => return Err(super::types::AgentReasonCode::ExecutorNotImplemented),
+        _ => return Err(AgentReasonCode::ExecutorNotImplemented),
     };
     if agent_id == AgentCatalogId::ClaudeCode {
         return tooling::run_claude_cli_lifecycle_with_manifest(
@@ -129,25 +129,7 @@ pub async fn run_cli_lifecycle(
             confirmed_npm_target,
         )
         .await
-        .map_err(|error| {
-            use super::types::AgentReasonCode;
-            use tooling::ClaudeLifecycleError;
-            match error {
-                ClaudeLifecycleError::UnsupportedAction => AgentReasonCode::ActionNotSupported,
-                ClaudeLifecycleError::OperationConflict => AgentReasonCode::OperationConflict,
-                ClaudeLifecycleError::HostMissing => AgentReasonCode::ToolHostMissing,
-                ClaudeLifecycleError::OwnerUnsupported => AgentReasonCode::ToolOwnerUnsupported,
-                ClaudeLifecycleError::SourceUnverified => AgentReasonCode::SourceNotVerified,
-                ClaudeLifecycleError::TargetChanged => AgentReasonCode::TargetChanged,
-                ClaudeLifecycleError::ExecutionFailed => AgentReasonCode::InstallerExitedNonzero,
-                ClaudeLifecycleError::VerificationFailed => {
-                    AgentReasonCode::InstallationVerificationFailed
-                }
-                ClaudeLifecycleError::HelperUnconfirmed => {
-                    AgentReasonCode::InteractiveUserUnavailable
-                }
-            }
-        });
+        .map_err(AgentReasonCode::from);
     }
     tooling::run_tool_lifecycle_action_with_manifest(
         vec![tool.to_string()],
@@ -178,6 +160,23 @@ pub async fn run_cli_lifecycle(
             super::types::AgentReasonCode::SourceNotVerified
         }
     })
+}
+
+impl From<tooling::ClaudeLifecycleError> for AgentReasonCode {
+    fn from(error: tooling::ClaudeLifecycleError) -> Self {
+        use tooling::ClaudeLifecycleError;
+        match error {
+            ClaudeLifecycleError::UnsupportedAction => Self::ActionNotSupported,
+            ClaudeLifecycleError::OperationConflict => Self::OperationConflict,
+            ClaudeLifecycleError::HostMissing => Self::ToolHostMissing,
+            ClaudeLifecycleError::OwnerUnsupported => Self::ToolOwnerUnsupported,
+            ClaudeLifecycleError::SourceUnverified => Self::SourceNotVerified,
+            ClaudeLifecycleError::TargetChanged => Self::TargetChanged,
+            ClaudeLifecycleError::ExecutionFailed => Self::InstallerExitedNonzero,
+            ClaudeLifecycleError::VerificationFailed => Self::InstallationVerificationFailed,
+            ClaudeLifecycleError::HelperUnconfirmed => Self::HelperObservationUnconfirmed,
+        }
+    }
 }
 
 #[cfg(test)]

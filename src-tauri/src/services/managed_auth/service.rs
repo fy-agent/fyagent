@@ -2694,8 +2694,6 @@ mod tests {
 
     impl TestHome {
         fn set(path: &std::path::Path) -> Self {
-            #[cfg(target_os = "windows")]
-            crate::initialize_windows_user_context().expect("Windows test user context");
             let previous = std::env::var_os("FYAGENT_TEST_HOME");
             let guard = Self(previous);
             std::env::set_var("FYAGENT_TEST_HOME", path);

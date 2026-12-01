@@ -2,6 +2,9 @@
 //!
 //! 提供使用量数据的聚合查询功能
 
+mod dashboard;
+pub use dashboard::{DayBreakdown, SessionUsageDetail, UsageDashboard};
+
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::proxy::usage::calculator::ModelPricing;
@@ -239,6 +242,8 @@ pub struct RequestLogDetail {
     /// Internal storage semantics; omitted from the UI/API payload.
     #[serde(skip)]
     pub input_token_semantics: i64,
+    #[serde(skip)]
+    cost_complete: bool,
     pub input_cost_usd: String,
     pub output_cost_usd: String,
     pub cache_read_cost_usd: String,
@@ -258,15 +263,15 @@ pub struct RequestLogDetail {
     pub pricing_model: Option<String>,
 }
 
-/// 把 26 列的查询结果映射为 `RequestLogDetail`。
+/// 把 27 列的查询结果映射为 `RequestLogDetail`。
 ///
-/// 调用方的 SELECT **必须**按以下顺序返回 26 列：
+/// 调用方的 SELECT **必须**按以下顺序返回 27 列：
 /// `request_id, provider_id, provider_name, app_type, model, request_model,
 ///  cost_multiplier, input_tokens, output_tokens, cache_read_tokens,
 ///  cache_creation_tokens, input_cost_usd, output_cost_usd, cache_read_cost_usd,
 ///  cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
 ///  first_token_ms, duration_ms, status_code, error_message, created_at,
-///  data_source, pricing_model, input_token_semantics`
+///  data_source, pricing_model, input_token_semantics, cost_complete`
 ///
 /// 不需要 provider_name 时（如 backfill）SELECT `NULL AS provider_name` 占位即可。
 fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogDetail> {
@@ -299,6 +304,7 @@ fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         data_source: row.get(23)?,
         pricing_model: row.get(24)?,
         input_token_semantics: row.get::<_, i64>(25)?,
+        cost_complete: row.get(26)?,
     })
 }
 
@@ -980,6 +986,14 @@ impl Database {
         session_id: &str,
     ) -> Result<UsageSummary, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::session_summary_from_conn(&conn, app_type, session_id)
+    }
+
+    fn session_summary_from_conn(
+        conn: &Connection,
+        app_type: &str,
+        session_id: &str,
+    ) -> Result<UsageSummary, AppError> {
         let fresh_input = fresh_input_sql("l");
         let app_type_expr = folded_app_type_sql("l.app_type");
         let data_source = data_source_expr("l");
@@ -1941,6 +1955,7 @@ impl Database {
         params.push(Box::new(page_size as i64));
         params.push(Box::new(offset as i64));
 
+        let priced = crate::services::sql_helpers::usage_priced_sql("l");
         let logs_pname = provider_name_coalesce("l", "p");
         let sql = format!(
             "SELECT l.request_id, l.provider_id, {logs_pname} as provider_name, l.app_type, l.model,
@@ -1949,7 +1964,7 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics
+                    l.input_token_semantics, {priced}
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}
@@ -1985,6 +2000,7 @@ impl Database {
     ) -> Result<Option<RequestLogDetail>, AppError> {
         let conn = lock_conn!(self.conn);
 
+        let priced = crate::services::sql_helpers::usage_priced_sql("l");
         let detail_pname = provider_name_coalesce("l", "p");
         let detail_sql = format!(
             "SELECT l.request_id, l.provider_id, {detail_pname} as provider_name, l.app_type, l.model,
@@ -1993,7 +2009,7 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics
+                    l.input_token_semantics, {priced}
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              WHERE l.request_id = ?"
@@ -2123,13 +2139,13 @@ struct PricingInfo {
 }
 
 impl Database {
-    /// Recalculate stored zero-cost usage rows once pricing becomes available.
+    /// Recalculate incomplete usage costs once pricing becomes available.
     pub(crate) fn backfill_missing_usage_costs(&self) -> Result<u64, AppError> {
         let conn = lock_conn!(self.conn);
         Self::backfill_missing_usage_costs_on_conn(&conn, None)
     }
 
-    /// 仅回填指定 model_id 相关的零成本行；用于单条定价更新后的精准回填。
+    /// 仅回填指定 model_id 相关的未完整计价行；用于单条定价更新后的精准回填。
     pub(crate) fn backfill_missing_usage_costs_for_model(
         &self,
         model_id: &str,
@@ -2142,21 +2158,23 @@ impl Database {
         conn: &Connection,
         only_model_id: Option<&str>,
     ) -> Result<u64, AppError> {
-        const BASE_SQL: &str =
+        let priced = crate::services::sql_helpers::usage_priced_sql("l");
+        let sql = format!(
             "SELECT request_id, provider_id, NULL AS provider_name, app_type, model, request_model,
                         cost_multiplier,
                         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                         input_cost_usd, output_cost_usd, cache_read_cost_usd,
                         cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
                         first_token_ms, duration_ms, status_code, error_message, created_at,
-                        data_source, pricing_model, input_token_semantics
-             FROM proxy_request_logs
-             WHERE CAST(total_cost_usd AS REAL) <= 0
+                        data_source, pricing_model, input_token_semantics, 0
+             FROM proxy_request_logs l
+             WHERE NOT {priced}
                AND (input_tokens > 0 OR output_tokens > 0
-                    OR cache_read_tokens > 0 OR cache_creation_tokens > 0)";
+                    OR cache_read_tokens > 0 OR cache_creation_tokens > 0)"
+        );
 
         let mut logs = {
-            let mut stmt = conn.prepare(BASE_SQL)?;
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], row_to_request_log_detail)?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
@@ -2201,15 +2219,12 @@ impl Database {
         log: &mut RequestLogDetail,
         pricing_cache: &mut HashMap<String, PricingInfo>,
     ) -> Result<bool, AppError> {
-        let existing_cost = rust_decimal::Decimal::from_str(&log.total_cost_usd)
-            .unwrap_or(rust_decimal::Decimal::ZERO);
-        let has_cost = existing_cost > rust_decimal::Decimal::ZERO;
         let has_usage = log.input_tokens > 0
             || log.output_tokens > 0
             || log.cache_read_tokens > 0
             || log.cache_creation_tokens > 0;
 
-        if has_cost || !has_usage {
+        if log.cost_complete || !has_usage {
             return Ok(false);
         }
 
@@ -2272,7 +2287,8 @@ impl Database {
                  output_cost_usd = ?2,
                  cache_read_cost_usd = ?3,
                  cache_creation_cost_usd = ?4,
-                 total_cost_usd = ?5
+                 total_cost_usd = ?5,
+                 cost_complete = 1
              WHERE request_id = ?6",
             params![
                 log.input_cost_usd,
@@ -2285,6 +2301,7 @@ impl Database {
         )
         .map_err(|e| AppError::Database(format!("更新请求成本失败: {e}")))?;
 
+        log.cost_complete = true;
         Ok(true)
     }
 
@@ -2812,6 +2829,7 @@ mod tests {
             model: "detail-model".into(),
             request_model: Some("detail-request-model".into()),
             cost_multiplier: "1.5".into(),
+            cost_complete: true,
             input_tokens: 101,
             output_tokens: 202,
             cache_read_tokens: 303,
@@ -3050,7 +3068,9 @@ mod tests {
                 })
                 .expect("target snapshot");
             for (name, value) in target {
-                if let Some(index) = cost_columns
+                if name == "cost_complete" {
+                    *value = rusqlite::types::Value::Integer(1);
+                } else if let Some(index) = cost_columns
                     .iter()
                     .position(|column| *column == name.as_str())
                 {

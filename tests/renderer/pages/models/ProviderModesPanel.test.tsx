@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProviderModesPanel } from "@/pages/models/ProviderModesPanel";
 import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import type { RuntimeEnvironment } from "@/shared/platform/types";
 import type {
   AppMode,
   AppModeView,
@@ -12,6 +13,15 @@ import type {
 } from "@/domain/configuration/types/proxy";
 import type { Provider } from "@/domain/configuration/types";
 import { TooltipProvider } from "@/shared/ui/primitives";
+
+const runtimeMock = vi.hoisted(() => ({
+  current: { isNative: true, platform: "windows" } as RuntimeEnvironment,
+}));
+
+vi.mock("@/shared/platform/runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/shared/platform/runtime")>()),
+  detectRuntime: () => runtimeMock.current,
+}));
 
 vi.mock("@/domain/configuration/presets/presetModelMetadata", () => ({
   codexPresetModelSources: () => [
@@ -149,6 +159,30 @@ function setup(
 }
 
 describe("upstream provider modes", () => {
+  beforeEach(() => {
+    runtimeMock.current = { isNative: true, platform: "windows" };
+  });
+
+  it("shows platform-appropriate Codex desktop quit guidance on Windows and macOS", async () => {
+    const user = userEvent.setup();
+    setup("codex", undefined, true);
+    await screen.findByText("A");
+    await user.click(screen.getByRole("tab", { name: "聚合" }));
+    const winNotice = await screen.findByText(/Codex 仍在使用旧模型列表/);
+    expect(winNotice).toHaveTextContent("从系统托盘退出");
+    expect(winNotice.textContent).not.toContain("⌘");
+  });
+
+  it("shows ⌘Q quit guidance on macOS for stale Codex clients", async () => {
+    runtimeMock.current = { isNative: true, platform: "macos" };
+    const user = userEvent.setup();
+    setup("codex", undefined, true);
+    await screen.findByText("A");
+    await user.click(screen.getByRole("tab", { name: "聚合" }));
+    const macNotice = await screen.findByText(/Codex 仍在使用旧模型列表/);
+    expect(macNotice).toHaveTextContent("按 ⌘Q 退出");
+  });
+
   it("shows Stack read failure instead of an empty count and recovers on retry", async () => {
     const user = userEvent.setup();
     let unavailable = true;

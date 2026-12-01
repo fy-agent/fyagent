@@ -417,6 +417,7 @@ pub struct HotSwitchOutcome {
     pub logical_target_changed: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ManagedTakeoverRuntimeSnapshot {
     global: GlobalProxyConfig,
     app: AppProxyConfig,
@@ -783,6 +784,38 @@ impl ProxyService {
         }
     }
 
+    pub(crate) async fn managed_binding_is_current(
+        &self,
+        app: &AppType,
+        provider: &Provider,
+    ) -> Result<bool, String> {
+        let db_current = self
+            .db
+            .get_current_provider(app.as_str())
+            .map_err(|e| e.to_string())?;
+        if db_current.as_deref() != Some(provider.id.as_str())
+            || crate::settings::get_current_provider(app).as_deref() != Some(provider.id.as_str())
+            || self.db.get_proxy_flags_sync(app.as_str()) != (true, false)
+            || !self.is_running().await
+        {
+            return Ok(false);
+        }
+        let Some(backup) = self
+            .db
+            .get_live_backup_sync(app.as_str())
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        if *app == AppType::OpenCode {
+            self.validate_opencode_managed_projection(provider)?;
+            let (url, _) = self.build_proxy_urls().await?;
+            return self.opencode_matches_provider(provider, &url);
+        }
+        self.validate_existing_managed_backup(app, &backup.original_config)?;
+        self.live_takeover_matches_current_proxy(app).await
+    }
+
     pub(crate) async fn snapshot_managed_takeover_runtime(
         &self,
         app: &AppType,
@@ -931,6 +964,22 @@ impl ProxyService {
         #[cfg(test)]
         self.observe_managed_activation(app, "projected")?;
         Ok(())
+    }
+
+    /// Undo compensation may need to re-open the listener that this undo
+    /// just stopped. Its captured global config contains the resolved port.
+    pub(crate) async fn restore_provider_snapshot_runtime(
+        &self,
+        snapshot: &ManagedTakeoverRuntimeSnapshot,
+    ) -> Result<(), String> {
+        if snapshot.was_running && !self.is_running().await {
+            self.db
+                .update_global_proxy_config(snapshot.global.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            self.start().await?;
+        }
+        self.restore_managed_takeover_runtime(snapshot).await
     }
 
     pub(crate) async fn restore_managed_takeover_runtime(

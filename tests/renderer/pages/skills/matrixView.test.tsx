@@ -1,0 +1,355 @@
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { SkillsPage } from "@/pages/skills/Page";
+import {
+  getUndoToastsSnapshot,
+  resetUndoToastStore,
+} from "@/shared/features/change-snapshots-ui/undoToastStore";
+import {
+  AGENT_INSTALL_READINESS_CONTRACT_VERSION,
+  type AgentInstallReadiness,
+  type AgentInstallState,
+} from "@/shared/features/agent-install-readiness";
+import { FeatureProvider } from "@/shared/features/provider";
+import {
+  createAssignments,
+  type AgentCatalogId,
+  type InstalledSkill,
+} from "@/shared/features/types";
+import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+
+afterEach(() => {
+  cleanup();
+  resetUndoToastStore();
+});
+
+function readinessFixture(
+  agentId: AgentCatalogId,
+  installState: AgentInstallState,
+): AgentInstallReadiness {
+  return {
+    contractVersion: AGENT_INSTALL_READINESS_CONTRACT_VERSION,
+    agentId,
+    reviewedAt: "2026-08-29",
+    installState,
+    configurationEligibility:
+      installState === "installed"
+        ? { state: "eligible", evidence: "installation_detected" }
+        : { state: "not_detected", evidence: "none" },
+    inventoryState: installState === "installed" ? "single" : "not_observed",
+    requiresTargetSelection: false,
+    updateState: "unknown",
+    releaseId: null,
+    localVersion: installState === "installed" ? "1.0.0" : null,
+    remoteVersion: null,
+    authOwnership: "agent_owned",
+    authState: "unknown",
+    sourceKind: "managed_desktop",
+    allowedActions: [],
+    reasonCodes: [],
+  };
+}
+
+function skillFixture(
+  id: string,
+  name: string,
+  apps: Parameters<typeof createAssignments>[0],
+  readOnlyTargets: string[] = [],
+  contentHash = `hash-${id}`,
+): InstalledSkill {
+  return {
+    id,
+    name,
+    directory: id,
+    repoOwner: "acme",
+    repoName: "skills",
+    contentHash,
+    apps: createAssignments(apps),
+    installedAt: 1,
+    updatedAt: 1,
+    readOnly: false,
+    readOnlyTargets,
+  };
+}
+
+describe("SkillsPage assignment matrix view", () => {
+  it("switches to matrix view, requires preview before commit, retains failed draft across detail switch, and reports itemized failures", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    let skills: InstalledSkill[] = [
+      skillFixture(
+        "skill-review",
+        "代码审查",
+        ["codex", "opencode"],
+        ["opencode"],
+      ),
+      skillFixture("skill-weekly", "周报助手", ["claude"]),
+    ];
+
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      readinessFixture(
+        agentId,
+        agentId === "codex" || agentId === "claude-code"
+          ? "installed"
+          : "not_installed",
+      ),
+    );
+    const SNAPSHOT_ID = "11111111-1111-4111-8111-111111111111";
+    ports.skills.getInstalled = vi.fn(async () =>
+      skills.map((item) => ({ ...item, apps: { ...item.apps } })),
+    );
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async (args) => {
+      for (const op of args.operations ?? []) {
+        if (op.id === "skill-weekly" && op.target === "codex") {
+          continue;
+        }
+        skills = skills.map((item) =>
+          item.id === op.id
+            ? { ...item, apps: { ...item.apps, [op.target]: op.enabled } }
+            : item,
+        );
+      }
+      return { snapshotId: SNAPSHOT_ID };
+    });
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+
+    // Default remains the three-pane detail view.
+    await screen.findByRole("heading", { name: "代码审查" });
+    expect(
+      screen.queryByTestId("resource-assignment-matrix"),
+    ).not.toBeInTheDocument();
+    expect(ports.agentInstallReadiness.get).not.toHaveBeenCalled();
+
+    const switcher = screen.getByRole("group", {
+      name: "Skills 已安装视图切换",
+    });
+    await user.click(
+      within(switcher).getByRole("button", { name: "分配矩阵" }),
+    );
+
+    const matrix = await screen.findByTestId("resource-assignment-matrix");
+    expect(within(matrix).getByText("只读")).toBeVisible();
+    expect(
+      await within(matrix).findByRole("button", { name: "仅看已安装软件" }),
+    ).toBeVisible();
+
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "代码审查 · Claude Code" }),
+    );
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "周报助手 · Codex" }),
+    );
+
+    expect(within(matrix).getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 2 项",
+    );
+
+    // Step 1: open itemized preview without mutating yet.
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (2)" }),
+    );
+    expect(ports.changeSnapshots.batchToggleSkillApp).not.toHaveBeenCalled();
+    const preview = within(matrix).getByTestId("matrix-draft-preview");
+    expect(preview).toHaveTextContent("代码审查");
+    expect(preview).toHaveTextContent("Claude Code");
+    expect(preview).toHaveTextContent("周报助手");
+    expect(preview).toHaveTextContent("Codex");
+
+    // Step 2: confirm write — submits ONE atomic snapshot batch and emits Undo Toast.
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (2)" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        within(matrix).getByText(
+          "已应用 1 项，1 项未完成，已保留在草稿中可重试。",
+        ),
+      ).toBeVisible(),
+    );
+    expect(
+      within(matrix).getByRole("list", { name: "变更执行明细" }),
+    ).toHaveTextContent("周报助手 · Codex");
+    expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledTimes(1);
+    expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledWith({
+      operations: [
+        { id: "skill-review", target: "claude", enabled: true },
+        { id: "skill-weekly", target: "codex", enabled: true },
+      ],
+    });
+    expect(getUndoToastsSnapshot()[0]?.snapshotId).toBe(SNAPSHOT_ID);
+    // Only the failed cell remains in the draft bar.
+    expect(within(matrix).getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 1 项",
+    );
+
+    // Clicking a row name jumps straight to its detail view WITHOUT losing matrix draft.
+    await user.click(within(matrix).getByRole("button", { name: "周报助手" }));
+    expect(
+      screen.queryByTestId("resource-assignment-matrix"),
+    ).not.toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "周报助手" }),
+    ).toBeVisible();
+    expect(screen.getByText(/分配矩阵中保留了 1 项未提交草稿/)).toBeVisible();
+
+    // Switching back to matrix restores the retained retry draft.
+    await user.click(
+      within(switcher).getByRole("button", { name: "分配矩阵" }),
+    );
+    const matrixAgain = await screen.findByTestId("resource-assignment-matrix");
+    expect(
+      within(matrixAgain).getByTestId("matrix-draft-bar"),
+    ).toHaveTextContent("待变更 1 项");
+  });
+
+  it("blocks applying to a Skill whose identity drifted on backend and reports read-only skips honestly", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    let skills: InstalledSkill[] = [
+      skillFixture("skill-review", "代码审查", ["codex"]),
+      skillFixture("skill-ro", "只读转换", ["codex"]),
+    ];
+
+    ports.skills.getInstalled = vi.fn(async () =>
+      skills.map((item) => ({
+        ...item,
+        apps: { ...item.apps },
+        readOnlyTargets: [...(item.readOnlyTargets ?? [])],
+      })),
+    );
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async () => ({
+      snapshotId: null,
+    }));
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "代码审查" });
+    await user.click(
+      within(
+        screen.getByRole("group", { name: "Skills 已安装视图切换" }),
+      ).getByRole("button", { name: "分配矩阵" }),
+    );
+
+    const matrix = await screen.findByTestId("resource-assignment-matrix");
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "代码审查 · Claude Code" }),
+    );
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "只读转换 · Claude Code" }),
+    );
+
+    // Mutate backend state before confirming: skill-review changes contentHash, skill-ro becomes read-only.
+    skills = [
+      skillFixture("skill-review", "代码审查", ["codex"], [], "hash-replaced"),
+      skillFixture("skill-ro", "只读转换", ["codex"], ["claude"]),
+    ];
+
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (2)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (2)" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        within(matrix).getByText(
+          /已应用 0 项，1 项未完成，1 项因目标只读已跳过/,
+        ),
+      ).toBeVisible(),
+    );
+    expect(ports.changeSnapshots.batchToggleSkillApp).not.toHaveBeenCalled();
+    const detailList = within(matrix).getByRole("list", {
+      name: "变更执行明细",
+    });
+    expect(detailList).toHaveTextContent("代码审查 · Claude Code");
+    expect(detailList).toHaveTextContent("资源内容已变化");
+    expect(detailList).toHaveTextContent("只读转换 · Claude Code");
+    expect(detailList).toHaveTextContent("只读链接资源，已跳过");
+  });
+
+  it("counts write as applied when second readback confirms state after transient first readback failure", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    let skills: InstalledSkill[] = [
+      skillFixture("skill-review", "代码审查", ["codex"]),
+    ];
+    let shouldFailFirstPostWriteRead = false;
+
+    ports.skills.getInstalled = vi.fn(async () => {
+      if (shouldFailFirstPostWriteRead) {
+        shouldFailFirstPostWriteRead = false;
+        throw new Error("transient readback error");
+      }
+      return skills.map((item) => ({ ...item, apps: { ...item.apps } }));
+    });
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async (args) => {
+      for (const op of args.operations ?? []) {
+        skills = skills.map((item) =>
+          item.id === op.id
+            ? { ...item, apps: { ...item.apps, [op.target]: op.enabled } }
+            : item,
+        );
+      }
+      shouldFailFirstPostWriteRead = true;
+      return { snapshotId: "22222222-2222-4222-8222-222222222222" };
+    });
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "代码审查" });
+    await user.click(
+      within(
+        screen.getByRole("group", { name: "Skills 已安装视图切换" }),
+      ).getByRole("button", { name: "分配矩阵" }),
+    );
+
+    const matrix = await screen.findByTestId("resource-assignment-matrix");
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "代码审查 · Claude Code" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (1)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (1)" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        within(matrix).getByText("已完成 1 项 Skills 分配变更。"),
+      ).toBeVisible(),
+    );
+    expect(
+      within(matrix).queryByText(/已保留在草稿中可重试/),
+    ).not.toBeInTheDocument();
+    expect(
+      within(matrix).queryByTestId("matrix-draft-bar"),
+    ).not.toBeInTheDocument();
+  });
+});

@@ -121,8 +121,8 @@ export function McpDiscovery({
     if (existing && !replaceExisting) {
       throw new Error("该 MCP 已存在");
     }
-    const target = apps[0];
-    if (!target) {
+    const primaryTarget = apps[0];
+    if (!primaryTarget) {
       throw new Error("请选择至少一个 Agent");
     }
     if (apps.includes("workbuddy"))
@@ -131,7 +131,7 @@ export function McpDiscovery({
         event.currentTarget,
         catalogReturnRef.current,
       );
-    void installBuilt(item.build(values, apps, platform), target);
+    void installBuilt(item.build(values, apps, platform), primaryTarget);
   };
 
   const startInstall = (item: McpCatalogItem, replaceExisting: boolean) => {
@@ -169,7 +169,7 @@ export function McpDiscovery({
       {items.length === 0 ? (
         <EmptyState
           title="没有匹配的精选 MCP"
-          description="试试其他关键词或分类。凭据不会参与搜索。"
+          description="试试其他关键词或分类。"
         />
       ) : (
         <div className="fy-feature-grid" aria-label="精选 MCP">
@@ -296,7 +296,7 @@ export function McpDiscovery({
         originRef={originRef}
         open={confirmItem !== null}
         title={`重新配置 ${confirmItem?.name ?? "MCP"}`}
-        description="将用精选配方替换现有配置。下一步可选择安装目标，并在写入前查看受影响的配置文件。"
+        description="将用精选配方替换现有配置，可在下一步调整目标软件。"
         pending={busy}
         onCancel={() => setConfirmItem(null)}
         onConfirm={(event) => {

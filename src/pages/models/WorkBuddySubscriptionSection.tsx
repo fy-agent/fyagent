@@ -3,6 +3,8 @@ import type {
   ChangeJobSnapshot,
   ChangePlan,
 } from "../../shared/features/change-plans";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import type {
   ModelWriteTarget,
   WorkBuddySubscriptionPlanRequest,
@@ -215,6 +217,13 @@ export function WorkBuddySubscriptionSection(props: Props) {
         jobId: job.jobId,
         revision: job.revision,
       });
+      if (isChangeSnapshotId(job.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: job.snapshotId,
+          summary: "保存 WorkBuddy 订阅模型配置",
+          apps: ["workbuddy"],
+        });
+      }
       setNotice({
         tone: "info",
         title: "WorkBuddy 订阅配置已保存",

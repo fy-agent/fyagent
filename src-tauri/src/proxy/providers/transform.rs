@@ -762,8 +762,7 @@ pub fn openai_to_anthropic(body: Value) -> Result<Value, ProxyError> {
             usage
                 .pointer("/prompt_tokens_details/cached_tokens")
                 .and_then(|v| v.as_u64())
-        })
-        .unwrap_or(0);
+        });
     let cache_creation = usage
         .get("cache_creation_input_tokens")
         .and_then(|v| v.as_u64())
@@ -772,14 +771,13 @@ pub fn openai_to_anthropic(body: Value) -> Result<Value, ProxyError> {
                 .pointer("/prompt_tokens_details/cache_write_tokens")
                 .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
                 .and_then(|v| v.as_u64())
-        })
-        .unwrap_or(0);
+        });
     let input_tokens = usage
         .get("prompt_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0)
-        .saturating_sub(cached)
-        .saturating_sub(cache_creation) as u32;
+        .saturating_sub(cached.unwrap_or(0))
+        .saturating_sub(cache_creation.unwrap_or(0)) as u32;
     let output_tokens = usage
         .get("completion_tokens")
         .and_then(|v| v.as_u64())
@@ -790,10 +788,10 @@ pub fn openai_to_anthropic(body: Value) -> Result<Value, ProxyError> {
         "output_tokens": output_tokens
     });
 
-    if cached > 0 {
+    if let Some(cached) = cached {
         usage_json["cache_read_input_tokens"] = json!(cached);
     }
-    if cache_creation > 0 {
+    if let Some(cache_creation) = cache_creation {
         usage_json["cache_creation_input_tokens"] = json!(cache_creation);
     }
 

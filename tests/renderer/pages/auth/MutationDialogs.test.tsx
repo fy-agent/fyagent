@@ -93,5 +93,8 @@ describe("ConnectionActionDialog", () => {
     await user.click(freshConfirm);
     expect(onConfirm).toHaveBeenCalledTimes(2);
     expect(onConfirm).toHaveBeenLastCalledWith(OPENAI_ACCOUNT_ID, previewId);
+    expect(document.body.textContent).not.toMatch(
+      /model_provider|\[model_providers/i,
+    );
   });
 });

@@ -97,6 +97,20 @@
   line-height: 1.45;
 }
 
+.fy-auth-phase-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.fy-auth-phase-row > .fy-auth-phase {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
 .fy-auth-phase strong,
 .fy-auth-result-line strong {
   margin-right: 6px;
@@ -155,6 +169,8 @@
 }
 
 .fy-auth-master-detail {
+  --fy-catalog-rail-width: clamp(256px, 28vw, 316px);
+
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
@@ -208,7 +224,7 @@
 .fy-auth-list-item {
   position: relative;
   display: grid;
-  grid-template-columns: 38px minmax(0, 1fr) auto;
+  grid-template-columns: 38px minmax(0, 1fr);
   align-items: center;
   gap: 10px;
   width: 100%;
@@ -221,6 +237,10 @@
   text-align: left;
   background: transparent;
   cursor: pointer;
+}
+
+.fy-auth-list-item:has(.fy-auth-list-item-trailing) {
+  grid-template-columns: 38px minmax(0, 1fr) auto;
 }
 
 .fy-auth-list-item:hover,
@@ -506,6 +526,14 @@
 .fy-auth-login-use label:hover,
 .fy-auth-account-choice label:hover {
   background: var(--fy-selected-bg);
+}
+
+.fy-auth-auto-apply-checkbox {
+  border-top: 1px solid var(--fy-border);
+  margin-top: 2px;
+  padding-top: 10px;
+  color: var(--fy-text);
+  font-size: 12px;
 }
 
 .fy-auth-account-choice label > span:last-child {

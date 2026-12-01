@@ -1,6 +1,7 @@
 .fy-database-recovery {
   display: grid;
   gap: 16px;
+  min-width: 0;
   color: var(--fy-text);
   font-size: var(--fy-font-body);
   line-height: 1.6;
@@ -34,20 +35,23 @@
   gap: 4px;
   min-width: 0;
 }
-.fy-database-recovery-option small,
-.fy-database-recovery-types dd {
+.fy-database-recovery-option small {
   color: var(--fy-text-secondary);
+  font-variant-numeric: tabular-nums;
 }
-.fy-database-recovery-types dl {
+.fy-database-recovery-types summary {
+  cursor: pointer;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-control);
+}
+.fy-database-recovery-notes {
+  margin: 8px 0 0;
+  padding-left: 18px;
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 8px 12px;
+  gap: 6px;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-control);
 }
-.fy-database-recovery-types dd {
-  margin: 0;
-}
-@media (max-width: 480px) {
-  .fy-database-recovery-types dl {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.fy-database-recovery-notes strong {
+  color: var(--fy-text);
 }

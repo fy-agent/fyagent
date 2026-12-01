@@ -720,3 +720,33 @@ fn multiline_scalar_in_yaml_falls_back_cleanly_without_corrupting_key() {
         Some("FYAGENT_OMP_EXAMPLE_KEY")
     );
 }
+
+#[test]
+#[serial]
+fn snapshot_from_omp_save_groups_both_files_and_preserves_external_edits() {
+    let _env = test_support::TestOmpEnv::new();
+    let files = paths();
+    let original = b"# user preferences\n";
+    fs::create_dir_all(&files.agent_dir).unwrap();
+    fs::write(&files.config_path, original).unwrap();
+    let config = read_omp_config().unwrap();
+    let saved = preview_and_apply(plan_from_read(
+        &config,
+        example_provider_patch(),
+        Some("fyagent-example/model-from-provider".into()),
+    ));
+    let id = saved
+        .snapshot_id
+        .expect("snapshot of the two-file publication");
+    let state =
+        crate::store::AppState::new(std::sync::Arc::new(crate::Database::memory().unwrap()));
+    let domain = crate::services::snapshot_domains::ManagedSnapshotDomain(&state);
+    fs::write(&files.config_path, b"# manual change").unwrap();
+    let blocked = crate::services::change_snapshot::undo(&id, false, None, &domain).unwrap();
+    assert_eq!(blocked.status, "conflict");
+    assert!(files.models_path.exists());
+    assert_eq!(blocked.snapshot.affected_paths.len(), 2);
+    crate::services::change_snapshot::undo(&id, true, None, &domain).unwrap();
+    assert!(!files.models_path.exists());
+    assert_eq!(fs::read(&files.config_path).unwrap(), original);
+}

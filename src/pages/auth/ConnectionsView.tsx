@@ -62,6 +62,21 @@ function ConnectionCard({
     : null;
   const status = connectionPresentation(connection);
   const phase = connectionPhaseCopy(connection);
+  const inlineOfficialAction: ManagedAuthConnectionAction | null =
+    connection.consumer === "codex" &&
+    (connection.requestMode === "third_party_api" ||
+      connection.requestMode === "provider_connections")
+      ? connection.allowedActions.includes("switch_to_official")
+        ? "switch_to_official"
+        : connection.allowedActions.includes("connect_account")
+          ? "connect_account"
+          : null
+      : null;
+  const bottomActions = inlineOfficialAction
+    ? connection.allowedActions.filter(
+        (action) => action !== inlineOfficialAction,
+      )
+    : connection.allowedActions;
   return (
     <article className="fy-auth-consumer-connection">
       <div className="fy-auth-connection-card-heading">
@@ -80,10 +95,21 @@ function ConnectionCard({
         </div>
         <StatusBadge {...status} />
       </div>
-      <p className="fy-auth-phase">
-        <strong>{phase.title}</strong>
-        {phase.next}
-      </p>
+      <div className="fy-auth-phase-row">
+        <p className="fy-auth-phase">
+          <strong>{phase.title}</strong>
+          {phase.next}
+        </p>
+        {inlineOfficialAction ? (
+          <Button
+            dialogOriginRef={originRef}
+            disabled={mutationBusy}
+            onClick={() => onAction(connection, inlineOfficialAction)}
+          >
+            切回官方
+          </Button>
+        ) : null}
+      </div>
 
       <dl className="fy-feature-definition fy-auth-definition">
         <DefinitionRow label="受管账号绑定">
@@ -119,10 +145,10 @@ function ConnectionCard({
 
       <ReasonList reasons={connection.reasonCodes} />
 
-      {connection.allowedActions.length > 0 ||
+      {bottomActions.length > 0 ||
       (connection.requestMode === "unknown" && onRefreshOverview) ? (
         <div className="fy-feature-actions">
-          {connection.allowedActions.map((action) => (
+          {bottomActions.map((action) => (
             <Button
               key={action}
               dialogOriginRef={originRef}
@@ -184,10 +210,7 @@ export function ConnectionsView({
       )
     : [];
   return (
-    <CatalogMasterDetail
-      className="fy-auth-master-detail"
-      defaultRailWidth={316}
-    >
+    <CatalogMasterDetail className="fy-auth-master-detail">
       <CatalogRail
         ariaLabel="软件连接列表"
         title="软件连接"
@@ -210,10 +233,7 @@ export function ConnectionsView({
                     {managedAuthConsumerLabel(consumer).slice(0, 1)}
                   </span>
                 }
-                summary={
-                  status.summary !== status.label ? status.summary : undefined
-                }
-                trailing={<StatusBadge {...status} />}
+                summary={status.summary}
                 onSelect={() => onSelectConsumer(consumer)}
                 testId={`managed-auth-consumer-${consumer}`}
               />
@@ -238,7 +258,7 @@ export function ConnectionsView({
               <div>
                 <h2>{managedAuthConsumerLabel(selectedConsumer)}</h2>
               </div>
-              {selectedConnections.length !== 1 ? (
+              {selectedConnections.length > 1 ? (
                 <StatusBadge {...summarizeConnections(selectedConnections)} />
               ) : null}
             </header>

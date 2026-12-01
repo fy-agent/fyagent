@@ -138,14 +138,10 @@ async function installSessionMigrationFixture(page: Page): Promise<void> {
             ];
           case "list_restore_attempts":
             return [structuredClone(attempt)];
-          case "record_user_attestation":
+          case "verify_native_readback":
             return {
               ...structuredClone(attempt),
-              userAttestation: {
-                attestedAt: Date.now(),
-                claimedStage: payload.claimedStage,
-                note: payload.note,
-              },
+              stage: "nativeReadbackVerified",
             };
           case "pick_directory":
             return "/tmp/new-target-workspace";
@@ -211,7 +207,7 @@ test("keeps same-body sources distinct and preserves consecutive unfinished user
   ).toHaveCount(0);
 });
 
-test("keeps disabled capability blocked without exposing retired self-attestation UI", async ({
+test("keeps disabled capability gated, collapses diagnostics by default, and omits manual attestation form", async ({
   page,
 }) => {
   await installSessionMigrationFixture(page);
@@ -219,16 +215,26 @@ test("keeps disabled capability blocked without exposing retired self-attestatio
 
   await page.getByText("相同正文 · 来源 A", { exact: true }).click();
   await expect(
-    page.getByText("当前版本的恢复能力暂不支持", { exact: true }),
+    page.getByText("当前版本的恢复能力尚未验证", { exact: true }),
   ).toBeVisible();
   const restore = page.getByRole("button", {
     name: "打开目标会话",
     exact: true,
   });
   await expect(restore).toBeDisabled();
+
   await expect(
     page.getByRole("button", { name: "标记：我已手动续聊" }),
   ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "系统读回核验" }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "返回列表" })).toHaveCount(0);
+
+  const diagnostics = page.locator("details.fy-advanced-diagnostics");
+  await expect(diagnostics).toBeVisible();
+  await expect(diagnostics).not.toHaveAttribute("open", "");
+  await expect(restore).toBeDisabled();
 });
 
 test("keeps the complete legacy memory editor reachable as an auxiliary entry", async ({

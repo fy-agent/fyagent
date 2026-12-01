@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react";
 
 import { classNames } from "../../shared/design-system/classNames";
+import { UndoToastRegion } from "../../shared/features/change-snapshots-ui/UndoToastRegion";
 import { shouldShowMacOverlayDragStrip } from "../../shared/platform";
 import { PrimaryBlockerProvider } from "../../shared/ui/PrimaryBlocker";
 import { TooltipProvider } from "../../shared/ui/primitives";
@@ -32,6 +33,7 @@ export function AppShell() {
             <ContentViewport />
           </div>
         </PrimaryBlockerProvider>
+        <UndoToastRegion />
       </div>
     </TooltipProvider>
   );

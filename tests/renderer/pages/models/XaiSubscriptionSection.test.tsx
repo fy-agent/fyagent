@@ -514,17 +514,22 @@ describe("Managed subscription selection and application", () => {
       expect(
         await screen.findByText(/ChatGPT 官方账号不能自动获取模型列表/),
       ).toBeVisible();
-      const appDisplayLabel =
+      expect(
+        screen.getByText(
+          "本机订阅转发：使用期间请保持 FyAgent 在后台运行（客户端显示 API/custom 属正常）。",
+        ),
+      ).toBeVisible();
+      const targetName =
         app === "codex"
           ? "Codex"
           : app === "claude"
             ? "Claude Code"
             : "Grok Build";
       expect(
-        screen.getByText(new RegExp(`非 ${appDisplayLabel} 原生登录`)),
-      ).toBeVisible();
+        screen.getByText(new RegExp(`不同于 ${targetName} 原生直连`)),
+      ).toBeInTheDocument();
       if (app !== "codex") {
-        expect(screen.queryByText(/不是 Codex 原生官方登录/)).toBeNull();
+        expect(screen.queryByText(/Codex/)).not.toBeInTheDocument();
       }
       const modelOptions = screen.getByRole("button", { name: "查看模型选项" });
       expect(modelOptions).toBeEnabled();
@@ -587,4 +592,20 @@ describe("Managed subscription selection and application", () => {
       screen.queryByText("已将账号订阅应用到 Grok Build"),
     ).not.toBeInTheDocument();
   });
+
+  it.each([
+    ["claude", "Claude Code"],
+    ["grokbuild", "Grok Build"],
+  ] as const)(
+    "guides %s users to restore via in-page proxy recovery instead of nonexistent native auth writes",
+    async (app, label) => {
+      const ports = configuredPorts();
+      renderSection(ports, app);
+      const summary = await screen.findByText("关于本机转发与切回官方");
+      const details = summary.closest("details")!;
+      expect(details).toHaveTextContent(label);
+      expect(details).toHaveTextContent("退出本机转发并恢复原配置");
+      expect(details).not.toHaveTextContent("请到账号与认证连接");
+    },
+  );
 });

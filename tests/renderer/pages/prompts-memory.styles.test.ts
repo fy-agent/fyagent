@@ -14,18 +14,22 @@ describe("Prompt and Memory editor reading geometry", () => {
       expect(css).toMatch(/min-height:\s*0;/);
     }
     expect(promptCss).toMatch(
-      /\.fy-prompts-editor-content-field\s*\{[^}]*flex:\s*1 0 160px;[^}]*min-height:\s*160px;/,
+      /\.fy-prompts-app-switcher\s*\{[^}]*overflow-x:\s*auto;/,
     );
-    // Prompt metadata/actions keep their space; the pane scrolls at short heights.
     expect(promptCss).toMatch(
-      /\.fy-prompts-editor-form\s*\{[^}]*flex:\s*1 0 auto;[^}]*min-height:\s*0;/,
+      /\.fy-prompts-detail-desc\s*\{[^}]*max-height:\s*84px;[^}]*overflow:\s*auto;/,
+    );
+    expect(promptCss).toMatch(
+      /\.fy-prompts-detail-body\s*\{[^}]*flex:\s*1 0 160px;[^}]*min-height:\s*160px;/,
     );
     expect(promptCss).toMatch(
       /\.fy-prompts-editor-pane\s*\{[^}]*min-height:\s*0;[^}]*height:\s*100%;[^}]*overflow:\s*auto;/,
     );
-    // Editable/read-only bodies still expand and own long-content scrolling.
     expect(promptCss).toMatch(
       /\.fy-prompts-editor-content,\s*\.fy-prompts-live-content\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*overflow:\s*auto;[^}]*overscroll-behavior:\s*contain;/,
+    );
+    expect(promptCss).toMatch(
+      /\.fy-prompts-dialog-content\s*\{[^}]*overflow:\s*auto;[^}]*overscroll-behavior:\s*contain;/,
     );
     expect(memoryCss).toMatch(
       /\.fy-memory-editor-field\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;/,

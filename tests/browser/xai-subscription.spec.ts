@@ -18,7 +18,6 @@ test("OpenCode applies an existing ChatGPT subscription through its own revision
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=opencode");
   const section = page.getByRole("region", { name: "账号订阅设置" });
-  await section.getByRole("button", { name: "展开设置" }).click();
   await section
     .getByRole("radio", { name: "ChatGPT · Browser Fixture" })
     .check();
@@ -98,7 +97,6 @@ test("saved Grok subscription can be selected for Claude and continued through t
   let section = page
     .getByRole("region", { name: "Claude Code 模型配置", exact: true })
     .getByRole("region", { name: "账号订阅设置" });
-  await section.getByRole("button", { name: "展开设置" }).click();
   await expect(
     section.getByRole("button", { name: "应用到 Claude Code" }),
   ).toBeDisabled();
@@ -124,7 +122,6 @@ test("saved Grok subscription can be selected for Claude and continued through t
   section = page
     .getByRole("region", { name: "Codex 模型配置", exact: true })
     .getByRole("region", { name: "账号订阅设置" });
-  await section.getByRole("button", { name: "展开设置" }).click();
   await expect(
     section.getByRole("button", { name: "保存 Codex 订阅配置" }),
   ).toBeDisabled();
@@ -182,7 +179,6 @@ test("subscription rejection remains local to its target", async ({ page }) => {
     "/models?target=claude&agentReturn=grokbuild&agentSection=models",
   );
   const section = page.getByRole("region", { name: "账号订阅设置" });
-  await section.getByRole("button", { name: "展开设置" }).click();
   await section
     .getByRole("radio", { name: "xAI 设备码 · browser-xai@example.com" })
     .check();
@@ -219,7 +215,6 @@ test("ChatGPT account can be bound to Grok Build through the existing model targ
   const section = page
     .getByRole("region", { name: "Grok Build 模型配置", exact: true })
     .getByRole("region", { name: "账号订阅设置" });
-  await section.getByRole("button", { name: "展开设置" }).click();
   await section
     .getByRole("radio", { name: "ChatGPT · Browser Fixture" })
     .check();
@@ -286,7 +281,6 @@ for (const source of [
       await installRichTauriFeatureFixture(page);
       await openRendererPage(page, `/models?target=${target.app}`);
       const section = page.getByRole("region", { name: "账号订阅设置" });
-      await section.getByRole("button", { name: "展开设置" }).click();
       const draft = target.app === "codex";
       const action = draft ? "保存 Codex 订阅配置" : `应用到 ${target.name}`;
       await expect(

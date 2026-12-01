@@ -22,17 +22,14 @@ use super::{
         codex_chat_common::extract_reasoning_field_text,
         codex_chat_history::record_responses_sse_stream,
         get_adapter, get_claude_api_format,
-        streaming::create_anthropic_sse_stream,
+        streaming::create_anthropic_sse_stream_observed,
         streaming_codex_anthropic::{
-            create_responses_sse_stream_from_anthropic_with_context,
+            create_responses_sse_stream_from_anthropic_observed,
             responses_sse_events_from_anthropic_message,
         },
-        streaming_codex_chat::create_responses_sse_stream_from_chat_with_context,
-        streaming_gemini::create_anthropic_sse_stream_from_gemini,
-        streaming_responses::{
-            create_anthropic_sse_stream_from_responses,
-            create_anthropic_sse_stream_from_responses_with_web_search_options,
-        },
+        streaming_codex_chat::create_responses_sse_stream_with_usage_observer,
+        streaming_gemini::create_anthropic_sse_stream_from_gemini_observed,
+        streaming_responses::create_anthropic_sse_stream_from_responses_observed,
         transform, transform_codex_anthropic, transform_codex_chat,
         transform_codex_responses_namespace, transform_codex_responses_xai_sanitize,
         transform_gemini, transform_responses,
@@ -45,7 +42,7 @@ use super::{
     server::ProxyState,
     sse::{strip_sse_field, take_sse_block},
     types::*,
-    usage::parser::TokenUsage,
+    usage::parser::{ReportedTokenObserver, TokenUsage},
     ProxyError,
 };
 use crate::app_config::AppType;
@@ -462,9 +459,11 @@ fn prepare_claude_usage_log(
     response: &Value,
     status_code: u16,
     is_streaming: bool,
+    reported: &ReportedTokenObserver,
 ) -> Option<ClaudeUsageLog> {
-    let usage =
+    let mut usage =
         TokenUsage::from_claude_response(response).filter(TokenUsage::has_billable_tokens)?;
+    reported.apply(&mut usage);
 
     let model = response
         .get("model")
@@ -515,11 +514,13 @@ fn spawn_claude_usage_log(
     response: &Value,
     status_code: u16,
     is_streaming: bool,
+    reported: &ReportedTokenObserver,
 ) {
     if !usage_logging_enabled(state) {
         return;
     }
-    let Some(log) = prepare_claude_usage_log(ctx, response, status_code, is_streaming) else {
+    let Some(log) = prepare_claude_usage_log(ctx, response, status_code, is_streaming, reported)
+    else {
         return;
     };
     let state = state.clone();
@@ -567,6 +568,7 @@ async fn handle_claude_transform(
         transform_responses::anthropic_web_search_tool_name(original_body).map(ToString::to_string);
     let hosted_web_search_max_uses =
         transform_responses::anthropic_web_search_max_uses(original_body);
+    let reported = ReportedTokenObserver::new(usage_logging_enabled(state));
 
     if use_streaming {
         // 根据 api_format 选择流式转换器
@@ -574,27 +576,28 @@ async fn handle_claude_transform(
         let sse_stream: Box<
             dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin,
         > = if api_format == "openai_responses" {
-            if hosted_web_search_name.is_none() && hosted_web_search_max_uses.is_none() {
-                Box::new(Box::pin(create_anthropic_sse_stream_from_responses(stream)))
-            } else {
-                Box::new(Box::pin(
-                    create_anthropic_sse_stream_from_responses_with_web_search_options(
-                        stream,
-                        hosted_web_search_name.clone(),
-                        hosted_web_search_max_uses,
-                    ),
-                ))
-            }
+            Box::new(Box::pin(
+                create_anthropic_sse_stream_from_responses_observed(
+                    stream,
+                    hosted_web_search_name.clone(),
+                    hosted_web_search_max_uses,
+                    reported.clone(),
+                ),
+            ))
         } else if api_format == "gemini_native" {
-            Box::new(Box::pin(create_anthropic_sse_stream_from_gemini(
+            Box::new(Box::pin(create_anthropic_sse_stream_from_gemini_observed(
                 stream,
                 Some(state.gemini_shadow.clone()),
                 Some(ctx.provider.id.clone()),
                 Some(ctx.session_id.clone()),
                 tool_schema_hints.clone(),
+                reported.clone(),
             )))
         } else {
-            Box::new(Box::pin(create_anthropic_sse_stream(stream)))
+            Box::new(Box::pin(create_anthropic_sse_stream_observed(
+                stream,
+                reported.clone(),
+            )))
         };
 
         // 创建使用量收集器；关闭 usage logging 时不要再解析转换后的 SSE。
@@ -619,7 +622,8 @@ async fn handle_claude_transform(
                 start_time,
                 Some(claude_stream_usage_event_filter),
                 move |events, first_token_ms| {
-                    if let Some(usage) = TokenUsage::from_claude_stream_events(&events) {
+                    if let Some(mut usage) = TokenUsage::from_claude_stream_events(&events) {
+                        reported.apply(&mut usage);
                         let model = usage
                             .model
                             .clone()
@@ -708,6 +712,7 @@ async fn handle_claude_transform(
                 hosted_web_search_name.clone(),
                 hosted_web_search_max_uses,
                 body_timeout,
+                reported.clone(),
             )
             .await?;
             (response_headers, Some(message), None)
@@ -768,12 +773,32 @@ async fn handle_claude_transform(
     // responses that still need conversion; cloning the direct message would
     // duplicate potentially large text and search-result content.
     let raw_usage_response = upstream_response.as_ref().map(|response| {
+        let usage = if api_format == "gemini_native" {
+            let raw = response.get("usageMetadata");
+            if let Some(raw) = raw {
+                reported.observe_gemini(raw);
+            }
+            transform_gemini::build_anthropic_usage(raw)
+        } else {
+            let raw = response.get("usage");
+            if let Some(raw) = raw {
+                if api_format == "openai_responses" {
+                    reported.observe_openai(raw);
+                } else {
+                    reported.observe(
+                        raw.get("prompt_tokens").and_then(Value::as_u64).is_some(),
+                        raw.get("completion_tokens")
+                            .and_then(Value::as_u64)
+                            .is_some(),
+                    );
+                }
+            }
+            transform_responses::build_anthropic_usage_from_responses(raw)
+        };
         json!({
-            "id": response.get("id").cloned().unwrap_or(Value::Null),
-            "model": response.get("model").cloned().unwrap_or(Value::Null),
-            "usage": transform_responses::build_anthropic_usage_from_responses(
-                response.get("usage")
-            )
+            "id": response.get("id").or_else(|| response.get("responseId")),
+            "model": response.get("model").or_else(|| response.get("modelVersion")),
+            "usage": usage
         })
     });
 
@@ -807,7 +832,7 @@ async fn handle_claude_transform(
             log::error!("[Claude] 转换响应失败: {}", get_log_error_message(&error));
             if usage_logging_enabled(state) {
                 if let Some(log) = raw_usage_response.as_ref().and_then(|response| {
-                    prepare_claude_usage_log(ctx, response, status.as_u16(), false)
+                    prepare_claude_usage_log(ctx, response, status.as_u16(), false, &reported)
                 }) {
                     // The upstream request already succeeded and consumed tokens. Persist
                     // usage before returning the terminal transform error to the client.
@@ -821,7 +846,14 @@ async fn handle_claude_transform(
     // 记录使用量
     // 全 0 usage 不落账（对齐 Codex 流式收集器的 skip）：SSE 聚合兜底救回的流
     // 在上游缺 stream_options.include_usage 时没有 usage，写入只会产生无意义空行
-    spawn_claude_usage_log(state, ctx, &anthropic_response, status.as_u16(), false);
+    spawn_claude_usage_log(
+        state,
+        ctx,
+        &anthropic_response,
+        status.as_u16(),
+        false,
+        &reported,
+    );
 
     // 构建响应
     let mut builder = axum::response::Response::builder().status(status);
@@ -1742,7 +1774,18 @@ async fn handle_codex_chat_to_responses_transform(
 
     if is_stream || response.is_sse() {
         let stream = response.bytes_stream();
-        let sse_stream = create_responses_sse_stream_from_chat_with_context(stream, tool_context);
+        let raw_usage = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed = raw_usage.clone();
+        let logging = usage_logging_enabled(state);
+        let sse_stream =
+            create_responses_sse_stream_with_usage_observer(stream, tool_context, move |chunk| {
+                if logging {
+                    *observed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        TokenUsage::from_codex_response_auto(chunk);
+                }
+            });
         let sse_stream = record_responses_sse_stream(sse_stream, state.codex_chat_history.clone());
 
         let usage_collector = if usage_logging_enabled(state) {
@@ -1762,8 +1805,14 @@ async fn handle_codex_chat_to_responses_transform(
                 start_time,
                 Some(codex_stream_usage_event_filter),
                 move |events, first_token_ms| {
-                    let usage =
+                    let mut usage =
                         TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
+                    usage.copy_reported_fields(
+                        raw_usage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref(),
+                    );
                     // 上游遵守 OpenAI 语义省略 usage 时，Chat→Responses 转换器会合成一个
                     // 全 0 的 response.completed，from_codex_response 对 input/output 字段
                     // 存在（哪怕=0）即返回 Some。缺 nonzero 闸门会让全 0 usage 也被写入：
@@ -1870,6 +1919,7 @@ async fn handle_codex_chat_to_responses_transform(
             ));
         }
     };
+    let original_usage = TokenUsage::from_codex_response_auto(&chat_response);
     let responses_response = transform_codex_chat::chat_completion_to_response_with_context(
         chat_response,
         &tool_context,
@@ -1889,9 +1939,10 @@ async fn handle_codex_chat_to_responses_transform(
     // (transform_codex_chat.rs:1581)，from_codex_response 对 input/output 字段存在(哪怕=0)
     // 即返回 Some。用 has_billable_tokens 闸门跳过全 0，避免空行虚增请求数——与流式分支
     // 及 Claude transform handler 的 skip 行为对齐。
-    if let Some(usage) = TokenUsage::from_codex_response_auto(&responses_response)
+    if let Some(mut usage) = TokenUsage::from_codex_response_auto(&responses_response)
         .filter(TokenUsage::has_billable_tokens)
     {
+        usage.copy_reported_fields(original_usage.as_ref());
         let model = responses_response
             .get("model")
             .and_then(|m| m.as_str())
@@ -1982,16 +2033,21 @@ async fn handle_codex_anthropic_to_responses_transform(
     // Preserve live streaming when the gateway marks SSE correctly or omits an
     // explicit JSON media type. Explicit JSON is buffered below so 2xx error
     // envelopes and gateways that ignore stream:true can be converted faithfully.
+    let reported = ReportedTokenObserver::new(usage_logging_enabled(state));
     if response.is_sse() || (is_stream && !response.is_json()) {
         let stream = response.bytes_stream();
-        let sse_stream =
-            create_responses_sse_stream_from_anthropic_with_context(stream, codex_tool_context);
+        let sse_stream = create_responses_sse_stream_from_anthropic_observed(
+            stream,
+            codex_tool_context,
+            reported.clone(),
+        );
         return build_codex_anthropic_sse_response(
             sse_stream,
             ctx,
             state,
             status,
             connection_guard,
+            reported,
         );
     }
 
@@ -2035,6 +2091,9 @@ async fn handle_codex_anthropic_to_responses_transform(
     };
 
     if is_stream {
+        if let Some(usage) = anthropic_response.get("usage") {
+            reported.observe_anthropic(usage);
+        }
         let events =
             responses_sse_events_from_anthropic_message(&anthropic_response, codex_tool_context);
         let sse_stream = futures::stream::iter(events.into_iter().map(Ok::<Bytes, std::io::Error>));
@@ -2044,10 +2103,12 @@ async fn handle_codex_anthropic_to_responses_transform(
             state,
             status,
             connection_guard,
+            reported,
         );
     }
 
     let _connection_guard = connection_guard;
+    let original_usage = TokenUsage::from_claude_response(&anthropic_response);
     let responses_response =
         transform_codex_anthropic::anthropic_response_to_responses_with_context(
             anthropic_response,
@@ -2060,9 +2121,10 @@ async fn handle_codex_anthropic_to_responses_transform(
             );
         })?;
 
-    if let Some(usage) = TokenUsage::from_codex_response_auto(&responses_response)
+    if let Some(mut usage) = TokenUsage::from_codex_response_auto(&responses_response)
         .filter(TokenUsage::has_billable_tokens)
     {
+        usage.copy_reported_fields(original_usage.as_ref());
         let model = responses_response
             .get("model")
             .and_then(|m| m.as_str())
@@ -2133,6 +2195,7 @@ fn build_codex_anthropic_sse_response(
     state: &ProxyState,
     status: StatusCode,
     connection_guard: Option<ActiveConnectionGuard>,
+    reported: ReportedTokenObserver,
 ) -> Result<axum::response::Response, ProxyError> {
     let usage_collector = if usage_logging_enabled(state) {
         let state = state.clone();
@@ -2150,7 +2213,9 @@ fn build_codex_anthropic_sse_response(
             start_time,
             Some(codex_stream_usage_event_filter),
             move |events, first_token_ms| {
-                let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
+                let mut usage =
+                    TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
+                reported.apply(&mut usage);
                 if !usage.has_billable_tokens() {
                     log::debug!("[Codex] Anthropic streaming response usage is all-zero or missing, skipping usage recording");
                     return;
@@ -2579,12 +2644,14 @@ async fn responses_sse_stream_to_anthropic_message(
     hosted_web_search_name: Option<String>,
     max_web_search_uses: Option<u64>,
     body_timeout: std::time::Duration,
+    reported: ReportedTokenObserver,
 ) -> Result<Value, ProxyError> {
     let collect = async move {
-        let converted = create_anthropic_sse_stream_from_responses_with_web_search_options(
+        let converted = create_anthropic_sse_stream_from_responses_observed(
             stream,
             hosted_web_search_name,
             max_web_search_uses,
+            reported,
         );
         tokio::pin!(converted);
 
@@ -3944,6 +4011,7 @@ data: [DONE]\n\n";
             Some("web_search".to_string()),
             Some(1),
             std::time::Duration::ZERO,
+            super::ReportedTokenObserver::default(),
         )
         .await
         .unwrap();
@@ -4114,6 +4182,80 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
         assert_eq!(body["error"]["provider"], "HCAI");
         assert_eq!(body["error"]["model"], "gpt-5.5");
         assert_eq!(body["error"]["endpoint"], "/responses");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn transformed_gemini_usage_logs_measured_zero_and_preserves_missing_output() {
+    use crate::{database::Database, mode::stack::StackTarget, provider::Provider};
+    use rusqlite::OptionalExtension;
+    let state = ProxyState::for_test(std::sync::Arc::new(Database::memory().unwrap()));
+    let request = json!({"model": "gemini", "messages": []});
+    let provider = Provider::with_id("fixture".into(), "Gemini".into(), json!({}), None);
+    for streaming in [false, true] {
+        for measured_output in [false, true] {
+            let id = format!("usage-{streaming}-{measured_output}");
+            let ctx = RequestContext::new(
+                &state,
+                &request,
+                &Default::default(),
+                AppType::Claude,
+                "Claude",
+                "claude",
+                Some(StackTarget {
+                    provider: provider.clone(),
+                    original_model: "gemini".into(),
+                    upstream_model: "gemini".into(),
+                }),
+            )
+            .await
+            .unwrap();
+            let mut body = json!({
+                "responseId": id, "modelVersion": "gemini",
+                "candidates": [{"content": {"parts": [{"text":"ok"}]}, "finishReason":"STOP"}],
+                "usageMetadata": {"promptTokenCount":100, "cachedContentTokenCount":100}
+            });
+            if measured_output {
+                body["usageMetadata"]["totalTokenCount"] = json!(100);
+            }
+            let bytes = if streaming {
+                format!("data: {body}\n\n")
+            } else {
+                body.to_string()
+            };
+            let upstream = super::hyper_client::ProxyResponse::buffered(
+                StatusCode::OK,
+                Default::default(),
+                bytes.into(),
+            );
+            let response = handle_claude_transform(
+                upstream,
+                &ctx,
+                &state,
+                &request,
+                streaming,
+                "gemini_native",
+                None,
+            )
+            .await
+            .unwrap();
+            response.into_body().collect().await.unwrap();
+
+            // Both handlers schedule the database write after serving the response.
+            let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let row: Option<(u32, u32, u32, bool, bool)> = state.db.conn.lock().unwrap().query_row(
+                        "SELECT input_tokens, output_tokens, cache_read_tokens, input_reported, output_reported
+                         FROM proxy_request_logs WHERE session_id = ?1",
+                        [&ctx.session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))
+                    ).optional().unwrap();
+                    if let Some(row) = row { break row; }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }).await.expect("usage log written");
+            assert_eq!(row, (0, 0, 100, true, measured_output));
+        }
     }
 }
 

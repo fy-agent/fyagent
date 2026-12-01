@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
 import { useFeatures } from "../../shared/features/provider";
-import { useOpenCodeModelSnapshot } from "../../shared/features/queries";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
+import {
+  markFirstUseGuideCompleted,
+  useOpenCodeModelSnapshot,
+} from "../../shared/features/queries";
 import type {
   ModelWriteTarget,
   OpenCodeSaveModelsRequest,
@@ -64,6 +70,7 @@ export function OpenCodeModelsPanel({
   onBlockWrites: () => void;
 }) {
   const { ports } = useFeatures();
+  const queryClient = useQueryClient();
   const snapshotQuery = useOpenCodeModelSnapshot(active);
   const [subscriptionEpoch, setSubscriptionEpoch] = useState(0);
   const [providerSelection, setProviderSelection] = useState<string>();
@@ -229,7 +236,7 @@ export function OpenCodeModelsPanel({
         tone: "error",
         title: "请输入有效的服务地址",
         description:
-          "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）。",
+          "只带 /v1 的 https 接口地址（例如 https://api.deepseek.com/v1）",
       });
       focusControl(baseUrlInputRef.current);
       return false;
@@ -389,6 +396,13 @@ export function OpenCodeModelsPanel({
         case "saved":
           setPendingOverwrite(null);
           saved = true;
+          if (isChangeSnapshotId(result.snapshotId)) {
+            notifyUndoableChange({
+              snapshotId: result.snapshotId,
+              summary: "保存 OpenCode 模型配置",
+              apps: ["opencode"],
+            });
+          }
           rereadNotice = {
             confirmed: {
               tone: "info",
@@ -480,6 +494,7 @@ export function OpenCodeModelsPanel({
       if (mountedRef.current && saved) {
         if (rereadConfirmed) {
           draftCommit.commitRevision(submittedRevision);
+          markFirstUseGuideCompleted(queryClient, ports);
           if (draftCommit.isCurrentRevision(submittedRevision)) {
             setDraftModelIds([]);
             setManualDraft("");
@@ -582,6 +597,13 @@ export function OpenCodeModelsPanel({
       switch (result.state) {
         case "saved":
           setPendingDeleteId(null);
+          if (isChangeSnapshotId(result.snapshotId)) {
+            notifyUndoableChange({
+              snapshotId: result.snapshotId,
+              summary: "更新 OpenCode 模型配置",
+              apps: ["opencode"],
+            });
+          }
           notice = { tone: "info", title: "已删除该模型配置" };
           break;
         case "concurrent_modification":
@@ -669,6 +691,27 @@ export function OpenCodeModelsPanel({
           }}
         />
       )}
+
+      <XaiSubscriptionSection
+        key={subscriptionEpoch}
+        active={active}
+        app="opencode"
+        expectedRevision={snapshotQuery.data?.revision ?? null}
+        disabled={
+          busy !== null ||
+          loading ||
+          readFailed ||
+          writesBlocked ||
+          writeConfirm.open ||
+          pendingOverwrite !== null ||
+          pendingDeleteId !== null ||
+          pendingProviderSelection !== null
+        }
+        writeTargets={writeTargets}
+        onBeginWrite={beginSubscriptionWrite}
+        onEndWrite={endSubscriptionWrite}
+        onUnconfirmed={onBlockWrites}
+      />
 
       {loading && <Spinner label="正在读取 OpenCode 模型设置" />}
       {readFailed && (
@@ -1132,28 +1175,6 @@ export function OpenCodeModelsPanel({
             </Button>
           </>
         }
-      />
-      <XaiSubscriptionSection
-        key={subscriptionEpoch}
-        active={active}
-        app="opencode"
-        collapsible
-        defaultExpanded={false}
-        expectedRevision={snapshotQuery.data?.revision ?? null}
-        disabled={
-          busy !== null ||
-          loading ||
-          readFailed ||
-          writesBlocked ||
-          writeConfirm.open ||
-          pendingOverwrite !== null ||
-          pendingDeleteId !== null ||
-          pendingProviderSelection !== null
-        }
-        writeTargets={writeTargets}
-        onBeginWrite={beginSubscriptionWrite}
-        onEndWrite={endSubscriptionWrite}
-        onUnconfirmed={onBlockWrites}
       />
       <ModelsWriteConfirmDialog
         originRef={writeConfirm.originRef}

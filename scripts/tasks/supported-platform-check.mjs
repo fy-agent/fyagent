@@ -878,8 +878,6 @@ const SYNTHETIC_OPENCODE_NATIVE_GUARD = `    #[cfg(target_os = "macos")]
 const SUBSCRIPTION_TEST_HOME_GUARD = `struct TestHome(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
 impl TestHome {
     fn set(path: &std::path::Path) -> Self {
-        #[cfg(target_os = "windows")]
-        crate::initialize_windows_user_context().expect("Windows test user context");
         let previous = std::env::var_os("FYAGENT_TEST_HOME");
         let data_home = std::env::var_os("${DATA_HOME_VARIABLE}");
         let guard = Self(previous, data_home);
@@ -1005,8 +1003,6 @@ export const MACOS_POSIX_CONTRACT = Object.freeze([
 
 impl TestHome {
     fn set(path: &std::path::Path) -> Self {
-        #[cfg(target_os = "windows")]
-        crate::initialize_windows_user_context().expect("Windows test user context");
         let previous = std::env::var_os("FYAGENT_TEST_HOME");
         let data_home = std::env::var_os("${DATA_HOME_VARIABLE}");
         let guard = Self(previous, data_home);

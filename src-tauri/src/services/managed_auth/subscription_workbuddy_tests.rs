@@ -22,8 +22,6 @@ struct TestHome(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
 
 impl TestHome {
     fn set(path: &std::path::Path) -> Self {
-        #[cfg(target_os = "windows")]
-        crate::initialize_windows_user_context().expect("Windows test user context");
         let previous = std::env::var_os("FYAGENT_TEST_HOME");
         let data_home = std::env::var_os("XDG_DATA_HOME");
         let guard = Self(previous, data_home);

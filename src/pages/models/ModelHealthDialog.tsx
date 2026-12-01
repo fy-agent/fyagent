@@ -631,6 +631,12 @@ export function ModelHealthDialog({
             </InlineNotice>
           ) : (
             <>
+              <details className="fy-models-details">
+                <summary>测速说明</summary>
+                <p className="fy-model-health-meta">
+                  「配置已写」表示本地配置已保存；「接口连通」表示已收到有效接口响应。切换模型后请在目标软件中新建会话验证。
+                </p>
+              </details>
               <ul
                 className="fy-model-health-list"
                 aria-label="各软件模型状态总览"
@@ -686,15 +692,13 @@ export function ModelHealthDialog({
                               activeEntry.result ? (
                                 <>
                                   {verifiedTime ? (
-                                    <span> · 测速于 {verifiedTime}</span>
+                                    <span> · 上次核验 {verifiedTime}</span>
                                   ) : null}
-                                  {!(
-                                    activeEntry.result.ok &&
-                                    activeEntry.result.verificationStage ===
-                                      "endpoint_verified"
-                                  ) ? (
+                                  {activeEntry.result.ok &&
+                                  activeEntry.result.verificationStage ===
+                                    "endpoint_verified" ? null : (
                                     <span> · {activeEntry.result.message}</span>
-                                  ) : null}
+                                  )}
                                 </>
                               ) : null}
                             </>

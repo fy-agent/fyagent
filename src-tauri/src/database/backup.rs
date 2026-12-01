@@ -194,6 +194,7 @@ impl Database {
                 "provider_credentials",
                 "proxy_live_backup",
                 "session_restore_attempts",
+                "usage_source_sync",
             ],
         )
     }
@@ -702,6 +703,9 @@ impl Database {
             }
         }
         Self::restore_tables(main_conn, candidate, LOCAL_ONLY_RECEIPT_TABLES)?;
+        // A foreign scan cannot establish readability of logs on this machine.
+        // Re-observe after replacement, against the new DB and local filesystem.
+        candidate.execute("DELETE FROM usage_source_sync", [])?;
         let backup =
             Backup::new(candidate, main_conn).map_err(|e| AppError::Database(e.to_string()))?;
         Self::complete_backup(&backup, "替换数据库")
@@ -2005,8 +2009,6 @@ mod tests {
 
     impl TestHomeGuard {
         fn new() -> Self {
-            #[cfg(target_os = "windows")]
-            crate::initialize_windows_user_context().expect("initialize Windows test user context");
             let temp_dir = tempfile::tempdir().expect("create isolated test home");
             let previous_test_home = std::env::var_os("FYAGENT_TEST_HOME");
             std::env::set_var("FYAGENT_TEST_HOME", temp_dir.path());

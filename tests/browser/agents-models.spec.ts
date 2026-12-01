@@ -687,28 +687,14 @@ test("Codex quick setup locks duplicate submission and sends exact provider payl
       (call) => call.command === "apply_change_plan",
     ),
   ).toHaveLength(0);
+  await expect(
+    codexPanel.getByText(
+      "本地配置文件与备份包内含明文密钥，请勿分享这些文件。",
+    ),
+  ).toBeVisible();
   await page.evaluate(() =>
     window.__FYAGENT_FEATURE_FIXTURE__.releaseProviderWrite(),
   );
-  await expectSingleSavePreview(page);
-  const saveWorkspace = page.getByRole("region", {
-    name: "保存 Codex Provider",
-  });
-  const confirm = saveWorkspace.getByRole("button", { name: "应用更改" });
-  await expect(confirm).toBeEnabled();
-  await expect(codexPanel.getByLabel("API Key", { exact: true })).toHaveValue(
-    apiKey,
-  );
-
-  await expect
-    .poll(
-      async () =>
-        (await featureFixtureCalls(page)).filter(
-          (call) => call.command === "create_codex_provider_upsert_plan",
-        ).length,
-    )
-    .toBe(1);
-  await confirm.click();
   await expect(page.getByLabel("API Key", { exact: true })).toHaveValue("");
   await expect(page.locator("body")).toContainText(
     "模型设置已保存并设为当前配置",
@@ -773,7 +759,7 @@ test("Models shared API key reveal toggle stays anchored inside the input", asyn
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=codex");
 
-  await expect(page.getByTestId("provider-status")).toBeVisible();
+  await expect(page.getByText("ChatGPT · Browser Fixture")).toBeVisible();
   await expect(page.getByLabel("配置名称")).toHaveValue("FyAgent Codex");
   const input = page.getByLabel("API Key", { exact: true });
   await input.scrollIntoViewIfNeeded();
@@ -927,11 +913,6 @@ test("Provider atomic failure reports rollback instead of a partial result", asy
   await page.getByLabel("API Key", { exact: true }).fill("partial-secret");
   await page.getByLabel("模型 ID", { exact: true }).fill("partial-model");
   await page.getByRole("button", { name: "保存并设为当前配置" }).click();
-  await expectSingleSavePreview(page);
-  await page
-    .getByRole("region", { name: "保存 Codex Provider" })
-    .getByRole("button", { name: "应用更改" })
-    .click();
 
   await expect(page.locator("body")).toContainText(
     "未能保存设置，已还原之前的状态",
@@ -974,9 +955,7 @@ test("Models health overview probes configured clients and saves a reusable cust
 
   await healthDialog.getByRole("button", { name: "一键全端测速 (2)" }).click();
   await expect(
-    healthDialog
-      .getByTestId("health-row-codex")
-      .getByText("接口连通 · 120 ms"),
+    healthDialog.getByTestId("health-row-codex").getByText("接口连通 · 120 ms"),
   ).toBeVisible();
   await expect(
     healthDialog
@@ -1015,14 +994,14 @@ test("TopBar migration and SSH push dialog previews <=100 MiB projection pack an
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=codex");
 
-  await page.getByRole("button", { name: /环境迁移/ }).click();
-  const dialog = page.getByRole("dialog", { name: "环境迁移与同步" });
+  await page.getByRole("button", { name: "环境迁移与远程推送" }).click();
+  const dialog = page.getByRole("dialog", { name: "环境迁移与远程推送" });
   await expect(dialog).toBeVisible();
   await expect(dialog).toHaveAttribute("data-motion-settled", "true");
 
-  await expect(dialog.getByText(/预计体积：/)).toBeVisible();
+  await expect(dialog.getByText(/预计包大小：.*\/ 100 MiB 上限/)).toBeVisible();
 
-  await dialog.getByRole("tab", { name: "推送到 SSH" }).click();
+  await dialog.getByRole("tab", { name: "推送到 SSH 远端" }).click();
   await expect(
     dialog.getByRole("button", { name: /GPU 开发机 \(10\.0\.0\.88\)/ }),
   ).toBeVisible();

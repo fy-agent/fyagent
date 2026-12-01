@@ -143,7 +143,7 @@ export function validateOmpDraft(
   }
   if (!isHttpUrl(draft.baseUrl.trim())) {
     errors.baseUrl =
-      "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）。";
+      "请输入只带 /v1 的 https 接口地址（例如 https://api.deepseek.com/v1）";
   }
   if (draft.auth === "apiKey") {
     if (draft.keySource === "keep" && !provider?.hasApiKey) {

@@ -24,6 +24,7 @@ mod grok_editor;
 mod live;
 mod managed_proxy;
 pub(crate) mod model_overview;
+pub(crate) mod snapshot;
 mod universal;
 mod usage;
 
@@ -6153,6 +6154,7 @@ impl ProviderService {
             .transpose()?;
 
         Ok(ProviderMutationResult {
+            snapshot_id: None,
             value,
             live_config_changed: before
                 .zip(after)
@@ -6162,6 +6164,89 @@ impl ProviderService {
         })
     }
 
+    pub(crate) fn tracked_mutation<T>(
+        state: &AppState,
+        app: AppType,
+        operation: snapshot::Mutation<'_>,
+        mutation: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<ProviderMutationResult<T>, AppError> {
+        if !snapshot::supported(&app) {
+            return Self::with_live_config_result(app, mutation);
+        }
+        let _transaction = crate::services::change_snapshot::transaction_lock()?;
+        let _guard = if app.supports_local_proxy() {
+            crate::mode::controller::lock_settled_blocking(state, &app)?
+        } else {
+            Some(Self::lock_provider_mutation(state, &app))
+        };
+        let _scope = crate::config::file_mutation_scope();
+        let (capture, database_only) = operation.capture(state, &app)?;
+        let applied = if database_only {
+            mutation().map(|value| ProviderMutationResult {
+                snapshot_id: None,
+                value,
+                app: app.as_str().into(),
+                live_config_changed: false,
+                warning_codes: vec![],
+            })
+        } else {
+            Self::with_live_config_result(app, mutation)
+        };
+        let mut result = match applied {
+            Ok(result) => result,
+            Err(error) => {
+                capture.abort(state)?;
+                return Err(error);
+            }
+        };
+        result.snapshot_id = capture.finish(state)?;
+        Ok(result)
+    }
+
+    pub(crate) fn switch_tracked(
+        state: &AppState,
+        app: AppType,
+        id: &str,
+    ) -> Result<ProviderMutationResult<SwitchResult>, AppError> {
+        Self::tracked_mutation(
+            state,
+            app.clone(),
+            snapshot::Mutation::Switch { id },
+            || {
+                if snapshot::supported(&app) {
+                    Self::switch_with_lock_held(state, app, id)
+                } else {
+                    Self::switch(state, app, id)
+                }
+            },
+        )
+    }
+
+    pub(crate) fn add_for_tracked_mutation(
+        state: &AppState,
+        app: AppType,
+        provider: Provider,
+        live: bool,
+    ) -> Result<bool, AppError> {
+        if snapshot::supported(&app) {
+            Self::add_with_initial_activation(state, app, provider, live, true)
+        } else {
+            Self::add(state, app, provider, live)
+        }
+    }
+
+    pub(crate) fn update_for_tracked_mutation(
+        state: &AppState,
+        app: AppType,
+        id: Option<&str>,
+        provider: Provider,
+    ) -> Result<bool, AppError> {
+        if snapshot::supported(&app) {
+            Self::update_with_lock_held(state, app, id, provider)
+        } else {
+            Self::update(state, app, id, provider)
+        }
+    }
     fn normalize_provider_if_claude(app_type: &AppType, provider: &mut Provider) {
         if matches!(app_type, AppType::Claude) {
             let mut v = provider.settings_config.clone();
@@ -6575,9 +6660,26 @@ impl ProviderService {
         Self::validate_quick_setup_base_url(&app_type, &provider)
             .map_err(QuickSetupApplyError::rolled_back)?;
 
+        let _transaction = crate::services::change_snapshot::transaction_lock()
+            .map_err(QuickSetupApplyError::rolled_back)?;
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(app_type.as_str()));
-        Self::apply_quick_setup_locked(state, app_type, provider)
+        let _scope = crate::config::file_mutation_scope();
+        let snapshot = snapshot::Capture::start(
+            state,
+            app_type.as_str(),
+            "model_save",
+            provider.uses_subscription_proxy(),
+            Some(&provider.name),
+            &[&provider.id],
+            false,
+        )
+        .map_err(QuickSetupApplyError::rolled_back)?;
+        let mut result = Self::apply_quick_setup_locked(state, app_type, provider)?;
+        result.snapshot_id = snapshot
+            .finish(state)
+            .map_err(|e| QuickSetupApplyError::state_unknown(e, &[]))?;
+        Ok(result)
     }
 
     /// Legacy request-bearing IPC may no longer authorize a Claude file write.
@@ -7005,6 +7107,7 @@ impl ProviderService {
             ProviderCredentials::settle(&state.db);
         }
         Ok(ProviderMutationResult {
+            snapshot_id: None,
             value,
             live_config_changed: live_before
                 .zip(live_after)
@@ -7471,6 +7574,15 @@ impl ProviderService {
         } else {
             None
         };
+        Self::update_with_lock_held(state, app_type, original_id, provider)
+    }
+
+    fn update_with_lock_held(
+        state: &AppState,
+        app_type: AppType,
+        original_id: Option<&str>,
+        provider: Provider,
+    ) -> Result<bool, AppError> {
         let mut provider = provider;
         let original_id = original_id.unwrap_or(provider.id.as_str()).to_string();
         let provider_id_changed = original_id != provider.id;

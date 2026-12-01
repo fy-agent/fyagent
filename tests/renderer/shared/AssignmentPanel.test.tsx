@@ -105,4 +105,28 @@ describe("AssignmentPanel", () => {
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith("workbuddy");
   });
+
+  it("renders a multi-select checkbox group with detected badges in catalog order", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(
+      <AssignmentPanel
+        mode="checkbox"
+        ariaLabel="安装目标"
+        onChange={onChange}
+        targets={SKILL_TARGETS}
+        values={["claude"]}
+        detectedIds={new Set(["claude", "codex"])}
+      />,
+    );
+
+    expect(screen.getByRole("group", { name: "安装目标" })).toBeVisible();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(SKILL_TARGETS.length);
+    expect(screen.getByRole("checkbox", { name: "Claude Code" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Codex" })).not.toBeChecked();
+    expect(screen.getAllByText("已安装")).toHaveLength(2);
+
+    await user.click(screen.getByRole("checkbox", { name: "Codex" }));
+    expect(onChange).toHaveBeenCalledWith(["codex", "claude"]);
+  });
 });

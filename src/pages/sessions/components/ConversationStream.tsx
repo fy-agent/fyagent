@@ -125,9 +125,7 @@ export function ConversationStream({
           }}
         >
           <InfoIcon size={16} />
-          <span>
-            当前为原文浏览模式（此客户端版本暂不支持直接导出迁移包）。
-          </span>
+          <span>当前展示本机原始对话记录。</span>
         </div>
 
         {rawMessages.map((msg, idx) => {

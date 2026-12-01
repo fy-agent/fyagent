@@ -632,7 +632,7 @@ describe("durable supported-platform surface contract", () => {
     const dataOverride = `        std::env::set_var("${terminology}", path.join(".local/share"));`;
     const weakenedGuards = [
       subscriptionGuard.snippet.replace(
-        '        crate::initialize_windows_user_context().expect("Windows test user context");\n',
+        '        std::env::set_var("FYAGENT_TEST_HOME", path);\n',
         "",
       ),
       subscriptionGuard.snippet.replace(

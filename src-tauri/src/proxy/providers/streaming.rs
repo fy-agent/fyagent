@@ -4,6 +4,7 @@
 
 use super::inline_think::InlineThinkSplitter;
 use crate::proxy::sse::{strip_sse_field, SseBuffer};
+use crate::proxy::usage::parser::ReportedTokenObserver;
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -64,9 +65,9 @@ struct DeltaFunction {
 #[derive(Debug, Deserialize)]
 struct Usage {
     #[serde(default)]
-    prompt_tokens: u32,
+    prompt_tokens: Option<u32>,
     #[serde(default)]
-    completion_tokens: u32,
+    completion_tokens: Option<u32>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     /// Some compatible servers return Anthropic-style cache fields directly
@@ -80,9 +81,9 @@ struct Usage {
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
-    cached_tokens: u32,
+    cached_tokens: Option<u32>,
     #[serde(default)]
-    cache_write_tokens: u32,
+    cache_write_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,20 +106,21 @@ const INFINITE_WHITESPACE_THRESHOLD: usize = 500;
 fn build_anthropic_usage_json(usage: &Usage) -> Value {
     // OpenAI prompt_tokens 含缓存，Anthropic input_tokens 不含，需减去 cache_read 与 cache_creation
     // （三桶互斥，恒等 input + cache_read + cache_creation == prompt_tokens）。
-    let cached = extract_cache_read_tokens(usage).unwrap_or(0);
-    let cache_creation = extract_cache_write_tokens(usage).unwrap_or(0);
+    let cached = extract_cache_read_tokens(usage);
+    let cache_creation = extract_cache_write_tokens(usage);
     let input_tokens = usage
         .prompt_tokens
-        .saturating_sub(cached)
-        .saturating_sub(cache_creation);
+        .unwrap_or_default()
+        .saturating_sub(cached.unwrap_or(0))
+        .saturating_sub(cache_creation.unwrap_or(0));
     let mut usage_json = json!({
         "input_tokens": input_tokens,
-        "output_tokens": usage.completion_tokens
+        "output_tokens": usage.completion_tokens.unwrap_or_default()
     });
-    if cached > 0 {
+    if let Some(cached) = cached {
         usage_json["cache_read_input_tokens"] = json!(cached);
     }
-    if cache_creation > 0 {
+    if let Some(cache_creation) = cache_creation {
         usage_json["cache_creation_input_tokens"] = json!(cache_creation);
     }
     usage_json
@@ -205,8 +207,16 @@ fn non_tool_block_events(
 }
 
 /// 创建 Anthropic SSE 流
+#[cfg(test)]
 pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    create_anthropic_sse_stream_observed(stream, ReportedTokenObserver::default())
+}
+
+pub(crate) fn create_anthropic_sse_stream_observed<E: std::error::Error + Send + 'static>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    observer: ReportedTokenObserver,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = SseBuffer::default();
@@ -299,6 +309,9 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
                                         current_model = Some(chunk.model.clone());
                                     }
 
+                                    if let Some(usage) = &chunk.usage {
+                                        observer.observe(usage.prompt_tokens.is_some(), usage.completion_tokens.is_some());
+                                    }
                                     let chunk_usage_json =
                                         chunk.usage.as_ref().map(build_anthropic_usage_json);
                                     if let Some(usage_json) = &chunk_usage_json {
@@ -316,21 +329,8 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
                                                 "output_tokens": 0
                                             });
                                             if let Some(u) = &chunk.usage {
-                                                let cached = extract_cache_read_tokens(u).unwrap_or(0);
-                                                let cache_creation =
-                                                    extract_cache_write_tokens(u).unwrap_or(0);
-                                                let input = u
-                                                    .prompt_tokens
-                                                    .saturating_sub(cached)
-                                                    .saturating_sub(cache_creation);
-                                                start_usage["input_tokens"] = json!(input);
-                                                if cached > 0 {
-                                                    start_usage["cache_read_input_tokens"] = json!(cached);
-                                                }
-                                                if cache_creation > 0 {
-                                                    start_usage["cache_creation_input_tokens"] =
-                                                        json!(cache_creation);
-                                                }
+                                                start_usage = build_anthropic_usage_json(u);
+                                                start_usage["output_tokens"] = json!(0);
                                             }
 
                                             let event = json!({
@@ -789,8 +789,7 @@ fn extract_cache_read_tokens(usage: &Usage) -> Option<u32> {
     usage
         .prompt_tokens_details
         .as_ref()
-        .map(|d| d.cached_tokens)
-        .filter(|&v| v > 0)
+        .and_then(|d| d.cached_tokens)
 }
 
 /// Extract cache-write tokens from direct compatibility fields or OpenAI details.
@@ -801,8 +800,7 @@ fn extract_cache_write_tokens(usage: &Usage) -> Option<u32> {
     usage
         .prompt_tokens_details
         .as_ref()
-        .map(|details| details.cache_write_tokens)
-        .filter(|value| *value > 0)
+        .and_then(|details| details.cache_write_tokens)
 }
 
 /// 映射停止原因
@@ -829,6 +827,161 @@ mod tests {
     use futures::StreamExt;
     use serde_json::Value;
     use std::collections::HashMap;
+
+    use crate::proxy::providers::{
+        streaming_codex_anthropic::create_responses_sse_stream_from_anthropic_observed,
+        streaming_gemini::create_anthropic_sse_stream_from_gemini_observed,
+        streaming_responses::create_anthropic_sse_stream_from_responses_observed,
+    };
+    use crate::proxy::usage::parser::TokenUsage;
+
+    fn upstream(wire: String) -> impl Stream<Item = Result<Bytes, std::io::Error>> {
+        stream::iter([Ok(Bytes::from(wire))])
+    }
+
+    fn event(body: Value) -> String {
+        format!("data: {body}\n\n")
+    }
+
+    async fn assert_cache_only_usage(
+        converted: impl Stream<Item = Result<Bytes, std::io::Error>>,
+        observer: ReportedTokenObserver,
+        parse: fn(&[Value]) -> Option<TokenUsage>,
+        wire_input_tokens: u32,
+        output_reported: bool,
+    ) {
+        let mut events = Vec::new();
+        for chunk in converted.collect::<Vec<_>>().await {
+            let bytes = chunk.unwrap();
+            events.extend(
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap()),
+            );
+        }
+        let mut usage = parse(&events).expect("cache-only usage must survive conversion");
+        observer.apply(&mut usage);
+        assert_eq!(usage.cache_read_tokens, 100);
+        assert_eq!(usage.input_tokens, wire_input_tokens);
+        assert_eq!(usage.output_tokens, 0);
+        assert!(usage.input_reported);
+        assert_eq!(usage.output_reported, output_reported);
+    }
+
+    #[tokio::test]
+    async fn chat_and_gemini_streams_preserve_cache_only_usage_presence() {
+        for reported in [false, true] {
+            let mut usage =
+                json!({"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":100}});
+            let mut meta = json!({"promptTokenCount":100,"cachedContentTokenCount":100});
+            if reported {
+                usage["completion_tokens"] = json!(0);
+                meta["totalTokenCount"] = json!(100);
+            }
+            let wire = event(
+                json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":usage}),
+            ) + "data: [DONE]\n\n";
+            let observer = ReportedTokenObserver::new(true);
+            let converted = create_anthropic_sse_stream_observed(upstream(wire), observer.clone());
+            assert_cache_only_usage(
+                converted,
+                observer,
+                TokenUsage::from_claude_stream_events,
+                0,
+                reported,
+            )
+            .await;
+
+            let wire = event(
+                json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}],"usageMetadata":meta}),
+            );
+            let observer = ReportedTokenObserver::new(true);
+            let converted = create_anthropic_sse_stream_from_gemini_observed(
+                upstream(wire),
+                None,
+                None,
+                None,
+                None,
+                observer.clone(),
+            );
+            assert_cache_only_usage(
+                converted,
+                observer,
+                TokenUsage::from_claude_stream_events,
+                0,
+                reported,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_and_anthropic_streams_preserve_usage_presence_in_sse_and_json_fallbacks() {
+        for reported in [false, true] {
+            let mut responses = json!({
+                "id":"resp_1","model":"fixture","status":"completed",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+                "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":100}}
+            });
+            let mut message = json!({
+                "id":"msg_1","type":"message","model":"fixture","role":"assistant",
+                "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+                "usage":{"input_tokens":0,"cache_read_input_tokens":100}
+            });
+            let mut delta =
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}});
+            if reported {
+                responses["usage"]["output_tokens"] = json!(0);
+                message["usage"]["output_tokens"] = json!(0);
+                delta["usage"]["output_tokens"] = json!(0);
+            }
+            let responses_sse = event(json!({"type":"response.completed","response":responses}));
+            for wire in [responses_sse, responses.to_string()] {
+                let observer = ReportedTokenObserver::new(true);
+                let converted = create_anthropic_sse_stream_from_responses_observed(
+                    upstream(wire),
+                    None,
+                    None,
+                    observer.clone(),
+                );
+                assert_cache_only_usage(
+                    converted,
+                    observer,
+                    TokenUsage::from_claude_stream_events,
+                    0,
+                    reported,
+                )
+                .await;
+            }
+            let mut start = message.clone();
+            start["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("output_tokens");
+            let anthropic_sse = event(json!({"type":"message_start","message":start}))
+                + &event(delta)
+                + &event(json!({"type":"message_stop"}));
+            for wire in [anthropic_sse, message.to_string()] {
+                let observer = ReportedTokenObserver::new(true);
+                let converted = create_responses_sse_stream_from_anthropic_observed(
+                    upstream(wire),
+                    Default::default(),
+                    observer.clone(),
+                );
+                // The Responses wire format includes cache reads in input_tokens.
+                assert_cache_only_usage(
+                    converted,
+                    observer,
+                    TokenUsage::from_codex_stream_events_auto,
+                    100,
+                    reported,
+                )
+                .await;
+            }
+        }
+    }
 
     async fn collect_anthropic_events(input: &str) -> Vec<Value> {
         let upstream = stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(

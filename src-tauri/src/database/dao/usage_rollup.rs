@@ -4,7 +4,11 @@
 
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
-use crate::services::sql_helpers::{fresh_input_sql, INPUT_TOKEN_SEMANTICS_FRESH};
+use crate::services::sql_helpers::{
+    fresh_input_sql, rollup_fresh_input_reported_sql, rollup_priced_count_sql,
+    usage_fresh_input_reported_sql, usage_priced_sql, usage_rate_denominator_reported_sql,
+    usage_total_reported_sql, INPUT_TOKEN_SEMANTICS_FRESH,
+};
 use crate::services::usage_stats::effective_usage_log_filter;
 use chrono::{Duration, Local, TimeZone};
 
@@ -118,6 +122,14 @@ impl Database {
         let effective_filter = effective_usage_log_filter("l");
         let fresh_detail_input = fresh_input_sql("l");
         let fresh_old_input = fresh_input_sql("old");
+        let priced = usage_priced_sql("l");
+        let denominator_known = usage_rate_denominator_reported_sql("l");
+        let fresh_known = usage_fresh_input_reported_sql("l");
+        let total_known = usage_total_reported_sql("l");
+        let old_denominator_known = usage_rate_denominator_reported_sql("old");
+        let old_fresh_known = rollup_fresh_input_reported_sql("old");
+        let old_priced = rollup_priced_count_sql("old");
+        let old_total_known = usage_total_reported_sql("old");
         // request_model 维度保留路由接管的「客户端别名 → 真实模型」映射，
         // pricing_model 维度保留写入时的计价基准（request 计价模式下与 model 分叉）；
         // 明细行的这两列可能为 NULL（历史/手工数据），归一为 ''。
@@ -127,6 +139,8 @@ impl Database {
                  request_count, success_count,
                  input_tokens, output_tokens,
                  cache_read_tokens, cache_creation_tokens,
+                 input_reported, output_reported, cache_read_reported, cache_creation_reported,
+                 priced_count, denominator_reported, fresh_input_reported, total_reported,
                  input_token_semantics, total_cost_usd, avg_latency_ms)
             SELECT
                 d, a, p, m, rm, pm,
@@ -136,6 +150,14 @@ impl Database {
                 COALESCE(old.output_tokens, 0) + new_out,
                 COALESCE(old.cache_read_tokens, 0) + new_cr,
                 COALESCE(old.cache_creation_tokens, 0) + new_cc,
+                COALESCE(MAX(old.input_reported, old.input_tokens > 0), 0) + new_in_reported,
+                COALESCE(MAX(old.output_reported, old.output_tokens > 0), 0) + new_out_reported,
+                COALESCE(MAX(old.cache_read_reported, old.cache_read_tokens > 0), 0) + new_cr_reported,
+                COALESCE(MAX(old.cache_creation_reported, old.cache_creation_tokens > 0), 0) + new_cc_reported,
+                {old_priced} + new_priced,
+                COALESCE(old.denominator_reported, old.request_count = 1 AND {old_denominator_known}, 0) + new_denominator_known,
+                {old_fresh_known} + new_fresh_known,
+                COALESCE(old.total_reported, old.request_count = 1 AND {old_total_known}, 0) + new_total_known,
                 {INPUT_TOKEN_SEMANTICS_FRESH},
                 CAST(COALESCE(CAST(old.total_cost_usd AS REAL), 0) + new_cost AS TEXT),
                 CASE WHEN COALESCE(old.request_count, 0) + new_req > 0
@@ -150,6 +172,12 @@ impl Database {
                     COALESCE(l.request_model, '') as rm,
                     COALESCE(l.pricing_model, '') as pm,
                     COUNT(*) as new_req,
+                    SUM({priced}) AS new_priced, SUM({denominator_known}) AS new_denominator_known,
+                    SUM({fresh_known}) AS new_fresh_known, SUM({total_known}) AS new_total_known,
+                    SUM(l.input_reported OR l.input_tokens > 0) as new_in_reported,
+                    SUM(l.output_reported OR l.output_tokens > 0) as new_out_reported,
+                    SUM(l.cache_read_reported OR l.cache_read_tokens > 0) as new_cr_reported,
+                    SUM(l.cache_creation_reported OR l.cache_creation_tokens > 0) as new_cc_reported,
                     SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END) as new_succ,
                     COALESCE(SUM({fresh_detail_input}), 0) as new_in,
                     COALESCE(SUM(l.output_tokens), 0) as new_out,
@@ -278,6 +306,34 @@ mod tests {
                 row.get(0)
             })?;
         assert_eq!(remaining, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn retention_preserves_joint_coverage_on_incremental_rollups() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        // Positive cache hits, no cache-write field on a total-inclusive Codex
+        // request. The hit-rate denominator and total remain fully measured.
+        let old = 1_600_000_000i64;
+        for (id, cost, multiplier) in [("paid", "0.5", "1"), ("free", "0", "0.00")] {
+            {
+                let conn = crate::database::lock_conn!(db.conn);
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (request_id,provider_id,app_type,model,
+                        input_tokens,output_tokens,cache_read_tokens,input_token_semantics,total_cost_usd,
+                        cost_multiplier,latency_ms,status_code,created_at)
+                     VALUES (?1,'p','codex','fixture',100,10,50,1,?2,?3,1,200,?4)",
+                    rusqlite::params![id, cost, multiplier, old],
+                )?;
+            }
+            assert_eq!(db.rollup_and_prune(30)?, 1);
+        }
+        let conn = crate::database::lock_conn!(db.conn);
+        let counts: (i64,i64,i64,i64) = conn.query_row(
+            "SELECT request_count, priced_count, denominator_reported, total_reported FROM usage_daily_rollups",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+        )?;
+        assert_eq!(counts, (2, 2, 2, 2));
         Ok(())
     }
 

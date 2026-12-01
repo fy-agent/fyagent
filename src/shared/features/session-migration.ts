@@ -556,6 +556,31 @@ export function getSessionStableKey(session: {
 }
 
 /**
+ * Extracts the parent directory of an exported package path, preserving root
+ * boundaries (`/` for `/package.json`, `D:\` for `D:\package.json`).
+ */
+export function getParentDirectory(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (!trimmed) return "";
+  if (/^[/\\]+$/.test(trimmed)) return trimmed[0];
+  if (/^[A-Za-z]:[/\\]+$/.test(trimmed)) {
+    return `${trimmed.slice(0, 2)}${trimmed[2]}`;
+  }
+
+  const normalized = trimmed.replace(/[/\\]+$/, "");
+  const lastSlash = Math.max(
+    normalized.lastIndexOf("/"),
+    normalized.lastIndexOf("\\"),
+  );
+  if (lastSlash < 0) return normalized;
+  if (lastSlash === 0) return normalized[0];
+  if (lastSlash === 2 && /^[A-Za-z]:[/\\]/.test(normalized)) {
+    return normalized.slice(0, 3);
+  }
+  return normalized.slice(0, lastSlash);
+}
+
+/**
  * Computes a deterministic binding key for a restore confirmation action.
  * If user parameters do not change, the exact same requestId must be reused for idempotency.
  * Note: packageDigest is excluded because selected snapshotIds already uniquely cover content.
@@ -644,6 +669,128 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   provider_not_installed: "本地未安装该客户端",
 };
 
+const SAFE_SOURCE_UNREADABLE_EXACT_REASONS: ReadonlyMap<string, string> =
+  new Map([
+    [
+      "会话中没有可提取的完整问答，需要一条用户提问和随后的最终回复。",
+      "会话中没有可提取的完整问答，需要一条用户提问和随后的最终回复。",
+    ],
+    [
+      "无法确认提问和最终回复属于同一轮，不能将不同轮次导出为一组问答。",
+      "无法确认提问和最终回复属于同一轮，不能将不同轮次导出为一组问答。",
+    ],
+    ["会话文件为空", "会话文件为空，没有可导出的问答内容。"],
+    [
+      "会话文件应以唯一的 session_meta 会话头开头",
+      "会话文件应以唯一的 session_meta 会话头开头。",
+    ],
+    ["会话头缺少有效的 payload 对象", "会话头缺少有效的 payload 对象。"],
+    [
+      "no user or final-answer message survived extraction",
+      "会话中没有可提取的用户提问或最终答复。",
+    ],
+    ["session not found", "源存储中未找到该会话记录。"],
+    ["orphaned native parts", "源存储存在孤立消息片段，结构不完整。"],
+  ]);
+
+const SAFE_INDETERMINATE_EXACT_REASONS: ReadonlySet<string> = new Set([
+  "记录了最终回复事件，但找不到与之匹配的完整回复正文",
+  "记录缺少有效的 payload 对象",
+  "无法识别记录类型，或事件缺少 type 字段",
+  "用户消息的来源标记无法识别或相互冲突",
+  "用户消息的 content_item_kinds 必须为非空列表",
+  "用户消息的逐块 provenance 无法识别或相互冲突",
+  "用户消息的逐块 provenance 数量不匹配或格式损坏",
+  "用户消息的 content_item_kinds 与逐块 provenance 冲突",
+  "用户消息缺少可验证的来源标记 content_item_kinds",
+  "用户消息缺少有效的 input_text 正文块",
+  "最终回复缺少有效的 output_text 正文块",
+  "缺少回复阶段 phase，无法确认最终回复",
+  "用户消息事件缺少轮次 ID",
+  "用户消息事件缺少内容列表",
+  "用户消息事件缺少文本内容",
+  "用户消息事件包含未知内容类型",
+  "记录了用户消息事件，但找不到同一轮匹配的真实用户正文",
+  "已完成事件缺少有效的 item.type",
+  "助手消息事件缺少轮次 ID",
+  "同一轮出现重复的开始事件",
+  "同一轮出现重复的结束事件",
+  "助手消息事件缺少消息 ID",
+  "同一轮的助手消息事件 ID 重复",
+  "同一轮出现多个相同 ID 的助手回复正文",
+  "助手消息事件包含无法识别的回复阶段",
+  "助手回复正文与同一消息事件的内容不一致",
+  "助手回复正文和同一消息事件的阶段不一致",
+  "助手消息事件与正文顺序不符合本轮记录",
+  "记录了助手消息事件，但找不到同一轮同一消息 ID 的完整回复正文",
+  "轮次结束事件记录了助手消息，但同轮回复正文缺失或内容不匹配",
+  "同一轮存在多个与结束事件相同的正文，无法确认最终回复",
+]);
+
+function formatSafeDetailReason(
+  code: string,
+  detail: unknown,
+): string | undefined {
+  if (typeof detail !== "object" || detail === null) {
+    return undefined;
+  }
+  const rawReason = (detail as Record<string, unknown>).reason;
+  if (typeof rawReason !== "string") {
+    return undefined;
+  }
+  const reason = rawReason.trim();
+  if (!reason) {
+    return undefined;
+  }
+
+  if (code === "sourceUnreadable") {
+    const exact = SAFE_SOURCE_UNREADABLE_EXACT_REASONS.get(reason);
+    if (exact) {
+      return exact;
+    }
+    const malformedLine = reason.match(/^JSONL 第 (\d+) 行格式错误/);
+    if (malformedLine) {
+      return `会话文件 JSONL 第 ${malformedLine[1]} 行格式错误，请检查 JSON 语法或重复字段。`;
+    }
+    const badTimestampLine = reason.match(/^JSONL 第 (\d+) 行的时间戳无效/);
+    if (badTimestampLine) {
+      return `会话文件 JSONL 第 ${badTimestampLine[1]} 行的时间戳无效。`;
+    }
+    const unreadableLine = reason.match(/^无法读取 JSONL 第 (\d+) 行/);
+    if (unreadableLine) {
+      return `无法读取会话文件 JSONL 第 ${unreadableLine[1]} 行，请检查文件编码与完整性。`;
+    }
+    if (reason.startsWith("无法解压 Codex 会话")) {
+      return "无法解压压缩格式的 Codex 会话文件，请检查文件是否完整。";
+    }
+    const headerField = reason.match(
+      /^会话头的 (id|cli_version) 必须为非空字符串$/,
+    );
+    if (headerField) {
+      return `会话头的 ${headerField[1]} 必须为非空字符串。`;
+    }
+    return undefined;
+  }
+
+  if (code === "finalAnswerIndeterminate") {
+    if (SAFE_INDETERMINATE_EXACT_REASONS.has(reason)) {
+      return `${ERROR_CODE_MESSAGES.finalAnswerIndeterminate}（${reason}）`;
+    }
+    if (reason.startsWith("无法识别的回复记录类型")) {
+      return `${ERROR_CODE_MESSAGES.finalAnswerIndeterminate}（包含无法识别的回复记录类型）`;
+    }
+    if (reason.startsWith("无法识别的消息角色")) {
+      return `${ERROR_CODE_MESSAGES.finalAnswerIndeterminate}（包含无法识别的消息角色）`;
+    }
+    if (reason.startsWith("无法识别的回复阶段")) {
+      return `${ERROR_CODE_MESSAGES.finalAnswerIndeterminate}（包含无法识别的回复阶段）`;
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
 /**
  * Parses structured error payloads or JSON strings from native Tauri IPC
  * into clean, user-friendly Chinese messages without raw internal JSON or jargon.
@@ -704,10 +851,15 @@ export function parseMigrationError(err: unknown): ParsedMigrationError {
     )
       ? ERROR_CODE_MESSAGES[code]
       : undefined;
+    const safeDetailMessage = knownMessage
+      ? formatSafeDetailReason(code, rec.detail)
+      : undefined;
     return {
       code: knownMessage ? code : "unknown",
       message:
-        knownMessage || "会话操作未完成，请检查当前状态后重试或核对恢复记录",
+        safeDetailMessage ||
+        knownMessage ||
+        "会话操作未完成，请检查当前状态后重试或核对恢复记录",
       detail: detailStr,
     };
   }

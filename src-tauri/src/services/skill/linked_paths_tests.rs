@@ -16,8 +16,6 @@ struct HomeGuard(Option<std::ffi::OsString>);
 #[cfg(target_os = "windows")]
 impl HomeGuard {
     fn set(home: &Path) -> Self {
-        crate::initialize_windows_user_context()
-            .expect("initialize the real Windows Shell-user context for linked-path tests");
         let guard = Self(std::env::var_os("FYAGENT_TEST_HOME"));
         std::env::set_var("FYAGENT_TEST_HOME", home);
         crate::settings::reload_settings().unwrap();

@@ -528,8 +528,11 @@ describe("first-use software guide", () => {
     );
     expect(screen.queryByRole("heading", { name: "Codex" })).toBeNull();
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "进行配置" })).toBeDisabled(),
+      expect(
+        screen.queryByRole("button", { name: "进行配置" }),
+      ).not.toBeInTheDocument(),
     );
+    expect(await screen.findByRole("button", { name: "安装" })).toBeVisible();
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
     expect(ports.agentInstallReadiness.preflight).not.toHaveBeenCalled();
   });
@@ -610,7 +613,7 @@ describe("first-use software guide", () => {
       }
       await user.click(
         screen.getByRole("button", {
-          name: action === "complete" ? "查看全部软件" : "跳过引导",
+          name: "查看全部软件",
         }),
       );
       expect(
@@ -654,7 +657,7 @@ describe("first-use software guide", () => {
     ports.settings.dismissFirstUseGuide = vi.fn(() => write.promise);
     renderPage(ports);
     await user.dblClick(
-      await screen.findByRole("button", { name: "跳过引导" }),
+      await screen.findByRole("button", { name: "查看全部软件" }),
     );
     expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "日常办公" })).toBeDisabled();
@@ -747,7 +750,9 @@ describe("first-use software guide", () => {
         </MemoryRouter>
       );
       const rendered = render(view(true));
-      await user.click(await screen.findByRole("button", { name: "跳过引导" }));
+      await user.click(
+        await screen.findByRole("button", { name: "查看全部软件" }),
+      );
       rendered.rerender(view(false));
       await user.click(screen.getByRole("button", { name: "Other page" }));
       await act(async () => {
@@ -764,7 +769,7 @@ describe("first-use software guide", () => {
         expect(
           await screen.findByText("暂时无法保存引导状态，请重试。"),
         ).toBeVisible();
-        await user.click(screen.getByRole("button", { name: "跳过引导" }));
+        await user.click(screen.getByRole("button", { name: "查看全部软件" }));
       }
       await screen.findByRole("heading", { name: "我的 AI 软件" });
       await waitFor(() =>
@@ -854,6 +859,12 @@ function configureButton(name: (typeof CATALOG_NAMES)[number]) {
   });
 }
 
+function queryConfigureButton(name: (typeof CATALOG_NAMES)[number]) {
+  return within(directoryArticle(name)).queryByRole("button", {
+    name: "进行配置",
+  });
+}
+
 describe("V3 Agent directory and configuration shell", () => {
   it("waits for the local directory snapshot before announcing a usable startup surface", async () => {
     const signal = vi
@@ -914,14 +925,20 @@ describe("V3 Agent directory and configuration shell", () => {
     },
   );
 
-  it("keeps 安装前检查 on a cli_tooling card whose install state is unknown", async () => {
+  it("keeps 安装 and rescan entry on a cli_tooling card whose install state is unknown without showing 当前不可用", async () => {
+    const user = userEvent.setup();
     const ports = configuredPorts();
+    let grokState: AgentInstallReadiness["installState"] = "unknown";
     ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
       agentId === "grokbuild"
-        ? readiness(agentId, "unknown", {
+        ? readiness(agentId, grokState, {
             sourceKind: "cli_tooling",
-            inventoryState: "unknown",
-            allowedActions: ["install"],
+            inventoryState: grokState === "installed" ? "single" : "unknown",
+            allowedActions: grokState === "installed" ? [] : ["install"],
+            configurationEligibility:
+              grokState === "installed"
+                ? { state: "eligible", evidence: "cli_runnable" }
+                : { state: "unknown", evidence: "none" },
           })
         : readiness(agentId, "installed"),
     );
@@ -936,6 +953,16 @@ describe("V3 Agent directory and configuration shell", () => {
       await within(card).findByRole("button", { name: "安装" }),
     ).toBeVisible();
     expect(within(card).getByText("状态未知")).toBeVisible();
+    expect(within(card).queryByText("当前不可用")).not.toBeInTheDocument();
+
+    const rescan = await screen.findByRole("button", { name: "重新扫描" });
+    expect(rescan).toBeEnabled();
+    grokState = "installed";
+    await user.click(rescan);
+    await waitFor(() => expect(configureButton("Grok Build")).toBeEnabled());
+    expect(
+      within(directoryArticle("Grok Build")).queryByText("状态未知"),
+    ).toBeNull();
   });
 
   it("shows all catalog rows immediately and settles readiness progressively", async () => {
@@ -989,7 +1016,7 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(ports.agentInstallReadiness.get).toHaveBeenCalled();
 
     for (const name of CATALOG_NAMES) {
-      expect(configureButton(name)).toBeDisabled();
+      expect(queryConfigureButton(name)).not.toBeInTheDocument();
       expect(
         within(directoryArticle(name)).getByText("正在扫描"),
       ).toBeVisible();
@@ -998,7 +1025,7 @@ describe("V3 Agent directory and configuration shell", () => {
     reads.qoderwork.resolve(readiness("qoderwork", "installed"));
     await waitFor(() => expect(screen.getByText("已发现 1 个")).toBeVisible());
     await waitFor(() => expect(configureButton("QoderWork CN")).toBeEnabled());
-    expect(configureButton("Codex")).toBeDisabled();
+    expect(queryConfigureButton("Codex")).not.toBeInTheDocument();
     expect(
       within(directoryArticle("Codex")).getByText("正在扫描"),
     ).toBeVisible();
@@ -1015,15 +1042,22 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(screen.getAllByRole("article")).toHaveLength(8);
     expect(configureButton("QoderWork CN")).toBeEnabled();
     expect(configureButton("WorkBuddy")).toBeEnabled();
-    expect(configureButton("TRAE Work CN")).toBeDisabled();
-    expect(configureButton("Grok Build")).toBeDisabled();
-    expect(configureButton("Codex")).toBeDisabled();
-    expect(configureButton("Claude Code")).toBeDisabled();
-    expect(configureButton("OpenCode")).toBeDisabled();
-    expect(configureButton("Oh My Pi (omp)")).toBeDisabled();
+    expect(
+      within(directoryArticle("QoderWork CN")).getByText("已安装"),
+    ).toBeVisible();
+    expect(
+      within(directoryArticle("WorkBuddy")).getByText("已检测"),
+    ).toBeVisible();
+    expect(queryConfigureButton("TRAE Work CN")).not.toBeInTheDocument();
+    expect(queryConfigureButton("Grok Build")).not.toBeInTheDocument();
+    expect(queryConfigureButton("Codex")).not.toBeInTheDocument();
+    expect(queryConfigureButton("Claude Code")).not.toBeInTheDocument();
+    expect(queryConfigureButton("OpenCode")).not.toBeInTheDocument();
+    expect(queryConfigureButton("Oh My Pi (omp)")).not.toBeInTheDocument();
     expect(
       within(directoryArticle("TRAE Work CN")).getByText("状态未知"),
     ).toBeVisible();
+    expect(within(directoryArticle("Codex")).getByText("未安装")).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "安装" }),
     ).not.toBeInTheDocument();
@@ -1053,7 +1087,7 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(
       screen.queryByText("未发现已安装的 AI 软件"),
     ).not.toBeInTheDocument();
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
 
     vi.mocked(ports.agentInstallReadiness.get).mockRejectedValue(
       new Error("readiness offline"),
@@ -1063,7 +1097,7 @@ describe("V3 Agent directory and configuration shell", () => {
       await screen.findByText(/本次扫描未能读取任何软件状态/),
     ).toHaveTextContent("已保留上次成功结果");
     expect(screen.getAllByRole("article")).toHaveLength(8);
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
     expect(
       within(directoryArticle("QoderWork CN")).getByText("读取失败"),
     ).toBeVisible();
@@ -1086,9 +1120,9 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toHaveTextContent("请重试");
     const card = directoryArticle("QoderWork CN");
     expect(within(card).getByText("读取失败")).toBeVisible();
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
     expect(
-      within(card).queryByRole("button", { name: /^安装$|^更新$/ }),
+      within(card).queryByRole("button", { name: /^(?:安装|更新)$/ }),
     ).not.toBeInTheDocument();
     expect(ports.agentInstallReadiness.preflight).not.toHaveBeenCalled();
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
@@ -1270,7 +1304,7 @@ describe("V3 Agent directory and configuration shell", () => {
       within(dialog).getByRole("button", { name: "检查并继续" }),
     ).toBeDisabled();
     await user.click(within(dialog).getByRole("button", { name: "取消" }));
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
     expect(ports.agentInstallReadiness.preflight).not.toHaveBeenCalled();
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
   });
@@ -1302,7 +1336,7 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(
       screen.queryByRole("dialog", { name: "安装 QoderWork CN" }),
     ).not.toBeInTheDocument();
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
     expect(ports.agentInstallReadiness.getActionJob).not.toHaveBeenCalled();
   });
@@ -1334,9 +1368,7 @@ describe("V3 Agent directory and configuration shell", () => {
       await screen.findByRole("button", { name: "重新扫描" }),
     ).toBeEnabled();
     const card = directoryArticle("Grok Build");
-    await user.click(
-      await within(card).findByRole("button", { name: "更新" }),
-    );
+    await user.click(await within(card).findByRole("button", { name: "更新" }));
     expect(
       await within(card).findByText(/当前安装来源或位置无法确认/),
     ).toHaveTextContent(
@@ -1345,21 +1377,19 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(configureButton("Grok Build")).toBeEnabled();
     expect(within(card).queryByText("官方资料与许可")).not.toBeInTheDocument();
     await user.click(configureButton("Grok Build"));
-    const configView = await screen.findByRole("region", {
+    const detail = await screen.findByRole("region", {
       name: "Grok Build 配置",
     });
-    await user.click(within(configView).getByText("官方资料与许可"));
+    await user.click(within(detail).getByText("官方资料与许可"));
     expect(
-      within(configView).getByRole("button", {
-        name: /打开 Grok Build 官方页面/,
-      }),
+      within(detail).getByRole("button", { name: /打开 Grok Build 官方页面/ }),
     ).toBeVisible();
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
     expect(ports.tooling.installNative).not.toHaveBeenCalled();
     expect(ports.tooling.installOfficialNpm).not.toHaveBeenCalled();
   });
 
-  it("offers 安装前检查 only when not_installed and backend allows it, then waits for readback", async () => {
+  it("offers 安装 only when not_installed and backend allows it, then waits for readback", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
     const downloadJob = deferred<AgentActionJobSnapshot>();
@@ -1407,7 +1437,7 @@ describe("V3 Agent directory and configuration shell", () => {
         name: "安装",
       }),
     ).not.toBeInTheDocument();
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
 
     await user.click(
       within(directoryArticle("QoderWork CN")).getByRole("button", {
@@ -1419,7 +1449,7 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(
       await within(directoryArticle("QoderWork CN")).findByText("正在检查来源"),
     ).toBeVisible();
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
     expect(ports.agentInstallReadiness.startAction).toHaveBeenCalledWith({
       agentId: "qoderwork",
       action: "install",
@@ -1453,7 +1483,7 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(
       within(directoryArticle("QoderWork CN")).queryByText(/0 B\/s/),
     ).not.toBeInTheDocument();
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
     expect(ports.agentInstallReadiness.startAction).toHaveBeenCalledTimes(1);
 
     actionJob.resolve({
@@ -1471,7 +1501,7 @@ describe("V3 Agent directory and configuration shell", () => {
         "正在更新安装状态",
       ),
     ).toBeVisible();
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
 
     postActionRead.resolve(
       readiness("qoderwork", "installed", { allowedActions: [] }),
@@ -1609,7 +1639,7 @@ describe("V3 Agent directory and configuration shell", () => {
         name: "选择安装目标",
       }),
     ).toBeEnabled();
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
   });
 
   it("does not enable configure after a succeeded job until readback proves installation", async () => {
@@ -1668,7 +1698,7 @@ describe("V3 Agent directory and configuration shell", () => {
         "正在更新安装状态",
       ),
     ).toBeVisible();
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
 
     postActionRead.resolve(
       readiness("qoderwork", "not_installed", { allowedActions: ["install"] }),
@@ -1680,7 +1710,7 @@ describe("V3 Agent directory and configuration shell", () => {
         }),
       ).toBeVisible(),
     );
-    expect(configureButton("QoderWork CN")).toBeDisabled();
+    expect(queryConfigureButton("QoderWork CN")).not.toBeInTheDocument();
   });
 
   it("keeps official-installer window copy on the directory card after Windows handoff", async () => {
@@ -1755,7 +1785,7 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeVisible();
   });
 
-  it("offers 更新前检查 only when the product allows it, installed, update_available, and backend allows it", async () => {
+  it("offers 更新 only when the product allows it, installed, update_available, and backend allows it", async () => {
     const ports = configuredPorts();
     ports.agentInstallReadiness.get = vi.fn(async (agentId: AgentCatalogId) => {
       if (agentId === "opencode") {
@@ -1866,7 +1896,7 @@ describe("V3 Agent directory and configuration shell", () => {
       "button",
       { name: "安装" },
     );
-    expect(configureButton("Codex")).toBeDisabled();
+    expect(queryConfigureButton("Codex")).not.toBeInTheDocument();
     await user.click(install);
     expect(ports.codexDesktop.startInstall).not.toHaveBeenCalled();
     await user.click(await screen.findByRole("button", { name: "开始安装" }));
@@ -2244,5 +2274,309 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeVisible();
     expect(screen.queryByRole("article")).not.toBeInTheDocument();
     expect(ports.catalog.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps directory cards low-noise without default official link foldouts or blame-shifting auth copy", async () => {
+    const ports = configuredPorts();
+    ports.agentAuth.getObservation = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? {
+            kind: "fyagent_managed" as const,
+            contractVersion: 1 as const,
+            agentId,
+            ownership: "fyagent_managed" as const,
+            authority: "verified" as const,
+            destination: "auth_center" as const,
+            allowedIntents: [],
+            checkedAt: "2026-08-30T00:00:00Z",
+            reasonCodes: ["managed_by_auth_center" as const],
+          }
+        : {
+            kind: "handoff_only" as const,
+            contractVersion: 1 as const,
+            agentId,
+            ownership: "agent_owned" as const,
+            authority: "unverified" as const,
+            allowedIntents: ["login" as const],
+            checkedAt: "2026-08-30T00:00:00Z",
+            reasonCodes: ["handoff_only" as const],
+          },
+    );
+    renderPage(ports);
+
+    expect(
+      await screen.findByRole("button", { name: "重新扫描" }),
+    ).toBeEnabled();
+    expect(screen.queryByText("官方资料与许可")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/请在“账号与认证”中管理/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/请在官方应用中登录/)).not.toBeInTheDocument();
+    expect(
+      within(directoryArticle("Oh My Pi (omp)")).getByText(
+        "轻量命令行编程助手，可接入多家大模型服务并自定义默认模型。",
+      ),
+    ).toBeVisible();
+  });
+
+  it("shows the current configuration and next-step overview card above tabs on Codex configuration", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    ports.providers.getSummary = vi.fn(async (app) => ({
+      currentId: "saved",
+      providers: {
+        saved: {
+          id: "saved",
+          name: "DeepSeek",
+          modelId: "gpt-5.4",
+        },
+      },
+      writeTargets: [],
+      live: {
+        target: app,
+        state: "configured" as const,
+        exists: true as const,
+        connection: {
+          modelId: "gpt-5.4",
+          baseUrl: "https://api.example/v1",
+          protocol: "responses" as const,
+        },
+      },
+    }));
+    ports.skills.getInstalled = vi.fn(async () => [
+      {
+        id: "review",
+        name: "Review Companion",
+        description: "审查交互与状态反馈",
+        directory: "review-companion",
+        repoOwner: "fyagent",
+        repoName: "skills-review",
+        apps: createSkillAssignments(["claude"]),
+        installedAt: 1,
+        updatedAt: 2,
+      },
+    ]);
+    renderPage(ports, "/agents?target=codex&section=models");
+
+    const overview = await screen.findByRole("region", {
+      name: "当前配置与下一步",
+    });
+    expect(overview).toBeVisible();
+    expect(await within(overview).findByText("gpt-5.4")).toBeVisible();
+    expect(await within(overview).findByText("0 / 1 个")).toBeVisible();
+    expect(await within(overview).findByText("1 / 2 个")).toBeVisible();
+    await user.click(
+      within(overview).getByRole("button", { name: "去启用 Skills" }),
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/agents?target=codex&section=skills",
+    );
+  });
+
+  it("keeps AgentOverviewCard honest for fresh Codex, missing live files, Grok CLI, OpenCode provider auth, and keyless omp", async () => {
+    const ports = configuredPorts();
+    ports.providers.getSummary = vi.fn(async (app) => ({
+      currentId: "stale-db-row",
+      providers: {
+        "stale-db-row": {
+          id: "stale-db-row",
+          name: "Stale DB",
+          modelId: "stale-model",
+        },
+      },
+      writeTargets: [],
+      live: {
+        target: app,
+        state: "missing" as const,
+        exists: false as const,
+        connection: null,
+      },
+    }));
+    ports.managedAuth.getOverview = vi.fn(async () => ({
+      contractVersion: 1 as const,
+      checkedAt: "2026-09-03T08:00:00Z",
+      providers: [],
+      accounts: [],
+      connections: [
+        {
+          connectionId: `mc1:${"1".repeat(32)}`,
+          revision: `mr1:${"a".repeat(64)}`,
+          consumer: "codex" as const,
+          targetId: null,
+          targetLabel: "Codex",
+          provider: "openai" as const,
+          accountId: null,
+          authStatus: "disconnected" as const,
+          credentialManager: "codex" as const,
+          requestMode: "official_subscription" as const,
+          requestProviderLabel: "openai",
+          officialSessionPreserved: false,
+          pendingRestart: false,
+          allowedActions: ["refresh" as const],
+          checkedAt: "2026-09-03T08:00:00Z",
+          reasonCodes: [],
+        },
+        {
+          connectionId: `mc1:${"2".repeat(32)}`,
+          revision: `mr1:${"b".repeat(64)}`,
+          consumer: "grokbuild" as const,
+          targetId: null,
+          targetLabel: "Grok Build",
+          provider: "xai" as const,
+          accountId: null,
+          authStatus: "disconnected" as const,
+          credentialManager: "unavailable" as const,
+          requestMode: "unknown" as const,
+          requestProviderLabel: null,
+          officialSessionPreserved: null,
+          pendingRestart: false,
+          allowedActions: ["refresh" as const],
+          checkedAt: "2026-09-03T08:00:00Z",
+          reasonCodes: ["native_projection_unavailable" as const],
+        },
+        {
+          connectionId: `mc1:${"3".repeat(32)}`,
+          revision: `mr1:${"c".repeat(64)}`,
+          consumer: "opencode" as const,
+          targetId: null,
+          targetLabel: "OpenCode",
+          provider: "openai" as const,
+          accountId: null,
+          authStatus: "disconnected" as const,
+          credentialManager: "unavailable" as const,
+          requestMode: "provider_connections" as const,
+          requestProviderLabel: null,
+          officialSessionPreserved: null,
+          pendingRestart: false,
+          allowedActions: ["refresh" as const],
+          checkedAt: "2026-09-03T08:00:00Z",
+          reasonCodes: [],
+        },
+      ],
+      activeSessions: [],
+      reasonCodes: [],
+    }));
+    ports.agentAuth.getObservation = vi.fn(async (agentId) =>
+      agentId === "opencode"
+        ? {
+            contractVersion: 1 as const,
+            agentId,
+            kind: "provider_connections" as const,
+            ownership: "provider_owned" as const,
+            authority: "verified" as const,
+            state: "configured" as const,
+            providers: [{ providerId: "anthropic", label: "Anthropic" }],
+            allowedIntents: [],
+            checkedAt: "2026-09-03T08:00:00Z",
+            reasonCodes: [],
+          }
+        : {
+            contractVersion: 1 as const,
+            agentId,
+            kind: "handoff_only" as const,
+            ownership: "agent_owned" as const,
+            authority: "unverified" as const,
+            allowedIntents: ["login" as const],
+            checkedAt: "2026-09-03T08:00:00Z",
+            reasonCodes: ["handoff_only" as const],
+          },
+    );
+    ports.ompModels.readConfig = vi.fn(async () => ({
+      profile: "default",
+      modelsPath: "~/.omp/models.yml",
+      configPath: "~/.omp/config.yml",
+      modelsRevision: "m1",
+      configRevision: "c1",
+      defaultModel: "ollama/qwen3",
+      modelsFileStatus: "ok" as const,
+      configFileStatus: "ok" as const,
+      providers: [
+        {
+          id: "ollama",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          api: "openai-completions",
+          auth: "none",
+          hasApiKey: false,
+          hasCommandKey: false,
+          models: [{ id: "qwen3", name: "Qwen 3" }],
+        },
+      ],
+    }));
+
+    const codexView = renderPage(ports, "/agents?target=codex&section=models");
+    const codexOverview = await screen.findByRole("region", {
+      name: "当前配置与下一步",
+    });
+    expect(await within(codexOverview).findByText("尚未配置")).toBeVisible();
+    expect(
+      within(codexOverview).queryByText("官方订阅"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(codexOverview).queryByText("stale-model"),
+    ).not.toBeInTheDocument();
+    codexView.unmount();
+
+    const grokView = renderPage(
+      ports,
+      "/agents?target=grokbuild&section=models",
+    );
+    const grokOverview = await screen.findByRole("region", {
+      name: "当前配置与下一步",
+    });
+    expect(await within(grokOverview).findByText("尚未配置")).toBeVisible();
+    expect(
+      await within(grokOverview).findByText("官方 CLI 登录"),
+    ).toBeVisible();
+    expect(
+      within(grokOverview).queryByText("账号已保存（未连接）"),
+    ).not.toBeInTheDocument();
+    grokView.unmount();
+
+    const openCodeView = renderPage(
+      ports,
+      "/agents?target=opencode&section=models",
+    );
+    const openCodeOverview = await screen.findByRole("region", {
+      name: "当前配置与下一步",
+    });
+    const openCodeAuthRow = within(openCodeOverview)
+      .getByText("认证状态")
+      .closest("div")!;
+    expect(
+      await within(openCodeAuthRow).findByText("已连接 1 个服务商"),
+    ).toBeVisible();
+    openCodeView.unmount();
+
+    const ompView = renderPage(ports, "/agents?target=omp&section=models");
+    const ompOverview = await screen.findByRole("region", {
+      name: "当前配置与下一步",
+    });
+    expect(await within(ompOverview).findByText("本地无鉴权")).toBeVisible();
+    expect(
+      within(ompOverview).queryByText("API Key 鉴权"),
+    ).not.toBeInTheDocument();
+    ompView.unmount();
+  });
+
+  it("retains official source and license disclosure on uninstalled directory cards", async () => {
+    const ports = configuredPorts();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "workbuddy"
+        ? readiness(agentId, "not_installed", {
+            allowedActions: ["install"],
+          })
+        : readiness(agentId, "installed"),
+    );
+    renderPage(ports);
+
+    expect(
+      await screen.findByRole("button", { name: "重新扫描" }),
+    ).toBeEnabled();
+    expect(
+      within(directoryArticle("WorkBuddy")).getByText("官方资料与许可"),
+    ).toBeVisible();
+    expect(
+      within(directoryArticle("Claude Code")).queryByText("官方资料与许可"),
+    ).not.toBeInTheDocument();
   });
 });

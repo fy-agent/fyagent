@@ -58,7 +58,9 @@ import {
   type AgentLifecycleActionView,
 } from "./useAgentLifecycleAction";
 import { AgentAuthStatusPanel } from "./AgentAuthStatusPanel";
+import { AgentSourceLinks } from "./AgentSourceLinks";
 import { AgentInstallConfirmation } from "./AgentInstallConfirmation";
+import { getAgentIntro } from "./intros";
 
 function isInstalledReadiness(
   data: AgentInstallReadiness | undefined,
@@ -74,15 +76,34 @@ function scanButtonLabel(
   return "开始扫描";
 }
 
-function rowKindCopy(observation: AgentDirectoryRowObservation): string | null {
-  if (observation.refreshing) return "正在刷新";
+function rowStatusBadge(observation: AgentDirectoryRowObservation): {
+  label: string;
+  status: "installed" | "not-installed" | "warning" | "unknown" | "error";
+} | null {
+  if (observation.refreshing) {
+    return { label: "正在刷新", status: "warning" };
+  }
   if (observation.kind === "pending") return null;
   if (observation.readFailed && !isInstalledReadiness(observation.readiness)) {
-    return "读取失败";
+    return { label: "读取失败", status: "error" };
   }
-  if (observation.kind === "error") return "读取失败";
-  if (observation.kind === "unknown") return "状态未知";
-  if (observation.kind === "unavailable") return "当前不可用";
+  if (observation.kind === "error") {
+    return { label: "读取失败", status: "error" };
+  }
+  if (observation.kind === "installed") {
+    return observation.readiness?.installState === "installed_not_runnable"
+      ? { label: "已检测", status: "warning" }
+      : { label: "已安装", status: "installed" };
+  }
+  if (observation.kind === "not_installed") {
+    return { label: "未安装", status: "not-installed" };
+  }
+  if (observation.kind === "unknown") {
+    return { label: "状态未知", status: "unknown" };
+  }
+  if (observation.kind === "unavailable") {
+    return { label: "当前不可用", status: "unknown" };
+  }
   return null;
 }
 
@@ -150,13 +171,6 @@ function codexBusyCopy(projection: CodexDirectoryActionProjection): string {
   }
 }
 
-function directoryCardDescription(entry: AgentCatalogEntry): string {
-  if (entry.id === "omp" && /models\.yml/i.test(entry.description)) {
-    return "轻量终端编码 Agent，支持多服务商模型配置与自定义默认模型。";
-  }
-  return entry.description;
-}
-
 function DirectoryCardShell({
   entry,
   observation,
@@ -176,9 +190,13 @@ function DirectoryCardShell({
   success?: string | null;
   onConfigure: (agentId: AgentCatalogId) => void;
 }) {
-  const kindCopy = rowKindCopy(observation);
+  const statusBadge = rowStatusBadge(observation);
   const configurable = observation.configurable && !lifecycleBusy;
   const officialOnly = isOfficialOnlyAgent(entry.id);
+  const description =
+    entry.id === "omp"
+      ? (getAgentIntro("omp")?.paragraphs[0] ?? entry.description)
+      : entry.description;
   return (
     <article
       className="fy-agent-directory-card"
@@ -190,41 +208,43 @@ function DirectoryCardShell({
       <div className="fy-agent-directory-card-copy">
         <div className="fy-agent-directory-card-heading">
           <h2>{entry.displayName}</h2>
+          {statusBadge ? (
+            <span
+              className="fy-agent-directory-status"
+              data-status={statusBadge.status}
+            >
+              {statusBadge.label}
+            </span>
+          ) : null}
           {officialOnly ? (
             <span className="fy-agent-official-only-badge">仅支持官方模型</span>
           ) : null}
-          {kindCopy ? (
-            <span
-              className="fy-agent-directory-status"
-              data-status={
-                observation.kind === "error" || observation.readFailed
-                  ? "error"
-                  : observation.kind === "unknown" ||
-                      observation.kind === "unavailable"
-                    ? "unknown"
-                    : "warning"
-              }
-            >
-              {kindCopy}
-            </span>
-          ) : null}
         </div>
-        <p className="fy-agent-directory-description">
-          {directoryCardDescription(entry)}
-        </p>
+        <p className="fy-agent-directory-description">{description}</p>
         {configurationObservationCopy(observation.readiness) ? (
           <p className="fy-agent-directory-card-feedback" data-tone="info">
             {configurationObservationCopy(observation.readiness)}
           </p>
         ) : null}
         {authSlot}
+        {!configurable && entry.officialLinks.length > 0 ? (
+          <details className="fy-agent-source-details">
+            <summary>官方资料与许可</summary>
+            <AgentSourceLinks catalogLinks={entry.officialLinks} />
+          </details>
+        ) : null}
         <DirectoryActionFeedback error={error} success={success ?? null} />
       </div>
       <div className="fy-agent-directory-card-actions">
         {lifecycleSlot}
-        <Button disabled={!configurable} onClick={() => onConfigure(entry.id)}>
-          进行配置
-        </Button>
+        {configurable ? (
+          <Button
+            className="fy-control-button-primary"
+            onClick={() => onConfigure(entry.id)}
+          >
+            进行配置
+          </Button>
+        ) : null}
       </div>
     </article>
   );
@@ -480,6 +500,7 @@ function GenericLifecycleSlot({
 }) {
   return (
     <AgentLifecycleActionSlot
+      emphasizePrimary={!observation.configurable}
       view={genericLifecycleSlotView(
         observation,
         scanningCopy,
@@ -586,6 +607,7 @@ function CodexLifecycleSlot({
 }) {
   return (
     <AgentLifecycleActionSlot
+      emphasizePrimary={!observation.configurable}
       view={codexLifecycleSlotView(
         scanningCopy,
         observation,

@@ -189,7 +189,6 @@ export function AgentsPage() {
         />
       ) : catalogEntry && directoryEntry ? (
         <AgentConfiguration
-          key={directoryEntry.agentId}
           entry={directoryEntry}
           catalogEntry={catalogEntry}
           section={section}

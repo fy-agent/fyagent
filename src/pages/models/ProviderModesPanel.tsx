@@ -16,9 +16,12 @@ import {
 } from "../../domain/configuration/modelsDev";
 import { resolveModelMetadata } from "../../domain/configuration/modelMetadata";
 import { codexPresetModelSources } from "../../domain/configuration/presets/presetModelMetadata";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { formatSnapshotAppLabel } from "../../shared/features/change-snapshots-ui/formatters";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { useFeatures } from "../../shared/features/provider";
-import { formatQuitAppHint } from "../../shared/platform/shortcuts";
 import { featureKeys } from "../../shared/features/queries";
+import { formatQuitAppHint } from "../../shared/platform/shortcuts";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import { FeatureTabs, FeatureTabPanel } from "../../shared/ui/FeatureTabs";
@@ -63,14 +66,12 @@ export function ProviderModesPanel({
   disabled,
   view,
   onViewChange,
-  onConfigChanged,
 }: {
   app: App;
   active: boolean;
   disabled: boolean;
   view: AppMode;
   onViewChange: (mode: AppMode) => void;
-  onConfigChanged?: () => void;
 }) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
@@ -153,7 +154,6 @@ export function ProviderModesPanel({
       const warning = await operation();
       applied = true;
       await refresh();
-      onConfigChanged?.();
       if (typeof warning === "string" && warning) setNotice({ text: warning });
       else if (success) setNotice({ text: success });
       return true;
@@ -183,18 +183,48 @@ export function ProviderModesPanel({
     );
     setEnter(target);
   };
+  const notifySnapshotIfPresent = (result: unknown, summary: string) => {
+    if (
+      result &&
+      typeof result === "object" &&
+      "snapshotId" in result &&
+      isChangeSnapshotId((result as { snapshotId?: unknown }).snapshotId)
+    ) {
+      notifyUndoableChange({
+        snapshotId: (result as { snapshotId: string }).snapshotId,
+        summary,
+        apps: [app],
+      });
+    }
+  };
   const switchDirect = (id?: string) =>
     perform(
       async () => {
         if (current?.mode !== "direct")
           await ports.providers.setMode(app, false);
-        if (id && current?.directProviderId !== id)
-          await ports.providers.switch(app, id);
+        if (id && current?.directProviderId !== id) {
+          const result = await ports.providers.switch(app, id);
+          const targetName = providers.data?.[id]?.name;
+          notifySnapshotIfPresent(
+            result,
+            targetName
+              ? `切换 ${formatSnapshotAppLabel(app)} 模型为 ${targetName}`
+              : `切换 ${formatSnapshotAppLabel(app)} 模型配置`,
+          );
+        }
       },
       app === "codex"
         ? "已切换为直连。请重新打开 Codex 使配置生效。"
         : "已切换为直连。",
     );
+  const switchRoute = (provider: Provider, label: string) =>
+    perform(async () => {
+      const result = await ports.providers.setRoute(app, provider.id);
+      notifySnapshotIfPresent(
+        result,
+        `${label}${formatSnapshotAppLabel(app)} 供应商为 ${provider.name}`,
+      );
+    });
   const providerRow = (provider: Provider) => {
     const member = members.find((item) => item.providerId === provider.id);
     const official = isOfficialAccount(app, provider);
@@ -250,9 +280,7 @@ export function ProviderModesPanel({
               }
               onClick={() =>
                 current?.mode === "route"
-                  ? void perform(() =>
-                      ports.providers.setRoute(app, provider.id),
-                    )
+                  ? void switchRoute(provider, "切换 ")
                   : (setPick(provider.id), setEnter("route"))
               }
             >
@@ -278,9 +306,7 @@ export function ProviderModesPanel({
             !(app === "claude" && official) && (
               <Button
                 disabled={blocked || isDefault}
-                onClick={() =>
-                  void perform(() => ports.providers.setRoute(app, provider.id))
-                }
+                onClick={() => void switchRoute(provider, "设为默认 ")}
               >
                 {isDefault ? "默认供应商" : "设为默认供应商"}
               </Button>
@@ -411,7 +437,7 @@ export function ProviderModesPanel({
                       <InlineNotice tone="warning">
                         Codex 仍在使用旧模型列表。
                         {staleClients.others &&
-                          `桌面版请${formatQuitAppHint()}，编辑器插件请重启窗口。`}
+                          `桌面版请完全退出后重新打开${formatQuitAppHint()}，编辑器插件请重启窗口。`}
                         {staleClients.daemon && (
                           <Button
                             disabled={blocked}
@@ -609,7 +635,6 @@ export function ProviderModesPanel({
           onSaved={async () => {
             try {
               await refresh();
-              onConfigChanged?.();
               setNotice({ text: "模型已保存。" });
             } catch {
               setNotice({

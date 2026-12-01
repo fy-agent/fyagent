@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 
 import { getAgentBrand } from "../../shared/assets/agents";
 import { useFeatures } from "../../shared/features/provider";
@@ -122,6 +123,7 @@ async function checkExistingAgentConfiguration(
 export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const visible = usePersistentVisibility();
   const { setSearchParams } = usePersistentSearchParams();
   useFrontendReady();
@@ -185,8 +187,35 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
     }
   };
 
+  const handleQuickGoal = async (destination: string) => {
+    if (
+      selectingRef.current ||
+      !mounted.current ||
+      !visibleRef.current ||
+      dismissalRef.current === "pending"
+    ) {
+      return;
+    }
+    selectingRef.current = true;
+    setExistingConfigState(null);
+    publishDismissal("pending");
+    try {
+      await queryClient.cancelQueries({ queryKey: featureKeys.firstUseGuide });
+      const state = await ports.settings.dismissFirstUseGuide();
+      queryClient.setQueryData(featureKeys.firstUseGuide, state);
+      publishDismissal("idle");
+      if (mounted.current && visibleRef.current) {
+        navigate(destination);
+      }
+    } catch {
+      publishDismissal("error");
+    } finally {
+      selectingRef.current = false;
+    }
+  };
+
   const enterAgent = useCallback(
-    (
+    async (
       agentId: AgentCatalogId,
       intent: AgentConfigIntent,
       existingSummary?: string,
@@ -198,12 +227,21 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
       ) {
         return;
       }
-      void ports.settings
-        .dismissFirstUseGuide()
-        .then((state) => {
+      if (intent === "keep") {
+        publishDismissal("pending");
+        try {
+          await queryClient.cancelQueries({
+            queryKey: featureKeys.firstUseGuide,
+          });
+          const state = await ports.settings.dismissFirstUseGuide();
           queryClient.setQueryData(featureKeys.firstUseGuide, state);
-        })
-        .catch(() => undefined);
+          publishDismissal("idle");
+          if (!mounted.current || !visibleRef.current) return;
+        } catch {
+          publishDismissal("error");
+          return;
+        }
+      }
       if (onConfigure) {
         onConfigure({
           agentId,
@@ -265,7 +303,7 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
         return;
       }
 
-      enterAgent(entry.id, "replace");
+      await enterAgent(entry.id, "replace");
     } finally {
       selectingRef.current = false;
       if (mounted.current) setCheckingAgentId(null);
@@ -316,54 +354,81 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
           ) : null}
         </div>
       ) : (
-        <div
-          className="fy-first-use-choices"
-          role="group"
-          aria-label="使用用途"
-        >
-          {GUIDE_PURPOSES.map((option) => (
-            <PressableButton
-              key={option.id}
-              className="fy-first-use-choice"
-              aria-label={option.label}
-              disabled={isPending || !visible}
-              onClick={() => setPurpose(option.id)}
-            >
-              <strong>{option.label}</strong>
-              <span>{option.description}</span>
-            </PressableButton>
-          ))}
-        </div>
+        <>
+          <div
+            className="fy-first-use-choices"
+            role="group"
+            aria-label="使用用途"
+          >
+            {GUIDE_PURPOSES.map((option) => (
+              <PressableButton
+                key={option.id}
+                className="fy-first-use-choice"
+                aria-label={option.label}
+                disabled={isPending || !visible}
+                onClick={() => setPurpose(option.id)}
+              >
+                <strong>{option.label}</strong>
+                <span>{option.description}</span>
+              </PressableButton>
+            ))}
+          </div>
+          <div
+            className="fy-first-use-quick-goals"
+            role="group"
+            aria-label="从一个小目标开始"
+          >
+            <p className="fy-first-use-section-label">从一个小目标开始</p>
+            <div className="fy-first-use-quick-goal-list">
+              {entries.some((entry) => entry.id === "codex") ? (
+                <PressableButton
+                  className="fy-first-use-quick-goal"
+                  aria-label="检查我的 Codex 配置"
+                  disabled={isPending || !visible}
+                  onClick={() =>
+                    void handleQuickGoal("/agents?target=codex&section=models")
+                  }
+                >
+                  <strong>检查我的 Codex 配置</strong>
+                  <span>查看当前生效模型、认证状态与 Skills / MCP</span>
+                </PressableButton>
+              ) : null}
+              <PressableButton
+                className="fy-first-use-quick-goal"
+                aria-label="同步已有 Skills 到其他工具"
+                disabled={isPending || !visible}
+                onClick={() => void handleQuickGoal("/skills")}
+              >
+                <strong>同步已有 Skills 到其他工具</strong>
+                <span>将已安装的 Skills 快捷启用到多款 AI 软件</span>
+              </PressableButton>
+            </div>
+          </div>
+        </>
       )}
       {dismissal === "error" ? (
         <InlineNotice tone="error">暂时无法保存引导状态，请重试。</InlineNotice>
       ) : null}
       <footer className="fy-first-use-actions">
-        {purpose ? (
-          <div className="fy-first-use-completion">
+        <div className="fy-first-use-completion">
+          {purpose ? (
             <Button
               disabled={isPending || !visible}
               onClick={() => setPurpose(null)}
             >
               重新选择
             </Button>
-            <Button
-              className="fy-control-button-primary"
-              disabled={isPending || !visible}
-              onClick={() => void dismiss()}
-            >
-              {isPending ? "正在保存…" : "查看全部软件"}
-            </Button>
-          </div>
-        ) : (
+          ) : null}
           <Button
-            className="fy-first-use-skip"
+            className={
+              purpose ? "fy-control-button-primary" : "fy-first-use-skip"
+            }
             disabled={isPending || !visible}
             onClick={() => void dismiss()}
           >
-            跳过引导
+            {dismissal === "pending" ? "正在保存…" : "查看全部软件"}
           </Button>
-        )}
+        </div>
       </footer>
 
       <Dialog
@@ -397,7 +462,7 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
                     onClick={() => {
                       const state = existingConfigState;
                       setExistingConfigState(null);
-                      enterAgent(state.entry.id, "inspect");
+                      void enterAgent(state.entry.id, "inspect");
                     }}
                   >
                     进入软件详情查看
@@ -409,7 +474,7 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
                     onClick={() => {
                       const state = existingConfigState;
                       setExistingConfigState(null);
-                      enterAgent(state.entry.id, "replace", state.summary);
+                      void enterAgent(state.entry.id, "replace", state.summary);
                     }}
                   >
                     替换现有配置
@@ -419,7 +484,7 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
                     onClick={() => {
                       const state = existingConfigState;
                       setExistingConfigState(null);
-                      enterAgent(state.entry.id, "keep", state.summary);
+                      void enterAgent(state.entry.id, "keep", state.summary);
                     }}
                   >
                     保留现有配置

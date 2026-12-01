@@ -1,4 +1,4 @@
-import { useMemo, useState, type MouseEvent } from "react";
+import { useMemo, useRef, useState, type MouseEvent } from "react";
 
 import type {
   McpCatalogItem,
@@ -15,7 +15,12 @@ import {
   type McpTargetId,
 } from "../../shared/features/types";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
-import { skillTargetLabel } from "../../shared/features/controls/InstallTargetDialog";
+import {
+  InstallPathDisclosure,
+  InstallPathPreview,
+  skillTargetLabel,
+  useDetectedInstallTargets,
+} from "../../shared/features/controls/InstallTargetDialog";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
@@ -57,16 +62,26 @@ function requirementLabel(item: McpCatalogItem): string {
   return "无需本地运行时";
 }
 
-function initialTargetsForDialog(
+function isLowRiskDirectMcp(item: McpCatalogItem, overwrite: boolean): boolean {
+  return (
+    !overwrite &&
+    item.fields.length === 0 &&
+    !item.risk &&
+    item.privilege !== "write" &&
+    item.privilege !== "cloud"
+  );
+}
+
+function initialTargetsFor(
   defaultTarget: McpTargetId,
   overwrite: boolean,
   existingServer?: McpServer,
 ): McpTargetId[] {
   if (overwrite && existingServer) {
-    const enabled = MCP_TARGETS.filter(
-      (target) => existingServer.apps[target.id],
-    ).map((target) => target.id);
-    if (enabled.length > 0) return enabled;
+    const existing = MCP_TARGETS.map((target) => target.id).filter(
+      (id) => existingServer.apps[id],
+    );
+    if (existing.length > 0) return existing;
   }
   return [defaultTarget];
 }
@@ -94,26 +109,79 @@ export function InstallDialog({
     event: MouseEvent<HTMLButtonElement>,
   ) => void;
 }) {
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const directInstall = isLowRiskDirectMcp(item, overwrite);
+  const detectedIds = useDetectedInstallTargets();
+  const [userTouchedTargets, setUserTouchedTargets] = useState(false);
+  const [appliedDetected, setAppliedDetected] = useState(false);
   const [values, setValues] = useState(() => emptyValues(item.fields));
   const [chosenTargets, setChosenTargets] = useState<McpTargetId[]>(() =>
-    initialTargetsForDialog(defaultTarget, overwrite, existingServer),
+    initialTargetsFor(defaultTarget, overwrite, existingServer),
   );
   const [error, setError] = useState<string | null>(null);
+  const [step, setStep] = useState<"form" | "path">("form");
+  const picking = directInstall || step === "form";
   const platform = currentMcpLaunchPlatform();
+
+  if (
+    !overwrite &&
+    step === "form" &&
+    !appliedDetected &&
+    !userTouchedTargets &&
+    detectedIds.size > 0
+  ) {
+    const autoTargets = MCP_TARGETS.map((target) => target.id).filter((id) =>
+      detectedIds.has(id),
+    );
+    if (autoTargets.length > 0) {
+      setAppliedDetected(true);
+      setChosenTargets(autoTargets);
+    }
+  }
 
   const setField = (key: string, value: string | string[]) => {
     setValues((current) => ({ ...current, [key]: value }));
     setError(null);
   };
 
+  const validateBeforeWrite = (): boolean => {
+    if (chosenTargets.length === 0) {
+      setError("请至少选择一个目标软件");
+      return false;
+    }
+    const missing = item.fields.find(
+      (field) => field.required && fieldValueEmpty(values[field.key]),
+    );
+    if (missing) {
+      setError(`请填写 ${missing.label}`);
+      return false;
+    }
+    try {
+      item.build(values, chosenTargets, platform);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "安装参数校验失败");
+      return false;
+    }
+    setError(null);
+    return true;
+  };
+
+  const goToPath = () => {
+    if (!validateBeforeWrite()) return;
+    // Lock the reviewed target list once entering the confirmation step so
+    // late readiness detections cannot append extra clients behind the user's back.
+    setUserTouchedTargets(true);
+    setStep("path");
+  };
+
   const previewServer: McpServer | null = useMemo(() => {
-    if (chosenTargets.length === 0) return null;
+    if (picking || chosenTargets.length === 0) return null;
     try {
       return item.build(values, chosenTargets, platform);
     } catch {
       return null;
     }
-  }, [item, values, chosenTargets, platform]);
+  }, [picking, item, values, chosenTargets, platform]);
 
   const removedTargets = MCP_IMPORT_SOURCES.filter(
     ({ id }) =>
@@ -125,192 +193,239 @@ export function InstallDialog({
     ? Object.keys(previewSpec.headers)
     : [];
   const previewPlaintextHttp = isPlaintextRemoteHttpUrl(previewSpec?.url);
-  const highlightPreview =
-    overwrite || removedTargets.length > 0 || previewPlaintextHttp;
 
   const submit = (event: MouseEvent<HTMLButtonElement>) => {
-    if (chosenTargets.length === 0) {
-      setError("请至少勾选 1 个目标软件");
-      return;
-    }
-    const missing = item.fields.find(
-      (field) => field.required && fieldValueEmpty(values[field.key]),
-    );
-    if (missing) {
-      setError(`请填写 ${missing.label}`);
-      return;
-    }
+    if (directInstall && !validateBeforeWrite()) return;
     try {
-      item.build(values, chosenTargets, platform);
       onInstall(values, chosenTargets, event);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "安装失败");
     }
   };
 
+  const targetSummary = chosenTargets.map(skillTargetLabel).join("、");
+
   return (
     <Dialog
       open
       originRef={originRef}
+      initialFocusRef={item.fields.length === 0 ? cancelRef : undefined}
+      presentationKey={directInstall ? "direct" : step}
       onOpenChange={(next) => {
         if (!next && !busy) onClose();
       }}
       title={overwrite ? `重新配置 ${item.name}` : `安装 ${item.name}`}
       description={
-        item.fields.length > 0
-          ? "填写参数并勾选要安装的软件（支持同时安装到多个软件）。"
-          : "勾选要安装的软件（支持同时安装到多个软件），点击即可写入。"
+        directInstall
+          ? "选择要安装到的软件（可多选）。"
+          : picking
+            ? item.fields.length > 0
+              ? "填写参数并选择安装目标（可多选）。"
+              : "选择要安装到的软件（可多选）。下一步确认写入配置。"
+            : `将安装到 ${targetSummary}。确认配置后写入。`
       }
       actions={
-        <>
-          <Button onClick={onClose} disabled={busy}>
-            取消
-          </Button>
-          <Button
-            className="fy-control-button-primary"
-            onClick={submit}
-            disabled={busy || chosenTargets.length === 0}
-          >
-            {busy
-              ? "安装中…"
-              : overwrite
-                ? "确认覆盖安装"
-                : chosenTargets.length > 1
-                  ? `确认安装（${chosenTargets.length} 个软件）`
-                  : "确认安装"}
-          </Button>
-        </>
+        directInstall ? (
+          <>
+            <Button ref={cancelRef} onClick={onClose} disabled={busy}>
+              取消
+            </Button>
+            <Button
+              className="fy-control-button-primary"
+              onClick={submit}
+              disabled={busy || chosenTargets.length === 0}
+            >
+              {busy ? "安装中…" : "安装"}
+            </Button>
+          </>
+        ) : picking ? (
+          <>
+            <Button ref={cancelRef} onClick={onClose} disabled={busy}>
+              取消
+            </Button>
+            <Button
+              className="fy-control-button-primary"
+              onClick={goToPath}
+              disabled={busy || chosenTargets.length === 0}
+            >
+              下一步
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button disabled={busy} onClick={() => setStep("form")}>
+              返回
+            </Button>
+            <Button
+              className="fy-control-button-primary"
+              onClick={submit}
+              disabled={busy || !previewServer}
+            >
+              {busy ? "安装中…" : overwrite ? "确认覆盖安装" : "确认安装"}
+            </Button>
+          </>
+        )
       }
     >
       {error && <InlineNotice tone="error">{error}</InlineNotice>}
-      <p className="fy-feature-description">
-        {requirementLabel(item)} · 认证：{item.authLabel}
-      </p>
-      {item.risk && <InlineNotice tone="warning">{item.risk}</InlineNotice>}
-      <div className="fy-feature-form-grid">
-        {item.fields.map((field) => (
-          <InstallFieldInput
-            key={field.key}
-            field={field}
-            value={values[field.key]}
-            onChange={(value) => setField(field.key, value)}
-          />
-        ))}
-        <div className="fy-feature-form-span">
-          <AssignmentPanel
-            mode="checkbox"
-            ariaLabel="安装目标"
-            disabled={busy}
-            onChange={(next) => {
-              setChosenTargets(next);
-              setError(null);
-            }}
-            targets={MCP_TARGETS}
-            values={chosenTargets}
-          />
-        </div>
-      </div>
-
-      {removedTargets.length > 0 ? (
-        <section className="fy-feature-info-card" aria-label="将移除的目标">
-          <p>以下目标的配置文件将移除该 MCP 服务：</p>
-          <ul>
-            {removedTargets.map(({ id, label }) => (
-              <li key={id}>
-                {label} · <code>{mcpInstallDestination(id, platform)}</code>
-              </li>
+      {picking ? (
+        <>
+          <p className="fy-feature-description">
+            {requirementLabel(item)} · 认证：{item.authLabel}
+          </p>
+          {item.risk && <InlineNotice tone="warning">{item.risk}</InlineNotice>}
+          <div className="fy-feature-form-grid">
+            {item.fields.map((field) => (
+              <InstallFieldInput
+                key={field.key}
+                field={field}
+                value={values[field.key]}
+                onChange={(value) => setField(field.key, value)}
+              />
             ))}
-          </ul>
-        </section>
-      ) : null}
-
-      {chosenTargets.length > 0 ? (
-        <details
-          className="fy-feature-info-card fy-mcp-install-facts"
+            <div className="fy-feature-form-span">
+              {!overwrite && detectedIds.size > 0 && (
+                <p className="fy-install-target-meta">
+                  已默认勾选本机已安装的 {detectedIds.size}{" "}
+                  个兼容软件，可按需调整。
+                </p>
+              )}
+              <AssignmentPanel
+                mode="checkbox"
+                ariaLabel="安装目标"
+                disabled={busy}
+                detectedIds={detectedIds}
+                onChange={(next) => {
+                  setUserTouchedTargets(true);
+                  setChosenTargets(next);
+                  setError(null);
+                }}
+                targets={MCP_TARGETS}
+                values={chosenTargets}
+              />
+              {directInstall && chosenTargets.length > 0 && (
+                <div data-testid="mcp-unmanaged-overwrite-warning">
+                  <InlineNotice tone="warning">
+                    将按 ID「{item.id}」写入所选软件（{targetSummary}
+                    ）；若目标配置文件中已有同名未导入
+                    MCP，安装将直接替换原配置。如需保留，请先使用「导入现有」。
+                  </InlineNotice>
+                </div>
+              )}
+              {directInstall && (
+                <InstallPathDisclosure
+                  targets={chosenTargets}
+                  pathForTarget={(target) =>
+                    mcpInstallDestination(target, platform)
+                  }
+                  note="若已自定义配置目录，将写入对应目录。"
+                />
+              )}
+            </div>
+          </div>
+        </>
+      ) : (
+        <div
+          className="fy-mcp-install-facts"
           data-testid="mcp-install-facts-preview"
-          open={highlightPreview}
         >
-          <summary>查看写入路径与配置预览（{chosenTargets.length} 处）</summary>
           {previewPlaintextHttp ? (
             <InlineNotice tone="warning">
               将连接明文 HTTP 远程 MCP 地址，认证请求头与传输内容未经 TLS
               加密，请确认网络环境可信或改用 HTTPS。
             </InlineNotice>
           ) : null}
-          {chosenTargets.map((target) => (
-            <div key={target} className="fy-feature-path">
-              <strong>{skillTargetLabel(target)}</strong>
-              <code
-                className="fy-feature-path-value"
-                title={mcpInstallDestination(target, platform)}
-              >
-                {mcpInstallDestination(target, platform)}
-              </code>
-            </div>
-          ))}
+          <InstallPathPreview
+            paths={chosenTargets.map((target) => ({
+              target,
+              path: mcpInstallDestination(target, platform),
+            }))}
+            note={
+              overwrite
+                ? "若已自定义配置目录，将写入对应目录。"
+                : `若已自定义配置目录，将写入对应目录；若目标软件已有同 ID（${item.id}）未导入配置，确认写入将替换原项。`
+            }
+          />
+          {removedTargets.length > 0 && (
+            <section className="fy-feature-info-card" aria-label="将移除的目标">
+              <p>以下目标的配置文件将移除该 MCP 服务：</p>
+              <ul>
+                {removedTargets.map(({ id, label }) => (
+                  <li key={id}>
+                    {label} · <code>{mcpInstallDestination(id, platform)}</code>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           {previewSpec ? (
-            <dl className="fy-feature-definition">
-              <dt>目标工具</dt>
-              <dd>{chosenTargets.map(skillTargetLabel).join("、")}</dd>
-              {previewSpec.command ? (
-                <>
-                  <dt>启动命令</dt>
-                  <dd>
-                    <code className="fy-feature-code">
-                      {[
-                        previewSpec.command,
-                        ...redactMcpArgs(previewSpec.args ?? []),
-                      ].join(" ")}
-                    </code>
-                  </dd>
-                </>
-              ) : null}
-              {previewSpec.url ? (
-                <>
-                  <dt>远程地址</dt>
-                  <dd>
-                    <code className="fy-feature-code">
-                      {redactMcpUrl(previewSpec.url)}
-                    </code>
-                  </dd>
-                </>
-              ) : null}
-              <dt>环境变量键名</dt>
-              <dd>
-                {previewEnvKeys.length > 0 ? (
+            <section
+              className="fy-feature-info-card"
+              aria-label="安装前事实预览"
+            >
+              <dl className="fy-feature-definition">
+                <dt>目标工具</dt>
+                <dd>{targetSummary}</dd>
+                {previewSpec.command ? (
                   <>
-                    {previewEnvKeys.map((key) => (
-                      <code className="fy-feature-code" key={key}>
-                        {key}
+                    <dt>启动命令</dt>
+                    <dd>
+                      <code className="fy-feature-code">
+                        {[
+                          previewSpec.command,
+                          ...redactMcpArgs(previewSpec.args ?? []),
+                        ].join(" ")}
                       </code>
-                    ))}{" "}
-                    <span className="fy-mcp-card-note">
-                      （仅显示键名，不回显敏感值）
-                    </span>
+                    </dd>
                   </>
-                ) : (
-                  "无"
-                )}
-              </dd>
-              {previewHeaderKeys.length > 0 ? (
-                <>
-                  <dt>请求头键名</dt>
-                  <dd>
-                    {previewHeaderKeys.map((key) => (
-                      <code className="fy-feature-code" key={key}>
-                        {key}
+                ) : null}
+                {previewSpec.url ? (
+                  <>
+                    <dt>远程地址</dt>
+                    <dd>
+                      <code className="fy-feature-code">
+                        {redactMcpUrl(previewSpec.url)}
                       </code>
-                    ))}{" "}
-                    <span className="fy-mcp-card-note">
-                      （仅显示键名，不回显敏感值）
-                    </span>
-                  </dd>
-                </>
-              ) : null}
-            </dl>
+                    </dd>
+                  </>
+                ) : null}
+                <dt>环境变量键名</dt>
+                <dd>
+                  {previewEnvKeys.length > 0 ? (
+                    <>
+                      {previewEnvKeys.map((key) => (
+                        <code className="fy-feature-code" key={key}>
+                          {key}
+                        </code>
+                      ))}{" "}
+                      <span className="fy-mcp-card-note">
+                        （仅显示键名，不回显敏感值）
+                      </span>
+                    </>
+                  ) : (
+                    "无"
+                  )}
+                </dd>
+                {previewHeaderKeys.length > 0 ? (
+                  <>
+                    <dt>请求头键名</dt>
+                    <dd>
+                      {previewHeaderKeys.map((key) => (
+                        <code className="fy-feature-code" key={key}>
+                          {key}
+                        </code>
+                      ))}{" "}
+                      <span className="fy-mcp-card-note">
+                        （仅显示键名，不回显敏感值）
+                      </span>
+                    </dd>
+                  </>
+                ) : null}
+              </dl>
+            </section>
           ) : null}
-        </details>
-      ) : null}
+        </div>
+      )}
     </Dialog>
   );
 }

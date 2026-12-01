@@ -432,7 +432,7 @@ pub(super) fn commit(
             if !expected {
                 bail!("未完成目标后来被修改，已保留外部变化");
             }
-            SkillService::sync_to_app_dir(&current.directory, &target.target)?;
+            SkillService::sync_skill_projection(&current.directory, &target.target, true)?;
             if revision(&path)?.as_deref() != Some(&pending.source_after) {
                 bail!("目标同步后的读回不一致");
             }

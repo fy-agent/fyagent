@@ -75,7 +75,7 @@ pub struct WorkspacePackManifest {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackSectionCounts {
     pub models: usize,
@@ -184,6 +184,21 @@ pub struct WorkspacePackPayload {
     pub prompts: Vec<ProjectedPromptEntry>,
     pub skills: Vec<ProjectedSkillEntry>,
     pub sessions: Vec<ProjectedSessionEntry>,
+}
+
+impl WorkspacePackPayload {
+    // Excluded sessions are recorded by the exporter and have no payload entries.
+    pub(super) fn section_counts(&self, sessions_excluded: usize) -> PackSectionCounts {
+        PackSectionCounts {
+            models: self.models.len(),
+            custom_templates: self.custom_templates.len(),
+            mcp_servers: self.mcp_servers.len(),
+            prompts: self.prompts.len(),
+            skills: self.skills.len(),
+            sessions_included: self.sessions.len(),
+            sessions_excluded,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,6 +420,9 @@ pub fn decode_pack_container(bytes: &[u8]) -> Result<DecodedPackContainer, Strin
 
     let payload: WorkspacePackPayload =
         serde_json::from_slice(&payload_json).map_err(|e| format!("解析迁移包内容失败: {e}"))?;
+    if manifest.counts != payload.section_counts(manifest.counts.sessions_excluded) {
+        return Err("迁移包完整性校验失败（清单分类数量与内容不匹配）".to_string());
+    }
     let secrets = if secrets_bytes.is_empty() {
         None
     } else {
@@ -419,4 +437,66 @@ pub fn decode_pack_container(bytes: &[u8]) -> Result<DecodedPackContainer, Strin
         payload,
         secrets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decoder_checks_each_payload_count_and_preserves_legacy_excluded_sessions() {
+        let payload = json!({
+            "models": [], "customTemplates": [], "mcpServers": [], "skills": [], "sessions": [],
+            "prompts": [{
+                "app": "claude",
+                "prompt": { "id": "summary", "name": "摘要", "content": "请总结这段文字。" }
+            }]
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let digest = sha256_hex(&bytes);
+        let counts = json!({
+            "models": 0, "customTemplates": 0, "mcpServers": 0, "prompts": 1,
+            "skills": 0, "sessionsIncluded": 0, "sessionsExcluded": 3
+        });
+        let mut manifest = WorkspacePackManifest {
+            schema: PACK_SCHEMA.into(),
+            pack_id: "legacy-v1".into(),
+            exported_at: 1,
+            app_version: "0.4.16".into(),
+            platform: "macos".into(),
+            has_encrypted_secrets: false,
+            session_projection_mode: SessionProjectionMode::default(),
+            payload_sha256: String::new(),
+            uncompressed_bytes: 0,
+            compressed_bytes: 0,
+            budget_limit_bytes: HARD_LIMIT_BYTES,
+            counts: serde_json::from_value(counts.clone()).unwrap(),
+            warnings: Vec::new(),
+        };
+        let pack = encode_pack_container_from_json(&mut manifest, &bytes, &digest, None).unwrap();
+        let decoded = decode_pack_container(&pack).unwrap();
+        assert_eq!(decoded.payload.prompts.len(), 1);
+        assert_eq!(decoded.manifest.counts.sessions_excluded, 3);
+        assert!(decoded.payload.stripped_mcp_maps.is_none());
+
+        for (field, wrong_count) in [
+            ("models", 1),
+            ("customTemplates", 1),
+            ("mcpServers", 1),
+            ("prompts", 0),
+            ("skills", 1),
+            ("sessionsIncluded", 1),
+        ] {
+            let mut altered = counts.clone();
+            altered[field] = json!(wrong_count);
+            manifest.counts = serde_json::from_value(altered).unwrap();
+            let pack =
+                encode_pack_container_from_json(&mut manifest, &bytes, &digest, None).unwrap();
+            assert!(
+                matches!(decode_pack_container(&pack), Err(err) if err.contains("清单分类数量")),
+                "{field}"
+            );
+        }
+    }
 }

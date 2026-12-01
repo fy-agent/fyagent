@@ -194,6 +194,7 @@ export const AGENT_REASON_CODES = [
   "source_changed",
   "target_slot_invalid",
   "helper_removal_failed",
+  "helper_observation_unconfirmed",
 ] as const;
 export type AgentReasonCode = (typeof AGENT_REASON_CODES)[number];
 

@@ -67,6 +67,8 @@ impl std::fmt::Debug for Provider {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderMutationResult<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
     pub value: T,
     pub live_config_changed: bool,
     pub app: String,
@@ -1258,6 +1260,7 @@ mod tests {
     #[test]
     fn provider_mutation_result_serializes_optional_warning_codes_compatibly() {
         let without_warning = serde_json::to_value(ProviderMutationResult {
+            snapshot_id: None,
             value: true,
             live_config_changed: false,
             app: "codex".to_owned(),
@@ -1267,6 +1270,7 @@ mod tests {
         assert!(without_warning.get("warningCodes").is_none());
 
         let with_warning = serde_json::to_value(ProviderMutationResult {
+            snapshot_id: None,
             value: true,
             live_config_changed: false,
             app: "codex".to_owned(),

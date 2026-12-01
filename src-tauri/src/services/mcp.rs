@@ -9,6 +9,9 @@ use crate::mcp::{
 };
 use crate::store::AppState;
 
+#[path = "mcp_bulk_assignment.rs"]
+pub(crate) mod bulk_assignment;
+
 #[path = "mcp_live_changes.rs"]
 mod live_changes;
 

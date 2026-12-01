@@ -371,6 +371,7 @@ pub enum AgentReasonCode {
     ToolOwnerUnsupported,
     PlatformUnsupported,
     InteractiveUserUnavailable,
+    HelperObservationUnconfirmed,
     InstalledNotRunnable,
     AuthStateUnknown,
     ProviderConnectionRequired,
@@ -973,6 +974,10 @@ mod tests {
     #[test]
     fn helper_reason_codes_round_trip_as_snake_case_wire_values() {
         let cases = [
+            (
+                AgentReasonCode::HelperObservationUnconfirmed,
+                "helper_observation_unconfirmed",
+            ),
             (AgentReasonCode::HelperNotPackaged, "helper_not_packaged"),
             (
                 AgentReasonCode::HelperSignatureInvalid,

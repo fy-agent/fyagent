@@ -156,6 +156,11 @@ export function ApplyWorkspace({
                 <dt>预览有效期</dt>
                 <dd>{view.preview.scope.expiresLabel}</dd>
               </div>
+            </dl>
+          </details>
+          <section className="fy-apply-pane" aria-labelledby={`${id}-recovery`}>
+            <h3 id={`${id}-recovery`}>失败或中断时</h3>
+            <dl className="fy-apply-plan-details">
               <div>
                 <dt>保存失败</dt>
                 <dd>{view.preview.recovery.rollbackLabel}</dd>
@@ -165,7 +170,7 @@ export function ApplyWorkspace({
                 <dd>{view.preview.recovery.interruptionLabel}</dd>
               </div>
             </dl>
-          </details>
+          </section>
         </div>
       ) : !job ? (
         <p className="fy-apply-empty">还没有可确认的配置预览。</p>

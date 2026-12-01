@@ -134,7 +134,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(200);
+    expect(renderer.commands.size).toBe(213);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -262,11 +262,25 @@ describe("Native ACL contract", () => {
     const legacy = permissions.get("allow-legacy-application-commands");
     expect(legacy).toBeDefined();
     // Ratchet: new features must declare a scoped permission file instead of expanding legacy.
-    expect(legacy!.size).toBeLessThanOrEqual(337);
+    expect(legacy!.size).toBeLessThanOrEqual(335);
+
+    expect(permissions.get("allow-usage-quota-dashboard")).toEqual(
+      new Set([
+        "get_usage_dashboard",
+        "get_usage_day_breakdown",
+        "get_session_usage_summary",
+        "sync_session_usage",
+        "list_usage_quota_channels",
+        "get_usage_quota_channel",
+      ]),
+    );
 
     const modelLoop = permissions.get("allow-model-management-loop");
     const workspaceTransfer = permissions.get("allow-workspace-transfer");
     const mcpRemoteProbe = permissions.get("allow-mcp-remote-probe");
+    expect(permissions.get("allow-skill-discovery-preview")).toEqual(
+      new Set(["get_curated_skill_scenes", "preview_discoverable_skill"]),
+    );
     expect(permissions.get("allow-app-updater")).toEqual(
       new Set([
         "get_app_update_state",
@@ -278,6 +292,12 @@ describe("Native ACL contract", () => {
         "get_updater_cache_info",
         "clear_updater_cache",
       ]),
+    );
+    expect(permissions.get("allow-change-snapshots")).toEqual(
+      new Set(["list_change_snapshots", "undo_change_snapshot"]),
+    );
+    expect(permissions.get("allow-batch-assignment")).toEqual(
+      new Set(["batch_toggle_skill_app", "batch_toggle_mcp_app"]),
     );
     expect(modelLoop?.size).toBe(16);
     expect(workspaceTransfer?.size).toBe(16);

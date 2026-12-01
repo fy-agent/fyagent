@@ -74,6 +74,21 @@ describe("Change Plan strict wire parsers", () => {
     ).toEqual({ accepted: true, code: "accepted", jobId: "job-1" });
   });
 
+  it("retains the optional snapshot identity across apply and replay", () => {
+    const snapshotId = "12345678-1234-4234-8234-123456789abc";
+    const job = { ...changeJobWire, snapshotId };
+    for (const kind of ["admitted", "idempotent_replay"]) {
+      expect(parseApplyChangePlanOutcome({ kind, job })).toEqual({ kind, job });
+    }
+    for (const invalid of [
+      { ...job, snapshotId: null },
+      { ...job, snapshotId: "../secret" },
+      { ...job, snapshotId: snapshotId.toUpperCase() },
+      { ...job, preimage: "hidden" },
+    ])
+      expect(() => parseChangeJobSnapshot(invalid)).toThrow();
+  });
+
   it("fails closed on excess keys and unknown enums", () => {
     expect(() =>
       parseChangePlan({ ...changePlanWire, rawConfig: "secret" }),
@@ -134,10 +149,7 @@ describe("Change Plan strict wire parsers", () => {
       ...changePlanWire,
       adapter: {
         ...changePlanWire.adapter,
-        faultPoints: [
-          ...originalFaultPoints,
-          "unexpected_fault_injection",
-        ],
+        faultPoints: [...originalFaultPoints, "unexpected_fault_injection"],
       },
     };
     expect(parseChangePlan(withAddedFault).planId).toBe(changePlanWire.planId);
@@ -220,5 +232,3 @@ describe("Change Plan strict wire parsers", () => {
     ).toThrow("Change Plan is unavailable");
   });
 });
-
-

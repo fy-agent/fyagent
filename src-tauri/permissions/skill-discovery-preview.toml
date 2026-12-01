@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-skill-discovery-preview"
+description = "Allows reading curated Skill scenes and previewing a discoverable Skill."
+commands.allow = ["get_curated_skill_scenes", "preview_discoverable_skill"]

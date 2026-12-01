@@ -3,6 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import type { FeaturePorts } from "../../../features/ports";
 import { parseFirstUseGuideState } from "../../../features/first-use-guide";
 import {
+  curatedSkillScenesSchema,
+  skillPreviewSchema,
+  skillsShSearchSchema,
+} from "../../../features/skill-discovery";
+import {
   parseObservedInstalledSkills,
   parseObservedUnmanagedSkills,
 } from "../../../features/skills";
@@ -189,6 +194,18 @@ export function createSimpleFeaturePorts(): Pick<
 > {
   return {
     skills: {
+      getCuratedScenes: async () =>
+        curatedSkillScenesSchema.parse(
+          await invoke<unknown>("get_curated_skill_scenes"),
+        ),
+      previewDiscoverableSkill: async (request) =>
+        skillPreviewSchema.parse(
+          await invoke<unknown>("preview_discoverable_skill", { request }),
+        ),
+      searchSkillsSh: async (query, limit, offset) =>
+        skillsShSearchSchema.parse(
+          await invoke<unknown>("search_skills_sh", { query, limit, offset }),
+        ),
       getInstalled: async () =>
         parseObservedInstalledSkills(
           await invoke<unknown>("get_installed_skills"),

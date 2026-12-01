@@ -255,7 +255,7 @@ export function ModelConnectivityTest({
         onOpenChange={closeDialog}
         size="wide"
         title="选择要测试的模型"
-        description="发送一次轻量兼容请求验证接口连通（超时自动重试 1 次，最多 2 次，可能产生少量用量）。"
+        description="每次测试发起 1 次真实请求（超时自动重试 1 次，最多 2 次），可能产生少量用量。"
         actions={
           <>
             <Button disabled={probing} onClick={() => closeDialog(false)}>

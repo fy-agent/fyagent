@@ -95,10 +95,10 @@ export default function CodexReloadBanner() {
   const message = feedback
     ? feedback
     : status?.daemon && status?.others
-      ? `检测到运行中的 Codex 客户端仍在使用旧模型配置：可一键重启命令行服务；Codex 桌面端或插件请${quitHint}。`
+      ? `检测到运行中的 Codex 客户端仍在使用旧模型配置：可一键重启命令行服务；Codex 桌面端或插件请完全退出后重开${quitHint}。`
       : status?.daemon
         ? "检测到 Codex 命令行后台服务仍在使用旧模型配置，重启后立即生效。"
-        : `检测到运行中的 Codex 桌面端或插件仍在使用旧模型配置，请${quitHint}。`;
+        : `检测到运行中的 Codex 桌面端或插件仍在使用旧模型配置，请完全退出后重新打开${quitHint}。`;
 
   return (
     <div

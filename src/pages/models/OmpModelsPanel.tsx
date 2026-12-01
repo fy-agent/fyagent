@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
 import { InlineModelProbeButton } from "../../shared/features/controls/InlineModelProbeButton";
@@ -13,8 +14,11 @@ import {
   type OmpSavePreview,
   type OmpSaveRequest,
 } from "../../shared/features/omp";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { useFeatures } from "../../shared/features/provider";
 import {
+  markFirstUseGuideCompleted,
   useOmpCliDiscovery,
   useOmpConfig,
 } from "../../shared/features/queries";
@@ -84,6 +88,7 @@ function keySummary(provider: OmpProviderSummary): string {
 
 export function OmpModelsPanel({ active }: { active: boolean }) {
   const { ports } = useFeatures();
+  const queryClient = useQueryClient();
   const configQuery = useOmpConfig(active);
   const cliQuery = useOmpCliDiscovery(active);
   const commit = useModelsDraftCommit();
@@ -200,8 +205,16 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
       });
       await configQuery.refetch();
       commit.commitRevision(currentPending.revision);
+      markFirstUseGuideCompleted(queryClient, ports);
       setDraftState(null);
       setSelection(`existing:${result.provider.id}`);
+      if (isChangeSnapshotId(result.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: result.snapshotId,
+          summary: "保存 Oh My Pi (omp) 模型配置",
+          apps: ["omp"],
+        });
+      }
       setNotice({
         tone: "info",
         title: "已写入 omp 配置文件",

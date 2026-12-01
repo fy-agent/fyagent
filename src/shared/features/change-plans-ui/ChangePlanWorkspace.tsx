@@ -5,6 +5,8 @@ import type {
   ChangePlanErrorCode,
   ChangeJobSnapshot,
 } from "../change-plans";
+import { isChangeSnapshotId } from "../change-snapshots";
+import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
 import { useFeatures } from "../provider";
 import { useRecoverableChangeJobs } from "../queries";
 import type { ModelWriteTarget, ProviderSummaryMap } from "../models";
@@ -79,12 +81,27 @@ export function ChangePlanWorkspace({
         const unconfirmed = hasUnconfirmedAuthority(next);
         setSettlementError(unconfirmed);
         setWritePending(unconfirmed);
-        if (!unconfirmed) setError(null);
+        if (!unconfirmed) {
+          setError(null);
+          if (
+            (next.status === "succeeded" || next.status === "warning") &&
+            isChangeSnapshotId(next.snapshotId)
+          ) {
+            const targetName = providers[next.targetProviderId]?.name;
+            notifyUndoableChange({
+              snapshotId: next.snapshotId,
+              summary: targetName
+                ? `切换 Codex 模型为 ${targetName}`
+                : "切换 Codex 模型配置",
+              apps: ["codex"],
+            });
+          }
+        }
       } catch {
         if (revision === requestRevision.current) setSettlementError(true);
       }
     },
-    [onTerminal],
+    [onTerminal, providers],
   );
 
   useEffect(() => {

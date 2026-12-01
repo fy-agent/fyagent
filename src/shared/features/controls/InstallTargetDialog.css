@@ -1,0 +1,94 @@
+.fy-feature-target-picker-multi {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 6px;
+}
+
+.fy-feature-target-option[data-selected="true"] {
+  border-color: var(--fy-selected-border);
+  background: var(--fy-selected-bg);
+}
+
+.fy-feature-target-option-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fy-feature-target-detected {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--fy-radius-pill);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fy-accent-text);
+  background: var(--fy-selected);
+}
+
+.fy-install-target-meta {
+  margin: 0 0 8px;
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.fy-install-path-disclosure {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--fy-divider);
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+}
+
+.fy-install-path-disclosure summary {
+  cursor: pointer;
+  color: var(--fy-text-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: none;
+}
+
+.fy-install-path-disclosure summary:hover {
+  color: var(--fy-text-secondary);
+}
+
+.fy-install-path-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.fy-install-path-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.fy-install-path-target {
+  color: var(--fy-text-secondary);
+  white-space: nowrap;
+}
+
+.fy-install-path-code {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  color: var(--fy-text-tertiary);
+}
+
+.fy-install-path-note {
+  margin: 6px 0 0;
+  color: var(--fy-text-tertiary);
+  font-size: 11px;
+  line-height: 1.5;
+}

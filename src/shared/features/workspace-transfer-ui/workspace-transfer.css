@@ -2,6 +2,15 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
+}
+
+.fy-transfer-status-region {
+  min-width: 0;
+}
+
+.fy-transfer-status-region:empty {
+  margin-bottom: -14px;
 }
 
 .fy-transfer-grid {
@@ -15,9 +24,82 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: var(--fy-radius-md);
-  border: 1px solid var(--fy-border-subtle);
+  min-width: 0;
+  border-radius: var(--fy-radius-control);
+  border: 1px solid var(--fy-border);
   background: var(--fy-surface-raised);
+}
+
+.fy-transfer-receipt {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  min-width: 0;
+  border-radius: var(--fy-radius-control);
+  border: 1px solid var(--fy-selected-border);
+  background: var(--fy-selected-bg);
+}
+
+.fy-transfer-receipt-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fy-transfer-receipt-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fy-transfer-receipt-filename {
+  font-size: 13px;
+  font-weight: var(--fy-weight-semibold);
+  color: var(--fy-text);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.fy-transfer-receipt-meta {
+  font-size: 12px;
+  color: var(--fy-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.fy-transfer-receipt-summary {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fy-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.fy-transfer-receipt-path {
+  border-top: 1px solid var(--fy-divider);
+  padding-top: 6px;
+  min-width: 0;
+}
+
+.fy-transfer-receipt-path > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--fy-text-secondary);
+  user-select: none;
+}
+
+.fy-transfer-full-path {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--fy-text);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: text;
 }
 
 .fy-transfer-checks {
@@ -30,37 +112,38 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   font-size: 13px;
   cursor: pointer;
 }
 
-.fy-transfer-check-row-empty {
-  opacity: 0.55;
+.fy-transfer-check-row[data-disabled="true"] {
   cursor: not-allowed;
+  color: var(--fy-text-disabled);
 }
 
-.fy-transfer-outcome {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
-  border-radius: var(--fy-radius-md);
-  border: 1px solid var(--fy-selected-border);
-  background: var(--fy-selected);
+.fy-transfer-check-label {
+  min-width: 0;
 }
 
-.fy-transfer-outcome-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 13px;
-}
-
-.fy-transfer-outcome-summary {
+.fy-transfer-check-count {
+  margin-left: auto;
+  flex-shrink: 0;
   font-size: 12px;
   color: var(--fy-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.fy-transfer-check-row[data-disabled="true"] .fy-transfer-check-count {
+  color: var(--fy-text-disabled);
+}
+
+.fy-transfer-pack-summary {
+  margin: 0;
+  font-size: 13px;
+  color: var(--fy-text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .fy-transfer-chip-row {
@@ -75,9 +158,10 @@
   flex-direction: column;
   gap: 8px;
   padding: 12px 14px;
-  border-radius: var(--fy-radius-md);
-  border: 1px solid var(--fy-border-subtle);
-  background: var(--fy-surface-subtle);
+  min-width: 0;
+  border-radius: var(--fy-radius-control);
+  border: 1px solid var(--fy-border);
+  background: var(--fy-surface-inset);
 }
 
 .fy-transfer-budget-header {
@@ -87,6 +171,7 @@
   align-items: center;
   gap: 8px;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 .fy-transfer-meter {
@@ -95,7 +180,7 @@
   border-radius: var(--fy-radius-pill);
   background: var(--fy-surface-raised);
   overflow: hidden;
-  border: 1px solid var(--fy-border-subtle);
+  border: 1px solid var(--fy-border);
 }
 
 .fy-transfer-meter-fill {
@@ -114,6 +199,7 @@
   gap: 6px 10px;
   font-size: 12px;
   color: var(--fy-text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .fy-transfer-file-list {
@@ -134,10 +220,11 @@
   justify-content: space-between;
   gap: 8px;
   padding: 8px 10px;
-  border-radius: var(--fy-radius-sm);
-  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-compact);
+  border: 1px solid var(--fy-border);
   background: var(--fy-surface-raised);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .fy-transfer-file-path {
@@ -156,7 +243,7 @@
 }
 
 .fy-transfer-mapping-details {
-  border-top: 1px solid var(--fy-border-subtle);
+  border-top: 1px solid var(--fy-divider);
   padding-top: 8px;
 }
 
@@ -181,6 +268,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
   font-size: 13px;
 }
 
@@ -189,6 +277,13 @@
   flex-wrap: wrap;
   gap: 8px;
   align-items: flex-end;
+  min-width: 0;
+}
+
+.fy-transfer-field-row code {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  user-select: text;
 }
 
 .fy-transfer-loading {

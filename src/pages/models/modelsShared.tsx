@@ -167,7 +167,7 @@ export function noticeFromReachability(result: ReachabilityResult): Notice {
 export function noticeFromModelProbe(result: ModelProbeResult): Notice {
   const usage =
     typeof result.requestCount === "number"
-      ? `（已发起 ${result.requestCount} 次请求${result.retryCount ? `，含自动重试 ${result.retryCount} 次` : ""}）`
+      ? ` 已发起 ${result.requestCount} 次请求${result.retryCount ? `，其中自动重试 ${result.retryCount} 次` : ""}；此前发出的请求可能产生用量。`
       : "";
   if (result.terminal === "cancelled" && result.requestId) {
     return {
@@ -212,10 +212,7 @@ export function ModelsPanelHeader({
 }) {
   return (
     <header
-      className={classNames(
-        "fy-models-config-heading",
-        children ? "fy-models-commit-heading" : undefined,
-      )}
+      className="fy-models-config-heading fy-models-commit-heading"
       data-pending={pending || undefined}
     >
       <div>

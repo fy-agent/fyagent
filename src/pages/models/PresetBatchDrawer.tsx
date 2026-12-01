@@ -13,7 +13,10 @@ import {
 import type { ApiProtocol } from "../../domain/configuration/providerApi";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
 import { useFeatures } from "../../shared/features/provider";
-import { featureKeys } from "../../shared/features/queries";
+import {
+  featureKeys,
+  markFirstUseGuideCompleted,
+} from "../../shared/features/queries";
 import type {
   BatchProviderPreviewItem,
   BatchSetupTargetId,
@@ -293,6 +296,9 @@ export function PresetBatchDrawer({
         targets: specs,
       });
       setOutcomes(res.outcomes);
+      if (res.outcomes.some((o) => o.status === "applied")) {
+        markFirstUseGuideCompleted(queryClient, ports);
+      }
       if (res.outcomes.every((o) => o.status === "applied")) {
         setApiKey("");
       }

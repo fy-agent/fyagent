@@ -1,6 +1,8 @@
 pub(crate) mod backup_storage;
 pub(crate) mod balance;
+pub(crate) mod batch_toggle;
 pub(crate) mod change_plan;
+pub(crate) mod change_snapshot;
 pub(crate) mod codex_desktop;
 pub(crate) mod codex_oauth_models;
 pub(crate) mod coding_plan;
@@ -33,6 +35,7 @@ pub(crate) mod session_usage_gemini;
 pub(crate) mod session_usage_grokbuild;
 pub(crate) mod session_usage_opencode;
 pub(crate) mod skill;
+pub(crate) mod snapshot_domains;
 pub(crate) mod speedtest;
 pub(crate) mod sql_helpers;
 pub(crate) mod stream_check;

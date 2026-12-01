@@ -193,8 +193,6 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
   const directory = page.getByRole("region", { name: "AI 软件目录" });
   await expect(directory).toBeVisible();
   await expect(directory.getByRole("article")).toHaveCount(8);
-  const workbuddyCard = directory.locator('[data-agent-id="workbuddy"]');
-  await expect(workbuddyCard.getByText("官方资料与许可")).toHaveCount(0);
   await expect
     .poll(
       async () =>
@@ -232,18 +230,18 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
   ];
   const blocked = ["qoderwork", "trae-work", "opencode"];
   for (const agentId of configurable) {
-    await expect(
-      directory.locator(`[data-agent-id="${agentId}"]`).getByRole("button", {
-        name: "进行配置",
-      }),
-    ).toBeEnabled();
+    const card = directory.locator(`[data-agent-id="${agentId}"]`);
+    await expect(card.getByRole("button", { name: "进行配置" })).toBeEnabled();
+    await expect(card.getByText("官方资料与许可", { exact: true })).toHaveCount(
+      0,
+    );
   }
   for (const agentId of blocked) {
+    const card = directory.locator(`[data-agent-id="${agentId}"]`);
+    await expect(card.getByRole("button", { name: "进行配置" })).toHaveCount(0);
     await expect(
-      directory.locator(`[data-agent-id="${agentId}"]`).getByRole("button", {
-        name: "进行配置",
-      }),
-    ).toBeDisabled();
+      card.getByText("官方资料与许可", { exact: true }),
+    ).toBeVisible();
   }
 
   await expect(directory.getByText(/“未确认”不等于“未安装”/)).toHaveCount(0);
@@ -259,6 +257,7 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
     name: "WorkBuddy 配置",
   });
   await expect(configuration).toBeVisible();
+
   await configuration.getByText("官方资料与许可", { exact: true }).click();
   const officialSources = configuration.getByRole("region", {
     name: "官方来源与许可链接",
@@ -396,7 +395,8 @@ test("Agent Auth keeps Claude local verification and routes managed consumers ce
 
   await openRendererPage(page, "/agents?target=claude-code&section=models");
   const claude = page.getByRole("region", { name: "Claude Code 配置" });
-  await expect(claude.getByText("未登录")).toBeVisible();
+  const claudeAuth = claude.getByRole("region", { name: "认证状态" });
+  await expect(claudeAuth.getByText("未登录")).toBeVisible();
   await claude.getByRole("button", { name: "登录", exact: true }).click();
   const confirmation = page.getByRole("dialog", {
     name: "打开 Claude Code 官方登录？",
@@ -417,7 +417,7 @@ test("Agent Auth keeps Claude local verification and routes managed consumers ce
     window.__FYAGENT_FEATURE_FIXTURE__.releaseAgentAuth(),
   );
   await expect(claude.getByText("登录状态已更新")).toBeVisible();
-  await expect(claude.getByText("已登录")).toBeVisible();
+  await expect(claudeAuth.getByText("已登录")).toBeVisible();
 
   await openRendererPage(page, "/agents?target=grokbuild&section=models");
   const grok = page.getByRole("region", { name: "Grok Build 配置" });

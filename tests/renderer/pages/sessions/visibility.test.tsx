@@ -116,7 +116,9 @@ const request: RestoreRequest = restoreRequestSchema.parse({
 
 async function openImportDelegates() {
   const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: "导入会话包 (⌘I)" }));
+  await user.click(
+    screen.getByRole("button", { name: /^导入会话包 \((⌘I|Ctrl\+I)\)$/ }),
+  );
   await waitFor(() => expect(delegates.import?.open).toBe(true));
   await waitFor(() => expect(delegates.import?.localProbes).toBeTruthy());
   const props = delegates.import!;
@@ -256,7 +258,7 @@ describe("Sessions visibility query ownership", () => {
     },
   );
 
-  it("rereads the persisted receipt when page-verify finishes while hidden", async () => {
+  it("automatically verifies a nativeWritten receipt and rereads it when finishing while hidden", async () => {
     const user = userEvent.setup();
     const ports = pagePorts();
     const before = restoreAttemptSchema.parse(restoreAttemptSample());
@@ -264,10 +266,6 @@ describe("Sessions visibility query ownership", () => {
       restoreAttemptSample({ stage: "nativeReadbackVerified" }),
     );
     vi.mocked(ports.sessions.listRestoreAttempts).mockResolvedValue([before]);
-    const view = renderPage(ports);
-    await settledReads(ports);
-    await user.click(screen.getByText("可见性样本", { exact: true }));
-    await screen.findByRole("button", { name: "重新校验" });
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {
       release = resolve;
@@ -276,8 +274,19 @@ describe("Sessions visibility query ownership", () => {
       await pending;
       return after;
     });
-    await user.click(screen.getByRole("button", { name: "重新校验" }));
-    expect(ports.sessions.verifyNativeReadback).toHaveBeenCalledTimes(1);
+    const view = renderPage(ports);
+    await settledReads(ports);
+    await user.click(screen.getByText("可见性样本", { exact: true }));
+    await waitFor(() =>
+      expect(ports.sessions.verifyNativeReadback).toHaveBeenCalledTimes(1),
+    );
+    expect(
+      screen.queryByRole("button", { name: "系统读回核验" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "标记：我已手动续聊" }),
+    ).not.toBeInTheDocument();
+
     view.visibility(false);
     vi.mocked(ports.sessions.listRestoreAttempts).mockResolvedValue([after]);
     await act(async () => {

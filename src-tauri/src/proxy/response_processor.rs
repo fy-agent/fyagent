@@ -1262,6 +1262,7 @@ mod tests {
             cache_creation_tokens: 0,
             model: None,
             message_id: None,
+            ..Default::default()
         };
 
         log_usage_internal(
@@ -1326,6 +1327,7 @@ mod tests {
             cache_creation_tokens: 0,
             model: None,
             message_id: None,
+            ..Default::default()
         };
 
         // 路由接管场景：客户端请求 req-model（$2/M），代理实际发出 outbound-model
@@ -1410,6 +1412,7 @@ mod tests {
             cache_creation_tokens: 0,
             model: None,
             message_id: None,
+            ..Default::default()
         };
 
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();

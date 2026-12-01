@@ -60,6 +60,47 @@ fn subscription_opencode_request_requires_explicit_revision_and_closed_keys() {
 
 #[test]
 #[serial]
+fn subscription_opencode_snapshot_undo_restores_native_selection_and_listener() {
+    let (_home, _guard, state, auth) = fixture();
+    let selected = seed_provider(&auth, "selected", ManagedAuthProvider::Openai);
+    let (path, original, auth_path, auth_bytes) = write_native();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    ephemeral(&runtime, &state);
+    let bind = || {
+        ProviderService::bind_opencode_managed_proxy(
+            &state,
+            &auth,
+            bind_request(&selected.identity_id, "selected-model"),
+        )
+        .unwrap()
+    };
+    let bound = bind();
+    assert!(runtime.block_on(state.proxy_service.is_running()));
+    assert!(bind().snapshot_id.is_none());
+    let undo = crate::services::change_snapshot::undo(
+        bound.snapshot_id.as_deref().unwrap(),
+        false,
+        None,
+        &crate::services::provider::snapshot::ProviderDomain(&state),
+    )
+    .unwrap();
+    assert_eq!(undo.status, "undone");
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert_eq!(std::fs::read(auth_path).unwrap(), auth_bytes);
+    assert!(!crate::opencode_config::get_opencode_dir()
+        .join("opencode.json.backup")
+        .exists());
+    assert!(state
+        .db
+        .get_provider_by_id(&bound.provider_id, "opencode")
+        .unwrap()
+        .is_none());
+    assert!(!runtime.block_on(state.proxy_service.is_running()));
+}
+
+#[test]
+#[serial]
 fn subscription_opencode_both_sources_revision_isolation_secret_free_and_restore() {
     for source in [ManagedAuthProvider::Openai, ManagedAuthProvider::Xai] {
         let (_home, _guard, state, auth) = fixture();

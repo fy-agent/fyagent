@@ -113,7 +113,7 @@ test("dark blue text and controls remain readable on actual composited page and 
       ).toHaveCount(0);
     }
     const samples = await sampleTextContrast(page, scope);
-    expect(samples.length).toBeGreaterThanOrEqual(3);
+    expect(samples.length).toBeGreaterThan(3);
     await info.attach(`dark-${route.split("?")[0]}`, {
       body: JSON.stringify(samples),
       contentType: "application/json",
@@ -157,7 +157,7 @@ test("dark blue text and controls remain readable on actual composited page and 
   const dialog = page.getByRole("dialog");
   await expect(dialog).toHaveAttribute("data-motion-settled", "true");
   const samples = await sampleTextContrast(page, ".fy-control-dialog");
-  expect(samples.length).toBeGreaterThanOrEqual(3);
+  expect(samples.length).toBeGreaterThan(3);
   expect.soft(samples.filter((sample) => sample.ratio < 4.5)).toEqual([]);
   const boundaries = await sampleControlBoundaryContrast(
     page,
@@ -203,7 +203,7 @@ test("Agent directory cards preserve text contrast on the bright CI backing", as
     page,
     '.fy-agent-directory-card[data-agent-id="grokbuild"]',
   );
-  expect(samples.length).toBeGreaterThanOrEqual(3);
+  expect(samples.length).toBeGreaterThan(3);
   expect(samples.some((sample) => sample.text === "Grok Build")).toBe(true);
   await info.attach("agent-directory-bright-backing", {
     body: JSON.stringify(samples),
@@ -222,12 +222,8 @@ for (const theme of ["light", "dark"] as const) {
       theme,
     );
     await installRichTauriFeatureFixture(page);
-    await openRendererPage(page, "/agents");
-    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-    await expect(
-      page.getByRole("button", { name: "重新扫描", exact: true }),
-    ).toBeEnabled();
     await openRendererPage(page, "/agents?target=grokbuild&section=models");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     const grokConfig = page.getByRole("region", { name: "Grok Build 配置" });
     await expect(grokConfig).toBeVisible();
     await grokConfig.evaluate((element) => {
@@ -275,7 +271,9 @@ for (const theme of ["light", "dark"] as const) {
       info.project.name,
     );
     fs.mkdirSync(reviewDir, { recursive: true });
-    await codexConfig.scrollIntoViewIfNeeded();
+    await codexConfig
+      .locator(".fy-agent-source-links")
+      .scrollIntoViewIfNeeded();
     await page.screenshot({
       path: path.join(reviewDir, `open-source-links-${theme}.png`),
     });

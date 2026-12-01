@@ -3,6 +3,8 @@
 //! 读取 CLI 工具的已有 OAuth 凭据，查询官方订阅额度。
 //! 第一层：仅读取凭据，不实现登录/刷新。
 
+pub(crate) mod quota_channels;
+
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -62,6 +64,15 @@ pub struct ResetCredits {
     pub expires_at: Vec<Option<String>>,
 }
 
+/// The legacy numeric creditsBalance wire field belongs to Codex only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CreditBalance {
+    Codex(f64),
+    #[serde(skip)]
+    CommandCode(f64),
+}
+
 /// 订阅额度查询结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,11 +86,15 @@ pub struct SubscriptionQuota {
     /// 只有 ChatGPT 订阅（codex / codex_oauth）有；没查到时为 None，不影响额度本身
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<ResetCredits>,
-    /// ChatGPT 订阅买的 Codex Credits 余额（额度用完后才扣）；没有、不限量或为 0 时为 None
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits_balance: Option<f64>,
+    /// Native observations retain explicit zero. The legacy wire/tray contract exposes positive balances only.
+    #[serde(default, skip_serializing_if = "hide_legacy_credit_balance")]
+    pub credits_balance: Option<CreditBalance>,
     pub error: Option<String>,
     pub queried_at: Option<i64>,
+}
+
+fn hide_legacy_credit_balance(balance: &Option<CreditBalance>) -> bool {
+    !matches!(balance, Some(CreditBalance::Codex(value)) if *value > 0.0)
 }
 
 impl SubscriptionQuota {
@@ -835,7 +850,7 @@ struct CodexUsageResponse {
 }
 
 /// `wham/usage` 的 `credits`：`{has_credits, unlimited, balance}`，balance 实测是字符串
-/// （"62500"），也收数字（同 CodexBar）。不限量、没有或为 0 时不显示
+/// （"62500"），也收数字。明确的有限余额可以为零。
 fn parse_codex_credits_balance(credits: &serde_json::Value) -> Option<f64> {
     if credits.get("has_credits").and_then(|v| v.as_bool()) != Some(true)
         || credits.get("unlimited").and_then(|v| v.as_bool()) == Some(true)
@@ -847,7 +862,11 @@ fn parse_codex_credits_balance(credits: &serde_json::Value) -> Option<f64> {
         serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
         _ => return None,
     };
-    (balance.is_finite() && balance > 0.0).then_some(balance)
+    (balance.is_finite()
+        && (balance > 0.0
+            || (balance == 0.0
+                && credits.get("unlimited").and_then(|v| v.as_bool()) == Some(false))))
+    .then_some(balance)
 }
 
 /// 根据窗口秒数映射到 tier 名称（与 Claude 的命名兼容以复用前端 i18n）
@@ -1056,7 +1075,11 @@ async fn query_codex_usage(
         tiers,
         extra_usage: None,
         reset_credits: None,
-        credits_balance: body.credits.as_ref().and_then(parse_codex_credits_balance),
+        credits_balance: body
+            .credits
+            .as_ref()
+            .and_then(parse_codex_credits_balance)
+            .map(CreditBalance::Codex),
         error: None,
         queried_at: Some(now_millis()),
     })
@@ -1479,16 +1502,19 @@ async fn query_gemini_quota(access_token: &str) -> Result<SubscriptionQuota, Str
         for bucket in buckets {
             let model_id = bucket.model_id.as_deref().unwrap_or("unknown");
             let category = classify_gemini_model(model_id).to_string();
-            let remaining = bucket.remaining_fraction.unwrap_or(1.0).clamp(0.0, 1.0);
+            let Some(remaining) = bucket
+                .remaining_fraction
+                .filter(|n| (0.0..=1.0).contains(n))
+            else {
+                continue;
+            };
 
             let entry = category_map
                 .entry(category)
                 .or_insert((remaining, bucket.reset_time.clone()));
             if remaining < entry.0 {
                 entry.0 = remaining;
-                if bucket.reset_time.is_some() {
-                    entry.1.clone_from(&bucket.reset_time);
-                }
+                entry.1 = bucket.reset_time;
             }
         }
     }
@@ -1540,7 +1566,9 @@ async fn query_gemini_quota(access_token: &str) -> Result<SubscriptionQuota, Str
 pub async fn get_subscription_quota(tool: &str) -> Result<SubscriptionQuota, String> {
     match tool {
         "claude" => {
-            let (token, status, message) = read_claude_credentials();
+            let (token, status, message) = tokio::task::spawn_blocking(read_claude_credentials)
+                .await
+                .map_err(|_| "Credential read interrupted".to_owned())?;
 
             match status {
                 CredentialStatus::NotFound => Ok(SubscriptionQuota::not_found("claude")),
@@ -1570,7 +1598,10 @@ pub async fn get_subscription_quota(tool: &str) -> Result<SubscriptionQuota, Str
             }
         }
         "codex" => {
-            let (token, account_id, status, message) = read_codex_credentials();
+            let (token, account_id, status, message) =
+                tokio::task::spawn_blocking(read_codex_credentials)
+                    .await
+                    .map_err(|_| "Credential read interrupted".to_owned())?;
 
             match status {
                 CredentialStatus::NotFound => Ok(SubscriptionQuota::not_found("codex")),
@@ -1612,7 +1643,10 @@ pub async fn get_subscription_quota(tool: &str) -> Result<SubscriptionQuota, Str
             }
         }
         "gemini" => {
-            let (token, refresh_token, status, message) = read_gemini_credentials();
+            let (token, refresh_token, status, message) =
+                tokio::task::spawn_blocking(read_gemini_credentials)
+                    .await
+                    .map_err(|_| "Credential read interrupted".to_owned())?;
 
             match status {
                 CredentialStatus::NotFound => Ok(SubscriptionQuota::not_found("gemini")),
@@ -1728,10 +1762,10 @@ mod tests {
             parse(r#"{"credits":{"has_credits":true,"unlimited":false,"balance":42.5}}"#),
             Some(42.5)
         );
-        // 0、不限量、没有、缺字段、形状不对：都不显示，也不让额度解析失败
+        // 只有明确测得的有限零余额才是零。旧命令序列化时继续省略零值。
         assert_eq!(
             parse(r#"{"credits":{"has_credits":true,"unlimited":false,"balance":"0"}}"#),
-            None
+            Some(0.0)
         );
         assert_eq!(
             parse(r#"{"credits":{"has_credits":true,"unlimited":true,"balance":"10"}}"#),

@@ -145,16 +145,21 @@ describe("verifyRouteChunks", () => {
   it.each([
     "shared/platform/tauri/feature-ports/databaseRecovery.ts",
     "shared/features/database-recovery-ui/DatabaseRecoveryDialog.tsx",
-  ])("rejects a missing retained database recovery entry %s", async (entry) => {
-    const distributionDirectory = await fixture((manifest) => {
-      manifest["_main.js"].dynamicImports = (
-        manifest["_main.js"].dynamicImports as string[]
-      ).filter((key) => key !== entry);
-    });
-    await expect(verifyRouteChunks({ distributionDirectory })).rejects.toThrow(
-      "must dynamically import exactly",
-    );
-  });
+    "shared/platform/tauri/feature-ports/changeSnapshots.ts",
+    "shared/features/change-snapshots-ui/ChangeHistoryDialog.tsx",
+  ])(
+    "rejects a missing retained recovery or snapshot entry %s",
+    async (entry) => {
+      const distributionDirectory = await fixture((manifest) => {
+        manifest["_main.js"].dynamicImports = (
+          manifest["_main.js"].dynamicImports as string[]
+        ).filter((key) => key !== entry);
+      });
+      await expect(
+        verifyRouteChunks({ distributionDirectory }),
+      ).rejects.toThrow("must dynamically import exactly");
+    },
+  );
 
   it("rejects an eager About update card", async () => {
     const distributionDirectory = await fixture((manifest) => {

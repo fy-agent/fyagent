@@ -1,0 +1,774 @@
+//! Batch assignment and guarded reversal for managed and first-adopted Skills.
+use super::{assignment, assignment_tree::Tree, skill_state_write_guard, SkillService};
+use crate::{
+    app_config::{InstalledSkill, SkillApps, SkillTargetId},
+    database::Database,
+    error::AppError,
+    services::{
+        batch_toggle::{check_limit, BatchToggleOperation},
+        change_snapshot::{transaction_lock, SnapshotDomain, SnapshotDraft},
+    },
+};
+use anyhow::{anyhow, ensure, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Resource {
+    directory: String,
+    target: Option<SkillTargetId>,
+    bound: PathBuf,
+}
+
+impl Resource {
+    fn resolve(directory: &str, target: Option<SkillTargetId>) -> Result<PathBuf> {
+        let name = SkillService::require_valid_directory(directory)?;
+        let root = match target {
+            Some(target) => {
+                SkillService::get_distinct_app_skills_dir(&SkillService::get_ssot_dir()?, &target)?
+            }
+            None => SkillService::get_ssot_dir()?,
+        };
+        Ok(root.join(name))
+    }
+    fn source(&self) -> Result<PathBuf> {
+        Self::resolve(&self.directory, None)
+    }
+    fn path(&self) -> Result<&std::path::Path> {
+        ensure!(
+            Self::resolve(&self.directory, self.target)? == self.bound,
+            "Skill 存储位置已变更"
+        );
+        Ok(&self.bound)
+    }
+    fn capture(&self) -> Result<Tree> {
+        Tree::capture(self.path()?, &self.source()?)
+    }
+    fn restore(&self, desired: &Tree, expected: &Tree) -> Result<()> {
+        let path = self.path()?;
+        if desired != expected && self.target.is_some_and(|target| target.requires_copy()) {
+            SkillService::ensure_vendor_target_parent(&crate::config::get_home_dir(), path)?;
+        }
+        desired.replace(path, &self.source()?, expected)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Row {
+    id: String,
+    // Existing assignments own one bit. First adoption owns the new row.
+    adopted: bool,
+    directory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<SkillTargetId>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Selection {
+    // Already-published snapshots have a single selection-wide target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<SkillTargetId>,
+    rows: Vec<Row>,
+    paths: Vec<Resource>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct State {
+    flags: Vec<Value>,
+    trees: Vec<Tree>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Domain {
+    selection: Selection,
+    before: State,
+    after_flags: Vec<Value>,
+    after_trees: Vec<String>,
+}
+
+struct Step {
+    row: usize,
+    target: SkillTargetId,
+    enabled: bool,
+    paths: Vec<usize>,
+    input: PathBuf,
+    observed_apps: Option<SkillApps>,
+}
+
+impl Step {
+    fn matches_flag(&self, actual: &Value) -> Result<bool> {
+        if self.observed_apps.is_none() {
+            return Ok(actual.as_bool() == Some(self.enabled));
+        }
+        let skill: InstalledSkill = serde_json::from_value(actual.clone())?;
+        Ok(skill.apps.is_enabled_for_target(&self.target) == self.enabled)
+    }
+
+    fn owns_flag(&self, row: &Row, expected: &Value, actual: &Value) -> Result<bool> {
+        let Some(observed) = &self.observed_apps else {
+            return self.matches_flag(actual);
+        };
+        let mut skill: InstalledSkill = serde_json::from_value(actual.clone())?;
+        if skill.id != row.id || skill.directory != row.directory {
+            return Ok(false);
+        }
+        if expected.is_null() {
+            let mut apps = observed.clone();
+            apps.set_enabled_for_target(&self.target, self.enabled);
+            return Ok(skill.apps == apps || skill.apps == *observed);
+        }
+        let before: InstalledSkill = serde_json::from_value(expected.clone())?;
+        if !self.matches_flag(actual)? {
+            return Ok(false);
+        }
+        skill.apps.set_enabled_for_target(
+            &self.target,
+            before.apps.is_enabled_for_target(&self.target),
+        );
+        Ok(serde_json::to_value(skill)? == *expected)
+    }
+
+    fn owns_tree(&self, path: &Resource, tree: &Tree, input: Option<&String>) -> Result<bool> {
+        if !self.enabled {
+            return Ok(matches!(tree, Tree::Missing));
+        }
+        Ok(match tree {
+            Tree::Missing | Tree::ProjectionAlias(_) => false,
+            Tree::ProjectionLink => path.target.is_some_and(|app| !app.requires_copy()),
+            Tree::Directory(_) => tree.content_digest()?.as_ref() == input,
+        })
+    }
+}
+
+fn database_path() -> PathBuf {
+    crate::config::get_app_config_dir().join("fyagent.db")
+}
+
+fn err(e: anyhow::Error) -> AppError {
+    e.downcast::<AppError>()
+        .unwrap_or_else(|error| AppError::Message(error.to_string()))
+}
+
+impl Selection {
+    fn push_path(&mut self, directory: &str, target: Option<SkillTargetId>) -> Result<usize> {
+        let bound = Resource::resolve(directory, target)?;
+        ensure!(
+            !self.paths.iter().any(|item| item.bound == bound),
+            "Skill 批量分配的目标路径重复"
+        );
+        let index = self.paths.len();
+        self.paths.push(Resource {
+            directory: directory.into(),
+            target,
+            bound,
+        });
+        Ok(index)
+    }
+
+    fn prepare(
+        db: &Arc<Database>,
+        operations: &[BatchToggleOperation],
+    ) -> Result<(Self, Vec<Step>)> {
+        let mut ordered = BTreeMap::new();
+        for operation in operations {
+            let target: SkillTargetId = operation.target.parse()?;
+            if let Some((_, enabled)) = ordered.insert(
+                (target.as_str(), operation.id.as_str()),
+                (target, operation.enabled),
+            ) {
+                ensure!(enabled == operation.enabled, "Skill 批量分配包含冲突操作");
+            }
+        }
+        let mut selection = Self {
+            target: None,
+            rows: Vec::new(),
+            paths: Vec::new(),
+        };
+        let mut steps = Vec::new();
+        let mut adopted_rows = BTreeMap::new();
+        let mut unmanaged = None;
+        for ((_, id), (target, enabled)) in ordered {
+            let mut paths = Vec::new();
+            let (directory, input, observed_apps) = if let Some(row) = db.get_installed_skill(id)? {
+                if row.apps.is_enabled_for_target(&target) == enabled {
+                    continue;
+                }
+                let source = Resource::resolve(&row.directory, None)?;
+                (row.directory, source, None)
+            } else {
+                if unmanaged.is_none() {
+                    unmanaged = Some(SkillService::scan_unmanaged_unlocked(db)?);
+                }
+                let item = unmanaged
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|item| SkillService::observed_skill_id(&item.directory) == id)
+                    .ok_or_else(|| anyhow!("Skill 不存在：{id}"))?;
+                let apps = SkillApps::from_labels(&item.found_in);
+                if apps.is_enabled_for_target(&target) == enabled {
+                    continue;
+                }
+                ensure!(enabled, "无法停用未受管的 Skill");
+                let source = Resource::resolve(&item.directory, None)?;
+                SkillService::require_writable_skill_path(&source)?;
+                if !adopted_rows.contains_key(id) {
+                    if !source.exists() {
+                        paths.push(selection.push_path(&item.directory, None)?);
+                    }
+                    for discovered in apps.enabled_targets() {
+                        // Adoption leaves existing observations alone, including a shared SSOT root.
+                        let path =
+                            SkillService::get_target_skills_dir(&discovered)?.join(&item.directory);
+                        if !path.exists() {
+                            paths.push(selection.push_path(&item.directory, Some(discovered))?);
+                        }
+                    }
+                }
+                (
+                    item.directory.clone(),
+                    if source.exists() {
+                        source
+                    } else {
+                        PathBuf::from(&item.path)
+                    },
+                    Some(apps),
+                )
+            };
+            if enabled {
+                SkillService::require_available_skill_projection(&directory, &target, false)?;
+            } else {
+                SkillService::require_writable_skill_target(&directory, &target)?;
+            }
+            paths.push(selection.push_path(&directory, Some(target))?);
+            let adopted = observed_apps.is_some();
+            let row = adopted_rows.get(id).copied().unwrap_or_else(|| {
+                let index = selection.rows.len();
+                selection.rows.push(Row {
+                    id: id.to_owned(),
+                    adopted,
+                    directory,
+                    target: (!adopted).then_some(target),
+                });
+                if adopted {
+                    adopted_rows.insert(id, index);
+                }
+                index
+            });
+            steps.push(Step {
+                row,
+                target,
+                enabled,
+                paths,
+                input,
+                observed_apps,
+            });
+        }
+        Ok((selection, steps))
+    }
+
+    fn target_for(&self, row: &Row) -> Result<SkillTargetId> {
+        row.target
+            .or(self.target)
+            .ok_or_else(|| anyhow!("Skill 快照缺少分配目标"))
+    }
+
+    fn flag(&self, db: &Database, row: &Row) -> Result<Value> {
+        let value = db.get_installed_skill(&row.id)?;
+        if row.adopted {
+            Ok(serde_json::to_value(value)?)
+        } else {
+            let target = self.target_for(row)?;
+            Ok(value
+                .filter(|skill| skill.directory == row.directory)
+                .map_or(Value::Null, |skill| {
+                    json!(skill.apps.is_enabled_for_target(&target))
+                }))
+        }
+    }
+    fn read(&self, db: &Database) -> Result<State> {
+        let mut size = 0usize;
+        let mut trees = Vec::new();
+        for resource in &self.paths {
+            let tree = resource.capture().map_err(|_| {
+                AppError::Conflict(crate::config::display_user_path(&resource.bound))
+            })?;
+            size = size.saturating_add(tree.stored_size());
+            ensure!(size <= 64 * 1024 * 1024, "Skill 批量快照超过 64 MiB");
+            trees.push(tree);
+        }
+        Ok(State {
+            flags: self
+                .rows
+                .iter()
+                .map(|row| self.flag(db, row))
+                .collect::<Result<_>>()?,
+            trees,
+        })
+    }
+
+    fn set_flag(&self, db: &Database, row: &Row, expected: &Value, to: &Value) -> Result<()> {
+        ensure!(
+            self.flag(db, row)? == *expected,
+            "Skill {} 状态已变更",
+            row.id
+        );
+        if expected == to {
+            return Ok(());
+        }
+        if row.adopted {
+            if !expected.is_null() {
+                let skill: InstalledSkill = serde_json::from_value(expected.clone())?;
+                ensure!(
+                    skill.id == row.id && skill.directory == row.directory,
+                    "Skill 快照记录不匹配"
+                );
+            }
+            if to.is_null() {
+                ensure!(db.delete_skill(&row.id)?, "Skill 已被移除");
+            } else {
+                let skill: InstalledSkill = serde_json::from_value(to.clone())?;
+                ensure!(
+                    skill.id == row.id && skill.directory == row.directory,
+                    "Skill 快照记录不匹配"
+                );
+                db.save_skill(&skill)?;
+            }
+        } else {
+            let old = expected
+                .as_bool()
+                .ok_or_else(|| anyhow!("Skill 分配记录无效"))?;
+            let new = to.as_bool().ok_or_else(|| anyhow!("Skill 分配记录无效"))?;
+            db.change_skill_assignment_flag(&row.id, self.target_for(row)?, old, new)?;
+        }
+        Ok(())
+    }
+
+    // All paths are checked before the first write and checked again at replacement.
+    fn replace(&self, db: &Database, from: &State, to: &State) -> Result<()> {
+        ensure!(
+            self.paths.len() == from.trees.len()
+                && self.paths.len() == to.trees.len()
+                && self.rows.len() == from.flags.len()
+                && self.rows.len() == to.flags.len(),
+            "Skill 快照损坏"
+        );
+        let current = self.read(db)?;
+        ensure!(
+            current.flags == from.flags && current.trees == from.trees,
+            "Skill 分配状态已变更"
+        );
+        let mut paths = 0;
+        let mut rows = 0;
+        let outcome = (|| -> Result<()> {
+            for (i, res) in self.paths.iter().enumerate() {
+                res.restore(&to.trees[i], &from.trees[i])?;
+                paths += 1;
+            }
+            for (i, row) in self.rows.iter().enumerate() {
+                self.set_flag(db, row, &from.flags[i], &to.flags[i])?;
+                rows += 1;
+            }
+            ensure!(self.read(db)? == *to, "Skill 撤销后回读不一致");
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            let mut failures = Vec::new();
+            for i in (0..rows).rev() {
+                if let Err(e) = self.set_flag(db, &self.rows[i], &to.flags[i], &from.flags[i]) {
+                    failures.push(e.to_string());
+                }
+            }
+            for i in (0..paths).rev() {
+                let res = &self.paths[i];
+                if let Err(e) = res.restore(&from.trees[i], &to.trees[i]) {
+                    failures.push(e.to_string());
+                }
+            }
+            ensure!(
+                failures.is_empty(),
+                "{error}；恢复未完成：{}",
+                failures.join("、")
+            );
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn apply(
+    db: &Arc<Database>,
+    ids: &[String],
+    target: SkillTargetId,
+    enabled: bool,
+) -> Result<Option<String>> {
+    let operations: Vec<_> = ids
+        .iter()
+        .map(|id| BatchToggleOperation {
+            id: id.clone(),
+            target: target.as_str().into(),
+            enabled,
+            expected_identity: None,
+        })
+        .collect();
+    apply_operations(db, &operations)
+}
+
+pub(crate) fn apply_operations(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+) -> Result<Option<String>> {
+    check_limit(operations.len())?;
+    let _tx = transaction_lock()?;
+    let _guard = skill_state_write_guard();
+    let (selection, steps) = Selection::prepare(db, operations)?;
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    let before = selection.read(db)?;
+    let mut inputs = BTreeMap::new();
+    for step in &steps {
+        let row = &selection.rows[step.row];
+        let baseline = &before.flags[step.row];
+        if row.adopted {
+            ensure!(baseline.is_null(), "Skill 分配状态已变更");
+        } else {
+            ensure!(
+                baseline.as_bool() == Some(!step.enabled),
+                "Skill 分配状态已变更"
+            );
+        }
+        if step.enabled {
+            if let Entry::Vacant(entry) = inputs.entry(row.directory.as_str()) {
+                let source = step.input.canonicalize()?;
+                let digest = Tree::capture(&source, &source)?
+                    .content_digest()?
+                    .ok_or_else(|| anyhow!("Skill 源已变更"))?;
+                entry.insert(digest);
+            }
+        }
+    }
+
+    let apps: Vec<String> = steps
+        .iter()
+        .map(|step| step.target.as_str().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut draft = SnapshotDraft::capture(
+        "skill_batch_assign",
+        &format!("更新 {} 项 Skill 分配（{}）", steps.len(), apps.join("、")),
+        apps,
+        vec![],
+    )?;
+    draft.add_affected_paths(&[database_path()]);
+    let mut baseline_hashes = before
+        .trees
+        .iter()
+        .map(Tree::digest)
+        .collect::<Result<Vec<_>>>()?;
+    let recovery_domain = |hashes: &[String]| {
+        json!({"kind":"skillAssignment","assignment":{
+            "selection":selection,
+            "before":before,
+            "after_flags":before.flags,
+            "after_trees":hashes,
+        }})
+    };
+    draft.stage_recovery_with_paths(
+        &recovery_domain(&baseline_hashes),
+        &selection
+            .paths
+            .iter()
+            .map(|path| path.bound.clone())
+            .collect::<Vec<_>>(),
+    )?;
+
+    let mut flags = before.flags.clone();
+    let mut trees = vec![None; selection.paths.len()];
+    let mut attempted_flags = vec![None; selection.rows.len()];
+    let mut attempted_trees = vec![None; selection.paths.len()];
+    let result = (|| -> Result<_> {
+        for step in &steps {
+            let row = &selection.rows[step.row];
+            ensure!(
+                selection.flag(db, row)? == flags[step.row],
+                "Skill 分配状态已变更"
+            );
+            for &index in &step.paths {
+                ensure!(
+                    selection.paths[index].capture()? == before.trees[index],
+                    "Skill 目录已变更"
+                );
+            }
+
+            attempted_flags[step.row] = Some(step);
+            for &index in &step.paths {
+                attempted_trees[index] = Some(step);
+            }
+            assignment::toggle_unlocked_with_readback(
+                db,
+                &row.id,
+                &step.target,
+                step.enabled,
+                false,
+                || {
+                    for &index in &step.paths {
+                        let path = &selection.paths[index];
+                        let tree = path.capture()?;
+                        ensure!(
+                            tree == before.trees[index]
+                                || step.owns_tree(
+                                    path,
+                                    &tree,
+                                    inputs.get(row.directory.as_str())
+                                )?,
+                            "Skill 目录写入后已变更"
+                        );
+                        trees[index] = Some(tree);
+                    }
+                    Ok(())
+                },
+            )?;
+
+            let actual = selection.flag(db, row)?;
+            ensure!(
+                step.matches_flag(&actual)? && step.owns_flag(row, &flags[step.row], &actual)?,
+                "Skill {} 分配后回读不一致",
+                row.id
+            );
+            flags[step.row] = actual;
+        }
+
+        let after = selection.read(db)?;
+        ensure!(after.flags == flags, "Skill 分配状态已变更");
+        let mut paths = Vec::new();
+        let mut preimages = Vec::new();
+        let mut hashes = Vec::new();
+        for (index, path) in selection.paths.iter().enumerate() {
+            let expected = trees[index].as_ref().unwrap_or(&before.trees[index]);
+            ensure!(after.trees[index] == *expected, "Skill 目录写入后已变更");
+            if *expected != before.trees[index] {
+                paths.push(path);
+                preimages.push(&before.trees[index]);
+                hashes.push(expected.digest()?);
+            }
+        }
+        draft.add_affected_paths(
+            &paths
+                .iter()
+                .map(|path| path.bound.clone())
+                .collect::<Vec<_>>(),
+        );
+        let domain = json!({"kind":"skillAssignment","assignment":{
+            "selection":{"rows":selection.rows,"paths":paths},
+            "before":{"flags":before.flags,"trees":preimages},
+            "after_flags":after.flags,"after_trees":hashes,
+        }});
+        Ok(draft.publish(domain)?.map(|item| item.snapshot_id))
+    })();
+
+    if let Err(error) = result {
+        let mut failures = Vec::new();
+        let mut retained_links = Vec::new();
+        for (index, step) in attempted_trees.into_iter().enumerate().rev() {
+            let Some(step) = step else { continue };
+            let path = &selection.paths[index];
+            let restore = (|| -> Result<()> {
+                let current = path.capture()?;
+                if current != before.trees[index] {
+                    let owned = if let Some(postimage) = &trees[index] {
+                        current == *postimage
+                    } else {
+                        !current.is_projection_link()
+                            && step.owns_tree(
+                                path,
+                                &current,
+                                inputs.get(path.directory.as_str()),
+                            )?
+                    };
+                    ensure!(owned, "Skill 目录已被外部修改");
+                    path.restore(&before.trees[index], &current)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = restore {
+                failures.push(error.to_string());
+                if matches!(trees[index], Some(Tree::ProjectionLink))
+                    && !before.trees[index].is_projection_link()
+                {
+                    retained_links.push(index);
+                }
+            }
+        }
+        for (index, step) in attempted_flags.into_iter().enumerate().rev() {
+            let Some(step) = step else { continue };
+            let row = &selection.rows[index];
+            let restore = (|| -> Result<()> {
+                let current = selection.flag(db, row)?;
+                if current == before.flags[index] {
+                    return Ok(());
+                }
+                ensure!(
+                    current == flags[index] || step.owns_flag(row, &flags[index], &current)?,
+                    "Skill {} 状态已被外部修改",
+                    row.id
+                );
+                selection.set_flag(db, row, &current, &before.flags[index])?;
+                ensure!(
+                    selection.flag(db, row)? == before.flags[index],
+                    "Skill 恢复后回读不一致"
+                );
+                Ok(())
+            })();
+            if let Err(error) = restore {
+                failures.push(error.to_string());
+            }
+        }
+        if !failures.is_empty() {
+            let snapshot_id = draft.staged_id();
+            draft.preserve_staged();
+            if !retained_links.is_empty() {
+                let preserve_links = (|| -> Result<()> {
+                    let hash = Tree::ProjectionLink.digest()?;
+                    for index in retained_links {
+                        baseline_hashes[index] = hash.clone();
+                    }
+                    draft.checkpoint_domain(&recovery_domain(&baseline_hashes))?;
+                    Ok(())
+                })();
+                if let Err(error) = preserve_links {
+                    failures.push(error.to_string());
+                }
+            }
+            return Err(anyhow!(
+                "{error}；未能恢复：{}（历史记录 {snapshot_id}）",
+                failures.join("、")
+            ));
+        }
+        return Err(error);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) struct SkillAssignmentDomain<'a>(pub &'a Arc<Database>);
+
+impl SkillAssignmentDomain<'_> {
+    fn decode(domain: &Value) -> Result<Domain, AppError> {
+        serde_json::from_value(domain["assignment"].clone())
+            .map_err(|_| AppError::InvalidInput("Skill 快照无效".into()))
+    }
+    fn conflicts(domain: &Domain, current: &State) -> Result<Vec<String>> {
+        ensure!(
+            current.flags.len() == domain.after_flags.len()
+                && current.trees.len() == domain.after_trees.len(),
+            "Skill 快照损坏"
+        );
+        let mut conflicts = Vec::new();
+        if current.flags != domain.after_flags {
+            conflicts.push(crate::config::display_user_path(&database_path()));
+        }
+        for (i, path) in domain.selection.paths.iter().enumerate() {
+            if current.trees[i].digest()? != domain.after_trees[i] {
+                conflicts.push(crate::config::display_user_path(&path.bound));
+            }
+        }
+        Ok(conflicts)
+    }
+}
+
+impl SnapshotDomain for SkillAssignmentDomain<'_> {
+    fn lock_for_undo(&self, _domain: &Value) -> Result<Box<dyn std::any::Any>, AppError> {
+        Ok(Box::new(skill_state_write_guard()))
+    }
+
+    fn conflict_paths(&self, domain: &Value) -> Result<Vec<String>, AppError> {
+        let domain = Self::decode(domain)?;
+        let mut conflicts = Vec::new();
+        for (i, path) in domain.selection.paths.iter().enumerate() {
+            let current = path.capture().and_then(|tree| tree.digest());
+            if current.ok().as_ref() != domain.after_trees.get(i) {
+                conflicts.push(crate::config::display_user_path(&path.bound));
+            }
+        }
+        for (i, row) in domain.selection.rows.iter().enumerate() {
+            if domain.selection.flag(self.0, row).map_err(err)?.ne(domain
+                .after_flags
+                .get(i)
+                .ok_or_else(|| AppError::InvalidInput("Skill 快照无效".into()))?)
+            {
+                conflicts.push(crate::config::display_user_path(&database_path()));
+                break;
+            }
+        }
+        Ok(conflicts)
+    }
+    fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError> {
+        let domain = Self::decode(domain)?;
+        let current = domain.selection.read(self.0).map_err(err)?;
+        // Force may overwrite an ordinary changed copy. A link is removable
+        // only when the forward operation itself published that link.
+        for (i, tree) in current.trees.iter().enumerate() {
+            if tree.is_projection_link()
+                && tree.digest().map_err(err)?.as_str()
+                    != domain.after_trees.get(i).map(String::as_str).unwrap_or("")
+            {
+                return Err(AppError::Conflict(crate::config::display_user_path(
+                    &domain.selection.paths[i].bound,
+                )));
+            }
+        }
+        for (i, row) in domain.selection.rows.iter().enumerate() {
+            let valid = if row.adopted {
+                current.flags[i].is_null()
+                    || serde_json::from_value::<InstalledSkill>(current.flags[i].clone())
+                        .is_ok_and(|skill| skill.id == row.id && skill.directory == row.directory)
+            } else {
+                !current.flags[i].is_null()
+            };
+            if !valid {
+                return Err(AppError::Conflict(crate::config::display_user_path(
+                    &database_path(),
+                )));
+            }
+        }
+        if let Some(conflict) = Self::conflicts(&domain, &current)
+            .map_err(err)?
+            .into_iter()
+            .find(|path| !confirmed.contains(path))
+        {
+            return Err(AppError::Conflict(conflict));
+        }
+        serde_json::to_value(current).map_err(|_| AppError::Config("Skill 快照无效".into()))
+    }
+    fn restore(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
+        let domain = Self::decode(domain)?;
+        let current = serde_json::from_value(current.clone())
+            .map_err(|_| AppError::Config("Skill 快照无效".into()))?;
+        domain
+            .selection
+            .replace(self.0, &current, &domain.before)
+            .map_err(err)
+    }
+    fn compensate(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
+        let domain = Self::decode(domain)?;
+        let current = serde_json::from_value(current.clone())
+            .map_err(|_| AppError::Config("Skill 快照无效".into()))?;
+        if domain.selection.read(self.0).map_err(err)? == current {
+            return Ok(());
+        }
+        domain
+            .selection
+            .replace(self.0, &domain.before, &current)
+            .map_err(err)
+    }
+}

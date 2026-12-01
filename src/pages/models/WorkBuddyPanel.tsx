@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type {
   ChangeJobSnapshot,
   ChangePlan,
   ChangePlanErrorCode,
 } from "../../shared/features/change-plans";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import type { FeaturePorts } from "../../shared/features/ports";
 import { useFeatures } from "../../shared/features/provider";
 import {
+  markFirstUseGuideCompleted,
   useWorkBuddyModelIds,
   useWorkBuddyStatus,
 } from "../../shared/features/queries";
@@ -63,6 +67,7 @@ type WorkBuddyNoticeField =
 
 export function WorkBuddyPanel({ active }: { active: boolean }) {
   const { ports } = useFeatures();
+  const queryClient = useQueryClient();
   const statusQuery = useWorkBuddyStatus(active);
   const modelIdsQuery = useWorkBuddyModelIds(active);
   const [sourceMode, setSourceMode] = useState<"api" | "subscription">("api");
@@ -149,7 +154,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         tone: "error",
         title: "请输入有效的服务地址",
         description:
-          "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）。",
+          "只带 /v1 的 https 接口地址（例如 https://api.deepseek.com/v1）",
       });
       focusControl(baseUrlInputRef.current);
       return false;
@@ -377,7 +382,10 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
     const unconfirmed = hasUnconfirmedAuthority(job);
     const applied =
       !unconfirmed && (job.status === "succeeded" || job.status === "warning");
-    if (applied) draftCommit.commitRevision(submittedRevision);
+    if (applied) {
+      draftCommit.commitRevision(submittedRevision);
+      markFirstUseGuideCompleted(queryClient, ports);
+    }
     if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
     void (async () => {
       const rereadConfirmed = await refreshAuthoritativeState();
@@ -394,6 +402,13 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         return;
       }
       if (applied) {
+        if (isChangeSnapshotId(job.snapshotId)) {
+          notifyUndoableChange({
+            snapshotId: job.snapshotId,
+            summary: "保存 WorkBuddy 模型配置",
+            apps: ["workbuddy"],
+          });
+        }
         show("save", {
           tone: "info",
           title: "WorkBuddy 模型配置已保存",
@@ -457,6 +472,13 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
       switch (result.state) {
         case "saved":
           setPendingDeleteId(null);
+          if (isChangeSnapshotId(result.snapshotId)) {
+            notifyUndoableChange({
+              snapshotId: result.snapshotId,
+              summary: "更新 WorkBuddy 模型配置",
+              apps: ["workbuddy"],
+            });
+          }
           notice = { tone: "info", title: "已删除该模型配置" };
           break;
         case "concurrent_modification":

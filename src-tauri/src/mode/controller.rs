@@ -1048,11 +1048,19 @@ async fn switch_route_checked(
 /// 指定代理路由（聚合模式下是默认那家），不管现在是什么模式。直连模式下只记下指针，下次进入
 /// 路由 / 聚合模式时用它，客户端文件和模式都不动；已经在代理模式时就是换路由，当场生效。
 pub async fn set_route(state: &AppState, app: &AppType, provider_id: &str) -> Result<(), String> {
+    let _guard = lock_settled(state, app).await.map_err(|e| e.to_string())?;
+    set_route_locked(state, app, provider_id).await
+}
+
+pub(crate) async fn set_route_locked(
+    state: &AppState,
+    app: &AppType,
+    provider_id: &str,
+) -> Result<(), String> {
     require_proxy_app(app)?;
     let target =
         provider(state, app, provider_id)?.ok_or_else(|| format!("供应商不存在: {provider_id}"))?;
     reject_unsupported_official(app, &target)?;
-    let _guard = lock_settled(state, app).await.map_err(|e| e.to_string())?;
     let mode = current::mode_state(app);
     if mode.is_proxy() {
         return switch_route_locked(state, app, &target).await;
@@ -5986,8 +5994,6 @@ model_provider = "c"
     #[tokio::test]
     #[serial]
     async fn editing_or_deleting_an_stacked_provider_rewrites_the_contract() {
-        #[cfg(windows)]
-        crate::initialize_windows_user_context().expect("Windows test user context");
         let _home = Home::new();
         seed_settings(USER_SETTINGS);
         let state = state_with(AppType::Claude, &stack_rows(), "a").await;

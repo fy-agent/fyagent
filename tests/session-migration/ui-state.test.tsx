@@ -71,7 +71,7 @@ describe("session migration verification presentation", () => {
       expect(canRetryRestoreRequest(receipts, request)).toBe(false);
     }
   });
-  it("does not display retired user self-attestation notices and preserves written-unverified status", () => {
+  it("keeps a user claim orthogonal to the native-written system stage", () => {
     render(
       <StatusBanners
         stage="nativeWritten"
@@ -87,15 +87,18 @@ describe("session migration verification presentation", () => {
     );
 
     expect(
-      screen.getByText("已写入，待校验", { exact: true }),
+      screen.getByText("已写入目标存储 · 待读回验证", { exact: true }),
     ).toBeInTheDocument();
-    expect(screen.queryByText(/用户自报标记/u)).not.toBeInTheDocument();
+    expect(screen.getByText(/标记手动确认续聊/u)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "系统读回核验" }),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText("真实模型续聊回复验证通过", { exact: true }),
     ).not.toBeInTheDocument();
   });
 
-  it("keeps capability warning visible regardless of legacy attestation fields", () => {
+  it("does not hide a disabled capability warning after user attestation", () => {
     render(
       <StatusBanners
         stage="nativeWritten"
@@ -110,7 +113,7 @@ describe("session migration verification presentation", () => {
     );
 
     expect(
-      screen.getByText("当前版本的恢复能力暂不支持", { exact: true }),
+      screen.getByText("当前版本的恢复能力尚未验证", { exact: true }),
     ).toBeInTheDocument();
     expect(
       screen.queryByText("真实模型续聊回复验证通过", { exact: true }),
@@ -166,7 +169,7 @@ describe("session migration verification presentation", () => {
     ).toBeNull();
   });
 
-  it("renders clean verified status without user self-report actions", () => {
+  it("keeps user attestation visible after readback without a second self-report action", () => {
     render(
       <StatusBanners
         stage="nativeReadbackVerified"
@@ -179,8 +182,8 @@ describe("session migration verification presentation", () => {
         })}
       />,
     );
-    expect(screen.getByText("会话已恢复", { exact: true })).toBeVisible();
-    expect(screen.queryByText(/用户自报标记/u)).toBeNull();
+    expect(screen.getByText("已恢复到 Codex", { exact: true })).toBeVisible();
+    expect(screen.getByText(/标记手动确认续聊/u)).toBeVisible();
     expect(
       screen.queryByText("真实模型续聊回复验证通过", { exact: true }),
     ).toBeNull();
@@ -215,7 +218,7 @@ describe("session migration verification presentation", () => {
     },
   );
 
-  it("does not surface legacy private user attestation notes in status banners", () => {
+  it("keeps user-provided notes out of the default attestation summary", () => {
     render(
       <StatusBanners
         stage="nativeReadbackVerified"
@@ -229,10 +232,10 @@ describe("session migration verification presentation", () => {
         })}
       />,
     );
-    expect(screen.getByText("会话已恢复", { exact: true })).toBeVisible();
+    expect(screen.getByText(/标记手动确认续聊/u)).toBeVisible();
     expect(
-      screen.queryByText("private user note", { exact: true }),
-    ).toBeNull();
+      screen.getByText("private user note", { exact: true }),
+    ).not.toBeVisible();
   });
 
   it("presents unresolved side effects as reconciliation, not safe failure", () => {
@@ -244,7 +247,7 @@ describe("session migration verification presentation", () => {
     );
 
     expect(
-      screen.getByText("写入结果待核对", { exact: true }),
+      screen.getByText("写入结果尚未确认", { exact: true }),
     ).toBeInTheDocument();
     expect(screen.getByText(/禁止盲目重试/u)).toBeInTheDocument();
     expect(
@@ -257,21 +260,21 @@ describe("session migration verification presentation", () => {
       <StatusBanners hasIncompleteTurn isIndeterminate={false} />,
     );
     expect(
-      screen.getByText("包含未完成轮次", {
+      screen.getByText("包含未完成轮次 · 仅保留用户提示词原文", {
         exact: true,
       }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByText(/包含未结束的回复/u),
+      screen.queryByText(/无法可靠确定最终答复原文/u),
     ).not.toBeInTheDocument();
 
     rerender(<StatusBanners hasIncompleteTurn isIndeterminate />);
-    expect(screen.getByText(/包含未结束的回复/u)).toBeInTheDocument();
+    expect(screen.getByText(/无法可靠确定最终答复原文/u)).toBeInTheDocument();
   });
   it("never presents native readback as a real model reply", () => {
     render(<StatusBanners stage="nativeReadbackVerified" />);
     expect(
-      screen.getByText("会话已恢复", { exact: true }),
+      screen.getByText("目标历史核验通过", { exact: true }),
     ).toBeInTheDocument();
     expect(
       screen.queryByText("真实模型续聊回复验证通过", { exact: true }),
