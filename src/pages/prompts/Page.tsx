@@ -32,14 +32,8 @@ import {
   type ManagedPrompt,
   type PromptAppId,
 } from "../../shared/features/types";
-import {
-  CatalogDetail,
-  CatalogList,
-  CatalogListItem,
-  CatalogMasterDetail,
-  CatalogRail,
-} from "../../shared/ui/catalog";
-import { Button } from "../../shared/ui/Button";
+import { CatalogDetail } from "../../shared/ui/catalog";
+import { Button, PressableButton } from "../../shared/ui/Button";
 import { ConfirmDialog } from "../../shared/ui/Dialog";
 import {
   captureDialogOrigin,
@@ -495,8 +489,7 @@ function PromptsWorkspace({
       setWriteError(null);
     };
 
-  const saveEditor = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const persistEditor = async (enableAfterSave: boolean) => {
     if (!activeEditor || busy || !activeEditor.draft.name.trim()) return;
     const now = Math.floor(Date.now() / 1000);
     const prompt: ManagedPrompt = {
@@ -514,13 +507,30 @@ function PromptsWorkspace({
       updatedAt: now,
     };
     const result = await write(
-      activeEditor.mode === "new" ? "提示词已创建" : "提示词已保存",
-      () => ports.prompts.upsert(app, prompt),
+      enableAfterSave
+        ? "提示词已保存并启用"
+        : activeEditor.mode === "new"
+          ? "提示词已创建"
+          : "提示词已保存",
+      async () => {
+        await ports.prompts.upsert(app, prompt);
+        if (enableAfterSave) {
+          await ports.prompts.enable(app, prompt.id);
+        }
+      },
     );
     if (result !== "failed") {
-      setSelectedId(prompt.id);
-      setEditor(createEditEditor(prompt));
+      const savedPrompt = enableAfterSave
+        ? { ...prompt, enabled: true }
+        : prompt;
+      setSelectedId(savedPrompt.id);
+      setEditor(createEditEditor(savedPrompt));
     }
+  };
+
+  const saveEditor = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await persistEditor(false);
   };
 
   const importFromFile = async () => {
@@ -604,6 +614,25 @@ function PromptsWorkspace({
       title="没有匹配的提示词"
       actions={<Button onClick={() => setSearch("")}>清空搜索</Button>}
     />
+  ) : prompts.length === 0 && activeEditor?.mode === "new" ? (
+    <div className="fy-prompts-split-wrapper">
+      <PromptEditorPane
+        originRef={dialogOriginRef}
+        appLabel={APP_LABELS[app]}
+        busy={busy}
+        editor={activeEditor}
+        enabled={false}
+        liveError={liveFileQuery.error}
+        livePending={
+          liveFileQuery.isPending && liveFileQuery.data === undefined
+        }
+        liveValue={liveFileQuery.data}
+        onCloseNew={requestEditorClose}
+        onDraftChange={updateDraft}
+        onSave={saveEditor}
+        onSaveAndEnable={() => void persistEditor(true)}
+      />
+    </div>
   ) : (
     <div className="fy-prompts-split-wrapper">
       <SplitPanes
@@ -663,6 +692,11 @@ function PromptsWorkspace({
             onDelete={selected ? () => requestDelete(selected) : undefined}
             onDraftChange={updateDraft}
             onSave={saveEditor}
+            onSaveAndEnable={
+              activeEditor.mode === "new"
+                ? () => void persistEditor(true)
+                : undefined
+            }
             onToggle={
               selected
                 ? (enabled) => void togglePrompt(selected, enabled)
@@ -725,36 +759,48 @@ function PromptsWorkspace({
       )}
 
       <div className="fy-feature-workspace fy-prompts-workspace">
-        <CatalogMasterDetail className="fy-prompts-master-detail">
-          <CatalogRail
-            ariaLabel="提示词应用"
-            title="应用"
-            className="fy-prompts-app-rail"
-          >
-            <CatalogList>
-              {PROMPT_APP_IDS.map((id) => (
-                <CatalogListItem
-                  originRef={dialogOriginRef}
-                  key={id}
-                  asset={getPromptAppBrand(id)}
-                  label={APP_LABELS[id]}
-                  summary={
-                    enabledByApp[id] === null
-                      ? "读取中"
-                      : `${enabledByApp[id]} 条已启用`
-                  }
-                  selected={id === app}
-                  disabled={busy}
-                  testId={`prompt-app-${id}`}
-                  onSelect={() => requestAppChange(id)}
-                />
-              ))}
-            </CatalogList>
-          </CatalogRail>
-          <CatalogDetail
-            ariaLabel={`${APP_LABELS[app]} 提示词工作区`}
-            className="fy-prompts-main-detail"
-          >
+        <nav
+          aria-label="提示词应用"
+          className="fy-prompts-app-bar"
+          role="navigation"
+        >
+          <div className="fy-prompts-app-pills" role="list">
+            {PROMPT_APP_IDS.map((id) => {
+              const count = enabledByApp[id];
+              const brand = getPromptAppBrand(id);
+              return (
+                <div key={id} role="listitem">
+                  <PressableButton
+                    type="button"
+                    className="fy-prompts-app-pill"
+                    data-testid={`prompt-app-${id}`}
+                    aria-current={id === app ? "true" : undefined}
+                    disabled={busy}
+                    onClick={() => requestAppChange(id)}
+                  >
+                    <img
+                      className="fy-prompts-app-pill-icon"
+                      src={brand.iconUrl}
+                      alt=""
+                      aria-hidden="true"
+                    />
+                    <span className="fy-prompts-app-pill-label">
+                      {APP_LABELS[id]}
+                    </span>
+                    {count !== null && count > 0 ? (
+                      <span className="fy-prompts-app-pill-count">{count}</span>
+                    ) : null}
+                  </PressableButton>
+                </div>
+              );
+            })}
+          </div>
+        </nav>
+        <CatalogDetail
+          ariaLabel={`${APP_LABELS[app]} 提示词工作区`}
+          className="fy-prompts-main-detail"
+        >
+          <div className="fy-prompts-topbar-row">
             <FeatureTabs<PromptView>
               id={PROMPT_TABS_ID}
               label="提示词来源"
@@ -762,42 +808,41 @@ function PromptsWorkspace({
               options={PROMPT_VIEWS}
               onChange={setView}
             />
-            <FeatureTabPanel
-              tabsId={PROMPT_TABS_ID}
-              value="library"
-              active={view === "library"}
-              layout="workspace"
-            >
-              <div className="fy-feature-toolbar fy-prompts-search-toolbar">
-                <label className="fy-control-field">
-                  搜索
-                  <FeatureSearch
-                    ariaLabel="搜索提示词"
-                    placeholder="搜索名称、描述、内容或 ID"
-                    value={search}
-                    disabled={nativeUnavailable}
-                    onValueChange={setSearch}
-                  />
-                </label>
+            {view === "library" && (
+              <div className="fy-prompts-search-inline">
+                <FeatureSearch
+                  ariaLabel="搜索提示词"
+                  placeholder="搜索名称、描述、内容或 ID"
+                  value={search}
+                  disabled={nativeUnavailable}
+                  onValueChange={setSearch}
+                />
               </div>
-              {workspaceBody}
-            </FeatureTabPanel>
-            <FeatureTabPanel
-              tabsId={PROMPT_TABS_ID}
-              value="presets"
-              active={view === "presets"}
-              layout="workspace"
-              unmountOnExit
-            >
-              <PresetBrowser
-                appLabel={APP_LABELS[app]}
-                canUse={!busy && promptsQuery.data !== undefined}
-                originRef={dialogOriginRef}
-                onUse={requestPreset}
-              />
-            </FeatureTabPanel>
-          </CatalogDetail>
-        </CatalogMasterDetail>
+            )}
+          </div>
+          <FeatureTabPanel
+            tabsId={PROMPT_TABS_ID}
+            value="library"
+            active={view === "library"}
+            layout="workspace"
+          >
+            {workspaceBody}
+          </FeatureTabPanel>
+          <FeatureTabPanel
+            tabsId={PROMPT_TABS_ID}
+            value="presets"
+            active={view === "presets"}
+            layout="workspace"
+            unmountOnExit
+          >
+            <PresetBrowser
+              appLabel={APP_LABELS[app]}
+              canUse={!busy && promptsQuery.data !== undefined}
+              originRef={dialogOriginRef}
+              onUse={requestPreset}
+            />
+          </FeatureTabPanel>
+        </CatalogDetail>
       </div>
 
       <ConfirmDialog
@@ -889,6 +934,7 @@ function PromptEditorPane({
   onDelete,
   onDraftChange,
   onSave,
+  onSaveAndEnable,
   onToggle,
 }: {
   originRef?: DialogOriginRef;
@@ -905,6 +951,7 @@ function PromptEditorPane({
     field: keyof PromptDraft,
   ) => (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
   onSave: (event: FormEvent<HTMLFormElement>) => void;
+  onSaveAndEnable?: () => void;
   onToggle?: (enabled: boolean) => void;
 }) {
   const title =
@@ -948,8 +995,22 @@ function PromptEditorPane({
             </div>
           </div>
           <div className="fy-feature-actions fy-prompts-editor-actions">
+            {editor.mode === "new" && onSaveAndEnable ? (
+              <Button
+                className="fy-control-button-primary"
+                disabled={busy || !editor.draft.name.trim()}
+                onClick={onSaveAndEnable}
+                type="button"
+              >
+                {busy ? "保存中…" : "保存并启用"}
+              </Button>
+            ) : null}
             <Button
-              className="fy-control-button-primary"
+              className={
+                editor.mode === "new" && onSaveAndEnable
+                  ? undefined
+                  : "fy-control-button-primary"
+              }
               disabled={busy || !editor.draft.name.trim()}
               type="submit"
             >
@@ -977,6 +1038,13 @@ function PromptEditorPane({
             )}
           </div>
         </header>
+        <PromptIdentityFields
+          autoFocusName={editor.mode === "new"}
+          busy={busy}
+          description={editor.draft.description}
+          name={editor.draft.name}
+          onDraftChange={onDraftChange}
+        />
         <label className="fy-control-field fy-prompts-editor-content-field">
           内容
           <textarea
@@ -988,13 +1056,6 @@ function PromptEditorPane({
             onChange={onDraftChange("content")}
           />
         </label>
-        <PromptIdentityFields
-          autoFocusName={editor.mode === "new"}
-          busy={busy}
-          description={editor.draft.description}
-          name={editor.draft.name}
-          onDraftChange={onDraftChange}
-        />
       </form>
       <details className="fy-prompts-live">
         <summary>当前使用的内容 · {appLabel}</summary>

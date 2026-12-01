@@ -126,7 +126,7 @@ export function ConversationStream({
         >
           <InfoIcon size={16} />
           <span>
-            当前展示本地原始消息记录（未生成迁移提取包）。角色按实际记录呈现，不可直接导出。
+            当前为原文浏览模式（此客户端版本暂不支持直接导出迁移包）。
           </span>
         </div>
 

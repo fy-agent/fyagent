@@ -255,7 +255,7 @@ export function ModelConnectivityTest({
         onOpenChange={closeDialog}
         size="wide"
         title="选择要测试的模型"
-        description="使用约 1024 token 的估算兼容输入；每次测试先发 1 次请求，仅请求超时自动重试 1 次，最多 2 次。每次请求都可能产生用量；这不是实际费用测量。"
+        description="发送一次轻量兼容请求验证接口连通（超时自动重试 1 次，最多 2 次，可能产生少量用量）。"
         actions={
           <>
             <Button disabled={probing} onClick={() => closeDialog(false)}>

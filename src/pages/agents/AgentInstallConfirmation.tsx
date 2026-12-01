@@ -122,6 +122,12 @@ export function AgentInstallConfirmation({
                 <p className="fy-install-source-url">{checked.downloadUrl}</p>
               </>
             ) : null}
+            {checked.platform === "windows" ? (
+              <p>
+                {WINDOWS_LOGIN_SPIN_HINT}
+                {WINDOWS_ENV_HINT}
+              </p>
+            ) : null}
           </details>
           {checked.execution === "system_authorization" ? (
             <InlineNotice tone="warning">
@@ -131,12 +137,6 @@ export function AgentInstallConfirmation({
           {checked.execution === "vendor_wizard" ? (
             <InlineNotice tone="info">
               请在官方安装窗口完成安装，完成后回到此页刷新状态。
-            </InlineNotice>
-          ) : null}
-          {checked.platform === "windows" ? (
-            <InlineNotice tone="info">
-              {WINDOWS_LOGIN_SPIN_HINT}
-              {WINDOWS_ENV_HINT}
             </InlineNotice>
           ) : null}
         </div>

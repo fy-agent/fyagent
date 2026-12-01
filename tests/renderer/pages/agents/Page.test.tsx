@@ -933,7 +933,7 @@ describe("V3 Agent directory and configuration shell", () => {
     );
     const card = directoryArticle("Grok Build");
     expect(
-      await within(card).findByRole("button", { name: "安装前检查" }),
+      await within(card).findByRole("button", { name: "安装" }),
     ).toBeVisible();
     expect(within(card).getByText("状态未知")).toBeVisible();
   });
@@ -1025,10 +1025,10 @@ describe("V3 Agent directory and configuration shell", () => {
       within(directoryArticle("TRAE Work CN")).getByText("状态未知"),
     ).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: "安装前检查" }),
+      screen.queryByRole("button", { name: "安装" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "更新前检查" }),
+      screen.queryByRole("button", { name: "更新" }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByText(/“未确认”不等于“未安装”/),
@@ -1088,7 +1088,7 @@ describe("V3 Agent directory and configuration shell", () => {
     expect(within(card).getByText("读取失败")).toBeVisible();
     expect(configureButton("QoderWork CN")).toBeDisabled();
     expect(
-      within(card).queryByRole("button", { name: /安装前检查|更新前检查/ }),
+      within(card).queryByRole("button", { name: /^安装$|^更新$/ }),
     ).not.toBeInTheDocument();
     expect(ports.agentInstallReadiness.preflight).not.toHaveBeenCalled();
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
@@ -1185,7 +1185,7 @@ describe("V3 Agent directory and configuration shell", () => {
         within(card).queryByRole("button", { name: "登录" }),
       ).not.toBeInTheDocument();
       await user.click(
-        await within(card).findByRole("button", { name: "安装前检查" }),
+        await within(card).findByRole("button", { name: "安装" }),
       );
       const dialog = await screen.findByRole("dialog", {
         name: `安装 ${name}`,
@@ -1293,7 +1293,7 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeEnabled();
     await user.click(
       await within(directoryArticle("QoderWork CN")).findByRole("button", {
-        name: "安装前检查",
+        name: "安装",
       }),
     );
     expect(
@@ -1335,7 +1335,7 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeEnabled();
     const card = directoryArticle("Grok Build");
     await user.click(
-      await within(card).findByRole("button", { name: "更新前检查" }),
+      await within(card).findByRole("button", { name: "更新" }),
     );
     expect(
       await within(card).findByText(/当前安装来源或位置无法确认/),
@@ -1343,9 +1343,16 @@ describe("V3 Agent directory and configuration shell", () => {
       "请使用原安装方式更新；FyAgent 不会将它改为另一种安装方式",
     );
     expect(configureButton("Grok Build")).toBeEnabled();
-    await user.click(within(card).getByText("官方资料与许可"));
+    expect(within(card).queryByText("官方资料与许可")).not.toBeInTheDocument();
+    await user.click(configureButton("Grok Build"));
+    const configView = await screen.findByRole("region", {
+      name: "Grok Build 配置",
+    });
+    await user.click(within(configView).getByText("官方资料与许可"));
     expect(
-      within(card).getByRole("button", { name: /打开 Grok Build 官方页面/ }),
+      within(configView).getByRole("button", {
+        name: /打开 Grok Build 官方页面/,
+      }),
     ).toBeVisible();
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
     expect(ports.tooling.installNative).not.toHaveBeenCalled();
@@ -1392,19 +1399,19 @@ describe("V3 Agent directory and configuration shell", () => {
     scanComplete = true;
     expect(
       await within(directoryArticle("QoderWork CN")).findByRole("button", {
-        name: "安装前检查",
+        name: "安装",
       }),
     ).toBeVisible();
     expect(
       within(directoryArticle("WorkBuddy")).queryByRole("button", {
-        name: "安装前检查",
+        name: "安装",
       }),
     ).not.toBeInTheDocument();
     expect(configureButton("QoderWork CN")).toBeDisabled();
 
     await user.click(
       within(directoryArticle("QoderWork CN")).getByRole("button", {
-        name: "安装前检查",
+        name: "安装",
       }),
     );
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
@@ -1472,7 +1479,7 @@ describe("V3 Agent directory and configuration shell", () => {
     await waitFor(() => expect(configureButton("QoderWork CN")).toBeEnabled());
     expect(
       within(directoryArticle("QoderWork CN")).queryByRole("button", {
-        name: "安装前检查",
+        name: "安装",
       }),
     ).not.toBeInTheDocument();
   });
@@ -1651,7 +1658,7 @@ describe("V3 Agent directory and configuration shell", () => {
 
     await user.click(
       await within(directoryArticle("QoderWork CN")).findByRole("button", {
-        name: "安装前检查",
+        name: "安装",
       }),
     );
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
@@ -1669,7 +1676,7 @@ describe("V3 Agent directory and configuration shell", () => {
     await waitFor(() =>
       expect(
         within(directoryArticle("QoderWork CN")).getByRole("button", {
-          name: "安装前检查",
+          name: "安装",
         }),
       ).toBeVisible(),
     );
@@ -1722,7 +1729,7 @@ describe("V3 Agent directory and configuration shell", () => {
 
     await user.click(
       await within(directoryArticle("QoderWork CN")).findByRole("button", {
-        name: "安装前检查",
+        name: "安装",
       }),
     );
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
@@ -1743,7 +1750,7 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeVisible();
     expect(
       within(directoryArticle("QoderWork CN")).getByRole("button", {
-        name: "安装前检查",
+        name: "安装",
       }),
     ).toBeVisible();
   });
@@ -1784,23 +1791,23 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeEnabled();
     expect(
       await within(directoryArticle("OpenCode")).findByRole("button", {
-        name: "更新前检查",
+        name: "更新",
       }),
     ).toBeVisible();
     expect(configureButton("OpenCode")).toBeEnabled();
     expect(
       within(directoryArticle("WorkBuddy")).queryByRole("button", {
-        name: "更新前检查",
+        name: "更新",
       }),
     ).not.toBeInTheDocument();
     expect(
       within(directoryArticle("TRAE Work CN")).queryByRole("button", {
-        name: "更新前检查",
+        name: "更新",
       }),
     ).not.toBeInTheDocument();
     expect(
       within(directoryArticle("QoderWork CN")).queryByRole("button", {
-        name: "更新前检查",
+        name: "更新",
       }),
     ).not.toBeInTheDocument();
     expect(configureButton("WorkBuddy")).toBeEnabled();
@@ -1857,7 +1864,7 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeEnabled();
     const install = await within(directoryArticle("Codex")).findByRole(
       "button",
-      { name: "安装前检查" },
+      { name: "安装" },
     );
     expect(configureButton("Codex")).toBeDisabled();
     await user.click(install);

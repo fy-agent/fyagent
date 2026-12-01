@@ -194,25 +194,7 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
   await expect(directory).toBeVisible();
   await expect(directory.getByRole("article")).toHaveCount(8);
   const workbuddyCard = directory.locator('[data-agent-id="workbuddy"]');
-  await workbuddyCard.getByText("官方资料与许可", { exact: true }).click();
-  const officialSources = workbuddyCard.getByRole("region", {
-    name: "官方来源与许可链接",
-  });
-  await expect(officialSources.getByRole("button")).toHaveCount(3);
-  await officialSources
-    .getByRole("button", { name: /WorkBuddy 软件许可及服务协议/ })
-    .click();
-  expect(
-    (await featureFixtureCalls(page)).filter(
-      ({ command }) => command === "open_external",
-    ),
-  ).toEqual([
-    {
-      command: "open_external",
-      payload: { url: "https://www.workbuddy.cn/document/term" },
-    },
-  ]);
-  await workbuddyCard.getByText("官方资料与许可", { exact: true }).click();
+  await expect(workbuddyCard.getByText("官方资料与许可")).toHaveCount(0);
   await expect
     .poll(
       async () =>
@@ -277,6 +259,25 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
     name: "WorkBuddy 配置",
   });
   await expect(configuration).toBeVisible();
+  await configuration.getByText("官方资料与许可", { exact: true }).click();
+  const officialSources = configuration.getByRole("region", {
+    name: "官方来源与许可链接",
+  });
+  await expect(officialSources.getByRole("button")).toHaveCount(3);
+  await officialSources
+    .getByRole("button", { name: /WorkBuddy 软件许可及服务协议/ })
+    .click();
+  expect(
+    (await featureFixtureCalls(page)).filter(
+      ({ command }) => command === "open_external",
+    ),
+  ).toEqual([
+    {
+      command: "open_external",
+      payload: { url: "https://www.workbuddy.cn/document/term" },
+    },
+  ]);
+  await configuration.getByText("官方资料与许可", { exact: true }).click();
 
   await configuration.getByRole("tab", { name: "Skills" }).click();
   await expect(page).toHaveURL(/#\/agents\?target=workbuddy&section=skills$/);

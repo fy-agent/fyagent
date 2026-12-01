@@ -51,11 +51,7 @@ async function confirmInstallPath(
   path: string,
   confirmName = "确认安装",
 ) {
-  await user.click(within(dialog).getByRole("button", { name: "下一步" }));
   expect(dialog).toHaveTextContent(path);
-  expect(
-    within(dialog).queryByRole("radiogroup", { name: "安装目标" }),
-  ).not.toBeInTheDocument();
   await user.click(within(dialog).getByRole("button", { name: confirmName }));
 }
 
@@ -730,18 +726,14 @@ describe("MCP management", () => {
       screen.getByRole("switch", { name: "WorkBuddy MCP 分配" }),
     );
 
-    const trust = await screen.findByRole("dialog", {
-      name: "需要在 WorkBuddy 中信任 MCP",
-    });
-    expect(trust).toHaveTextContent("连接器 → 自定义连接器");
-    expect(trust).toHaveTextContent(
-      "请到「连接器 → 自定义连接器」中信任该 MCP 后才能使用。",
-    );
-    await user.click(within(trust).getByRole("button", { name: "知道了" }));
+    const trustNotice = await screen.findByText(/连接器 → 自定义连接器/);
+    expect(trustNotice).toBeVisible();
+    expect(
+      screen.queryByRole("dialog", { name: "需要在 WorkBuddy 中信任 MCP" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "知道了" }));
     await waitFor(() =>
-      expect(
-        screen.queryByRole("dialog", { name: "需要在 WorkBuddy 中信任 MCP" }),
-      ).not.toBeInTheDocument(),
+      expect(screen.queryByText(/连接器 → 自定义连接器/)).not.toBeInTheDocument(),
     );
   });
 
@@ -936,15 +928,21 @@ describe("MCP management", () => {
 
     const picker = await screen.findByRole("dialog", { name: "安装 Time" });
     expect(
-      within(picker).getByRole("radiogroup", { name: "安装目标" }),
+      within(picker).getByRole("group", { name: "安装目标" }),
     ).toBeVisible();
     expect(
       within(picker)
-        .getAllByRole("radio")
-        .map((option) => option.textContent?.replace(/\s+/g, " ").trim()),
+        .getAllByRole("checkbox")
+        .map((option) =>
+          option.textContent?.replace(/✓/g, "").replace(/\s+/g, " ").trim(),
+        ),
     ).toEqual(MCP_TARGETS.map((app) => app.label));
-    await user.click(within(picker).getByRole("radio", { name: "WorkBuddy" }));
-    await user.click(within(picker).getByRole("button", { name: "下一步" }));
+    await user.click(
+      within(picker).getByRole("checkbox", { name: "Claude Code" }),
+    );
+    await user.click(
+      within(picker).getByRole("checkbox", { name: "WorkBuddy" }),
+    );
     expect(upsert).not.toHaveBeenCalled();
     expect(picker).toHaveTextContent("~/.workbuddy/mcp.json");
     await user.click(within(picker).getByRole("button", { name: "确认安装" }));
@@ -955,15 +953,13 @@ describe("MCP management", () => {
       apps: createMcpAssignments(["workbuddy"]),
       server: { type: "stdio", command: "uvx", args: ["mcp-server-time"] },
     });
-    const trust = await screen.findByRole("dialog", {
-      name: "需要在 WorkBuddy 中信任 MCP",
-    });
-    expect(trust).toHaveTextContent("连接器");
-    expect(trust).toHaveTextContent("自定义连接器");
-    await user.click(within(trust).getByRole("button", { name: "知道了" }));
+    expect(
+      await screen.findByText(/连接器 → 自定义连接器/),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "知道了" }));
     await waitFor(() =>
       expect(
-        screen.queryByRole("dialog", { name: "需要在 WorkBuddy 中信任 MCP" }),
+        screen.queryByText(/连接器 → 自定义连接器/),
       ).not.toBeInTheDocument(),
     );
   });
@@ -1059,7 +1055,7 @@ describe("MCP management", () => {
     expect(dialog).not.toHaveTextContent("cmd");
     expect(dialog).not.toHaveTextContent("mcp.amap.com");
     expect(
-      within(dialog).getByRole("radiogroup", { name: "安装目标" }),
+      within(dialog).getByRole("group", { name: "安装目标" }),
     ).toBeVisible();
     await user.type(
       within(dialog).getByLabelText(/API Key/),
@@ -1649,11 +1645,13 @@ describe("Skills management", () => {
     });
     expect(
       within(picker)
-        .getAllByRole("radio")
-        .map((option) => option.textContent?.replace(/\s+/g, " ").trim()),
+        .getAllByRole("checkbox")
+        .map((option) =>
+          option.textContent?.replace(/✓/g, "").replace(/\s+/g, " ").trim(),
+        ),
     ).toEqual(SKILL_TARGETS.map((app) => app.label));
     expect(
-      within(picker).getByRole("radio", {
+      within(picker).getByRole("checkbox", {
         name: "Claude Code",
         checked: true,
       }),
@@ -1661,14 +1659,13 @@ describe("Skills management", () => {
     expect(
       picker.querySelectorAll("img.fy-feature-assignment-icon"),
     ).toHaveLength(SKILL_TARGETS.length);
-    await user.click(within(picker).getByRole("radio", { name: "WorkBuddy" }));
-    await user.click(within(picker).getByRole("button", { name: "下一步" }));
+    await user.click(
+      within(picker).getByRole("checkbox", { name: "Claude Code" }),
+    );
+    await user.click(
+      within(picker).getByRole("checkbox", { name: "WorkBuddy" }),
+    );
     expect(installSkillHub).not.toHaveBeenCalled();
-    expect(picker).toHaveTextContent("~/.workbuddy/skills/review-skill");
-    await user.click(within(picker).getByRole("button", { name: "返回" }));
-    expect(
-      within(picker).getByRole("radiogroup", { name: "安装目标" }),
-    ).toBeVisible();
     await confirmInstallPath(user, picker, "~/.workbuddy/skills/review-skill");
     await waitFor(() =>
       expect(installSkillHub).toHaveBeenCalledWith("review-skill", "workbuddy"),
@@ -2004,15 +2001,21 @@ describe("Skills management", () => {
 
     const picker = await screen.findByRole("dialog", { name: "从 ZIP 安装" });
     expect(
-      within(picker).getByRole("radiogroup", { name: "安装目标" }),
+      within(picker).getByRole("group", { name: "安装目标" }),
     ).toBeVisible();
     expect(
       within(picker)
-        .getAllByRole("radio")
-        .map((option) => option.textContent?.replace(/\s+/g, " ").trim()),
+        .getAllByRole("checkbox")
+        .map((option) =>
+          option.textContent?.replace(/✓/g, "").replace(/\s+/g, " ").trim(),
+        ),
     ).toEqual(SKILL_TARGETS.map((app) => app.label));
-    await user.click(within(picker).getByRole("radio", { name: "WorkBuddy" }));
-    await user.click(within(picker).getByRole("button", { name: "下一步" }));
+    await user.click(
+      within(picker).getByRole("checkbox", { name: "Claude Code" }),
+    );
+    await user.click(
+      within(picker).getByRole("checkbox", { name: "WorkBuddy" }),
+    );
     expect(installFromZip).not.toHaveBeenCalled();
     expect(picker).toHaveTextContent("~/.workbuddy/skills");
     expect(picker).toHaveTextContent("具体文件夹名由 ZIP 内的 Skill 决定。");

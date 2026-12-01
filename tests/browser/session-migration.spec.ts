@@ -211,7 +211,7 @@ test("keeps same-body sources distinct and preserves consecutive unfinished user
   ).toHaveCount(0);
 });
 
-test("cannot promote disabled capability by attestation or workspace choice", async ({
+test("keeps disabled capability blocked without exposing retired self-attestation UI", async ({
   page,
 }) => {
   await installSessionMigrationFixture(page);
@@ -219,24 +219,16 @@ test("cannot promote disabled capability by attestation or workspace choice", as
 
   await page.getByText("相同正文 · 来源 A", { exact: true }).click();
   await expect(
-    page.getByText("当前版本的恢复能力尚未验证", { exact: true }),
+    page.getByText("当前版本的恢复能力暂不支持", { exact: true }),
   ).toBeVisible();
   const restore = page.getByRole("button", {
     name: "打开目标会话",
     exact: true,
   });
   await expect(restore).toBeDisabled();
-
-  await page.getByRole("button", { name: "标记：我已手动续聊" }).last().click();
-  await expect(page.getByRole("note")).toContainText(
-    "记录不会提升系统验证状态",
-  );
-  await page.getByRole("button", { name: "确认记录" }).click();
-
   await expect(
-    page.getByText("当前版本的恢复能力尚未验证", { exact: true }),
-  ).toBeVisible();
-  await expect(restore).toBeDisabled();
+    page.getByRole("button", { name: "标记：我已手动续聊" }),
+  ).toHaveCount(0);
 });
 
 test("keeps the complete legacy memory editor reachable as an auxiliary entry", async ({

@@ -565,7 +565,7 @@ export function createApplyViewModel(
                 mode: "preview" as const,
                 tone: "neutral" as const,
                 title: "确认配置更改",
-                description: "确认前不会修改配置。请检查以下内容。",
+                description: "确认后将自动备份并写入以下设置。",
                 statusLabel: "待确认",
               };
 

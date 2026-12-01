@@ -374,10 +374,10 @@ describe("session package import behavior", () => {
     await screen.findByText("目标恢复调用 · 未收到完整结果");
     await user.click(screen.getByRole("button", { name: "核对恢复回执" }));
     await screen.findByText("已写入，待读回验证", { exact: true });
-    await user.click(screen.getByRole("button", { name: "系统读回核验" }));
+    await user.click(screen.getByRole("button", { name: "重新校验" }));
     await screen.findByText("目标读回调用失败");
     expect(
-      screen.getAllByText("已写入目标会话，完整历史尚未通过目标读回。").length,
+      screen.getAllByText("已写入目标会话，尚未完成读回校验。").length,
     ).toBeGreaterThan(0);
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
     expect(onRestore).toHaveBeenCalledTimes(1);
@@ -660,11 +660,46 @@ describe("session package import behavior", () => {
       exact: true,
       selector: "strong",
     });
-    expect(
-      screen.getByText("已写入，目标完整历史已通过系统读回。"),
-    ).toBeVisible();
+    expect(screen.getByText("已恢复并就绪", { exact: true })).toBeVisible();
     expect(screen.getByText(/目标会话是否完整写入尚未确认/u)).toBeVisible();
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
+  });
+
+  it("automatically verifies native readback immediately after restore without requiring a manual readback click", async () => {
+    const user = userEvent.setup();
+    const written = attempt("nativeWritten");
+    const verified = attempt("nativeReadbackVerified");
+    const onRestore = vi.fn(async () => [written]);
+    const onVerifyReadback = vi.fn(async () => verified);
+    const onImportSuccess = vi.fn();
+
+    render(
+      <ImportPackageDialog
+        open
+        onOpenChange={vi.fn()}
+        onReadPackage={vi.fn(async () => multiProviderPackage())}
+        onRestore={onRestore}
+        onVerifyReadback={onVerifyReadback}
+        onImportSuccess={onImportSuccess}
+        onPickPackageFile={vi.fn(async () => "/tmp/multi-provider.json")}
+        onPickDirectory={vi.fn(async () => "/tmp/target-workspace")}
+        localProbes={{ codex: probe("codex", true) }}
+        initialTargetWorkspace="/tmp/target-workspace"
+        originRef={undefined}
+      />,
+    );
+
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    await screen.findByText("恢复执行完成", { exact: true });
+    expect(onVerifyReadback).toHaveBeenCalledTimes(1);
+    expect(onVerifyReadback).toHaveBeenCalledWith(written.attemptId);
+    expect(onImportSuccess).toHaveBeenCalledWith([verified]);
+    expect(screen.queryByRole("button", { name: "重新校验" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "系统读回核验" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "刷新恢复状态" })).toBeNull();
   });
 
   it("ignores an old package read after close and reopen", async () => {

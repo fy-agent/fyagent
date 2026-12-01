@@ -200,7 +200,7 @@ describe("finite database recovery dialog through the native adapter", () => {
       ).not.toBeInTheDocument();
       expect(restore).toHaveBeenCalledTimes(1);
       expect(
-        screen.getByText(/列表可读不能确认数据库内容已恢复/u),
+        screen.getByText(/本次恢复操作已结束/u),
       ).toBeVisible();
     },
   );
@@ -235,7 +235,7 @@ describe("finite database recovery dialog through the native adapter", () => {
       await screen.findByRole("button", { name: "检查当前数据库" }),
     );
     expect(
-      await screen.findByText(/当前数据库可读取。此检查不能确认/u),
+      await screen.findByText(/当前数据库读取正常/u),
     ).toBeVisible();
     expect(screen.getByText(/无法确认数据库是否已替换/u)).toBeVisible();
     expect(
@@ -258,11 +258,11 @@ describe("finite database recovery dialog through the native adapter", () => {
     await user.click(
       await screen.findByRole("button", { name: "检查当前数据库" }),
     );
-    expect(await screen.findByText(/无法确认当前数据库可读取/u)).toBeVisible();
+    expect(await screen.findByText(/暂时无法读取当前数据库/u)).toBeVisible();
     expect(screen.queryByText(/CANARY/u)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "检查当前数据库" }));
     expect(
-      await screen.findByText(/当前数据库可读取。此检查不能确认/u),
+      await screen.findByText(/当前数据库读取正常/u),
     ).toBeVisible();
     expect(check).toHaveBeenCalledTimes(2);
     expect(restore).toHaveBeenCalledTimes(1);

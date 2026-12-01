@@ -109,6 +109,19 @@ describe("FyAgent user-facing copy contract", () => {
       "登录状态与软件连接分别管理。",
       "当前搜索条件下没有结果",
       "并创建可恢复备份",
+      "硬件精简投影",
+      "投影式迁移包",
+      "估算体积预算",
+      "标记：我已手动续聊",
+      "用户自报标记",
+      "系统读回核验",
+      "尚未在目标工具内验证",
+      "不含账号信息的 HTTP(S) 地址",
+      "不是 Codex 原生官方登录",
+      "顶层 model_provider",
+      "[model_providers.*]",
+      "登录不会自动连接",
+      "保存后仍需逐项预览并确认连接",
     ];
     const pagesRoot = path.join(rendererRoot, "pages");
     const files = listSourceFiles(pagesRoot);

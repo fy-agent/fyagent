@@ -198,6 +198,12 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
       ) {
         return;
       }
+      void ports.settings
+        .dismissFirstUseGuide()
+        .then((state) => {
+          queryClient.setQueryData(featureKeys.firstUseGuide, state);
+        })
+        .catch(() => undefined);
       if (onConfigure) {
         onConfigure({
           agentId,
@@ -212,7 +218,7 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
         );
       }
     },
-    [onConfigure, setSearchParams],
+    [onConfigure, ports.settings, queryClient, setSearchParams],
   );
 
   const handleSelectAgent = async (entry: AgentCatalogEntry) => {

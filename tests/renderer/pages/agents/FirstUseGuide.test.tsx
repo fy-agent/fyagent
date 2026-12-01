@@ -179,6 +179,7 @@ describe("FirstUseGuide", () => {
         existingSummary: undefined,
       });
     });
+    expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
   });
 
   it("offers keep or replace dialog when real non-secret existing configuration is detected", async () => {

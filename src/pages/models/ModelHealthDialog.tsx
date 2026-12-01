@@ -97,8 +97,8 @@ function formatProbeSummary(entry: ProbeEntry | undefined): {
       tone: "accent",
       text:
         result.latencyMs !== null
-          ? `端点有效响应 · ${result.latencyMs} ms`
-          : "端点有效响应",
+          ? `接口连通 · ${result.latencyMs} ms`
+          : "接口连通",
     };
   }
   const shortLabel =
@@ -631,10 +631,6 @@ export function ModelHealthDialog({
             </InlineNotice>
           ) : (
             <>
-              <p className="fy-model-health-meta">
-                三阶段状态：配置已写 → 端点有效响应（已校验 JSON 响应体）→
-                目标工具内验证。测速通过仅代表接口可用，不等同于目标工具已完成实机验证。
-              </p>
               <ul
                 className="fy-model-health-list"
                 aria-label="各软件模型状态总览"
@@ -690,15 +686,15 @@ export function ModelHealthDialog({
                               activeEntry.result ? (
                                 <>
                                   {verifiedTime ? (
-                                    <span> · 上次核验 {verifiedTime}</span>
+                                    <span> · 测速于 {verifiedTime}</span>
                                   ) : null}
-                                  {activeEntry.result.ok &&
-                                  activeEntry.result.verificationStage ===
-                                    "endpoint_verified" ? (
-                                    <span> · 尚未在目标工具内验证</span>
-                                  ) : (
+                                  {!(
+                                    activeEntry.result.ok &&
+                                    activeEntry.result.verificationStage ===
+                                      "endpoint_verified"
+                                  ) ? (
                                     <span> · {activeEntry.result.message}</span>
-                                  )}
+                                  ) : null}
                                 </>
                               ) : null}
                             </>

@@ -103,7 +103,7 @@ export function AgentConfiguration({
 
       {keepingCurrent ? (
         <InlineNotice tone="info">
-          已保留当前设置。下面仅查看已保存配置；未更改目标文件或发起模型检查。
+          已保留当前设置，可随时修改或切换配置。
         </InlineNotice>
       ) : null}
       <details>

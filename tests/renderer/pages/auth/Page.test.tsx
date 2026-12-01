@@ -328,10 +328,10 @@ describe("AuthPage", () => {
       .closest("article");
     expect(codexCard).not.toBeNull();
     expect(
-      within(codexCard!).getByText("账号已登录，当前不是原生官方账号"),
+      within(codexCard!).getByText("当前使用第三方模型（DeepSeek API）"),
     ).toBeVisible();
     expect(
-      within(codexCard!).getByText(/可能仍显示 API 或 custom/),
+      within(codexCard!).getByText(/官方登录已保留，点击下方「切回官方」即可改用官方账号/),
     ).toBeVisible();
     expect(
       within(connectedSection!).getByText("由 Codex 自动续期"),
@@ -1118,16 +1118,14 @@ describe("AuthPage", () => {
       if (state === "pending_restart") {
         expect(within(detail).getByText("配置已写入，等待重启")).toBeVisible();
         expect(
-          within(detail).getByText(/不是 Codex 原生官方登录/),
+          within(detail).getByText(/当前使用第三方转发（DeepSeek API）/),
         ).toBeVisible();
-        expect(
-          within(detail).getByText(/可能仍显示 API 或 custom/),
-        ).toBeVisible();
+        expect(within(detail).getByText(/完全退出并重新打开 Codex/)).toBeVisible();
       }
       if (state === "saved") {
         expect(within(detail).getByText("账号已登录，尚未连接")).toBeVisible();
         expect(
-          within(detail).getByText(/账号已保存不等于已经连接/),
+          within(detail).getByText(/当前账号仅保存在 FyAgent 中/),
         ).toBeVisible();
       }
       expect(
@@ -1160,8 +1158,7 @@ describe("AuthPage", () => {
     expect(
       within(pendingDetail).getByText("配置已写入，等待重启"),
     ).toBeVisible();
-    expect(within(pendingDetail).getByText(/应使用此官方账号/)).toBeVisible();
-    expect(within(pendingDetail).getByText(/重启完成前尚未生效/)).toBeVisible();
+    expect(within(pendingDetail).getByText(/将使用此官方账号生效/)).toBeVisible();
     expect(within(pendingDetail).queryByText("已生效")).not.toBeInTheDocument();
     pendingView.unmount();
 
@@ -1186,7 +1183,7 @@ describe("AuthPage", () => {
     });
     expect(within(liveDetail).getByText("已生效")).toBeVisible();
     expect(
-      within(liveDetail).getByText(/Codex 原生官方认证已对上此账号/),
+      within(liveDetail).getByText(/Codex 已使用此官方账号/),
     ).toBeVisible();
   });
 

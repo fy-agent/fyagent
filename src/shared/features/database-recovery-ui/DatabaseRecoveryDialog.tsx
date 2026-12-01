@@ -215,7 +215,7 @@ export function DatabaseRecoveryDialog({
           )}
         {session.writesBlocked && !session.restoring && (
           <p>
-            刷新仅重新读取备份列表，不会再次替换数据库；列表可读不能确认数据库内容已恢复。
+            本次恢复操作已结束，可点「刷新备份」查看最新备份列表或重启应用核对状态。
           </p>
         )}
         {session.readability && (
@@ -223,8 +223,8 @@ export function DatabaseRecoveryDialog({
             tone={session.readability.state === "readable" ? "info" : "warning"}
           >
             {session.readability.state === "readable"
-              ? "当前数据库可读取。此检查不能确认它已恢复为所选副本，原恢复结果仍保留。"
-              : "无法确认当前数据库可读取。请保留数据库和备份，检查磁盘与权限后再检查。"}
+              ? "当前数据库读取正常。"
+              : "暂时无法读取当前数据库，请保留现有备份并检查磁盘权限后重试。"}
           </InlineNotice>
         )}
         <details className="fy-database-recovery-types">

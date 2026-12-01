@@ -13,32 +13,96 @@
 .fy-prompts-workspace {
   display: flex;
   flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
   min-height: 0;
 }
 
-.fy-prompts-master-detail {
-  flex: 1 1 auto;
-  min-height: 0;
-  width: 100%;
-}
-
-.fy-prompts-app-rail {
+.fy-prompts-app-bar {
   flex: 0 0 auto;
-  min-height: 0;
+  min-width: 0;
+}
+
+.fy-prompts-app-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.fy-prompts-app-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 5px 11px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-pill);
+  background: var(--fy-surface-inset);
+  color: var(--fy-text-secondary);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.fy-prompts-app-pill[aria-current="true"] {
+  border-color: var(--fy-accent);
+  background: var(--fy-accent-soft);
+  color: var(--fy-text);
+  font-weight: 650;
+}
+
+.fy-prompts-app-pill-icon {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+  flex: 0 0 16px;
+}
+
+.fy-prompts-app-pill-label {
+  white-space: nowrap;
+}
+
+.fy-prompts-app-pill-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--fy-radius-pill);
+  background: var(--fy-surface-inset);
+  color: var(--fy-text);
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .fy-prompts-main-detail {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   flex-direction: column;
-  height: 100%;
   min-height: 0;
   overflow: hidden;
 }
 
-.fy-prompts-search-toolbar {
+.fy-prompts-topbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   flex: 0 0 auto;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
+}
+
+.fy-prompts-topbar-row > .fy-feature-tabs {
+  margin-bottom: 0;
+}
+
+.fy-prompts-search-inline {
+  flex: 1 1 220px;
+  max-width: 340px;
+  min-width: 160px;
 }
 
 .fy-prompts-preset-browser {
@@ -254,8 +318,8 @@
 }
 
 .fy-prompts-editor-description {
-  min-height: 64px;
-  max-height: 120px;
+  min-height: 56px;
+  max-height: 84px;
   overflow: auto;
   overscroll-behavior: contain;
   resize: none;

@@ -43,6 +43,7 @@ import type {
 } from "../../shared/features/types";
 import { Button } from "../../shared/ui/Button";
 import {
+  Badge,
   Checkbox,
   InlineNotice,
   Input,
@@ -346,7 +347,8 @@ export function ProviderPanel({
     if (!isHttpUrl(baseUrl.trim())) {
       setErrors((current) => ({
         ...current,
-        baseUrl: "请输入不含账号信息的 HTTP(S) 地址",
+        baseUrl:
+          "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）",
       }));
       baseUrlInputRef.current?.focus();
       return false;
@@ -772,32 +774,14 @@ export function ProviderPanel({
       className="fy-models-config-panel"
       ariaLabel={`${label} 模型配置`}
     >
-      <ModelsPanelHeader title={label} pending={draftCommit.pending}>
-        {modeView === "direct" && (
-          <Button
-            className="fy-control-button-primary fy-models-commit-button"
-            disabled={
-              busy ||
-              subscriptionBusy ||
-              probeBusy ||
-              writesBlocked ||
-              queryPending ||
-              queryUnavailable ||
-              Boolean(codexSaveRequest || codexSavePlan) ||
-              (app !== "claude" &&
-                (summaryQuery.data?.writeTargets.length ?? 0) === 0)
-            }
-            onClick={requestSave}
-            dialogOriginRef={writeConfirm.originRef}
-          >
-            {busy
-              ? "配置中…"
-              : writesBlocked
-                ? "暂时无法确认当前设置"
-                : "保存并设为当前配置"}
-          </Button>
-        )}
-      </ModelsPanelHeader>
+      <ModelsPanelHeader
+        title={label}
+        summary={
+          app === "claude" || app === "codex"
+            ? "管理已保存供应商或快速直连配置，切换后立即生效。"
+            : "填写服务地址、API Key 与模型 ID，保存后立即生效。"
+        }
+      />
       {(app === "claude" || app === "codex") && (
         <Suspense fallback={<Spinner label="正在读取连接模式" />}>
           <ProviderModesPanel
@@ -812,15 +796,422 @@ export function ProviderPanel({
             }
             view={modeView}
             onViewChange={setModeView}
+            onConfigChanged={() => {
+              setErrors({});
+            }}
           />
         </Suspense>
       )}
       <div className="fy-models-direct-content" hidden={modeView !== "direct"}>
+        {queryPending && <Spinner label={`正在读取 ${label} 配置`} />}
+        {queryUnavailable && (
+          <InlineNotice tone="error">
+            暂时无法读取当前配置，请稍后重试。
+          </InlineNotice>
+        )}
+        {!queryUnavailable &&
+          !queryPending &&
+          (() => {
+            const savedModelId =
+              summaryQuery.data?.providers[providerId]?.modelId ??
+              savedConnection?.modelId;
+            const activeProviderName = currentId
+              ? summaryQuery.data?.providers[currentId]?.name
+              : undefined;
+            const statusLabel = savedModelId
+              ? `已配置 · ${savedModelId}`
+              : providerExists
+                ? "已配置，保存将更新"
+                : activeProviderName
+                  ? `当前方案 · ${activeProviderName}`
+                  : currentId
+                    ? "已启用其他方案"
+                    : "尚未配置";
+            return (
+              <div
+                className="fy-models-status-grid"
+                data-testid={active ? "provider-status" : undefined}
+              >
+                <div className="fy-models-status-item">
+                  <span>当前配置</span>
+                  <strong>{statusLabel}</strong>
+                </div>
+                {providerExists && savedModelId ? (
+                  <div className="fy-models-status-item">
+                    <span>快速测速</span>
+                    <InlineModelProbeButton
+                      target={app}
+                      providerId={providerId}
+                      modelId={savedModelId}
+                      configRevision={`${summaryQuery.dataUpdatedAt}:${savedConnection?.baseUrl ?? ""}:${savedConnection?.protocol ?? ""}:${savedConnection?.modelId ?? ""}`}
+                      disabled={busy || fetchBusy || probeBusy}
+                    />
+                  </div>
+                ) : null}
+                {app === "codex" && summaryQuery.data ? (
+                  <div className="fy-models-status-item fy-models-source-entry">
+                    <span>官方账号</span>
+                    <Button
+                      onClick={() => {
+                        const descriptor =
+                          agentReturnDescriptorFromManagementSearch(search);
+                        const path = "/auth?consumer=codex&view=connections";
+                        navigate(
+                          descriptor
+                            ? appendAgentReturnToPath(path, descriptor)
+                            : path,
+                        );
+                      }}
+                    >
+                      管理 Codex 账号与来源
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()}
+
+        {app === "codex" && summaryQuery.data ? (
+          <CodexSavePlanWorkspace
+            key={codexSavePlan?.planId ?? "codex-save-preview"}
+            active={active}
+            writeTargets={codexWriteTargets}
+            request={codexSaveRequest}
+            plan={codexSavePlan}
+            previewError={codexSavePreviewError}
+            onPlanChange={handleCodexSavePlanChange}
+            onTerminal={handleCodexSaveTerminal}
+            onDismiss={handleCodexSaveDismiss}
+          />
+        ) : null}
+
+        <section
+          className="fy-models-section"
+          aria-label={`${label} 快速直连配置`}
+        >
+          <div className="fy-models-collapsible-header">
+            <div>
+              <h3 className="fy-models-section-title">快速直连配置</h3>
+              <p className="fy-models-muted">
+                直接填写服务地址、API Key 和模型 ID，保存并设为当前配置。
+              </p>
+            </div>
+            <div className="fy-models-commit" data-testid="models-commit">
+              {draftCommit.pending ? (
+                <Badge tone="warning">待保存</Badge>
+              ) : null}
+              <Button
+                className="fy-control-button-primary fy-models-commit-button"
+                disabled={
+                  busy ||
+                  subscriptionBusy ||
+                  probeBusy ||
+                  writesBlocked ||
+                  queryPending ||
+                  queryUnavailable ||
+                  Boolean(codexSaveRequest || codexSavePlan) ||
+                  (app !== "claude" &&
+                    (summaryQuery.data?.writeTargets.length ?? 0) === 0)
+                }
+                onClick={requestSave}
+                dialogOriginRef={writeConfirm.originRef}
+              >
+                {busy
+                  ? "配置中…"
+                  : writesBlocked
+                    ? "暂时无法确认当前设置"
+                    : "保存并设为当前配置"}
+              </Button>
+            </div>
+          </div>
+
+          <div className="fy-models-form">
+            <ProviderApiFields
+              app={app}
+              baseUrl={baseUrl}
+              protocol={protocol}
+              saved={Object.values(summaryQuery.data?.providers ?? {})}
+              disabled={
+                busy ||
+                fetchBusy ||
+                probeBusy ||
+                writesBlocked ||
+                writeConfirm.open ||
+                Boolean(codexSaveRequest || codexSavePlan)
+              }
+              error={errors.protocol}
+              onFill={fillApiForm}
+              onProtocolChange={(next) => {
+                setProtocol(next);
+                if (next !== "responses") {
+                  setImageExtension(false);
+                  setWebsockets(false);
+                }
+                draftCommit.markDirty();
+              }}
+            />
+            <div className="fy-control-field">
+              <label htmlFor={`${app}-quick-setup-name`}>配置名称</label>
+              <Input
+                ref={nameInputRef}
+                disabled={writesBlocked}
+                id={`${app}-quick-setup-name`}
+                name={`${app}-quick-setup-name`}
+                value={name}
+                onChange={(event) => {
+                  setName(event.target.value);
+                  draftCommit.markDirty();
+                }}
+                aria-invalid={Boolean(errors.name)}
+                aria-describedby={
+                  errors.name ? `${app}-quick-setup-name-error` : undefined
+                }
+              />
+              {errors.name && (
+                <span
+                  id={`${app}-quick-setup-name-error`}
+                  className="fy-control-field-error"
+                  role="alert"
+                >
+                  {errors.name}
+                </span>
+              )}
+            </div>
+            <div className="fy-control-field">
+              <label htmlFor={`${app}-quick-setup-base-url`}>服务地址</label>
+              <Input
+                ref={baseUrlInputRef}
+                disabled={writesBlocked}
+                id={`${app}-quick-setup-base-url`}
+                name={`${app}-quick-setup-base-url`}
+                type="url"
+                value={baseUrl}
+                onChange={(event) => {
+                  setBaseUrl(event.target.value);
+                  draftCommit.markDirty();
+                }}
+                placeholder={
+                  app === "claude"
+                    ? "https://gateway.example"
+                    : "https://gateway.example/v1"
+                }
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={Boolean(errors.baseUrl)}
+                aria-describedby={
+                  [
+                    errors.baseUrl ? `${app}-quick-setup-base-url-error` : null,
+                    app === "claude" && claudeBaseUrlHasExplicitV1Path(baseUrl)
+                      ? `${app}-quick-setup-base-url-v1-warning`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" ") || undefined
+                }
+              />
+              {errors.baseUrl && (
+                <span
+                  id={`${app}-quick-setup-base-url-error`}
+                  className="fy-control-field-error"
+                  role="alert"
+                >
+                  {errors.baseUrl}
+                </span>
+              )}
+              {app === "claude" && claudeBaseUrlHasExplicitV1Path(baseUrl) ? (
+                <FieldFeedback
+                  id={`${app}-quick-setup-base-url-v1-warning`}
+                  notice={{
+                    tone: "warning",
+                    title: CLAUDE_EXPLICIT_V1_WARNING,
+                  }}
+                />
+              ) : null}
+            </div>
+            <div className="fy-control-field">
+              <label htmlFor={`${app}-quick-setup-api-key`}>API Key</label>
+              {canRetainCodexCredential && (
+                <p className="fy-models-muted">
+                  留空保留已保存的 API Key，填写新值会替换它。
+                </p>
+              )}
+              <SecretInput
+                ref={apiKeyInputRef}
+                disabled={writesBlocked}
+                id={`${app}-quick-setup-api-key`}
+                name={`${app}-quick-setup-api-key`}
+                value={apiKey}
+                onChange={(event) => setApiKey(event.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={Boolean(errors.apiKey)}
+                aria-describedby={
+                  errors.apiKey ? `${app}-quick-setup-api-key-error` : undefined
+                }
+                revealLabel="显示 API Key"
+                hideLabel="隐藏 API Key"
+              />
+              {errors.apiKey && (
+                <span
+                  id={`${app}-quick-setup-api-key-error`}
+                  className="fy-control-field-error"
+                  role="alert"
+                >
+                  {errors.apiKey}
+                </span>
+              )}
+            </div>
+            <div className="fy-control-field">
+              <label htmlFor={`${app}-quick-setup-model-id`}>模型 ID</label>
+              <div className="fy-models-id-with-icon">
+                <ModelVendorIcon modelId={modelId} />
+                <Input
+                  ref={modelIdInputRef}
+                  disabled={writesBlocked}
+                  id={`${app}-quick-setup-model-id`}
+                  name={`${app}-quick-setup-model-id`}
+                  value={modelId}
+                  onChange={(event) => {
+                    setModelId(event.target.value);
+                    draftCommit.markDirty();
+                  }}
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-invalid={Boolean(errors.modelId)}
+                  aria-describedby={
+                    errors.modelId
+                      ? `${app}-quick-setup-model-id-error`
+                      : undefined
+                  }
+                />
+              </div>
+              {errors.modelId && (
+                <span
+                  id={`${app}-quick-setup-model-id-error`}
+                  className="fy-control-field-error"
+                  role="alert"
+                >
+                  {errors.modelId}
+                </span>
+              )}
+            </div>
+            <div className="fy-models-form-wide">
+              <div className="fy-models-actions">
+                <ModelConnectivityTest
+                  searchId={`${app}-probe-search`}
+                  modelIds={selectableModelIds}
+                  ownedByById={ownedByById}
+                  disabled={
+                    busy || fetchBusy || writesBlocked || restrictedPlan
+                  }
+                  resetVersion={draftCommit.resetVersion}
+                  onPrepare={prepareModelProbe}
+                  onBusyChange={setProbeBusy}
+                  onStatus={(requestId) =>
+                    ports.providers.getModelProbeStatus(requestId)
+                  }
+                  onCancel={(requestId) =>
+                    ports.providers.cancelModelProbe(requestId)
+                  }
+                  onProbe={(selectedModelId, requestId) =>
+                    ports.providers.checkModel({
+                      requestId,
+                      app,
+                      baseUrl: baseUrl.trim(),
+                      apiKey: apiKeyRef.current.trim(),
+                      modelId: selectedModelId,
+                      protocol,
+                      ...(app === "codex"
+                        ? { codexImageExtension: imageExtension }
+                        : {}),
+                    })
+                  }
+                />
+                <Button
+                  disabled={
+                    busy ||
+                    fetchBusy ||
+                    probeBusy ||
+                    writesBlocked ||
+                    restrictedPlan
+                  }
+                  onClick={() => void fetchProviderModels()}
+                >
+                  {fetchBusy ? "读取中…" : "拉取模型"}
+                </Button>
+              </div>
+            </div>
+            {restrictedPlan && (
+              <div className="fy-models-form-wide">
+                <InlineNotice tone="info">
+                  此套餐请在允许的目标编程工具中验证；本页不发送模型拉取或测试请求。
+                </InlineNotice>
+              </div>
+            )}
+            <div className="fy-models-form-wide">
+              <GroupedModelChips
+                ids={selectableModelIds}
+                selectedId={modelId}
+                onSelect={(id) => {
+                  setModelId(id);
+                  draftCommit.markDirty();
+                }}
+                removable
+                removeDisabled={busy || fetchBusy || probeBusy}
+                ownedByById={ownedByById}
+                onRemove={(id) => {
+                  setFetchedModelIds((current) =>
+                    current.filter((item) => item !== id),
+                  );
+                  if (modelId === id) {
+                    setModelId("");
+                    draftCommit.markDirty();
+                  }
+                }}
+                emptyLabel="尚未拉取模型。可点击拉取，或手动填入模型 ID。"
+              />
+            </div>
+            {app === "codex" && (
+              <div
+                className="fy-models-codex-features"
+                data-testid="codex-features"
+              >
+                <div className="fy-models-checkbox-row">
+                  <Checkbox
+                    disabled={protocol !== "responses"}
+                    checked={imageExtension}
+                    onCheckedChange={(checked) => {
+                      setImageExtension(checked);
+                      draftCommit.markDirty();
+                    }}
+                    label="启用内置生图扩展"
+                  />
+                  <span>启用内置生图扩展</span>
+                </div>
+                <div className="fy-models-checkbox-row">
+                  <Checkbox
+                    disabled={protocol !== "responses"}
+                    checked={websockets}
+                    onCheckedChange={(checked) => {
+                      setWebsockets(checked);
+                      draftCommit.markDirty();
+                    }}
+                    label="启用 WebSocket 传输"
+                  />
+                  <span>启用 WebSocket 传输</span>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
         {app === "claude" || app === "codex" || app === "grokbuild" ? (
           <XaiSubscriptionSection
             key={app}
             app={app}
             active={active}
+            collapsible
+            defaultExpanded={false}
             disabled={
               busy ||
               fetchBusy ||
@@ -869,359 +1260,6 @@ export function ProviderPanel({
             onUnconfirmed={() => onBlockWrites(app)}
           />
         ) : null}
-
-        {queryPending && <Spinner label={`正在读取 ${label} 配置`} />}
-        {queryUnavailable && (
-          <InlineNotice tone="error">
-            暂时无法读取当前配置，请稍后重试。
-          </InlineNotice>
-        )}
-        {!queryUnavailable &&
-          !queryPending &&
-          (() => {
-            const savedModelId =
-              summaryQuery.data?.providers[providerId]?.modelId ??
-              savedConnection?.modelId;
-            const statusLabel = savedModelId
-              ? `已配置 · ${savedModelId}`
-              : providerExists
-                ? "已配置，保存将更新"
-                : currentId
-                  ? "已启用其他方案"
-                  : "尚未配置";
-            return (
-              <div
-                className="fy-models-status-grid"
-                data-testid={active ? "provider-status" : undefined}
-              >
-                <div className="fy-models-status-item">
-                  <span>当前配置</span>
-                  <strong>{statusLabel}</strong>
-                </div>
-                {providerExists && savedModelId ? (
-                  <div className="fy-models-status-item">
-                    <span>快速测速</span>
-                    <InlineModelProbeButton
-                      target={app}
-                      providerId={providerId}
-                      modelId={savedModelId}
-                      configRevision={`${summaryQuery.dataUpdatedAt}:${savedConnection?.baseUrl ?? ""}:${savedConnection?.protocol ?? ""}:${savedConnection?.modelId ?? ""}`}
-                      disabled={busy || fetchBusy || probeBusy}
-                    />
-                  </div>
-                ) : null}
-              </div>
-            );
-          })()}
-
-        {app === "codex" && summaryQuery.data ? (
-          <>
-            <div className="fy-models-source-entry">
-              <Button
-                onClick={() => {
-                  const descriptor =
-                    agentReturnDescriptorFromManagementSearch(search);
-                  const path = "/auth?consumer=codex&view=connections";
-                  navigate(
-                    descriptor
-                      ? appendAgentReturnToPath(path, descriptor)
-                      : path,
-                  );
-                }}
-              >
-                管理 Codex 账号与来源
-              </Button>
-            </div>
-            <CodexSavePlanWorkspace
-              key={codexSavePlan?.planId ?? "codex-save-preview"}
-              active={active}
-              writeTargets={codexWriteTargets}
-              request={codexSaveRequest}
-              plan={codexSavePlan}
-              previewError={codexSavePreviewError}
-              onPlanChange={handleCodexSavePlanChange}
-              onTerminal={handleCodexSaveTerminal}
-              onDismiss={handleCodexSaveDismiss}
-            />
-          </>
-        ) : null}
-
-        <div className="fy-models-form">
-          <ProviderApiFields
-            app={app}
-            baseUrl={baseUrl}
-            protocol={protocol}
-            saved={Object.values(summaryQuery.data?.providers ?? {})}
-            disabled={
-              busy ||
-              fetchBusy ||
-              probeBusy ||
-              writesBlocked ||
-              writeConfirm.open ||
-              Boolean(codexSaveRequest || codexSavePlan)
-            }
-            error={errors.protocol}
-            onFill={fillApiForm}
-            onProtocolChange={(next) => {
-              setProtocol(next);
-              if (next !== "responses") {
-                setImageExtension(false);
-                setWebsockets(false);
-              }
-              draftCommit.markDirty();
-            }}
-          />
-          <div className="fy-control-field">
-            <label htmlFor={`${app}-quick-setup-name`}>配置名称</label>
-            <Input
-              ref={nameInputRef}
-              disabled={writesBlocked}
-              id={`${app}-quick-setup-name`}
-              name={`${app}-quick-setup-name`}
-              value={name}
-              onChange={(event) => {
-                setName(event.target.value);
-                draftCommit.markDirty();
-              }}
-              aria-invalid={Boolean(errors.name)}
-              aria-describedby={
-                errors.name ? `${app}-quick-setup-name-error` : undefined
-              }
-            />
-            {errors.name && (
-              <span
-                id={`${app}-quick-setup-name-error`}
-                className="fy-control-field-error"
-                role="alert"
-              >
-                {errors.name}
-              </span>
-            )}
-          </div>
-          <div className="fy-control-field">
-            <label htmlFor={`${app}-quick-setup-base-url`}>服务地址</label>
-            <Input
-              ref={baseUrlInputRef}
-              disabled={writesBlocked}
-              id={`${app}-quick-setup-base-url`}
-              name={`${app}-quick-setup-base-url`}
-              type="url"
-              value={baseUrl}
-              onChange={(event) => {
-                setBaseUrl(event.target.value);
-                draftCommit.markDirty();
-              }}
-              placeholder={
-                app === "claude"
-                  ? "https://gateway.example"
-                  : "https://gateway.example/v1"
-              }
-              autoComplete="off"
-              spellCheck={false}
-              aria-invalid={Boolean(errors.baseUrl)}
-              aria-describedby={
-                [
-                  errors.baseUrl ? `${app}-quick-setup-base-url-error` : null,
-                  app === "claude" && claudeBaseUrlHasExplicitV1Path(baseUrl)
-                    ? `${app}-quick-setup-base-url-v1-warning`
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(" ") || undefined
-              }
-            />
-            {errors.baseUrl && (
-              <span
-                id={`${app}-quick-setup-base-url-error`}
-                className="fy-control-field-error"
-                role="alert"
-              >
-                {errors.baseUrl}
-              </span>
-            )}
-            {app === "claude" && claudeBaseUrlHasExplicitV1Path(baseUrl) ? (
-              <FieldFeedback
-                id={`${app}-quick-setup-base-url-v1-warning`}
-                notice={{
-                  tone: "warning",
-                  title: CLAUDE_EXPLICIT_V1_WARNING,
-                }}
-              />
-            ) : null}
-          </div>
-          <div className="fy-control-field">
-            <label htmlFor={`${app}-quick-setup-api-key`}>API Key</label>
-            {canRetainCodexCredential && (
-              <p className="fy-models-muted">
-                留空保留已保存的 API Key，填写新值会替换它。
-              </p>
-            )}
-            <SecretInput
-              ref={apiKeyInputRef}
-              disabled={writesBlocked}
-              id={`${app}-quick-setup-api-key`}
-              name={`${app}-quick-setup-api-key`}
-              value={apiKey}
-              onChange={(event) => setApiKey(event.target.value)}
-              autoComplete="off"
-              spellCheck={false}
-              aria-invalid={Boolean(errors.apiKey)}
-              aria-describedby={
-                errors.apiKey ? `${app}-quick-setup-api-key-error` : undefined
-              }
-              revealLabel="显示 API Key"
-              hideLabel="隐藏 API Key"
-            />
-            {errors.apiKey && (
-              <span
-                id={`${app}-quick-setup-api-key-error`}
-                className="fy-control-field-error"
-                role="alert"
-              >
-                {errors.apiKey}
-              </span>
-            )}
-          </div>
-          <div className="fy-control-field">
-            <label htmlFor={`${app}-quick-setup-model-id`}>模型 ID</label>
-            <div className="fy-models-id-with-icon">
-              <ModelVendorIcon modelId={modelId} />
-              <Input
-                ref={modelIdInputRef}
-                disabled={writesBlocked}
-                id={`${app}-quick-setup-model-id`}
-                name={`${app}-quick-setup-model-id`}
-                value={modelId}
-                onChange={(event) => {
-                  setModelId(event.target.value);
-                  draftCommit.markDirty();
-                }}
-                autoComplete="off"
-                spellCheck={false}
-                aria-invalid={Boolean(errors.modelId)}
-                aria-describedby={
-                  errors.modelId
-                    ? `${app}-quick-setup-model-id-error`
-                    : undefined
-                }
-              />
-            </div>
-            {errors.modelId && (
-              <span
-                id={`${app}-quick-setup-model-id-error`}
-                className="fy-control-field-error"
-                role="alert"
-              >
-                {errors.modelId}
-              </span>
-            )}
-          </div>
-          <div className="fy-models-form-wide">
-            <div className="fy-models-actions">
-              <ModelConnectivityTest
-                searchId={`${app}-probe-search`}
-                modelIds={selectableModelIds}
-                ownedByById={ownedByById}
-                disabled={busy || fetchBusy || writesBlocked || restrictedPlan}
-                resetVersion={draftCommit.resetVersion}
-                onPrepare={prepareModelProbe}
-                onBusyChange={setProbeBusy}
-                onStatus={(requestId) =>
-                  ports.providers.getModelProbeStatus(requestId)
-                }
-                onCancel={(requestId) =>
-                  ports.providers.cancelModelProbe(requestId)
-                }
-                onProbe={(selectedModelId, requestId) =>
-                  ports.providers.checkModel({
-                    requestId,
-                    app,
-                    baseUrl: baseUrl.trim(),
-                    apiKey: apiKeyRef.current.trim(),
-                    modelId: selectedModelId,
-                    protocol,
-                    ...(app === "codex"
-                      ? { codexImageExtension: imageExtension }
-                      : {}),
-                  })
-                }
-              />
-              <Button
-                disabled={
-                  busy ||
-                  fetchBusy ||
-                  probeBusy ||
-                  writesBlocked ||
-                  restrictedPlan
-                }
-                onClick={() => void fetchProviderModels()}
-              >
-                {fetchBusy ? "读取中…" : "拉取模型"}
-              </Button>
-            </div>
-          </div>
-          {restrictedPlan && (
-            <div className="fy-models-form-wide">
-              <InlineNotice tone="info">
-                此套餐请在允许的目标编程工具中验证；本页不发送模型拉取或测试请求。
-              </InlineNotice>
-            </div>
-          )}
-          <div className="fy-models-form-wide">
-            <GroupedModelChips
-              ids={selectableModelIds}
-              selectedId={modelId}
-              onSelect={(id) => {
-                setModelId(id);
-                draftCommit.markDirty();
-              }}
-              removable
-              removeDisabled={busy || fetchBusy || probeBusy}
-              ownedByById={ownedByById}
-              onRemove={(id) => {
-                setFetchedModelIds((current) =>
-                  current.filter((item) => item !== id),
-                );
-                if (modelId === id) {
-                  setModelId("");
-                  draftCommit.markDirty();
-                }
-              }}
-              emptyLabel="尚未拉取模型。可点击拉取，或手动填入模型 ID。"
-            />
-          </div>
-          {app === "codex" && (
-            <div
-              className="fy-models-codex-features"
-              data-testid="codex-features"
-            >
-              <div className="fy-models-checkbox-row">
-                <Checkbox
-                  disabled={protocol !== "responses"}
-                  checked={imageExtension}
-                  onCheckedChange={(checked) => {
-                    setImageExtension(checked);
-                    draftCommit.markDirty();
-                  }}
-                  label="启用内置生图扩展"
-                />
-                <span>启用内置生图扩展</span>
-              </div>
-              <div className="fy-models-checkbox-row">
-                <Checkbox
-                  disabled={protocol !== "responses"}
-                  checked={websockets}
-                  onCheckedChange={(checked) => {
-                    setWebsockets(checked);
-                    draftCommit.markDirty();
-                  }}
-                  label="启用 WebSocket 传输"
-                />
-                <span>启用 WebSocket 传输</span>
-              </div>
-            </div>
-          )}
-        </div>
 
         <NoticeView notice={notice} />
         {claudeOutcome && (

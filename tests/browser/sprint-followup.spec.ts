@@ -545,7 +545,7 @@ test("linked observation explains protection and keeps the ordinary target writa
   await expectHealthyPage(page, health);
 });
 
-test("Sessions shows four persisted facts without promoting a request stage by user attestation", async ({
+test("Sessions keeps attempt stage facts inside collapsible diagnostics without retired self-attestation", async ({
   page,
 }) => {
   await installSprintFixture(page, "sessions");
@@ -556,6 +556,10 @@ test("Sessions shows four persisted facts without promoting a request stage by u
     .getByRole("complementary", { name: "会话列表", exact: true })
     .getByRole("listitem")
     .click();
+  await expect(
+    page.getByRole("button", { name: "标记：我已手动续聊" }),
+  ).toHaveCount(0);
+  await page.getByText("诊断与验证详情", { exact: true }).click();
   const stages = page.getByRole("region", {
     name: "会话能力与恢复阶段",
     exact: true,
@@ -568,52 +572,8 @@ test("Sessions shows four persisted facts without promoting a request stage by u
   await expect(
     stages.getByText("系统已验证真实模型回复", { exact: true }),
   ).toHaveCount(0);
-  await page
-    .getByRole("button", { name: "标记：我已手动续聊", exact: true })
-    .click();
-  await page.getByRole("button", { name: "确认记录", exact: true }).click();
-  await expect(page.getByText(/用户自报标记：已手动确认续聊/)).toBeVisible();
-  await expect(
-    stages.getByText("系统已验证下一轮请求；真实回复尚未核验", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    stages.getByText("系统已验证真实模型回复", { exact: true }),
-  ).toHaveCount(0);
   const state = await snapshot(page);
   expect(state.attemptStage).toBe("nextTurnRequestVerified");
-  expect(state.hasAttestation).toBe(true);
-  expect(writes(state, "record_user_attestation")).toHaveLength(1);
-  await expect(
-    page.getByText("已记录手动续聊标记", { exact: true }),
-  ).toBeHidden();
-  for (const [index, label] of [
-    "包导入",
-    "目标写入",
-    "目标读回",
-    "实机闭环",
-  ].entries()) {
-    const fact = stages.getByText(label, { exact: true });
-    const value = fact.locator("xpath=following-sibling::dd[1]");
-    await value.scrollIntoViewIfNeeded();
-    await value.evaluate((element) =>
-      element.scrollIntoView({ block: "center", inline: "nearest" }),
-    );
-    await expect(fact).toBeInViewport();
-    await expect(value).toBeInViewport({ ratio: 1 });
-    await captureSprintEvidence(
-      page,
-      `sprint-session-fact-${index + 1}-900x600.png`,
-    );
-  }
-  const requestFact = stages.getByText(
-    "系统已验证下一轮请求；真实回复尚未核验",
-    { exact: true },
-  );
-  await requestFact.scrollIntoViewIfNeeded();
-  await expect(requestFact).toBeInViewport();
-  await captureSprintEvidence(
-    page,
-    "sprint-session-facts-loop-view-900x600.png",
-  );
+  expect(writes(state, "record_user_attestation")).toHaveLength(0);
   await expectHealthyPage(page, health);
 });

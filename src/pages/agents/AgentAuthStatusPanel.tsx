@@ -289,6 +289,13 @@ function AgentAuthStatusPanelInner({
 
   const observation = session.snapshot?.observation ?? observationQuery.data;
   if (mode === "compact") {
+    if (
+      observation.kind === "handoff_only" ||
+      observation.kind === "fyagent_managed" ||
+      observation.kind === "unavailable"
+    ) {
+      return null;
+    }
     return (
       <span className="fy-agent-auth-compact" data-auth-kind={observation.kind}>
         认证：{observationSummary(observation)}

@@ -17,6 +17,7 @@ import {
 import { resolveModelMetadata } from "../../domain/configuration/modelMetadata";
 import { codexPresetModelSources } from "../../domain/configuration/presets/presetModelMetadata";
 import { useFeatures } from "../../shared/features/provider";
+import { formatQuitAppHint } from "../../shared/platform/shortcuts";
 import { featureKeys } from "../../shared/features/queries";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
@@ -62,12 +63,14 @@ export function ProviderModesPanel({
   disabled,
   view,
   onViewChange,
+  onConfigChanged,
 }: {
   app: App;
   active: boolean;
   disabled: boolean;
   view: AppMode;
   onViewChange: (mode: AppMode) => void;
+  onConfigChanged?: () => void;
 }) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
@@ -150,6 +153,7 @@ export function ProviderModesPanel({
       const warning = await operation();
       applied = true;
       await refresh();
+      onConfigChanged?.();
       if (typeof warning === "string" && warning) setNotice({ text: warning });
       else if (success) setNotice({ text: success });
       return true;
@@ -407,7 +411,7 @@ export function ProviderModesPanel({
                       <InlineNotice tone="warning">
                         Codex 仍在使用旧模型列表。
                         {staleClients.others &&
-                          "桌面版请完全退出后重新打开（macOS 使用 ⌘Q），编辑器插件请重启窗口。"}
+                          `桌面版请${formatQuitAppHint()}，编辑器插件请重启窗口。`}
                         {staleClients.daemon && (
                           <Button
                             disabled={blocked}
@@ -605,6 +609,7 @@ export function ProviderModesPanel({
           onSaved={async () => {
             try {
               await refresh();
+              onConfigChanged?.();
               setNotice({ text: "模型已保存。" });
             } catch {
               setNotice({

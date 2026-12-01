@@ -292,7 +292,7 @@ async function revealByWheel(page: Page, target: Locator) {
 }
 
 const surroundingsSelector =
-  '[data-testid="top-bar"], [data-testid="content-viewport"], .fy-prompts-app-rail, .fy-prompts-library-pane, .fy-prompts-editor-pane, .fy-prompts-editor-head, .fy-prompts-editor-identity, .fy-prompts-live summary, .fy-prompts-editor-content, .fy-prompts-editor-description, .fy-prompts-live-content';
+  '[data-testid="top-bar"], [data-testid="content-viewport"], .fy-prompts-app-bar, .fy-prompts-library-pane, .fy-prompts-editor-pane, .fy-prompts-editor-head, .fy-prompts-editor-identity, .fy-prompts-live summary, .fy-prompts-editor-content, .fy-prompts-editor-description, .fy-prompts-live-content';
 
 async function surroundings(page: Page) {
   return page.locator(surroundingsSelector).evaluateAll((nodes) =>
@@ -314,10 +314,12 @@ async function expectIndependentWheel(page: Page, owner: Locator) {
   expect(
     await owner.evaluate((node) => node.scrollHeight - node.clientHeight),
   ).toBeGreaterThan(100);
-  await wheelInside(page, owner, -100_000);
-  await expect
-    .poll(() => owner.evaluate((node) => node.scrollTop))
-    .toBeLessThan(2);
+  if ((await owner.evaluate((node) => node.scrollTop)) >= 2) {
+    await wheelInside(page, owner, -100_000);
+    await expect
+      .poll(() => owner.evaluate((node) => node.scrollTop))
+      .toBeLessThan(2);
+  }
   const before = await surroundings(page);
   const ownerIndex = await owner.evaluate(
     (ownerNode, selector) =>
@@ -449,7 +451,7 @@ for (const viewport of viewports) {
     await capture(page, info, "long-live-expanded");
 
     // Focus is Tab-order setup, not physical scrolling evidence.
-    await body.focus();
+    await name.focus();
     await page.keyboard.press("Shift+Tab");
     await expect(
       pane.getByRole("button", { name: "删除", exact: true }),
@@ -460,9 +462,9 @@ for (const viewport of viewports) {
     ).toBeFocused();
     for (const control of [
       pane.getByRole("button", { name: "删除", exact: true }),
-      body,
       name,
       desc,
+      body,
       summary,
       live,
     ]) {

@@ -110,7 +110,8 @@ export function validateQuickSetup(
 
   if (!value.name) errors.name = "请输入配置名称";
   if (!isHttpUrl(value.baseUrl))
-    errors.baseUrl = "请输入不含账号信息的 HTTP(S) 地址";
+    errors.baseUrl =
+      "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）";
   if (!value.apiKey && !(target === "codex" && retainCodexCredential))
     errors.apiKey = "请输入 API Key";
   const credentialError = providerApiCredentialError(

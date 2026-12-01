@@ -13,6 +13,7 @@ import { UploadSimpleIcon } from "@phosphor-icons/react/dist/csr/UploadSimple";
 
 import { useFeatures } from "../../shared/features/provider";
 import { detectRuntime } from "../../shared/platform/runtime";
+import { formatPrimaryShortcut } from "../../shared/platform/shortcuts";
 import { Button } from "../../shared/ui/Button";
 import { SplitPanes } from "../../shared/ui/split/SplitPanes";
 import { useDialogState } from "../../shared/ui/useDialogState";
@@ -50,7 +51,6 @@ import {
 import { ImportPackageDialog } from "./components/ImportPackageDialog";
 import { RemapWorkspaceDialog } from "./components/RemapWorkspaceDialog";
 import { StartupGuideDialog } from "./components/StartupGuideDialog";
-import { AttestationDialog } from "./components/AttestationDialog";
 import { SessionsDetailPane } from "./components/SessionsDetailPane";
 import { SessionsMasterPane } from "./components/SessionsMasterPane";
 
@@ -250,14 +250,11 @@ export function SessionsPage() {
   const importProbeGeneration = useRef(0);
   const [remapOpen, setRemapOpen, remapSessionKey] = useDialogState<boolean>();
   const [guideOpen, setGuideOpen, guideSessionKey] = useDialogState<boolean>();
-  const [attestationOpen, setAttestationOpen, attestationSessionKey] =
-    useDialogState<boolean>();
 
   const [exportOriginRef] = useState<DialogOriginRef>({ current: null });
   const [importOriginRef] = useState<DialogOriginRef>({ current: null });
   const [remapOriginRef] = useState<DialogOriginRef>({ current: null });
   const [guideOriginRef] = useState<DialogOriginRef>({ current: null });
-  const [attestationOriginRef] = useState<DialogOriginRef>({ current: null });
 
   const [verifyingReadback, setVerifyingReadback] = useState(false);
   const [readbackError, setReadbackError] = useState<{
@@ -473,7 +470,7 @@ export function SessionsPage() {
   }, [queryClient, refetchLocalProbes]);
 
   const hasOpenDialog = Boolean(
-    exportTargets || importOpen || remapOpen || guideOpen || attestationOpen,
+    exportTargets || importOpen || remapOpen || guideOpen,
   );
   useEffect(() => {
     if (!visible || hasOpenDialog) return;
@@ -608,8 +605,12 @@ export function SessionsPage() {
       await refreshRestoreAttempts().catch(() => undefined);
       void refreshSessions();
     }
-    const classification = classifyRestoreResults(res);
+    return res;
+  };
 
+  const handleImportCompleted = (finalAttempts: RestoreAttempt[]) => {
+    void refreshSessions();
+    const classification = classifyRestoreResults(finalAttempts);
     if (
       classification.kind === "empty" ||
       classification.kind === "needsReconciliation" ||
@@ -620,24 +621,13 @@ export function SessionsPage() {
         title: classification.summaryTitle,
         description: classification.summaryDescription,
       });
-    } else if (
-      classification.kind === "ambiguous" ||
-      classification.kind === "pending"
-    ) {
-      notify({
-        tone: "info",
-        title: classification.summaryTitle,
-        description: classification.summaryDescription,
-      });
     } else if (classification.isAllCleanSuccess) {
       notify({
         tone: "success",
-        title: "会话恢复写入完成",
-        description: `已处理 ${res.length} 个会话记录，已写入本地存储。`,
+        title: "会话恢复完成",
+        description: `已恢复 ${finalAttempts.length} 个会话，可在目标软件中继续对话。`,
       });
     }
-
-    return res;
   };
 
   const handleVerifyReadback = async () => {
@@ -680,7 +670,7 @@ export function SessionsPage() {
         ...restoreAttemptFeedback(attempt),
         phase: "目标读回调用失败",
         message: parseMigrationError(err).message,
-        nextStep: "重新执行系统读回核验或核对恢复回执，不再次写入。",
+        nextStep: "请点击「重新校验」或刷新恢复状态，无需重复写入。",
       };
       setReadbackError({ attemptId: attempt.attemptId, feedback });
       notify({
@@ -708,23 +698,6 @@ export function SessionsPage() {
     } finally {
       setReviewingAttempts(false);
     }
-  };
-
-  const handleRecordAttestation = async (
-    attemptId: string,
-    claimedStage: RestoreStage,
-    note?: string,
-  ) => {
-    try {
-      await ports.sessions.recordUserAttestation(attemptId, claimedStage, note);
-    } finally {
-      await refreshRestoreAttempts().catch(() => undefined);
-    }
-    notify({
-      tone: "success",
-      title: "已记录手动续聊标记",
-      description: "已添加您的手动确认标记。系统状态保持客观记录不变。",
-    });
   };
 
   const handleResumeInTarget = async () => {
@@ -792,7 +765,7 @@ export function SessionsPage() {
         <div className="fy-sessions-top-actions">
           <Button dialogOriginRef={importOriginRef} onClick={handleOpenImport}>
             <UploadSimpleIcon size={16} />
-            <span>导入会话包 (⌘I)</span>
+            <span>导入会话包 ({formatPrimaryShortcut("I")})</span>
           </Button>
 
           {selectedKeys.size > 1 ? (
@@ -812,7 +785,7 @@ export function SessionsPage() {
               onClick={handleOpenExport}
             >
               <DownloadSimpleIcon size={16} weight="bold" />
-              <span>导出迁移包 (⌘E)</span>
+              <span>导出迁移包 ({formatPrimaryShortcut("E")})</span>
             </Button>
           )}
         </div>
@@ -874,10 +847,8 @@ export function SessionsPage() {
           verifyingReadback={verifyingReadback}
           remapOriginRef={remapOriginRef}
           guideOriginRef={guideOriginRef}
-          attestationOriginRef={attestationOriginRef}
           onOpenRemap={() => setRemapOpen(true)}
           onOpenGuide={() => setGuideOpen(true)}
-          onOpenAttestation={() => setAttestationOpen(true)}
           onResumeInTarget={() => void handleResumeInTarget()}
           onRetrySource={() => {
             if (!selectedSession) return;
@@ -942,7 +913,7 @@ export function SessionsPage() {
         localProbes={importProbes}
         initialTargetWorkspace={targetWorkspace}
         originRef={importOriginRef}
-        onImportSuccess={() => void refreshSessions()}
+        onImportSuccess={handleImportCompleted}
       />
 
       {remapOpen && (
@@ -987,19 +958,6 @@ export function SessionsPage() {
             activeAttempt?.targetNativeId || selectedSession?.sessionId
           }
           originRef={guideOriginRef}
-        />
-      )}
-
-      {attestationOpen && (
-        <AttestationDialog
-          key={attestationSessionKey}
-          open={Boolean(attestationOpen)}
-          onOpenChange={(open) => {
-            if (!open) setAttestationOpen(null);
-          }}
-          attempt={activeAttempt}
-          onRecord={handleRecordAttestation}
-          originRef={attestationOriginRef}
         />
       )}
     </div>

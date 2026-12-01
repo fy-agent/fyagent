@@ -48,7 +48,6 @@ import { FeatureSearch } from "../../shared/ui/FeatureSearch";
 import { FeatureTabPanel, FeatureTabs } from "../../shared/ui/FeatureTabs";
 import { SplitPanes } from "../../shared/ui/split";
 import { DETAIL_PANE_SIZING } from "../../shared/ui/split/sizing";
-import { WorkBuddyTrustDialog } from "../../shared/ui/WorkBuddyTrustDialog";
 import { McpDiscovery } from "./Discovery";
 import { InspectorDialog } from "./InspectorDialog";
 import { McpEditor } from "./McpEditor";
@@ -83,10 +82,7 @@ export function McpPage({
   const [importReport, setImportReport] = useState<McpImportReport | null>(
     null,
   );
-  const [workbuddyTrustOpen, setWorkbuddyTrustOpen] = useState(false);
-  const [trustOrigin, setTrustOrigin] = useState<DialogOriginRef>({
-    current: null,
-  });
+  const [workbuddyTrustNotice, setWorkbuddyTrustNotice] = useState(false);
   const [progress, setProgress] = useState<{
     done: number;
     total: number;
@@ -149,13 +145,8 @@ export function McpPage({
       writeLock.current = false;
     }
   };
-  const noteWorkBuddyTrust = (origin: DialogOriginRef = dialogOriginRef) => {
-    // Follow-up notices adopt the initiating operation's source, not another
-    // page-level action. The next Dialog consumes its own one-use capture.
-    setTrustOrigin({ ...origin });
-    delete origin.snapshot;
-    delete origin.returnTarget;
-    setWorkbuddyTrustOpen(true);
+  const noteWorkBuddyTrust = () => {
+    setWorkbuddyTrustNotice(true);
   };
   const toggle = (server: McpServer, app: McpTargetId, enabled: boolean) =>
     write(
@@ -287,6 +278,19 @@ export function McpPage({
           </Button>
         </div>
       </header>
+      {workbuddyTrustNotice && (
+        <InlineNotice tone="info">
+          <div className="fy-feature-notice-row">
+            <span>
+              已同步到 WorkBuddy：首次使用请到「连接器 → 自定义连接器」中信任该
+              MCP 后即可生效。
+            </span>
+            <Button onClick={() => setWorkbuddyTrustNotice(false)}>
+              知道了
+            </Button>
+          </div>
+        </InlineNotice>
+      )}
       {importReport && (
         <section
           className="fy-mcp-import-results"
@@ -398,7 +402,7 @@ export function McpPage({
               busy={busy}
               defaultTarget={installTarget}
               onPickTarget={setInstallTarget}
-              onInstall={async (server, origin) =>
+              onInstall={async (server) =>
                 write(
                   "MCP 已安装",
                   async () => {
@@ -406,7 +410,7 @@ export function McpPage({
                     setSelectedId(server.id);
                   },
                   () => {
-                    if (server.apps.workbuddy) noteWorkBuddyTrust(origin);
+                    if (server.apps.workbuddy) noteWorkBuddyTrust();
                   },
                 )
               }
@@ -616,13 +620,6 @@ export function McpPage({
           />
         )}
       </AnimatePresence>
-      <WorkBuddyTrustDialog
-        originRef={trustOrigin}
-        open={workbuddyTrustOpen}
-        onOpenChange={(open) => {
-          if (!open) setWorkbuddyTrustOpen(false);
-        }}
-      />
       <ConfirmDialog
         originRef={dialogOriginRef}
         open={deleteTarget !== null}
