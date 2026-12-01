@@ -228,7 +228,8 @@ export function OpenCodeModelsPanel({
       show("baseUrl", {
         tone: "error",
         title: "请输入有效的服务地址",
-        description: "只接受不含账号信息的 HTTP(S) 地址。",
+        description:
+          "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）。",
       });
       focusControl(baseUrlInputRef.current);
       return false;
@@ -668,27 +669,6 @@ export function OpenCodeModelsPanel({
           }}
         />
       )}
-
-      <XaiSubscriptionSection
-        key={subscriptionEpoch}
-        active={active}
-        app="opencode"
-        expectedRevision={snapshotQuery.data?.revision ?? null}
-        disabled={
-          busy !== null ||
-          loading ||
-          readFailed ||
-          writesBlocked ||
-          writeConfirm.open ||
-          pendingOverwrite !== null ||
-          pendingDeleteId !== null ||
-          pendingProviderSelection !== null
-        }
-        writeTargets={writeTargets}
-        onBeginWrite={beginSubscriptionWrite}
-        onEndWrite={endSubscriptionWrite}
-        onUnconfirmed={onBlockWrites}
-      />
 
       {loading && <Spinner label="正在读取 OpenCode 模型设置" />}
       {readFailed && (
@@ -1152,6 +1132,28 @@ export function OpenCodeModelsPanel({
             </Button>
           </>
         }
+      />
+      <XaiSubscriptionSection
+        key={subscriptionEpoch}
+        active={active}
+        app="opencode"
+        collapsible
+        defaultExpanded={false}
+        expectedRevision={snapshotQuery.data?.revision ?? null}
+        disabled={
+          busy !== null ||
+          loading ||
+          readFailed ||
+          writesBlocked ||
+          writeConfirm.open ||
+          pendingOverwrite !== null ||
+          pendingDeleteId !== null ||
+          pendingProviderSelection !== null
+        }
+        writeTargets={writeTargets}
+        onBeginWrite={beginSubscriptionWrite}
+        onEndWrite={endSubscriptionWrite}
+        onUnconfirmed={onBlockWrites}
       />
       <ModelsWriteConfirmDialog
         originRef={writeConfirm.originRef}

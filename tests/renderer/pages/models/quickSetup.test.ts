@@ -70,7 +70,7 @@ describe("models quick setup helpers", () => {
       modelId: "model-a",
     });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.errors.baseUrl).toContain("HTTP(S)");
+    if (!result.ok) expect(result.errors.baseUrl).toContain("https://");
   });
 
   it("builds the exact minimal quick-setup request", () => {

@@ -115,6 +115,8 @@ describe("FyAgent user-facing copy contract", () => {
       "标记：我已手动续聊",
       "用户自报标记",
       "系统读回核验",
+      "尚未在目标工具内验证",
+      "不含账号信息的 HTTP(S) 地址",
     ];
     const pagesRoot = path.join(rendererRoot, "pages");
     const files = listSourceFiles(pagesRoot);

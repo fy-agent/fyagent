@@ -124,6 +124,19 @@
   font-weight: 650;
 }
 
+.fy-models-collapsible-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.fy-models-collapsible-header > div:first-child {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
 .fy-models-section[data-invalid="true"],
 .fy-models-existing[data-invalid="true"],
 .fy-models-draft[data-invalid="true"],

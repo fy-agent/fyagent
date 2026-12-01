@@ -142,7 +142,8 @@ export function validateOmpDraft(
     }
   }
   if (!isHttpUrl(draft.baseUrl.trim())) {
-    errors.baseUrl = "请输入不含账号、查询参数或片段的 HTTP(S) 地址。";
+    errors.baseUrl =
+      "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）。";
   }
   if (draft.auth === "apiKey") {
     if (draft.keySource === "keep" && !provider?.hasApiKey) {

@@ -773,7 +773,7 @@ test("Models shared API key reveal toggle stays anchored inside the input", asyn
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=codex");
 
-  await expect(page.getByText("ChatGPT · Browser Fixture")).toBeVisible();
+  await expect(page.getByTestId("provider-status")).toBeVisible();
   await expect(page.getByLabel("配置名称")).toHaveValue("FyAgent Codex");
   const input = page.getByLabel("API Key", { exact: true });
   await input.scrollIntoViewIfNeeded();
@@ -976,13 +976,13 @@ test("Models health overview probes configured clients and saves a reusable cust
   await expect(
     healthDialog
       .getByTestId("health-row-codex")
-      .getByText("端点有效响应 · 120 ms"),
+      .getByText("接口连通 · 120 ms"),
   ).toBeVisible();
   await expect(
     healthDialog
       .getByTestId("health-row-codex")
       .getByText(/尚未在目标工具内验证/),
-  ).toBeVisible();
+  ).toHaveCount(0);
 
   await healthDialog
     .getByTestId("health-row-codex")
@@ -1015,15 +1015,14 @@ test("TopBar migration and SSH push dialog previews <=100 MiB projection pack an
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=codex");
 
-  await page.getByRole("button", { name: "环境迁移与远程推送" }).click();
-  const dialog = page.getByRole("dialog", { name: "环境迁移与远程推送" });
+  await page.getByRole("button", { name: /环境迁移/ }).click();
+  const dialog = page.getByRole("dialog", { name: "环境迁移与同步" });
   await expect(dialog).toBeVisible();
   await expect(dialog).toHaveAttribute("data-motion-settled", "true");
 
-  await dialog.getByRole("button", { name: "估算体积预算" }).click();
-  await expect(dialog.getByText(/100\.00 MiB 硬上限/)).toBeVisible();
+  await expect(dialog.getByText(/预计体积：/)).toBeVisible();
 
-  await dialog.getByRole("tab", { name: "推送到 SSH 远端" }).click();
+  await dialog.getByRole("tab", { name: "推送到 SSH" }).click();
   await expect(
     dialog.getByRole("button", { name: /GPU 开发机 \(10\.0\.0\.88\)/ }),
   ).toBeVisible();

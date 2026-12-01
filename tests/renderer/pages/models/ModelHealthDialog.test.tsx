@@ -157,7 +157,7 @@ describe("ModelHealthDialog", () => {
         message:
           req.target === "omp"
             ? "API Key 无效或已过期"
-            : "端点有效响应 · 180ms",
+            : "接口连通 · 180ms",
         verifiedAtMs: 1764000000000,
         verificationStage:
           req.target === "omp"
@@ -186,14 +186,14 @@ describe("ModelHealthDialog", () => {
     );
     expect(
       await within(screen.getByTestId("health-row-claude")).findByText(
-        "端点有效响应 · 180 ms",
+        "接口连通 · 180 ms",
       ),
     ).toBeVisible();
-    expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
+    expect(screen.getByTestId("health-row-claude")).not.toHaveTextContent(
       "尚未在目标工具内验证",
     );
     expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
-      "上次核验",
+      "测速于",
     );
     expect(
       await within(screen.getByTestId("health-row-omp")).findByText(
@@ -389,16 +389,14 @@ describe("ModelHealthDialog", () => {
       ok: true,
       latencyMs: 145,
       httpStatus: 200,
-      message: "端点有效响应 · 145ms",
+      message: "接口连通 · 145ms",
       verifiedAtMs: 1764000003000,
       verificationStage: "endpoint_verified",
     });
 
     await waitFor(() => {
       expect(
-        within(screen.getByTestId("health-row-claude")).queryByText(
-          /端点有效响应/,
-        ),
+        within(screen.getByTestId("health-row-claude")).queryByText(/接口连通/),
       ).not.toBeInTheDocument();
     });
   });
@@ -414,7 +412,7 @@ describe("ModelHealthDialog", () => {
       ok: true,
       latencyMs: 88,
       httpStatus: 200,
-      message: "端点有效响应 · 88ms",
+      message: "接口连通 · 88ms",
       verifiedAtMs: 1764000001000,
       verificationStage: "endpoint_verified",
     });
@@ -424,16 +422,14 @@ describe("ModelHealthDialog", () => {
     const claudeRow = await screen.findByTestId("health-row-claude");
     await user.click(within(claudeRow).getByRole("button", { name: "测速" }));
     expect(
-      await within(claudeRow).findByText("端点有效响应 · 88 ms"),
+      await within(claudeRow).findByText("接口连通 · 88 ms"),
     ).toBeVisible();
 
     // Refresh overview (same URL + same modelId, e.g. after rotating API key externally)
     await user.click(screen.getByRole("button", { name: "刷新状态" }));
     await waitFor(() => {
       expect(
-        within(screen.getByTestId("health-row-claude")).queryByText(
-          /端点有效响应/,
-        ),
+        within(screen.getByTestId("health-row-claude")).queryByText(/接口连通/),
       ).not.toBeInTheDocument();
     });
   });

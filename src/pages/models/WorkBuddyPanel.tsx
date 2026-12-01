@@ -148,7 +148,8 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
       show("baseUrl", {
         tone: "error",
         title: "请输入有效的服务地址",
-        description: "只接受不含账号信息的 HTTP(S) 地址。",
+        description:
+          "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）。",
       });
       focusControl(baseUrlInputRef.current);
       return false;

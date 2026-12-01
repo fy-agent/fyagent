@@ -62,12 +62,14 @@ export function ProviderModesPanel({
   disabled,
   view,
   onViewChange,
+  onConfigChanged,
 }: {
   app: App;
   active: boolean;
   disabled: boolean;
   view: AppMode;
   onViewChange: (mode: AppMode) => void;
+  onConfigChanged?: () => void;
 }) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
@@ -150,6 +152,7 @@ export function ProviderModesPanel({
       const warning = await operation();
       applied = true;
       await refresh();
+      onConfigChanged?.();
       if (typeof warning === "string" && warning) setNotice({ text: warning });
       else if (success) setNotice({ text: success });
       return true;
@@ -605,6 +608,7 @@ export function ProviderModesPanel({
           onSaved={async () => {
             try {
               await refresh();
+              onConfigChanged?.();
               setNotice({ text: "模型已保存。" });
             } catch {
               setNotice({

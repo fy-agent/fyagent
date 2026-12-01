@@ -443,6 +443,11 @@ describe("Models page", () => {
     ports.opencodeModels.saveModels = vi.fn();
     renderPage(ports, "opencode");
     await user.click(
+      within(
+        await screen.findByRole("region", { name: "账号订阅设置" }),
+      ).getByRole("button", { name: "展开设置" }),
+    );
+    await user.click(
       await screen.findByRole("radio", { name: "ChatGPT · Personal" }),
     );
     await user.type(
@@ -468,6 +473,11 @@ describe("Models page", () => {
       await screen.findByText(/当前设置尚未确认，已暂停修改/),
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "保存并应用" })).toBeDisabled();
+    await user.click(
+      within(
+        screen.getByRole("region", { name: "账号订阅设置" }),
+      ).getByRole("button", { name: "展开设置" }),
+    );
     expect(
       screen.getByRole("button", { name: "应用到 OpenCode" }),
     ).toBeDisabled();
@@ -491,6 +501,11 @@ describe("Models page", () => {
     }));
     renderPage(ports, "claude");
     await user.click(
+      within(
+        await screen.findByRole("region", { name: "账号订阅设置" }),
+      ).getByRole("button", { name: "展开设置" }),
+    );
+    await user.click(
       await screen.findByRole("radio", {
         name: "xAI 设备码 · xai@example.com",
       }),
@@ -502,6 +517,11 @@ describe("Models page", () => {
       screen.getByRole("button", { name: "应用到 Claude Code" }),
     ).toBeEnabled();
     await user.click(screen.getByTestId("model-target-codex"));
+    await user.click(
+      within(
+        await screen.findByRole("region", { name: "账号订阅设置" }),
+      ).getByRole("button", { name: "展开设置" }),
+    );
     expect(
       await screen.findByRole("radio", {
         name: "xAI 设备码 · xai@example.com",
@@ -579,7 +599,7 @@ describe("Models page", () => {
     expect(qoderRegion.querySelector(".fy-control-badge")).toBeNull();
     expect(qoderRegion.querySelector(".fy-control-button-primary")).toBeNull();
     expect(
-      qoderRegion.querySelector(".fy-models-commit-heading"),
+      qoderRegion.querySelector(".fy-models-config-heading"),
     ).not.toBeNull();
     expect(qoderRegion.querySelector(".fy-models-existing")).toBeNull();
     expect(qoderRegion).toHaveTextContent("官方不支持第三方模型配置");
@@ -1547,9 +1567,7 @@ describe("Models page", () => {
     await user.click(
       screen.getByRole("button", { name: "保存并设为当前配置" }),
     );
-    expect(await screen.findByText(/本机系统凭据库/)).toHaveTextContent(
-      "config.toml",
-    );
+    expect(await screen.findByText(/明文 API Key/)).toBeVisible();
     await expectSavePreview();
     await waitFor(() =>
       expect(
@@ -1655,7 +1673,13 @@ describe("Models page", () => {
       .closest("header");
     expect(codexHeader).not.toBeNull();
     expect(
-      within(codexHeader as HTMLElement).getByRole("button", {
+      within(codexHeader as HTMLElement).queryByRole("button", {
+        name: "保存并设为当前配置",
+      }),
+    ).toBeNull();
+    const commitArea = screen.getByTestId("models-commit");
+    expect(
+      within(commitArea).getByRole("button", {
         name: "保存并设为当前配置",
       }),
     ).toBeVisible();
@@ -1667,9 +1691,7 @@ describe("Models page", () => {
     );
     await user.type(screen.getByLabelText("API Key"), "codex-secret");
     await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
-    expect(
-      within(codexHeader as HTMLElement).getByText("待保存"),
-    ).toBeVisible();
+    expect(within(commitArea).getByText("待保存")).toBeVisible();
     expect(screen.queryByText("将修改")).not.toBeInTheDocument();
     const submit = screen.getByRole("button", { name: "保存并设为当前配置" });
     await user.click(submit);
@@ -1999,11 +2021,9 @@ describe("Models page", () => {
       screen.queryByRole("button", { name: "暂时无法确认当前设置" }),
     ).toBeNull();
     expect(screen.getByLabelText("API Key")).toHaveValue("");
-    const header = screen
-      .getByRole("heading", { name: "Codex" })
-      .closest("header");
-    expect(header).not.toBeNull();
-    expect(within(header as HTMLElement).getByText("待保存")).toBeVisible();
+    expect(
+      within(screen.getByTestId("models-commit")).getByText("待保存"),
+    ).toBeVisible();
   });
 
   it("surfaces only a generic partial warning from an atomic apply", async () => {

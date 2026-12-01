@@ -514,7 +514,18 @@ describe("Managed subscription selection and application", () => {
       expect(
         await screen.findByText(/ChatGPT 官方账号不能自动获取模型列表/),
       ).toBeVisible();
-      expect(screen.getByText(/不是 Codex 原生官方登录/)).toBeVisible();
+      const appDisplayLabel =
+        app === "codex"
+          ? "Codex"
+          : app === "claude"
+            ? "Claude Code"
+            : "Grok Build";
+      expect(
+        screen.getByText(new RegExp(`非 ${appDisplayLabel} 原生登录`)),
+      ).toBeVisible();
+      if (app !== "codex") {
+        expect(screen.queryByText(/不是 Codex 原生官方登录/)).toBeNull();
+      }
       const modelOptions = screen.getByRole("button", { name: "查看模型选项" });
       expect(modelOptions).toBeEnabled();
       await user.click(modelOptions);
