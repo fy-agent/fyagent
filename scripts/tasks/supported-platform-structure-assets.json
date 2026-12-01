@@ -191,7 +191,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "8f2e362267e2e849b74139cf982b188e68376868c1bc32e109fa3c94b0698367"
+      "d01624fb38ef5898b87914706a0619b7ba366a8caede6aa291f0ed8705b8a675"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -395,7 +395,7 @@
     ],
     [
       "src-tauri/src/services/skill.rs",
-      "98e90d130af85b29376213e8dd16019167c0a434078c1132bb5e99c7c1eb7530"
+      "77279b075574cf6c1472f70d83f5eec1a04e3d2734224de843bb25530cdb1b0b"
     ],
     [
       "src-tauri/src/services/skill/assignment.rs",

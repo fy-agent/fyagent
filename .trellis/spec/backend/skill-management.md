@@ -54,6 +54,9 @@ import_skills_from_apps(imports) -> Vec<InstalledSkill>
 discover_available_skills() -> Vec<DiscoverableSkill>
 discover_available_skills_page(query, repo?, status, limit, offset)
   -> DiscoverableSkillsPage
+get_curated_skill_scenes() -> Vec<CuratedSkillScene>
+preview_discoverable_skill(request: PreviewSkillRequest) -> SkillPreview
+search_skills_sh(query, limit, offset) -> SkillsShSearchResult
 check_skill_updates() -> Vec<SkillUpdateInfo>
 update_skill(id) -> InstalledSkill
 migrate_skill_storage(target) -> MigrationResult
@@ -67,7 +70,7 @@ add_skill_repo(repo) -> bool
 remove_skill_repo(owner, name) -> bool
 ```
 
-`search_skills_sh`, `get_skills*`, `install_skill*`, and `uninstall_skill*`
+`get_skills*`, `install_skill*`, and `uninstall_skill*`
 remain compatibility commands. Renderer work uses the unified command
 family through `SkillsPort`; it must not add another page-specific command set.
 
@@ -131,6 +134,28 @@ filesystem/database result into success.
 
 ### Discovery and installation
 
+- The built-in scene catalog works offline. Its `installSpec` feeds the existing
+  `install_skill_unified` command with the exact upstream Skill directory.
+  Only an ID in the native catalog can yield editorial trust.
+- Preview accepts a curated ID, a SkillHub slug, a skills.sh repository and
+  Skill ID, or a GitHub HTTPS repository root with optional branch and Skill
+  directory (omit it for a root-level `SKILL.md`). The wire types and renderer
+  decoders are in [skill-discovery.ts](../../../src/shared/features/skill-discovery.ts).
+  `sourceRepo` is an owner/repo pair when known. Empty compatibility means no
+  positive target declaration or recognized vendor path was found.
+- Catalog and preview do not acquire the database, create temporary files,
+  download archives or execute any Skill content. Preview reads from fixed HTTPS
+  origins with public DNS address pinning, no proxy or redirects, an eight-second
+  overall deadline, and a 256 KiB limit per response, including streamed bodies.
+  `files` contains up to 64 observed names. A failed optional listing may leave
+  only `SKILL.md`. Ambiguous skills.sh matches cannot yield a full preview.
+- `contentStatus: "full"` carries the fetched document text. `"summary"`
+  carries an explicit notice and either built-in editorial text or the entry
+  summary. With neither a document nor a summary, the command rejects.
+  Render the returned Markdown as untrusted text, without interpreting raw
+  HTML, fetching embedded resources, or running scripts. Branches and marketplace
+  versions describe the preview. Installing remains a separate user action
+  using the existing installer, which resolves the upstream again.
 - Repository coordinates (`owner`, `name`, `branch`) are validated before
   persistence and again before download. The resolved archive must remain on
   the expected GitHub host/path; a branch cannot inject a second URL.

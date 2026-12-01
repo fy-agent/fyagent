@@ -22,13 +22,19 @@ use crate::database::Database;
 use crate::error::format_skill_error;
 
 mod assignment;
+mod curated;
 mod discovery;
 mod marketplace;
 mod migration;
 mod pack_import;
+mod preview;
+mod preview_fetch;
+mod preview_repository;
+mod preview_skillhub;
 mod repository;
 mod update;
 
+pub use curated::{get_curated_skill_scenes, CuratedSkillScene};
 use discovery::{
     clamp_discovery_limit, discovery_fingerprint, filter_discoverable_skills,
     paginate_discoverable_skills, DiscoveryCache, MAX_LIMIT as SKILL_DISCOVERY_MAX_LIMIT,
@@ -37,6 +43,7 @@ use discovery::{
 use discovery::{directory_tail, is_discoverable_installed};
 pub use discovery::{DiscoverAvailablePageRequest, SkillDiscoveryStatus};
 pub use marketplace::{SkillHubSearchResult, SkillsShSearchResult};
+pub use preview::{preview_discoverable_skill, PreviewSkillRequest, SkillPreview};
 use repository::{
     build_repo_info_from_lock, get_agents_skills_dir, parse_agents_lock, save_repos_from_lock,
     LockRepoInfo,

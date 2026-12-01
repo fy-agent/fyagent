@@ -35,6 +35,8 @@ struct SkillsShApiSkill {
     pub name: String,
     pub installs: u64,
     pub source: String,
+    #[serde(default, rename = "compatibleApps")]
+    compatible_apps: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +50,9 @@ pub struct SkillsShSearchResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillsShDiscoverableSkill {
+    pub source: String,
+    #[serde(default)]
+    pub compatible_apps: Vec<SkillTargetId>,
     pub key: String,
     pub name: String,
     pub directory: String,
@@ -123,6 +128,8 @@ struct SkillHubApiSkill {
     installs: Option<u64>,
     #[serde(default)]
     category: Option<String>,
+    #[serde(default, rename = "compatibleApps")]
+    compatible_apps: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +152,9 @@ pub struct SkillHubCategory {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillHubDiscoverableSkill {
+    pub source: String,
+    #[serde(default)]
+    pub compatible_apps: Vec<SkillTargetId>,
     pub key: String,
     pub slug: String,
     pub name: String,
@@ -206,32 +216,34 @@ pub(super) async fn search_skills_sh(
     let skills = resp
         .skills
         .into_iter()
-        .filter_map(|skill| {
-            let parts: Vec<&str> = skill.source.splitn(2, '/').collect();
-            if parts.len() != 2 {
-                return None;
-            }
-            let (owner, repo) = (parts[0].to_string(), parts[1].to_string());
-            if SkillService::validate_repo_ref(&owner, &repo, "main").is_err() {
-                return None;
-            }
-            Some(SkillsShDiscoverableSkill {
-                key: skill.id,
-                name: skill.name,
-                directory: skill.skill_id,
-                repo_owner: owner.clone(),
-                repo_name: repo.clone(),
-                repo_branch: "main".to_string(),
-                installs: skill.installs,
-                readme_url: Some(format!("https://github.com/{owner}/{repo}")),
-            })
-        })
+        .filter_map(map_skills_sh_item)
         .collect();
 
     Ok(SkillsShSearchResult {
         skills,
         total_count: resp.count,
         query: resp.query,
+    })
+}
+
+fn map_skills_sh_item(skill: SkillsShApiSkill) -> Option<SkillsShDiscoverableSkill> {
+    let (owner, repo) = skill.source.split_once('/')?;
+    SkillService::validate_repo_ref(owner, repo, "main").ok()?;
+    if !is_valid_skillhub_slug(&skill.skill_id) {
+        return None;
+    }
+    Some(SkillsShDiscoverableSkill {
+        source: "skills_sh".into(),
+        compatible_apps: super::preview::compatible_apps(&skill.compatible_apps),
+        key: skill.id,
+        name: skill.name,
+        directory: skill.skill_id,
+        repo_owner: owner.into(),
+        repo_name: repo.into(),
+        // The search API exposes no branch. Let preview resolve the repository default.
+        repo_branch: "HEAD".into(),
+        installs: skill.installs,
+        readme_url: Some(format!("https://github.com/{owner}/{repo}")),
     })
 }
 
@@ -367,6 +379,8 @@ fn map_skillhub_item(item: SkillHubApiSkill) -> Option<SkillHubDiscoverableSkill
     ])
     .unwrap_or_default();
     Some(SkillHubDiscoverableSkill {
+        source: "skillhub".into(),
+        compatible_apps: super::preview::compatible_apps(&item.compatible_apps),
         key: format!("skillhub:{}", item.slug),
         slug: item.slug.clone(),
         name,
@@ -519,6 +533,46 @@ mod tests {
         );
         assert_eq!(skills[1].description, "摘要");
         assert_eq!(skills[1].category.as_deref(), Some("dev-programming"));
+    }
+
+    #[test]
+    fn maps_only_explicit_compatible_target_ids() {
+        use serde_json::json;
+        for (input, expected) in [
+            (
+                json!(["codex", "unknown", 42, "codex", "Claude"]),
+                vec![SkillTargetId::Codex],
+            ),
+            (json!("all"), vec![]),
+            (json!({"codex": true}), vec![]),
+            (json!(null), vec![]),
+        ] {
+            let sh = serde_json::from_value(json!({
+                "id":"org/repo/skill", "skillId":"skill", "name":"Skill", "installs":42,
+                "source":"org/repo", "compatibleApps":input
+            }))
+            .unwrap();
+            let sh = map_skills_sh_item(sh).unwrap();
+            let hub =
+                serde_json::from_value(json!({"slug":"skill","compatibleApps":input})).unwrap();
+            let hub = map_skillhub_item(hub).unwrap();
+            assert_eq!(sh.source, "skills_sh");
+            assert_eq!(hub.source, "skillhub");
+            assert_eq!(sh.compatible_apps, expected);
+            assert_eq!(hub.compatible_apps, expected);
+        }
+    }
+
+    #[test]
+    fn requires_exact_single_segment_skills_sh_directory() {
+        for id in ["", ".", "..", ".hidden", " skill", "a b", "a/b", r"a\b"] {
+            let row = serde_json::from_value(serde_json::json!({
+                "id":"org/repo/skill", "skillId":id, "name":"Skill", "installs":1,
+                "source":"org/repo"
+            }))
+            .unwrap();
+            assert!(map_skills_sh_item(row).is_none(), "{id:?}");
+        }
     }
 
     #[test]

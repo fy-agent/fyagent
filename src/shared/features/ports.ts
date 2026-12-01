@@ -12,6 +12,12 @@ import type {
 } from "./claude-quick-setup";
 import type { FirstUseGuideState } from "./first-use-guide";
 import type {
+  CuratedSkillScene,
+  PreviewSkillRequest,
+  SkillPreview,
+  SkillsShSearchResult,
+} from "./skill-discovery";
+import type {
   McpImportReport,
   McpImportSourceId,
   RemoteMcpProbeResult,
@@ -280,6 +286,13 @@ export interface OpenCodeModelsPort {
 }
 
 export interface SkillsPort {
+  getCuratedScenes(): Promise<CuratedSkillScene[]>;
+  previewDiscoverableSkill(request: PreviewSkillRequest): Promise<SkillPreview>;
+  searchSkillsSh(
+    query: string,
+    limit: number,
+    offset: number,
+  ): Promise<SkillsShSearchResult>;
   getInstalled(): Promise<InstalledSkill[]>;
   getBackups(): Promise<SkillBackupEntry[]>;
   deleteBackup(backupId: string): Promise<boolean>;

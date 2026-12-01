@@ -2344,6 +2344,8 @@ pub fn run() {
             commands::import_skills_from_apps,
             commands::discover_available_skills,
             commands::discover_available_skills_page,
+            commands::get_curated_skill_scenes,
+            commands::preview_discoverable_skill,
             commands::check_skill_updates,
             commands::update_skill,
             commands::migrate_skill_storage,

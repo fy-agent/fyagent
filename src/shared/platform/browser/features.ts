@@ -199,6 +199,9 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       applySave: rejectNativeOnly,
     },
     skills: {
+      getCuratedScenes: async () => [],
+      previewDiscoverableSkill: rejectNativeOnly,
+      searchSkillsSh: async (query) => ({ skills: [], totalCount: 0, query }),
       getInstalled: async () => [],
       getBackups: async () => [],
       deleteBackup: rejectNativeOnly,

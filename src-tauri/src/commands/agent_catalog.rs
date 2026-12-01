@@ -1564,6 +1564,7 @@ mod tests {
             "allow-model-management-loop",
             "allow-workspace-transfer",
             "allow-mcp-remote-probe",
+            "allow-skill-discovery-preview",
             "allow-app-updater",
         ] {
             assert_eq!(
@@ -1619,6 +1620,7 @@ mod tests {
             include_str!("../../permissions/session-migration.toml"),
             include_str!("../../permissions/model-management-loop.toml"),
             include_str!("../../permissions/workspace-transfer.toml"),
+            include_str!("../../permissions/skill-discovery-preview.toml"),
             include_str!("../../permissions/allow-app-updater.toml"),
         ] {
             let commands = allowed_commands(manifest);
@@ -1700,10 +1702,12 @@ mod tests {
             "preview_wsl_config_sync",
             "apply_wsl_config_sync",
             "probe_remote_mcp_server",
+            "get_curated_skill_scenes",
+            "preview_discoverable_skill",
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 439, "review intentional handler changes");
+        assert_eq!(registered.len(), 441, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

@@ -1555,6 +1555,52 @@ describe("Renderer feature ports", () => {
     );
   });
 
+  it("reads discovery previews through native commands and preserves nullable metadata", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const { skills } = createTauriFeaturePorts();
+    const request = { sourceType: "skillhub", slug: "example" } as const;
+    const preview = {
+      name: "Example",
+      summary: "",
+      sourceType: "skillhub",
+      sourceRepo: null,
+      sourceUrl: "https://skillhub.cn/skills/example",
+      author: null,
+      version: null,
+      trustLevel: "community",
+      compatibleApps: ["gemini", "hermes"],
+      previewMarkdown: "Instructions",
+      files: ["SKILL.md"],
+      contentStatus: "full",
+      notice: null,
+    };
+    invoke
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ query: "example", skills: [], totalCount: 0 });
+    expect(await skills.getCuratedScenes()).toEqual([]);
+    expect(await skills.previewDiscoverableSkill(request)).toEqual(preview);
+    expect((await skills.searchSkillsSh("example", 21, 0)).totalCount).toBe(0);
+    expect(invoke.mock.calls).toEqual([
+      ["get_curated_skill_scenes"],
+      ["preview_discoverable_skill", { request }],
+      ["search_skills_sh", { query: "example", limit: 21, offset: 0 }],
+    ]);
+    for (const invalid of [
+      { ...preview, sourceType: "unknown" },
+      { ...preview, sourceRepo: undefined },
+      { ...preview, installed: true },
+    ]) {
+      invoke.mockResolvedValueOnce(invalid);
+      await expect(skills.previewDiscoverableSkill(request)).rejects.toThrow();
+    }
+    await expect(
+      createBrowserFeaturePorts().skills.previewDiscoverableSkill(request),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
+  });
+
   it("uses exact existing Tauri commands and camelCase payloads", async () => {
     const { createTauriFeaturePorts } = await import(
       "@/shared/platform/tauri/features"

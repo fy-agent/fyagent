@@ -29,6 +29,7 @@
     "allow-model-management-loop",
     "allow-workspace-transfer",
     "allow-mcp-remote-probe",
+    "allow-skill-discovery-preview",
     "allow-app-updater"
   ]
 }

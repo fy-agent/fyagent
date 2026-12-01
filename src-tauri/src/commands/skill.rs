@@ -7,9 +7,10 @@
 use crate::app_config::{InstalledSkill, SkillTargetId, UnmanagedSkill};
 use crate::error::format_skill_error;
 use crate::services::skill::{
-    DiscoverAvailablePageRequest, DiscoverableSkill, DiscoverableSkillsPage, ImportSkillSelection,
-    MigrationResult, Skill, SkillBackupEntry, SkillDiscoveryStatus, SkillHubSearchResult,
-    SkillRepo, SkillService, SkillStorageLocation, SkillUninstallResult, SkillUpdateInfo,
+    self, CuratedSkillScene, DiscoverAvailablePageRequest, DiscoverableSkill,
+    DiscoverableSkillsPage, ImportSkillSelection, MigrationResult, PreviewSkillRequest, Skill,
+    SkillBackupEntry, SkillDiscoveryStatus, SkillHubSearchResult, SkillPreview, SkillRepo,
+    SkillService, SkillStorageLocation, SkillUninstallResult, SkillUpdateInfo,
     SkillsShSearchResult,
 };
 use crate::store::AppState;
@@ -159,6 +160,18 @@ pub fn import_skills_from_apps(
 }
 
 // ========== 发现功能命令 ==========
+
+#[tauri::command]
+pub fn get_curated_skill_scenes() -> Vec<CuratedSkillScene> {
+    skill::get_curated_skill_scenes()
+}
+
+#[tauri::command]
+pub async fn preview_discoverable_skill(
+    request: PreviewSkillRequest,
+) -> Result<SkillPreview, String> {
+    skill::preview_discoverable_skill(request).await
+}
 
 /// 发现可安装的 Skills（从仓库获取）
 #[tauri::command]
