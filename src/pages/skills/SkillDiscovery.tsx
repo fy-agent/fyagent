@@ -103,7 +103,10 @@ export function SkillDiscovery({
 }: {
   busy: boolean;
   defaultTarget: SkillTargetId;
-  onInstall: (skill: DiscoverySkill, target: SkillTargetId) => Promise<void>;
+  onInstall: (
+    skill: DiscoverySkill,
+    targets: readonly SkillTargetId[],
+  ) => Promise<void>;
 }) {
   const originRef = useRef<HTMLElement | null>(null);
   const [search, setSearch] = useState("");
@@ -255,10 +258,10 @@ export function SkillDiscovery({
               )
             }
             onCancel={() => setPendingSkill(null)}
-            onConfirm={(target) => {
+            onConfirm={(targets) => {
               const skill = pendingSkill;
               setPendingSkill(null);
-              void onInstall(skill, target);
+              void onInstall(skill, targets);
             }}
           />
         ) : null}

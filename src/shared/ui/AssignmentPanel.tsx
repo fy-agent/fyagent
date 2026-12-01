@@ -1,7 +1,7 @@
 import { getSkillTargetIcon } from "../assets/apps";
 import type { SkillTargetId } from "../features/types";
 import { Switch } from "./primitives";
-import { PressableButton } from "./Button";
+import { Button, PressableButton } from "./Button";
 import type { DialogOriginRef } from "./dialogOrigin";
 
 type TargetOption<T extends SkillTargetId> = { id: T; label: string };
@@ -26,9 +26,19 @@ type RadioAssignmentPanelProps<T extends SkillTargetId> = {
   targets: ReadonlyArray<TargetOption<T>>;
 };
 
+type CheckboxAssignmentPanelProps<T extends SkillTargetId> = {
+  mode: "checkbox";
+  values: readonly T[];
+  onChange: (values: T[]) => void;
+  disabled?: boolean;
+  ariaLabel: string;
+  targets: ReadonlyArray<TargetOption<T>>;
+};
+
 export type AssignmentPanelProps<T extends SkillTargetId> =
   | SwitchAssignmentPanelProps<T>
-  | RadioAssignmentPanelProps<T>;
+  | RadioAssignmentPanelProps<T>
+  | CheckboxAssignmentPanelProps<T>;
 
 function TargetIcon({ id }: { id: SkillTargetId }) {
   return (
@@ -68,6 +78,75 @@ export function AssignmentPanel<T extends SkillTargetId>(
             </PressableButton>
           );
         })}
+      </div>
+    );
+  }
+
+  if (props.mode === "checkbox") {
+    const selectedSet = new Set<T>(props.values);
+    const allSelected =
+      props.targets.length > 0 &&
+      props.targets.every((target) => selectedSet.has(target.id));
+
+    const toggleTarget = (id: T) => {
+      const next = new Set(selectedSet);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      props.onChange(
+        props.targets
+          .filter((target) => next.has(target.id))
+          .map((target) => target.id),
+      );
+    };
+
+    return (
+      <div className="fy-feature-target-picker-wrap">
+        <div className="fy-feature-target-picker-header">
+          <span className="fy-feature-target-picker-count">
+            已选 {selectedSet.size} / {props.targets.length} 个软件
+          </span>
+          <Button
+            type="button"
+            disabled={props.disabled}
+            onClick={() =>
+              props.onChange(
+                allSelected ? [] : props.targets.map((target) => target.id),
+              )
+            }
+          >
+            {allSelected ? "全部取消" : "全选"}
+          </Button>
+        </div>
+        <div
+          className="fy-feature-target-picker fy-feature-target-picker-multi"
+          role="group"
+          aria-label={props.ariaLabel}
+        >
+          {props.targets.map((app) => {
+            const selected = selectedSet.has(app.id);
+            return (
+              <PressableButton
+                key={app.id}
+                type="button"
+                role="checkbox"
+                aria-checked={selected}
+                className="fy-feature-target-option"
+                disabled={props.disabled}
+                onClick={() => toggleTarget(app.id)}
+              >
+                <span
+                  className="fy-feature-target-check"
+                  aria-hidden="true"
+                  data-checked={selected ? "true" : undefined}
+                >
+                  {selected ? "✓" : ""}
+                </span>
+                <TargetIcon id={app.id} />
+                <span>{app.label}</span>
+              </PressableButton>
+            );
+          })}
+        </div>
       </div>
     );
   }

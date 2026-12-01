@@ -720,13 +720,11 @@ describe("PromptsPage native business management", () => {
       "true",
     );
     expect(
-      await within(screen.getByTestId("prompt-app-claude")).findByText(
-        "1 条已启用",
-      ),
+      await within(screen.getByTestId("prompt-app-claude")).findByText("1"),
     ).toBeVisible();
     expect(
-      within(screen.getByTestId("prompt-app-codex")).getByText("0 条已启用"),
-    ).toBeVisible();
+      within(screen.getByTestId("prompt-app-codex")).queryByText("1"),
+    ).toBeNull();
     expect(
       PROMPT_APP_IDS.map((id) => screen.getByTestId(`prompt-app-${id}`)),
     ).toHaveLength(7);

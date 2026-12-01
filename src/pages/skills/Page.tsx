@@ -530,11 +530,21 @@ export function SkillsPage() {
         <SkillDiscovery
           busy={busy}
           defaultTarget={installTarget}
-          onInstall={(skill, target) => {
-            setInstallTarget(target);
+          onInstall={(skill, targets) => {
+            const primaryTarget = targets[0] ?? installTarget;
+            setInstallTarget(primaryTarget);
             return write(`${skill.name} 已安装`, async () => {
               const slug = skill.slug ?? skill.repoName;
-              await ports.skills.installSkillHub(slug, target);
+              const installedItems = await ports.skills.installSkillHub(
+                slug,
+                primaryTarget,
+              );
+              const extraTargets = targets.slice(1);
+              for (const extraTarget of extraTargets) {
+                for (const item of installedItems) {
+                  await ports.skills.toggleApp(item.id, extraTarget, true);
+                }
+              }
             });
           }}
         />
@@ -550,12 +560,22 @@ export function SkillsPage() {
             pathForTarget={(target) => skillInstallDestination(target)}
             pathNote="具体文件夹名由 ZIP 内的 Skill 决定。"
             onCancel={() => setPendingZipPath(null)}
-            onConfirm={(target) => {
+            onConfirm={(targets) => {
               const path = pendingZipPath;
+              const primaryTarget = targets[0] ?? installTarget;
               setPendingZipPath(null);
-              setInstallTarget(target);
+              setInstallTarget(primaryTarget);
               void write("ZIP 安装完成", async () => {
-                await ports.skills.installFromZip(path, target);
+                const installedItems = await ports.skills.installFromZip(
+                  path,
+                  primaryTarget,
+                );
+                const extraTargets = targets.slice(1);
+                for (const extraTarget of extraTargets) {
+                  for (const item of installedItems) {
+                    await ports.skills.toggleApp(item.id, extraTarget, true);
+                  }
+                }
               });
             }}
           />

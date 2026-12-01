@@ -125,13 +125,13 @@ export function McpDiscovery({
     if (!target) {
       throw new Error("请选择至少一个 Agent");
     }
-    if (target === "workbuddy")
+    if (apps.includes("workbuddy"))
       captureDialogOrigin(
         originRef,
         event.currentTarget,
         catalogReturnRef.current,
       );
-    void installBuilt(item.build(values, [target], platform), target);
+    void installBuilt(item.build(values, apps, platform), target);
   };
 
   const startInstall = (item: McpCatalogItem, replaceExisting: boolean) => {

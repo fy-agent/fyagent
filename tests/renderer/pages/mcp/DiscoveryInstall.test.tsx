@@ -59,8 +59,8 @@ describe("Discovery install confirmation", () => {
       const dialog = within(
         await screen.findByRole("dialog", { name: `安装 ${name}` }),
       );
-      await user.click(dialog.getByRole("radio", { name: "Codex" }));
-      await user.click(dialog.getByRole("button", { name: "下一步" }));
+      await user.click(dialog.getByRole("checkbox", { name: "Claude Code" }));
+      await user.click(dialog.getByRole("checkbox", { name: "Codex" }));
       const preview = dialog.getByTestId("mcp-install-facts-preview");
       expect(preview).toHaveTextContent(fact);
       expect(preview).toHaveTextContent("~/.codex/config.toml");
@@ -97,8 +97,8 @@ describe("Discovery install confirmation", () => {
     const dialog = within(
       await screen.findByRole("dialog", { name: "重新配置 Playwright MCP" }),
     );
-    await user.click(dialog.getByRole("radio", { name: "Codex" }));
-    await user.click(dialog.getByRole("button", { name: "下一步" }));
+    await user.click(dialog.getByRole("checkbox", { name: "Claude Code" }));
+    await user.click(dialog.getByRole("checkbox", { name: "WorkBuddy" }));
     const removals = dialog.getByRole("region", { name: "将移除的目标" });
     expect(
       within(removals)

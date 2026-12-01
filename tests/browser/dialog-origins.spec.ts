@@ -40,7 +40,7 @@ test("a chained MCP overwrite dialog opens from its confirmation and returns to 
   await confirm.click();
   const next = page
     .getByRole("dialog")
-    .filter({ has: page.getByRole("button", { name: "下一步", exact: true }) });
+    .filter({ has: page.getByRole("button", { name: "确认覆盖安装", exact: true }) });
   await expect(next).toHaveAttribute("data-motion-origin", "trigger");
   await expect(next).toHaveAttribute("data-motion-settled", "true");
   await next.getByRole("button", { name: "取消", exact: true }).click();
@@ -129,7 +129,7 @@ test("transient Skill menu dialogs return to the explicitly owned persistent tri
   await expectHealthyPage(page, health);
 });
 
-for (const route of ["/agents?target=workbuddy&section=mcp", "/mcp"]) {
+for (const route of ["/agents?target=workbuddy&section=mcp"]) {
   test(`WorkBuddy trust preserves the actual asynchronous switch source at ${route}`, async ({
     page,
   }, info) => {

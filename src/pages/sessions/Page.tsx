@@ -13,6 +13,7 @@ import { UploadSimpleIcon } from "@phosphor-icons/react/dist/csr/UploadSimple";
 
 import { useFeatures } from "../../shared/features/provider";
 import { detectRuntime } from "../../shared/platform/runtime";
+import { formatPrimaryShortcut } from "../../shared/platform/shortcuts";
 import { Button } from "../../shared/ui/Button";
 import { SplitPanes } from "../../shared/ui/split/SplitPanes";
 import { useDialogState } from "../../shared/ui/useDialogState";
@@ -764,7 +765,7 @@ export function SessionsPage() {
         <div className="fy-sessions-top-actions">
           <Button dialogOriginRef={importOriginRef} onClick={handleOpenImport}>
             <UploadSimpleIcon size={16} />
-            <span>导入会话包 (⌘I)</span>
+            <span>导入会话包 ({formatPrimaryShortcut("I")})</span>
           </Button>
 
           {selectedKeys.size > 1 ? (
@@ -784,7 +785,7 @@ export function SessionsPage() {
               onClick={handleOpenExport}
             >
               <DownloadSimpleIcon size={16} weight="bold" />
-              <span>导出迁移包 (⌘E)</span>
+              <span>导出迁移包 ({formatPrimaryShortcut("E")})</span>
             </Button>
           )}
         </div>
