@@ -1,4 +1,4 @@
-export function isWindowsOrLinuxShortcutPlatform(): boolean {
+export function isWindowsShortcutPlatform(): boolean {
   if (typeof navigator === "undefined") return false;
   const nav = navigator as Navigator & {
     userAgentData?: { platform?: string };
@@ -11,22 +11,16 @@ export function isWindowsOrLinuxShortcutPlatform(): boolean {
   ).toLowerCase();
   if (!platform) return false;
   if (platform.includes("mac") || platform.includes("darwin")) return false;
-  return (
-    platform.includes("win") ||
-    platform.includes("linux") ||
-    platform.includes("x11")
-  );
+  return platform.includes("win");
 }
 
 export function formatPrimaryShortcut(key: string): string {
   const normalized = key.toUpperCase();
-  return isWindowsOrLinuxShortcutPlatform()
-    ? `Ctrl+${normalized}`
-    : `⌘${normalized}`;
+  return isWindowsShortcutPlatform() ? `Ctrl+${normalized}` : `⌘${normalized}`;
 }
 
 export function formatQuitAppHint(): string {
-  return isWindowsOrLinuxShortcutPlatform()
+  return isWindowsShortcutPlatform()
     ? "从系统托盘完全退出后重新打开"
     : "按 ⌘Q 完全退出后重新打开";
 }

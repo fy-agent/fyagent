@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   formatPrimaryShortcut,
   formatQuitAppHint,
-  isWindowsOrLinuxShortcutPlatform,
+  isWindowsShortcutPlatform,
 } from "@/shared/platform/shortcuts";
 
 describe("platform shortcut formatting", () => {
@@ -13,7 +13,7 @@ describe("platform shortcut formatting", () => {
 
   it("renders Ctrl+ shortcuts and tray quit hint on Windows", () => {
     vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
-    expect(isWindowsOrLinuxShortcutPlatform()).toBe(true);
+    expect(isWindowsShortcutPlatform()).toBe(true);
     expect(formatPrimaryShortcut("i")).toBe("Ctrl+I");
     expect(formatPrimaryShortcut("e")).toBe("Ctrl+E");
     expect(formatQuitAppHint()).toContain("托盘");
@@ -22,7 +22,7 @@ describe("platform shortcut formatting", () => {
 
   it("renders command glyph shortcuts on macOS", () => {
     vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
-    expect(isWindowsOrLinuxShortcutPlatform()).toBe(false);
+    expect(isWindowsShortcutPlatform()).toBe(false);
     expect(formatPrimaryShortcut("i")).toBe("⌘I");
     expect(formatPrimaryShortcut("e")).toBe("⌘E");
     expect(formatQuitAppHint()).toContain("⌘Q");

@@ -48,7 +48,7 @@ describe("CodexReloadBanner", () => {
 
     const banner = await screen.findByTestId("codex-reload-banner");
     expect(banner).toHaveTextContent("一键重启命令行服务");
-    expect(banner).toHaveTextContent("macOS 按 ⌘Q，Windows 从托盘退出");
+    expect(banner).toHaveTextContent("完全退出后重新打开");
 
     await user.click(
       screen.getByRole("button", { name: "一键重启命令行服务" }),
