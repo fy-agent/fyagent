@@ -21,9 +21,22 @@ config::file_recovery(path) -> optional native recovery receipt
 config::restore_file_recovery(path, receiptId) -> Result<(), AppError>
 ```
 
-User file-recovery UI and commands are retired. Internal proxy recovery and
-write-failure compensation retain the common writer and native receipts.
-`allow-user-config-recovery` grants only the proxy restoration preview.
+Internal proxy recovery and write-failure compensation retain the common writer
+and per-file receipts. `allow-user-config-recovery` grants only the proxy
+restoration preview.
+
+Managed model writes and bulk Skill/MCP assignments publish a separate
+operation-level history under the fixed device-local `~/.fyagent/change-snapshots`
+directory. The 30 retained entries cover actual changes. A successful writer
+can return its own `snapshotId` for immediate undo. Each batch is one entry.
+
+`allow-change-snapshots` grants `list_change_snapshots({limit?})` and
+`undo_change_snapshot({snapshotId,forceOverwriteExternal?})` to the local main
+window. Summaries expose display paths. The native service retains the original
+bytes, credential references, guarded directory projections and assignment
+flags. Undo checks all resources before applying, returns `conflictPaths` for
+external drift, and verifies restoration before recording `undoneAt`.
+Replaying a completed undo returns `already_undone`.
 
 ## 3. Contracts
 

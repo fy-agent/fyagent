@@ -625,9 +625,7 @@ pub fn add_provider(
     provider: Provider,
     #[allow(non_snake_case)] addToLive: Option<bool>,
 ) -> Result<bool, String> {
-    let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::add(state.inner(), app_type, provider, addToLive.unwrap_or(true))
-        .map_err(|e| provider_command_error(&app, e))
+    add_provider_with_result(state, app, provider, addToLive).map(|receipt| receipt.value)
 }
 
 /// Compatible mutation envelope for clients that coordinate a Codex Desktop
@@ -645,14 +643,21 @@ pub fn add_provider_with_result(
     let warning_fallback = provider.clone();
     let warning_app_type = app_type.clone();
     let mutation_app_type = app_type.clone();
-    let mut result = ProviderService::with_live_config_result(app_type, || {
-        ProviderService::add(
-            state.inner(),
-            mutation_app_type,
-            provider,
-            addToLive.unwrap_or(true),
-        )
-    })
+    let mut result = ProviderService::tracked_mutation(
+        state.inner(),
+        app_type,
+        "model_save",
+        provider.uses_subscription_proxy(),
+        Some(&warning_fallback.name),
+        || {
+            ProviderService::add_for_tracked_mutation(
+                state.inner(),
+                mutation_app_type,
+                provider,
+                addToLive.unwrap_or(true),
+            )
+        },
+    )
     .map_err(|e| provider_command_error(&app, e))?;
     let saved_provider = state
         .db
@@ -959,9 +964,7 @@ pub fn update_provider(
     provider: Provider,
     #[allow(non_snake_case)] originalId: Option<String>,
 ) -> Result<bool, String> {
-    let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::update(state.inner(), app_type, originalId.as_deref(), provider)
-        .map_err(|e| provider_command_error(&app, e))
+    update_provider_with_result(state, app, provider, originalId).map(|receipt| receipt.value)
 }
 
 #[tauri::command]
@@ -976,14 +979,21 @@ pub fn update_provider_with_result(
     let warning_fallback = provider.clone();
     let warning_app_type = app_type.clone();
     let mutation_app_type = app_type.clone();
-    let mut result = ProviderService::with_live_config_result(app_type, || {
-        ProviderService::update(
-            state.inner(),
-            mutation_app_type,
-            originalId.as_deref(),
-            provider,
-        )
-    })
+    let mut result = ProviderService::tracked_mutation(
+        state.inner(),
+        app_type,
+        "model_save",
+        provider.uses_subscription_proxy(),
+        Some(&warning_fallback.name),
+        || {
+            ProviderService::update_for_tracked_mutation(
+                state.inner(),
+                mutation_app_type,
+                originalId.as_deref(),
+                provider,
+            )
+        },
+    )
     .map_err(|e| provider_command_error(&app, e))?;
     let saved_provider = state
         .db
@@ -1096,16 +1106,9 @@ pub async fn switch_provider(
     app: String,
     id: String,
 ) -> Result<SwitchResult, String> {
-    let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app_handle
-            .try_state::<AppState>()
-            .ok_or_else(|| "应用状态不可用".to_string())?;
-        switch_provider_internal(state.inner(), app_type, &id)
-            .map_err(|e| provider_command_error(&app, e))
-    })
-    .await
-    .map_err(|e| format!("供应商切换任务执行失败: {e}"))?
+    switch_provider_with_result(app_handle, app, id)
+        .await
+        .map(|receipt| receipt.value)
 }
 
 #[tauri::command]
@@ -1119,11 +1122,8 @@ pub async fn switch_provider_with_result(
         let state = app_handle
             .try_state::<AppState>()
             .ok_or_else(|| "应用状态不可用".to_string())?;
-        let mutation_app_type = app_type.clone();
-        ProviderService::with_live_config_result(app_type, || {
-            switch_provider_internal(state.inner(), mutation_app_type, &id)
-        })
-        .map_err(|error| provider_command_error(&app, error))
+        ProviderService::switch_tracked(state.inner(), app_type, &id)
+            .map_err(|error| provider_command_error(&app, error))
     })
     .await
     .map_err(|e| format!("供应商切换任务执行失败: {e}"))?

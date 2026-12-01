@@ -134,6 +134,24 @@ pub fn toggle_skill_app(
     Ok(true)
 }
 
+#[tauri::command]
+pub async fn batch_toggle_skill_app(
+    app_state: State<'_, AppState>,
+    ids: Vec<String>,
+    target: String,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let target = parse_skill_target(&target)?;
+    let db = Arc::clone(&app_state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::skill::bulk_assignment::apply(&db, &ids, target, enabled)
+            .map(|snapshot_id| serde_json::json!({"snapshotId":snapshot_id}))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "无法完成 Skill 批量分配".to_owned())?
+}
+
 /// 扫描未管理的 Skills
 #[tauri::command]
 pub fn scan_unmanaged_skills(

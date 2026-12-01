@@ -19,9 +19,10 @@ use std::fs;
 #[cfg(target_os = "macos")]
 use std::{fs::File, fs::OpenOptions, io::Write};
 
+use crate::services::change_snapshot::{transaction_lock, SnapshotDraft};
 use hmac::{Hmac, Mac};
 use serde_json::{Map, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -111,10 +112,14 @@ async fn save_workbuddy_models_at(
     paths: WorkBuddyPaths,
     request: SaveWorkBuddyModelsRequest,
 ) -> Result<SaveWorkBuddyModelsOutcome, WorkBuddyError> {
-    let _guard = write_lock().lock().await;
-    tokio::task::spawn_blocking(move || save_workbuddy_models_at_locked(&paths, &request))
-        .await
-        .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::InternalError))?
+    tokio::task::spawn_blocking(move || {
+        let _transaction = transaction_lock()
+            .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigBackupFailed))?;
+        let _guard = write_lock().blocking_lock();
+        save_with_history_locked(&paths, &request, true)
+    })
+    .await
+    .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::InternalError))?
 }
 
 pub(crate) fn current_paths() -> WorkBuddyPaths {
@@ -231,6 +236,14 @@ pub(crate) fn load_workbuddy_files(
 pub(crate) fn save_workbuddy_models_at_locked(
     paths: &WorkBuddyPaths,
     request: &SaveWorkBuddyModelsRequest,
+) -> Result<SaveWorkBuddyModelsOutcome, WorkBuddyError> {
+    save_with_history_locked(paths, request, false)
+}
+
+fn save_with_history_locked(
+    paths: &WorkBuddyPaths,
+    request: &SaveWorkBuddyModelsRequest,
+    record_history: bool,
 ) -> Result<SaveWorkBuddyModelsOutcome, WorkBuddyError> {
     let target_ids = normalized_target_ids(request);
     let removed_ids = normalized_removed_ids(request);
@@ -369,6 +382,31 @@ pub(crate) fn save_workbuddy_models_at_locked(
             .expect("workbuddy precommit test hook must replace primary file");
     }
 
+    // Change plans own their outer transaction, including subscription binding state.
+    let mut expected = vec![(
+        paths.models.clone(),
+        Some(format!("{:x}", Sha256::digest(&serialized))),
+    )];
+    if loaded.exists {
+        expected.push((
+            paths.backup.clone(),
+            Some(format!("{:x}", Sha256::digest(&loaded.original_bytes))),
+        ));
+    }
+    let draft = if record_history {
+        Some(
+            SnapshotDraft::capture(
+                "model_save",
+                "保存 WorkBuddy 模型配置",
+                vec!["workbuddy".into()],
+                expected.iter().map(|(path, _)| path.clone()).collect(),
+            )
+            .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigBackupFailed))?,
+        )
+    } else {
+        None
+    };
+
     // Re-read immediately before creating a backup or replacing the primary.
     // FyAgent's process lock cannot exclude an external editor, so the exact
     // preimage validated above must still be present at commit time.
@@ -458,7 +496,15 @@ pub(crate) fn save_workbuddy_models_at_locked(
         &serialized,
     )?;
 
+    crate::services::provider::snapshot::record_workbuddy_write(&expected);
+    let snapshot = match draft {
+        Some(draft) => draft
+            .commit_expected(Value::Null, &expected)
+            .map_err(|_| WorkBuddyError::new(WorkBuddyErrorCode::ConfigBackupFailed))?,
+        None => None,
+    };
     Ok(SaveWorkBuddyModelsOutcome::Saved {
+        snapshot_id: snapshot.map(|entry| entry.snapshot_id),
         revision: revision_for(&serialized),
         model_count,
         created_entries,
@@ -662,6 +708,38 @@ fn open_windows_storage(
         ));
     }
     super::windows_storage::WindowsWorkBuddyStorage::open(home, create_directory)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn restore_history_file(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    expected_hash: Option<&str>,
+) -> Result<(), crate::error::AppError> {
+    let paths = current_paths();
+    let name = if path == paths.models {
+        MODELS_FILE_NAME
+    } else if path == paths.backup {
+        BACKUP_FILE_NAME
+    } else {
+        return Err(crate::error::AppError::InvalidInput(
+            "unrecognized WorkBuddy file".into(),
+        ));
+    };
+    let storage = match open_windows_storage(&paths, bytes.is_some()) {
+        Ok(storage) => storage,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && bytes.is_none()
+                && expected_hash.is_none() =>
+        {
+            return Ok(())
+        }
+        Err(error) => return Err(crate::error::AppError::io(path, error)),
+    };
+    storage
+        .restore_history_file(name, bytes, expected_hash)
+        .map_err(|error| crate::error::AppError::io(path, error))
 }
 
 pub(crate) fn normalized_target_ids(request: &SaveWorkBuddyModelsRequest) -> Vec<String> {
@@ -1185,7 +1263,7 @@ mod tests {
     }
 
     fn paths(temp: &tempfile::TempDir) -> WorkBuddyPaths {
-        WorkBuddyPaths::from_home(temp.path())
+        WorkBuddyPaths::from_home(&temp.path().canonicalize().unwrap())
     }
 
     fn request(expected_revision: Option<String>) -> SaveWorkBuddyModelsRequest {
@@ -1218,6 +1296,7 @@ mod tests {
                 model_count,
                 created_entries,
                 updated_entries,
+                ..
             } => (revision, model_count, created_entries, updated_entries),
             other => panic!("expected a saved outcome, got {other:?}"),
         }
@@ -1754,7 +1833,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_saves_are_serialized_and_the_losing_revision_is_not_written() {
+    async fn concurrent_snapshot_saves_are_serialized_and_the_losing_revision_is_not_written() {
         let temp = tempfile::tempdir().unwrap();
         let paths = paths(&temp);
         let (first, second) = tokio::join!(
@@ -1763,9 +1842,13 @@ mod tests {
         );
 
         let outcomes = [first.unwrap(), second.unwrap()];
-        assert!(outcomes
-            .iter()
-            .any(|outcome| matches!(outcome, SaveWorkBuddyModelsOutcome::Saved { .. })));
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            SaveWorkBuddyModelsOutcome::Saved {
+                snapshot_id: Some(_),
+                ..
+            }
+        )));
         assert!(outcomes
             .iter()
             .any(|outcome| matches!(outcome, SaveWorkBuddyModelsOutcome::ConcurrentModification)));

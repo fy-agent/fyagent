@@ -79,6 +79,7 @@ export type CodexProviderMutationWarning =
   | "CODEX_WEBSOCKET_PROXY_MAY_BE_UNSUPPORTED";
 
 export interface ProviderMutationResult<T> {
+  snapshotId?: string;
   value: T;
   liveConfigChanged: boolean;
   app: ProviderAppId;
@@ -132,6 +133,7 @@ export interface BindXaiManagedRequest {
 }
 
 export interface BindXaiManagedResult {
+  snapshotId?: string;
   providerId: string;
   providerName: string;
   app: XaiManagedBindApp;
@@ -172,6 +174,7 @@ export interface WorkBuddySaveModelsRequest
 }
 
 export interface WorkBuddySaveModelsSavedResult {
+  snapshotId?: string | null;
   state: "saved";
   revision: string;
   modelCount: number;

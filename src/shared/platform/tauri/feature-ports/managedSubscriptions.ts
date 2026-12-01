@@ -1,3 +1,4 @@
+import { isChangeSnapshotId } from "../../../features/change-snapshots";
 import { invoke } from "@tauri-apps/api/core";
 import type { FeaturePorts } from "../../../features/ports";
 import type {
@@ -13,7 +14,12 @@ import {
   isXaiSubscriptionModelId,
   xaiBindErrorCode,
 } from "../../../features/xai-subscription";
-import { hasExactKeys, isOneOf, isRecord } from "./validation";
+import {
+  hasRequiredAndOptionalKeys,
+  hasExactKeys,
+  isOneOf,
+  isRecord,
+} from "./validation";
 
 function isManagedAccountId(value: unknown): value is string {
   return typeof value === "string" && /^ma1:[0-9a-f]{32}$/u.test(value);
@@ -87,13 +93,12 @@ function parseSubscriptionBindResult<
 ): Omit<BindXaiManagedResult, "app"> & { app: T["app"] } {
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, [
-      "providerId",
-      "providerName",
-      "app",
-      "alreadyBound",
-      "activated",
-    ]) ||
+    !hasRequiredAndOptionalKeys(
+      value,
+      ["providerId", "providerName", "app", "alreadyBound", "activated"],
+      ["snapshotId"],
+    ) ||
+    (value.snapshotId !== undefined && !isChangeSnapshotId(value.snapshotId)) ||
     typeof value.providerId !== "string" ||
     !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,159}$/u.test(value.providerId) ||
     typeof value.providerName !== "string" ||
@@ -108,6 +113,7 @@ function parseSubscriptionBindResult<
   )
     throw new Error("Subscription bind result is unavailable");
   return {
+    ...(value.snapshotId !== undefined ? { snapshotId: value.snapshotId } : {}),
     providerId: value.providerId,
     providerName: value.providerName,
     app: request.app,

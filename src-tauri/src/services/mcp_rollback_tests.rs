@@ -266,3 +266,79 @@ fn rollback_reports_external_edits_in_reverse_order_and_restores_other_targets()
     assert_eq!(fs::read(claude).unwrap(), CLAUDE_FILE.as_bytes());
     assert!(state.db.get_all_mcp_servers().unwrap().is_empty());
 }
+
+#[test]
+#[serial_test::serial]
+fn bulk_assignment_undo_preserves_drift_then_restores_flags_and_exact_config() {
+    use super::bulk_assignment::{apply, McpAssignmentDomain};
+    use crate::services::change_snapshot::undo;
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, HANDWRITTEN);
+    let ids = vec!["managed".to_owned(), "other".to_owned()];
+    for id in &ids {
+        let mut item = server("echo", &[]);
+        item.id = id.clone();
+        state.db.save_mcp_server(&item).unwrap();
+    }
+    let id = apply(&state, &ids, Codex, true).unwrap().unwrap();
+    assert!(ids
+        .iter()
+        .all(|id| state.db.get_mcp_server(id).unwrap().unwrap().apps.codex));
+    let domain = McpAssignmentDomain(&state);
+    seed(&path, "# external edit");
+    state
+        .db
+        .change_mcp_assignment_flags(Codex, &[("managed", true, false)])
+        .unwrap();
+    let receipt = undo(&id, false, &domain).unwrap();
+    assert_eq!(receipt.status, "conflict");
+    let mut expected = vec![
+        crate::config::display_user_path(&path),
+        crate::config::display_user_path(&crate::config::get_app_config_dir().join("fyagent.db")),
+    ];
+    expected.sort();
+    assert_eq!(receipt.conflict_paths, expected);
+    let mut affected = receipt.snapshot.affected_paths;
+    affected.sort();
+    assert_eq!(affected, expected);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# external edit");
+    assert_eq!(undo(&id, true, &domain).unwrap().status, "undone");
+    assert_eq!(fs::read_to_string(&path).unwrap(), HANDWRITTEN);
+    assert!(ids
+        .iter()
+        .all(|id| !state.db.get_mcp_server(id).unwrap().unwrap().apps.codex));
+}
+
+#[test]
+#[serial_test::serial]
+fn bulk_assignment_undo_db_failure_restores_the_whole_file_and_all_flags() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, HANDWRITTEN);
+    let ids = vec!["managed".to_owned(), "other".to_owned()];
+    for id in &ids {
+        let mut item = server("echo", &[]);
+        item.id = id.clone();
+        state.db.save_mcp_server(&item).unwrap();
+    }
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_second BEFORE UPDATE ON mcp_servers WHEN OLD.id='other'
+         BEGIN SELECT RAISE(ABORT,'test refused second write'); END;",
+        )
+        .unwrap();
+    assert!(super::bulk_assignment::apply(&state, &ids, Codex, true).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), HANDWRITTEN);
+    assert!(ids
+        .iter()
+        .all(|id| !state.db.get_mcp_server(id).unwrap().unwrap().apps.codex));
+}

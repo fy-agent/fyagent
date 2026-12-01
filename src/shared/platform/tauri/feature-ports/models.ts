@@ -1,3 +1,4 @@
+import { isChangeSnapshotId } from "../../../features/change-snapshots";
 import type { WorkBuddySubscriptionSourceResult } from "../../../features/models";
 import { providerAggregationPorts } from "./providerAggregation";
 import {
@@ -537,13 +538,12 @@ function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
     throw new Error("Model save result is unavailable");
   if (value.state === "saved") {
     if (
-      !hasExactKeys(value, [
-        "state",
-        "revision",
-        "modelCount",
-        "createdEntries",
-        "updatedEntries",
-      ]) ||
+      !hasRequiredAndOptionalKeys(
+        value,
+        ["state", "revision", "modelCount", "createdEntries", "updatedEntries"],
+        ["snapshotId"],
+      ) ||
+      (value.snapshotId != null && !isChangeSnapshotId(value.snapshotId)) ||
       typeof value.revision !== "string" ||
       typeof value.modelCount !== "number" ||
       typeof value.createdEntries !== "number" ||
@@ -552,6 +552,9 @@ function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
       throw new Error("Model save result is unavailable");
     return {
       state: "saved",
+      ...(value.snapshotId !== undefined
+        ? { snapshotId: value.snapshotId }
+        : {}),
       revision: value.revision,
       modelCount: value.modelCount,
       createdEntries: value.createdEntries,

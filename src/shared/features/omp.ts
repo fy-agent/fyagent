@@ -92,6 +92,7 @@ export interface OmpApplyConfirmation {
 }
 
 export interface OmpSaveResult {
+  snapshotId?: string | null;
   modelsPath: string;
   configPath: string;
   modelsRevision: string;

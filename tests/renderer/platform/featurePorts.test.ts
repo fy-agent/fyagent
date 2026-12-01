@@ -869,6 +869,7 @@ describe("Renderer feature ports", () => {
         return {
           state: "saved",
           revision: "oc-rev-2",
+          snapshotId: "8a763938-8073-4948-9f72-e552ffbed23f",
           modelCount: 1,
           createdEntries: 1,
           updatedEntries: 0,
@@ -932,13 +933,17 @@ describe("Renderer feature ports", () => {
       exists: true,
     });
     await ports.opencodeModels.fetchProviderModels(openCodeFetch);
-    await ports.opencodeModels.saveModels({
+    const savedOpenCode = await ports.opencodeModels.saveModels({
       providerId: "gateway",
       providerName: "Gateway",
       baseUrl: openCodeFetch.baseUrl,
       apiKey: openCodeFetch.apiKey,
       selectedModelIds: ["model-a"],
       expectedRevision: "oc-rev",
+    });
+    expect(savedOpenCode).toMatchObject({
+      state: "saved",
+      snapshotId: "8a763938-8073-4948-9f72-e552ffbed23f",
     });
     await expect(
       ports.opencodeModels.checkReachability("https://example.test/v1"),

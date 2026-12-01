@@ -22,6 +22,8 @@ use crate::database::Database;
 use crate::error::format_skill_error;
 
 mod assignment;
+mod assignment_tree;
+pub(crate) mod bulk_assignment;
 mod discovery;
 mod marketplace;
 mod migration;
@@ -652,6 +654,10 @@ impl SkillService {
     /// 列表观察项在首次写操作时才收养进 SSOT。读取路径不得静默接管用户原目录。
     /// 调用方必须持有 Skills 状态写锁。
     fn adopt_observed_if_needed(db: &Arc<Database>, id: &str) -> Result<InstalledSkill> {
+        Self::adopt_observed(db, id, true)
+    }
+
+    fn adopt_observed(db: &Arc<Database>, id: &str, cache_repos: bool) -> Result<InstalledSkill> {
         if let Some(skill) = db.get_installed_skill(id)? {
             return Ok(skill);
         }
@@ -661,12 +667,13 @@ impl SkillService {
         else {
             return Err(anyhow!("Skill not found: {id}"));
         };
-        let imported = Self::import_from_apps_unlocked(
+        let imported = Self::import_with_repo_policy(
             db,
             vec![ImportSkillSelection {
                 directory: observed.directory.clone(),
                 apps: SkillApps::from_labels(&observed.found_in),
             }],
+            cache_repos,
         )?;
         imported
             .into_iter()
@@ -1843,6 +1850,14 @@ impl SkillService {
         db: &Arc<Database>,
         imports: Vec<ImportSkillSelection>,
     ) -> Result<Vec<InstalledSkill>> {
+        Self::import_with_repo_policy(db, imports, true)
+    }
+
+    fn import_with_repo_policy(
+        db: &Arc<Database>,
+        imports: Vec<ImportSkillSelection>,
+        cache_repos: bool,
+    ) -> Result<Vec<InstalledSkill>> {
         let ssot_dir = Self::get_ssot_dir()?;
         let agents_lock = parse_agents_lock();
         let mut imported = Vec::new();
@@ -1861,11 +1876,13 @@ impl SkillService {
         }
 
         // 将 lock 文件中发现的仓库保存到 skill_repos
-        save_repos_from_lock(
-            db,
-            &agents_lock,
-            imports.iter().map(|selection| selection.directory.as_str()),
-        );
+        if cache_repos {
+            save_repos_from_lock(
+                db,
+                &agents_lock,
+                imports.iter().map(|selection| selection.directory.as_str()),
+            );
+        }
 
         // 收集所有候选搜索目录
         let mut search_sources: Vec<(PathBuf, String)> = Vec::new();
@@ -5933,6 +5950,166 @@ mod tests {
             .join("qqmusic")
             .join("SKILL.md")
             .is_file());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bulk_assignment_undo_preserves_drift_then_restores_adopted_and_existing_skills() {
+        use super::bulk_assignment::{apply, SkillAssignmentDomain};
+        use crate::services::change_snapshot::undo;
+        let temp = tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let managed = SkillService::get_ssot_dir().unwrap().join("managed");
+        write_skill(&managed, "Managed");
+        db.save_skill(&poisoned_skill("local:managed", "managed"))
+            .unwrap();
+        let observed = SkillService::get_target_skills_dir(&SkillTargetId::Claude)
+            .unwrap()
+            .join("observed");
+        write_skill(&observed, "Observed");
+        let target = SkillTargetId::WorkBuddy;
+        let dest = SkillService::get_target_skills_dir(&target)
+            .unwrap()
+            .join("managed");
+        let id = apply(
+            &db,
+            &["local:managed".into(), "local:observed".into()],
+            target,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            db.get_installed_skill("local:observed")
+                .unwrap()
+                .unwrap()
+                .apps
+                .workbuddy
+        );
+        fs::write(dest.join("SKILL.md"), "outside edit").unwrap();
+        let domain = SkillAssignmentDomain(&db);
+        db.change_skill_assignment_flag("local:managed", target, true, false)
+            .unwrap();
+        let receipt = undo(&id, false, &domain).unwrap();
+        assert_eq!(receipt.status, "conflict");
+        let database = crate::config::display_user_path(
+            &crate::config::get_app_config_dir().join("fyagent.db"),
+        );
+        let mut expected = vec![crate::config::display_user_path(&dest), database.clone()];
+        expected.sort();
+        assert_eq!(receipt.conflict_paths, expected);
+        assert!(receipt.snapshot.affected_paths.contains(&database));
+        assert_eq!(
+            fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "outside edit"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let saved = temp.path().join("saved-copy");
+            fs::rename(&dest, &saved).unwrap();
+            std::os::unix::fs::symlink(&managed, &dest).unwrap();
+            assert_eq!(undo(&id, true, &domain).unwrap().status, "conflict");
+            assert_eq!(fs::read_link(&dest).unwrap(), managed);
+            fs::remove_file(&dest).unwrap();
+            fs::rename(&saved, &dest).unwrap();
+        }
+        assert_eq!(undo(&id, true, &domain).unwrap().status, "undone");
+        assert!(!dest.exists());
+        assert!(observed.join("SKILL.md").is_file());
+        assert!(db.get_installed_skill("local:observed").unwrap().is_none());
+        assert!(
+            !db.get_installed_skill("local:managed")
+                .unwrap()
+                .unwrap()
+                .apps
+                .workbuddy
+        );
+        assert!(!SkillService::get_ssot_dir()
+            .unwrap()
+            .join("observed")
+            .exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::serial]
+    fn bulk_assignment_undo_removes_only_the_new_projection_link() {
+        let temp = tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let mut settings = crate::settings::get_settings();
+        settings.skill_sync_method = SyncMethod::Symlink;
+        crate::settings::replace_settings_in_memory_for_test(settings);
+        let db = Arc::new(Database::memory().unwrap());
+        let source = SkillService::get_ssot_dir().unwrap().join("linked");
+        write_skill(&source, "Linked");
+        db.save_skill(&poisoned_skill("local:linked", "linked"))
+            .unwrap();
+        let target = SkillTargetId::Claude;
+        let dest = SkillService::get_target_skills_dir(&target)
+            .unwrap()
+            .join("linked");
+        let id = super::bulk_assignment::apply(&db, &["local:linked".into()], target, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_link(&dest).unwrap(), source);
+        let domain = super::bulk_assignment::SkillAssignmentDomain(&db);
+        // A replacement link never grants ownership over another directory, even on force.
+        let outside = temp.path().join("separate");
+        write_skill(&outside, "Separate");
+        fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink(&outside, &dest).unwrap();
+        assert_eq!(
+            crate::services::change_snapshot::undo(&id, true, &domain)
+                .unwrap()
+                .status,
+            "conflict"
+        );
+        assert!(outside.join("SKILL.md").is_file());
+        fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink(&source, &dest).unwrap();
+
+        assert_eq!(
+            crate::services::change_snapshot::undo(&id, false, &domain)
+                .unwrap()
+                .status,
+            "undone"
+        );
+        assert!(!dest.exists());
+        assert!(source.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bulk_assignment_undo_failed_second_skill_preserves_both_preimages() {
+        let temp = tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let ids = vec!["local:a".to_string(), "local:b".to_string()];
+        for (name, id) in ["a", "b"].iter().zip(&ids) {
+            write_skill(&SkillService::get_ssot_dir().unwrap().join(name), name);
+            db.save_skill(&poisoned_skill(id, name)).unwrap();
+        }
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_second BEFORE UPDATE ON skills WHEN OLD.id='local:b'
+             BEGIN SELECT RAISE(ABORT,'test refused second write'); END;",
+            )
+            .unwrap();
+        let target = SkillTargetId::WorkBuddy;
+        assert!(super::bulk_assignment::apply(&db, &ids, target, true).is_err());
+        for (name, id) in ["a", "b"].iter().zip(&ids) {
+            assert!(!db.get_installed_skill(id).unwrap().unwrap().apps.workbuddy);
+            assert!(!SkillService::get_target_skills_dir(&target)
+                .unwrap()
+                .join(name)
+                .exists());
+        }
     }
 
     #[test]

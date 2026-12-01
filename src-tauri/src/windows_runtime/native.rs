@@ -284,6 +284,72 @@ fn shell_process_token() -> Result<OwnedHandle, WindowsStartupErrorCode> {
     Ok(OwnedHandle(shell_token))
 }
 
+/// On Windows the persistent history belongs to the interactive user. Treat its
+/// paths and file contents with that user's access rights throughout replay.
+pub(crate) fn with_snapshot_user<T>(
+    operation: impl FnOnce() -> Result<T, crate::error::AppError>,
+) -> Result<T, crate::error::AppError> {
+    use crate::error::AppError;
+    use windows::Win32::{
+        Foundation::ERROR_NO_TOKEN,
+        Security::{ImpersonateLoggedOnUser, RevertToSelf},
+        System::Threading::{GetCurrentThread, OpenThreadToken},
+    };
+
+    let unavailable = || AppError::Config("snapshot_user_unavailable".into());
+    let context = super::interactive_user_context().ok_or_else(unavailable)?;
+    let check = |token: HANDLE| -> Result<(), AppError> {
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        }
+        .map_err(|_| unavailable())?;
+        if returned < std::mem::size_of::<TOKEN_ELEVATION>() as u32
+            || elevation.TokenIsElevated != 0
+            || token_session_id(token).map_err(|_| unavailable())? != context.shell_session_id()
+            || token_user_sid(token).map_err(|_| unavailable())? != context.canonical_sid()
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    };
+
+    // A nested history operation can reuse the already verified identity.
+    // Never replace another component's existing impersonation context.
+    let mut current = HANDLE::default();
+    match unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut current) } {
+        Ok(()) => {
+            let current = OwnedHandle(current);
+            check(current.get())?;
+            return operation();
+        }
+        Err(error) if error.code() == ERROR_NO_TOKEN.to_hresult() => {}
+        Err(_) => return Err(unavailable()),
+    }
+
+    let token = shell_process_token().map_err(|_| unavailable())?;
+    check(token.get())?;
+    unsafe { ImpersonateLoggedOnUser(token.get()) }.map_err(|_| unavailable())?;
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            // Do not allow the runtime to recycle a thread with a leaked identity.
+            if unsafe { RevertToSelf() }.is_err() {
+                std::process::abort();
+            }
+        }
+    }
+    let _revert = Revert;
+    operation()
+}
+
 fn token_session_id(token: HANDLE) -> Result<u32, WindowsStartupErrorCode> {
     let mut session_id = 0_u32;
     let mut returned = 0_u32;

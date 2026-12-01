@@ -18,6 +18,16 @@ pub(super) fn toggle_target(
     enabled: bool,
 ) -> Result<()> {
     let _state_guard = skill_state_write_guard();
+    toggle_unlocked(db, id, app, enabled, true)
+}
+
+pub(super) fn toggle_unlocked(
+    db: &Arc<Database>,
+    id: &str,
+    app: &SkillTargetId,
+    enabled: bool,
+    cache_repos: bool,
+) -> Result<()> {
     // Reject before adoption can create SSOT/SQLite state.
     let directory = if let Some(skill) = db.get_installed_skill(id)? {
         skill.directory
@@ -34,8 +44,8 @@ pub(super) fn toggle_target(
         observed
     };
     SkillService::require_writable_skill_target(&directory, app)?;
-    let mut skill = SkillService::adopt_observed_if_needed(db, id)?;
-    skill.apps.set_enabled_for_target(app, enabled);
+    let skill = SkillService::adopt_observed(db, id, cache_repos)?;
+    let previous = skill.apps.is_enabled_for_target(app);
 
     if enabled {
         SkillService::sync_to_app_dir(&skill.directory, app)?;
@@ -43,7 +53,7 @@ pub(super) fn toggle_target(
         SkillService::remove_from_target(&skill.directory, app)?;
     }
 
-    db.update_skill_apps(id, &skill.apps)?;
+    db.change_skill_assignment_flag(id, *app, previous, enabled)?;
     log::info!("Skill {} 的 {:?} 状态已更新为 {}", skill.name, app, enabled);
     Ok(())
 }

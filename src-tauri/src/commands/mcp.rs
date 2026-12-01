@@ -4,7 +4,7 @@ use indexmap::IndexMap;
 use std::collections::HashMap;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use std::str::FromStr;
 
@@ -200,6 +200,24 @@ pub async fn toggle_mcp_app(
 ) -> Result<(), String> {
     let target = McpTargetId::from_str(&app).map_err(|e| e.to_string())?;
     McpService::toggle_target(&state, &server_id, target, enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn batch_toggle_mcp_app(
+    app_handle: AppHandle,
+    ids: Vec<String>,
+    target: String,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let target = McpTargetId::from_str(&target).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        crate::services::mcp::bulk_assignment::apply(&state, &ids, target, enabled)
+            .map(|snapshot_id| serde_json::json!({"snapshotId":snapshot_id}))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "无法完成 MCP 批量分配".to_owned())?
 }
 
 /// 从所有应用导入 MCP 服务器（复用已有的导入逻辑）

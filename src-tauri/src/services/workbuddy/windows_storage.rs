@@ -314,6 +314,28 @@ impl WindowsWorkBuddyStorage {
         Ok(())
     }
 
+    pub(super) fn restore_history_file(
+        &self,
+        name: &str,
+        bytes: Option<&[u8]>,
+        expected_hash: Option<&str>,
+    ) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let mut leaf = self.open_leaf(name, LeafAccess::Restore)?;
+        let current = leaf
+            .as_mut()
+            .map(|file| read_bounded(&mut file.file))
+            .transpose()?;
+        let hash = current
+            .as_ref()
+            .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        if hash.as_deref() != expected_hash {
+            return Err(integrity_error());
+        }
+        self.restore_held(name, leaf.as_ref(), bytes)
+    }
+
     fn restore_held(
         &self,
         name: &str,

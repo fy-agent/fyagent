@@ -19,6 +19,9 @@ mod native;
 mod registry;
 
 #[cfg(target_os = "windows")]
+pub(crate) use native::with_snapshot_user;
+
+#[cfg(target_os = "windows")]
 pub(crate) use registry::{
     create_or_open_shell_user_environment_update, is_rejected_symbolic_link_component,
     open_inventory_child_read, open_machine_inventory_parent, open_shell_user_environment_read,

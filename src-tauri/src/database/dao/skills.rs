@@ -6,7 +6,7 @@
 //! - Skills 使用统一的 id 主键，支持四应用启用标志
 //! - 实际文件存储在 ~/.fyagent/skills/，同步到各应用目录
 
-use crate::app_config::{InstalledSkill, SkillApps};
+use crate::app_config::{InstalledSkill, SkillApps, SkillTargetId};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::skill::SkillRepo;
@@ -221,6 +221,24 @@ impl Database {
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(affected > 0)
+    }
+
+    /// Assignment undo owns one target, even if another target changed meanwhile.
+    pub(crate) fn change_skill_assignment_flag(
+        &self,
+        id: &str,
+        target: SkillTargetId,
+        before: bool,
+        after: bool,
+    ) -> Result<(), AppError> {
+        // Only the closed native target enum selects a column.
+        let column = format!("enabled_{}", target.as_str().replace('-', "_"));
+        let sql = format!("UPDATE skills SET {column}=?1 WHERE id=?2 AND {column}=?3");
+        let conn = lock_conn!(self.conn);
+        if conn.execute(&sql, params![after, id, before])? != 1 {
+            return Err(AppError::Conflict(format!("Skill {id}")));
+        }
+        Ok(())
     }
 
     /// 更新 Skill 的内容哈希和更新时间

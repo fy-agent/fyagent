@@ -128,13 +128,51 @@ pub fn get_app_mode(
 #[tauri::command]
 pub async fn set_proxy_route(
     app_handle: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     app_type: String,
     provider_id: String,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
+    use tauri::Manager;
     let app = require_proxy_app(&app_type)?;
-    let result = crate::mode::controller::set_route(state.inner(), &app, &provider_id).await;
-    // 已经在路由 / 聚合模式时换的是正在用的那家，托盘跟着变
+    let worker = app_handle.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let state = worker.state::<AppState>();
+        if !crate::services::provider::snapshot::supported(&app) {
+            tauri::async_runtime::block_on(crate::mode::controller::set_route(
+                &state,
+                &app,
+                &provider_id,
+            ))?;
+            return Ok(serde_json::json!({"snapshotId":null}));
+        }
+        let _transaction =
+            crate::services::change_snapshot::transaction_lock().map_err(|e| e.to_string())?;
+        let _guard = crate::mode::controller::lock_settled_blocking(&state, &app)
+            .map_err(|e| e.to_string())?;
+        let _scope = crate::config::file_mutation_scope();
+        let snapshot = crate::services::provider::snapshot::Capture::start(
+            &state,
+            app.as_str(),
+            "model_switch",
+            false,
+            state
+                .db
+                .get_provider_by_id(&provider_id, app.as_str())
+                .map_err(|e| e.to_string())?
+                .as_ref()
+                .map(|p| p.name.as_str()),
+        )
+        .map_err(|e| e.to_string())?;
+        if let Err(error) = tauri::async_runtime::block_on(
+            crate::mode::controller::set_route_locked(&state, &app, &provider_id),
+        ) {
+            snapshot.abort(&state).map_err(|e| e.to_string())?;
+            return Err(error);
+        }
+        let snapshot_id = snapshot.finish(&state).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"snapshotId":snapshot_id}))
+    })
+    .await
+    .map_err(|_| "provider_route_worker_failed".to_owned())?;
     crate::tray::refresh_tray_menu(&app_handle);
     result
 }

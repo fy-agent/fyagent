@@ -918,6 +918,9 @@ impl ProviderCredentials {
             {
                 continue;
             }
+            if crate::services::change_snapshot::provider_credential_is_pinned(&record.id)? {
+                continue;
+            }
             db.set_provider_credential_status(&record.id, "revoked")?;
             match db.provider_secrets.delete(&record.handle) {
                 Ok(_) => db.set_provider_credential_status(&record.id, "deleted")?,

@@ -1559,6 +1559,8 @@ mod tests {
             "allow-qoderwork-hooks-write",
             "allow-external-agent-endpoint-probe",
             "allow-change-plan",
+            "allow-change-snapshots",
+            "allow-batch-assignment",
             "allow-agent-install-readiness",
             "allow-session-migration",
             "allow-model-management-loop",
@@ -1615,6 +1617,8 @@ mod tests {
         assert!(allowed.is_disjoint(&recovery_commands));
         allowed.extend(recovery_commands);
         for manifest in [
+            include_str!("../../permissions/change-snapshots.toml"),
+            include_str!("../../permissions/batch-assignment.toml"),
             include_str!("../../permissions/config-pack.toml"),
             include_str!("../../permissions/session-migration.toml"),
             include_str!("../../permissions/model-management-loop.toml"),
@@ -1703,7 +1707,7 @@ mod tests {
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 439, "review intentional handler changes");
+        assert_eq!(registered.len(), 443, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

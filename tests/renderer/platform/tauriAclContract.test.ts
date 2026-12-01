@@ -134,7 +134,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(200);
+    expect(renderer.commands.size).toBe(204);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -278,6 +278,12 @@ describe("Native ACL contract", () => {
         "get_updater_cache_info",
         "clear_updater_cache",
       ]),
+    );
+    expect(permissions.get("allow-change-snapshots")).toEqual(
+      new Set(["list_change_snapshots", "undo_change_snapshot"]),
+    );
+    expect(permissions.get("allow-batch-assignment")).toEqual(
+      new Set(["batch_toggle_skill_app", "batch_toggle_mcp_app"]),
     );
     expect(modelLoop?.size).toBe(16);
     expect(workspaceTransfer?.size).toBe(16);
