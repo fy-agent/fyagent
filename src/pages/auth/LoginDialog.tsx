@@ -307,10 +307,7 @@ function LoginDialogContent({
               tone={session.terminal ? "accent" : "neutral"}
             />
             {session.consumer ? (
-              <span>
-                保存用于 {managedAuthConsumerLabel(session.consumer)}{" "}
-                的账号；连接前仍需确认文件更改
-              </span>
+              <span>用于 {managedAuthConsumerLabel(session.consumer)}</span>
             ) : (
               <span>仅保存账号</span>
             )}
@@ -388,7 +385,7 @@ function LoginDialogContent({
                   {availableConsumers
                     .map(managedAuthConsumerLabel)
                     .join("、") || "仅保存账号"}
-                  。保存后仍需逐项预览并确认连接。
+                  。
                 </span>
               ) : null}
             </div>

@@ -59,7 +59,6 @@ import {
 } from "./useAgentLifecycleAction";
 import { AgentAuthStatusPanel } from "./AgentAuthStatusPanel";
 import { AgentInstallConfirmation } from "./AgentInstallConfirmation";
-import { AgentSourceLinks } from "./AgentSourceLinks";
 
 function isInstalledReadiness(
   data: AgentInstallReadiness | undefined,
@@ -141,7 +140,7 @@ function codexBusyCopy(projection: CodexDirectoryActionProjection): string {
     case "job_checking":
       return "正在检查来源";
     case "job_preflight":
-      return "正在执行安装前检查";
+      return "正在检查安装环境";
     case "job_installing":
       return "正在安装";
     case "job_verifying_installation":
@@ -149,6 +148,13 @@ function codexBusyCopy(projection: CodexDirectoryActionProjection): string {
     default:
       return "处理中…";
   }
+}
+
+function directoryCardDescription(entry: AgentCatalogEntry): string {
+  if (entry.id === "omp" && /models\.yml/i.test(entry.description)) {
+    return "轻量终端编码 Agent，支持多服务商模型配置与自定义默认模型。";
+  }
+  return entry.description;
 }
 
 function DirectoryCardShell({
@@ -203,11 +209,9 @@ function DirectoryCardShell({
             </span>
           ) : null}
         </div>
-        <p className="fy-agent-directory-description">{entry.description}</p>
-        <details>
-          <summary>官方资料与许可</summary>
-          <AgentSourceLinks catalogLinks={entry.officialLinks} />
-        </details>
+        <p className="fy-agent-directory-description">
+          {directoryCardDescription(entry)}
+        </p>
         {configurationObservationCopy(observation.readiness) ? (
           <p className="fy-agent-directory-card-feedback" data-tone="info">
             {configurationObservationCopy(observation.readiness)}

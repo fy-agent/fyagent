@@ -117,6 +117,7 @@ describe("Agent install space confirmation", () => {
         /QoderWork · 2\.0\.20-nightly\.1（预发版，不在推荐安装名单）/,
       ),
     ).toBeVisible();
+    fireEvent.click(screen.getByText("安装详情与来源"));
     expect(screen.getByText(/环境变量/)).toBeVisible();
   });
 

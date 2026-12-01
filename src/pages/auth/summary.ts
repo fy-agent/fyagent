@@ -62,7 +62,7 @@ export function summarizeConnections(
   if (total === 0) {
     label = "暂时没有可管理的连接";
   } else if (connected === total) {
-    label = `已连接 ${connected}/${total}`;
+    label = total === 1 ? "已连接" : `已连接 ${connected}/${total}`;
     tone = "accent";
   } else if (connected > 0) {
     label = `部分连接 ${connected}/${total}`;

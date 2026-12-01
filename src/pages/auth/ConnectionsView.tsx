@@ -184,7 +184,10 @@ export function ConnectionsView({
       )
     : [];
   return (
-    <CatalogMasterDetail className="fy-auth-master-detail">
+    <CatalogMasterDetail
+      className="fy-auth-master-detail"
+      defaultRailWidth={316}
+    >
       <CatalogRail
         ariaLabel="软件连接列表"
         title="软件连接"
@@ -207,7 +210,9 @@ export function ConnectionsView({
                     {managedAuthConsumerLabel(consumer).slice(0, 1)}
                   </span>
                 }
-                summary={status.summary}
+                summary={
+                  status.summary !== status.label ? status.summary : undefined
+                }
                 trailing={<StatusBadge {...status} />}
                 onSelect={() => onSelectConsumer(consumer)}
                 testId={`managed-auth-consumer-${consumer}`}
@@ -233,7 +238,9 @@ export function ConnectionsView({
               <div>
                 <h2>{managedAuthConsumerLabel(selectedConsumer)}</h2>
               </div>
-              <StatusBadge {...summarizeConnections(selectedConnections)} />
+              {selectedConnections.length !== 1 ? (
+                <StatusBadge {...summarizeConnections(selectedConnections)} />
+              ) : null}
             </header>
             {selectedConnections.length === 0 ? (
               <EmptyState

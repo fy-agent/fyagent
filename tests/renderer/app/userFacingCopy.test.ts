@@ -117,6 +117,11 @@ describe("FyAgent user-facing copy contract", () => {
       "系统读回核验",
       "尚未在目标工具内验证",
       "不含账号信息的 HTTP(S) 地址",
+      "不是 Codex 原生官方登录",
+      "顶层 model_provider",
+      "[model_providers.*]",
+      "登录不会自动连接",
+      "保存后仍需逐项预览并确认连接",
     ];
     const pagesRoot = path.join(rendererRoot, "pages");
     const files = listSourceFiles(pagesRoot);

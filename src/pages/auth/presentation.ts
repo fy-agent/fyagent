@@ -347,7 +347,7 @@ export function loginStagePresentation(stage: ManagedAuthLoginStage): {
     case "completed":
       return {
         title: "账号已保存",
-        description: "请在软件连接中检查文件更改并确认连接。",
+        description: "账号已保存，可在软件连接中使用。",
       };
     case "partial":
       return {
@@ -384,7 +384,7 @@ export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
   if (connection.reasonCodes.includes("native_projection_unavailable")) {
     return {
       title: "账号已登录，尚未连接",
-      next: `${name} 不能由这里改写本地登录。请使用该软件自己的官方登录。账号已保存不等于已经连接。`,
+      next: `请在 ${name} 应用内完成官方登录；当前账号仅保存在 FyAgent 中。`,
     };
   }
   if (
@@ -394,69 +394,69 @@ export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
     if (connection.consumer === "codex" && nativeOfficial) {
       return {
         title: "配置已写入，等待重启",
-        next: "下一步：完全退出并重新打开 Codex。重启后应使用此官方账号，而不是原来的 API 配置。重启完成前尚未生效。",
+        next: "请完全退出并重新打开 Codex，重启后将使用此官方账号生效。",
       };
     }
     if (connection.consumer === "codex" && forwarded) {
       return {
         title: "配置已写入，等待重启",
-        next: "这是第三方 API 或账号订阅转发，不是 Codex 原生官方登录。重启后客户端可能仍显示 API 或 custom。下一步：完全退出并重新打开 Codex。",
+        next: `当前使用第三方转发（${source}），请完全退出并重新打开 Codex 使配置生效。`,
       };
     }
     return {
       title: "配置已写入，等待重启",
-      next: `下一步：完全退出并重新打开 ${name}。重启完成前尚未生效。`,
+      next: `请完全退出并重新打开 ${name} 使配置生效。`,
     };
   }
   if (connection.authStatus === "connected") {
     if (connection.consumer === "codex" && nativeOfficial) {
       return {
         title: "已生效",
-        next: "Codex 原生官方认证已对上此账号。若客户端仍显示旧的 API 或 custom，请再完全退出后重新打开 Codex。",
+        next: "Codex 已使用此官方账号；如界面未刷新，请重新打开 Codex。",
       };
     }
     if (connection.consumer === "codex" && forwarded) {
       return {
-        title: "账号已登录，当前不是原生官方账号",
+        title: `当前使用第三方模型（${source}）`,
         next: connection.officialSessionPreserved
-          ? `官方登录已保留，但 Codex 当前请求来源是「${source}」。客户端可能仍显示 API 或 custom。这和原生官方登录不同。下一步：使用「切回官方」，然后重新打开 Codex。`
-          : `Codex 当前走的是 API 或转发配置（${source}）。客户端可能仍显示 API 或 custom。要改用官方账号，请用此账号连接 Codex 并重新打开。`,
+          ? "官方登录已保留，点击下方「切回官方」即可改用官方账号。"
+          : "点击下方连接或切换即可改用官方账号。",
       };
     }
     if (connection.consumer === "fyagent_proxy") {
       return {
         title: "本机转发已接通",
-        next: "账号订阅通过 FyAgent 转发。使用这份订阅的客户端可能仍显示 API 或 custom，这不是 Codex 原生官方登录。",
+        next: "订阅账号正通过 FyAgent 本机代理转发，请保持 FyAgent 运行。",
       };
     }
     return {
       title: "已生效",
-      next: `${name} 已使用此账号。若刚刚写过配置，请确认软件已经重新打开。`,
+      next: `${name} 已连接此账号。`,
     };
   }
   if (connection.authStatus === "disconnected") {
     return {
       title: connection.accountId ? "账号已登录，尚未连接" : "尚未连接",
       next: connection.accountId
-        ? `下一步：用此账号连接 ${name}，并在预览后确认。登录不会自动连接。`
-        : `下一步：先登录官方账号，再连接 ${name}。登录不会自动连接。`,
+        ? `点击「连接账号」即可绑定到 ${name}。`
+        : `请先登录官方账号，再连接到 ${name}。`,
     };
   }
   if (connection.authStatus === "requires_reauth") {
     return {
       title: "需要重新登录",
-      next: "下一步：重新登录此账号，然后再连接软件。",
+      next: "请重新登录此账号后刷新连接。",
     };
   }
   if (connection.authStatus === "checking") {
     return {
       title: "正在读取连接",
-      next: "请等待读取完成，先不要重复连接。",
+      next: "正在读取连接状态…",
     };
   }
   return {
     title: "状态不可用",
-    next: "下一步：刷新状态。现在还不能判断配置是否已经生效。",
+    next: "点击「刷新状态」重新核验连接。",
   };
 }
 
