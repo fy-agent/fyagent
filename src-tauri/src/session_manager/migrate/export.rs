@@ -84,6 +84,9 @@ pub fn export_package(
 }
 
 #[cfg(test)]
+mod codex_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
