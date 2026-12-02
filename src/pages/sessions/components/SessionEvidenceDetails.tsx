@@ -3,7 +3,10 @@ import type {
   RestoreAttempt,
   SessionMeta,
 } from "../../../shared/features/session-migration";
-import { RESTORE_STAGE_LABELS } from "../../../shared/features/session-migration";
+import {
+  getSessionExtractionCompatibility,
+  RESTORE_STAGE_LABELS,
+} from "../../../shared/features/session-migration";
 
 export function SessionEvidenceDetails({
   session,
@@ -16,6 +19,7 @@ export function SessionEvidenceDetails({
   attempt?: RestoreAttempt | null;
   embedded?: boolean;
 }) {
+  const compatibility = getSessionExtractionCompatibility(preview);
   const body = (
     <div className="fy-summary-details">
       {session && <div>源会话 ID：{session.sessionId}</div>}
@@ -25,6 +29,12 @@ export function SessionEvidenceDetails({
           <div>快照 ID：{preview.snapshotId}</div>
           <div>内容 digest：{preview.contentDigest}</div>
           <div>提取规则：{preview.extraction.ruleId}</div>
+          {preview.origin.cliVersion && (
+            <div>来源 CLI 版本：{preview.origin.cliVersion}</div>
+          )}
+          {compatibility.mode === "tolerant" && compatibility.badgeText && (
+            <div>兼容提取标记：{compatibility.badgeText}</div>
+          )}
         </>
       )}
       {attempt && (

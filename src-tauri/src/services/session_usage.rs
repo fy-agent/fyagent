@@ -129,18 +129,22 @@ fn record_source_sync(
         Ok(r) if !r.errors.is_empty() => "scan_failed",
         Ok(r) if r.files_scanned == 0 => "no_source",
         Ok(r) if r.deferred_files > 0 => "deferred",
-        Ok(r) if r.imported > 0 => "complete",
+        Ok(r) if r.imported > 0 || r.suspected_duplicates > 0 => "complete",
         Ok(_) => {
             // A file can contain valid conversation text without a single usage
-            // object. Only a previously established native meter proves idle use.
+            // object. A previously established meter or existing proxy/session
+            // usage rows (which cause session sync to skip duplicates) proves
+            // the source is metered rather than unmetered.
             let known: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM usage_source_sync WHERE app_type=?1 AND last_success_at_ms IS NOT NULL)
-                 OR EXISTS(SELECT 1 FROM proxy_request_logs WHERE app_type=?1 AND data_source IN
-                    ('session_log', 'codex_session', 'gemini_session', 'opencode_session', 'grok_session')
+                 OR EXISTS(SELECT 1 FROM proxy_request_logs
+                    WHERE (CASE WHEN app_type = 'claude-desktop' THEN 'claude' ELSE app_type END) = ?1
+                    AND COALESCE(data_source, 'proxy') IN
+                        ('proxy', 'session_log', 'codex_session', 'gemini_session', 'opencode_session', 'grok_session')
                     AND (input_reported OR output_reported OR input_tokens>0 OR output_tokens>0
                          OR cache_read_tokens>0 OR cache_creation_tokens>0))
-                 OR EXISTS(SELECT 1 FROM usage_daily_rollups WHERE app_type=?1 AND provider_id IN
-                    ('_session', '_codex_session', '_gemini_session', '_opencode_session', '_grok_session')
+                 OR EXISTS(SELECT 1 FROM usage_daily_rollups
+                    WHERE (CASE WHEN app_type = 'claude-desktop' THEN 'claude' ELSE app_type END) = ?1
                     AND (input_reported OR output_reported OR input_tokens>0 OR output_tokens>0
                          OR cache_read_tokens>0 OR cache_creation_tokens>0))",
                 [app_type], |r| r.get(0),
@@ -432,7 +436,7 @@ pub fn sync_claude_session_logs(db: &Database) -> Result<SessionSyncResult, AppE
     };
 
     // 收集所有 .jsonl 文件
-    let jsonl_files = collect_jsonl_files(&projects_dir);
+    let jsonl_files = collect_jsonl_files(&projects_dir, &mut result.errors);
     let cursors = load_sync_cursors(db)?;
 
     for file_path in &jsonl_files {
@@ -483,6 +487,30 @@ pub fn sync_claude_session_logs(db: &Database) -> Result<SessionSyncResult, AppE
     Ok(result)
 }
 
+fn read_dir_entries(dir: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            let msg = format!("{}: 读取目录失败: {err}", dir.display());
+            log::warn!("[SESSION-SYNC] {msg}");
+            errors.push(msg);
+            return Vec::new();
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(err) => {
+                let msg = format!("{}: 读取目录项失败: {err}", dir.display());
+                log::warn!("[SESSION-SYNC] {msg}");
+                errors.push(msg);
+            }
+        }
+    }
+    paths
+}
+
 /// 收集目录下所有 .jsonl 文件（含子 agent 文件）
 ///
 /// 扫描固定深度，不使用递归，避免死循环：
@@ -494,43 +522,31 @@ pub fn sync_claude_session_logs(db: &Database) -> Result<SessionSyncResult, AppE
 /// agent 多嵌套一层 `workflows/wf_<ID>/`。漏掉这一层会让 Workflow 的 token
 /// 用量完全不计入统计；`journal.jsonl` 不含 `type=="assistant"` 行，解析时
 /// 会被 `sync_single_file` 天然跳过，因此这里无需按文件名过滤。
-fn collect_jsonl_files(projects_dir: &Path) -> Vec<PathBuf> {
+fn collect_jsonl_files(projects_dir: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
     let mut files = Vec::new();
 
-    let entries = match fs::read_dir(projects_dir) {
-        Ok(e) => e,
-        Err(_) => return files,
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in read_dir_entries(projects_dir, errors) {
         if !path.is_dir() {
             continue;
         }
         // 每个项目目录下的 .jsonl 文件
-        if let Ok(sub_entries) = fs::read_dir(&path) {
-            for sub_entry in sub_entries.flatten() {
-                let sub_path = sub_entry.path();
-                if sub_path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                    // 主会话 JSONL 文件
-                    files.push(sub_path);
-                } else if sub_path.is_dir() {
-                    // 扫描子 agent 目录: 项目/SESSION_ID/subagents/*.jsonl
-                    let subagents_dir = sub_path.join("subagents");
-                    if subagents_dir.is_dir() {
-                        push_jsonl_children(&subagents_dir, &mut files);
+        for sub_path in read_dir_entries(&path, errors) {
+            if sub_path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                // 主会话 JSONL 文件
+                files.push(sub_path);
+            } else if sub_path.is_dir() {
+                // 扫描子 agent 目录: 项目/SESSION_ID/subagents/*.jsonl
+                let subagents_dir = sub_path.join("subagents");
+                if subagents_dir.is_dir() {
+                    push_jsonl_children(&subagents_dir, &mut files, errors);
 
-                        // 额外下探 Workflow 子 agent:
-                        // 项目/SESSION_ID/subagents/workflows/wf_<ID>/*.jsonl
-                        let workflows_dir = subagents_dir.join("workflows");
-                        if workflows_dir.is_dir() {
-                            if let Ok(wf_entries) = fs::read_dir(&workflows_dir) {
-                                for wf_entry in wf_entries.flatten() {
-                                    let wf_path = wf_entry.path();
-                                    if wf_path.is_dir() {
-                                        push_jsonl_children(&wf_path, &mut files);
-                                    }
-                                }
+                    // 额外下探 Workflow 子 agent:
+                    // 项目/SESSION_ID/subagents/workflows/wf_<ID>/*.jsonl
+                    let workflows_dir = subagents_dir.join("workflows");
+                    if workflows_dir.is_dir() {
+                        for wf_path in read_dir_entries(&workflows_dir, errors) {
+                            if wf_path.is_dir() {
+                                push_jsonl_children(&wf_path, &mut files, errors);
                             }
                         }
                     }
@@ -543,13 +559,10 @@ fn collect_jsonl_files(projects_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// 将 `dir` 下直接子层的所有 `.jsonl` 文件追加到 `files`（不递归）。
-fn push_jsonl_children(dir: &Path, files: &mut Vec<PathBuf>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                files.push(path);
-            }
+fn push_jsonl_children(dir: &Path, files: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
+    for path in read_dir_entries(dir, errors) {
+        if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            files.push(path);
         }
     }
 }
@@ -847,25 +860,14 @@ fn sync_single_file(
             session_id: current_session_id.clone(),
         };
 
-        // 按 message.id 去重：优先保留有 stop_reason 的条目，否则保留最新的
-        let should_replace = match messages.get(&msg_id) {
-            None => true,
-            Some(existing) => {
-                // 新条目有 stop_reason 而旧条目没有 → 替换
-                if parsed.stop_reason.is_some() && existing.stop_reason.is_none() {
-                    true
-                }
-                // 两个都有或都没有 stop_reason → 取 output_tokens 更大的
-                else if parsed.stop_reason.is_some() == existing.stop_reason.is_some() {
-                    parsed.output_tokens > existing.output_tokens
-                } else {
-                    false
-                }
+        // 按 message.id 逐字段合并：保留完整元数据（优先有 stop_reason）并对各 token 维度取已知最大值
+        match messages.get_mut(&msg_id) {
+            None => {
+                messages.insert(msg_id, parsed);
             }
-        };
-
-        if should_replace {
-            messages.insert(msg_id, parsed);
+            Some(existing) => {
+                *existing = merge_assistant_usage(existing, &parsed);
+            }
         }
     }
 
@@ -1065,11 +1067,108 @@ enum SessionRowOutcome {
     Skipped,
 }
 
-/// 已经在库里的那一行里，判断要不要补全用得到的三样。
+/// 已经在库里的那一行里，判断要不要补全与合并用得到的字段。
 struct StoredSessionRow {
     data_source: String,
+    input_tokens: i64,
     output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_creation_tokens: i64,
     latency_ms: i64,
+    input_reported: bool,
+    output_reported: bool,
+    cache_read_reported: bool,
+    cache_creation_reported: bool,
+}
+
+fn merge_token_field(
+    base_tokens: u32,
+    base_reported: bool,
+    incoming_tokens: u32,
+    incoming_reported: bool,
+) -> (u32, bool) {
+    let reported = base_reported || incoming_reported;
+    let tokens = if incoming_reported && (!base_reported || incoming_tokens >= base_tokens) {
+        incoming_tokens
+    } else {
+        base_tokens
+    };
+    (tokens, reported)
+}
+
+fn merge_assistant_usage(
+    existing: &ParsedAssistantUsage,
+    incoming: &ParsedAssistantUsage,
+) -> ParsedAssistantUsage {
+    let prefer_incoming_meta = (incoming.stop_reason.is_some() && existing.stop_reason.is_none())
+        || (incoming.stop_reason.is_some() == existing.stop_reason.is_some()
+            && incoming.output_tokens >= existing.output_tokens);
+    let (input_tokens, input_reported) = merge_token_field(
+        existing.input_tokens,
+        existing.input_reported,
+        incoming.input_tokens,
+        incoming.input_reported,
+    );
+    let (output_tokens, output_reported) = merge_token_field(
+        existing.output_tokens,
+        existing.output_reported,
+        incoming.output_tokens,
+        incoming.output_reported,
+    );
+    let (cache_read_tokens, cache_read_reported) = merge_token_field(
+        existing.cache_read_tokens,
+        existing.cache_read_reported,
+        incoming.cache_read_tokens,
+        incoming.cache_read_reported,
+    );
+    let (cache_creation_tokens, cache_creation_reported) = merge_token_field(
+        existing.cache_creation_tokens,
+        existing.cache_creation_reported,
+        incoming.cache_creation_tokens,
+        incoming.cache_creation_reported,
+    );
+    ParsedAssistantUsage {
+        message_id: existing.message_id.clone(),
+        model: if prefer_incoming_meta && incoming.model != "unknown" {
+            incoming.model.clone()
+        } else {
+            existing.model.clone()
+        },
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        input_reported,
+        output_reported,
+        cache_read_reported,
+        cache_creation_reported,
+        stop_reason: if prefer_incoming_meta {
+            incoming
+                .stop_reason
+                .clone()
+                .or_else(|| existing.stop_reason.clone())
+        } else {
+            existing
+                .stop_reason
+                .clone()
+                .or_else(|| incoming.stop_reason.clone())
+        },
+        timestamp: if prefer_incoming_meta {
+            incoming
+                .timestamp
+                .clone()
+                .or_else(|| existing.timestamp.clone())
+        } else {
+            existing
+                .timestamp
+                .clone()
+                .or_else(|| incoming.timestamp.clone())
+        },
+        session_id: incoming
+            .session_id
+            .clone()
+            .or_else(|| existing.session_id.clone()),
+    }
 }
 
 fn find_stored_session_row(
@@ -1077,15 +1176,24 @@ fn find_stored_session_row(
     request_id: &str,
 ) -> Result<Option<StoredSessionRow>, AppError> {
     conn.prepare_cached(
-        "SELECT COALESCE(data_source, 'proxy'), output_tokens, latency_ms
+        "SELECT COALESCE(data_source, 'proxy'), input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens, latency_ms,
+                input_reported, output_reported, cache_read_reported, cache_creation_reported
          FROM proxy_request_logs WHERE request_id = ?1",
     )
     .and_then(|mut stmt| {
         stmt.query_row([request_id], |row| {
             Ok(StoredSessionRow {
                 data_source: row.get(0)?,
-                output_tokens: row.get(1)?,
-                latency_ms: row.get(2)?,
+                input_tokens: row.get(1)?,
+                output_tokens: row.get(2)?,
+                cache_read_tokens: row.get(3)?,
+                cache_creation_tokens: row.get(4)?,
+                latency_ms: row.get(5)?,
+                input_reported: row.get(6)?,
+                output_reported: row.get(7)?,
+                cache_read_reported: row.get(8)?,
+                cache_creation_reported: row.get(9)?,
             })
         })
         .optional()
@@ -1142,13 +1250,49 @@ fn refresh_session_log_entry_on_conn(
     if stored.data_source != "session_log" {
         return Ok(SessionRowOutcome::Skipped);
     }
-    let output_grew = i64::from(msg.output_tokens) > stored.output_tokens;
+    let stored_input = u32::try_from(stored.input_tokens.max(0)).unwrap_or(u32::MAX);
+    let stored_output = u32::try_from(stored.output_tokens.max(0)).unwrap_or(u32::MAX);
+    let stored_cache_read = u32::try_from(stored.cache_read_tokens.max(0)).unwrap_or(u32::MAX);
+    let stored_cache_creation =
+        u32::try_from(stored.cache_creation_tokens.max(0)).unwrap_or(u32::MAX);
+    let (input_tokens, input_reported) = merge_token_field(
+        stored_input,
+        stored.input_reported,
+        msg.input_tokens,
+        msg.input_reported,
+    );
+    let (output_tokens, output_reported) = merge_token_field(
+        stored_output,
+        stored.output_reported,
+        msg.output_tokens,
+        msg.output_reported,
+    );
+    let (cache_read_tokens, cache_read_reported) = merge_token_field(
+        stored_cache_read,
+        stored.cache_read_reported,
+        msg.cache_read_tokens,
+        msg.cache_read_reported,
+    );
+    let (cache_creation_tokens, cache_creation_reported) = merge_token_field(
+        stored_cache_creation,
+        stored.cache_creation_reported,
+        msg.cache_creation_tokens,
+        msg.cache_creation_reported,
+    );
+    let usage_improved = i64::from(input_tokens) > stored.input_tokens
+        || i64::from(output_tokens) > stored.output_tokens
+        || i64::from(cache_read_tokens) > stored.cache_read_tokens
+        || i64::from(cache_creation_tokens) > stored.cache_creation_tokens
+        || (input_reported && !stored.input_reported)
+        || (output_reported && !stored.output_reported)
+        || (cache_read_reported && !stored.cache_read_reported)
+        || (cache_creation_reported && !stored.cache_creation_reported);
     let latency_ms = latency_ms.map_or(stored.latency_ms, |ms| ms.max(stored.latency_ms));
-    if !output_grew && latency_ms == stored.latency_ms {
+    if !usage_improved && latency_ms == stored.latency_ms {
         return Ok(SessionRowOutcome::Skipped);
     }
 
-    if !output_grew {
+    if !usage_improved {
         conn.execute(
             "UPDATE proxy_request_logs SET latency_ms = ?1 WHERE request_id = ?2",
             rusqlite::params![latency_ms, request_id],
@@ -1157,9 +1301,16 @@ fn refresh_session_log_entry_on_conn(
         return Ok(SessionRowOutcome::Updated);
     }
 
+    let merged_dedup_key = DedupKey {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        ..*dedup_key
+    };
     // 入库时用量还是中间值，对不上路由服务记的那一行；补全后对上了，说明这次
     // 请求路由服务已经记过，先前入库的这一行是重复的
-    if has_matching_proxy_usage_log(conn, dedup_key)? {
+    if has_matching_proxy_usage_log(conn, &merged_dedup_key)? {
         conn.execute(
             "DELETE FROM proxy_request_logs WHERE request_id = ?1",
             [request_id],
@@ -1168,10 +1319,25 @@ fn refresh_session_log_entry_on_conn(
         return Ok(SessionRowOutcome::Updated);
     }
 
+    let merged = ParsedAssistantUsage {
+        message_id: msg.message_id.clone(),
+        model: msg.model.clone(),
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        input_reported,
+        output_reported,
+        cache_read_reported,
+        cache_creation_reported,
+        stop_reason: msg.stop_reason.clone(),
+        timestamp: msg.timestamp.clone(),
+        session_id: msg.session_id.clone(),
+    };
     let (
         [input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost],
         cost_complete,
-    ) = session_costs(conn, msg);
+    ) = session_costs(conn, &merged);
     conn.execute(
         "UPDATE proxy_request_logs SET
             input_tokens = ?1, output_tokens = ?2, cache_read_tokens = ?3,
@@ -1180,10 +1346,10 @@ fn refresh_session_log_entry_on_conn(
             latency_ms = ?10, cache_read_reported = ?12, cache_creation_reported = ?13, input_reported = ?14, output_reported = ?15, cost_complete = ?16
          WHERE request_id = ?11",
         rusqlite::params![
-            msg.input_tokens,
-            msg.output_tokens,
-            msg.cache_read_tokens,
-            msg.cache_creation_tokens,
+            merged.input_tokens,
+            merged.output_tokens,
+            merged.cache_read_tokens,
+            merged.cache_creation_tokens,
             input_cost,
             output_cost,
             cache_read_cost,
@@ -1191,8 +1357,11 @@ fn refresh_session_log_entry_on_conn(
             total_cost,
             latency_ms,
             request_id,
-            msg.cache_read_reported,
-            msg.cache_creation_reported, msg.input_reported, msg.output_reported, cost_complete,
+            merged.cache_read_reported,
+            merged.cache_creation_reported,
+            merged.input_reported,
+            merged.output_reported,
+            cost_complete,
         ],
     )
     .map_err(|e| AppError::Database(format!("补全会话日志失败: {e}")))?;
@@ -1531,7 +1700,9 @@ mod tests {
         fs::write(project.join("main.jsonl"), "{}").unwrap();
         fs::write(subagents_dir.join("agent-abc.jsonl"), "{}").unwrap();
 
-        let files = collect_jsonl_files(&tmp);
+        let mut errors = Vec::new();
+        let files = collect_jsonl_files(&tmp, &mut errors);
+        assert!(errors.is_empty());
         assert_eq!(files.len(), 2);
         let paths: Vec<String> = files
             .iter()
@@ -1560,7 +1731,9 @@ mod tests {
         // journal.jsonl 也会被收集，但解析时因无 assistant 行而产出 0 条
         fs::write(wf_dir.join("journal.jsonl"), "{}").unwrap();
 
-        let files = collect_jsonl_files(&tmp);
+        let mut errors = Vec::new();
+        let files = collect_jsonl_files(&tmp, &mut errors);
+        assert!(errors.is_empty());
         let paths: Vec<String> = files
             .iter()
             .map(|p| p.to_string_lossy().to_string())
@@ -2391,6 +2564,151 @@ mod tests {
         })?;
         assert_eq!(count, 1);
         drop(conn);
+
+        fs::remove_dir_all(&tmp).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn test_collect_jsonl_files_propagates_read_dir_errors() {
+        let tmp = std::env::temp_dir().join(format!("fyagent-err-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let not_a_dir = tmp.join("regular-file");
+        fs::write(&not_a_dir, "x").unwrap();
+
+        let mut errors = Vec::new();
+        let files = collect_jsonl_files(&not_a_dir, &mut errors);
+        assert!(files.is_empty());
+        assert!(!errors.is_empty());
+
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn test_source_sync_stays_complete_when_proxy_rows_or_suspected_duplicates_exist(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source,
+                    input_reported, output_reported
+                 ) VALUES ('p-1', 'p', 'claude-desktop', 'claude-sonnet-4-6', 100, 20, '0.1', 10, 200, 1000, 'proxy', 1, 1)",
+                [],
+            )?;
+        }
+
+        let mut aggregate = SessionSyncResult::default();
+        merge_sync_step(
+            &db,
+            &mut aggregate,
+            "claude",
+            Ok(SessionSyncResult {
+                files_scanned: 1,
+                skipped: 1,
+                ..Default::default()
+            }),
+        );
+        let claude_status: String = lock_conn!(db.conn).query_row(
+            "SELECT scan_status FROM usage_source_sync WHERE app_type = 'claude'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(claude_status, "complete");
+
+        merge_sync_step(
+            &db,
+            &mut aggregate,
+            "codex",
+            Ok(SessionSyncResult {
+                files_scanned: 1,
+                suspected_duplicates: 1,
+                ..Default::default()
+            }),
+        );
+        let codex_status: String = lock_conn!(db.conn).query_row(
+            "SELECT scan_status FROM usage_source_sync WHERE app_type = 'codex'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(codex_status, "complete");
+        Ok(())
+    }
+
+    #[test]
+    fn test_refresh_updates_unreported_output_to_explicit_zero() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let (tmp, file) = temp_session_file();
+        let initial = r#"{"type":"assistant","uuid":"u1","message":{"id":"msg_zero","model":"claude-opus-4-8","usage":{"input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"stop_reason":null},"timestamp":"2026-06-07T13:00:02.000Z","sessionId":"sess-zero"}"#;
+        let final_zero = r#"{"type":"assistant","uuid":"u2","parentUuid":"u1","message":{"id":"msg_zero","model":"claude-opus-4-8","usage":{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"stop_reason":"end_turn"},"timestamp":"2026-06-07T13:00:02.000Z","sessionId":"sess-zero"}"#;
+
+        append_lines(&file, &[initial.to_string()]);
+        assert_eq!(sync_with_cursor(&db, &file)?.imported, 1);
+        let before: (i64, bool) = lock_conn!(db.conn).query_row(
+            "SELECT output_tokens, output_reported FROM proxy_request_logs WHERE request_id = 'session:msg_zero'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(before, (0, false));
+
+        append_lines(&file, &[final_zero.to_string()]);
+        assert_eq!(sync_with_cursor(&db, &file)?.imported, 1);
+        let after: (i64, bool) = lock_conn!(db.conn).query_row(
+            "SELECT output_tokens, output_reported FROM proxy_request_logs WHERE request_id = 'session:msg_zero'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(after, (0, true));
+
+        fs::remove_dir_all(&tmp).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn test_partial_claude_chunks_merge_fields_in_batch_and_across_scans() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let (tmp, file) = temp_session_file();
+        // Same-batch partial chunks: chunk 1 has input=100, output=1; chunk 2 omits input, adds cache_read=40.
+        let batch_a = r#"{"type":"assistant","uuid":"b1","message":{"id":"msg_batch","model":"claude-opus-4-8","usage":{"input_tokens":100,"output_tokens":1},"stop_reason":null},"timestamp":"2026-06-07T14:00:01.000Z","sessionId":"sess-merge"}"#;
+        let batch_b = r#"{"type":"assistant","uuid":"b2","parentUuid":"b1","message":{"id":"msg_batch","model":"claude-opus-4-8","usage":{"output_tokens":1,"cache_read_input_tokens":40},"stop_reason":null},"timestamp":"2026-06-07T14:00:02.000Z","sessionId":"sess-merge"}"#;
+        append_lines(&file, &[batch_a.to_string(), batch_b.to_string()]);
+        assert_eq!(sync_with_cursor(&db, &file)?.imported, 1);
+
+        let after_batch: (i64, i64, i64, bool, bool) = lock_conn!(db.conn).query_row(
+            "SELECT input_tokens, output_tokens, cache_read_tokens, input_reported, cache_read_reported
+             FROM proxy_request_logs WHERE request_id = 'session:msg_batch'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        assert_eq!(after_batch, (100, 1, 40, true, true));
+
+        // Cross-scan partial chunk omits input & cache_read while adding cache_creation=20 and higher output=15.
+        let scan_c = r#"{"type":"assistant","uuid":"b3","parentUuid":"b2","message":{"id":"msg_batch","model":"claude-opus-4-8","usage":{"output_tokens":15,"cache_creation_input_tokens":20},"stop_reason":"end_turn"},"timestamp":"2026-06-07T14:00:03.000Z","sessionId":"sess-merge"}"#;
+        append_lines(&file, &[scan_c.to_string()]);
+        assert_eq!(sync_with_cursor(&db, &file)?.imported, 1);
+
+        let after_scan: (i64, i64, i64, i64, bool, bool, bool, bool) =
+            lock_conn!(db.conn).query_row(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_reported, output_reported, cache_read_reported, cache_creation_reported
+                 FROM proxy_request_logs WHERE request_id = 'session:msg_batch'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )?;
+        assert_eq!(after_scan, (100, 15, 40, 20, true, true, true, true));
 
         fs::remove_dir_all(&tmp).ok();
         Ok(())

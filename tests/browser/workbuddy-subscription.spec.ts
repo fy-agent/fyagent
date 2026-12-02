@@ -37,13 +37,14 @@ const unrelatedWrites = [
   "create_codex_provider_switch_plan",
   "create_codex_provider_upsert_plan",
   "switch_provider",
+  "switch_provider_with_result",
 ];
 async function preview(page: Page, source: (typeof sources)[number]) {
   await openRendererPage(page, "/models?target=workbuddy");
   await page.getByRole("button", { name: "账号订阅", exact: true }).click();
   const section = page.getByRole("region", { name: "账号订阅设置" });
   await expect(
-    section.getByRole("button", { name: "预览 WorkBuddy 订阅设置" }),
+    section.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
   ).toBeDisabled();
   await section.getByRole("radio", { name: source.label, exact: true }).check();
   if (source.provider === "xAI") {
@@ -54,7 +55,7 @@ async function preview(page: Page, source: (typeof sources)[number]) {
     await section.getByLabel("订阅模型 ID").fill(source.modelId);
   }
   await section
-    .getByRole("button", { name: "预览 WorkBuddy 订阅设置" })
+    .getByRole("button", { name: "保存 WorkBuddy 订阅设置" })
     .click();
   await expect(section.getByRole("button", { name: "应用更改" })).toBeEnabled();
   await expect(
@@ -166,7 +167,7 @@ for (const source of sources) {
       ).toHaveCount(0);
       await section.getByRole("button", { name: "关闭", exact: true }).click();
       await expect(
-        section.getByRole("button", { name: "预览 WorkBuddy 订阅设置" }),
+        section.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
       ).toBeDisabled();
       expect(
         (await featureFixtureCalls(page)).filter(

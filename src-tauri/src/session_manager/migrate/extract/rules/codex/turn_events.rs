@@ -4,9 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{
-    all_blocks_are_output_text, classify_record, extract_text_strict, Classification, RawRecord,
-};
+use super::{all_blocks_are_output_text, extract_text_strict, user_mirror_key, RawRecord};
 use crate::session_manager::migrate::model::{MigrationError, MigrationResult};
 
 fn invalid(index: usize, reason: &str) -> MigrationError {
@@ -18,6 +16,26 @@ fn invalid(index: usize, reason: &str) -> MigrationError {
 
 fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|value| !value.is_empty())
+}
+
+fn response_turn_id(record_value: &Value) -> Option<&str> {
+    let passthrough =
+        nonempty(&record_value["payload"]["internal_chat_message_metadata_passthrough"]["turn_id"]);
+    let retained = nonempty(&record_value["metadata"]["retained_source"]["id"]["turn_id"]);
+    match (passthrough, retained) {
+        (Some(p), Some(r)) if p != r => None,
+        (Some(p), _) => Some(p),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+fn is_turn_boundary(record: &RawRecord) -> bool {
+    record.value["type"] == "event_msg"
+        && matches!(
+            record.value["payload"]["type"].as_str(),
+            Some("task_started" | "task_complete" | "turn_aborted")
+        )
 }
 
 /// Some native events move the citation appendix into a structured field.
@@ -49,52 +67,6 @@ struct Turn<'a> {
     terminal_matches: usize,
 }
 
-fn is_image_open_tag(block: &Value) -> bool {
-    if block["type"] != "input_text" {
-        return false;
-    }
-    let Some((number, suffix)) = block["text"]
-        .as_str()
-        .and_then(|text| text.strip_prefix("<image name=[Image #"))
-        .and_then(|text| text.split_once(']'))
-    else {
-        return false;
-    };
-    let valid_path = suffix
-        .strip_prefix(" path=\"")
-        .and_then(|s| s.strip_suffix("\">"))
-        .is_some_and(|path| !path.is_empty() && !path.contains('"'));
-    !number.is_empty()
-        && number.bytes().all(|b| b.is_ascii_digit())
-        && (suffix == ">" || valid_path)
-}
-
-// Codex may surround an input_image with synthetic input_text blocks. Only
-// omit a complete wrapper around a real image from the mirror comparison.
-fn unwrapped_image_text(mut blocks: &[Value]) -> String {
-    let mut text = String::new();
-    while let [first, rest @ ..] = blocks {
-        if let [image, close, tail @ ..] = rest {
-            if is_image_open_tag(first)
-                && image["type"] == "input_image"
-                && close["type"] == "input_text"
-                && close["text"] == "</image>"
-            {
-                blocks = tail;
-                continue;
-            }
-        }
-        if let Some(fragment) = first["text"]
-            .as_str()
-            .filter(|_| first["type"] == "input_text")
-        {
-            text.push_str(fragment);
-        }
-        blocks = rest;
-    }
-    text
-}
-
 // UserMessage IDs differ from response IDs. Match the text and attachment
 // count within each turn, consuming one response per completed event.
 fn validate_user_events(records: &[RawRecord]) -> MigrationResult<()> {
@@ -104,21 +76,11 @@ fn validate_user_events(records: &[RawRecord]) -> MigrationResult<()> {
         if record.value["type"] != "response_item" || response["role"] != "user" {
             continue;
         }
-        let Some(turn) =
-            nonempty(&response["internal_chat_message_metadata_passthrough"]["turn_id"])
-        else {
+        let Some(turn) = response_turn_id(&record.value) else {
             continue;
         };
-        if let Classification::RealUser { text, omitted } = classify_record(&record.value) {
-            let text = if omitted.attachments > 0 {
-                response["content"]
-                    .as_array()
-                    .map(|blocks| unwrapped_image_text(blocks))
-                    .unwrap_or(text)
-            } else {
-                text
-            };
-            let key = (turn, text, omitted.attachments);
+        if let Some((text, attachments)) = user_mirror_key(response) {
+            let key = (turn, text, attachments);
             *responses.entry(key).or_insert(0usize) += 1;
         }
     }
@@ -144,7 +106,7 @@ fn validate_user_events(records: &[RawRecord]) -> MigrationResult<()> {
                         .as_str()
                         .ok_or_else(|| invalid(index, "用户消息事件缺少文本内容"))?,
                 ),
-                Some("image" | "local_image") => attachments += 1,
+                Some("image" | "local_image" | "input_file") => attachments += 1,
                 _ => return Err(invalid(index, "用户消息事件包含未知内容类型")),
             }
         }
@@ -235,9 +197,7 @@ fn resolve_phases(
         {
             continue;
         }
-        let Some(turn_id) =
-            nonempty(&response["internal_chat_message_metadata_passthrough"]["turn_id"])
-        else {
+        let Some(turn_id) = response_turn_id(value) else {
             continue;
         };
         let Some(turn) = turns.get_mut(turn_id) else {
@@ -291,11 +251,18 @@ fn resolve_phases(
         } else if matches_response || matches_display {
             // Both phases are absent in ordinary 0.166.0 rollouts from
             // providers that omit phase. Require identical lossless text in
-            // the same-ID event and the same-turn completion.
-            if !turn
-                .start
-                .is_some_and(|start| start < *mirror_index && *mirror_index < index)
-            {
+            // the same-ID event and the same-turn completion, allowing either
+            // relative order within the same turn and without requiring an
+            // explicit task_started record when boundaries remain unambiguous.
+            let valid_order = turn.complete.is_some_and(|(end, _)| {
+                let within_start = turn
+                    .start
+                    .is_none_or(|start| start < *mirror_index && start < index);
+                let before_end = *mirror_index < end && index < end;
+                let lo = (*mirror_index).min(index);
+                within_start && before_end && !records[lo + 1..end].iter().any(is_turn_boundary)
+            });
+            if !valid_order {
                 return Err(invalid(index, "助手消息事件与正文顺序不符合本轮记录"));
             }
             inferred_terminals.push((index, turn_id));
@@ -552,5 +519,79 @@ mod tests {
         resolve_completed_turns(&mut records).unwrap();
         assert!(records[last].value["payload"]["phase"].is_null());
         assert_eq!(records[last + 1].value["payload"]["phase"], "final_answer");
+    }
+
+    #[test]
+    fn retained_source_turn_id_fallback_matches_user_and_assistant_events() {
+        let mut records = fixture(MULTI);
+        for record in &mut records {
+            if record.value["type"] == "response_item" {
+                if let Some(passthrough) = record.value["payload"]
+                    ["internal_chat_message_metadata_passthrough"]
+                    .as_object_mut()
+                {
+                    passthrough.remove("turn_id");
+                }
+            }
+        }
+        resolve_completed_turns(&mut records).unwrap();
+        let last = last_response(&records);
+        assert_eq!(records[last].value["payload"]["phase"], "final_answer");
+    }
+
+    #[test]
+    fn user_event_accepts_input_file_attachment_block() {
+        let mut records = fixture(PHASED);
+        let event = records
+            .iter()
+            .position(|r| r.value["payload"]["item"]["type"] == "UserMessage")
+            .unwrap();
+        let body = &mut records[event - 1].value["payload"];
+        body["content"] = json!([
+            {"type": "input_file", "filename": "report.pdf"},
+            {"type": "input_text", "text": "总结附件"}
+        ]);
+        body["internal_chat_message_metadata_passthrough"]["content_item_kinds"] =
+            json!(["user.text"]);
+        body["internal_chat_message_metadata_passthrough"]
+            .as_object_mut()
+            .unwrap()
+            .remove("content_item_metadata");
+        records[event].value["payload"]["item"]["content"] = json!([
+            {"type": "input_file", "filename": "report.pdf"},
+            {"type": "text", "text": "总结附件"}
+        ]);
+        resolve_completed_turns(&mut records).unwrap();
+    }
+
+    #[test]
+    fn unphased_assistant_pair_accepts_response_before_mirror_and_missing_task_started() {
+        // Case 1: response_item(assistant) precedes item_completed(AgentMessage) in the same turn.
+        let mut swapped = fixture(MULTI);
+        let last = last_response(&swapped);
+        swapped.swap(last - 1, last);
+        resolve_completed_turns(&mut swapped).unwrap();
+        assert_eq!(swapped[last - 1].value["payload"]["phase"], "final_answer");
+
+        // Case 2: missing task_started still resolves unambiguously within the turn.
+        let mut no_start = fixture(MULTI);
+        let turn = no_start.last().unwrap().value["payload"]["turn_id"].clone();
+        no_start.retain(|record| {
+            !(record.value["payload"]["type"] == "task_started"
+                && record.value["payload"]["turn_id"] == turn)
+        });
+        resolve_completed_turns(&mut no_start).unwrap();
+        let last_no_start = last_response(&no_start);
+        assert_eq!(
+            no_start[last_no_start].value["payload"]["phase"],
+            "final_answer"
+        );
+
+        // Case 3: mirror after task_complete must still be rejected.
+        let mut after_complete = fixture(MULTI);
+        let last_idx = last_response(&after_complete);
+        let mirror = after_complete.remove(last_idx - 1);
+        after_complete.push(mirror);
+        assert!(resolve_completed_turns(&mut after_complete).is_err());
     }
 }

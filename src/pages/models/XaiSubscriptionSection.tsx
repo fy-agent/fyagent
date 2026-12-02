@@ -26,16 +26,14 @@ import {
   isXaiSubscriptionModelId,
   xaiBindErrorCode,
 } from "../../shared/features/xai-subscription";
-import { FileWriteDisclosure } from "../../shared/features/controls/FileWriteDisclosure";
 import { Button } from "../../shared/ui/Button";
 import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
 } from "../../shared/ui/Collapsible";
-import { Dialog } from "../../shared/ui/Dialog";
 import { InlineNotice, Input, Spinner } from "../../shared/ui/primitives";
-import { FieldFeedback, ModelsSection, type Notice } from "./feedback";
+import { FieldFeedback, type Notice } from "./feedback";
 import { GroupedModelChips } from "./modelChips";
 import { ProviderSubscriptionRestore } from "./ProviderSubscriptionRestore";
 
@@ -43,6 +41,8 @@ type Props = {
   active: boolean;
   disabled: boolean;
   recoveryDisabled?: boolean;
+  collapsible?: boolean;
+  defaultExpanded?: boolean;
   writeTargets: readonly ModelWriteTarget[];
   onBeginWrite: () => boolean;
   onBeginRecovery?: () => boolean;
@@ -72,11 +72,13 @@ export function XaiSubscriptionSection(props: Props) {
   const navigate = useNavigate();
   const { search } = useLocation();
   const id = useId();
+  const [expanded, setExpanded] = useState(
+    props.defaultExpanded ?? !props.collapsible,
+  );
   const [accountId, setAccountId] = useState("");
   const [modelId, setModelId] = useState("");
   const [modelIds, setModelIds] = useState<string[]>([]);
   const [manualModel, setManualModel] = useState(false);
-  const [pending, setPending] = useState<CliBindRequest | null>(null);
   const [busy, setBusy] = useState<"fetch" | "bind" | "restore" | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [saved, setSaved] = useState<
@@ -84,8 +86,6 @@ export function XaiSubscriptionSection(props: Props) {
   >(null);
   const lock = useRef(false);
   const mounted = useRef(true);
-  const originRef = useRef<HTMLElement | null>(null);
-  const cancelRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -94,6 +94,7 @@ export function XaiSubscriptionSection(props: Props) {
   }, []);
 
   const targetLabel = TARGET_LABELS[props.app];
+  const showBody = !props.collapsible || expanded;
   const accounts =
     overview.data?.accounts.filter(
       (item) => item.provider === "xai" || item.provider === "openai",
@@ -107,17 +108,13 @@ export function XaiSubscriptionSection(props: Props) {
     busy !== null;
   const canBind =
     accountReady && isXaiSubscriptionModelId(modelId.trim()) && !locked;
-  const pendingAccountReady =
-    !overview.isError &&
-    accounts.some(
-      (item) =>
-        item.accountId === pending?.accountId && item.health === "ready",
-    );
 
   const openAuth = (connections = false) => {
     const descriptor = agentReturnDescriptorFromManagementSearch(search);
     const path = connections
-      ? "/auth?consumer=codex&view=connections"
+      ? props.app === "codex"
+        ? "/auth?consumer=codex&view=connections"
+        : "/auth?view=connections"
       : "/auth?view=accounts";
     navigate(descriptor ? appendAgentReturnToPath(path, descriptor) : path);
   };
@@ -185,15 +182,13 @@ export function XaiSubscriptionSection(props: Props) {
     }
   };
 
-  const confirmBind = async () => {
-    if (!pending || !pendingAccountReady || locked || lock.current) return;
+  const executeBind = async (request: CliBindRequest) => {
+    if (!accountReady || locked || lock.current) return;
     if (!props.onBeginWrite()) return;
     lock.current = true;
     setBusy("bind");
     setNotice(null);
     setSaved(null);
-    const request = pending;
-    setPending(null);
     let bindingReturned = false;
     try {
       const result =
@@ -327,21 +322,24 @@ export function XaiSubscriptionSection(props: Props) {
   };
 
   return (
-    <ModelsSection title="使用账号订阅（实验性）" ariaLabel="账号订阅设置">
-      <p className="fy-models-muted">
-        本机订阅转发：使用期间请保持 FyAgent 在后台运行（客户端显示 API/custom
-        属正常）。
-      </p>
-      <details className="fy-models-details">
-        <summary>关于本机转发与切回官方</summary>
-        <p className="fy-models-muted">
-          {props.app === "codex"
-            ? "此方式通过 FyAgent 本机转发订阅请求（不同于 Codex 原生直连）；完全退出 FyAgent 后会停止转发。若要让 Codex 切回官方账号，可使用本页的退出本机转发并恢复原配置，或前往账号与认证连接后完全退出并重新打开 Codex。账号是否支持调用及额度使用，以服务返回为准。"
-            : props.app === "opencode"
-              ? "此方式通过 FyAgent 本机转发订阅请求（不同于 OpenCode 原生直连）；完全退出 FyAgent 后会停止转发。若要改回 OpenCode 原有来源，请在模型管理或账号与认证调整提供商连接后重启 OpenCode。账号是否支持调用及额度使用，以服务返回为准。"
-              : `此方式通过 FyAgent 本机转发订阅请求（不同于 ${targetLabel} 原生直连）；完全退出 FyAgent 后会停止转发。若要停用转发并恢复原先配置或改用官方登录，请直接使用本页的退出本机转发并恢复原配置，再在 ${targetLabel} 内使用官方账号登录。账号是否支持调用及额度使用，以服务返回为准。`}
-        </p>
-      </details>
+    <section className="fy-models-section" aria-label="账号订阅设置">
+      <div className="fy-models-collapsible-header fy-models-config-heading">
+        <div>
+          <h3 className="fy-models-section-title">使用账号订阅（实验性）</h3>
+          <p className="fy-models-muted">
+            本机订阅转发：使用期间请保持 FyAgent 在后台运行（客户端显示
+            API/custom 属正常）。
+          </p>
+        </div>
+        {props.collapsible ? (
+          <Button
+            aria-expanded={expanded}
+            onClick={() => setExpanded((current) => !current)}
+          >
+            {expanded ? "收起" : "展开设置"}
+          </Button>
+        ) : null}
+      </div>
       {props.app !== "opencode" ? (
         <ProviderSubscriptionRestore
           app={props.app}
@@ -367,211 +365,184 @@ export function XaiSubscriptionSection(props: Props) {
           onRecoveryConfirmed={props.onRecoveryConfirmed}
         />
       ) : null}
-      {overview.isPending ? <Spinner label="正在读取订阅账号" /> : null}
-      {overview.isError ? (
-        <InlineNotice tone="warning">
-          无法读取已保存的账号，请刷新后重试。
-        </InlineNotice>
-      ) : null}
-      {!overview.isPending && !overview.isError && accounts.length === 0 ? (
-        <InlineNotice tone="info">
-          还没有保存的 ChatGPT 或 xAI 设备码账号，请先到账号与认证登录。
-        </InlineNotice>
-      ) : null}
-      {accounts.length > 0 ? (
-        <fieldset
-          className="fy-models-section"
-          disabled={locked || overview.isError}
-        >
-          <legend>订阅账号</legend>
-          {accounts.map((account) => (
-            <label key={account.accountId} className="fy-models-checkbox-row">
-              <input
-                type="radio"
-                name={`${id}-account`}
-                value={account.accountId}
-                checked={accountId === account.accountId}
-                disabled={account.health !== "ready"}
-                onChange={() => {
-                  if (locked) return;
-                  setAccountId(account.accountId);
-                  setModelId("");
-                  setModelIds([]);
-                  setSaved(null);
-                  setNotice(null);
-                  setManualModel(false);
-                  void fetchModels(account.accountId);
-                }}
-              />
-              <span>
-                {account.provider === "openai" ? "ChatGPT · " : "xAI 设备码 · "}
-                {account.displayName ?? account.login}
-                {account.health === "requires_reauth"
-                  ? "（需要重新登录）"
-                  : account.health !== "ready"
-                    ? "（暂不可用）"
-                    : ""}
-              </span>
-            </label>
-          ))}
-        </fieldset>
-      ) : null}
-      {selected?.provider === "openai" ? (
-        <InlineNotice tone="info">
-          ChatGPT
-          官方账号不能自动获取模型列表。下一步：填写该账号在目标软件里可用的模型
-          ID。这不会向模型目录发送登录凭据。
-        </InlineNotice>
-      ) : null}
-      <div className="fy-models-inline-fields">
-        <Button disabled={locked} onClick={() => openAuth()}>
-          管理订阅账号
-        </Button>
-        <Button
-          disabled={locked || overview.isFetching}
-          onClick={() => void overview.refetch()}
-        >
-          刷新订阅账号
-        </Button>
-        <Button
-          disabled={locked || !accountReady}
-          onClick={() => void fetchModels()}
-        >
-          {busy === "fetch" ? "加载中…" : "查看模型选项"}
-        </Button>
-      </div>
-      {modelIds.length > 0 ? (
-        <GroupedModelChips
-          ids={modelIds}
-          selectedId={modelId}
-          onSelect={
-            locked
-              ? undefined
-              : (value) => {
-                  setModelId(value);
-                  setSaved(null);
-                }
-          }
-          emptyLabel="尚未加载模型选项"
-        />
-      ) : null}
-      {modelId ? <p className="fy-models-muted">已选模型：{modelId}</p> : null}
-      <Collapsible open={manualModel} onOpenChange={setManualModel}>
-        <CollapsibleTrigger asChild>
-          <Button
-            disabled={locked || !accountReady}
-            aria-expanded={manualModel}
-          >
-            {manualModel ? "收起手动输入" : "手动填写模型 ID"}
-          </Button>
-        </CollapsibleTrigger>
-        <CollapsibleContent open={manualModel}>
-          <div className="fy-control-field">
-            <label htmlFor={`${id}-model`}>订阅模型 ID</label>
-            <Input
-              id={`${id}-model`}
-              value={modelId}
+      {showBody ? (
+        <>
+          <details className="fy-models-details">
+            <summary>关于本机转发与切回官方</summary>
+            <p className="fy-models-muted">
+              {props.app === "codex"
+                ? "此方式通过 FyAgent 本机转发订阅请求（不同于 Codex 原生直连）；完全退出 FyAgent 后会停止转发。若要让 Codex 切回官方账号，可使用本页的退出本机转发并恢复原配置，或前往账号与认证连接后完全退出并重新打开 Codex。账号是否支持调用及额度使用，以服务返回为准。"
+                : props.app === "opencode"
+                  ? "此方式通过 FyAgent 本机转发订阅请求（不同于 OpenCode 原生直连）；完全退出 FyAgent 后会停止转发。若要改回 OpenCode 原有来源，请在模型管理或账号与认证调整提供商连接后重启 OpenCode。账号是否支持调用及额度使用，以服务返回为准。"
+                  : `此方式通过 FyAgent 本机转发订阅请求（不同于 ${targetLabel} 原生直连）；完全退出 FyAgent 后会停止转发。若要停用转发并恢复原先配置或改用官方登录，请直接使用本页的退出本机转发并恢复原配置，再在 ${targetLabel} 内使用官方账号登录。账号是否支持调用及额度使用，以服务返回为准。`}
+            </p>
+          </details>
+          {overview.isPending ? <Spinner label="正在读取订阅账号" /> : null}
+          {overview.isError ? (
+            <InlineNotice tone="warning">
+              无法读取已保存的账号，请刷新后重试。
+            </InlineNotice>
+          ) : null}
+          {!overview.isPending && !overview.isError && accounts.length === 0 ? (
+            <InlineNotice tone="info">
+              还没有保存的 ChatGPT 或 xAI 设备码账号，请先到账号与认证登录。
+            </InlineNotice>
+          ) : null}
+          {accounts.length > 0 ? (
+            <fieldset
+              className="fy-models-section"
+              disabled={locked || overview.isError}
+            >
+              <legend>订阅账号</legend>
+              {accounts.map((account) => (
+                <label
+                  key={account.accountId}
+                  className="fy-models-checkbox-row"
+                >
+                  <input
+                    type="radio"
+                    name={`${id}-account`}
+                    value={account.accountId}
+                    checked={accountId === account.accountId}
+                    disabled={account.health !== "ready"}
+                    onChange={() => {
+                      if (locked) return;
+                      setAccountId(account.accountId);
+                      setModelId("");
+                      setModelIds([]);
+                      setSaved(null);
+                      setNotice(null);
+                      setManualModel(false);
+                      void fetchModels(account.accountId);
+                    }}
+                  />
+                  <span>
+                    {account.provider === "openai"
+                      ? "ChatGPT · "
+                      : "xAI 设备码 · "}
+                    {account.displayName ?? account.login}
+                    {account.health === "requires_reauth"
+                      ? "（需要重新登录）"
+                      : account.health !== "ready"
+                        ? "（暂不可用）"
+                        : ""}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          ) : null}
+          {selected?.provider === "openai" ? (
+            <InlineNotice tone="info">
+              ChatGPT
+              官方账号不能自动获取模型列表。下一步：填写该账号在目标软件里可用的模型
+              ID。这不会向模型目录发送登录凭据。
+            </InlineNotice>
+          ) : null}
+          <div className="fy-models-inline-fields">
+            <Button disabled={locked} onClick={() => openAuth()}>
+              管理订阅账号
+            </Button>
+            <Button
+              disabled={locked || overview.isFetching}
+              onClick={() => void overview.refetch()}
+            >
+              刷新订阅账号
+            </Button>
+            <Button
               disabled={locked || !accountReady}
-              maxLength={128}
-              onChange={(event) => {
-                setModelId(event.target.value);
-                setSaved(null);
-              }}
-              aria-invalid={
-                modelId.length > 0 && !isXaiSubscriptionModelId(modelId.trim())
-              }
-              aria-describedby={`${id}-model-help`}
-            />
-            <p id={`${id}-model-help`} className="fy-models-muted">
-              填写订阅支持的模型 ID。
-            </p>
+              onClick={() => void fetchModels()}
+            >
+              {busy === "fetch" ? "加载中…" : "查看模型选项"}
+            </Button>
           </div>
-        </CollapsibleContent>
-      </Collapsible>
-      <div className="fy-models-inline-fields">
-        <Button
-          disabled={!canBind || props.writeTargets.length === 0}
-          dialogOriginRef={originRef}
-          onClick={() =>
-            setPending(
-              props.app === "opencode"
-                ? {
-                    app: "opencode",
-                    accountId,
-                    modelId: modelId.trim(),
-                    expectedRevision: props.expectedRevision,
+          {modelIds.length > 0 ? (
+            <GroupedModelChips
+              ids={modelIds}
+              selectedId={modelId}
+              onSelect={
+                locked
+                  ? undefined
+                  : (value) => {
+                      setModelId(value);
+                      setSaved(null);
+                    }
+              }
+              emptyLabel="尚未加载模型选项"
+            />
+          ) : null}
+          {modelId ? (
+            <p className="fy-models-muted">已选模型：{modelId}</p>
+          ) : null}
+          <Collapsible open={manualModel} onOpenChange={setManualModel}>
+            <CollapsibleTrigger asChild>
+              <Button
+                disabled={locked || !accountReady}
+                aria-expanded={manualModel}
+              >
+                {manualModel ? "收起手动输入" : "手动填写模型 ID"}
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent open={manualModel}>
+              <div className="fy-control-field">
+                <label htmlFor={`${id}-model`}>订阅模型 ID</label>
+                <Input
+                  id={`${id}-model`}
+                  value={modelId}
+                  disabled={locked || !accountReady}
+                  maxLength={128}
+                  onChange={(event) => {
+                    setModelId(event.target.value);
+                    setSaved(null);
+                  }}
+                  aria-invalid={
+                    modelId.length > 0 &&
+                    !isXaiSubscriptionModelId(modelId.trim())
                   }
-                : {
-                    app: props.app,
-                    accountId,
-                    modelId: modelId.trim(),
-                  },
-            )
-          }
-        >
-          {props.app === "codex"
-            ? `保存 ${targetLabel} 订阅配置`
-            : `应用到 ${targetLabel}`}
-        </Button>
-      </div>
-      <FieldFeedback notice={notice} />
-      {saved?.app === "codex" ? (
-        <Button disabled={locked} onClick={() => openAuth(true)}>
-          继续预览 {targetLabel} 配置
-        </Button>
+                  aria-describedby={`${id}-model-help`}
+                />
+                <p id={`${id}-model-help`} className="fy-models-muted">
+                  填写订阅支持的模型 ID。
+                </p>
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
+          <div className="fy-models-inline-fields">
+            <Button
+              disabled={!canBind || props.writeTargets.length === 0}
+              onClick={() =>
+                void executeBind(
+                  props.app === "opencode"
+                    ? {
+                        app: "opencode",
+                        accountId,
+                        modelId: modelId.trim(),
+                        expectedRevision: props.expectedRevision,
+                      }
+                    : {
+                        app: props.app,
+                        accountId,
+                        modelId: modelId.trim(),
+                      },
+                )
+              }
+            >
+              {busy === "bind"
+                ? props.app === "codex"
+                  ? "保存中…"
+                  : "应用中…"
+                : props.app === "codex"
+                  ? `保存 ${targetLabel} 订阅配置`
+                  : `应用到 ${targetLabel}`}
+            </Button>
+          </div>
+          <FieldFeedback notice={notice} />
+          {saved?.app === "codex" ? (
+            <Button disabled={locked} onClick={() => openAuth(true)}>
+              继续预览 {targetLabel} 配置
+            </Button>
+          ) : null}
+        </>
       ) : null}
-      <Dialog
-        open={pending !== null}
-        originRef={originRef}
-        initialFocusRef={cancelRef}
-        onOpenChange={(open) => {
-          if (!open && !lock.current) setPending(null);
-        }}
-        title={
-          pending
-            ? `确认${pending.app === "codex" ? "保存" : "应用"} ${TARGET_LABELS[pending.app]} 订阅配置`
-            : "确认订阅配置"
-        }
-        description={
-          pending?.app === "codex"
-            ? "先保存账号和模型选择，再到账号与认证预览并确认切换。"
-            : "将目标软件连接到 FyAgent 的本机转发服务，并保留原配置备份。"
-        }
-        actions={
-          <>
-            <Button
-              ref={cancelRef}
-              disabled={busy === "bind"}
-              onClick={() => setPending(null)}
-            >
-              取消
-            </Button>
-            <Button
-              className="fy-control-button-primary"
-              disabled={locked || !pendingAccountReady}
-              onClick={() => void confirmBind()}
-            >
-              确认{pending?.app === "codex" ? "保存" : "应用"}
-            </Button>
-          </>
-        }
-      >
-        {pending ? (
-          <>
-            <p>
-              账号：
-              {accounts.find((item) => item.accountId === pending.accountId)
-                ?.displayName ??
-                accounts.find((item) => item.accountId === pending.accountId)
-                  ?.login}
-            </p>
-            <p>模型：{pending.modelId}</p>
-          </>
-        ) : null}
-        {pending && pending.app !== "codex" ? (
-          <FileWriteDisclosure targets={props.writeTargets} />
-        ) : null}
-      </Dialog>
-    </ModelsSection>
+    </section>
   );
 }

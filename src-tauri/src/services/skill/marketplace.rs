@@ -15,6 +15,9 @@ use super::{SkillService, ZipInstallProvenance, SKILL_DISCOVERY_MAX_LIMIT};
 
 // skills.sh API types -------------------------------------------------------
 
+const SKILLS_SH_MIN_QUERY_CHARS: usize = 2;
+const SKILLS_SH_DEFAULT_LIMIT: usize = 30;
+
 #[derive(Debug, Clone, Deserialize)]
 struct SkillsShApiResponse {
     pub query: String,
@@ -190,20 +193,36 @@ fn official_skillhub_categories() -> Vec<SkillHubCategory> {
         .collect()
 }
 
+fn clamp_skills_sh_limit(limit: usize) -> usize {
+    limit.clamp(SKILLS_SH_DEFAULT_LIMIT, SKILL_DISCOVERY_MAX_LIMIT)
+}
+
+fn skills_sh_search_url(query: &str, limit: usize) -> Result<url::Url> {
+    let url = url::Url::parse_with_params(
+        "https://skills.sh/api/search",
+        &[("q", query), ("limit", &limit.to_string())],
+    )?;
+    Ok(url)
+}
+
 pub(super) async fn search_skills_sh(
     query: &str,
     limit: usize,
-    offset: usize,
+    _offset: usize,
 ) -> Result<SkillsShSearchResult> {
+    let trimmed = query.trim();
+    if trimmed.chars().count() < SKILLS_SH_MIN_QUERY_CHARS {
+        return Ok(SkillsShSearchResult {
+            skills: Vec::new(),
+            total_count: 0,
+            query: trimmed.to_string(),
+        });
+    }
+    // Live skills.sh ignores `offset` and caps `count = skills.len()`.
+    // Request a generous single-page batch without offset.
+    let effective_limit = clamp_skills_sh_limit(limit);
     let client = crate::proxy::http_client::get();
-    let url = url::Url::parse_with_params(
-        "https://skills.sh/api/search",
-        &[
-            ("q", query),
-            ("limit", &limit.to_string()),
-            ("offset", &offset.to_string()),
-        ],
-    )?;
+    let url = skills_sh_search_url(trimmed, effective_limit)?;
     let resp = client
         .get(url)
         .timeout(Duration::from_secs(10))
@@ -590,5 +609,28 @@ mod tests {
             .query_pairs()
             .any(|(key, value)| key == "page" && value == "2"));
         assert_eq!(official_skillhub_categories().len(), 12);
+    }
+
+    #[tokio::test]
+    async fn skills_sh_short_or_empty_query_returns_empty_without_network() {
+        for raw in ["", "   ", "a", " x ", "周"] {
+            let result = search_skills_sh(raw, 21, 0).await.unwrap();
+            assert!(result.skills.is_empty(), "{raw:?}");
+            assert_eq!(result.total_count, 0, "{raw:?}");
+            assert_eq!(result.query, raw.trim(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn skills_sh_limit_uses_generous_single_page_batch_without_offset() {
+        assert_eq!(clamp_skills_sh_limit(0), 30);
+        assert_eq!(clamp_skills_sh_limit(21), 30);
+        assert_eq!(clamp_skills_sh_limit(40), 40);
+        assert_eq!(clamp_skills_sh_limit(100), 50);
+        let url = skills_sh_search_url("review", clamp_skills_sh_limit(21)).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://skills.sh/api/search?q=review&limit=30"
+        );
     }
 }

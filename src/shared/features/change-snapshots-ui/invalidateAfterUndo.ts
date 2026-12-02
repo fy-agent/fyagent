@@ -16,6 +16,8 @@ const UNDO_INVALIDATION_KEYS: ReadonlyArray<readonly string[]> = [
   ["fyagent", "agents"],
   ["fyagent", "managed-auth"],
   ["fyagent", "change-plans"],
+  ["fyagent", "settings"],
+  ["fyagent", "first-use-guide"],
 ];
 
 let undoEpoch = 0;

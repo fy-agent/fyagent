@@ -330,4 +330,45 @@ describe("session export preview behavior", () => {
       expect(alert).not.toHaveTextContent("/private/secret");
     },
   );
+
+  it("shows a lightweight non-blocking compatibility badge only for unverified Codex CLI versions", async () => {
+    const user = userEvent.setup();
+    const buildCodexPreview = (cliVersion: string) => {
+      const session = previewSession();
+      session.origin.cliVersion = cliVersion;
+      session.extraction.ruleVerifiedVersions = ["=0.154.0", "=0.166.0"];
+      return session;
+    };
+
+    const verifiedView = render(
+      <ExportPreviewDialog
+        {...dialogProps(async () => buildCodexPreview("0.166.0"))}
+      />,
+    );
+    const verifiedDialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(
+        within(verifiedDialog).getByRole("button", { name: "选择保存位置" }),
+      ).toBeEnabled(),
+    );
+    expect(
+      within(verifiedDialog).queryByText(/兼容模式提取|已按兼容规则提取/u),
+    ).toBeNull();
+    verifiedView.unmount();
+
+    const tolerantProps = dialogProps(async () => buildCodexPreview("0.180.0"));
+    render(<ExportPreviewDialog {...tolerantProps} />);
+    const tolerantDialog = await screen.findByRole("dialog");
+    expect(
+      await within(tolerantDialog).findByText("兼容模式提取（CLI v0.180.0）", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await user.click(
+      within(tolerantDialog).getByRole("button", { name: "选择保存位置" }),
+    );
+    expect(
+      within(tolerantDialog).getByRole("button", { name: "确认导出迁移包" }),
+    ).toBeEnabled();
+  });
 });

@@ -6,12 +6,15 @@ import {
   render,
   screen,
   waitFor,
-  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ModelsPage } from "@/pages/models/Page";
+import {
+  getUndoToastsSnapshot,
+  resetUndoToastStore,
+} from "@/shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
@@ -39,7 +42,9 @@ const preview: ClaudeQuickSetupPreview = {
   ],
   preservedPaths: [],
 };
+const CLAUDE_SNAPSHOT_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
 const applied: ClaudeQuickSetupOutcome = {
+  snapshotId: CLAUDE_SNAPSHOT_ID,
   contractVersion: 1,
   overall: "applied",
   providerState: "applied",
@@ -90,11 +95,11 @@ async function draft(user: ReturnType<typeof userEvent.setup>) {
 async function save(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "保存并设为当前配置" }));
 }
-async function confirm(user: ReturnType<typeof userEvent.setup>) {
-  const dialog = await screen.findByRole("dialog", { name: "保存前确认" });
-  await user.click(within(dialog).getByRole("button", { name: "确认保存" }));
-}
-describe("Claude Models native consent", () => {
+describe("Claude Models native silent snapshot apply", () => {
+  beforeEach(() => {
+    resetUndoToastStore();
+  });
+
   it("refreshes mode and aggregation suppliers after the existing direct save", async () => {
     let saved = false;
     const { ports, user } = setup((ports) => {
@@ -127,33 +132,20 @@ describe("Claude Models native consent", () => {
     });
     await draft(user);
     await save(user);
-    await confirm(user);
     await screen.findByText("新直连配置");
     await user.click(screen.getByRole("tab", { name: "聚合" }));
     expect(screen.getByRole("button", { name: "加入聚合" })).toBeEnabled();
     expect(ports.providers.getStack).toHaveBeenCalledTimes(2);
   });
-  it("shows the actual two-file scope, cancels without apply, and confirms identity once", async () => {
+  it("applies in one click without a blocking confirmation modal, deduplicates clicks, and notifies undo toast", async () => {
     const { ports, user } = setup();
     await draft(user);
-    await save(user);
-    const dialog = await screen.findByRole("dialog", { name: "保存前确认" });
-    expect(within(dialog).getByText("将创建")).toBeVisible();
-    expect(within(dialog).getByText("将修改")).toBeVisible();
-    expect(
-      within(dialog).queryByText("~/.claude.json.fyagent.undo.json"),
-    ).not.toBeInTheDocument();
-    expect(dialog).not.toHaveTextContent("private-fixture-key");
-    await user.click(within(dialog).getByRole("button", { name: "取消" }));
-    expect(ports.providers.applyClaudeQuickSetupPreview).not.toHaveBeenCalled();
-    expect(screen.getByLabelText("API Key")).toHaveValue("private-fixture-key");
-    await save(user);
-    const confirmButton = within(
-      await screen.findByRole("dialog", { name: "保存前确认" }),
-    ).getByRole("button", { name: "确认保存" });
-    fireEvent.click(confirmButton);
-    fireEvent.click(confirmButton);
+    const submit = screen.getByRole("button", { name: "保存并设为当前配置" });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
     await screen.findByText("模型设置已保存并设为当前配置");
+    expect(screen.queryByRole("dialog", { name: "保存前确认" })).toBeNull();
+    expect(ports.providers.previewClaudeQuickSetup).toHaveBeenCalledTimes(1);
     expect(ports.providers.applyClaudeQuickSetupPreview).toHaveBeenCalledTimes(
       1,
     );
@@ -161,6 +153,12 @@ describe("Claude Models native consent", () => {
       previewId,
     });
     expect(ports.providers.applyQuickSetupWithResult).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toEqual([
+      expect.objectContaining({
+        snapshotId: CLAUDE_SNAPSHOT_ID,
+        apps: ["claude"],
+      }),
+    ]);
   });
   it.each(["edit", "switch", "hide", "unmount"] as const)(
     "discards a late preview after %s",
@@ -213,7 +211,6 @@ describe("Claude Models native consent", () => {
       );
       await draft(user);
       await save(user);
-      await confirm(user);
       await screen.findByText(
         overall === "stale"
           ? "保存范围已变化，未写入"
@@ -228,7 +225,11 @@ describe("Claude Models native consent", () => {
         ).toBeEnabled(),
       );
       await save(user);
-      expect(ports.providers.previewClaudeQuickSetup).toHaveBeenCalledTimes(2);
+      await waitFor(() =>
+        expect(ports.providers.previewClaudeQuickSetup).toHaveBeenCalledTimes(
+          2,
+        ),
+      );
     },
   );
   it("does not upgrade a partial result from matching currentId", async () => {
@@ -242,7 +243,6 @@ describe("Claude Models native consent", () => {
     );
     await draft(user);
     await save(user);
-    await confirm(user);
     await screen.findByText("模型条目已保存，部分文件未完成");
     expect(screen.queryByText("模型设置已保存并设为当前配置")).toBeNull();
     expect(screen.getByText(/\.claude.json：存在外部改动/)).toBeVisible();
@@ -253,11 +253,10 @@ describe("Claude Models native consent", () => {
   it("releases the write lock when reread fails without upgrading the native result", async () => {
     const { ports, user } = setup();
     await draft(user);
-    await save(user);
     ports.providers.getSummary = vi.fn(async () => {
       throw new Error("reread failed");
     });
-    await confirm(user);
+    await save(user);
     await screen.findByText("模型设置已保存并设为当前配置");
     await screen.findByText("暂时无法读取当前配置，请稍后重试。");
     await waitFor(() =>
@@ -278,8 +277,11 @@ describe("Claude Models native consent", () => {
     expect(screen.getByLabelText("API Key")).toHaveValue("private-fixture-key");
     expect(ports.providers.applyClaudeQuickSetupPreview).not.toHaveBeenCalled();
     await save(user);
-    await screen.findByRole("dialog", { name: "保存前确认" });
+    await screen.findByText("模型设置已保存并设为当前配置");
     expect(ports.providers.previewClaudeQuickSetup).toHaveBeenCalledTimes(2);
+    expect(ports.providers.applyClaudeQuickSetupPreview).toHaveBeenCalledTimes(
+      1,
+    );
   });
 
   it("reports a failed root writer with retained preimage as partial, not unattempted or full rollback", async () => {
@@ -296,7 +298,6 @@ describe("Claude Models native consent", () => {
     );
     await draft(user);
     await save(user);
-    await confirm(user);
     await screen.findByText("模型条目已保存，部分文件未完成");
     expect(
       screen.getByText(/\.claude.json：未完成，已保留或还原此前内容/),
@@ -319,7 +320,6 @@ describe("Claude Models native consent", () => {
       );
       await draft(user);
       await save(user);
-      await confirm(user);
       await waitFor(() =>
         expect(
           ports.providers.applyClaudeQuickSetupPreview,
@@ -375,7 +375,6 @@ describe("Claude Models native consent", () => {
     );
     await draft(user);
     await save(user);
-    await confirm(user);
     await waitFor(() =>
       expect(
         ports.providers.applyClaudeQuickSetupPreview,

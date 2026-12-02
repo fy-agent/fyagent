@@ -104,11 +104,19 @@
 }
 
 .fy-prompts-app-pill-count {
-  padding: 1px 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid
+    color-mix(in srgb, var(--fy-selected-border) 55%, transparent);
   border-radius: var(--fy-radius-pill);
   font-size: 11px;
-  line-height: 1.4;
-  color: var(--fy-text-secondary);
+  font-weight: 700;
+  line-height: 1;
+  color: var(--fy-text);
   background: var(--fy-surface-inset);
 }
 

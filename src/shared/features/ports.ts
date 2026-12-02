@@ -176,9 +176,18 @@ export interface CodexDesktopPort {
 
 export interface ProvidersPort {
   getAll(app: "claude" | "codex"): Promise<Record<string, Provider>>;
-  add(app: "claude" | "codex", provider: Provider): Promise<boolean>;
-  update(app: "claude" | "codex", provider: Provider): Promise<boolean>;
-  switch(app: "claude" | "codex", id: string): Promise<unknown>;
+  add(
+    app: "claude" | "codex",
+    provider: Provider,
+  ): Promise<ProviderMutationResult<boolean>>;
+  update(
+    app: "claude" | "codex",
+    provider: Provider,
+  ): Promise<ProviderMutationResult<boolean>>;
+  switch(
+    app: "claude" | "codex",
+    id: string,
+  ): Promise<ProviderMutationResult<ProviderSwitchResult>>;
   getMode(app: "claude" | "codex"): Promise<AppModeView>;
   setMode(
     app: "claude" | "codex",

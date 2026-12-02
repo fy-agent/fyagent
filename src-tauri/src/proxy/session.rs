@@ -219,10 +219,13 @@ pub(super) fn parse_session_from_user_id(user_id: &str) -> Option<String> {
     None
 }
 
+/// Prefix for proxy-generated fallback session IDs (not supplied by the client).
+pub const GENERATED_SESSION_ID_PREFIX: &str = "fygen_";
+
 /// 生成新的 Session ID
 fn generate_new_session_id() -> SessionIdResult {
     SessionIdResult {
-        session_id: Uuid::new_v4().to_string(),
+        session_id: format!("{GENERATED_SESSION_ID_PREFIX}{}", Uuid::new_v4()),
         source: SessionIdSource::Generated,
         client_provided: false,
     }

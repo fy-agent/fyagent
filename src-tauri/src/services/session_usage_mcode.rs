@@ -51,6 +51,7 @@ fn sync_from_database(
             cache_creation_tokens: row.get(8)?,
             model: Some(model.into()),
             message_id: None,
+            ..Default::default()
         };
         let native_cost: Option<f64> = row.get(9)?;
         let cost = match native_cost {

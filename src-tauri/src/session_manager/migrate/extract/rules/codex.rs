@@ -16,7 +16,7 @@ use crate::session_manager::migrate::extract::strict_text::extract_text_strict;
 use crate::session_manager::migrate::extract::{
     parse_timestamp_ms, read_jsonl_records, Classification, ExtractionRule, RawRecord, RawSource,
 };
-use crate::session_manager::migrate::model::MigrationResult;
+use crate::session_manager::migrate::model::{MigrationResult, OmittedCounts};
 
 const PROVIDER_ID: &str = "codex";
 pub const RULE_ID: &str = "codex.rollout.phase-v1";
@@ -400,7 +400,7 @@ enum UserOrigin {
     Runtime,
 }
 
-fn classify_user(payload: &Value) -> Classification {
+fn user_origin(payload: &Value) -> Result<UserOrigin, Classification> {
     let metadata = &payload["internal_chat_message_metadata_passthrough"];
     let kinds = metadata.get("content_item_kinds");
     let blocks = payload["content"].as_array();
@@ -418,15 +418,15 @@ fn classify_user(payload: &Value) -> Classification {
             {
                 Some(UserOrigin::Runtime)
             } else {
-                return Classification::Indeterminate {
+                return Err(Classification::Indeterminate {
                     reason: "用户消息的来源标记无法识别或相互冲突".into(),
-                };
+                });
             }
         }
         Some(_) => {
-            return Classification::Indeterminate {
+            return Err(Classification::Indeterminate {
                 reason: "用户消息的 content_item_kinds 必须为非空列表".into(),
-            }
+            })
         }
     };
     let origin_from_blocks = match metadata.get("content_item_metadata") {
@@ -444,57 +444,142 @@ fn classify_user(payload: &Value) -> Classification {
             }) {
                 Some(UserOrigin::Runtime)
             } else {
-                return Classification::Indeterminate {
+                return Err(Classification::Indeterminate {
                     reason: "用户消息的逐块 provenance 无法识别或相互冲突".into(),
-                };
+                });
             }
         }
         Some(_) => {
-            return Classification::Indeterminate {
+            return Err(Classification::Indeterminate {
                 reason: "用户消息的逐块 provenance 数量不匹配或格式损坏".into(),
-            }
+            })
         }
     };
     if origin_from_kinds.is_some()
         && origin_from_blocks.is_some()
         && origin_from_kinds != origin_from_blocks
     {
-        return Classification::Indeterminate {
+        return Err(Classification::Indeterminate {
             reason: "用户消息的 content_item_kinds 与逐块 provenance 冲突".into(),
-        };
+        });
     }
     match origin_from_kinds.or(origin_from_blocks) {
-        Some(UserOrigin::Runtime) => return Classification::RuntimeInjection,
-        None => {
-            return Classification::Indeterminate {
-                reason: "用户消息缺少可验证的来源标记 content_item_kinds".into(),
+        Some(origin) => Ok(origin),
+        None => Err(Classification::Indeterminate {
+            reason: "用户消息缺少可验证的来源标记 content_item_kinds".into(),
+        }),
+    }
+}
+
+struct ExtractedUserContent {
+    text: String,
+    has_real_text_block: bool,
+    omitted: OmittedCounts,
+}
+
+fn is_image_open_tag(block: &Value) -> bool {
+    if block["type"] != "input_text" {
+        return false;
+    }
+    let Some((number, suffix)) = block["text"]
+        .as_str()
+        .and_then(|text| text.strip_prefix("<image name=[Image #"))
+        .and_then(|text| text.split_once(']'))
+    else {
+        return false;
+    };
+    let valid_path = suffix
+        .strip_prefix(" path=\"")
+        .and_then(|s| s.strip_suffix("\">"))
+        .is_some_and(|path| !path.is_empty() && !path.contains('"'));
+    !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && (suffix == ">" || valid_path)
+}
+
+/// Codex 0.166+ surrounds an `input_image` with synthetic `input_text` blocks
+/// (`<image name=[Image #N] path="...">` and `</image>`). Strip only complete
+/// 3-block wrappers around a real `input_image` so host paths never leak into
+/// exported `UserText`, while keeping literal user text intact.
+fn extract_user_content(blocks: &[Value]) -> Option<ExtractedUserContent> {
+    let mut text = String::new();
+    let mut has_real_text_block = false;
+    let mut omitted = OmittedCounts::default();
+    let mut remaining = blocks;
+    while let [first, rest @ ..] = remaining {
+        if let [image, close, tail @ ..] = rest {
+            if is_image_open_tag(first)
+                && image.get("type").and_then(Value::as_str) == Some("input_image")
+                && close.get("type").and_then(Value::as_str) == Some("input_text")
+                && close.get("text").and_then(Value::as_str) == Some("</image>")
+            {
+                omitted.attachments += 1;
+                omitted.runtime_injections += 2;
+                remaining = tail;
+                continue;
             }
         }
-        Some(UserOrigin::User) => {}
+        match first.get("type").and_then(Value::as_str) {
+            Some("input_text") => {
+                let fragment = first.get("text").and_then(Value::as_str)?;
+                has_real_text_block = true;
+                text.push_str(fragment);
+            }
+            Some("input_image" | "input_file") => {
+                omitted.attachments += 1;
+            }
+            _ => return None,
+        }
+        remaining = rest;
     }
-    let content = payload.get("content").unwrap_or(&Value::Null);
-    let strict = extract_text_strict(content);
-    if !strict.has_text_block
+    Some(ExtractedUserContent {
+        text,
+        has_real_text_block,
+        omitted,
+    })
+}
+
+fn user_mirror_key(payload: &Value) -> Option<(String, u32)> {
+    if !matches!(user_origin(payload), Ok(UserOrigin::User)) {
+        return None;
+    }
+    let blocks = payload.get("content")?.as_array()?;
+    let extracted = extract_user_content(blocks)?;
+    if !extracted.has_real_text_block && extracted.omitted.attachments == 0 {
+        return None;
+    }
+    Some((extracted.text, extracted.omitted.attachments))
+}
+
+fn classify_user(payload: &Value) -> Classification {
+    match user_origin(payload) {
+        Ok(UserOrigin::Runtime) => return Classification::RuntimeInjection,
+        Ok(UserOrigin::User) => {}
+        Err(indeterminate) => return indeterminate,
+    }
+    let kinds = payload["internal_chat_message_metadata_passthrough"].get("content_item_kinds");
+    let Some(extracted) = payload
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .and_then(extract_user_content)
+    else {
+        return Classification::Indeterminate {
+            reason: "用户消息缺少有效的 input_text 正文块".to_string(),
+        };
+    };
+    if !extracted.has_real_text_block
         || kinds
             .and_then(Value::as_array)
             .is_some_and(|items| !items.iter().any(|kind| kind == "user.text"))
-        || !content.as_array().is_some_and(|blocks| {
-            blocks
-                .iter()
-                .all(|block| match block.get("type").and_then(Value::as_str) {
-                    Some("input_text") => block.get("text").and_then(Value::as_str).is_some(),
-                    Some("input_image" | "input_file") => true,
-                    _ => false,
-                })
-        })
     {
         return Classification::Indeterminate {
             reason: "用户消息缺少有效的 input_text 正文块".to_string(),
         };
     }
     Classification::RealUser {
-        text: strict.text,
-        omitted: strict.omitted,
+        text: extracted.text,
+        omitted: extracted.omitted,
     }
 }
 
@@ -1024,5 +1109,53 @@ mod tests {
         assert_eq!(first.content_digest, second.content_digest);
         assert_ne!(first.origin.origin_id, second.origin.origin_id);
         assert_ne!(first.snapshot_id, second.snapshot_id);
+    }
+
+    #[test]
+    fn classify_user_strips_synthetic_image_wrappers_and_rejects_image_only_wrappers() {
+        let with_prompt = json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "<image name=[Image #1] path=\"/Users/alice/secret.png\">"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                {"type": "input_text", "text": "</image>"},
+                {"type": "input_text", "text": "解释这张图"}
+            ],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "turn-1",
+                "content_item_kinds": ["user.text", "user.image", "user.text", "user.text"]
+            }
+        });
+        assert_eq!(
+            classify_user(&with_prompt),
+            Classification::RealUser {
+                text: "解释这张图".to_string(),
+                omitted: OmittedCounts {
+                    attachments: 1,
+                    runtime_injections: 2,
+                    ..OmittedCounts::default()
+                },
+            }
+        );
+
+        let image_only = json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "<image name=[Image #1] path=\"/Users/alice/secret.png\">"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                {"type": "input_text", "text": "</image>"}
+            ],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "turn-1",
+                "content_item_kinds": ["user.text", "user.image", "user.text"]
+            }
+        });
+        assert!(matches!(
+            classify_user(&image_only),
+            Classification::Indeterminate { ref reason }
+                if reason == "用户消息缺少有效的 input_text 正文块"
+        ));
     }
 }

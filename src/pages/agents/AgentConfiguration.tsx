@@ -5,6 +5,7 @@ import {
   appendAgentReturnToPath,
   type AgentReturnDescriptor,
 } from "../../shared/features/agent-navigation";
+import type { AgentInstallReadiness } from "../../shared/features/agent-install-readiness";
 import type { ProductDirectoryEntry } from "../../shared/features/directory";
 import type { ManagedAuthConsumer } from "../../shared/features/managed-auth";
 import {
@@ -70,12 +71,16 @@ function formatAssignmentCount(
 
 function AgentOverviewCard({
   entry,
+  installReadiness,
   effectiveSection,
   onSectionChange,
+  onBack,
 }: {
   entry: ProductDirectoryEntry;
+  installReadiness?: AgentInstallReadiness;
   effectiveSection: AgentSection;
   onSectionChange: (section: AgentSection) => void;
+  onBack: () => void;
 }) {
   const navigate = useNavigate();
   const managedConsumer = MANAGED_AUTH_CONSUMER_BY_AGENT[entry.agentId] ?? null;
@@ -180,6 +185,11 @@ function AgentOverviewCard({
             : (modelId ?? codexForwardedLabel ?? "已生效");
         hasConfiguredModel = true;
       } else if (
+        providerSummary.isPending ||
+        (managedOverview.isPending && managedOverview.failureCount === 0)
+      ) {
+        configValue = "读取中…";
+      } else if (
         live?.state === "missing" ||
         live?.state === "not_configured"
       ) {
@@ -270,6 +280,13 @@ function AgentOverviewCard({
       }
       break;
     }
+  }
+
+  const notInstalled =
+    installReadiness?.installState === "not_installed" &&
+    installReadiness.configurationEligibility.state !== "eligible";
+  if (notInstalled && !hasConfiguredModel && configValue === "尚未配置") {
+    configValue = "未安装";
   }
 
   let authValue = "暂无法确认";
@@ -396,7 +413,13 @@ function AgentOverviewCard({
     : 0;
 
   let nextStep: { label: string; hint: string; onAction: () => void };
-  if (
+  if (notInstalled) {
+    nextStep = {
+      label: "返回软件目录安装",
+      hint: `尚未检测到已安装的 ${entry.displayName}，请返回软件目录完成安装后再配置。`,
+      onAction: onBack,
+    };
+  } else if (
     managedConsumer &&
     primaryManagedConnection?.authStatus === "requires_reauth"
   ) {
@@ -525,6 +548,7 @@ function AgentOverviewCard({
 export function AgentConfiguration({
   entry,
   catalogEntry,
+  installReadiness,
   section,
   onSectionChange,
   onBack,
@@ -532,12 +556,16 @@ export function AgentConfiguration({
 }: {
   entry: ProductDirectoryEntry;
   catalogEntry: AgentCatalogEntry;
+  installReadiness?: AgentInstallReadiness;
   section: AgentSection;
   onSectionChange: (section: AgentSection) => void;
   onBack: () => void;
   keepingCurrent?: boolean;
 }) {
   const navigate = useNavigate();
+  const notInstalled =
+    installReadiness?.installState === "not_installed" &&
+    installReadiness.configurationEligibility.state !== "eligible";
   const sectionOptions = ALL_SECTION_OPTIONS.filter((option) => {
     if (option.id === "skills" || option.id === "mcp") {
       return entry.assignmentId !== null;
@@ -592,6 +620,14 @@ export function AgentConfiguration({
         <div className="fy-agent-config-identity">
           <BrandIconFrame asset={getAgentBrand(entry.agentId)} size="list" />
           <h1>{entry.displayName}</h1>
+          {notInstalled ? (
+            <span
+              className="fy-agent-directory-status"
+              data-status="not-installed"
+            >
+              未安装
+            </span>
+          ) : null}
         </div>
         <Button onClick={onBack}>返回</Button>
       </header>
@@ -604,8 +640,10 @@ export function AgentConfiguration({
 
       <AgentOverviewCard
         entry={entry}
+        installReadiness={installReadiness}
         effectiveSection={effectiveSection}
         onSectionChange={onSectionChange}
+        onBack={onBack}
       />
 
       <details key={entry.agentId} className="fy-agent-source-details">

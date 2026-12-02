@@ -141,15 +141,23 @@ pub fn extract_session_with_source(
     Ok((session, source))
 }
 
+fn parse_codex_source_version(raw: &str) -> Option<semver::Version> {
+    let trimmed = raw.trim();
+    let normalized = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    semver::Version::parse(normalized).ok()
+}
+
 /// Admission to structural classification, independent of native-write evidence.
 fn source_version_supported(rule: &dyn ExtractionRule, version: Option<&str>) -> bool {
     if rule.provider_id() == "codex" {
-        // The first fixture establishes the lower bound. Ordinary 0.x releases
-        // and headers without a version must still pass the same rollout checks.
+        // The first fixture establishes the lower bound (`>= 0.154.0`,
+        // including `1.0.0+`, prereleases, and optional leading `v`). Headers
+        // without a version must still pass the same rollout checks.
         return version.is_none_or(|raw| {
-            semver::Version::parse(raw).is_ok_and(|v| {
-                v.major == 0 && v >= semver::Version::new(0, 154, 0) && v.pre.is_empty()
-            })
+            parse_codex_source_version(raw).is_some_and(|v| v >= semver::Version::new(0, 154, 0))
         });
     }
     version_satisfies(version, rule.verified_versions())
@@ -401,7 +409,10 @@ pub fn normalize_version(raw: &str) -> Option<semver::Version> {
         .split_whitespace()
         .map(|part| part.trim_matches(|c: char| c == ',' || c == '(' || c == ')'))
         .find_map(|part| {
-            let candidate = part.strip_prefix('v').unwrap_or(part);
+            let candidate = part
+                .strip_prefix('v')
+                .or_else(|| part.strip_prefix('V'))
+                .unwrap_or(part);
             semver::Version::parse(candidate).ok()
         });
     token
@@ -541,13 +552,31 @@ mod tests {
     }
 
     #[test]
-    fn codex_source_range_only_accepts_ordinary_releases_or_an_absent_version() {
+    fn codex_source_range_accepts_v0_154_and_newer_including_prereleases_and_v_prefix() {
         let rule = rules::rule_for("codex").unwrap();
-        for version in ["0.154.0", "0.155.1", "0.166.0", "0.167.0", "0.200.0"] {
-            assert!(source_version_supported(rule, Some(version)));
+        for version in [
+            "0.154.0",
+            "v0.154.0",
+            "0.155.1",
+            "0.166.0",
+            "V0.166.0",
+            "0.167.0",
+            "0.171.0-alpha.1",
+            "0.200.0",
+            "1.0.0",
+            "1.0.0-rc.1",
+            "v1.2.3",
+        ] {
+            assert!(
+                source_version_supported(rule, Some(version)),
+                "expected codex source version {version} to be admitted"
+            );
         }
-        for version in ["0.153.0", "0.171.0-alpha.1", "1.0.0", "bad 0.166.0", ""] {
-            assert!(!source_version_supported(rule, Some(version)));
+        for version in ["0.153.0", "0.154.0-alpha.1", "bad 0.166.0", "vv0.166.0", ""] {
+            assert!(
+                !source_version_supported(rule, Some(version)),
+                "expected codex source version {version:?} to be rejected"
+            );
         }
         assert!(source_version_supported(rule, None));
         assert!(!source_version_supported(

@@ -75,6 +75,15 @@ pub struct MigratableSession {
     pub extraction: ExtractionReport,
 }
 
+impl MigratableSession {
+    /// Whether this session matched an exact fixture-verified rule version or
+    /// was admitted through Codex's tolerant structural compatibility checks.
+    pub fn extraction_compatibility_mode(&self) -> ExtractionCompatibilityMode {
+        self.extraction
+            .compatibility_mode(&self.origin.provider_id, self.origin.cli_version.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OriginIdentity {
@@ -126,6 +135,16 @@ impl MessageKind {
     }
 }
 
+/// Indicates whether extraction ran against an exact fixture-verified version
+/// or through Codex's tolerant structural compatibility checks on a newer or
+/// unlisted version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtractionCompatibilityMode {
+    Verified,
+    Tolerant,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExtractionReport {
@@ -138,6 +157,33 @@ pub struct ExtractionReport {
     pub open_user_messages: Vec<u32>,
     pub omitted: OmittedCounts,
     pub source_path_family: PathFamily,
+}
+
+impl ExtractionReport {
+    /// Derives compatibility mode from `origin.provider_id`, `origin.cli_version`,
+    /// and `rule_verified_versions` without widening the v1 package JSON schema.
+    pub fn compatibility_mode(
+        &self,
+        provider_id: &str,
+        cli_version: Option<&str>,
+    ) -> ExtractionCompatibilityMode {
+        if provider_id != "codex" {
+            return ExtractionCompatibilityMode::Verified;
+        }
+        let Some(raw) = cli_version else {
+            return ExtractionCompatibilityMode::Tolerant;
+        };
+        let verified: Vec<&str> = self
+            .rule_verified_versions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if super::extract::version_satisfies(Some(raw), &verified) {
+            ExtractionCompatibilityMode::Verified
+        } else {
+            ExtractionCompatibilityMode::Tolerant
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -833,5 +879,44 @@ mod tests {
         );
         assert_eq!(PathFamily::classify("relative/path"), PathFamily::Unknown);
         assert_eq!(PathFamily::classify(""), PathFamily::Unknown);
+    }
+
+    #[test]
+    fn extraction_compatibility_mode_distinguishes_verified_and_tolerant_codex_versions() {
+        let report = ExtractionReport {
+            rule_id: "codex.rollout.phase-v1".into(),
+            rule_verified_versions: vec!["=0.154.0".into(), "=0.166.0".into()],
+            open_user_messages: vec![],
+            omitted: OmittedCounts::default(),
+            source_path_family: PathFamily::Posix,
+        };
+        for version in ["0.154.0", "0.166.0", "v0.166.0", "V0.154.0"] {
+            assert_eq!(
+                report.compatibility_mode("codex", Some(version)),
+                ExtractionCompatibilityMode::Verified
+            );
+        }
+        for version in [
+            Some("0.180.0"),
+            Some("v0.180.0"),
+            Some("0.171.0-alpha.1"),
+            Some("1.0.0"),
+            None,
+        ] {
+            assert_eq!(
+                report.compatibility_mode("codex", version),
+                ExtractionCompatibilityMode::Tolerant
+            );
+        }
+        // Non-Codex providers only admit verified versions (Hermes intentionally
+        // carries no source cli_version).
+        assert_eq!(
+            report.compatibility_mode("hermes", None),
+            ExtractionCompatibilityMode::Verified
+        );
+        assert_eq!(
+            report.compatibility_mode("opencode", Some("1.18.30")),
+            ExtractionCompatibilityMode::Verified
+        );
     }
 }

@@ -1,3 +1,4 @@
+import { ClockCounterClockwiseIcon } from "@phosphor-icons/react/dist/csr/ClockCounterClockwise";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { classNames } from "../../shared/design-system/classNames";
 import { useAppUpdaterBadge } from "../../shared/features/app-updater";
@@ -118,6 +119,22 @@ export function TopBar() {
             }}
           >
             用量与额度
+          </Button>
+          <Button
+            className="fy-about-trigger"
+            data-testid="change-history-trigger"
+            aria-haspopup="dialog"
+            dialogOriginRef={changeHistoryOrigin}
+            onClick={() => {
+              setChangeHistoryOpen(true);
+            }}
+          >
+            <ClockCounterClockwiseIcon
+              size={15}
+              weight="regular"
+              aria-hidden="true"
+            />
+            变更历史
           </Button>
           <Button
             className="fy-about-trigger"

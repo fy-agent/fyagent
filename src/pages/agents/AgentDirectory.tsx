@@ -58,7 +58,6 @@ import {
   type AgentLifecycleActionView,
 } from "./useAgentLifecycleAction";
 import { AgentAuthStatusPanel } from "./AgentAuthStatusPanel";
-import { AgentSourceLinks } from "./AgentSourceLinks";
 import { AgentInstallConfirmation } from "./AgentInstallConfirmation";
 import { getAgentIntro } from "./intros";
 
@@ -227,12 +226,6 @@ function DirectoryCardShell({
           </p>
         ) : null}
         {authSlot}
-        {!configurable && entry.officialLinks.length > 0 ? (
-          <details className="fy-agent-source-details">
-            <summary>官方资料与许可</summary>
-            <AgentSourceLinks catalogLinks={entry.officialLinks} />
-          </details>
-        ) : null}
         <DirectoryActionFeedback error={error} success={success ?? null} />
       </div>
       <div className="fy-agent-directory-card-actions">

@@ -112,6 +112,8 @@ struct Payload {
     before: Device,
     after: Device,
     pointer_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database_path: Option<String>,
 }
 
 type WrittenFiles = Vec<(PathBuf, Option<String>)>;
@@ -145,6 +147,7 @@ pub(crate) struct Capture {
     paths: Vec<PathBuf>,
     track_pointer: bool,
     before: Device,
+    database_path: String,
 }
 
 pub(crate) enum Mutation<'a> {
@@ -277,12 +280,15 @@ impl Capture {
             paths(app)?
         };
         let mut draft = SnapshotDraft::capture(action, &summary, vec![app.into()], paths.clone())?;
+        let database_path =
+            crate::services::change_snapshot::business_database_identity(&state.db)?;
         let staged = Payload {
             app: app.into(),
             rows: RowChanges::unverified(rows.clone(), scope.clone()),
             before: before.clone(),
             after: before.clone(),
             pointer_changed: !database_only && AppType::from_str(app).is_ok(),
+            database_path: Some(database_path.clone()),
         };
         let mut stage_paths = vec![crate::config::get_app_config_dir().join("fyagent.db")];
         if staged.pointer_changed {
@@ -302,7 +308,11 @@ impl Capture {
             app: app.into(),
             rows,
             before,
+            database_path,
         })
+    }
+    pub(crate) fn preserve_staged(&mut self) {
+        self.draft.preserve_staged();
     }
     pub(crate) fn finish(self, state: &AppState) -> Result<Option<String>, AppError> {
         self.complete(state, true)
@@ -397,6 +407,7 @@ impl Capture {
                 before: self.before,
                 after,
                 pointer_changed,
+                database_path: Some(self.database_path),
             };
             domain_document(&payload)
         };
@@ -412,16 +423,22 @@ impl Capture {
             if pointer_unknown || runtime_unknown {
                 self.draft.preserve_staged();
             }
-            let files = self.draft.rollback_expected(&written);
+            let files = self.draft.rollback_expected_in_place(&written);
             let rows = revert_domain();
+            if files.is_err() || rows.is_err() {
+                self.draft.preserve_staged();
+            }
             files?;
             rows?;
             return Ok(None);
         }
-        match self.draft.commit_expected(domain.clone(), &written) {
+        match self.draft.publish_expected(domain.clone(), &written) {
             Ok(receipt) => Ok(receipt.map(|entry| entry.snapshot_id)),
             Err(error) => {
-                revert_domain()?;
+                if let Err(compensation) = revert_domain() {
+                    self.draft.preserve_staged();
+                    return Err(compensation);
+                }
                 Err(error)
             }
         }
@@ -431,6 +448,18 @@ impl Capture {
 pub(crate) struct ProviderDomain<'a>(pub(crate) &'a AppState);
 
 impl ProviderDomain<'_> {
+    fn verify_database_path(&self, p: &Payload) -> Result<(), AppError> {
+        let Some(recorded) = p.database_path.as_deref() else {
+            return Ok(());
+        };
+        let active = crate::services::change_snapshot::business_database_identity(&self.0.db)?;
+        if active != recorded {
+            return Err(AppError::Conflict(
+                "快照所属数据库与当前数据库不一致，已拒绝撤销".into(),
+            ));
+        }
+        Ok(())
+    }
     fn read(&self, p: &Payload) -> Result<(Image, Device), AppError> {
         let rows = self.0.db.observed_provider_rows(&p.app, &p.rows)?;
         let mut dev = device(
@@ -547,8 +576,29 @@ impl SnapshotDomain for ProviderDomain<'_> {
         let config = (app == AppType::OpenCode).then(crate::opencode_config::lock_opencode_config);
         Ok(Box::new((guard, activation, config)))
     }
+    fn verify_database_binding(
+        &self,
+        domain: &Value,
+        affected_paths: &[String],
+    ) -> Result<(), AppError> {
+        let p = payload(domain)?;
+        let touches_database =
+            !p.rows.before.is_empty() || !p.rows.after.is_empty() || !p.after.runtime.is_null();
+        if !touches_database {
+            return Ok(());
+        }
+        if p.database_path.is_some() {
+            self.verify_database_path(&p)
+        } else {
+            crate::services::change_snapshot::verify_legacy_database_identity(
+                &self.0.db,
+                affected_paths,
+            )
+        }
+    }
     fn conflict_paths(&self, domain: &Value) -> Result<Vec<String>, AppError> {
         let p = payload(domain)?;
+        self.verify_database_path(&p)?;
         let rows = self.0.db.observed_provider_rows(&p.app, &p.rows)?;
         let mut conflicts = Vec::new();
         if rows != p.rows.after {
@@ -580,6 +630,7 @@ impl SnapshotDomain for ProviderDomain<'_> {
     }
     fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError> {
         let p = payload(domain)?;
+        self.verify_database_path(&p)?;
         let (rows, dev) = self.read(&p)?;
         if rows != p.rows.after || dev.runtime != p.after.runtime {
             let path = db_path();
@@ -598,12 +649,14 @@ impl SnapshotDomain for ProviderDomain<'_> {
     }
     fn restore(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let p = payload(domain)?;
+        self.verify_database_path(&p)?;
         let (rows, dev): (Image, Device) =
             serde_json::from_value(current.clone()).map_err(|_| invalid())?;
         self.apply(&p, &rows, &p.rows.before, &dev, &p.before)
     }
     fn compensate(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let p = payload(domain)?;
+        self.verify_database_path(&p)?;
         let (rows, dev): (Image, Device) =
             serde_json::from_value(current.clone()).map_err(|_| invalid())?;
         if self.read(&p)? == (rows.clone(), dev.clone()) {

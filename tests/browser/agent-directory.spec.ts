@@ -239,9 +239,9 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
   for (const agentId of blocked) {
     const card = directory.locator(`[data-agent-id="${agentId}"]`);
     await expect(card.getByRole("button", { name: "进行配置" })).toHaveCount(0);
-    await expect(
-      card.getByText("官方资料与许可", { exact: true }),
-    ).toBeVisible();
+    await expect(card.getByText("官方资料与许可", { exact: true })).toHaveCount(
+      0,
+    );
   }
 
   await expect(directory.getByText(/“未确认”不等于“未安装”/)).toHaveCount(0);

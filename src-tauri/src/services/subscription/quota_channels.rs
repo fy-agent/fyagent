@@ -161,7 +161,8 @@ fn subscription_items(quota: SubscriptionQuota) -> Result<Vec<Item>, Reason> {
         return Err(match quota.credential_status {
             CredentialStatus::Expired
             | CredentialStatus::RefreshPending
-            | CredentialStatus::NotFound => CREDENTIALS,
+            | CredentialStatus::NotFound
+            | CredentialStatus::ParseError => CREDENTIALS,
             _ => REJECTED,
         });
     }
@@ -284,6 +285,52 @@ fn resolve(db: &Database, channel: &Channel, app_type: &AppType) -> Result<Provi
     ProviderCredentials::resolve(db, app_type.as_str(), &provider).map_err(|_| CREDENTIALS)
 }
 
+fn apply_zenmux_script_overrides(
+    endpoint: &mut String,
+    key: &mut String,
+    vendor: Option<&str>,
+    script: Option<&UsageScript>,
+) -> Result<(), Reason> {
+    if !vendor.is_some_and(|v| v.eq_ignore_ascii_case("zenmux")) {
+        return Ok(());
+    }
+    let Some(script) = script else {
+        return Ok(());
+    };
+    let custom_url = script
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let management_key = script
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(url) = custom_url {
+        if coding_plan::quota_endpoint(url)
+            .as_ref()
+            .and_then(url::Url::host_str)
+            != Some("zenmux.ai")
+        {
+            return Err(UNSUPPORTED);
+        }
+        *endpoint = url.to_owned();
+    }
+    if let Some(management_key) = management_key {
+        let effective_url = custom_url.unwrap_or(endpoint.as_str());
+        if coding_plan::quota_endpoint(effective_url)
+            .as_ref()
+            .and_then(url::Url::host_str)
+            != Some("zenmux.ai")
+        {
+            return Err(UNSUPPORTED);
+        }
+        *key = management_key.to_owned();
+    }
+    Ok(())
+}
+
 async fn read(db: Arc<Database>, channel: &Channel) -> Result<Vec<Item>, Reason> {
     let app_type = AppType::from_str(&channel.app_type).map_err(|_| UNSUPPORTED)?;
     if channel.kind == ChannelKind::OfficialSubscription {
@@ -320,23 +367,7 @@ async fn read(db: Arc<Database>, channel: &Channel) -> Result<Vec<Item>, Reason>
     }
     let script = script(&provider);
     let vendor = script.and_then(|s| s.coding_plan_provider.as_deref());
-    if vendor.is_some_and(|v| v.eq_ignore_ascii_case("zenmux")) {
-        if let Some((url, management_key)) =
-            script.and_then(|s| s.base_url.as_deref().zip(s.api_key.as_deref()))
-        {
-            if !url.trim().is_empty() && !management_key.trim().is_empty() {
-                if coding_plan::quota_endpoint(url)
-                    .as_ref()
-                    .and_then(url::Url::host_str)
-                    != Some("zenmux.ai")
-                {
-                    return Err(UNSUPPORTED);
-                }
-                endpoint = url.to_owned();
-                key = management_key.to_owned();
-            }
-        }
-    }
+    apply_zenmux_script_overrides(&mut endpoint, &mut key, vendor, script)?;
     if !coding_plan::supports_endpoint(&endpoint) {
         return Err(UNSUPPORTED);
     }
@@ -586,5 +617,55 @@ mod tests {
             assert_eq!(reading.reason.unwrap().code, SOURCE.code);
             assert!(reading.items.is_empty());
         }
+    }
+
+    #[test]
+    fn parse_error_credential_status_maps_to_credentials_unavailable() {
+        let quota = SubscriptionQuota::error(
+            "claude",
+            CredentialStatus::ParseError,
+            "invalid credentials json".to_owned(),
+        );
+        let err = subscription_items(quota).unwrap_err();
+        assert_eq!(err.code, CREDENTIALS.code);
+    }
+
+    #[test]
+    fn zenmux_script_api_key_falls_back_to_provider_base_url_and_blocks_non_zenmux_hosts() {
+        let mut endpoint = "https://zenmux.ai/api/anthropic".to_owned();
+        let mut key = "inference-key".to_owned();
+        let script = UsageScript {
+            enabled: true,
+            language: "javascript".to_owned(),
+            code: String::new(),
+            timeout: None,
+            api_key: Some("mgmt-key".to_owned()),
+            base_url: None,
+            access_token: None,
+            user_id: None,
+            template_type: Some("token_plan".to_owned()),
+            auto_query_interval: None,
+            access_key_id: None,
+            secret_access_key: None,
+            coding_plan_provider: Some("zenmux".to_owned()),
+            team_organization_id: None,
+            team_project_id: None,
+        };
+        apply_zenmux_script_overrides(&mut endpoint, &mut key, Some("zenmux"), Some(&script))
+            .unwrap();
+        assert_eq!(endpoint, "https://zenmux.ai/api/anthropic");
+        assert_eq!(key, "mgmt-key");
+
+        let mut evil_endpoint = "https://evil.example/v1".to_owned();
+        let mut evil_key = "inference-key".to_owned();
+        let err = apply_zenmux_script_overrides(
+            &mut evil_endpoint,
+            &mut evil_key,
+            Some("zenmux"),
+            Some(&script),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, UNSUPPORTED.code);
+        assert_eq!(evil_key, "inference-key");
     }
 }

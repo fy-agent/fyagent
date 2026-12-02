@@ -105,9 +105,7 @@ pub(crate) fn usage_fresh_input_reported_sql(alias: &str) -> String {
     format!(
         "(({alias}.input_reported OR {alias}.input_tokens > 0) AND
         (NOT {inclusive} OR {alias}.input_tokens = 0 OR
-            (({alias}.cache_read_reported OR {alias}.cache_read_tokens > 0)
-             AND ({alias}.input_token_semantics <> {INPUT_TOKEN_SEMANTICS_TOTAL}
-                  OR {alias}.cache_creation_reported OR {alias}.cache_creation_tokens > 0))))"
+            ({alias}.cache_read_reported OR {alias}.cache_read_tokens > 0)))"
     )
 }
 
@@ -120,14 +118,23 @@ pub(crate) fn rollup_fresh_input_reported_sql(alias: &str) -> String {
     format!(
         "COALESCE({alias}.fresh_input_reported, {alias}.request_count = 1 AND {detail_known}
         AND ({alias}.input_token_semantics <> {INPUT_TOKEN_SEMANTICS_FRESH} OR NOT ({inclusive_app})
-            OR (({alias}.cache_read_reported OR {alias}.cache_read_tokens > 0)
-                AND ({alias}.cache_creation_reported OR {alias}.cache_creation_tokens > 0))), 0)"
+            OR ({alias}.cache_read_reported OR {alias}.cache_read_tokens > 0)), 0)"
     )
 }
 
 pub(crate) fn rollup_priced_count_sql(alias: &str) -> String {
     format!("COALESCE({alias}.priced_count, {alias}.request_count = 1
         AND {alias}.provider_id <> '_grok_session' AND CAST({alias}.total_cost_usd AS REAL) > 0, 0)")
+}
+
+pub(crate) fn unmetered_error_sql(alias: &str) -> String {
+    format!(
+        "({alias}.status_code >= 400 \
+         AND {alias}.input_tokens = 0 AND {alias}.output_tokens = 0 \
+         AND {alias}.cache_read_tokens = 0 AND {alias}.cache_creation_tokens = 0 \
+         AND NOT {alias}.input_reported AND NOT {alias}.output_reported \
+         AND NOT {alias}.cache_read_reported AND NOT {alias}.cache_creation_reported)"
+    )
 }
 
 pub(crate) fn usage_total_reported_sql(alias: &str) -> String {
@@ -282,5 +289,66 @@ mod tests {
         let sql = format!("SELECT {expr} FROM proxy_request_logs l");
         let value: i64 = conn.query_row(&sql, [], |row| row.get(0)).unwrap();
         assert_eq!(value, 500);
+    }
+
+    #[test]
+    fn fresh_input_reported_does_not_require_cache_creation_for_inclusive_protocols() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (
+                request_id TEXT PRIMARY KEY,
+                app_type TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                input_token_semantics INTEGER NOT NULL DEFAULT 0,
+                input_reported INTEGER NOT NULL DEFAULT 0,
+                cache_read_reported INTEGER NOT NULL DEFAULT 0,
+                cache_creation_reported INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        for (id, app, input, cache_read, cache_read_reported) in [
+            ("grok-ok", "grokbuild", 1000, 400, 1),
+            ("gemini-ok", "gemini", 800, 0, 1),
+            ("codex-ok", "codex", 600, 200, 1),
+            ("codex-missing-read", "codex", 600, 0, 0),
+        ] {
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, app_type, input_tokens, cache_read_tokens,
+                    input_token_semantics, input_reported, cache_read_reported, cache_creation_reported
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 0)",
+                rusqlite::params![
+                    id,
+                    app,
+                    input,
+                    cache_read,
+                    INPUT_TOKEN_SEMANTICS_TOTAL,
+                    cache_read_reported
+                ],
+            )
+            .unwrap();
+        }
+        let expr = usage_fresh_input_reported_sql("l");
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT request_id, {expr} FROM proxy_request_logs l ORDER BY request_id"
+            ))
+            .unwrap();
+        let results: Vec<(String, bool)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            results,
+            vec![
+                ("codex-missing-read".to_string(), false),
+                ("codex-ok".to_string(), true),
+                ("gemini-ok".to_string(), true),
+                ("grok-ok".to_string(), true),
+            ]
+        );
     }
 }

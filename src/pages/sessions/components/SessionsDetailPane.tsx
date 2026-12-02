@@ -7,6 +7,7 @@ import { Button } from "../../../shared/ui/Button";
 import type { DialogOriginRef } from "../../../shared/ui/dialogOrigin";
 import { SessionUsageStrip } from "../../../shared/features/usage-quota-ui/SessionUsageStrip";
 import {
+  getSessionExtractionCompatibility,
   PROVIDER_LABELS,
   RESTORE_STAGE_LABELS,
   type LocalProviderProbe,
@@ -133,6 +134,9 @@ export function SessionsDetailPane({
       ? restoreAttemptFeedback(activeAttempt)
       : null;
 
+  const extractionCompatibility =
+    getSessionExtractionCompatibility(migratableSession);
+
   return (
     <main className="fy-sessions-detail-pane" aria-label="会话详情">
       {viewMode === "attempts" && activeAttempt ? (
@@ -248,6 +252,19 @@ export function SessionsDetailPane({
                     {PROVIDER_LABELS[selectedSession.providerId] ??
                       selectedSession.providerId}
                   </span>
+                  {extractionCompatibility.mode === "tolerant" &&
+                    extractionCompatibility.badgeText && (
+                      <span
+                        className="fy-session-item-provider-tag"
+                        title={extractionCompatibility.detailHint}
+                        style={{
+                          color: "var(--fy-text-secondary)",
+                          textTransform: "none",
+                        }}
+                      >
+                        {extractionCompatibility.badgeText}
+                      </span>
+                    )}
                   <span>
                     共{" "}
                     {conversationTurns.length > 0

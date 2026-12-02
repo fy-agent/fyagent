@@ -22,6 +22,7 @@ export interface SnapshotActionMeta {
 const ACTION_META: Readonly<Record<string, SnapshotActionMeta>> = {
   model_switch: { label: "模型切换", tone: "accent" },
   model_save: { label: "模型保存", tone: "accent" },
+  skill_batch_assign: { label: "Skills 批量分配", tone: "neutral" },
   skills_batch_assign: { label: "Skills 批量分配", tone: "neutral" },
   mcp_batch_assign: { label: "MCP 批量分配", tone: "neutral" },
 };

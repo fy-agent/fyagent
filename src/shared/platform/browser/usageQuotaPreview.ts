@@ -199,10 +199,10 @@ function aggregate(
       totalTokens: num(0),
       inputTokens: num(0),
       outputTokens: num(0),
-      cacheCreationTokens: miss(NO_CACHE),
-      cacheReadTokens: miss(NO_CACHE),
+      cacheCreationTokens: num(0),
+      cacheReadTokens: num(0),
       cacheHitRate: miss(NO_INPUT),
-      estimatedCostUsd: miss(NO_PRICE),
+      estimatedCostUsd: num(0),
       sourceIds: fallbackSources,
     };
   }
@@ -501,7 +501,11 @@ export function createBrowserUsageQuotaPort(): UsageQuotaPort {
     session: async (appType, sessionId) => {
       const normalized = normalizeApp(appType);
       const sources = buildSources(normalized);
-      if (normalized && UNSUPPORTED_APPS.has(normalized)) {
+      if (
+        (normalized && UNSUPPORTED_APPS.has(normalized)) ||
+        (sources.length > 0 &&
+          sources.every((s) => s.reason?.code === "no_log_source"))
+      ) {
         return {
           metrics: aggregate(
             [],

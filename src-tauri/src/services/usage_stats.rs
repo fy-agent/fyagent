@@ -362,6 +362,22 @@ fn folded_app_type_sql(column: &str) -> String {
     format!("CASE WHEN {column} = 'claude-desktop' THEN 'claude' ELSE {column} END")
 }
 
+/// 规范化代理行与会话日志行的 session_id：
+/// Codex / Grok Build 代理侧提取客户端会话 ID 时会加 `codex_` / `grokbuild_` 前缀，
+/// 剥离后与本地会话日志及会话中心的原始 ID 对齐。
+fn normalized_session_id_sql(alias: &str) -> String {
+    let data_source = data_source_expr(alias);
+    format!(
+        "CASE \
+            WHEN {data_source} = 'proxy' AND {alias}.app_type = 'codex' AND {alias}.session_id LIKE 'codex\\_%' ESCAPE '\\' \
+            THEN substr({alias}.session_id, 7) \
+            WHEN {data_source} = 'proxy' AND {alias}.app_type = 'grokbuild' AND {alias}.session_id LIKE 'grokbuild\\_%' ESCAPE '\\' \
+            THEN substr({alias}.session_id, 11) \
+            ELSE {alias}.session_id \
+        END"
+    )
+}
+
 /// SQL 片段：把日志/汇总行 LEFT JOIN 到 providers 表以取得供应商名称。
 /// `proxy_request_logs` 与 `usage_daily_rollups` 的 (provider_id, app_type)
 /// 形状相同，两者皆可作为 `log_alias`。providers 主键即 (id, app_type)，
@@ -977,8 +993,8 @@ impl Database {
 
     /// 单个会话的用量汇总（会话阅读页头部）：总 Token 和花费的口径同 Dashboard。
     ///
-    /// 只数会话日志导入的行：它们带客户端自己的会话 ID，经不经过路由都会导入；
-    /// 代理行的会话 ID 是代理侧推断的，未必对得上，两边都数还会重复。
+    /// 查询单个会话的用量汇总，包含本地会话日志以及跨源去重后的代理接管行
+    /// （按规范化后的 session_id 匹配，剥离 codex_/grokbuild_ 代理前缀）。
     /// 明细 30 天后汇总进按天表并删除（按天表没有会话维度），更早的会话查不到。
     pub fn get_session_usage_summary(
         &self,
@@ -996,7 +1012,8 @@ impl Database {
     ) -> Result<UsageSummary, AppError> {
         let fresh_input = fresh_input_sql("l");
         let app_type_expr = folded_app_type_sql("l.app_type");
-        let data_source = data_source_expr("l");
+        let session_expr = normalized_session_id_sql("l");
+        let dedup = effective_usage_log_filter("l");
         let sql = format!(
             "SELECT
                 COUNT(*),
@@ -1007,7 +1024,7 @@ impl Database {
                 COALESCE(SUM(l.cache_read_tokens), 0),
                 COALESCE(SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0)
              FROM proxy_request_logs l
-             WHERE l.session_id = ?1 AND {app_type_expr} = ?2 AND {data_source} <> 'proxy'"
+             WHERE NULLIF({session_expr}, '') = ?1 AND {app_type_expr} = ?2 AND {dedup}"
         );
 
         let result = conn.query_row(
@@ -4245,6 +4262,38 @@ mod tests {
         let empty = db.get_session_usage_summary("claude", "missing")?;
         assert_eq!(empty.total_requests, 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_session_usage_summary_includes_proxy_takeover_and_codex_prefix(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, total_cost_usd,
+                    latency_ms, status_code, created_at, session_id, data_source
+                ) VALUES
+                    ('p-claude', 'p1', 'claude', 'claude-sonnet-4-6', 100, 40, 200, '0.15', 0, 200, 1000, 'sess-proxy', 'proxy'),
+                    ('p-codex', 'p1', 'codex', 'gpt-5.4', 500, 50, 200, '0.25', 0, 200, 1000, 'codex_thread-abc', 'proxy')",
+                [],
+            )?;
+        }
+
+        let claude = db.get_session_usage_summary("claude", "sess-proxy")?;
+        assert_eq!(claude.total_requests, 1);
+        assert_eq!(claude.real_total_tokens, 340);
+        assert_eq!(claude.total_cost, "0.150000");
+
+        let codex = db.get_session_usage_summary("codex", "thread-abc")?;
+        assert_eq!(codex.total_requests, 1);
+        assert_eq!(codex.total_input_tokens, 300);
+        assert_eq!(codex.total_output_tokens, 50);
+        assert_eq!(codex.total_cache_read_tokens, 200);
+        assert_eq!(codex.real_total_tokens, 550);
         Ok(())
     }
 

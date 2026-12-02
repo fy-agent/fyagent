@@ -1083,9 +1083,9 @@ fn compute_delta(prev: &Option<CumulativeTokens>, current: &CumulativeTokens) ->
 }
 
 fn update_high_water(high_water: &mut CumulativeTokens, current: &CumulativeTokens) {
-    high_water.input_reported = current.input_reported;
-    high_water.output_reported = current.output_reported;
-    high_water.cache_read_reported = current.cache_read_reported;
+    high_water.input_reported |= current.input_reported;
+    high_water.output_reported |= current.output_reported;
+    high_water.cache_read_reported |= current.cache_read_reported;
     high_water.input = high_water.input.max(current.input);
     high_water.cached_input = high_water.cached_input.max(current.cached_input);
     high_water.output = high_water.output.max(current.output);
@@ -2196,6 +2196,12 @@ fn insert_codex_session_entry_on_conn(
         ),
     };
 
+    let cost_complete = pricing.as_ref().is_some_and(|p| {
+        delta.cache_read_reported
+            || delta.input == 0
+            || p.cache_read_cost_per_million == p.input_cost_per_million
+    });
+
     let inserted_rows = conn
         .prepare_cached(
             "INSERT OR IGNORE INTO proxy_request_logs (
@@ -2234,7 +2240,7 @@ fn insert_codex_session_entry_on_conn(
                 delta.cache_read_reported,
                 delta.input_reported,
                 delta.output_reported,
-                pricing.is_some(),
+                cost_complete,
             ]))
         .map_err(|e| AppError::Database(format!("插入 Codex 会话日志失败: {e}")))?;
 
@@ -4783,5 +4789,113 @@ mod tests {
         ];
 
         assert_eq!(parsed_latencies(&lines), vec![Some(30_090), Some(10_100)]);
+    }
+
+    #[test]
+    fn test_update_high_water_preserves_reported_flags_on_out_of_order_snapshots() {
+        let mut high_water = CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
+            input: 500,
+            cached_input: 200,
+            output: 100,
+        };
+        let partial_earlier = CumulativeTokens {
+            input_reported: true,
+            output_reported: false,
+            cache_read_reported: false,
+            input: 400,
+            cached_input: 0,
+            output: 0,
+        };
+        update_high_water(&mut high_water, &partial_earlier);
+        assert!(high_water.input_reported);
+        assert!(high_water.output_reported);
+        assert!(high_water.cache_read_reported);
+        assert_eq!(high_water.input, 500);
+        assert_eq!(high_water.cached_input, 200);
+        assert_eq!(high_water.output, 100);
+    }
+
+    #[test]
+    fn test_codex_cost_complete_requires_cache_read_when_cache_price_differs(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        conn.execute(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+             ) VALUES
+                ('codex-tiered', 'codex-tiered', '2.0', '8.0', '0.5', '0'),
+                ('codex-flat', 'codex-flat', '2.0', '8.0', '2.0', '0')",
+            [],
+        )?;
+        let mut cache = HashMap::new();
+        let mut suspected = 0;
+        let unreported_cache = DeltaTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: false,
+            input: 1000,
+            cached_input: 0,
+            output: 100,
+        };
+        let reported_cache = DeltaTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
+            input: 1000,
+            cached_input: 0,
+            output: 100,
+        };
+
+        assert!(insert_codex_session_entry_on_conn(
+            &conn,
+            "codex:tiered-unreported",
+            &unreported_cache,
+            "codex-tiered",
+            Some("s1"),
+            Some("2026-10-02T03:00:00Z"),
+            None,
+            &mut suspected,
+            &mut cache,
+        )?);
+        assert!(insert_codex_session_entry_on_conn(
+            &conn,
+            "codex:tiered-reported",
+            &reported_cache,
+            "codex-tiered",
+            Some("s1"),
+            Some("2026-10-02T03:00:01Z"),
+            None,
+            &mut suspected,
+            &mut cache,
+        )?);
+        assert!(insert_codex_session_entry_on_conn(
+            &conn,
+            "codex:flat-unreported",
+            &unreported_cache,
+            "codex-flat",
+            Some("s1"),
+            Some("2026-10-02T03:00:02Z"),
+            None,
+            &mut suspected,
+            &mut cache,
+        )?);
+
+        let complete = |id: &str| -> bool {
+            conn.query_row(
+                "SELECT cost_complete FROM proxy_request_logs WHERE request_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!complete("codex:tiered-unreported"));
+        assert!(complete("codex:tiered-reported"));
+        assert!(complete("codex:flat-unreported"));
+        Ok(())
     }
 }

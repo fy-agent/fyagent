@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   act,
@@ -17,6 +19,7 @@ import type {
   UndoChangeSnapshotResult,
 } from "@/shared/features/change-snapshots";
 import { ChangeHistoryDialog } from "@/shared/features/change-snapshots-ui/ChangeHistoryDialog";
+import { formatSnapshotActionLabel } from "@/shared/features/change-snapshots-ui/formatters";
 import { UndoToastRegion } from "@/shared/features/change-snapshots-ui/UndoToastRegion";
 import {
   notifyUndoableChange,
@@ -214,6 +217,8 @@ describe("UndoToastRegion", () => {
     expect(invalidatedKeys).toContainEqual(["fyagent", "skills"]);
     expect(invalidatedKeys).toContainEqual(["fyagent", "mcp"]);
     expect(invalidatedKeys).toContainEqual(["fyagent", "agents"]);
+    expect(invalidatedKeys).toContainEqual(["fyagent", "settings"]);
+    expect(invalidatedKeys).toContainEqual(["fyagent", "first-use-guide"]);
 
     act(() => {
       notifyUndoableChange({
@@ -656,6 +661,54 @@ describe("ChangeHistoryDialog and shell integration", () => {
     expect(
       await within(dialog).findByText("切换 Codex 模型为 DeepSeek"),
     ).toBeVisible();
+  });
+
+  it("opens ChangeHistoryDialog directly from the TopBar 变更历史 trigger", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    render(
+      <FeatureProvider ports={ports}>
+        <TopBar />
+      </FeatureProvider>,
+    );
+
+    await user.click(screen.getByTestId("change-history-trigger"));
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "变更历史与备份恢复",
+    });
+    expect(dialog).toBeVisible();
+  });
+
+  it("formats both singular and plural skill batch assignment action types and keeps undo toasts stacked above dialogs without blocking clicks", () => {
+    expect(formatSnapshotActionLabel("skill_batch_assign")).toEqual({
+      label: "Skills 批量分配",
+      tone: "neutral",
+    });
+    expect(formatSnapshotActionLabel("skills_batch_assign")).toEqual({
+      label: "Skills 批量分配",
+      tone: "neutral",
+    });
+
+    const css = readFileSync(
+      path.resolve(
+        process.cwd(),
+        "src",
+        "shared",
+        "features",
+        "change-snapshots-ui",
+        "change-snapshots.css",
+      ),
+      "utf8",
+    );
+    expect(css).toMatch(
+      /\.fy-undo-toast-region\s*\{[^}]*z-index:\s*320;[^}]*bottom:\s*84px;[^}]*pointer-events:\s*none;/s,
+    );
+    expect(css).toMatch(/\.fy-undo-toast\s*\{[^}]*pointer-events:\s*auto;/s);
   });
 });
 

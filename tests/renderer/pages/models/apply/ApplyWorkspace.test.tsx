@@ -410,21 +410,20 @@ describe("ApplyWorkspace", () => {
     expect(
       screen.queryByRole("heading", { name: "应用结果" }),
     ).not.toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "失败或中断时" })).toBeVisible();
+    expect(
+      screen.queryByRole("heading", { name: "失败或中断时" }),
+    ).not.toBeInTheDocument();
     expect(
       screen.getByText(
         "FyAgent 当前 Provider、Codex 当前 Provider、Codex 配置文件",
       ),
     ).toBeVisible();
-    expect(screen.getByText("配置详情").closest("details")).not.toHaveAttribute(
-      "open",
-    );
+    const details = screen.getByText("配置详情").closest("details");
+    expect(details).not.toHaveAttribute("open");
     expect(
       screen.queryByText(plan.currentProviderCode),
     ).not.toBeInTheDocument();
-    expect(
-      screen.getByText("不会自动再次修改", { exact: false }),
-    ).toBeVisible();
+    expect(details).toHaveTextContent("不会自动再次修改");
     expect(
       screen.queryByRole("button", { name: "取消" }),
     ).not.toBeInTheDocument();

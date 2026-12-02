@@ -413,3 +413,324 @@ fn old_single_target_snapshot_still_undoes() {
     );
     assert!(!fixture.apps(&id).workbuddy);
 }
+
+fn create_dir_symlink(source: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::os::unix::fs::symlink(source, dest)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::os::windows::fs::symlink_dir(source, dest)
+    }
+}
+
+fn remove_dir_symlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        fs::remove_file(path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        fs::remove_dir(path)
+    }
+}
+
+fn can_create_dir_symlink(root: &Path) -> bool {
+    let probe_src = root.join(".symlink-probe-src");
+    let probe_dst = root.join(".symlink-probe-dst");
+    let _ = fs::create_dir_all(&probe_src);
+    let ok = match create_dir_symlink(&probe_src, &probe_dst) {
+        Ok(()) => {
+            let _ = remove_dir_symlink(&probe_dst);
+            true
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1314) =>
+        {
+            false
+        }
+        Err(error) => panic!("unexpected symlink probe failure: {error}"),
+    };
+    let _ = fs::remove_dir_all(&probe_src);
+    ok
+}
+
+fn enable_symlink_sync_for_test() {
+    use crate::services::skill::SyncMethod;
+    let mut settings = settings::get_settings();
+    settings.claude_config_dir = None;
+    settings.codex_config_dir = None;
+    settings.skill_sync_method = SyncMethod::Symlink;
+    settings::replace_settings_in_memory_for_test(settings);
+}
+
+#[test]
+#[serial_test::serial]
+fn observed_skill_adopted_with_symlink_undoes_and_compensates_in_dependency_order() {
+    use SkillTargetId::{Claude, QoderWork};
+    let fixture = Fixture::new();
+    if !can_create_dir_symlink(fixture._home.path()) {
+        return;
+    }
+    enable_symlink_sync_for_test();
+
+    let directory = "adopted-symlink";
+    let id = "local:adopted-symlink";
+    let observed = Resource::resolve(directory, Some(QoderWork)).unwrap();
+    write_skill(&observed, "Adopted Symlink");
+    let input = fs::read(observed.join("SKILL.md")).unwrap();
+
+    let snapshot = apply_operations(&fixture.db, &[operation(id, Claude, true)])
+        .unwrap()
+        .unwrap();
+    let source = Resource::resolve(directory, None).unwrap();
+    let claude = Resource::resolve(directory, Some(Claude)).unwrap();
+    assert!(source.is_dir());
+    assert!(fs::symlink_metadata(&claude)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(claude.join("SKILL.md")).unwrap(), input);
+    let apps = fixture.apps(id);
+    assert!(apps.claude && apps.qoderwork);
+
+    // Block DB deletion during undo so Selection::replace must compensate by
+    // restoring SSOT first and recreating the Claude symlink second.
+    fixture
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_skill_delete BEFORE DELETE ON skills
+             BEGIN SELECT RAISE(ABORT, 'rejected delete'); END;",
+        )
+        .unwrap();
+    let domain = SkillAssignmentDomain(&fixture.db);
+    assert!(undo(&snapshot, false, None, &domain).is_err());
+    assert!(source.is_dir());
+    assert!(fs::symlink_metadata(&claude)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(claude.join("SKILL.md")).unwrap(), input);
+    assert!(fixture.db.get_installed_skill(id).unwrap().is_some());
+
+    fixture
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_skill_delete;")
+        .unwrap();
+    assert_eq!(
+        undo(&snapshot, false, None, &domain).unwrap().status,
+        "undone"
+    );
+    assert!(fixture.db.get_installed_skill(id).unwrap().is_none());
+    assert_eq!(fs::read(observed.join("SKILL.md")).unwrap(), input);
+    assert!(!source.exists());
+    assert!(fs::symlink_metadata(&claude).is_err());
+}
+
+#[test]
+#[serial_test::serial]
+fn adopted_skill_forward_failure_retains_ssot_when_link_rollback_fails() {
+    use rusqlite::hooks::Action;
+    use SkillTargetId::{Claude, QoderWork, WorkBuddy};
+
+    let fixture = Fixture::new();
+    if !can_create_dir_symlink(fixture._home.path()) {
+        return;
+    }
+    enable_symlink_sync_for_test();
+
+    let directory = "adopted-link-retained";
+    let id = "local:adopted-link-retained";
+    let observed = Resource::resolve(directory, Some(QoderWork)).unwrap();
+    write_skill(&observed, "Adopted Link Retained");
+    let input = fs::read(observed.join("SKILL.md")).unwrap();
+
+    let source = Resource::resolve(directory, None).unwrap();
+    let claude = Resource::resolve(directory, Some(Claude)).unwrap();
+    let root = claude.parent().unwrap().to_path_buf();
+    let held_root = root.with_file_name("saved-claude-skills");
+    {
+        let connection = fixture.db.conn.lock().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_workbuddy BEFORE UPDATE OF enabled_workbuddy ON skills
+                 WHEN NEW.enabled_workbuddy=1
+                 BEGIN SELECT RAISE(ABORT, 'rejected workbuddy'); END;",
+            )
+            .unwrap();
+        let root = root.clone();
+        let held_root = held_root.clone();
+        let mut moved = false;
+        // Wait for the UPDATE that records Claude's flag after adoption + symlink creation.
+        connection.update_hook(Some(move |action, _: &str, table: &str, _: i64| {
+            if !moved
+                && action == Action::SQLITE_UPDATE
+                && table == "skills"
+                && fs::rename(&root, &held_root).is_ok()
+            {
+                moved = true;
+                let _ = create_dir_symlink(&held_root, &root);
+            }
+        }));
+    }
+
+    let error = apply_operations(
+        &fixture.db,
+        &[operation(id, Claude, true), operation(id, WorkBuddy, true)],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("未能恢复"), "{error:#}");
+    // Newly adopted SSOT must stay intact while the Claude symlink could not be removed.
+    assert!(source.is_dir());
+
+    remove_dir_symlink(&root).unwrap();
+    fs::rename(&held_root, &root).unwrap();
+    assert!(fs::symlink_metadata(&claude)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(claude.join("SKILL.md")).unwrap(), input);
+    assert!(fixture.db.get_installed_skill(id).unwrap().is_none());
+
+    let history = fixture.new_history();
+    assert_eq!(history.len(), 1);
+    let domain = SkillAssignmentDomain(&fixture.db);
+    let result = undo(&history[0].snapshot_id, false, None, &domain).unwrap();
+    assert_eq!(result.status, "undone");
+    assert!(fs::symlink_metadata(&claude).is_err());
+    assert!(!source.exists());
+    assert_eq!(fs::read(observed.join("SKILL.md")).unwrap(), input);
+}
+
+#[test]
+#[serial_test::serial]
+fn crash_after_symlink_creation_before_publish_remains_undoable_on_restart() {
+    use SkillTargetId::{Claude, QoderWork};
+
+    let fixture = Fixture::new();
+    if !can_create_dir_symlink(fixture._home.path()) {
+        return;
+    }
+    enable_symlink_sync_for_test();
+
+    let directory = "crash-after-link";
+    let id = "local:crash-after-link";
+    let observed = Resource::resolve(directory, Some(QoderWork)).unwrap();
+    write_skill(&observed, "Crash After Link");
+    let input = fs::read(observed.join("SKILL.md")).unwrap();
+
+    TEST_SIMULATE_CRASH_AFTER_FIRST_STEP.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = apply_operations(&fixture.db, &[operation(id, Claude, true)]).unwrap_err();
+    TEST_SIMULATE_CRASH_AFTER_FIRST_STEP.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(err.to_string().contains("simulated crash"), "{err:#}");
+
+    let source = Resource::resolve(directory, None).unwrap();
+    let claude = Resource::resolve(directory, Some(Claude)).unwrap();
+    assert!(source.is_dir());
+    assert!(fs::symlink_metadata(&claude)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(fixture.db.get_installed_skill(id).unwrap().is_some());
+
+    let history = fixture.new_history();
+    assert_eq!(history.len(), 1);
+    assert!(history[0].can_undo);
+    assert!(history[0].summary.starts_with("恢复中断操作"));
+
+    let domain = SkillAssignmentDomain(&fixture.db);
+    let first = undo(&history[0].snapshot_id, false, None, &domain).unwrap();
+    assert_eq!(first.status, "conflict");
+    assert!(first
+        .conflict_paths
+        .contains(&crate::config::display_user_path(&claude)));
+
+    let undone = undo(
+        &history[0].snapshot_id,
+        true,
+        Some(&first.conflict_paths),
+        &domain,
+    )
+    .unwrap();
+    assert_eq!(undone.status, "undone");
+    assert!(fs::symlink_metadata(&claude).is_err());
+    assert!(!source.exists());
+    assert!(fixture.db.get_installed_skill(id).unwrap().is_none());
+    assert_eq!(fs::read(observed.join("SKILL.md")).unwrap(), input);
+}
+
+#[test]
+#[serial_test::serial]
+fn expected_identity_rejects_drifted_skill_before_writing_and_accepts_current_view() {
+    use SkillTargetId::{QoderWork, WorkBuddy};
+
+    let fixture = Fixture::new();
+    let id = fixture.install("identity-check");
+    let observed = SkillService::get_all_installed(&fixture.db)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == id)
+        .unwrap();
+    let mut identity = serde_json::to_value(&observed).unwrap();
+    identity.as_object_mut().unwrap().remove("apps");
+
+    // Mutate the skill's content hash in DB before applying the stale preview.
+    let mut updated = fixture.db.get_installed_skill(&id).unwrap().unwrap();
+    updated.content_hash = Some("new-hash-v2".into());
+    fixture.db.save_skill(&updated).unwrap();
+
+    for stale in [identity.clone(), Value::String(identity.to_string())] {
+        let err = apply_operations(
+            &fixture.db,
+            &[
+                BatchToggleOperation {
+                    id: id.clone(),
+                    target: QoderWork.as_str().into(),
+                    enabled: true,
+                    expected_identity: Some(stale),
+                },
+                operation(&id, WorkBuddy, true),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<AppError>(), Some(AppError::Conflict(_))),
+            "expected Conflict error, got {err:#}"
+        );
+        assert!(!fixture.apps(&id).qoderwork);
+        assert!(!fixture.apps(&id).workbuddy);
+        assert!(!Resource::resolve("identity-check", Some(QoderWork))
+            .unwrap()
+            .exists());
+        assert!(fixture.new_history().is_empty());
+    }
+
+    // Re-read the current view and confirm matching identity succeeds.
+    let fresh = SkillService::get_all_installed(&fixture.db)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == id)
+        .unwrap();
+    let mut fresh_identity = serde_json::to_value(&fresh).unwrap();
+    fresh_identity.as_object_mut().unwrap().remove("apps");
+    let snapshot = apply_operations(
+        &fixture.db,
+        &[BatchToggleOperation {
+            id: id.clone(),
+            target: QoderWork.as_str().into(),
+            enabled: true,
+            expected_identity: Some(fresh_identity),
+        }],
+    )
+    .unwrap();
+    assert!(snapshot.is_some());
+    assert!(fixture.apps(&id).qoderwork);
+}

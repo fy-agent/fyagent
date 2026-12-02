@@ -163,7 +163,34 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
     });
   };
 
-  const handlePreviewSave = async () => {
+  const applyOmpPreview = async (preview: OmpSavePreview, revision: number) => {
+    const result = await ports.ompModels.applySave({
+      planId: preview.planId,
+      planDigest: preview.planDigest,
+    });
+    markFirstUseGuideCompleted(queryClient, ports);
+    if (isChangeSnapshotId(result.snapshotId)) {
+      notifyUndoableChange({
+        snapshotId: result.snapshotId,
+        summary: "保存 Oh My Pi (omp) 模型配置",
+        apps: ["omp"],
+      });
+    }
+    await configQuery.refetch();
+    commit.commitRevision(revision);
+    if (commit.isCurrentRevision(revision)) {
+      setDraftState(null);
+      setSelection(`existing:${result.provider.id}`);
+    }
+    setNotice({
+      tone: "info",
+      title: "已写入 omp 配置文件",
+      description:
+        "请退出正在运行的 omp 会话后重新启动，新会话将读取最新模型设置。",
+    });
+  };
+
+  const handleSave = async () => {
     if (!read || busy || !editable) return;
     const nextErrors = validateOmpDraft(draft, selectedProvider, read);
     if (Object.keys(nextErrors).length > 0) {
@@ -173,10 +200,11 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
     setBusy(true);
     setNotice(null);
     const rev = commit.captureRevision();
+    let preview: OmpSavePreview;
+    let request: OmpSaveRequest;
     try {
-      const request = buildOmpSaveRequest(draft, selectedProvider, read);
-      const preview = await ports.ompModels.previewSave(request);
-      setPendingSave({ request, preview, revision: rev });
+      request = buildOmpSaveRequest(draft, selectedProvider, read);
+      preview = await ports.ompModels.previewSave(request);
     } catch (err) {
       const code = ompErrorCode(err);
       setNotice({
@@ -186,7 +214,34 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
             ? "配置文件已在外部修改，请先点击“重新读取”"
             : code === "invalid_input"
               ? "输入参数不符合 omp YAML 规范，请检查字段"
-              : "生成保存预览失败",
+              : "保存 omp 配置前校验失败",
+      });
+      setBusy(false);
+      return;
+    }
+    if (preview.warnings.length > 0) {
+      setPendingSave({ request, preview, revision: rev });
+      setBusy(false);
+      return;
+    }
+    if (preview.changedFiles.length === 0) {
+      setNotice({
+        tone: "info",
+        title: "配置未变化，无需修改文件。",
+      });
+      setBusy(false);
+      return;
+    }
+    try {
+      await applyOmpPreview(preview, rev);
+    } catch (err) {
+      const code = ompErrorCode(err);
+      setNotice({
+        tone: "error",
+        title:
+          code === "stale"
+            ? "保存前检测到外部并发修改，未覆盖文件"
+            : "写入 omp 配置失败，原文件已保持不变",
       });
     } finally {
       setBusy(false);
@@ -199,28 +254,7 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
     setPendingSave(null);
     setBusy(true);
     try {
-      const result = await ports.ompModels.applySave({
-        planId: currentPending.preview.planId,
-        planDigest: currentPending.preview.planDigest,
-      });
-      await configQuery.refetch();
-      commit.commitRevision(currentPending.revision);
-      markFirstUseGuideCompleted(queryClient, ports);
-      setDraftState(null);
-      setSelection(`existing:${result.provider.id}`);
-      if (isChangeSnapshotId(result.snapshotId)) {
-        notifyUndoableChange({
-          snapshotId: result.snapshotId,
-          summary: "保存 Oh My Pi (omp) 模型配置",
-          apps: ["omp"],
-        });
-      }
-      setNotice({
-        tone: "info",
-        title: "已写入 omp 配置文件",
-        description:
-          "请退出正在运行的 omp 会话后重新启动，新会话将读取最新模型设置。",
-      });
+      await applyOmpPreview(currentPending.preview, currentPending.revision);
     } catch (err) {
       const code = ompErrorCode(err);
       setNotice({
@@ -284,10 +318,10 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
           }
           onClick={(e) => {
             saveOriginRef.current = e.currentTarget;
-            void handlePreviewSave();
+            void handleSave();
           }}
         >
-          {busy ? "处理中…" : "预览并保存"}
+          {busy ? "保存中…" : "保存并应用"}
         </Button>
       </ModelsPanelHeader>
 
@@ -635,6 +669,15 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
               <p>
                 默认模型：<code>{pendingSave.preview.defaultModel}</code>
               </p>
+            ) : null}
+            {pendingSave.preview.warnings.length > 0 ? (
+              <InlineNotice tone="warning">
+                <ul>
+                  {pendingSave.preview.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              </InlineNotice>
             ) : null}
             {pendingSave.preview.changedFiles.length === 0 ? (
               <InlineNotice tone="info">

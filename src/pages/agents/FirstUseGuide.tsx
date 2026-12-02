@@ -202,11 +202,12 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
     try {
       await queryClient.cancelQueries({ queryKey: featureKeys.firstUseGuide });
       const state = await ports.settings.dismissFirstUseGuide();
-      queryClient.setQueryData(featureKeys.firstUseGuide, state);
+      const shouldNavigate = mounted.current && visibleRef.current;
       publishDismissal("idle");
-      if (mounted.current && visibleRef.current) {
+      if (shouldNavigate) {
         navigate(destination);
       }
+      queryClient.setQueryData(featureKeys.firstUseGuide, state);
     } catch {
       publishDismissal("error");
     } finally {
@@ -234,9 +235,21 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
             queryKey: featureKeys.firstUseGuide,
           });
           const state = await ports.settings.dismissFirstUseGuide();
-          queryClient.setQueryData(featureKeys.firstUseGuide, state);
+          const shouldContinue = mounted.current && visibleRef.current;
           publishDismissal("idle");
-          if (!mounted.current || !visibleRef.current) return;
+          if (shouldContinue) {
+            if (onConfigure) {
+              onConfigure({
+                agentId,
+                intent,
+                existingSummary,
+              });
+            } else {
+              setSearchParams({ target: agentId, section: "models", intent });
+            }
+          }
+          queryClient.setQueryData(featureKeys.firstUseGuide, state);
+          return;
         } catch {
           publishDismissal("error");
           return;

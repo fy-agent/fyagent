@@ -436,7 +436,7 @@ impl ProviderService {
             _ => return ClaudeQuickSetupOutcome::stale(),
         }
         let _scope = crate::config::file_mutation_scope();
-        let Ok(snapshot) = super::snapshot::Capture::start(
+        let Ok(mut snapshot) = super::snapshot::Capture::start(
             state,
             "claude",
             "model_save",
@@ -495,6 +495,9 @@ impl ProviderService {
                 Err(_) => return ClaudeQuickSetupOutcome::unknown(),
             }
         } else {
+            if overall == ClaudeOverall::Unknown {
+                snapshot.preserve_staged();
+            }
             None
         };
         ClaudeQuickSetupOutcome {

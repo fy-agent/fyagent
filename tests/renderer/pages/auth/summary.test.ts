@@ -147,6 +147,14 @@ describe("managed auth summaries", () => {
 
   it("keeps all-connected and no-position groups explicit", () => {
     expect(
+      fixtureSummary([managedAuthOverviewFixture().connections[0]]),
+    ).toMatchObject({
+      connected: 1,
+      total: 1,
+      label: "已连接",
+      tone: "accent",
+    });
+    expect(
       fixtureSummary(managedAuthOverviewFixture().connections),
     ).toMatchObject({
       connected: 4,

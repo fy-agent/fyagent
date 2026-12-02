@@ -210,7 +210,10 @@ export function ConnectionsView({
       )
     : [];
   return (
-    <CatalogMasterDetail className="fy-auth-master-detail">
+    <CatalogMasterDetail
+      className="fy-auth-master-detail"
+      defaultRailWidth={316}
+    >
       <CatalogRail
         ariaLabel="软件连接列表"
         title="软件连接"

@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 mod recovery;
 mod storage;
 mod undo;
+pub(crate) use storage::{business_database_identity, verify_legacy_database_identity};
 pub(crate) use undo::{undo, SnapshotDomain, UndoChangeSnapshotResult};
 
 static TRANSACTION: Mutex<()> = Mutex::new(());
@@ -401,6 +402,13 @@ impl SnapshotDraft {
 
     pub(crate) fn rollback_expected(
         mut self,
+        expected: &[(PathBuf, Option<String>)],
+    ) -> Result<(), AppError> {
+        self.rollback_expected_in_place(expected)
+    }
+
+    pub(crate) fn rollback_expected_in_place(
+        &mut self,
         expected: &[(PathBuf, Option<String>)],
     ) -> Result<(), AppError> {
         as_user(|| self.restore_owned(&expected.iter().cloned().collect()))

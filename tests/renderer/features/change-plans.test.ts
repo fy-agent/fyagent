@@ -6,6 +6,7 @@ import {
   parseChangeJobSnapshot,
   parseChangePlan,
 } from "@/shared/features/change-plans";
+import { createApplyViewModel } from "@/shared/features/change-plans-ui/view-model";
 import {
   changeJobWire,
   changePlanUpsertWire,
@@ -230,5 +231,18 @@ describe("Change Plan strict wire parsers", () => {
         planDigest: "not-a-valid-sha256-hex-digest",
       }),
     ).toThrow("Change Plan is unavailable");
+  });
+
+  it("uses concise preview copy in createApplyViewModel", () => {
+    const view = createApplyViewModel(changePlanWire, null, {
+      busy: false,
+      error: null,
+      nowMs: (changePlanWire.createdAt + 10) * 1000,
+    });
+    expect(view.mode).toBe("preview");
+    expect(view.description).toBe("确认后将自动备份并写入以下设置。");
+    expect(view.preview?.recovery.interruptionLabel).toContain(
+      "不会自动再次修改",
+    );
   });
 });

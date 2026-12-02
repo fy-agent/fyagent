@@ -301,6 +301,7 @@ impl Database {
                 request_model TEXT NOT NULL DEFAULT '',
                 pricing_model TEXT NOT NULL DEFAULT '',
                 request_count INTEGER NOT NULL DEFAULT 0,
+                metered_request_count INTEGER,
                 success_count INTEGER NOT NULL DEFAULT 0,
                 input_tokens INTEGER NOT NULL DEFAULT 0,
                 output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -467,6 +468,15 @@ impl Database {
             "in_failover_queue",
             "BOOLEAN NOT NULL DEFAULT 0",
         )?;
+
+        if Self::table_exists(conn, "usage_daily_rollups")? {
+            Self::add_column_if_missing(
+                conn,
+                "usage_daily_rollups",
+                "metered_request_count",
+                "INTEGER",
+            )?;
+        }
 
         // 删除旧的 failover_queue 表（如果存在）
         let _ = conn.execute("DROP INDEX IF EXISTS idx_failover_queue_order", []);
@@ -659,6 +669,12 @@ impl Database {
                         if Self::has_column(conn, "usage_daily_rollups", "provider_id")? {
                             // v28 counted positive Grok lower bounds as complete.
                             conn.execute("UPDATE usage_daily_rollups SET priced_count = 0 WHERE provider_id = '_grok_session' AND priced_count IS NOT NULL", [])?;
+                            Self::add_column_if_missing(
+                                conn,
+                                "usage_daily_rollups",
+                                "metered_request_count",
+                                "INTEGER",
+                            )?;
                         }
                         Self::set_user_version(conn, 29)?;
                     }

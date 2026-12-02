@@ -54,6 +54,19 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
+fn normalize_projection_link_target(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(raw) = path.to_str() {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
 impl Tree {
     pub(super) fn capture(path: &Path, source: &Path) -> Result<Self> {
         SkillService::require_writable_skill_path(
@@ -72,7 +85,9 @@ impl Tree {
             );
             let target = target.ok_or_else(|| anyhow!("SKILL_LINK_READ_ONLY"))?;
             ensure!(fs::read_link(path)? == target, "Skill 链接已变更");
-            return if target == source {
+            return if normalize_projection_link_target(&target)
+                == normalize_projection_link_target(source)
+            {
                 Ok(Self::ProjectionLink)
             } else {
                 Ok(Self::ProjectionAlias(target))

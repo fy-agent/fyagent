@@ -30,7 +30,9 @@ import {
   formatTimestampFull,
   formatTimestampShort,
   formatTokenCount,
+  formatUsageSourceLabel,
   formatUsdCost,
+  getUsageSourceKind,
   isStaleTimestamp,
   pickDefaultTrendDate,
   quotaChannelIdentity,
@@ -654,6 +656,7 @@ export function UsageQuotaPanel({
   const [days, setDays] = useState<UsageRangeDays>(defaultDays);
   const [appType, setAppType] = useState("");
   const [modelInput, setModelInput] = useState("");
+  const [debouncedModelInput, setDebouncedModelInput] = useState("");
   const [chartMetric, setChartMetric] = useState<ChartMetric>("tokens");
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [hoveredDate, setHoveredDate] = useState<string | null>(null);
@@ -661,12 +664,37 @@ export function UsageQuotaPanel({
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<SyncFeedback | null>(null);
   const [quotaRefreshEpoch, setQuotaRefreshEpoch] = useState(0);
-  const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
+  const [discoveredModelsByApp, setDiscoveredModelsByApp] = useState<
+    Record<string, string[]>
+  >({});
   const [lastModelSnapshot, setLastModelSnapshot] =
     useState<UsageDayBreakdown | null>(null);
 
+  useEffect(() => {
+    if (modelInput === debouncedModelInput) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedModelInput(modelInput);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [modelInput, debouncedModelInput]);
+
+  const applyModelImmediately = (nextModel: string) => {
+    setModelInput(nextModel);
+    setDebouncedModelInput(nextModel);
+  };
+
+  const handleModelInputChange = (nextModel: string) => {
+    if (nextModel.trim() === "") {
+      applyModelImmediately(nextModel);
+    } else {
+      setModelInput(nextModel);
+    }
+  };
+
   const normalizedApp = appType.trim() || null;
-  const normalizedModel = modelInput.trim() || null;
+  const normalizedModel = debouncedModelInput.trim() || null;
+  const appScopeKey = normalizedApp ?? "__all__";
+  const discoveredModels = discoveredModelsByApp[appScopeKey] ?? [];
 
   const dashboardQuery = useQuery({
     queryKey: featureKeys.usageQuotaDashboard(
@@ -718,7 +746,8 @@ export function UsageQuotaPanel({
     dayBreakdownQuery.data.byModel.length > 0
   ) {
     setLastModelSnapshot(dayBreakdownQuery.data);
-    const nextModels = new Set(discoveredModels);
+    const existing = discoveredModelsByApp[appScopeKey] ?? [];
+    const nextModels = new Set(existing);
     let changed = false;
     for (const item of dayBreakdownQuery.data.byModel) {
       if (!nextModels.has(item.model)) {
@@ -727,7 +756,10 @@ export function UsageQuotaPanel({
       }
     }
     if (changed) {
-      setDiscoveredModels(Array.from(nextModels).sort());
+      setDiscoveredModelsByApp((prev) => ({
+        ...prev,
+        [appScopeKey]: Array.from(nextModels).sort(),
+      }));
     }
   }
 
@@ -936,7 +968,7 @@ export function UsageQuotaPanel({
               list={modelListId}
               value={modelInput}
               placeholder="全部模型（可输入筛选）"
-              onChange={(event) => setModelInput(event.target.value)}
+              onChange={(event) => handleModelInputChange(event.target.value)}
               className="fy-uq-model-input"
             />
             {modelInput.length > 0 ? (
@@ -944,7 +976,7 @@ export function UsageQuotaPanel({
                 type="button"
                 className="fy-uq-clear-btn"
                 aria-label="清除模型筛选"
-                onClick={() => setModelInput("")}
+                onClick={() => applyModelImmediately("")}
               >
                 <XIcon size={12} aria-hidden="true" />
               </button>
@@ -1214,16 +1246,26 @@ export function UsageQuotaPanel({
                       : src.availability === "stale"
                         ? "warning"
                         : "neutral";
+                  const sourceKind = getUsageSourceKind(src.sourceId);
+                  const timingText =
+                    sourceKind === "proxy"
+                      ? recordText
+                        ? `实时记录 · 最新记录 ${recordText}`
+                        : "实时记录"
+                      : sourceKind === "daily_rollup"
+                        ? recordText
+                          ? `按日归档 · 最新记录 ${recordText}`
+                          : "按日归档"
+                        : `${syncText ? `同步 ${syncText}` : "未同步"}${recordText ? ` · 最新记录 ${recordText}` : ""}`;
                   return (
                     <li key={src.sourceId} className="fy-uq-source-row">
                       <div className="fy-uq-source-main">
                         <span className="fy-uq-source-app">
-                          {formatAppLabel(src.appType)}
+                          {formatUsageSourceLabel(src.appType, src.sourceId)}
                         </span>
                         <Badge tone={statusTone}>{statusLabel}</Badge>
                         <span className="fy-uq-source-times fy-uq-num">
-                          {syncText ? `同步 ${syncText}` : "未同步"}
-                          {recordText ? ` · 最新记录 ${recordText}` : ""}
+                          {timingText}
                         </span>
                       </div>
                       {src.reason ? (
@@ -1440,7 +1482,7 @@ export function UsageQuotaPanel({
             error={dayBreakdownQuery.isError ? dayBreakdownQuery.error : null}
             selectedDate={effectiveSelectedDate}
             activeModel={modelInput}
-            onSelectModel={setModelInput}
+            onSelectModel={applyModelImmediately}
           />
         </>
       ) : null}

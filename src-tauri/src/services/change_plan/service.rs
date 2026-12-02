@@ -872,7 +872,7 @@ impl ChangePlanService {
         )?;
 
         let _file_scope = crate::config::file_mutation_scope();
-        let snapshot = crate::services::provider::snapshot::Capture::start(
+        let mut snapshot = crate::services::provider::snapshot::Capture::start(
             state,
             "codex",
             if stored.public.operation == ChangeOperation::CodexProviderSwitch {
@@ -891,6 +891,9 @@ impl ChangePlanService {
             job.snapshot_id = snapshot
                 .finish(state)
                 .map_err(|_| ChangePlanErrorCode::Internal)?;
+        } else {
+            snapshot.preserve_staged();
+            drop(snapshot);
         }
 
         if injected_fault == Some(ChangeFaultPoint::AfterManagedWriteBeforeRecord) {
@@ -1214,7 +1217,7 @@ impl ChangePlanService {
         )?;
 
         let _file_scope = crate::config::file_mutation_scope();
-        let snapshot = crate::services::provider::snapshot::Capture::start(
+        let mut snapshot = crate::services::provider::snapshot::Capture::start(
             state,
             "workbuddy",
             "model_save",
@@ -1229,6 +1232,9 @@ impl ChangePlanService {
             job.snapshot_id = snapshot
                 .finish(state)
                 .map_err(|_| ChangePlanErrorCode::Internal)?;
+        } else {
+            snapshot.preserve_staged();
+            drop(snapshot);
         }
 
         if injected_fault == Some(ChangeFaultPoint::AfterManagedWriteBeforeRecord) {
@@ -1481,7 +1487,7 @@ impl ChangePlanService {
         )?;
 
         let _file_scope = crate::config::file_mutation_scope();
-        let snapshot = crate::services::provider::snapshot::Capture::start(
+        let mut snapshot = crate::services::provider::snapshot::Capture::start(
             state,
             "workbuddy",
             "model_save",
@@ -1496,6 +1502,9 @@ impl ChangePlanService {
             job.snapshot_id = snapshot
                 .finish(state)
                 .map_err(|_| ChangePlanErrorCode::Internal)?;
+        } else {
+            snapshot.preserve_staged();
+            drop(snapshot);
         }
 
         if injected_fault == Some(ChangeFaultPoint::AfterManagedWriteBeforeRecord) {
@@ -4748,6 +4757,75 @@ mod tests {
             std::fs::read(home.path().join(".workbuddy/models.json")).unwrap(),
             original
         );
+    }
+
+    #[test]
+    #[serial]
+    fn partial_workbuddy_managed_write_failure_preserves_staged_recovery_snapshot() {
+        let (home, _guard, _db, state, _current, _target) = setup_switch_state();
+        write_workbuddy_models(
+            home.path(),
+            r#"{"models":[{"id":"model-a","url":"https://old.example.test/v1"}]}"#,
+        );
+        let models_path = home.path().join(".workbuddy/models.json");
+        let original = std::fs::read(&models_path).unwrap();
+        let prior_ids: std::collections::HashSet<String> =
+            crate::services::change_snapshot::list(None)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.snapshot_id)
+                .collect();
+        let plan =
+            ChangePlanService::plan_workbuddy_save(&state, workbuddy_save_request(None, None))
+                .unwrap();
+
+        let partial_path = models_path.clone();
+        let outcome = ChangePlanService::apply_with_writers(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            |_| Err::<WriterReceipt, ()>(()),
+            |_| Err::<WriterReceipt, ()>(()),
+            move |_| {
+                std::fs::write(&partial_path, br#"{"models":[{"id":"partial-write"}]}"#).unwrap();
+                Err(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.kind, ChangeApplyOutcomeKind::Admitted);
+        assert_eq!(
+            outcome.job.as_ref().map(|job| job.status),
+            Some(ChangeJobStatus::Failed)
+        );
+        assert_eq!(
+            std::fs::read(&models_path).unwrap(),
+            br#"{"models":[{"id":"partial-write"}]}"#
+        );
+
+        let recovered: Vec<_> = crate::services::change_snapshot::list(None)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| !prior_ids.contains(&entry.snapshot_id))
+            .collect();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].can_undo);
+        assert!(recovered[0].summary.starts_with("恢复中断操作"));
+
+        let owner = crate::services::provider::snapshot::ProviderDomain(&state);
+        let blocked =
+            crate::services::change_snapshot::undo(&recovered[0].snapshot_id, false, None, &owner)
+                .unwrap();
+        assert_eq!(blocked.status, "conflict");
+        let undone = crate::services::change_snapshot::undo(
+            &recovered[0].snapshot_id,
+            true,
+            Some(&blocked.conflict_paths),
+            &owner,
+        )
+        .unwrap();
+        assert_eq!(undone.status, "undone");
+        assert_eq!(std::fs::read(&models_path).unwrap(), original);
     }
 }
 

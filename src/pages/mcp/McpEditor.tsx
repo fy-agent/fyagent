@@ -29,15 +29,30 @@ import {
 
 type Mode = "quick" | "advanced";
 
+function hasUnsafeKeyOrValue(
+  key: string,
+  value: string,
+  forbiddenKeyChars: RegExp,
+): boolean {
+  return (
+    key.trim() === "" ||
+    key !== key.trim() ||
+    value === "" ||
+    value !== value.trim() ||
+    forbiddenKeyChars.test(key) ||
+    /[\r\n]/.test(value)
+  );
+}
+
 function requiresAdvancedJsonMode(spec: McpServerSpec): boolean {
   const hasSpecialArg = (spec.args ?? []).some(
-    (arg) => arg === "" || /[\r\n]/.test(arg),
+    (arg) => arg.trim() === "" || /[\r\n]/.test(arg),
   );
-  const hasSpecialEnv = Object.entries(spec.env ?? {}).some(
-    ([key, value]) => /[\r\n=]/.test(key) || /[\r\n]/.test(value),
+  const hasSpecialEnv = Object.entries(spec.env ?? {}).some(([key, value]) =>
+    hasUnsafeKeyOrValue(key, value, /[\r\n=]/),
   );
   const hasSpecialHeader = Object.entries(spec.headers ?? {}).some(
-    ([key, value]) => /[\r\n:=]/.test(key) || /[\r\n]/.test(value),
+    ([key, value]) => hasUnsafeKeyOrValue(key, value, /[\r\n:=]/),
   );
   return hasSpecialArg || hasSpecialEnv || hasSpecialHeader;
 }
@@ -114,6 +129,8 @@ export function McpEditor({
     field?.scrollIntoView?.({ block: "nearest" });
   }, [errors]);
   const [preset, setPreset] = useState("custom");
+  const manualIdRef = useRef(false);
+  const manualNameRef = useRef(false);
   const original = useRef<McpServer | null>(
     initial ? structuredClone(initial) : null,
   );
@@ -123,8 +140,11 @@ export function McpEditor({
     if (presetId === "custom") return;
     const value = mcpPresets.find((item) => item.id === presetId);
     if (!value) return;
+    manualIdRef.current = false;
+    manualNameRef.current = false;
     setId(value.id);
     setName(value.name);
+    setDescription("");
     setTags((value.tags ?? []).join(", "));
     setHomepage(value.homepage ?? "");
     setDocs(value.docs ?? "");
@@ -164,8 +184,27 @@ export function McpEditor({
   const applyPastedJson = () => {
     try {
       const parsed = parseMcpJsonSnippet(pasteJson);
-      if (!initial && parsed.id) setId(parsed.id);
-      if (parsed.name && (!initial || !name.trim())) setName(parsed.name);
+      setPreset("custom");
+      setDescription("");
+      setTags("");
+      setHomepage("");
+      setDocs("");
+      if (!initial) {
+        if (parsed.id) {
+          setId(parsed.id);
+          manualIdRef.current = false;
+        } else if (!manualIdRef.current) {
+          setId("");
+        }
+      }
+      if (parsed.name) {
+        if (!initial || !name.trim()) {
+          setName(parsed.name);
+          manualNameRef.current = false;
+        }
+      } else if (!initial && !manualNameRef.current) {
+        setName("");
+      }
       draft.current = structuredClone(parsed.spec);
       setAdvanced(JSON.stringify(parsed.spec, null, 2));
       setErrors([]);
@@ -178,7 +217,7 @@ export function McpEditor({
         setMode("advanced");
         setPasteFeedback({
           tone: "info",
-          text: `已解析 ${label}，因包含空参数或换行内容已保持在 JSON 编辑模式以原样保存${extra}。`,
+          text: `已解析 ${label}，因包含特殊空白、空值或换行内容已保持在 JSON 编辑模式以原样保存${extra}。`,
         });
       } else {
         applySpecToQuickForm(parsed.spec);
@@ -401,7 +440,10 @@ export function McpEditor({
           <Input
             data-mcp-field="id"
             value={id}
-            onChange={(event) => setId(event.target.value)}
+            onChange={(event) => {
+              manualIdRef.current = event.target.value.trim().length > 0;
+              setId(event.target.value);
+            }}
             disabled={Boolean(initial)}
           />
         </label>
@@ -410,7 +452,10 @@ export function McpEditor({
           <Input
             data-mcp-field="name"
             value={name}
-            onChange={(event) => setName(event.target.value)}
+            onChange={(event) => {
+              manualNameRef.current = event.target.value.trim().length > 0;
+              setName(event.target.value);
+            }}
           />
         </label>
         <label className="fy-control-field">

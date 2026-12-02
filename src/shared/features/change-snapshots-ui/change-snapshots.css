@@ -1,8 +1,8 @@
 .fy-undo-toast-region {
   position: fixed;
-  z-index: 190;
+  z-index: 320;
   right: 24px;
-  bottom: 24px;
+  bottom: 84px;
   display: grid;
   gap: 10px;
   width: min(408px, calc(100vw - 32px));

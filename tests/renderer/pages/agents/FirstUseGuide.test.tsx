@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FirstUseGuide } from "@/pages/agents/FirstUseGuide";
 import { FeatureProvider } from "@/shared/features/provider";
+import { useFirstUseGuideState } from "@/shared/features/queries";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import type { FeaturePorts } from "@/shared/features/ports";
 import type {
@@ -66,7 +67,12 @@ describe("FirstUseGuide", () => {
 
   function LocationProbe() {
     const location = useLocation();
-    return <div data-testid="location">{location.search}</div>;
+    return (
+      <div data-testid="location">
+        {location.pathname}
+        {location.search}
+      </div>
+    );
   }
 
   function renderGuide(
@@ -526,16 +532,51 @@ describe("FirstUseGuide", () => {
     });
   });
 
-  it("persists dismissal when starting from a quick goal card", async () => {
+  it("persists dismissal and navigates even when dismissing unmounts FirstUseGuide", async () => {
     const user = userEvent.setup();
-    renderGuide();
+
+    function UnmountingGuideHost() {
+      const guideState = useFirstUseGuideState(true);
+      return guideState.data === "pending" ? (
+        <FirstUseGuide entries={mockCatalogEntries} />
+      ) : null;
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/agents"]}>
+        <FeatureProvider ports={ports}>
+          <UnmountingGuideHost />
+          <LocationProbe />
+        </FeatureProvider>
+      </MemoryRouter>,
+    );
 
     await user.click(
-      screen.getByRole("button", { name: "检查我的 Codex 配置" }),
+      await screen.findByRole("button", { name: "检查我的 Codex 配置" }),
     );
 
     await waitFor(() => {
       expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "/agents?target=codex&section=models",
+      );
+    });
+    expect(
+      screen.queryByRole("region", { name: "首次使用引导" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("navigates to /skills when starting from the sync skills quick goal", async () => {
+    const user = userEvent.setup();
+    renderGuide();
+
+    await user.click(
+      screen.getByRole("button", { name: "同步已有 Skills 到其他工具" }),
+    );
+
+    await waitFor(() => {
+      expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("location")).toHaveTextContent("/skills");
     });
   });
 

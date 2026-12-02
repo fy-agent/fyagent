@@ -55,6 +55,31 @@ pub(super) fn read_only_request(action: UserHelperAction) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadOnlyFailureDisposition {
+    ReleaseGate,
+    Quarantine,
+}
+
+/// Decides whether a post-admission helper failure may safely release the
+/// single helper gate back to `Idle`.
+///
+/// Only read-only requests (`Observe` / `Preflight`) that hold no package pin
+/// or bridge and whose child process exit has been confirmed may release the
+/// gate. Write actions, pinned lifetimes, and unreaped children always fail
+/// closed into quarantine.
+pub(super) fn read_only_failure_disposition(
+    action: UserHelperAction,
+    has_package_resources: bool,
+    process_reaped: bool,
+) -> ReadOnlyFailureDisposition {
+    if read_only_request(action) && !has_package_resources && process_reaped {
+        ReadOnlyFailureDisposition::ReleaseGate
+    } else {
+        ReadOnlyFailureDisposition::Quarantine
+    }
+}
+
 const HELPER_BUSY_PLATFORM_CODE: &str = "helper_busy";
 
 pub(super) enum HelperGateState<R> {
@@ -245,5 +270,87 @@ mod tests {
         assert!(retained.upgrade().is_some());
         drop(gate);
         assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn read_only_failure_releases_gate_only_when_unpinned_and_reaped() {
+        for action in [
+            UserHelperAction::GrokTool {
+                action: GrokToolAction::Observe,
+                expected_owner: None,
+            },
+            UserHelperAction::GrokTool {
+                action: GrokToolAction::Preflight,
+                expected_owner: None,
+            },
+            UserHelperAction::ClaudeTool {
+                action: GrokToolAction::Observe,
+            },
+            UserHelperAction::ClaudeTool {
+                action: GrokToolAction::Preflight,
+            },
+        ] {
+            assert_eq!(
+                read_only_failure_disposition(action, false, true),
+                ReadOnlyFailureDisposition::ReleaseGate
+            );
+            assert_eq!(
+                read_only_failure_disposition(action, false, false),
+                ReadOnlyFailureDisposition::Quarantine
+            );
+            assert_eq!(
+                read_only_failure_disposition(action, true, true),
+                ReadOnlyFailureDisposition::Quarantine
+            );
+        }
+
+        for write_action in [
+            UserHelperAction::GrokTool {
+                action: GrokToolAction::Install,
+                expected_owner: None,
+            },
+            UserHelperAction::GrokTool {
+                action: GrokToolAction::Update,
+                expected_owner: None,
+            },
+            UserHelperAction::ClaudeTool {
+                action: GrokToolAction::Install,
+            },
+            UserHelperAction::ClaudeTool {
+                action: GrokToolAction::Update,
+            },
+            UserHelperAction::CodexMsixInstall,
+        ] {
+            assert_eq!(
+                read_only_failure_disposition(write_action, false, true),
+                ReadOnlyFailureDisposition::Quarantine
+            );
+        }
+    }
+
+    #[test]
+    fn released_read_only_failure_allows_immediate_subsequent_gate_entry() {
+        let gate = Mutex::new(HelperGateState::<()>::Idle);
+        let released = Condvar::new();
+        enter_helper_gate(&gate, &released, Duration::ZERO).unwrap();
+        assert_eq!(
+            read_only_failure_disposition(
+                UserHelperAction::GrokTool {
+                    action: GrokToolAction::Observe,
+                    expected_owner: None,
+                },
+                false,
+                true,
+            ),
+            ReadOnlyFailureDisposition::ReleaseGate
+        );
+        leave_helper_gate(&gate, &released);
+        assert!(matches!(*gate.lock().unwrap(), HelperGateState::Idle));
+
+        // Subsequent scan or install must acquire the gate immediately instead
+        // of hitting a permanent process-wide quarantine.
+        enter_helper_gate(&gate, &released, Duration::ZERO)
+            .expect("released read-only failure must not permanently quarantine the gate");
+        leave_helper_gate(&gate, &released);
     }
 }

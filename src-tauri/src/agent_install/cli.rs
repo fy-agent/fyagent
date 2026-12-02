@@ -138,28 +138,31 @@ pub async fn run_cli_lifecycle(
         confirmed_npm_target,
     )
     .await
-    .map_err(|error| {
-        if error.contains("elevated Windows")
-            || error.contains("unavailable for the current Windows user")
-            || error == tooling::WINDOWS_HELPER_UNCONFIRMED_MESSAGE
-        {
-            super::types::AgentReasonCode::InteractiveUserUnavailable
-        } else if error.contains("confirmed npm install destination")
-            || error.contains("确认后的 npm 安装目标")
-        {
-            super::types::AgentReasonCode::TargetChanged
-        } else if error.contains("enough disk space") {
-            super::types::AgentReasonCode::InsufficientDiskSpace
-        } else if error.contains("conflicting global CLI") {
-            super::types::AgentReasonCode::CandidateConflict
-        } else if error.contains("Codex CLI lifecycle")
-            || error.contains("only available for Grok Build")
-        {
-            super::types::AgentReasonCode::ExecutorNotImplemented
-        } else {
-            super::types::AgentReasonCode::SourceNotVerified
-        }
-    })
+    .map_err(|error| map_cli_lifecycle_error(&error))
+}
+
+fn map_cli_lifecycle_error(error: &str) -> AgentReasonCode {
+    if error == tooling::WINDOWS_HELPER_UNCONFIRMED_MESSAGE {
+        AgentReasonCode::HelperObservationUnconfirmed
+    } else if error.contains("elevated Windows")
+        || error.contains("unavailable for the current Windows user")
+    {
+        AgentReasonCode::InteractiveUserUnavailable
+    } else if error.contains("confirmed npm install destination")
+        || error.contains("确认后的 npm 安装目标")
+    {
+        AgentReasonCode::TargetChanged
+    } else if error.contains("enough disk space") {
+        AgentReasonCode::InsufficientDiskSpace
+    } else if error.contains("conflicting global CLI") {
+        AgentReasonCode::CandidateConflict
+    } else if error.contains("Codex CLI lifecycle")
+        || error.contains("only available for Grok Build")
+    {
+        AgentReasonCode::ExecutorNotImplemented
+    } else {
+        AgentReasonCode::SourceNotVerified
+    }
 }
 
 impl From<tooling::ClaudeLifecycleError> for AgentReasonCode {
@@ -290,5 +293,35 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn grok_lifecycle_maps_unconfirmed_helper_separately_from_unavailable_user() {
+        assert_eq!(
+            map_cli_lifecycle_error(tooling::WINDOWS_HELPER_UNCONFIRMED_MESSAGE),
+            AgentReasonCode::HelperObservationUnconfirmed
+        );
+        assert_eq!(
+            map_cli_lifecycle_error("Grok Build is unavailable for the current Windows user."),
+            AgentReasonCode::InteractiveUserUnavailable
+        );
+        assert_eq!(
+            map_cli_lifecycle_error(
+                "CLI inspection and lifecycle actions are unavailable in the elevated Windows release."
+            ),
+            AgentReasonCode::InteractiveUserUnavailable
+        );
+        assert_eq!(
+            map_cli_lifecycle_error("confirmed npm install destination changed"),
+            AgentReasonCode::TargetChanged
+        );
+        assert_eq!(
+            map_cli_lifecycle_error("not enough disk space"),
+            AgentReasonCode::InsufficientDiskSpace
+        );
+        assert_eq!(
+            map_cli_lifecycle_error("conflicting global CLI found"),
+            AgentReasonCode::CandidateConflict
+        );
     }
 }

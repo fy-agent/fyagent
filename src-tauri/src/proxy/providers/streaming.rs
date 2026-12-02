@@ -103,27 +103,54 @@ struct ToolBlockState {
 /// 无限空白 bug 的连续空白字符阈值
 const INFINITE_WHITESPACE_THRESHOLD: usize = 500;
 
-fn build_anthropic_usage_json(usage: &Usage) -> Value {
-    // OpenAI prompt_tokens 含缓存，Anthropic input_tokens 不含，需减去 cache_read 与 cache_creation
-    // （三桶互斥，恒等 input + cache_read + cache_creation == prompt_tokens）。
-    let cached = extract_cache_read_tokens(usage);
-    let cache_creation = extract_cache_write_tokens(usage);
-    let input_tokens = usage
-        .prompt_tokens
-        .unwrap_or_default()
-        .saturating_sub(cached.unwrap_or(0))
-        .saturating_sub(cache_creation.unwrap_or(0));
-    let mut usage_json = json!({
-        "input_tokens": input_tokens,
-        "output_tokens": usage.completion_tokens.unwrap_or_default()
-    });
-    if let Some(cached) = cached {
-        usage_json["cache_read_input_tokens"] = json!(cached);
+#[derive(Debug, Default)]
+struct AccumulatedUsage {
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+    cache_read_tokens: Option<u32>,
+    cache_creation_tokens: Option<u32>,
+}
+
+impl AccumulatedUsage {
+    fn merge(&mut self, usage: &Usage) -> bool {
+        if let Some(prompt) = usage.prompt_tokens {
+            self.prompt_tokens = Some(prompt);
+        }
+        if let Some(completion) = usage.completion_tokens {
+            self.completion_tokens = Some(completion);
+        }
+        if let Some(cached) = extract_cache_read_tokens(usage) {
+            self.cache_read_tokens = Some(cached);
+        }
+        if let Some(cache_creation) = extract_cache_write_tokens(usage) {
+            self.cache_creation_tokens = Some(cache_creation);
+        }
+        self.prompt_tokens.is_some()
+            || self.completion_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_creation_tokens.is_some()
     }
-    if let Some(cache_creation) = cache_creation {
-        usage_json["cache_creation_input_tokens"] = json!(cache_creation);
+
+    fn to_anthropic_usage_json(&self) -> Value {
+        // OpenAI prompt_tokens 含缓存，Anthropic input_tokens 不含，需减去 cache_read 与 cache_creation
+        // （三桶互斥，恒等 input + cache_read + cache_creation == prompt_tokens）。
+        let input_tokens = self
+            .prompt_tokens
+            .unwrap_or_default()
+            .saturating_sub(self.cache_read_tokens.unwrap_or(0))
+            .saturating_sub(self.cache_creation_tokens.unwrap_or(0));
+        let mut usage_json = json!({
+            "input_tokens": input_tokens,
+            "output_tokens": self.completion_tokens.unwrap_or_default()
+        });
+        if let Some(cached) = self.cache_read_tokens {
+            usage_json["cache_read_input_tokens"] = json!(cached);
+        }
+        if let Some(cache_creation) = self.cache_creation_tokens {
+            usage_json["cache_creation_input_tokens"] = json!(cache_creation);
+        }
+        usage_json
     }
-    usage_json
 }
 
 fn default_anthropic_usage_json() -> Value {
@@ -233,6 +260,7 @@ pub(crate) fn create_anthropic_sse_stream_observed<E: std::error::Error + Send +
         let mut pending_message_delta: Option<(Option<String>, Option<Value>)> = None;
         let mut has_sent_message_stop = false;
         let mut stream_ended_with_error = false;
+        let mut accumulated_usage = AccumulatedUsage::default();
         let mut latest_usage: Option<Value> = None;
         let mut current_non_tool_block_type: Option<&'static str> = None;
         let mut current_non_tool_block_index: Option<u32> = None;
@@ -310,14 +338,19 @@ pub(crate) fn create_anthropic_sse_stream_observed<E: std::error::Error + Send +
                                     }
 
                                     if let Some(usage) = &chunk.usage {
-                                        observer.observe(usage.prompt_tokens.is_some(), usage.completion_tokens.is_some());
-                                    }
-                                    let chunk_usage_json =
-                                        chunk.usage.as_ref().map(build_anthropic_usage_json);
-                                    if let Some(usage_json) = &chunk_usage_json {
-                                        latest_usage = Some(usage_json.clone());
-                                        if let Some((_, pending_usage)) = pending_message_delta.as_mut() {
-                                            *pending_usage = Some(usage_json.clone());
+                                        observer.observe(
+                                            usage.prompt_tokens.is_some(),
+                                            usage.completion_tokens.is_some(),
+                                        );
+                                        if accumulated_usage.merge(usage) {
+                                            let usage_json =
+                                                accumulated_usage.to_anthropic_usage_json();
+                                            latest_usage = Some(usage_json.clone());
+                                            if let Some((_, pending_usage)) =
+                                                pending_message_delta.as_mut()
+                                            {
+                                                *pending_usage = Some(usage_json);
+                                            }
                                         }
                                     }
 
@@ -328,8 +361,8 @@ pub(crate) fn create_anthropic_sse_stream_observed<E: std::error::Error + Send +
                                                 "input_tokens": 0,
                                                 "output_tokens": 0
                                             });
-                                            if let Some(u) = &chunk.usage {
-                                                start_usage = build_anthropic_usage_json(u);
+                                            if let Some(usage_json) = &latest_usage {
+                                                start_usage = usage_json.clone();
                                                 start_usage["output_tokens"] = json!(0);
                                             }
 
@@ -572,8 +605,7 @@ pub(crate) fn create_anthropic_sse_stream_observed<E: std::error::Error + Send +
                                         // 等到 [DONE] 或流末尾再统一发出，确保 usage 完整且只发一次。
                                         if let Some(finish_reason) = &choice.finish_reason {
                                             let stop_reason = map_stop_reason(Some(finish_reason));
-                                            let usage_json =
-                                                chunk_usage_json.clone().or_else(|| latest_usage.clone());
+                                            let usage_json = latest_usage.clone();
 
                                             if has_emitted_message_delta {
                                                 // 更新缓存的 message_delta usage（如果有更完整的 usage）
@@ -2142,5 +2174,29 @@ mod tests {
                 "content {content:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_partial_usage_chunks_merge_without_zeroing_input_or_cache() {
+        let first = "data: {\"id\":\"chatcmpl-u1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":1000,\"prompt_tokens_details\":{\"cached_tokens\":400}}}\n\n";
+        let finish = "data: {\"id\":\"chatcmpl-u1\",\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        let output_only = "data: {\"id\":\"chatcmpl-u1\",\"model\":\"m\",\"choices\":[],\"usage\":{\"completion_tokens\":250}}\n\n";
+        let trailing_empty = "data: {\"id\":\"chatcmpl-u1\",\"model\":\"m\",\"choices\":[],\"usage\":{}}\n\ndata: [DONE]\n\n";
+
+        let events = collect_events(vec![
+            first.to_string(),
+            finish.to_string(),
+            output_only.to_string(),
+            trailing_empty.to_string(),
+        ])
+        .await;
+
+        let delta = events
+            .iter()
+            .find(|event| event_type(event) == Some("message_delta"))
+            .expect("message_delta should be emitted");
+        assert_eq!(delta["usage"]["input_tokens"], 600);
+        assert_eq!(delta["usage"]["output_tokens"], 250);
+        assert_eq!(delta["usage"]["cache_read_input_tokens"], 400);
     }
 }

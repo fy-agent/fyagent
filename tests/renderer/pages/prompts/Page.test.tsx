@@ -425,14 +425,23 @@ describe("PromptsPage native business management", () => {
           : featureKeys.promptLiveFile("claude");
       const previous = client.getQueryData(key);
       client.setDefaultOptions({ queries: { retry: false } });
-      if (failedRead === "library")
-        ports.prompts.getAll = vi.fn(async () => {
-          throw new Error("unavailable");
+      if (failedRead === "library") {
+        let wrote = false;
+        const baseUpsert = ports.prompts.upsert;
+        const baseGetAll = ports.prompts.getAll;
+        ports.prompts.upsert = vi.fn(async (targetApp, value) => {
+          await baseUpsert(targetApp, value);
+          wrote = true;
         });
-      else
+        ports.prompts.getAll = vi.fn(async (targetApp) => {
+          if (wrote) throw new Error("unavailable");
+          return baseGetAll(targetApp);
+        });
+      } else {
         ports.prompts.getCurrentFileContent = vi.fn(async () => {
           throw new Error("unavailable");
         });
+      }
       await user.click(screen.getByRole("button", { name: "编辑" }));
       const dialog = await screen.findByRole("dialog", {
         name: "编辑 Existing",
@@ -757,14 +766,12 @@ describe("PromptsPage native business management", () => {
       "aria-current",
       "true",
     );
-    expect(
-      await within(screen.getByTestId("prompt-app-claude")).findByText(
-        "1 条已启用",
-      ),
-    ).toBeVisible();
-    expect(
-      within(screen.getByTestId("prompt-app-codex")).getByText("0 条已启用"),
-    ).toBeVisible();
+    const claudePill = screen.getByTestId("prompt-app-claude");
+    expect(await within(claudePill).findByText("1")).toBeVisible();
+    expect(within(claudePill).getByLabelText("1 条已启用")).toBeVisible();
+    const codexPill = screen.getByTestId("prompt-app-codex");
+    expect(codexPill.querySelector(".fy-prompts-app-pill-count")).toBeNull();
+    expect(within(codexPill).queryByText(/读取中|条已启用/)).toBeNull();
     expect(
       PROMPT_APP_IDS.map((id) => screen.getByTestId(`prompt-app-${id}`)),
     ).toHaveLength(7);
@@ -1279,10 +1286,14 @@ describe("PromptsPage native business management", () => {
     const { ports } = statefulPorts({
       claude: [prompt("existing", "Existing", true)],
     });
-    let reads = 0;
+    let wrote = false;
+    const baseUpsert = ports.prompts.upsert;
+    ports.prompts.upsert = vi.fn(async (targetApp, value) => {
+      await baseUpsert(targetApp, value);
+      wrote = true;
+    });
     ports.prompts.getAll = vi.fn(async () => {
-      reads += 1;
-      if (reads === 1) return [prompt("existing", "Existing", true)];
+      if (!wrote) return [prompt("existing", "Existing", true)];
       throw new Error("refresh unavailable");
     });
     const user = userEvent.setup();
@@ -1471,9 +1482,7 @@ describe("PromptsPage native business management", () => {
     });
     expect(enableBtn).toBeDisabled();
     expect(draftBtn).toBeEnabled();
-    expect(
-      within(dialog).getByText(/正文为空时不能启用/),
-    ).toBeVisible();
+    expect(within(dialog).getByText(/正文为空时不能启用/)).toBeVisible();
 
     // Pressing Enter in Name or Ctrl+Enter must NOT enable the empty prompt
     await user.type(nameInput, "{Enter}");
@@ -1511,15 +1520,15 @@ describe("PromptsPage native business management", () => {
       name: "编辑 Claude Active",
     });
     // Initially only current enabled app is checked -> shows single "保存" button
-    expect(
-      within(dialog).getByRole("button", { name: "保存" }),
-    ).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "保存" })).toBeVisible();
     expect(
       within(dialog).queryByRole("button", { name: /草稿/ }),
     ).not.toBeInTheDocument();
 
     // Uncheck Claude Code and check Codex -> must NOT hide draft option or pretend it's a harmless "保存"
-    await user.click(within(dialog).getByRole("checkbox", { name: "Claude Code" }));
+    await user.click(
+      within(dialog).getByRole("checkbox", { name: "Claude Code" }),
+    );
     await user.click(within(dialog).getByRole("checkbox", { name: "Codex" }));
     expect(
       within(dialog).getByRole("button", { name: "仅保存草稿" }),
@@ -1535,9 +1544,9 @@ describe("PromptsPage native business management", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
     // Codex's active prompt must remain enabled; synced copy must be a draft!
-    expect(stores.codex.find((item) => item.id === "codex-active")?.enabled).toBe(
-      true,
-    );
+    expect(
+      stores.codex.find((item) => item.id === "codex-active")?.enabled,
+    ).toBe(true);
     const copiedDraft = stores.codex.find((item) => item.id !== "codex-active");
     expect(copiedDraft?.enabled).toBe(false);
     expect(ports.prompts.enable).not.toHaveBeenCalled();
@@ -1681,5 +1690,93 @@ describe("PromptsPage native business management", () => {
     await waitFor(() => expect(body).toHaveFocus());
     await user.keyboard("继续输入");
     expect(body).toHaveValue("Claude rule content继续输入");
+  });
+
+  it("aborts save and preserves draft if pre-save live enabled check fails (Astra #13)", async () => {
+    const { ports, stores } = statefulPorts({
+      claude: [
+        prompt("prompt-a", "Prompt A", true),
+        prompt("prompt-b", "Prompt B", false),
+      ],
+    });
+    const baseGetAll = ports.prompts.getAll;
+    let failLiveCheck = false;
+    ports.prompts.getAll = vi.fn(async (targetApp) => {
+      if (failLiveCheck && targetApp === "claude") {
+        throw new Error("live state check failed");
+      }
+      return baseGetAll(targetApp);
+    });
+    const user = userEvent.setup();
+    renderPrompts(ports);
+    await screen.findByRole("heading", { name: "Prompt A" });
+
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "编辑 Prompt A",
+    });
+    const body = within(dialog).getByRole("textbox", { name: "内容" });
+    await user.type(body, " edited");
+
+    // Another operation switches active prompt to B, and pre-save check throws.
+    stores.claude = stores.claude.map((item) => ({
+      ...item,
+      enabled: item.id === "prompt-b",
+    }));
+    failLiveCheck = true;
+
+    await user.click(within(dialog).getByRole("button", { name: "保存" }));
+    expect(
+      await within(dialog).findByText("无法确认当前启用状态，请稍后重试保存。"),
+    ).toBeVisible();
+    expect(ports.prompts.upsert).not.toHaveBeenCalled();
+    expect(ports.prompts.enable).not.toHaveBeenCalled();
+    expect(body).toHaveValue("Prompt A content edited");
+
+    // Retry succeeds cleanly once live check recovers and respects B staying enabled.
+    failLiveCheck = false;
+    await user.click(within(dialog).getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(ports.prompts.upsert).toHaveBeenCalledWith(
+      "claude",
+      expect.objectContaining({
+        id: "prompt-a",
+        content: "Prompt A content edited",
+        enabled: false,
+      }),
+    );
+    expect(stores.claude.find((item) => item.id === "prompt-b")?.enabled).toBe(
+      true,
+    );
+  });
+
+  it("omits pill count badges while libraries are loading to avoid horizontal layout shift", async () => {
+    const { ports } = statefulPorts({
+      claude: [prompt("claude-one", "Claude rule", true)],
+    });
+    const baseGetAll = ports.prompts.getAll;
+    let resolveCodex!: (items: ManagedPrompt[]) => void;
+    ports.prompts.getAll = vi.fn((targetApp) => {
+      if (targetApp === "codex") {
+        return new Promise<ManagedPrompt[]>((resolve) => {
+          resolveCodex = resolve;
+        });
+      }
+      return baseGetAll(targetApp);
+    });
+
+    renderPrompts(ports);
+    await screen.findByRole("heading", { name: "Claude rule" });
+
+    const codexPill = screen.getByTestId("prompt-app-codex");
+    expect(codexPill.querySelector(".fy-prompts-app-pill-count")).toBeNull();
+    expect(within(codexPill).queryByText(/读取中|条已启用/)).toBeNull();
+
+    await act(async () => {
+      resolveCodex([prompt("codex-one", "Codex rule", true)]);
+    });
+    expect(await within(codexPill).findByText("1")).toBeVisible();
   });
 });

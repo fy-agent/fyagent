@@ -1,8 +1,5 @@
 import type { AppMode } from "../../domain/configuration/types/proxy";
-import type {
-  ClaudeQuickSetupPreview,
-  ClaudeQuickSetupOutcome,
-} from "../../shared/features/claude-quick-setup";
+import type { ClaudeQuickSetupOutcome } from "../../shared/features/claude-quick-setup";
 import {
   lazy,
   Suspense,
@@ -55,6 +52,7 @@ import type {
 } from "../../shared/features/types";
 import { Button } from "../../shared/ui/Button";
 import {
+  Badge,
   Checkbox,
   InlineNotice,
   Input,
@@ -77,10 +75,8 @@ import { GroupedModelChips, ModelVendorIcon } from "./modelChips";
 import { ModelConnectivityTest } from "./ModelConnectivityTest";
 import {
   ModelsPanelHeader,
-  ModelsWriteConfirmDialog,
   NoticeView,
   useModelsDraftCommit,
-  useModelsWriteConfirm,
 } from "./modelsShared";
 import { XaiSubscriptionSection } from "./XaiSubscriptionSection";
 import { CodexSavePlanWorkspace, hasUnconfirmedAuthority } from "./apply";
@@ -239,15 +235,6 @@ export function ProviderPanel({
     message?: string;
   } | null>(null);
   const writeLock = useRef(false);
-  const writeConfirm = useModelsWriteConfirm<
-    | { kind: "claude"; preview: ClaudeQuickSetupPreview; revision: number }
-    | {
-        kind: "grokbuild";
-        request: ProviderQuickSetupRequest;
-        revision: number;
-        targets: readonly ModelWriteTarget[];
-      }
-  >();
   const [claudeOutcome, setClaudeOutcome] =
     useState<ClaudeQuickSetupOutcome | null>(null);
   const previewGeneration = useRef(0);
@@ -327,28 +314,11 @@ export function ProviderPanel({
     };
   }, []);
 
-  const { pending: pendingWrite, takePending: discardPendingWrite } =
-    writeConfirm;
-  const { resetVersion: draftVersion, isCurrentRevision } = draftCommit;
+  const { resetVersion: draftVersion } = draftCommit;
   useEffect(() => {
     activeRef.current = active;
     previewGeneration.current += 1;
   }, [active, draftVersion]);
-  useEffect(() => {
-    if (
-      !active ||
-      (pendingWrite?.kind === "claude" &&
-        !isCurrentRevision(pendingWrite.revision))
-    ) {
-      discardPendingWrite();
-    }
-  }, [
-    active,
-    pendingWrite,
-    discardPendingWrite,
-    isCurrentRevision,
-    draftVersion,
-  ]);
 
   const providerExists = Boolean(summaryQuery.data?.providers[providerId]);
   const currentId = summaryQuery.data?.currentId ?? "";
@@ -475,7 +445,6 @@ export function ProviderPanel({
       writeLock.current ||
       subscriptionBusy ||
       writesBlocked ||
-      writeConfirm.open ||
       !hasUnsavedDraft
     )
       return;
@@ -522,43 +491,33 @@ export function ProviderPanel({
       websockets,
     };
     if (app === "codex") {
-      // Plan creation is read-only. Its shared preview owns the one save
-      // confirmation, including the native-owned file impact disclosure.
       setCodexWriteTargets(targets);
       void submit(request, revision);
     } else if (app === "claude") {
-      void previewClaude(request, revision);
+      void saveClaude(request, revision);
     } else {
-      writeConfirm.requestConfirm({
-        kind: "grokbuild",
-        request,
-        revision,
-        targets,
-      });
+      void submit(request, revision);
     }
   };
 
-  const previewClaude = async (
+  const saveClaude = async (
     request: ProviderQuickSetupRequest,
     revision: number,
   ) => {
-    if (writeLock.current) return;
+    if (writeLock.current || writesBlocked) return;
     writeLock.current = true;
     setBusy(true);
     setNotice(null);
     setClaudeOutcome(null);
     const generation = previewGeneration.current;
+    let preview: Awaited<
+      ReturnType<typeof ports.providers.previewClaudeQuickSetup>
+    >;
     try {
-      const preview = await ports.providers.previewClaudeQuickSetup(request);
-      if (
-        !mountedRef.current ||
-        !activeRef.current ||
-        generation !== previewGeneration.current ||
-        !draftCommit.isCurrentRevision(revision)
-      )
-        return;
-      writeConfirm.requestConfirm({ kind: "claude", preview, revision });
+      preview = await ports.providers.previewClaudeQuickSetup(request);
     } catch {
+      writeLock.current = false;
+      if (mountedRef.current) setBusy(false);
       if (
         mountedRef.current &&
         activeRef.current &&
@@ -568,32 +527,24 @@ export function ProviderPanel({
         setNotice({
           tone: "error",
           title: "无法读取保存范围",
-          description: "草稿和凭据已保留，请重新预览。",
+          description: "草稿和凭据已保留，请重试。",
         });
       }
-    } finally {
+      return;
+    }
+    if (
+      !mountedRef.current ||
+      !activeRef.current ||
+      generation !== previewGeneration.current ||
+      !draftCommit.isCurrentRevision(revision)
+    ) {
       writeLock.current = false;
       if (mountedRef.current) setBusy(false);
-    }
-  };
-
-  const applyClaude = async (pending: {
-    preview: ClaudeQuickSetupPreview;
-    revision: number;
-  }) => {
-    if (
-      writeLock.current ||
-      writesBlocked ||
-      !activeRef.current ||
-      !draftCommit.isCurrentRevision(pending.revision)
-    )
       return;
-    writeLock.current = true;
-    setBusy(true);
-    setNotice(null);
+    }
     try {
       const outcome = await ports.providers.applyClaudeQuickSetupPreview({
-        previewId: pending.preview.previewId,
+        previewId: preview.previewId,
       });
       // The keyed panel may unmount on target switch while ModelsPage lives.
       // Preserve uncertain write authority in that parent before UI admission.
@@ -601,16 +552,6 @@ export function ProviderPanel({
         onBlockWrites(app);
       if (outcome.providerState === "applied") {
         markFirstUseGuideCompleted(queryClient, ports);
-      }
-      if (!mountedRef.current) return;
-      setClaudeOutcome(outcome);
-      if (outcome.providerState === "applied") {
-        draftCommit.commitRevision(pending.revision);
-        if (submittedSnapshotRef.current) {
-          setCommittedSnapshot(submittedSnapshotRef.current);
-        }
-        setErrors({});
-        if (draftCommit.isCurrentRevision(pending.revision)) clearApiKey();
       }
       if (
         (outcome.overall === "applied" || outcome.overall === "partial") &&
@@ -622,9 +563,19 @@ export function ProviderPanel({
           apps: ["claude"],
         });
       }
+      if (!mountedRef.current) return;
+      setClaudeOutcome(outcome);
+      if (outcome.providerState === "applied") {
+        draftCommit.commitRevision(revision);
+        if (submittedSnapshotRef.current) {
+          setCommittedSnapshot(submittedSnapshotRef.current);
+        }
+        setErrors({});
+        if (draftCommit.isCurrentRevision(revision)) clearApiKey();
+      }
       if (
         outcome.overall === "unknown" &&
-        draftCommit.isCurrentRevision(pending.revision)
+        draftCommit.isCurrentRevision(revision)
       )
         clearApiKey();
       const notices: Record<ClaudeQuickSetupOutcome["overall"], Notice> = {
@@ -642,12 +593,12 @@ export function ProviderPanel({
         stale: {
           tone: "warning",
           title: "保存范围已变化，未写入",
-          description: "草稿和凭据已保留，请重新预览后确认。",
+          description: "草稿和凭据已保留，请重试。",
         },
         rolledBack: {
           tone: "error",
           title: "未能保存设置，已还原之前的状态",
-          description: "草稿和凭据已保留，请重新预览后重试。",
+          description: "草稿和凭据已保留，请重试。",
         },
         unknown: {
           tone: "error",
@@ -659,7 +610,7 @@ export function ProviderPanel({
     } catch {
       onBlockWrites(app);
       if (mountedRef.current) {
-        if (draftCommit.isCurrentRevision(pending.revision)) clearApiKey();
+        if (draftCommit.isCurrentRevision(revision)) clearApiKey();
         setClaudeOutcome({
           contractVersion: 1,
           overall: "unknown",
@@ -686,14 +637,6 @@ export function ProviderPanel({
         if (mountedRef.current) setBusy(false);
       }
     }
-  };
-
-  const confirmWrite = () => {
-    if (writeLock.current) return;
-    const pending = writeConfirm.takePending();
-    if (!pending) return;
-    if (pending.kind === "claude") void applyClaude(pending);
-    else void submit(pending.request, pending.revision);
   };
 
   const submit = async (
@@ -836,12 +779,6 @@ export function ProviderPanel({
         app,
       );
       markFirstUseGuideCompleted(queryClient, ports);
-      if (!mountedRef.current) return;
-      draftCommit.commitRevision(submittedRevision);
-      if (submittedSnapshotRef.current) {
-        setCommittedSnapshot(submittedSnapshotRef.current);
-      }
-      setErrors({});
       if (isChangeSnapshotId(applyResult.snapshotId)) {
         notifyUndoableChange({
           snapshotId: applyResult.snapshotId,
@@ -849,6 +786,12 @@ export function ProviderPanel({
           apps: [app],
         });
       }
+      if (!mountedRef.current) return;
+      draftCommit.commitRevision(submittedRevision);
+      if (submittedSnapshotRef.current) {
+        setCommittedSnapshot(submittedSnapshotRef.current);
+      }
+      setErrors({});
       const warnings = sanitizeWarningCodes(applyResult.warningCodes);
       setWarningCodes(warnings);
       const hasPartialWarning = applyResult.value.warnings.length > 0;
@@ -1038,33 +981,14 @@ export function ProviderPanel({
       className="fy-models-config-panel"
       ariaLabel={`${label} 模型配置`}
     >
-      <ModelsPanelHeader title={label} pending={hasUnsavedDraft}>
-        {modeView === "direct" && (
-          <Button
-            className="fy-control-button-primary fy-models-commit-button"
-            disabled={
-              busy ||
-              subscriptionBusy ||
-              probeBusy ||
-              writesBlocked ||
-              queryPending ||
-              queryUnavailable ||
-              !hasUnsavedDraft ||
-              Boolean(codexSaveRequest || codexSavePlan) ||
-              (app !== "claude" &&
-                (summaryQuery.data?.writeTargets.length ?? 0) === 0)
-            }
-            onClick={requestSave}
-            dialogOriginRef={writeConfirm.originRef}
-          >
-            {busy
-              ? "配置中…"
-              : writesBlocked
-                ? "暂时无法确认当前设置"
-                : "保存并设为当前配置"}
-          </Button>
-        )}
-      </ModelsPanelHeader>
+      <ModelsPanelHeader
+        title={label}
+        summary={
+          app === "claude" || app === "codex"
+            ? "管理已保存供应商或快速直连配置，切换后立即生效。"
+            : "填写服务地址、API Key 与模型 ID，保存后立即生效。"
+        }
+      />
       {(app === "claude" || app === "codex") && (
         <Suspense fallback={<Spinner label="正在读取连接模式" />}>
           <ProviderModesPanel
@@ -1074,69 +998,17 @@ export function ProviderPanel({
               busy ||
               subscriptionBusy ||
               writesBlocked ||
-              writeConfirm.open ||
               Boolean(codexSaveRequest || codexSavePlan)
             }
             view={modeView}
             onViewChange={setModeView}
+            onConfigChanged={() => {
+              setErrors({});
+            }}
           />
         </Suspense>
       )}
       <div className="fy-models-direct-content" hidden={modeView !== "direct"}>
-        {app === "claude" || app === "codex" || app === "grokbuild" ? (
-          <XaiSubscriptionSection
-            key={app}
-            app={app}
-            active={active}
-            disabled={
-              busy ||
-              fetchBusy ||
-              probeBusy ||
-              subscriptionBusy ||
-              writesBlocked ||
-              writeConfirm.open ||
-              Boolean(codexSaveRequest || codexSavePlan)
-            }
-            writeTargets={summaryQuery.data?.writeTargets ?? []}
-            recoveryDisabled={
-              busy ||
-              fetchBusy ||
-              probeBusy ||
-              subscriptionBusy ||
-              writeConfirm.open ||
-              Boolean(codexSaveRequest || codexSavePlan)
-            }
-            onBeginRecovery={() => {
-              if (
-                writeLock.current ||
-                busy ||
-                fetchBusy ||
-                probeBusy ||
-                writeConfirm.open ||
-                codexSaveRequest ||
-                codexSavePlan
-              )
-                return false;
-              writeLock.current = true;
-              setSubscriptionBusy(true);
-              return true;
-            }}
-            onRecoveryConfirmed={() => onRecoverWrites(app)}
-            onBeginWrite={() => {
-              if (writeLock.current || writesBlocked) return false;
-              writeLock.current = true;
-              setSubscriptionBusy(true);
-              return true;
-            }}
-            onEndWrite={() => {
-              writeLock.current = false;
-              void refreshProviderModes();
-              if (mountedRef.current) setSubscriptionBusy(false);
-            }}
-            onUnconfirmed={() => onBlockWrites(app)}
-          />
-        ) : null}
-
         {queryPending && <Spinner label={`正在读取 ${label} 配置`} />}
         {queryUnavailable && (
           <InlineNotice tone="error">
@@ -1149,13 +1021,18 @@ export function ProviderPanel({
             const savedModelId =
               summaryQuery.data?.providers[providerId]?.modelId ??
               savedConnection?.modelId;
+            const activeProviderName = currentId
+              ? summaryQuery.data?.providers[currentId]?.name
+              : undefined;
             const statusLabel = savedModelId
               ? `已配置 · ${savedModelId}`
               : providerExists
                 ? "已配置，保存将更新"
-                : currentId
-                  ? "已启用其他方案"
-                  : "尚未配置";
+                : activeProviderName
+                  ? `当前方案 · ${activeProviderName}`
+                  : currentId
+                    ? "已启用其他方案"
+                    : "尚未配置";
             return (
               <div
                 className="fy-models-status-grid"
@@ -1177,337 +1054,381 @@ export function ProviderPanel({
                     />
                   </div>
                 ) : null}
+                {app === "codex" && summaryQuery.data ? (
+                  <div
+                    className="fy-models-status-item fy-models-source-entry"
+                    style={{ margin: 0 }}
+                  >
+                    <span>官方账号</span>
+                    <Button
+                      onClick={() => {
+                        const descriptor =
+                          agentReturnDescriptorFromManagementSearch(search);
+                        const path = "/auth?consumer=codex&view=connections";
+                        navigate(
+                          descriptor
+                            ? appendAgentReturnToPath(path, descriptor)
+                            : path,
+                        );
+                      }}
+                    >
+                      管理 Codex 账号与来源
+                    </Button>
+                  </div>
+                ) : null}
               </div>
             );
           })()}
 
         {app === "codex" && summaryQuery.data ? (
-          <>
-            <div className="fy-models-source-entry">
-              <Button
-                onClick={() => {
-                  const descriptor =
-                    agentReturnDescriptorFromManagementSearch(search);
-                  const path = "/auth?consumer=codex&view=connections";
-                  navigate(
-                    descriptor
-                      ? appendAgentReturnToPath(path, descriptor)
-                      : path,
-                  );
-                }}
-              >
-                管理 Codex 账号与来源
-              </Button>
-            </div>
-            <CodexSavePlanWorkspace
-              key={codexSavePlan?.planId ?? "codex-save-preview"}
-              active={active}
-              initialJob={codexAutoJob}
-              writeTargets={codexWriteTargets}
-              request={codexSaveRequest}
-              plan={codexSavePlan}
-              previewError={codexSavePreviewError}
-              onPlanChange={handleCodexSavePlanChange}
-              onTerminal={handleCodexSaveTerminal}
-              onDismiss={handleCodexSaveDismiss}
-            />
-          </>
+          <CodexSavePlanWorkspace
+            key={codexSavePlan?.planId ?? "codex-save-preview"}
+            active={active}
+            initialJob={codexAutoJob}
+            writeTargets={codexWriteTargets}
+            request={codexSaveRequest}
+            plan={codexSavePlan}
+            previewError={codexSavePreviewError}
+            onPlanChange={handleCodexSavePlanChange}
+            onTerminal={handleCodexSaveTerminal}
+            onDismiss={handleCodexSaveDismiss}
+          />
         ) : null}
 
-        <div className="fy-models-form">
-          <ProviderApiFields
-            app={app}
-            baseUrl={baseUrl}
-            protocol={protocol}
-            saved={Object.values(summaryQuery.data?.providers ?? {})}
-            disabled={
-              busy ||
-              fetchBusy ||
-              probeBusy ||
-              writesBlocked ||
-              writeConfirm.open ||
-              Boolean(codexSaveRequest || codexSavePlan)
-            }
-            error={errors.protocol}
-            onFill={fillApiForm}
-            onProtocolChange={(next) => {
-              setProtocol(next);
-              if (next !== "responses") {
-                setImageExtension(false);
-                setWebsockets(false);
-              }
-              draftCommit.markDirty();
-            }}
-          />
-          <div className="fy-control-field">
-            <label htmlFor={`${app}-quick-setup-name`}>配置名称</label>
-            <Input
-              ref={nameInputRef}
-              disabled={writesBlocked}
-              id={`${app}-quick-setup-name`}
-              name={`${app}-quick-setup-name`}
-              value={name}
-              onChange={(event) => {
-                setName(event.target.value);
-                setErrors((current) =>
-                  current.name ? { ...current, name: undefined } : current,
-                );
-                draftCommit.markDirty();
-              }}
-              aria-invalid={Boolean(errors.name)}
-              aria-describedby={
-                errors.name ? `${app}-quick-setup-name-error` : undefined
-              }
-            />
-            {errors.name && (
-              <span
-                id={`${app}-quick-setup-name-error`}
-                className="fy-control-field-error"
-                role="alert"
-              >
-                {errors.name}
-              </span>
-            )}
-          </div>
-          <div className="fy-control-field">
-            <label htmlFor={`${app}-quick-setup-base-url`}>服务地址</label>
-            <Input
-              ref={baseUrlInputRef}
-              disabled={writesBlocked}
-              id={`${app}-quick-setup-base-url`}
-              name={`${app}-quick-setup-base-url`}
-              type="url"
-              value={baseUrl}
-              onChange={(event) => {
-                setBaseUrl(event.target.value);
-                setErrors((current) =>
-                  current.baseUrl
-                    ? { ...current, baseUrl: undefined }
-                    : current,
-                );
-                draftCommit.markDirty();
-              }}
-              placeholder={
-                app === "claude"
-                  ? "https://gateway.example"
-                  : "https://gateway.example/v1"
-              }
-              autoComplete="off"
-              spellCheck={false}
-              aria-invalid={Boolean(errors.baseUrl)}
-              aria-describedby={
-                [
-                  errors.baseUrl ? `${app}-quick-setup-base-url-error` : null,
-                  app === "claude" && claudeBaseUrlHasExplicitV1Path(baseUrl)
-                    ? `${app}-quick-setup-base-url-v1-warning`
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(" ") || undefined
-              }
-            />
-            {errors.baseUrl && (
-              <span
-                id={`${app}-quick-setup-base-url-error`}
-                className="fy-control-field-error"
-                role="alert"
-              >
-                {errors.baseUrl}
-              </span>
-            )}
-            {app === "claude" && claudeBaseUrlHasExplicitV1Path(baseUrl) ? (
-              <FieldFeedback
-                id={`${app}-quick-setup-base-url-v1-warning`}
-                notice={{
-                  tone: "warning",
-                  title: CLAUDE_EXPLICIT_V1_WARNING,
-                }}
-              />
-            ) : null}
-          </div>
-          <div className="fy-control-field">
-            <label htmlFor={`${app}-quick-setup-api-key`}>API Key</label>
-            {canRetainCodexCredential && (
+        <section
+          className="fy-models-section"
+          aria-label={`${label} 快速直连配置`}
+        >
+          <div className="fy-models-collapsible-header fy-models-config-heading">
+            <div>
+              <h3 className="fy-models-section-title">快速直连配置</h3>
               <p className="fy-models-muted">
-                留空保留已保存的 API Key，填写新值会替换它。
+                直接填写服务地址、API Key 和模型 ID，保存并设为当前配置。
               </p>
-            )}
-            <SecretInput
-              ref={apiKeyInputRef}
-              disabled={writesBlocked}
-              id={`${app}-quick-setup-api-key`}
-              name={`${app}-quick-setup-api-key`}
-              value={apiKey}
-              onChange={(event) => setApiKey(event.target.value)}
-              autoComplete="off"
-              spellCheck={false}
-              aria-invalid={Boolean(errors.apiKey)}
-              aria-describedby={
-                errors.apiKey ? `${app}-quick-setup-api-key-error` : undefined
-              }
-              revealLabel="显示 API Key"
-              hideLabel="隐藏 API Key"
-            />
-            {app === "codex" ? (
-              <p className="fy-models-secret-warning">
-                本地配置文件与备份包内含明文密钥，请勿分享这些文件。
-              </p>
-            ) : null}
-            {errors.apiKey && (
-              <span
-                id={`${app}-quick-setup-api-key-error`}
-                className="fy-control-field-error"
-                role="alert"
+            </div>
+            <div className="fy-models-commit" data-testid="models-commit">
+              {hasUnsavedDraft ? <Badge tone="warning">待保存</Badge> : null}
+              <Button
+                className="fy-control-button-primary fy-models-commit-button"
+                disabled={
+                  busy ||
+                  subscriptionBusy ||
+                  probeBusy ||
+                  writesBlocked ||
+                  queryPending ||
+                  queryUnavailable ||
+                  !hasUnsavedDraft ||
+                  Boolean(codexSaveRequest || codexSavePlan) ||
+                  (app !== "claude" &&
+                    (summaryQuery.data?.writeTargets.length ?? 0) === 0)
+                }
+                onClick={requestSave}
               >
-                {errors.apiKey}
-              </span>
-            )}
+                {busy
+                  ? "配置中…"
+                  : writesBlocked
+                    ? "暂时无法确认当前设置"
+                    : "保存并设为当前配置"}
+              </Button>
+            </div>
           </div>
-          <div className="fy-control-field">
-            <label htmlFor={`${app}-quick-setup-model-id`}>模型 ID</label>
-            <div className="fy-models-id-with-icon">
-              <ModelVendorIcon modelId={modelId} />
+
+          <div className="fy-models-form">
+            <ProviderApiFields
+              app={app}
+              baseUrl={baseUrl}
+              protocol={protocol}
+              saved={Object.values(summaryQuery.data?.providers ?? {})}
+              disabled={
+                busy ||
+                fetchBusy ||
+                probeBusy ||
+                writesBlocked ||
+                Boolean(codexSaveRequest || codexSavePlan)
+              }
+              error={errors.protocol}
+              onFill={fillApiForm}
+              onProtocolChange={(next) => {
+                setProtocol(next);
+                if (next !== "responses") {
+                  setImageExtension(false);
+                  setWebsockets(false);
+                }
+                draftCommit.markDirty();
+              }}
+            />
+            <div className="fy-control-field">
+              <label htmlFor={`${app}-quick-setup-name`}>配置名称</label>
               <Input
-                ref={modelIdInputRef}
+                ref={nameInputRef}
                 disabled={writesBlocked}
-                id={`${app}-quick-setup-model-id`}
-                name={`${app}-quick-setup-model-id`}
-                value={modelId}
+                id={`${app}-quick-setup-name`}
+                name={`${app}-quick-setup-name`}
+                value={name}
                 onChange={(event) => {
-                  setModelId(event.target.value);
+                  setName(event.target.value);
                   setErrors((current) =>
-                    current.modelId
-                      ? { ...current, modelId: undefined }
+                    current.name ? { ...current, name: undefined } : current,
+                  );
+                  draftCommit.markDirty();
+                }}
+                aria-invalid={Boolean(errors.name)}
+                aria-describedby={
+                  errors.name ? `${app}-quick-setup-name-error` : undefined
+                }
+              />
+              {errors.name && (
+                <span
+                  id={`${app}-quick-setup-name-error`}
+                  className="fy-control-field-error"
+                  role="alert"
+                >
+                  {errors.name}
+                </span>
+              )}
+            </div>
+            <div className="fy-control-field">
+              <label htmlFor={`${app}-quick-setup-base-url`}>服务地址</label>
+              <Input
+                ref={baseUrlInputRef}
+                disabled={writesBlocked}
+                id={`${app}-quick-setup-base-url`}
+                name={`${app}-quick-setup-base-url`}
+                type="url"
+                value={baseUrl}
+                onChange={(event) => {
+                  setBaseUrl(event.target.value);
+                  setErrors((current) =>
+                    current.baseUrl
+                      ? { ...current, baseUrl: undefined }
                       : current,
                   );
                   draftCommit.markDirty();
                 }}
+                placeholder={
+                  app === "claude"
+                    ? "https://gateway.example"
+                    : "https://gateway.example/v1"
+                }
                 autoComplete="off"
                 spellCheck={false}
-                aria-invalid={Boolean(errors.modelId)}
+                aria-invalid={Boolean(errors.baseUrl)}
                 aria-describedby={
-                  errors.modelId
-                    ? `${app}-quick-setup-model-id-error`
-                    : undefined
+                  [
+                    errors.baseUrl ? `${app}-quick-setup-base-url-error` : null,
+                    app === "claude" && claudeBaseUrlHasExplicitV1Path(baseUrl)
+                      ? `${app}-quick-setup-base-url-v1-warning`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" ") || undefined
                 }
               />
+              {errors.baseUrl && (
+                <span
+                  id={`${app}-quick-setup-base-url-error`}
+                  className="fy-control-field-error"
+                  role="alert"
+                >
+                  {errors.baseUrl}
+                </span>
+              )}
+              {app === "claude" && claudeBaseUrlHasExplicitV1Path(baseUrl) ? (
+                <FieldFeedback
+                  id={`${app}-quick-setup-base-url-v1-warning`}
+                  notice={{
+                    tone: "warning",
+                    title: CLAUDE_EXPLICIT_V1_WARNING,
+                  }}
+                />
+              ) : null}
             </div>
-            {errors.modelId && (
-              <span
-                id={`${app}-quick-setup-model-id-error`}
-                className="fy-control-field-error"
-                role="alert"
+            <div className="fy-control-field">
+              <label htmlFor={`${app}-quick-setup-api-key`}>API Key</label>
+              {canRetainCodexCredential && (
+                <p className="fy-models-muted">
+                  留空保留已保存的 API Key，填写新值会替换它。
+                </p>
+              )}
+              <SecretInput
+                ref={apiKeyInputRef}
+                disabled={writesBlocked}
+                id={`${app}-quick-setup-api-key`}
+                name={`${app}-quick-setup-api-key`}
+                value={apiKey}
+                onChange={(event) => setApiKey(event.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={Boolean(errors.apiKey)}
+                aria-describedby={
+                  errors.apiKey ? `${app}-quick-setup-api-key-error` : undefined
+                }
+                revealLabel="显示 API Key"
+                hideLabel="隐藏 API Key"
+              />
+              {app === "codex" ? (
+                <p className="fy-models-secret-warning">
+                  本地配置文件与备份包内含明文密钥，请勿分享这些文件。
+                </p>
+              ) : null}
+              {errors.apiKey && (
+                <span
+                  id={`${app}-quick-setup-api-key-error`}
+                  className="fy-control-field-error"
+                  role="alert"
+                >
+                  {errors.apiKey}
+                </span>
+              )}
+            </div>
+            <div className="fy-control-field">
+              <label htmlFor={`${app}-quick-setup-model-id`}>模型 ID</label>
+              <div className="fy-models-id-with-icon">
+                <ModelVendorIcon modelId={modelId} />
+                <Input
+                  ref={modelIdInputRef}
+                  disabled={writesBlocked}
+                  id={`${app}-quick-setup-model-id`}
+                  name={`${app}-quick-setup-model-id`}
+                  value={modelId}
+                  onChange={(event) => {
+                    setModelId(event.target.value);
+                    setErrors((current) =>
+                      current.modelId
+                        ? { ...current, modelId: undefined }
+                        : current,
+                    );
+                    draftCommit.markDirty();
+                  }}
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-invalid={Boolean(errors.modelId)}
+                  aria-describedby={
+                    errors.modelId
+                      ? `${app}-quick-setup-model-id-error`
+                      : undefined
+                  }
+                />
+              </div>
+              {errors.modelId && (
+                <span
+                  id={`${app}-quick-setup-model-id-error`}
+                  className="fy-control-field-error"
+                  role="alert"
+                >
+                  {errors.modelId}
+                </span>
+              )}
+            </div>
+            <div className="fy-models-form-wide">
+              <div className="fy-models-actions">
+                <ModelConnectivityTest
+                  searchId={`${app}-probe-search`}
+                  modelIds={selectableModelIds}
+                  ownedByById={ownedByById}
+                  disabled={
+                    busy || fetchBusy || writesBlocked || restrictedPlan
+                  }
+                  resetVersion={draftCommit.resetVersion}
+                  onPrepare={prepareModelProbe}
+                  onBusyChange={setProbeBusy}
+                  onStatus={(requestId) =>
+                    ports.providers.getModelProbeStatus(requestId)
+                  }
+                  onCancel={(requestId) =>
+                    ports.providers.cancelModelProbe(requestId)
+                  }
+                  onProbe={(selectedModelId, requestId) =>
+                    ports.providers.checkModel({
+                      requestId,
+                      app,
+                      baseUrl: baseUrl.trim(),
+                      apiKey: apiKeyRef.current.trim(),
+                      modelId: selectedModelId,
+                      protocol,
+                      ...(app === "codex"
+                        ? { codexImageExtension: imageExtension }
+                        : {}),
+                    })
+                  }
+                />
+                <Button
+                  disabled={
+                    busy ||
+                    fetchBusy ||
+                    probeBusy ||
+                    writesBlocked ||
+                    restrictedPlan
+                  }
+                  onClick={() => void fetchProviderModels()}
+                >
+                  {fetchBusy ? "读取中…" : "拉取模型"}
+                </Button>
+              </div>
+            </div>
+            {restrictedPlan && (
+              <div className="fy-models-form-wide">
+                <InlineNotice tone="info">
+                  此套餐请在允许的目标编程工具中验证；本页不发送模型拉取或测试请求。
+                </InlineNotice>
+              </div>
+            )}
+            <div className="fy-models-form-wide">
+              <GroupedModelChips
+                ids={selectableModelIds}
+                selectedId={modelId}
+                onSelect={(id) => {
+                  setModelId(id);
+                  draftCommit.markDirty();
+                }}
+                removable
+                removeDisabled={busy || fetchBusy || probeBusy}
+                ownedByById={ownedByById}
+                onRemove={(id) => {
+                  setFetchedModelIds((current) =>
+                    current.filter((item) => item !== id),
+                  );
+                  if (modelId === id) {
+                    setModelId("");
+                    draftCommit.markDirty();
+                  }
+                }}
+                emptyLabel="尚未拉取模型。可点击拉取，或手动填入模型 ID。"
+              />
+            </div>
+            {app === "codex" && (
+              <div
+                className="fy-models-codex-features"
+                data-testid="codex-features"
               >
-                {errors.modelId}
-              </span>
+                <div className="fy-models-checkbox-row">
+                  <Checkbox
+                    disabled={protocol !== "responses"}
+                    checked={imageExtension}
+                    onCheckedChange={(checked) => {
+                      setImageExtension(checked);
+                      draftCommit.markDirty();
+                    }}
+                    label="启用内置生图扩展"
+                  />
+                  <span>启用内置生图扩展</span>
+                </div>
+                <div className="fy-models-checkbox-row">
+                  <Checkbox
+                    disabled={protocol !== "responses"}
+                    checked={websockets}
+                    onCheckedChange={(checked) => {
+                      setWebsockets(checked);
+                      draftCommit.markDirty();
+                    }}
+                    label="启用 WebSocket 传输"
+                  />
+                  <span>启用 WebSocket 传输</span>
+                </div>
+              </div>
             )}
           </div>
-          <div className="fy-models-form-wide">
-            <div className="fy-models-actions">
-              <ModelConnectivityTest
-                searchId={`${app}-probe-search`}
-                modelIds={selectableModelIds}
-                ownedByById={ownedByById}
-                disabled={busy || fetchBusy || writesBlocked || restrictedPlan}
-                resetVersion={draftCommit.resetVersion}
-                onPrepare={prepareModelProbe}
-                onBusyChange={setProbeBusy}
-                onStatus={(requestId) =>
-                  ports.providers.getModelProbeStatus(requestId)
-                }
-                onCancel={(requestId) =>
-                  ports.providers.cancelModelProbe(requestId)
-                }
-                onProbe={(selectedModelId, requestId) =>
-                  ports.providers.checkModel({
-                    requestId,
-                    app,
-                    baseUrl: baseUrl.trim(),
-                    apiKey: apiKeyRef.current.trim(),
-                    modelId: selectedModelId,
-                    protocol,
-                    ...(app === "codex"
-                      ? { codexImageExtension: imageExtension }
-                      : {}),
-                  })
-                }
-              />
-              <Button
-                disabled={
-                  busy ||
-                  fetchBusy ||
-                  probeBusy ||
-                  writesBlocked ||
-                  restrictedPlan
-                }
-                onClick={() => void fetchProviderModels()}
-              >
-                {fetchBusy ? "读取中…" : "拉取模型"}
-              </Button>
-            </div>
-          </div>
-          {restrictedPlan && (
-            <div className="fy-models-form-wide">
-              <InlineNotice tone="info">
-                此套餐请在允许的目标编程工具中验证；本页不发送模型拉取或测试请求。
-              </InlineNotice>
-            </div>
-          )}
-          <div className="fy-models-form-wide">
-            <GroupedModelChips
-              ids={selectableModelIds}
-              selectedId={modelId}
-              onSelect={(id) => {
-                setModelId(id);
-                draftCommit.markDirty();
-              }}
-              removable
-              removeDisabled={busy || fetchBusy || probeBusy}
-              ownedByById={ownedByById}
-              onRemove={(id) => {
-                setFetchedModelIds((current) =>
-                  current.filter((item) => item !== id),
-                );
-                if (modelId === id) {
-                  setModelId("");
-                  draftCommit.markDirty();
-                }
-              }}
-              emptyLabel="尚未拉取模型。可点击拉取，或手动填入模型 ID。"
-            />
-          </div>
-          {app === "codex" && (
-            <div
-              className="fy-models-codex-features"
-              data-testid="codex-features"
-            >
-              <div className="fy-models-checkbox-row">
-                <Checkbox
-                  disabled={protocol !== "responses"}
-                  checked={imageExtension}
-                  onCheckedChange={(checked) => {
-                    setImageExtension(checked);
-                    draftCommit.markDirty();
-                  }}
-                  label="启用内置生图扩展"
-                />
-                <span>启用内置生图扩展</span>
-              </div>
-              <div className="fy-models-checkbox-row">
-                <Checkbox
-                  disabled={protocol !== "responses"}
-                  checked={websockets}
-                  onCheckedChange={(checked) => {
-                    setWebsockets(checked);
-                    draftCommit.markDirty();
-                  }}
-                  label="启用 WebSocket 传输"
-                />
-                <span>启用 WebSocket 传输</span>
-              </div>
-            </div>
-          )}
-        </div>
+        </section>
 
         <NoticeView notice={notice} />
         {claudeOutcome && (
@@ -1542,24 +1463,58 @@ export function ProviderPanel({
             </ul>
           </InlineNotice>
         )}
-        <ModelsWriteConfirmDialog
-          originRef={writeConfirm.originRef}
-          open={writeConfirm.open}
-          targets={
-            writeConfirm.pending?.kind === "claude"
-              ? writeConfirm.pending.preview.writeTargets
-              : (writeConfirm.pending?.targets ?? [])
-          }
-          preservedPaths={
-            writeConfirm.pending?.kind === "claude"
-              ? writeConfirm.pending.preview.preservedPaths
-              : undefined
-          }
-          onConfirm={confirmWrite}
-          onCancel={() => {
-            writeConfirm.takePending();
-          }}
-        />
+        {app === "claude" || app === "codex" || app === "grokbuild" ? (
+          <XaiSubscriptionSection
+            key={app}
+            app={app}
+            active={active}
+            collapsible
+            defaultExpanded={false}
+            disabled={
+              busy ||
+              fetchBusy ||
+              probeBusy ||
+              subscriptionBusy ||
+              writesBlocked ||
+              Boolean(codexSaveRequest || codexSavePlan)
+            }
+            writeTargets={summaryQuery.data?.writeTargets ?? []}
+            recoveryDisabled={
+              busy ||
+              fetchBusy ||
+              probeBusy ||
+              subscriptionBusy ||
+              Boolean(codexSaveRequest || codexSavePlan)
+            }
+            onBeginRecovery={() => {
+              if (
+                writeLock.current ||
+                busy ||
+                fetchBusy ||
+                probeBusy ||
+                codexSaveRequest ||
+                codexSavePlan
+              )
+                return false;
+              writeLock.current = true;
+              setSubscriptionBusy(true);
+              return true;
+            }}
+            onRecoveryConfirmed={() => onRecoverWrites(app)}
+            onBeginWrite={() => {
+              if (writeLock.current || writesBlocked) return false;
+              writeLock.current = true;
+              setSubscriptionBusy(true);
+              return true;
+            }}
+            onEndWrite={() => {
+              writeLock.current = false;
+              void refreshProviderModes();
+              if (mountedRef.current) setSubscriptionBusy(false);
+            }}
+            onUnconfirmed={() => onBlockWrites(app)}
+          />
+        ) : null}
       </div>
     </CatalogDetail>
   );

@@ -9,9 +9,13 @@ import {
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { OpenCodeModelsPanel } from "@/pages/models/OpenCodeModelsPanel";
+import {
+  getUndoToastsSnapshot,
+  resetUndoToastStore,
+} from "@/shared/features/change-snapshots-ui/undoToastStore";
 import type {
   FetchedModelList,
   OpenCodeModelSnapshot,
@@ -102,15 +106,12 @@ async function choose(
 }
 async function save(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "保存并应用" }));
-  await user.click(
-    within(await screen.findByRole("dialog", { name: "保存前确认" })).getByRole(
-      "button",
-      { name: "确认保存" },
-    ),
-  );
 }
 
 describe("OpenCode saved provider model refresh", () => {
+  beforeEach(() => {
+    resetUndoToastStore();
+  });
   it("reuses saved connection identity, requires a selection, and rereads the saved model list", async () => {
     const user = userEvent.setup();
     const ports = setupPorts();
@@ -389,5 +390,59 @@ describe("OpenCode saved provider model refresh", () => {
         "manual-model",
       ),
     ).toBeVisible();
+  });
+
+  it("auto-completes silent snapshot save on overwrite token without confirmation modals and notifies undo toast", async () => {
+    const user = userEvent.setup();
+    const ports = setupPorts();
+    const snapshotId = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+    ports.opencodeModels.saveModels = vi
+      .fn()
+      .mockResolvedValueOnce({
+        state: "overwrite_confirmation_required" as const,
+        token: "overwrite-token-1",
+        existingIds: ["grok-4.6"],
+      })
+      .mockResolvedValueOnce({
+        state: "saved" as const,
+        snapshotId,
+        revision: "revision-2",
+        modelCount: 1,
+        createdEntries: 0,
+        updatedEntries: 1,
+      });
+    renderPanel(ports);
+    await ready();
+    await user.type(screen.getByLabelText("自定义模型 ID"), "grok-4.6");
+    await user.click(screen.getByRole("button", { name: "保存并应用" }));
+
+    expect(await screen.findByText("OpenCode 模型配置已保存")).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(ports.opencodeModels.saveModels).toHaveBeenCalledTimes(2);
+    expect(ports.opencodeModels.saveModels).toHaveBeenLastCalledWith(
+      expect.objectContaining({ overwriteToken: "overwrite-token-1" }),
+    );
+    expect(getUndoToastsSnapshot()).toEqual([
+      expect.objectContaining({
+        snapshotId,
+        apps: ["opencode"],
+      }),
+    ]);
+  });
+
+  it("keeps concurrent_modification warning without overwriting external edits", async () => {
+    const user = userEvent.setup();
+    const ports = setupPorts();
+    ports.opencodeModels.saveModels = vi.fn(async () => ({
+      state: "concurrent_modification" as const,
+    }));
+    renderPanel(ports);
+    await ready();
+    await user.type(screen.getByLabelText("自定义模型 ID"), "grok-4.7");
+    await user.click(screen.getByRole("button", { name: "保存并应用" }));
+
+    expect(await screen.findByText("配置已被其他操作修改")).toBeVisible();
+    expect(ports.opencodeModels.saveModels).toHaveBeenCalledTimes(1);
+    expect(getUndoToastsSnapshot()).toEqual([]);
   });
 });

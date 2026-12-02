@@ -1,6 +1,6 @@
 //! Resolve GitHub previews from repository coordinates without installing the Skill.
 use super::preview::is_hidden_control;
-use super::preview_fetch::{fetch, PREVIEW_TIMEOUT};
+use super::preview_fetch::{fetch, fetch_github_tree, PREVIEW_TIMEOUT};
 use super::SkillService;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -22,6 +22,50 @@ fn safe_name(name: &str) -> bool {
         && !matches!(name, "." | "..")
         && !name.contains(['/', '\\', '%', ':', '?', '#'])
         && !name.chars().any(is_hidden_control)
+}
+
+fn is_allowed_skill_dot_dir(segment: &str) -> bool {
+    matches!(
+        segment,
+        ".curated" | ".claude" | ".agents" | ".codex" | ".opencode" | ".cursor"
+    )
+}
+
+fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(|part| part.starts_with('.'))
+}
+
+fn has_only_allowed_dot_segments(path: &str) -> bool {
+    path.split('/')
+        .all(|part| !part.starts_with('.') || is_allowed_skill_dot_dir(part))
+}
+
+fn unique_leaf_match<'a>(
+    directories: &BTreeSet<&'a str>,
+    id: &str,
+    allow_dot_dirs: bool,
+) -> Result<Option<&'a str>, String> {
+    let mut matches = directories.iter().copied().filter(|path| {
+        if path.is_empty()
+            || path.split('/').count() > SkillService::MAX_SKILL_DIRECTORY_COMPONENTS
+            || !path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(id))
+        {
+            return false;
+        }
+        if allow_dot_dirs {
+            has_dot_segment(path) && has_only_allowed_dot_segments(path)
+        } else {
+            !has_dot_segment(path)
+        }
+    });
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err("Ambiguous Skill directory in repository tree".into());
+    }
+    Ok(first)
 }
 
 pub(super) fn validate_directory(directory: &str) -> Result<(), String> {
@@ -182,49 +226,50 @@ impl GithubRepo {
 
         let selected = if directories.contains(id) {
             Some(id)
-        } else {
-            let mut matches = directories.iter().copied().filter(|path| {
-                !path.is_empty()
-                    && !path.split('/').any(|part| part.starts_with('.'))
-                    && path.split('/').count() <= SkillService::MAX_SKILL_DIRECTORY_COMPONENTS
-                    && path
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(id))
-            });
-            let first = matches.next();
-            if matches.next().is_some() {
-                return Err("Ambiguous Skill directory in repository tree".into());
-            }
+        } else if let Some(visible) = unique_leaf_match(&directories, id, false)? {
+            Some(visible)
+        } else if directories.contains("") {
             // The installer stops scanning metadata at the first SKILL.md in
             // each subtree. A root document is thus the only metadata candidate
             // and the installer's final fallback, including in mixed repositories.
-            first.or_else(|| directories.contains("").then_some(""))
+            Some("")
+        } else {
+            unique_leaf_match(&directories, id, true)?
         };
 
         let (directory, bytes) = if let Some(path) = selected {
             validate_directory(path)?;
             (path, read(self.raw_url(revision, path)).await?)
         } else {
-            let candidates = directories.iter().copied().filter(|path| {
-                !path.split('/').any(|part| part.starts_with('.'))
-                    && !path
-                        .match_indices('/')
-                        .any(|(i, _)| directories.contains(&path[..i]))
-            });
             let mut matched = None;
-            for path in candidates {
-                validate_directory(path)?;
-                let bytes = read(self.raw_url(revision, path)).await?;
-                let matches = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|text| SkillService::parse_skill_metadata_content(text).name)
-                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(id));
-                if matches {
-                    if matched.is_some() {
-                        return Err("Ambiguous Skill metadata name in repository tree".into());
+            for allow_dot_dirs in [false, true] {
+                let candidates = directories.iter().copied().filter(|path| {
+                    let dot_ok = if allow_dot_dirs {
+                        has_dot_segment(path) && has_only_allowed_dot_segments(path)
+                    } else {
+                        !has_dot_segment(path)
+                    };
+                    dot_ok
+                        && !path
+                            .match_indices('/')
+                            .any(|(i, _)| directories.contains(&path[..i]))
+                });
+                for path in candidates {
+                    validate_directory(path)?;
+                    let bytes = read(self.raw_url(revision, path)).await?;
+                    let matches = std::str::from_utf8(&bytes)
+                        .ok()
+                        .and_then(|text| SkillService::parse_skill_metadata_content(text).name)
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case(id));
+                    if matches {
+                        if matched.is_some() {
+                            return Err("Ambiguous Skill metadata name in repository tree".into());
+                        }
+                        matched = Some((path, bytes));
                     }
-                    matched = Some((path, bytes));
+                }
+                if matched.is_some() {
+                    break;
                 }
             }
             matched.ok_or("Skill document missing from repository tree")?
@@ -257,7 +302,7 @@ impl GithubRepo {
                 &revision.commit.tree.sha,
             ]);
             tree_url.query_pairs_mut().append_pair("recursive", "1");
-            let tree: Tree = serde_json::from_slice(&fetch(tree_url).await?)
+            let tree: Tree = serde_json::from_slice(&fetch_github_tree(tree_url).await?)
                 .map_err(|_| "Invalid GitHub repository tree")?;
             if tree.sha != revision.commit.tree.sha {
                 return Err("Unexpected GitHub repository tree".into());
@@ -529,5 +574,96 @@ mod tests {
         let files = filenames(names.iter().map(String::as_str));
         assert_eq!(files.len(), MAX_FILES);
         assert_eq!(files[0], DOCUMENT);
+    }
+
+    #[tokio::test]
+    async fn resolves_well_known_dot_container_skills_while_blocking_git_and_traversal() {
+        let repo = GithubRepo::parse("https://github.com/openai/skills", None).unwrap();
+        let revision = "c".repeat(40);
+
+        for container in [
+            "skills/.curated/gh-fix-ci",
+            ".claude/skills/gh-fix-ci",
+            ".agents/skills/gh-fix-ci",
+            ".codex/skills/gh-fix-ci",
+            ".opencode/skills/gh-fix-ci",
+            ".cursor/skills/gh-fix-ci",
+        ] {
+            let tree = Tree {
+                sha: "d".repeat(40),
+                truncated: false,
+                tree: vec![
+                    file("skills/unrelated/SKILL.md"),
+                    file(&format!("{container}/SKILL.md")),
+                    file(&format!("{container}/guide.md")),
+                ],
+            };
+            let mut requested_paths = Vec::new();
+            let (bytes, files) = repo
+                .skills_sh_document(&tree, &revision, "gh-fix-ci", |url| {
+                    requested_paths.push(url.path().to_owned());
+                    std::future::ready(Ok(format!("# {container}").into_bytes()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(bytes, format!("# {container}").as_bytes());
+            assert_eq!(files, [DOCUMENT, "guide.md"]);
+            assert_eq!(
+                requested_paths,
+                [format!("/openai/skills/{revision}/{container}/SKILL.md")]
+            );
+        }
+
+        // Metadata fallback also finds a unique skill inside a well-known dot container.
+        let alias_tree = Tree {
+            sha: "d".repeat(40),
+            truncated: false,
+            tree: vec![file("skills/.curated/folder-name/SKILL.md")],
+        };
+        let (bytes, _) = repo
+            .skills_sh_document(&alias_tree, &revision, "my-alias", |_| {
+                std::future::ready(Ok(b"---\nname: my-alias\n---\n# Alias".to_vec()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"---\nname: my-alias\n---\n# Alias");
+
+        // .git, unknown dot-dirs, and traversal segments remain strictly blocked.
+        for blocked in [
+            ".git/gh-fix-ci/SKILL.md",
+            ".hidden/gh-fix-ci/SKILL.md",
+            "skills/../gh-fix-ci/SKILL.md",
+        ] {
+            let blocked_tree = Tree {
+                sha: "d".repeat(40),
+                truncated: false,
+                tree: vec![file(blocked)],
+            };
+            assert!(
+                repo.skills_sh_document(&blocked_tree, &revision, "gh-fix-ci", |_| {
+                    std::future::ready(Ok(b"---\nname: gh-fix-ci\n---\n".to_vec()))
+                })
+                .await
+                .is_err(),
+                "{blocked}"
+            );
+        }
+
+        // Duplicate matches across well-known dot containers still fail as ambiguous.
+        let ambiguous_tree = Tree {
+            sha: "d".repeat(40),
+            truncated: false,
+            tree: vec![
+                file(".claude/skills/dup/SKILL.md"),
+                file(".agents/skills/dup/SKILL.md"),
+            ],
+        };
+        assert!(repo
+            .skills_sh_document(&ambiguous_tree, &revision, "dup", |_| {
+                std::future::ready(Ok(b"# dup".to_vec()))
+            })
+            .await
+            .unwrap_err()
+            .contains("Ambiguous"));
     }
 }

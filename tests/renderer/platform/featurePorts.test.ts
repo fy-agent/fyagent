@@ -385,6 +385,56 @@ describe("Renderer feature ports", () => {
     ).rejects.toThrow(NATIVE_ONLY_ERROR);
   });
 
+  it("wires provider add, update, and switch to *_with_result commands with snapshotId", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const ports = createTauriFeaturePorts();
+    const provider = {
+      id: "provider-snap",
+      name: "Snapshot Provider",
+      settingsConfig: { env: { ANTHROPIC_MODEL: "claude-sonnet-4" } },
+    };
+    const addResult = {
+      snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+      value: true,
+      liveConfigChanged: false,
+      app: "claude" as const,
+    };
+    const updateResult = {
+      snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+      value: true,
+      liveConfigChanged: true,
+      app: "claude" as const,
+    };
+    const switchResult = {
+      snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+      value: { warnings: [] },
+      liveConfigChanged: true,
+      app: "claude" as const,
+    };
+    invoke
+      .mockResolvedValueOnce(addResult)
+      .mockResolvedValueOnce(updateResult)
+      .mockResolvedValueOnce(switchResult);
+
+    expect(await ports.providers.add("claude", provider)).toEqual(addResult);
+    expect(await ports.providers.update("claude", provider)).toEqual(
+      updateResult,
+    );
+    expect(await ports.providers.switch("claude", provider.id)).toEqual(
+      switchResult,
+    );
+    expect(invoke.mock.calls).toEqual([
+      [
+        "add_provider_with_result",
+        { app: "claude", provider, addToLive: false },
+      ],
+      ["update_provider_with_result", { app: "claude", provider }],
+      ["switch_provider_with_result", { app: "claude", id: provider.id }],
+    ]);
+  });
+
   beforeEach(() => {
     invoke.mockReset();
     listen.mockReset();

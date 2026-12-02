@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -11,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SkillsPage } from "@/pages/skills/Page";
 import { parseSafeMarkdownBlocks } from "@/pages/skills/skillsShared";
 import { SkillDiscovery } from "@/pages/skills/SkillDiscovery";
+import type { AgentInstallReadiness } from "@/shared/features/agent-install-readiness";
 import { FeatureProvider } from "@/shared/features/provider";
 import type {
   CuratedSkillScene,
@@ -430,6 +432,29 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
       within(sourceSwitch).getByRole("button", { name: "skills.sh" }),
     );
 
+    expect(
+      await screen.findByText(
+        "输入至少 2 个字符搜索 skills.sh（例如 review、frontend），或切换到 SkillHub 浏览分类。",
+      ),
+    ).toBeVisible();
+    expect(ports.skills.searchSkillsSh).not.toHaveBeenCalled();
+
+    const searchbox = screen.getByRole("searchbox", {
+      name: "搜索 Skill 市场",
+    });
+    await user.type(searchbox, "p");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    });
+    expect(ports.skills.searchSkillsSh).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(
+        "输入至少 2 个字符搜索 skills.sh（例如 review、frontend），或切换到 SkillHub 浏览分类。",
+      ),
+    ).toBeVisible();
+
+    await user.type(searchbox, "r");
+
     const cardHeading = await screen.findByRole("heading", {
       name: "PR Audit",
     });
@@ -437,6 +462,10 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
     expect(within(card).getByText("skills.sh")).toBeVisible();
     expect(within(card).getByText("Codex")).toBeVisible();
     expect(within(card).getByText("Claude Code")).toBeVisible();
+    expect(
+      screen.queryByRole("navigation", { name: "Skill 市场分页" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/已显示 1 条 skills\.sh 结果/)).toBeVisible();
 
     await user.click(within(card).getByRole("button", { name: "详情" }));
     const dialog = await screen.findByRole("dialog", { name: "PR Audit" });
@@ -452,6 +481,9 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
     expect(
       await within(dialog).findByText("未能拉取完整 SKILL.md，仅展示摘要"),
     ).toBeVisible();
+    // skills.sh preview uses SkillPreviewDialog's headerDescription directly (no descriptionMeta):
+    // branch/ref "HEAD" must not get a "v" prefix.
+    expect(dialog).not.toHaveTextContent("vHEAD");
     expect(within(dialog).getByText("社区")).toBeVisible();
     expect(within(dialog).getByText("内容摘要")).toBeVisible();
   });
@@ -495,6 +527,10 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
         { name: "skills.sh" },
       ),
     );
+    await user.type(
+      screen.getByRole("searchbox", { name: "搜索 Skill 市场" }),
+      "silent",
+    );
 
     const card = (
       await screen.findByRole("heading", { name: "Silent Skill" })
@@ -508,5 +544,253 @@ describe("Skills discovery scenes, multi-source search, and pre-install preview"
     expect(
       within(dialog).queryByText("silent-skill-dir"),
     ).not.toBeInTheDocument();
+  });
+
+  it("preserves preview compatibleApps on install, handles external-only compatibility without auto-checking unrelated targets, and polishes preview formatting", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) => {
+      const installed = agentId === "claude-code" || agentId === "codex";
+      return {
+        contractVersion: 5,
+        agentId,
+        reviewedAt: "2026-04-01",
+        installState: installed ? "installed" : "not_installed",
+        configurationEligibility: installed
+          ? { state: "eligible", evidence: "cli_detected" }
+          : { state: "not_detected", evidence: "none" },
+        inventoryState: installed ? "single" : "not_observed",
+        requiresTargetSelection: false,
+        updateState: "up_to_date",
+        releaseId: null,
+        localVersion: null,
+        remoteVersion: null,
+        authOwnership: "agent_owned",
+        authState: "unknown",
+        sourceKind: "cli_tooling",
+        allowedActions: [],
+        reasonCodes: [],
+      } satisfies AgentInstallReadiness;
+    });
+    ports.skills.searchSkillHub = vi.fn(async () => ({
+      query: "",
+      totalCount: 2,
+      categories: [],
+      skills: [
+        {
+          source: "skillhub" as const,
+          compatibleApps: [],
+          key: "skillhub:codex-helper",
+          slug: "codex-helper",
+          name: "Codex Helper",
+          description: "仅适用于 Codex 的辅助技能",
+          directory: "codex-helper",
+          repoOwner: "skillhub.cn",
+          repoName: "codex-helper",
+          repoBranch: "main",
+          version: "main",
+          ownerName: "demo",
+          installs: 100,
+          downloads: 100,
+          homepageUrl: "https://skillhub.cn/skills/codex-helper",
+          readmeUrl: "https://skillhub.cn/skills/codex-helper",
+          category: "dev-programming",
+        },
+        {
+          source: "skillhub" as const,
+          compatibleApps: ["gemini" as const, "hermes" as const],
+          key: "skillhub:gemini-only",
+          slug: "gemini-only",
+          name: "Gemini Only Skill",
+          description: "仅声明 Gemini/Hermes 兼容",
+          directory: "gemini-only",
+          repoOwner: "skillhub.cn",
+          repoName: "gemini-only",
+          repoBranch: "1.0.0",
+          version: "1.0.0",
+          ownerName: "demo",
+          installs: 50,
+          downloads: 50,
+          homepageUrl: "https://skillhub.cn/skills/gemini-only",
+          readmeUrl: "https://skillhub.cn/skills/gemini-only",
+          category: "ai-agent",
+        },
+      ],
+    }));
+    ports.skills.previewDiscoverableSkill = vi.fn(async () => ({
+      name: "Codex Helper",
+      summary: "仅适用于 Codex 的辅助技能",
+      sourceType: "github" as const,
+      sourceRepo: "acme/codex-helper",
+      sourceUrl: "https://github.com/acme/codex-helper",
+      author: "acme",
+      version: "main",
+      trustLevel: "community" as const,
+      compatibleApps: ["codex" as const],
+      previewMarkdown: "Run `rg` and keep lone ` trailing text literal",
+      files: ["SKILL.md"],
+      contentStatus: "full" as const,
+      notice: null,
+    }));
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillDiscovery
+          busy={false}
+          defaultTarget="claude"
+          onInstall={vi.fn(async () => undefined)}
+        />
+      </FeatureProvider>,
+    );
+
+    // 1. Open preview for codex-helper (card had compatibleApps: [], preview declares ["codex"])
+    const codexCard = (
+      await screen.findByRole("heading", { name: "Codex Helper" })
+    ).closest("article") as HTMLElement;
+    expect(codexCard).not.toHaveTextContent("vmain");
+    await user.click(within(codexCard).getByRole("button", { name: "详情" }));
+
+    const previewDialog = await screen.findByRole("dialog", {
+      name: "Codex Helper",
+    });
+    expect(
+      await within(previewDialog).findByText("SKILL.md 预览"),
+    ).toBeVisible();
+    // Branch name "main" must not gain a "v" prefix.
+    expect(previewDialog).not.toHaveTextContent("vmain");
+    // Unpaired trailing backtick stays literal text rather than turning trailing text into <code>.
+    const inlineCodes = previewDialog.querySelectorAll(
+      "code.fy-discovery-preview-inline-code",
+    );
+    expect(Array.from(inlineCodes).map((el) => el.textContent)).toEqual(["rg"]);
+    expect(previewDialog).toHaveTextContent(
+      "Run rg and keep lone ` trailing text literal",
+    );
+
+    // Clicking install from preview preserves preview.compatibleApps (["codex"]), so only Codex is pre-checked.
+    await user.click(
+      within(previewDialog).getByRole("button", { name: "安装" }),
+    );
+    const installDialog = await screen.findByRole("dialog", {
+      name: "安装 Codex Helper",
+    });
+    await waitFor(() => {
+      expect(
+        within(installDialog).getByRole("checkbox", { name: "Codex" }),
+      ).toBeChecked();
+      expect(
+        within(installDialog).getByRole("checkbox", { name: "Claude Code" }),
+      ).not.toBeChecked();
+    });
+    expect(
+      within(installDialog).getByText(
+        "已默认勾选本机已安装的 1 个适用软件，可按需调整。",
+      ),
+    ).toBeVisible();
+
+    // Once user touches checkboxes, the auto-checked notice hides.
+    await user.click(
+      within(installDialog).getByRole("checkbox", { name: "Claude Code" }),
+    );
+    expect(
+      within(installDialog).queryByText(/已默认勾选本机已安装的/),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(installDialog).getByRole("button", { name: "取消" }),
+    );
+
+    // 2. Gemini/Hermes-only skill must NOT auto-check unrelated installed targets.
+    const geminiCard = screen
+      .getByRole("heading", { name: "Gemini Only Skill" })
+      .closest("article") as HTMLElement;
+    await user.click(within(geminiCard).getByRole("button", { name: "安装" }));
+
+    const geminiDialog = await screen.findByRole("dialog", {
+      name: "安装 Gemini Only Skill",
+    });
+    expect(
+      within(geminiDialog).getByText(
+        "此 Skill 声明仅适用于当前列表之外的软件，请手动勾选安装目标",
+      ),
+    ).toBeVisible();
+    for (const checkbox of within(geminiDialog).getAllByRole("checkbox")) {
+      expect(checkbox).not.toBeChecked();
+    }
+    expect(
+      within(geminiDialog).getByRole("button", { name: "安装" }),
+    ).toBeDisabled();
+    expect(
+      within(geminiDialog).queryByText(/已默认勾选本机已安装的/),
+    ).not.toBeInTheDocument();
+
+    // Manually checking a target enables installation.
+    await user.click(
+      within(geminiDialog).getByRole("checkbox", { name: "Codex" }),
+    );
+    expect(
+      within(geminiDialog).getByRole("button", { name: "安装" }),
+    ).toBeEnabled();
+  });
+
+  it("hides broken pagination on skills.sh even when totalCount exceeds one page", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.skills.searchSkillsSh = vi.fn(async (query: string) => ({
+      query,
+      totalCount: 30,
+      skills: [
+        {
+          source: "skills_sh" as const,
+          compatibleApps: [],
+          key: "acme/skills:review-1",
+          name: "Review One",
+          directory: "review-1",
+          repoOwner: "acme",
+          repoName: "skills",
+          repoBranch: "HEAD",
+          installs: 200,
+          readmeUrl: "https://github.com/acme/skills",
+        },
+        {
+          source: "skills_sh" as const,
+          compatibleApps: [],
+          key: "acme/skills:review-2",
+          name: "Review Two",
+          directory: "review-2",
+          repoOwner: "acme",
+          repoName: "skills",
+          repoBranch: "HEAD",
+          installs: 150,
+          readmeUrl: "https://github.com/acme/skills",
+        },
+      ],
+    }));
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillDiscovery
+          busy={false}
+          defaultTarget="codex"
+          onInstall={vi.fn(async () => undefined)}
+        />
+      </FeatureProvider>,
+    );
+
+    await user.click(
+      within(screen.getByRole("group", { name: "发现来源切换" })).getByRole(
+        "button",
+        { name: "skills.sh" },
+      ),
+    );
+    await user.type(
+      screen.getByRole("searchbox", { name: "搜索 Skill 市场" }),
+      "review",
+    );
+
+    await screen.findByRole("heading", { name: "Review One" });
+    expect(
+      screen.queryByRole("navigation", { name: "Skill 市场分页" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/已显示 2 条 skills\.sh 结果/)).toBeVisible();
   });
 });

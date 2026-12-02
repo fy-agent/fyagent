@@ -44,7 +44,11 @@ import {
 } from "./modelsShared";
 import { WorkBuddySubscriptionSection } from "./WorkBuddySubscriptionSection";
 import { WorkBuddySavePlanWorkspace, hasUnconfirmedAuthority } from "./apply";
-import { changePlanErrorCode } from "../../shared/features/change-plans-ui/changePlanErrors";
+import { hasElevatedPlanRisk } from "./apply/planRisk";
+import {
+  changePlanErrorCode,
+  isActiveJobStatus,
+} from "../../shared/features/change-plans-ui/changePlanErrors";
 import {
   addUniqueModelIds,
   filterModelIds,
@@ -101,6 +105,8 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
   const [workBuddySavePlan, setWorkBuddySavePlan] = useState<ChangePlan | null>(
     null,
   );
+  const [workBuddyAutoJob, setWorkBuddyAutoJob] =
+    useState<ChangeJobSnapshot | null>(null);
   const [workBuddySavePreviewError, setWorkBuddySavePreviewError] = useState<{
     code: ChangePlanErrorCode;
     message?: string;
@@ -348,24 +354,113 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
     setBusy("save");
     clear();
     setWorkBuddySavePreviewError(null);
+    setWorkBuddyAutoJob(null);
+    let nextPlan: ChangePlan;
     try {
-      const nextPlan = await ports.changePlans.createWorkBuddySavePlan(request);
-      if (!mountedRef.current) return;
-      setWorkBuddySaveRequest(request);
-      setWorkBuddySavePlan(nextPlan);
+      nextPlan = await ports.changePlans.createWorkBuddySavePlan(request);
     } catch (cause) {
-      if (!mountedRef.current) return;
-      setWorkBuddySaveRequest(request);
-      setWorkBuddySavePlan(null);
-      setWorkBuddySavePreviewError({ code: changePlanErrorCode(cause) });
-    } finally {
-      if (mountedRef.current) setBusy(null);
+      if (mountedRef.current) {
+        setWorkBuddySaveRequest(request);
+        setWorkBuddySavePlan(null);
+        setWorkBuddySavePreviewError({ code: changePlanErrorCode(cause) });
+        setBusy(null);
+      }
+      writeLock.current = false;
+      return;
     }
+    if (!mountedRef.current) {
+      writeLock.current = false;
+      return;
+    }
+    if (nextPlan.status === "ready" && !hasElevatedPlanRisk(nextPlan)) {
+      let outcome: Awaited<
+        ReturnType<typeof ports.changePlans.applyChangePlan>
+      >;
+      try {
+        outcome = await ports.changePlans.applyChangePlan({
+          planId: nextPlan.planId,
+          planDigest: nextPlan.planDigest,
+        });
+      } catch (applyCause) {
+        if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
+        if (mountedRef.current) {
+          setWorkBuddySaveRequest(request);
+          setWorkBuddySavePlan(nextPlan);
+          setWorkBuddySavePreviewError({
+            code: changePlanErrorCode(applyCause),
+          });
+          show("save", {
+            tone: "warning",
+            title: "无法确认当前配置",
+            description: "请重新打开页面并检查当前设置后再保存。",
+          });
+          setBusy(null);
+        }
+        return;
+      }
+      if (outcome.kind === "rejected") {
+        writeLock.current = false;
+        if (mountedRef.current) {
+          setWorkBuddySaveRequest(request);
+          setWorkBuddySavePlan(nextPlan);
+          setWorkBuddySavePreviewError({ code: outcome.errorCode });
+          setBusy(null);
+        }
+        return;
+      }
+      let finalJob = outcome.job;
+      try {
+        finalJob = await ports.changePlans.getChangeJob(outcome.job.jobId);
+      } catch {
+        // Retain the admitted job snapshot when status readback fails.
+      }
+      const unconfirmed = hasUnconfirmedAuthority(finalJob);
+      if (!mountedRef.current) {
+        if (
+          !isActiveJobStatus(finalJob.status) &&
+          !unconfirmed &&
+          (finalJob.status === "succeeded" || finalJob.status === "warning")
+        ) {
+          markFirstUseGuideCompleted(queryClient, ports);
+          if (isChangeSnapshotId(finalJob.snapshotId)) {
+            notifyUndoableChange({
+              snapshotId: finalJob.snapshotId,
+              summary: "保存 WorkBuddy 模型配置",
+              apps: ["workbuddy"],
+            });
+          }
+        }
+        return;
+      }
+      const consumedPlan: ChangePlan = { ...nextPlan, status: "consumed" };
+      if (!isActiveJobStatus(finalJob.status)) {
+        if (finalJob.status === "succeeded" && !unconfirmed) {
+          setBusy(null);
+          handleWorkBuddySaveTerminal(finalJob);
+          return;
+        }
+        setWorkBuddySaveRequest(request);
+        setWorkBuddySavePlan(consumedPlan);
+        setWorkBuddyAutoJob(finalJob);
+        setBusy(null);
+        return;
+      }
+      setWorkBuddySaveRequest(request);
+      setWorkBuddySavePlan(consumedPlan);
+      setWorkBuddyAutoJob(finalJob);
+      setBusy(null);
+      return;
+    }
+    setWorkBuddySaveRequest(request);
+    setWorkBuddySavePlan(nextPlan);
+    setBusy(null);
+    writeLock.current = false;
   };
 
   const handleWorkBuddySaveDismiss = () => {
     setWorkBuddySaveRequest(null);
     setWorkBuddySavePlan(null);
+    setWorkBuddyAutoJob(null);
     setWorkBuddySavePreviewError(null);
     setWorkBuddyWriteTargets([]);
     writeLock.current = false;
@@ -622,6 +717,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         <WorkBuddySavePlanWorkspace
           key={workBuddySavePlan?.planId ?? "workbuddy-save-preview"}
           active={active}
+          initialJob={workBuddyAutoJob}
           writeTargets={workBuddyWriteTargets}
           request={workBuddySaveRequest}
           plan={workBuddySavePlan}

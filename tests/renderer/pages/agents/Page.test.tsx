@@ -2558,7 +2558,8 @@ describe("V3 Agent directory and configuration shell", () => {
     ompView.unmount();
   });
 
-  it("retains official source and license disclosure on uninstalled directory cards", async () => {
+  it("keeps official source and license disclosure out of directory cards and inside configuration detail", async () => {
+    const user = userEvent.setup();
     const ports = configuredPorts();
     ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
       agentId === "workbuddy"
@@ -2573,10 +2574,194 @@ describe("V3 Agent directory and configuration shell", () => {
       await screen.findByRole("button", { name: "重新扫描" }),
     ).toBeEnabled();
     expect(
-      within(directoryArticle("WorkBuddy")).getByText("官方资料与许可"),
-    ).toBeVisible();
+      within(directoryArticle("WorkBuddy")).queryByText("官方资料与许可"),
+    ).not.toBeInTheDocument();
     expect(
       within(directoryArticle("Claude Code")).queryByText("官方资料与许可"),
     ).not.toBeInTheDocument();
+
+    await user.click(configureButton("Claude Code"));
+    const detail = await screen.findByRole("region", {
+      name: "Claude Code 配置",
+    });
+    expect(within(detail).getByText("官方资料与许可")).toBeVisible();
+  });
+
+  it("resets AgentConfiguration child state when navigating directly from one agent to another", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+
+    function DirectSwitcher() {
+      const navigate = useNavigate();
+      return (
+        <button
+          type="button"
+          onClick={() => navigate("/agents?target=codex&section=skills")}
+        >
+          直达 Codex Skills
+        </button>
+      );
+    }
+
+    render(
+      <MemoryRouter
+        initialEntries={["/agents?target=workbuddy&section=skills"]}
+      >
+        <FeatureProvider ports={ports}>
+          <AgentsPage />
+          <DirectSwitcher />
+          <LocationProbe />
+        </FeatureProvider>
+      </MemoryRouter>,
+    );
+
+    const workbuddyDetail = await screen.findByRole("region", {
+      name: "WorkBuddy 配置",
+    });
+    const workbuddySearch = await within(workbuddyDetail).findByRole(
+      "searchbox",
+      { name: "搜索 WorkBuddy 的 Skills" },
+    );
+    await user.type(workbuddySearch, "Review");
+    expect(workbuddySearch).toHaveValue("Review");
+    await user.click(
+      within(workbuddyDetail).getByRole("switch", {
+        name: "在 WorkBuddy 中使用 Review Companion",
+      }),
+    );
+    expect(
+      await within(workbuddyDetail).findByText(
+        "已在 WorkBuddy 中启用此 Skill。",
+      ),
+    ).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "直达 Codex Skills" }));
+
+    const codexDetail = await screen.findByRole("region", {
+      name: "Codex 配置",
+    });
+    const codexSearch = await within(codexDetail).findByRole("searchbox", {
+      name: "搜索 Codex 的 Skills",
+    });
+    expect(codexSearch).toHaveValue("");
+    expect(
+      within(codexDetail).queryByText("已在 WorkBuddy 中启用此 Skill。"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("navigates from FirstUseGuide quick goal into uninstalled Codex configuration with an explicit install path", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    let guideState: FirstUseGuideState = "pending";
+    ports.settings.getFirstUseGuideState = vi.fn(async () => guideState);
+    ports.settings.dismissFirstUseGuide = vi.fn(async () => {
+      guideState = "dismissed";
+      return "dismissed" as const;
+    });
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? readiness("codex", "not_installed", {
+            allowedActions: ["install"],
+          })
+        : readiness(agentId, "installed"),
+    );
+    ports.providers.getSummary = vi.fn(async (app) => ({
+      currentId: "",
+      providers: {},
+      writeTargets: [],
+      live: {
+        target: app,
+        state: "missing" as const,
+        exists: false as const,
+        connection: null,
+      },
+    }));
+    ports.managedAuth.getOverview = vi.fn(async () => ({
+      contractVersion: 1 as const,
+      checkedAt: "2026-09-03T08:00:00Z",
+      providers: [],
+      accounts: [],
+      connections: [],
+      activeSessions: [],
+      reasonCodes: [],
+    }));
+
+    renderPage(ports, "/agents");
+
+    await user.click(
+      await screen.findByRole("button", { name: "检查我的 Codex 配置" }),
+    );
+
+    const codexDetail = await screen.findByRole("region", {
+      name: "Codex 配置",
+    });
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/agents?target=codex&section=models",
+    );
+    const overview = within(codexDetail).getByRole("region", {
+      name: "当前配置与下一步",
+    });
+    const configRow = within(overview).getByText("当前配置").closest("div")!;
+    expect(await within(configRow).findByText("未安装")).toBeVisible();
+    expect(
+      within(overview).queryByRole("button", { name: "去配置模型" }),
+    ).not.toBeInTheDocument();
+    const backToInstallBtn = within(overview).getByRole("button", {
+      name: "返回软件目录安装",
+    });
+    expect(backToInstallBtn).toBeVisible();
+
+    await user.click(backToInstallBtn);
+    expect(
+      await screen.findByRole("heading", { name: "我的 AI 软件" }),
+    ).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("/agents");
+  });
+
+  it("does not flash 尚未配置 on Codex overview card while providerSummary is still loading", async () => {
+    const ports = configuredPorts();
+    const pendingSummary =
+      deferred<Awaited<ReturnType<FeaturePorts["providers"]["getSummary"]>>>();
+    ports.providers.getSummary = vi.fn(() => pendingSummary.promise);
+    ports.managedAuth.getOverview = vi.fn(async () => ({
+      contractVersion: 1 as const,
+      checkedAt: "2026-09-03T08:00:00Z",
+      providers: [],
+      accounts: [],
+      connections: [],
+      activeSessions: [],
+      reasonCodes: [],
+    }));
+
+    renderPage(ports, "/agents?target=codex&section=models");
+
+    const overview = await screen.findByRole("region", {
+      name: "当前配置与下一步",
+    });
+    const configRow = within(overview).getByText("当前配置").closest("div")!;
+    await waitFor(() => {
+      expect(within(overview).getByText("未检测到连接")).toBeVisible();
+    });
+    expect(within(configRow).getByText("读取中…")).toBeVisible();
+    expect(within(configRow).queryByText("尚未配置")).not.toBeInTheDocument();
+
+    pendingSummary.resolve({
+      currentId: "current",
+      providers: {
+        current: { id: "current", name: "Codex", modelId: "gpt-5.4" },
+      },
+      writeTargets: [],
+      live: {
+        target: "codex",
+        state: "configured",
+        exists: true,
+        connection: {
+          baseUrl: "https://api.example.test/v1",
+          modelId: "gpt-5.4",
+          protocol: "responses",
+        },
+      },
+    });
+    expect(await within(configRow).findByText("gpt-5.4")).toBeVisible();
   });
 });

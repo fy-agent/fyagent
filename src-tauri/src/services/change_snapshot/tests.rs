@@ -483,3 +483,81 @@ fn recovery_list_surfaces_insecure_lease_permissions() {
         matches!(list_at(&ledger,None), Err(AppError::Config(code)) if code=="snapshot_store_permissions")
     );
 }
+
+#[test]
+#[serial_test::parallel]
+fn reader_recovers_hot_rollback_journal_for_list_and_undo() {
+    use rusqlite::{Connection, ErrorCode, OpenFlags};
+
+    let (_temp, root, history) = fixture();
+    let file = root.join("config");
+    fs::write(&file, b"original").unwrap();
+    let saved = save(&history, &[(file.clone(), b"updated")]);
+    let db_path = history.join("history.sqlite3");
+    let journal_path = history.join("history.sqlite3-journal");
+
+    let stage_hot_journal = || {
+        as_user(|| {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA cache_size=1; BEGIN IMMEDIATE;")?;
+            let payload = vec![b'x'; 128 * 1024];
+            conn.execute(
+                "INSERT INTO history(id,created,action,title,apps,paths,domain,published)
+                 VALUES('uncommitted-crash','2026-01-01T00:00:00.000Z','save','crashed','[]','[]','null',1)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO files(id,path,preimage) VALUES('uncommitted-crash',?,?)",
+                params![file.to_string_lossy().as_ref(), payload],
+            )?;
+            let dirty_db = fs::read(&db_path).map_err(|e| AppError::io(&db_path, e))?;
+            let hot_journal =
+                fs::read(&journal_path).map_err(|e| AppError::io(&journal_path, e))?;
+            assert!(
+                hot_journal.len() >= 512,
+                "expected spilled hot rollback journal"
+            );
+            drop(conn);
+            fs::write(&db_path, &dirty_db).map_err(|e| AppError::io(&db_path, e))?;
+            fs::write(&journal_path, &hot_journal).map_err(|e| AppError::io(&journal_path, e))?;
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| AppError::io(&journal_path, e))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let ro = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        let err = ro
+            .pragma_query_value(None, "application_id", |r| r.get::<_, i32>(0))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rusqlite::Error::SqliteFailure(ffi_err, _)
+                    if matches!(ffi_err.code, ErrorCode::ReadOnly | ErrorCode::CannotOpen)
+            ),
+            "expected SQLite read-only hot-journal error, got {err:?}"
+        );
+    };
+
+    stage_hot_journal();
+    let entries = as_user(|| list_at(&history, None)).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].snapshot_id, saved.snapshot_id);
+    assert!(!journal_path.exists());
+
+    stage_hot_journal();
+    let undone =
+        as_user(|| undo::undo_at(&history, &saved.snapshot_id, false, None, &NoDomain)).unwrap();
+    assert_eq!(undone.status, "undone");
+    assert_eq!(fs::read(&file).unwrap(), b"original");
+    assert!(!journal_path.exists());
+}

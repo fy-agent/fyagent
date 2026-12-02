@@ -89,6 +89,10 @@ struct Domain {
     before: State,
     after_flags: Vec<Value>,
     after_trees: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    planned_projection_links: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database_path: Option<String>,
 }
 
 struct Step {
@@ -149,6 +153,87 @@ fn database_path() -> PathBuf {
     crate::config::get_app_config_dir().join("fyagent.db")
 }
 
+fn same_json(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Object(left), Value::Object(right)) => {
+            left.iter()
+                .all(|(key, value)| same_json(value, right.get(key).unwrap_or(&Value::Null)))
+                && right
+                    .iter()
+                    .all(|(key, value)| value.is_null() || left.contains_key(key))
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(a, b)| same_json(a, b))
+        }
+        _ => left == right,
+    }
+}
+
+fn skill_identity_matches(expected: &Value, skill: &InstalledSkill) -> bool {
+    let parsed: Value;
+    let expected = if let Some(text) = expected.as_str() {
+        let Ok(value) = serde_json::from_str(text) else {
+            return false;
+        };
+        parsed = value;
+        &parsed
+    } else {
+        expected
+    };
+    let Some(expected) = expected.as_object() else {
+        return false;
+    };
+    let Ok(current) = serde_json::to_value(skill) else {
+        return false;
+    };
+    let mut compared = false;
+    for (field, value) in expected {
+        match field.as_str() {
+            // Observation-only and assignment fields are excluded from skill identity.
+            "apps" | "readOnly" | "readOnlyTargets" => continue,
+            "id" | "name" | "description" | "directory" | "repoOwner" | "repoName"
+            | "repoBranch" | "readmeUrl" | "installedAt" | "contentHash" | "updatedAt" | "path" => {
+            }
+            _ => return false,
+        }
+        compared = true;
+        let actual = current.get(field.as_str()).unwrap_or(&Value::Null);
+        if !same_json(value, actual) {
+            return false;
+        }
+    }
+    if !compared {
+        return false;
+    }
+    // A full InstalledSkill identity object omits None optional fields; detect if
+    // any optional field became populated after the caller observed the row.
+    if expected.contains_key("id") && expected.contains_key("directory") {
+        for optional_field in [
+            "description",
+            "repoOwner",
+            "repoName",
+            "repoBranch",
+            "readmeUrl",
+            "contentHash",
+            "path",
+        ] {
+            if !expected.contains_key(optional_field)
+                && !current
+                    .get(optional_field)
+                    .unwrap_or(&Value::Null)
+                    .is_null()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+static TEST_SIMULATE_CRASH_AFTER_FIRST_STEP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn err(e: anyhow::Error) -> AppError {
     e.downcast::<AppError>()
         .unwrap_or_else(|error| AppError::Message(error.to_string()))
@@ -174,14 +259,23 @@ impl Selection {
         db: &Arc<Database>,
         operations: &[BatchToggleOperation],
     ) -> Result<(Self, Vec<Step>)> {
-        let mut ordered = BTreeMap::new();
+        let mut ordered: BTreeMap<(&str, &str), (SkillTargetId, bool, Option<&Value>)> =
+            BTreeMap::new();
         for operation in operations {
             let target: SkillTargetId = operation.target.parse()?;
-            if let Some((_, enabled)) = ordered.insert(
+            if let Some((_, enabled, existing_identity)) = ordered.insert(
                 (target.as_str(), operation.id.as_str()),
-                (target, operation.enabled),
+                (
+                    target,
+                    operation.enabled,
+                    operation.expected_identity.as_ref(),
+                ),
             ) {
-                ensure!(enabled == operation.enabled, "Skill 批量分配包含冲突操作");
+                ensure!(
+                    enabled == operation.enabled
+                        && existing_identity == operation.expected_identity.as_ref(),
+                    "Skill 批量分配包含冲突操作"
+                );
             }
         }
         let mut selection = Self {
@@ -192,9 +286,18 @@ impl Selection {
         let mut steps = Vec::new();
         let mut adopted_rows = BTreeMap::new();
         let mut unmanaged = None;
-        for ((_, id), (target, enabled)) in ordered {
+        let mut agents_lock = None;
+        let ssot_dir = SkillService::get_ssot_dir().ok();
+        for ((_, id), (target, enabled, expected_identity)) in ordered {
             let mut paths = Vec::new();
             let (directory, input, observed_apps) = if let Some(row) = db.get_installed_skill(id)? {
+                if let Some(expected) = expected_identity {
+                    let observed =
+                        SkillService::with_skill_file_times(row.clone(), ssot_dir.as_deref());
+                    if !skill_identity_matches(expected, &observed) {
+                        return Err(AppError::Conflict(format!("Skill {id}")).into());
+                    }
+                }
                 if row.apps.is_enabled_for_target(&target) == enabled {
                     continue;
                 }
@@ -210,6 +313,13 @@ impl Selection {
                     .iter()
                     .find(|item| SkillService::observed_skill_id(&item.directory) == id)
                     .ok_or_else(|| anyhow!("Skill 不存在：{id}"))?;
+                if let Some(expected) = expected_identity {
+                    let lock = agents_lock.get_or_insert_with(super::parse_agents_lock);
+                    let observed = SkillService::installed_from_unmanaged(item.clone(), lock);
+                    if !skill_identity_matches(expected, &observed) {
+                        return Err(AppError::Conflict(format!("Skill {id}")).into());
+                    }
+                }
                 let apps = SkillApps::from_labels(&item.found_in);
                 if apps.is_enabled_for_target(&target) == enabled {
                     continue;
@@ -363,12 +473,23 @@ impl Selection {
             current.flags == from.flags && current.trees == from.trees,
             "Skill 分配状态已变更"
         );
-        let mut paths = 0;
+        let phase1 = (0..self.paths.len()).filter(|&i| {
+            self.paths[i].target.is_some()
+                && (from.trees[i].is_projection_link() || matches!(to.trees[i], Tree::Missing))
+        });
+        let phase2 = (0..self.paths.len()).filter(|&i| self.paths[i].target.is_none());
+        let phase3 = (0..self.paths.len()).filter(|&i| {
+            self.paths[i].target.is_some()
+                && !from.trees[i].is_projection_link()
+                && !matches!(to.trees[i], Tree::Missing)
+        });
+        let ordered_paths: Vec<usize> = phase1.chain(phase2).chain(phase3).collect();
+        let mut executed_paths = Vec::with_capacity(self.paths.len());
         let mut rows = 0;
         let outcome = (|| -> Result<()> {
-            for (i, res) in self.paths.iter().enumerate() {
-                res.restore(&to.trees[i], &from.trees[i])?;
-                paths += 1;
+            for i in ordered_paths {
+                self.paths[i].restore(&to.trees[i], &from.trees[i])?;
+                executed_paths.push(i);
             }
             for (i, row) in self.rows.iter().enumerate() {
                 self.set_flag(db, row, &from.flags[i], &to.flags[i])?;
@@ -384,7 +505,7 @@ impl Selection {
                     failures.push(e.to_string());
                 }
             }
-            for i in (0..paths).rev() {
+            for i in executed_paths.into_iter().rev() {
                 let res = &self.paths[i];
                 if let Err(e) = res.restore(&from.trees[i], &to.trees[i]) {
                     failures.push(e.to_string());
@@ -468,6 +589,20 @@ pub(crate) fn apply_operations(
         vec![],
     )?;
     draft.add_affected_paths(&[database_path()]);
+    let db_identity = crate::services::change_snapshot::business_database_identity(db)?;
+    let planned_projection_links: Vec<usize> = steps
+        .iter()
+        .filter(|step| step.enabled)
+        .flat_map(|step| step.paths.iter().copied())
+        .filter(|&index| {
+            selection.paths[index]
+                .target
+                .is_some_and(|app| !app.requires_copy())
+                && matches!(before.trees[index], Tree::Missing)
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let mut baseline_hashes = before
         .trees
         .iter()
@@ -479,6 +614,8 @@ pub(crate) fn apply_operations(
             "before":before,
             "after_flags":before.flags,
             "after_trees":hashes,
+            "planned_projection_links":planned_projection_links,
+            "database_path":db_identity,
         }})
     };
     draft.stage_recovery_with_paths(
@@ -494,6 +631,8 @@ pub(crate) fn apply_operations(
     let mut trees = vec![None; selection.paths.len()];
     let mut attempted_flags = vec![None; selection.rows.len()];
     let mut attempted_trees = vec![None; selection.paths.len()];
+    #[cfg(test)]
+    let mut simulated_crash = false;
     let result = (|| -> Result<_> {
         for step in &steps {
             let row = &selection.rows[step.row];
@@ -537,6 +676,13 @@ pub(crate) fn apply_operations(
                 },
             )?;
 
+            #[cfg(test)]
+            if TEST_SIMULATE_CRASH_AFTER_FIRST_STEP.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                simulated_crash = true;
+                return Err(anyhow!("simulated crash after symlink creation"));
+            }
+
             let actual = selection.flag(db, row)?;
             ensure!(
                 step.matches_flag(&actual)? && step.owns_flag(row, &flags[step.row], &actual)?,
@@ -570,16 +716,45 @@ pub(crate) fn apply_operations(
             "selection":{"rows":selection.rows,"paths":paths},
             "before":{"flags":before.flags,"trees":preimages},
             "after_flags":after.flags,"after_trees":hashes,
+            "database_path":db_identity,
         }});
         Ok(draft.publish(domain)?.map(|item| item.snapshot_id))
     })();
 
+    #[cfg(test)]
+    if simulated_crash {
+        draft.preserve_staged();
+        return result;
+    }
+
     if let Err(error) = result {
         let mut failures = Vec::new();
-        let mut retained_links = Vec::new();
-        for (index, step) in attempted_trees.into_iter().enumerate().rev() {
-            let Some(step) = step else { continue };
+        let mut retained_links: Vec<usize> = Vec::new();
+        let mut published_retained_links: Vec<usize> = Vec::new();
+        let mut retained_ssots: Vec<usize> = Vec::new();
+        let non_ssot_indices = (0..selection.paths.len())
+            .rev()
+            .filter(|&i| selection.paths[i].target.is_some());
+        let ssot_indices = (0..selection.paths.len())
+            .rev()
+            .filter(|&i| selection.paths[i].target.is_none());
+        for index in non_ssot_indices.chain(ssot_indices) {
+            let Some(step) = attempted_trees[index] else {
+                continue;
+            };
             let path = &selection.paths[index];
+            // Never delete a newly adopted SSOT while a target ProjectionLink pointing
+            // to it could not be removed; otherwise the preserved recovery snapshot
+            // becomes permanently non-undoable with a dangling symlink.
+            if path.target.is_none()
+                && matches!(before.trees[index], Tree::Missing)
+                && retained_links
+                    .iter()
+                    .any(|&link_idx| selection.paths[link_idx].directory == path.directory)
+            {
+                retained_ssots.push(index);
+                continue;
+            }
             let restore = (|| -> Result<()> {
                 let current = path.capture()?;
                 if current != before.trees[index] {
@@ -600,10 +775,16 @@ pub(crate) fn apply_operations(
             })();
             if let Err(error) = restore {
                 failures.push(error.to_string());
-                if matches!(trees[index], Some(Tree::ProjectionLink))
-                    && !before.trees[index].is_projection_link()
-                {
+                let may_retain_link = match &trees[index] {
+                    Some(Tree::ProjectionLink) => true,
+                    Some(_) => false,
+                    None => step.enabled && path.target.is_some_and(|app| !app.requires_copy()),
+                };
+                if may_retain_link && !before.trees[index].is_projection_link() {
                     retained_links.push(index);
+                    if matches!(trees[index], Some(Tree::ProjectionLink)) {
+                        published_retained_links.push(index);
+                    }
                 }
             }
         }
@@ -634,11 +815,16 @@ pub(crate) fn apply_operations(
         if !failures.is_empty() {
             let snapshot_id = draft.staged_id();
             draft.preserve_staged();
-            if !retained_links.is_empty() {
+            if !published_retained_links.is_empty() || !retained_ssots.is_empty() {
                 let preserve_links = (|| -> Result<()> {
                     let hash = Tree::ProjectionLink.digest()?;
-                    for index in retained_links {
+                    for index in published_retained_links {
                         baseline_hashes[index] = hash.clone();
+                    }
+                    for index in retained_ssots {
+                        if let Some(tree) = &trees[index] {
+                            baseline_hashes[index] = tree.digest()?;
+                        }
                     }
                     draft.checkpoint_domain(&recovery_domain(&baseline_hashes))?;
                     Ok(())
@@ -667,6 +853,18 @@ impl SkillAssignmentDomain<'_> {
         serde_json::from_value(domain["assignment"].clone())
             .map_err(|_| AppError::InvalidInput("Skill 快照无效".into()))
     }
+    fn verify_database_path(&self, domain: &Domain) -> Result<(), AppError> {
+        let Some(recorded) = domain.database_path.as_deref() else {
+            return Ok(());
+        };
+        let active = crate::services::change_snapshot::business_database_identity(self.0)?;
+        if active != recorded {
+            return Err(AppError::Conflict(
+                "快照所属数据库与当前数据库不一致，已拒绝撤销".into(),
+            ));
+        }
+        Ok(())
+    }
     fn conflicts(domain: &Domain, current: &State) -> Result<Vec<String>> {
         ensure!(
             current.flags.len() == domain.after_flags.len()
@@ -691,8 +889,25 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
         Ok(Box::new(skill_state_write_guard()))
     }
 
+    fn verify_database_binding(
+        &self,
+        domain: &Value,
+        affected_paths: &[String],
+    ) -> Result<(), AppError> {
+        let domain = Self::decode(domain)?;
+        if domain.database_path.is_some() {
+            self.verify_database_path(&domain)
+        } else {
+            crate::services::change_snapshot::verify_legacy_database_identity(
+                self.0,
+                affected_paths,
+            )
+        }
+    }
+
     fn conflict_paths(&self, domain: &Value) -> Result<Vec<String>, AppError> {
         let domain = Self::decode(domain)?;
+        self.verify_database_path(&domain)?;
         let mut conflicts = Vec::new();
         for (i, path) in domain.selection.paths.iter().enumerate() {
             let current = path.capture().and_then(|tree| tree.digest());
@@ -714,17 +929,31 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
     }
     fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError> {
         let domain = Self::decode(domain)?;
+        self.verify_database_path(&domain)?;
         let current = domain.selection.read(self.0).map_err(err)?;
         // Force may overwrite an ordinary changed copy. A link is removable
-        // only when the forward operation itself published that link.
+        // only when the forward operation itself published that link, or staged
+        // creating an exact ProjectionLink from Missing before an interrupted
+        // write and the caller explicitly confirmed that path.
         for (i, tree) in current.trees.iter().enumerate() {
             if tree.is_projection_link()
                 && tree.digest().map_err(err)?.as_str()
                     != domain.after_trees.get(i).map(String::as_str).unwrap_or("")
             {
-                return Err(AppError::Conflict(crate::config::display_user_path(
-                    &domain.selection.paths[i].bound,
-                )));
+                let path_display =
+                    crate::config::display_user_path(&domain.selection.paths[i].bound);
+                let staged_owned_link = matches!(tree, Tree::ProjectionLink)
+                    && domain.planned_projection_links.contains(&i)
+                    && matches!(domain.before.trees.get(i), Some(Tree::Missing))
+                    && domain
+                        .selection
+                        .paths
+                        .get(i)
+                        .and_then(|res| res.target)
+                        .is_some_and(|app| !app.requires_copy());
+                if !(staged_owned_link && confirmed.contains(&path_display)) {
+                    return Err(AppError::Conflict(path_display));
+                }
             }
         }
         for (i, row) in domain.selection.rows.iter().enumerate() {
@@ -752,6 +981,7 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
     }
     fn restore(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let domain = Self::decode(domain)?;
+        self.verify_database_path(&domain)?;
         let current = serde_json::from_value(current.clone())
             .map_err(|_| AppError::Config("Skill 快照无效".into()))?;
         domain
@@ -761,6 +991,7 @@ impl SnapshotDomain for SkillAssignmentDomain<'_> {
     }
     fn compensate(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
         let domain = Self::decode(domain)?;
+        self.verify_database_path(&domain)?;
         let current = serde_json::from_value(current.clone())
             .map_err(|_| AppError::Config("Skill 快照无效".into()))?;
         if domain.selection.read(self.0).map_err(err)? == current {

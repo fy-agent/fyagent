@@ -10,6 +10,13 @@ pub(crate) trait SnapshotDomain {
     fn lock_for_undo(&self, _domain: &Value) -> Result<Box<dyn std::any::Any>, AppError> {
         Ok(Box::new(()))
     }
+    fn verify_database_binding(
+        &self,
+        _domain: &Value,
+        _affected_paths: &[String],
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
     fn conflict_paths(&self, _domain: &Value) -> Result<Vec<String>, AppError> {
         Ok(vec![])
     }
@@ -206,6 +213,7 @@ pub(super) fn undo_at(
     drop(stmt);
     let mut current_domain = Value::Null;
     if !document.is_null() {
+        domain.verify_database_binding(&document, &snapshot.affected_paths)?;
         conflicts.extend(domain.conflict_paths(&document)?);
         match domain.preflight(&document, confirmed) {
             Ok(current) => current_domain = current,

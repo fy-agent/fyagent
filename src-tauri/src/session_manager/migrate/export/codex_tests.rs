@@ -1,6 +1,9 @@
 //! Synthetic rollouts through the same preview, export and readback as the desktop commands.
 use super::*;
-use crate::session_manager::migrate::{model::MessageKind, restore};
+use crate::session_manager::migrate::{
+    model::{ExtractionCompatibilityMode, MessageKind},
+    restore,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -110,12 +113,18 @@ fn assert_messages(session: &MigratableSession, expected: &[(MessageKind, &str)]
 #[test]
 #[serial_test::serial]
 fn ordinary_sources_roundtrip_by_shape_and_preserve_reported_version() {
-    for version in [
-        Some("0.154.0"),
-        Some("0.166.0"),
-        Some("0.171.0"),
-        Some("0.180.0"),
-        None,
+    for (version, expected_mode) in [
+        (Some("0.154.0"), ExtractionCompatibilityMode::Verified),
+        (Some("0.166.0"), ExtractionCompatibilityMode::Verified),
+        (Some("v0.166.0"), ExtractionCompatibilityMode::Verified),
+        (Some("0.171.0"), ExtractionCompatibilityMode::Tolerant),
+        (
+            Some("0.171.0-alpha.1"),
+            ExtractionCompatibilityMode::Tolerant,
+        ),
+        (Some("0.180.0"), ExtractionCompatibilityMode::Tolerant),
+        (Some("1.0.0"), ExtractionCompatibilityMode::Tolerant),
+        (None, ExtractionCompatibilityMode::Tolerant),
     ] {
         let mut records = vec![header(version)];
         records.extend(turn(QUESTION, ANSWER));
@@ -129,6 +138,7 @@ fn ordinary_sources_roundtrip_by_shape_and_preserve_reported_version() {
                 ],
             );
             assert_eq!(session.origin.cli_version.as_deref(), version);
+            assert_eq!(session.extraction_compatibility_mode(), expected_mode);
         }
     }
 }
@@ -406,4 +416,187 @@ fn generated_0166_single_multi_and_tool_rollouts_roundtrip() {
             assert_eq!(session.extraction.omitted.tool_events, tool_events);
         }
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn codex_0166_local_image_wrapper_never_leaks_host_path_into_user_text() {
+    let secret_path = r"C:\Users\secret\photo.png";
+    let open_tag = format!("<image name=[Image #1] path=\"{secret_path}\">");
+    let prompt_text = "请解释这张图片里的报错";
+    let answer_text = "已经定位到配置项缺失。";
+    let turn_id = "turn-image-leak-1";
+    let records = vec![
+        header(Some("0.166.0")),
+        record(
+            "event_msg",
+            json!({"type": "task_started", "turn_id": turn_id}),
+        ),
+        response(json!({
+            "type": "message",
+            "id": "msg-user-img-1",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": open_tag},
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                {"type": "input_text", "text": "</image>"},
+                {"type": "input_text", "text": prompt_text}
+            ],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": turn_id,
+                "content_item_kinds": ["user.text", "user.image", "user.text", "user.text"]
+            }
+        })),
+        record(
+            "event_msg",
+            json!({
+                "type": "item_completed",
+                "turn_id": turn_id,
+                "item": {
+                    "type": "UserMessage",
+                    "id": "evt-user-img-1",
+                    "content": [
+                        {"type": "local_image", "path": secret_path},
+                        {"type": "text", "text": prompt_text}
+                    ]
+                }
+            }),
+        ),
+        record(
+            "event_msg",
+            json!({
+                "type": "item_completed",
+                "turn_id": turn_id,
+                "item": {
+                    "type": "AgentMessage",
+                    "id": "msg-assistant-img-1",
+                    "content": [{"type": "Text", "text": answer_text}]
+                }
+            }),
+        ),
+        response(json!({
+            "type": "message",
+            "id": "msg-assistant-img-1",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": answer_text}],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": turn_id,
+                "content_item_kinds": ["unknown"]
+            }
+        })),
+        record(
+            "event_msg",
+            json!({
+                "type": "task_complete",
+                "turn_id": turn_id,
+                "last_agent_message": answer_text
+            }),
+        ),
+    ];
+
+    for compressed in [false, true] {
+        let session = roundtrip(&records, compressed);
+        assert_messages(
+            &session,
+            &[
+                (MessageKind::UserText, prompt_text),
+                (MessageKind::AssistantFinal, answer_text),
+            ],
+        );
+        assert!(!session.messages[0].text.contains("path="));
+        assert!(!session.messages[0].text.contains(secret_path));
+        assert!(!session.messages[0].text.contains("<image"));
+        let serialized = serde_json::to_string(&session).unwrap();
+        assert!(!serialized.contains(secret_path));
+        assert!(!serialized.contains("path="));
+        assert_eq!(session.extraction.omitted.attachments, 1);
+        assert_eq!(session.extraction.omitted.runtime_injections, 2);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn codex_0166_image_only_prompt_rejects_instead_of_exporting_wrapper_tags() {
+    let secret_path = r"C:\Users\secret\photo.png";
+    let open_tag = format!("<image name=[Image #1] path=\"{secret_path}\">");
+    let answer_text = "看到了这张图片。";
+    let turn_id = "turn-image-only-1";
+    let records = vec![
+        header(Some("0.166.0")),
+        record(
+            "event_msg",
+            json!({"type": "task_started", "turn_id": turn_id}),
+        ),
+        response(json!({
+            "type": "message",
+            "id": "msg-user-img-only",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": open_tag},
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                {"type": "input_text", "text": "</image>"}
+            ],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": turn_id,
+                "content_item_kinds": ["user.text", "user.image", "user.text"]
+            }
+        })),
+        record(
+            "event_msg",
+            json!({
+                "type": "item_completed",
+                "turn_id": turn_id,
+                "item": {
+                    "type": "UserMessage",
+                    "id": "evt-user-img-only",
+                    "content": [
+                        {"type": "local_image", "path": secret_path}
+                    ]
+                }
+            }),
+        ),
+        record(
+            "event_msg",
+            json!({
+                "type": "item_completed",
+                "turn_id": turn_id,
+                "item": {
+                    "type": "AgentMessage",
+                    "id": "msg-assistant-img-only",
+                    "content": [{"type": "Text", "text": answer_text}]
+                }
+            }),
+        ),
+        response(json!({
+            "type": "message",
+            "id": "msg-assistant-img-only",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": answer_text}],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": turn_id,
+                "content_item_kinds": ["unknown"]
+            }
+        })),
+        record(
+            "event_msg",
+            json!({
+                "type": "task_complete",
+                "turn_id": turn_id,
+                "last_agent_message": answer_text
+            }),
+        ),
+    ];
+
+    let root = tempfile::tempdir().unwrap();
+    let _home = crate::config::TestHomeGuard::set(root.path());
+    let source = root.path().join("rollout.jsonl");
+    write_rollout(&source, &records);
+    let db = Database::memory().unwrap();
+    let err = identity::with_local_state_dir(root.path(), || {
+        preview_session(&db, "codex", source.to_str().unwrap()).unwrap_err()
+    });
+    assert!(
+        matches!(err, MigrationError::FinalAnswerIndeterminate { .. }),
+        "{err:?}"
+    );
 }

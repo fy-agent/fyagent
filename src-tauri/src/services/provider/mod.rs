@@ -6665,7 +6665,7 @@ impl ProviderService {
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(app_type.as_str()));
         let _scope = crate::config::file_mutation_scope();
-        let snapshot = snapshot::Capture::start(
+        let mut snapshot = snapshot::Capture::start(
             state,
             app_type.as_str(),
             "model_save",
@@ -6675,7 +6675,15 @@ impl ProviderService {
             false,
         )
         .map_err(QuickSetupApplyError::rolled_back)?;
-        let mut result = Self::apply_quick_setup_locked(state, app_type, provider)?;
+        let mut result = match Self::apply_quick_setup_locked(state, app_type, provider) {
+            Ok(result) => result,
+            Err(error) => {
+                if error.code != QuickSetupApplyFailureCode::ApplyFailedRolledBack {
+                    snapshot.preserve_staged();
+                }
+                return Err(error);
+            }
+        };
         result.snapshot_id = snapshot
             .finish(state)
             .map_err(|e| QuickSetupApplyError::state_unknown(e, &[]))?;

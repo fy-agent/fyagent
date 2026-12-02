@@ -19,6 +19,7 @@ import {
   buildPureTextPreview,
   canExportSession,
   getParentDirectory,
+  getSessionExtractionCompatibility,
   parseMigrationError,
   PROVIDER_LABELS,
   type MigratableSession,
@@ -254,6 +255,13 @@ export function ExportPreviewDialog({
     (sum, s) => sum + s.extraction.omitted.reasoningBlocks,
     0,
   );
+  const tolerantSessions = previewedSessions.filter(
+    (session) => getSessionExtractionCompatibility(session).mode === "tolerant",
+  );
+  const singleTolerantCompat =
+    tolerantSessions.length === 1
+      ? getSessionExtractionCompatibility(tolerantSessions[0])
+      : undefined;
 
   const samplePreview =
     previewedSessions.length > 0
@@ -499,6 +507,37 @@ export function ExportPreviewDialog({
                 </span>
               </div>
             </div>
+
+            {tolerantSessions.length > 0 && (
+              <div
+                className="fy-field-hint"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: "8px",
+                  padding: "8px 10px",
+                  borderRadius: "var(--fy-radius-compact)",
+                  background: "var(--fy-surface-inset)",
+                  border: "1px solid var(--fy-border)",
+                }}
+              >
+                <span
+                  className="fy-session-item-provider-tag"
+                  style={{
+                    color: "var(--fy-text-secondary)",
+                    textTransform: "none",
+                  }}
+                >
+                  {singleTolerantCompat?.badgeText ??
+                    `兼容模式提取（${tolerantSessions.length} 个新版 CLI 会话）`}
+                </span>
+                <span>
+                  {singleTolerantCompat?.detailHint ??
+                    "部分所选 Codex 会话来自尚未全量回归的 CLI 版本，当前已按兼容规则提取问答原文；建议导出前确认预览内容。"}
+                </span>
+              </div>
+            )}
 
             <div className="fy-export-field-group">
               <label htmlFor="export-path-input" className="fy-field-label">

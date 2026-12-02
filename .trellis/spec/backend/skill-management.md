@@ -144,11 +144,25 @@ filesystem/database result into success.
   `sourceRepo` is an owner/repo pair when known. Empty compatibility means no
   positive target declaration or recognized vendor path was found.
 - Catalog and preview do not acquire the database, create temporary files,
-  download archives or execute any Skill content. Preview reads from fixed HTTPS
-  origins with public DNS address pinning, no proxy or redirects, an eight-second
-  overall deadline, and a 256 KiB limit per response, including streamed bodies.
+  download archives or execute any Skill content. Preview reads from fixed
+  HTTPS:443 origins (`raw.githubusercontent.com`, `api.github.com`,
+  `api.skillhub.cn`) with an eight-second overall deadline, a 256 KiB limit per
+  standard response (including `SKILL.md` and streamed bodies), and a 1 MiB
+  limit reserved for GitHub recursive git-trees JSON responses. When FyAgent's
+  global proxy is configured, preview routes through that HTTPS proxy while
+  retaining strict origin, redirect, timeout, and byte-cap checks; direct
+  connections pin DNS answers and block loopback, RFC 1918 private,
+  link-local/metadata, CGNAT, multicast, and non-global IPv6 addresses while
+  permitting RFC 2544 (`198.18.0.0/15`) TUN fake-IP resolvers under strict TLS
+  hostname verification. Redirects remain disabled except for a single
+  controlled HTTPS:443 hop on `api.skillhub.cn` `/api/v1/skills/<slug>/file` to
+  an allowlisted `skillhub-*.cos.<region|accelerate>.myqcloud.com` host,
+  re-applying all origin, TLS, proxy/DNS, deadline, and byte-cap checks.
   `files` contains up to 64 observed names. A failed optional listing may leave
-  only `SKILL.md`. Ambiguous skills.sh matches cannot yield a full preview.
+  only `SKILL.md`. Ambiguous `skills.sh` matches cannot yield a full preview;
+  well-known skill container dot-directories (`.curated`, `.claude`, `.agents`,
+  `.codex`, `.opencode`, `.cursor`) are eligible fallback containers while
+  `.git` and traversal segments remain blocked.
 - `contentStatus: "full"` carries the fetched document text. `"summary"`
   carries an explicit notice and either built-in editorial text or the entry
   summary. With neither a document nor a summary, the command rejects.

@@ -187,10 +187,36 @@ describe("SkillsPage assignment matrix view", () => {
     expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledTimes(1);
     expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledWith({
       operations: [
-        { id: "skill-review", target: "claude", enabled: true },
-        { id: "skill-weekly", target: "codex", enabled: true },
+        expect.objectContaining({
+          id: "skill-review",
+          target: "claude",
+          enabled: true,
+          expectedIdentity: expect.objectContaining({
+            id: "skill-review",
+            directory: "skill-review",
+            contentHash: "hash-skill-review",
+          }),
+        }),
+        expect.objectContaining({
+          id: "skill-weekly",
+          target: "codex",
+          enabled: true,
+          expectedIdentity: expect.objectContaining({
+            id: "skill-weekly",
+            directory: "skill-weekly",
+            contentHash: "hash-skill-weekly",
+          }),
+        }),
       ],
     });
+    const sentOps =
+      vi.mocked(ports.changeSnapshots.batchToggleSkillApp).mock.calls[0]?.[0]
+        ?.operations ?? [];
+    for (const op of sentOps) {
+      expect(op.expectedIdentity).not.toHaveProperty("apps");
+      expect(op.expectedIdentity).not.toHaveProperty("readOnly");
+      expect(op.expectedIdentity).not.toHaveProperty("readOnlyTargets");
+    }
     expect(getUndoToastsSnapshot()[0]?.snapshotId).toBe(SNAPSHOT_ID);
     // Only the failed cell remains in the draft bar.
     expect(within(matrix).getByTestId("matrix-draft-bar")).toHaveTextContent(
@@ -351,5 +377,73 @@ describe("SkillsPage assignment matrix view", () => {
     expect(
       within(matrix).queryByTestId("matrix-draft-bar"),
     ).not.toBeInTheDocument();
+  });
+
+  it("forwards expectedIdentity to backend and retains draft when backend rejects a TOCTOU conflict", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    const skills: InstalledSkill[] = [
+      skillFixture("skill-review", "代码审查", ["codex"]),
+    ];
+
+    ports.skills.getInstalled = vi.fn(async () =>
+      skills.map((item) => ({ ...item, apps: { ...item.apps } })),
+    );
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async () => {
+      throw new Error("并发冲突: Skill skill-review");
+    });
+
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "代码审查" });
+    await user.click(
+      within(
+        screen.getByRole("group", { name: "Skills 已安装视图切换" }),
+      ).getByRole("button", { name: "分配矩阵" }),
+    );
+
+    const matrix = await screen.findByTestId("resource-assignment-matrix");
+    await user.click(
+      within(matrix).getByRole("checkbox", { name: "代码审查 · Claude Code" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "应用更改 (1)" }),
+    );
+    await user.click(
+      within(matrix).getByRole("button", { name: "确认应用 (1)" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        within(matrix).getByText(
+          "已应用 0 项，1 项未完成，已保留在草稿中可重试。",
+        ),
+      ).toBeVisible(),
+    );
+    expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledWith({
+      operations: [
+        {
+          id: "skill-review",
+          target: "claude",
+          enabled: true,
+          expectedIdentity: expect.objectContaining({
+            id: "skill-review",
+            contentHash: "hash-skill-review",
+          }),
+        },
+      ],
+    });
+    expect(
+      within(matrix).getByRole("list", { name: "变更执行明细" }),
+    ).toHaveTextContent("代码审查 · Claude Code");
+    expect(within(matrix).getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 1 项",
+    );
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
   });
 });

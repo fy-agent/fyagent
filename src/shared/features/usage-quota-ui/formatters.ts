@@ -72,6 +72,25 @@ export function formatAppLabel(appType: string): string {
   return APP_LABELS[appType] ?? appType;
 }
 
+export function getUsageSourceKind(sourceId: string): string {
+  const separator = sourceId.indexOf(":");
+  return separator >= 0 ? sourceId.slice(separator + 1) : "";
+}
+
+export function formatUsageSourceLabel(
+  appType: string,
+  sourceId: string,
+): string {
+  const appLabel = formatAppLabel(appType);
+  const kind = getUsageSourceKind(sourceId);
+  if (kind === "proxy") return `${appLabel} · 本地代理`;
+  if (kind === "daily_rollup") return `${appLabel} · 历史归档`;
+  if (kind === "session_log" || kind.endsWith("_session")) {
+    return `${appLabel} · 本地日志`;
+  }
+  return appLabel;
+}
+
 export function formatChannelKind(kind: QuotaChannel["kind"]): string {
   switch (kind) {
     case "officialSubscription":

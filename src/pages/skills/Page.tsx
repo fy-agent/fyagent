@@ -345,7 +345,21 @@ export function SkillsPage() {
       const outcome = await executeBatchAssignmentWithSnapshot(
         plan,
         async () => (await ports.skills.getInstalled()).map(bulkItem),
-        (args) => ports.changeSnapshots.batchToggleSkillApp(args),
+        (args) =>
+          ports.changeSnapshots.batchToggleSkillApp(
+            args.expectedIdentities
+              ? {
+                  operations: args.ids.map((id) => ({
+                    id,
+                    target: args.target,
+                    enabled: args.enabled,
+                    ...(args.expectedIdentities?.[id]
+                      ? { expectedIdentity: args.expectedIdentities[id] }
+                      : {}),
+                  })),
+                }
+              : args,
+          ),
         onResult,
       );
       if (isChangeSnapshotId(outcome.snapshotId)) {
@@ -385,6 +399,7 @@ export function SkillsPage() {
         target: SkillTargetId;
         current: InstalledSkill;
         currentIdentity: string;
+        parsedIdentity?: Record<string, unknown>;
       }> = [];
 
       for (const change of changes) {
@@ -441,7 +456,22 @@ export function SkillsPage() {
           applied += 1;
           continue;
         }
-        pendingOps.push({ change, target, current, currentIdentity });
+        let parsedIdentity: Record<string, unknown> | undefined;
+        try {
+          const parsed = JSON.parse(currentIdentity);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            parsedIdentity = parsed as Record<string, unknown>;
+          }
+        } catch {
+          parsedIdentity = undefined;
+        }
+        pendingOps.push({
+          change,
+          target,
+          current,
+          currentIdentity,
+          parsedIdentity,
+        });
       }
 
       if (pendingOps.length > 0) {
@@ -449,11 +479,14 @@ export function SkillsPage() {
         let snapshotId: string | null = null;
         try {
           const response = await ports.changeSnapshots.batchToggleSkillApp({
-            operations: pendingOps.map(({ change, target }) => ({
-              id: change.itemId,
-              target,
-              enabled: change.enabled,
-            })),
+            operations: pendingOps.map(
+              ({ change, target, parsedIdentity }) => ({
+                id: change.itemId,
+                target,
+                enabled: change.enabled,
+                ...(parsedIdentity ? { expectedIdentity: parsedIdentity } : {}),
+              }),
+            ),
           });
           snapshotId = response.snapshotId ?? null;
         } catch (error) {

@@ -144,7 +144,7 @@ async fn optional_metadata(url: Url) -> Option<Vec<u8>> {
 pub(super) async fn document(slug: &str, version: Option<&str>) -> Result<HubDocument, String> {
     let (file, files, detail) = resource_urls(slug, version)?;
     let (document, manifest, detail) = tokio::join!(
-        preview_fetch::fetch(file),
+        preview_fetch::fetch_skillhub_file(file),
         optional_metadata(files),
         optional_metadata(detail)
     );
@@ -177,6 +177,9 @@ mod tests {
             files.as_str(),
             "https://api.skillhub.cn/api/v1/skills/frontend-design/files?version=1.1.0%2Bbuild"
         );
+        assert!(preview_fetch::is_skillhub_file_request(&file));
+        assert!(!preview_fetch::is_skillhub_file_request(&files));
+        assert!(!preview_fetch::is_skillhub_file_request(&detail));
         assert_eq!(resource_urls("xlsx", None).unwrap().1.query(), None);
         for slug in ["", "../admin", "%2e%2e", "foo?path=other"] {
             assert!(resource_urls(slug, None).is_err());

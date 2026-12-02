@@ -147,9 +147,9 @@ describe("Native ACL contract", () => {
     }
     for (const command of [
       "get_providers",
-      "add_provider",
-      "update_provider",
-      "switch_provider",
+      "add_provider_with_result",
+      "update_provider_with_result",
+      "switch_provider_with_result",
       "get_app_mode",
       "set_proxy_route",
       "get_proxy_stack",

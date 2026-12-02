@@ -1114,7 +1114,9 @@ describe("AuthPage", () => {
       expect(within(detail).queryByText("已连接")).not.toBeInTheDocument();
       if (state === "pending_restart") {
         expect(within(detail).getByText("配置已写入，等待重启")).toBeVisible();
-        expect(within(detail).getByText(/第三方 API 或订阅转发/)).toBeVisible();
+        expect(
+          within(detail).getByText(/当前使用第三方转发（DeepSeek API）/),
+        ).toBeVisible();
         expect(
           within(detail).getByText(/完全退出并重新打开 Codex/),
         ).toBeVisible();
@@ -1122,7 +1124,7 @@ describe("AuthPage", () => {
       if (state === "saved") {
         expect(within(detail).getByText("账号已登录，尚未连接")).toBeVisible();
         expect(
-          within(detail).getByText(/账号已保存不等于已经连接/),
+          within(detail).getByText(/当前账号仅保存在 FyAgent 中/),
         ).toBeVisible();
       }
       expect(
@@ -1155,8 +1157,9 @@ describe("AuthPage", () => {
     expect(
       within(pendingDetail).getByText("配置已写入，等待重启"),
     ).toBeVisible();
-    expect(within(pendingDetail).getByText(/应使用此官方账号/)).toBeVisible();
-    expect(within(pendingDetail).getByText(/重启完成前尚未生效/)).toBeVisible();
+    expect(
+      within(pendingDetail).getByText(/将使用此官方账号生效/),
+    ).toBeVisible();
     expect(within(pendingDetail).queryByText("已生效")).not.toBeInTheDocument();
     pendingView.unmount();
 
@@ -1181,7 +1184,7 @@ describe("AuthPage", () => {
     });
     expect(within(liveDetail).getByText("已生效")).toBeVisible();
     expect(
-      within(liveDetail).getByText(/Codex 原生官方认证已对上此账号/),
+      within(liveDetail).getByText(/Codex 已使用此官方账号/),
     ).toBeVisible();
   });
 
@@ -1331,6 +1334,8 @@ describe("AuthPage", () => {
     expect(within(detail).getAllByText("已连接")).toHaveLength(1);
     const codexRail = screen.getByTestId("managed-auth-consumer-codex");
     expect(within(codexRail).getAllByText(/已连接/)).toHaveLength(1);
+    expect(within(codexRail).getByText("已连接")).toBeVisible();
+    expect(within(codexRail).queryByText("已连接 1/1")).not.toBeInTheDocument();
     expect(
       within(detail).getByText("当前请求走 DeepSeek API（官方登录已保留）"),
     ).toBeVisible();
@@ -1669,6 +1674,12 @@ describe("AuthPage", () => {
     await user.click(within(dialog).getByRole("button", { name: "继续" }));
 
     expect(await within(dialog).findByText("账号已保存")).toBeVisible();
+    expect(
+      within(dialog).getByText("账号已保存，可在软件连接中使用。"),
+    ).toBeVisible();
+    expect(
+      within(dialog).queryByText(/请在软件连接中检查文件更改/),
+    ).not.toBeInTheDocument();
     expect(applyConnectionAction).not.toHaveBeenCalled();
   });
 });

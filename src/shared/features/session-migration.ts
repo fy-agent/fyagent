@@ -464,6 +464,84 @@ export interface CanExportResult {
   reason?: string;
 }
 
+export type ExtractionCompatibilityMode = "verified" | "tolerant";
+
+export interface SessionExtractionCompatibility {
+  mode: ExtractionCompatibilityMode;
+  cliVersion?: string;
+  badgeText?: string;
+  detailHint?: string;
+}
+
+function normalizeSemverVersion(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed.replace(/^[vV]/, "");
+  return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(
+    normalized,
+  )
+    ? normalized
+    : undefined;
+}
+
+function stripSemverBuildMetadata(version: string): string {
+  const plusIndex = version.indexOf("+");
+  return plusIndex === -1 ? version : version.slice(0, plusIndex);
+}
+
+function versionMatchesVerifiedRequirement(
+  version: string,
+  requirement: string,
+): boolean {
+  const trimmed = requirement.trim();
+  if (!trimmed) return false;
+  const exact = trimmed.startsWith("=") ? trimmed.slice(1).trim() : trimmed;
+  const normalizedReq = normalizeSemverVersion(exact);
+  return (
+    normalizedReq !== undefined &&
+    stripSemverBuildMetadata(normalizedReq) ===
+      stripSemverBuildMetadata(version)
+  );
+}
+
+/**
+ * Classifies whether a session matched a fixture-verified CLI version or was
+ * extracted through Codex's tolerant structural compatibility path.
+ *
+ * Non-Codex providers only admit verified versions, and verified Codex
+ * versions (e.g. 0.154.0, 0.166.0) never display a compatibility tag.
+ */
+export function getSessionExtractionCompatibility(
+  session: MigratableSession | null | undefined,
+): SessionExtractionCompatibility {
+  if (!session || session.origin.providerId !== "codex") {
+    return { mode: "verified" };
+  }
+  const normalizedVersion = normalizeSemverVersion(session.origin.cliVersion);
+  const isVerified =
+    normalizedVersion !== undefined &&
+    session.extraction.ruleVerifiedVersions.some((requirement) =>
+      versionMatchesVerifiedRequirement(normalizedVersion, requirement),
+    );
+  if (isVerified) {
+    return {
+      mode: "verified",
+      cliVersion: normalizedVersion,
+    };
+  }
+  return {
+    mode: "tolerant",
+    cliVersion: normalizedVersion,
+    badgeText: normalizedVersion
+      ? `兼容模式提取（CLI v${normalizedVersion}）`
+      : "已按兼容规则提取（未记录版本）",
+    detailHint: normalizedVersion
+      ? `该会话来自 Codex v${normalizedVersion}，当前已按兼容规则提取问答原文；建议导出前确认预览内容。`
+      : "该会话未记录 Codex 版本号，当前已按兼容规则提取问答原文；建议导出前确认预览内容。",
+  };
+}
+
 /**
  * Performs structural validation on an extracted migratable session.
  * Checks for at least one user prompt. Indeterminate or unfinalized responses

@@ -38,18 +38,42 @@ export interface SkillPreviewTarget {
 
 const PREVIEW_FILE_LIST_LIMIT = 64;
 
+function formatPreviewVersion(version: string): string {
+  const trimmed = version.trim();
+  if (!trimmed) return "";
+  if (/^\d/.test(trimmed)) return `v${trimmed}`;
+  if (/^v\d/i.test(trimmed)) return `v${trimmed.slice(1)}`;
+  return trimmed;
+}
+
 function renderInlineCodeSpans(text: string): ReactNode[] {
   const parts = text.split("`");
   if (parts.length < 3) return [text];
-  return parts.map((segment, index) =>
-    index % 2 === 1 && segment ? (
-      <code key={index} className="fy-discovery-preview-inline-code">
-        {segment}
-      </code>
-    ) : (
-      segment
-    ),
-  );
+  // If there is an odd number of backticks, keep the final unpaired backtick literal.
+  const normalized =
+    parts.length % 2 === 0
+      ? [
+          ...parts.slice(0, -2),
+          `${parts[parts.length - 2]}\`${parts[parts.length - 1]}`,
+        ]
+      : parts;
+  const nodes: ReactNode[] = [];
+  normalized.forEach((segment, index) => {
+    if (index % 2 === 1) {
+      if (segment) {
+        nodes.push(
+          <code key={index} className="fy-discovery-preview-inline-code">
+            {segment}
+          </code>,
+        );
+      } else {
+        nodes.push("``");
+      }
+    } else if (segment) {
+      nodes.push(segment);
+    }
+  });
+  return nodes.length > 0 ? nodes : [text];
 }
 
 function SafeMarkdownPreview({ content }: { content: string }) {
@@ -142,7 +166,7 @@ export function SkillPreviewDialog({
       skillSourceLabel(sourceType),
       sourceRepo,
       author && author !== sourceRepo ? author : null,
-      version ? `v${version.replace(/^v/i, "")}` : null,
+      version ? formatPreviewVersion(version) : null,
     ]
       .filter(Boolean)
       .join(" · ") ||
@@ -182,7 +206,15 @@ export function SkillPreviewDialog({
           <Button
             className="fy-control-button-primary"
             disabled={busy || installDisabled || isInstalled}
-            onClick={() => onInstall(target.installable)}
+            onClick={() =>
+              onInstall({
+                ...target.installable,
+                compatibleApps:
+                  compatibleApps.length > 0
+                    ? [...compatibleApps]
+                    : target.installable.compatibleApps,
+              })
+            }
           >
             {isInstalled ? "已安装" : "安装"}
           </Button>

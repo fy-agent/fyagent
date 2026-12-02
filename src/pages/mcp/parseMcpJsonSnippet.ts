@@ -74,7 +74,7 @@ function parseExplicitTransport(
   ) {
     return "http";
   }
-  if (lower === "stdio") return "stdio";
+  if (lower === "stdio" || lower === "local") return "stdio";
   return null;
 }
 
@@ -114,9 +114,19 @@ export function assertHttpOrHttpsUrl(
   }
 }
 
+function isCommandArray(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    typeof value[0] === "string" &&
+    value[0].trim().length > 0
+  );
+}
+
 function looksLikeServerSpec(record: Record<string, unknown>): boolean {
   return (
     typeof record.command === "string" ||
+    isCommandArray(record.command) ||
     typeof record.url === "string" ||
     typeof record.serverUrl === "string" ||
     typeof record.httpUrl === "string" ||
@@ -133,25 +143,40 @@ function slugifyId(name: string): string {
   return cleaned || name.trim();
 }
 
-function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
-  const rawUrlField = raw.url ?? raw.serverUrl ?? raw.httpUrl;
-  if (
-    rawUrlField !== undefined &&
-    rawUrlField !== null &&
-    typeof rawUrlField !== "string"
-  ) {
+function readOptionalUrlCandidate(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
     throw new UserFacingError("JSON 中的连接地址（url）必须是字符串。");
   }
-  const rawUrl = typeof rawUrlField === "string" ? rawUrlField.trim() : "";
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
 
-  if (
-    raw.command !== undefined &&
-    raw.command !== null &&
-    typeof raw.command !== "string"
-  ) {
-    throw new UserFacingError("JSON 中的启动命令（command）必须是字符串。");
+function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
+  const rawUrl =
+    readOptionalUrlCandidate(raw.url) ??
+    readOptionalUrlCandidate(raw.serverUrl) ??
+    readOptionalUrlCandidate(raw.httpUrl) ??
+    "";
+
+  let rawCommand = "";
+  let commandTailArgs: string[] | undefined;
+  if (Array.isArray(raw.command)) {
+    const commandTokens = toStringArray(raw.command, "command");
+    if (commandTokens && commandTokens.length > 0) {
+      rawCommand = commandTokens[0].trim();
+      if (commandTokens.length > 1) {
+        commandTailArgs = commandTokens.slice(1);
+      }
+    }
+  } else if (raw.command !== undefined && raw.command !== null) {
+    if (typeof raw.command !== "string") {
+      throw new UserFacingError(
+        "JSON 中的启动命令（command）必须是字符串或字符串数组。",
+      );
+    }
+    rawCommand = raw.command.trim();
   }
-  const rawCommand = typeof raw.command === "string" ? raw.command.trim() : "";
 
   const transport = normalizeTransport(
     raw.type,
@@ -165,13 +190,19 @@ function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
   delete spec.httpUrl;
   delete spec.transport;
   delete spec.http_headers;
+  delete spec.environment;
 
   if (transport === "stdio") {
     if (!rawCommand) {
       throw new UserFacingError("未在 JSON 中找到启动命令（command）。");
     }
     spec.command = rawCommand;
-    const args = toStringArray(raw.args, "args");
+    const explicitArgs = toStringArray(raw.args, "args");
+    const args = commandTailArgs
+      ? explicitArgs
+        ? [...commandTailArgs, ...explicitArgs]
+        : commandTailArgs
+      : explicitArgs;
     if (args) spec.args = args;
     else delete spec.args;
     if (raw.cwd !== undefined && raw.cwd !== null) {
@@ -183,7 +214,12 @@ function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
     } else {
       delete spec.cwd;
     }
-    const env = toStringRecord(raw.env, "env");
+    const opencodeEnv = toStringRecord(raw.environment, "environment");
+    const directEnv = toStringRecord(raw.env, "env");
+    const env =
+      directEnv && opencodeEnv
+        ? { ...opencodeEnv, ...directEnv }
+        : (directEnv ?? opencodeEnv);
     if (env) spec.env = env;
     else delete spec.env;
     delete spec.url;
@@ -207,23 +243,87 @@ function normalizeServerSpec(raw: Record<string, unknown>): McpServerSpec {
   delete spec.command;
   delete spec.args;
   delete spec.cwd;
+  delete spec.env;
   return spec;
 }
 
-function parseJsonOrFragment(input: string): unknown {
+function stripMarkdownCodeFence(input: string): string {
   const trimmed = input.trim();
-  if (!trimmed) {
+  if (!trimmed.startsWith("```")) return trimmed;
+  const openMatch = trimmed.match(/^```[a-zA-Z0-9_-]*[ \t]*(?:\r?\n|$)/);
+  if (!openMatch) return trimmed;
+  const rest = trimmed.slice(openMatch[0].length);
+  const closeMatch = rest.match(/(?:\r?\n)?```$/);
+  if (!closeMatch) return trimmed;
+  return rest.slice(0, rest.length - closeMatch[0].length).trim();
+}
+
+function stripTrailingCommas(json: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < json.length; i += 1) {
+    const ch = json[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let lookahead = i + 1;
+      while (
+        lookahead < json.length &&
+        (json[lookahead] === " " ||
+          json[lookahead] === "\t" ||
+          json[lookahead] === "\r" ||
+          json[lookahead] === "\n")
+      ) {
+        lookahead += 1;
+      }
+      if (json[lookahead] === "}" || json[lookahead] === "]") {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseJsonOrFragment(input: string): unknown {
+  const cleaned = stripMarkdownCodeFence(input);
+  if (!cleaned) {
     throw new UserFacingError("请先粘贴 MCP JSON 配置片段。");
   }
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const withoutTrailingComma = trimmed.replace(/,\s*$/, "");
+  const withoutInnerTrailingCommas = stripTrailingCommas(cleaned);
+  const withoutTrailingComma = withoutInnerTrailingCommas.replace(/,\s*$/, "");
+  // Try direct JSON parse before wrapping as `{ ... }` so trailing-comma objects
+  // like `{ "command": "npx" },` and `{ "mcpServers": { ... } },` parse cleanly.
+  for (const candidate of new Set([
+    cleaned,
+    withoutInnerTrailingCommas,
+    withoutTrailingComma,
+  ])) {
     try {
-      return JSON.parse(`{${withoutTrailingComma}}`);
+      return JSON.parse(candidate);
     } catch {
-      throw new UserFacingError("JSON 格式无效，请检查括号与引号后重试。");
+      // Try next normalization.
     }
+  }
+  try {
+    return JSON.parse(`{${withoutTrailingComma}}`);
+  } catch {
+    throw new UserFacingError("JSON 格式无效，请检查括号与引号后重试。");
   }
 }
 
@@ -233,25 +333,40 @@ export function parseMcpJsonSnippet(input: string): ParsedMcpJsonSnippet {
     throw new UserFacingError("请粘贴 JSON 对象格式的服务配置。");
   }
 
-  // Case 1: Standard { "mcpServers": { "<name>": { ... } } }
-  if ("mcpServers" in parsed) {
-    const servers = parsed.mcpServers;
-    if (!isPlainObject(servers)) {
-      throw new UserFacingError("mcpServers 必须是包含服务名称的 JSON 对象。");
+  // Case 1: Standard Claude/Cursor `{ "mcpServers": ... }`, VS Code `{ "servers": ... }`,
+  // or OpenCode `{ "mcp": ... }` wrapper objects.
+  for (const wrapperKey of ["mcpServers", "servers", "mcp"] as const) {
+    if (wrapperKey in parsed) {
+      const servers = parsed[wrapperKey];
+      if (!isPlainObject(servers)) {
+        if (wrapperKey === "mcpServers") {
+          throw new UserFacingError(
+            "mcpServers 必须是包含服务名称的 JSON 对象。",
+          );
+        }
+        continue;
+      }
+      const entries = Object.entries(servers).filter(
+        ([, value]) => isPlainObject(value) && looksLikeServerSpec(value),
+      ) as Array<[string, Record<string, unknown>]>;
+      if (entries.length === 0) {
+        if (wrapperKey === "mcpServers") {
+          throw new UserFacingError("mcpServers 中未找到有效的服务配置。");
+        }
+        // Allow a single named entry literally keyed "servers" or "mcp" to fall through.
+        if (looksLikeServerSpec(servers)) {
+          continue;
+        }
+        throw new UserFacingError(`${wrapperKey} 中未找到有效的服务配置。`);
+      }
+      const [key, rawSpec] = entries[0];
+      return {
+        id: slugifyId(key),
+        name: key.trim(),
+        spec: normalizeServerSpec(rawSpec),
+        totalServers: entries.length,
+      };
     }
-    const entries = Object.entries(servers).filter(([, value]) =>
-      isPlainObject(value),
-    ) as Array<[string, Record<string, unknown>]>;
-    if (entries.length === 0) {
-      throw new UserFacingError("mcpServers 中未找到有效的服务配置。");
-    }
-    const [key, rawSpec] = entries[0];
-    return {
-      id: slugifyId(key),
-      name: key.trim(),
-      spec: normalizeServerSpec(rawSpec),
-      totalServers: entries.length,
-    };
   }
 
   // Case 2: Bare single server spec { "command": "...", ... } or { "url": "..." }
@@ -277,6 +392,6 @@ export function parseMcpJsonSnippet(input: string): ParsedMcpJsonSnippet {
   }
 
   throw new UserFacingError(
-    "未识别到 MCP 服务字段，请粘贴包含 mcpServers、command 或 url 的 JSON。",
+    "未识别到 MCP 服务字段，请粘贴包含 mcpServers、servers、mcp、command 或 url 的 JSON。",
   );
 }

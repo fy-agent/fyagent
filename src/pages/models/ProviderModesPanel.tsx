@@ -60,18 +60,35 @@ const NOTICE_COPY = {
   officialModelsUnavailable: "暂时无法取得官方模型列表，请刷新后重试。",
 };
 
+function notifyProviderSnapshot(app: App, result: unknown, summary: string) {
+  if (
+    result &&
+    typeof result === "object" &&
+    "snapshotId" in result &&
+    isChangeSnapshotId((result as { snapshotId?: unknown }).snapshotId)
+  ) {
+    notifyUndoableChange({
+      snapshotId: (result as { snapshotId: string }).snapshotId,
+      summary,
+      apps: [app],
+    });
+  }
+}
+
 export function ProviderModesPanel({
   app,
   active,
   disabled,
   view,
   onViewChange,
+  onConfigChanged,
 }: {
   app: App;
   active: boolean;
   disabled: boolean;
   view: AppMode;
   onViewChange: (mode: AppMode) => void;
+  onConfigChanged?: () => void;
 }) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
@@ -154,6 +171,7 @@ export function ProviderModesPanel({
       const warning = await operation();
       applied = true;
       await refresh();
+      onConfigChanged?.();
       if (typeof warning === "string" && warning) setNotice({ text: warning });
       else if (success) setNotice({ text: success });
       return true;
@@ -183,20 +201,6 @@ export function ProviderModesPanel({
     );
     setEnter(target);
   };
-  const notifySnapshotIfPresent = (result: unknown, summary: string) => {
-    if (
-      result &&
-      typeof result === "object" &&
-      "snapshotId" in result &&
-      isChangeSnapshotId((result as { snapshotId?: unknown }).snapshotId)
-    ) {
-      notifyUndoableChange({
-        snapshotId: (result as { snapshotId: string }).snapshotId,
-        summary,
-        apps: [app],
-      });
-    }
-  };
   const switchDirect = (id?: string) =>
     perform(
       async () => {
@@ -205,7 +209,8 @@ export function ProviderModesPanel({
         if (id && current?.directProviderId !== id) {
           const result = await ports.providers.switch(app, id);
           const targetName = providers.data?.[id]?.name;
-          notifySnapshotIfPresent(
+          notifyProviderSnapshot(
+            app,
             result,
             targetName
               ? `切换 ${formatSnapshotAppLabel(app)} 模型为 ${targetName}`
@@ -220,7 +225,8 @@ export function ProviderModesPanel({
   const switchRoute = (provider: Provider, label: string) =>
     perform(async () => {
       const result = await ports.providers.setRoute(app, provider.id);
-      notifySnapshotIfPresent(
+      notifyProviderSnapshot(
+        app,
         result,
         `${label}${formatSnapshotAppLabel(app)} 供应商为 ${provider.name}`,
       );
@@ -635,6 +641,7 @@ export function ProviderModesPanel({
           onSaved={async () => {
             try {
               await refresh();
+              onConfigChanged?.();
               setNotice({ text: "模型已保存。" });
             } catch {
               setNotice({
@@ -852,8 +859,16 @@ function ProviderModelEditor({
         models,
         firstModel,
       );
-      if (provider) await ports.providers.update(app, saved);
-      else await ports.providers.add(app, saved);
+      const result = provider
+        ? await ports.providers.update(app, saved)
+        : await ports.providers.add(app, saved);
+      notifyProviderSnapshot(
+        app,
+        result,
+        provider
+          ? `更新 ${formatSnapshotAppLabel(app)} 供应商 ${saved.name}`
+          : `添加 ${formatSnapshotAppLabel(app)} 供应商 ${saved.name}`,
+      );
       setApiKey("");
       await onSaved();
       onClose();

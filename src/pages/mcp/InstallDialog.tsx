@@ -112,32 +112,30 @@ export function InstallDialog({
   const cancelRef = useRef<HTMLButtonElement>(null);
   const directInstall = isLowRiskDirectMcp(item, overwrite);
   const detectedIds = useDetectedInstallTargets();
-  const [userTouchedTargets, setUserTouchedTargets] = useState(false);
-  const [appliedDetected, setAppliedDetected] = useState(false);
+  const [userTargets, setUserTargets] = useState<McpTargetId[] | null>(null);
+  const userTouchedTargets = userTargets !== null;
   const [values, setValues] = useState(() => emptyValues(item.fields));
-  const [chosenTargets, setChosenTargets] = useState<McpTargetId[]>(() =>
-    initialTargetsFor(defaultTarget, overwrite, existingServer),
-  );
   const [error, setError] = useState<string | null>(null);
   const [step, setStep] = useState<"form" | "path">("form");
   const picking = directInstall || step === "form";
   const platform = currentMcpLaunchPlatform();
 
-  if (
-    !overwrite &&
-    step === "form" &&
-    !appliedDetected &&
-    !userTouchedTargets &&
-    detectedIds.size > 0
-  ) {
-    const autoTargets = MCP_TARGETS.map((target) => target.id).filter((id) =>
-      detectedIds.has(id),
-    );
-    if (autoTargets.length > 0) {
-      setAppliedDetected(true);
-      setChosenTargets(autoTargets);
+  const detectedMcpIds = useMemo(
+    () =>
+      MCP_TARGETS.map((target) => target.id).filter((id) =>
+        detectedIds.has(id),
+      ),
+    [detectedIds],
+  );
+
+  const autoTargets = useMemo<McpTargetId[]>(() => {
+    if (!overwrite && detectedMcpIds.length > 0) {
+      return detectedMcpIds;
     }
-  }
+    return initialTargetsFor(defaultTarget, overwrite, existingServer);
+  }, [defaultTarget, detectedMcpIds, existingServer, overwrite]);
+
+  const chosenTargets = userTargets ?? autoTargets;
 
   const setField = (key: string, value: string | string[]) => {
     setValues((current) => ({ ...current, [key]: value }));
@@ -170,7 +168,7 @@ export function InstallDialog({
     if (!validateBeforeWrite()) return;
     // Lock the reviewed target list once entering the confirmation step so
     // late readiness detections cannot append extra clients behind the user's back.
-    setUserTouchedTargets(true);
+    setUserTargets(chosenTargets);
     setStep("path");
   };
 
@@ -284,20 +282,21 @@ export function InstallDialog({
               />
             ))}
             <div className="fy-feature-form-span">
-              {!overwrite && detectedIds.size > 0 && (
-                <p className="fy-install-target-meta">
-                  已默认勾选本机已安装的 {detectedIds.size}{" "}
-                  个兼容软件，可按需调整。
-                </p>
-              )}
+              {!overwrite &&
+                !userTouchedTargets &&
+                detectedMcpIds.length > 0 && (
+                  <p className="fy-install-target-meta">
+                    已默认勾选本机已安装的 {detectedMcpIds.length}{" "}
+                    个兼容软件，可按需调整。
+                  </p>
+                )}
               <AssignmentPanel
                 mode="checkbox"
                 ariaLabel="安装目标"
                 disabled={busy}
                 detectedIds={detectedIds}
                 onChange={(next) => {
-                  setUserTouchedTargets(true);
-                  setChosenTargets(next);
+                  setUserTargets(next);
                   setError(null);
                 }}
                 targets={MCP_TARGETS}

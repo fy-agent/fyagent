@@ -324,3 +324,274 @@ fn snapshot_pointer_cas_refusal_preserves_external_pointer_and_reverts_rows() {
             .is_some());
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn snapshot_refuses_undo_against_identical_database_at_different_path() {
+    struct EnvRestore {
+        old_test_home: Option<std::ffi::OsString>,
+        old_home: Option<std::ffi::OsString>,
+    }
+    impl EnvRestore {
+        fn capture() -> Self {
+            Self {
+                old_test_home: std::env::var_os("FYAGENT_TEST_HOME"),
+                old_home: std::env::var_os("HOME"),
+            }
+        }
+        fn set(path: &std::path::Path) {
+            std::env::set_var("FYAGENT_TEST_HOME", path);
+            std::env::set_var("HOME", path);
+        }
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.old_test_home.take() {
+                Some(v) => std::env::set_var("FYAGENT_TEST_HOME", v),
+                None => std::env::remove_var("FYAGENT_TEST_HOME"),
+            }
+            match self.old_home.take() {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
+    let _restore = EnvRestore::capture();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let another = provider("another");
+    let target = provider("inserted-cross-db");
+
+    // Record a snapshot against database A.
+    EnvRestore::set(dir_a.path());
+    let db_a = std::sync::Arc::new(crate::database::Database::init().unwrap());
+    let state_a = AppState::new(db_a);
+    state_a.db.save_provider("claude", &another).unwrap();
+    state_a
+        .db
+        .set_current_provider("claude", &another.id)
+        .unwrap();
+    let receipt = ProviderService::tracked_mutation(
+        &state_a,
+        AppType::Claude,
+        Mutation::Add {
+            provider: &target,
+            live: false,
+        },
+        || {
+            ProviderService::add_for_tracked_mutation(
+                &state_a,
+                AppType::Claude,
+                target.clone(),
+                false,
+            )
+        },
+    )
+    .unwrap();
+    let snapshot_id = receipt.snapshot_id.unwrap();
+    drop(state_a);
+
+    // Clone database A verbatim to a different path (database B).
+    let file_a = dir_a.path().join(".fyagent").join("fyagent.db");
+    let file_b = dir_b.path().join(".fyagent").join("fyagent.db");
+    std::fs::create_dir_all(file_b.parent().unwrap()).unwrap();
+    std::fs::copy(&file_a, &file_b).unwrap();
+
+    // Switching config dir to B must refuse undo even with force=true, leaving B untouched.
+    EnvRestore::set(dir_b.path());
+    let db_b = std::sync::Arc::new(crate::database::Database::init().unwrap());
+    let state_b = AppState::new(db_b);
+    let owner_b = ProviderDomain(&state_b);
+    assert!(matches!(
+        undo(&snapshot_id, false, None, &owner_b),
+        Err(AppError::Conflict(_))
+    ));
+    let confirmed_b = vec![db_path()];
+    assert!(matches!(
+        undo(&snapshot_id, true, Some(&confirmed_b), &owner_b),
+        Err(AppError::Conflict(_))
+    ));
+    assert!(state_b
+        .db
+        .get_provider_by_id(&target.id, "claude")
+        .unwrap()
+        .is_some());
+
+    // Switching back to database A allows undo cleanly while B remains untouched.
+    EnvRestore::set(dir_a.path());
+    let db_a = std::sync::Arc::new(crate::database::Database::init().unwrap());
+    let state_a = AppState::new(db_a);
+    assert_eq!(
+        undo(&snapshot_id, false, None, &ProviderDomain(&state_a))
+            .unwrap()
+            .status,
+        "undone"
+    );
+    assert!(state_a
+        .db
+        .get_provider_by_id(&target.id, "claude")
+        .unwrap()
+        .is_none());
+    assert!(state_b
+        .db
+        .get_provider_by_id(&target.id, "claude")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+#[serial_test::serial]
+fn snapshot_undo_compensates_global_proxy_config_when_listener_port_is_occupied() {
+    with_test_home(|state, _home| {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _enter = rt.enter();
+
+        // Start proxy on an OS-allocated loopback port so the snapshot captures was_running=true.
+        let mut initial_global = state.db.read_global_proxy_config().unwrap().unwrap();
+        initial_global.listen_address = "127.0.0.1".into();
+        initial_global.listen_port = 0;
+        initial_global.proxy_enabled = true;
+        futures::executor::block_on(state.db.update_global_proxy_config(initial_global)).unwrap();
+        let info = futures::executor::block_on(state.proxy_service.start()).unwrap();
+        let occupied_port = info.port;
+        assert!(futures::executor::block_on(
+            state.proxy_service.is_running()
+        ));
+
+        let target = provider("runtime-port-conflict");
+        let capture = Capture::start(
+            state,
+            "claude",
+            "model_switch",
+            true,
+            None,
+            &[&target.id],
+            false,
+        )
+        .unwrap();
+
+        // Simulate mutation stopping listener and updating proxy config + provider row.
+        state.db.save_provider("claude", &target).unwrap();
+        futures::executor::block_on(state.proxy_service.stop()).unwrap();
+        let mut after_global = state.db.read_global_proxy_config().unwrap().unwrap();
+        after_global.proxy_enabled = false;
+        after_global.listen_port = 15721;
+        after_global.enable_logging = !after_global.enable_logging;
+        futures::executor::block_on(state.db.update_global_proxy_config(after_global.clone()))
+            .unwrap();
+        let snapshot_id = capture.finish(state).unwrap().unwrap();
+
+        // Occupy the listener port before undo so restarting the proxy fails on bind.
+        let blocker = std::net::TcpListener::bind(("127.0.0.1", occupied_port)).unwrap();
+        let err = undo(&snapshot_id, false, None, &ProviderDomain(state)).unwrap_err();
+        assert!(
+            !matches!(&err, AppError::Config(code) if code == "snapshot_compensation_incomplete"),
+            "runtime rollback should compensate cleanly, got {err:?}"
+        );
+        assert!(!futures::executor::block_on(
+            state.proxy_service.is_running()
+        ));
+        assert_eq!(
+            serde_json::to_value(state.db.read_global_proxy_config().unwrap().unwrap()).unwrap(),
+            serde_json::to_value(&after_global).unwrap(),
+            "global proxy config written before failed bind must be compensated immediately"
+        );
+        assert!(state
+            .db
+            .get_provider_by_id(&target.id, "claude")
+            .unwrap()
+            .is_some());
+        assert!(crate::services::change_snapshot::list(None)
+            .unwrap()
+            .into_iter()
+            .any(|entry| entry.snapshot_id == snapshot_id && entry.can_undo));
+
+        // Once the port is freed, the same snapshot undoes cleanly.
+        drop(blocker);
+        assert_eq!(
+            undo(&snapshot_id, false, None, &ProviderDomain(state))
+                .unwrap()
+                .status,
+            "undone"
+        );
+        assert!(futures::executor::block_on(
+            state.proxy_service.is_running()
+        ));
+        assert_eq!(
+            state
+                .db
+                .read_global_proxy_config()
+                .unwrap()
+                .unwrap()
+                .listen_port,
+            occupied_port
+        );
+        assert!(state
+            .db
+            .get_provider_by_id(&target.id, "claude")
+            .unwrap()
+            .is_none());
+        let _ = futures::executor::block_on(state.proxy_service.stop());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn snapshot_abort_preserves_staged_recovery_when_domain_revert_fails() {
+    with_test_home(|state, _home| {
+        let target = provider("abort-preserved");
+        let capture = Capture::start(
+            state,
+            "claude",
+            "model_save",
+            false,
+            None,
+            &[&target.id],
+            true,
+        )
+        .unwrap();
+        let staged_id = capture.draft.staged_id();
+        state.db.save_provider("claude", &target).unwrap();
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_provider_delete BEFORE DELETE ON providers
+                 BEGIN SELECT RAISE(ABORT, 'blocked revert'); END;",
+            )
+            .unwrap();
+
+        assert!(capture.abort(state).is_err());
+
+        // Staged recovery must survive because revert_domain failed before draft drop.
+        let entries = crate::services::change_snapshot::list(None).unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.snapshot_id == staged_id && entry.can_undo));
+
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_provider_delete;")
+            .unwrap();
+        let owner = ProviderDomain(state);
+        let refused = undo(&staged_id, false, None, &owner).unwrap();
+        assert_eq!(refused.status, "conflict");
+        assert_eq!(
+            undo(&staged_id, true, Some(&refused.conflict_paths), &owner)
+                .unwrap()
+                .status,
+            "undone"
+        );
+        assert!(state
+            .db
+            .get_provider_by_id(&target.id, "claude")
+            .unwrap()
+            .is_none());
+    });
+}

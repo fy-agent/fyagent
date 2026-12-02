@@ -972,14 +972,120 @@ impl ProxyService {
         &self,
         snapshot: &ManagedTakeoverRuntimeSnapshot,
     ) -> Result<(), String> {
-        if snapshot.was_running && !self.is_running().await {
+        let prev_was_running = self.is_running().await;
+        let prev_global = self
+            .db
+            .read_global_proxy_config()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "missing global proxy config".to_string())?;
+        let prev_app = self
+            .db
+            .read_proxy_config_for_app(&snapshot.app.app_type)
+            .map_err(|error| error.to_string())?;
+
+        let mut global_written = false;
+        let mut started_listener = false;
+        let mut app_written = false;
+
+        let outcome: Result<(), String> = async {
+            if snapshot.was_running && !prev_was_running {
+                self.db
+                    .update_global_proxy_config(snapshot.global.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                global_written = true;
+                self.start().await?;
+                started_listener = true;
+            }
             self.db
-                .update_global_proxy_config(snapshot.global.clone())
+                .update_proxy_config_for_app(snapshot.app.clone())
                 .await
                 .map_err(|error| error.to_string())?;
-            self.start().await?;
+            app_written = true;
+            let another_active = self
+                .db
+                .is_live_takeover_active()
+                .await
+                .map_err(|error| error.to_string())?;
+            if !snapshot.was_running && !another_active {
+                if self.is_running().await {
+                    global_written = true;
+                    self.stop().await?;
+                }
+                self.db
+                    .update_global_proxy_config(snapshot.global.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                global_written = true;
+                let observed = self
+                    .db
+                    .get_global_proxy_config()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if serde_json::to_value(observed).map_err(|error| error.to_string())?
+                    != serde_json::to_value(&snapshot.global).map_err(|error| error.to_string())?
+                    || self.is_running().await
+                {
+                    return Err("Subscription global runtime rollback readback failed".into());
+                }
+            } else if snapshot.was_running && !self.is_running().await {
+                return Err("Subscription listener rollback readback failed".into());
+            }
+            let observed = self
+                .db
+                .get_proxy_config_for_app(&snapshot.app.app_type)
+                .await
+                .map_err(|error| error.to_string())?;
+            if serde_json::to_value(observed).map_err(|error| error.to_string())?
+                != serde_json::to_value(&snapshot.app).map_err(|error| error.to_string())?
+            {
+                return Err("Subscription target runtime rollback readback failed".into());
+            }
+            Ok(())
         }
-        self.restore_managed_takeover_runtime(snapshot).await
+        .await;
+
+        if let Err(error) = outcome {
+            let mut failures = Vec::new();
+            if started_listener {
+                if let Err(stop_err) = self.stop().await {
+                    failures.push(stop_err);
+                }
+            }
+            if app_written {
+                if let Some(prev_app) = prev_app {
+                    if let Err(app_err) = self.db.update_proxy_config_for_app(prev_app).await {
+                        failures.push(app_err.to_string());
+                    }
+                }
+            }
+            if global_written {
+                if let Err(global_err) = self
+                    .db
+                    .update_global_proxy_config(prev_global.clone())
+                    .await
+                {
+                    failures.push(global_err.to_string());
+                }
+            }
+            if prev_was_running && !self.is_running().await {
+                if let Err(start_err) = self.start().await {
+                    failures.push(start_err);
+                } else if !prev_global.proxy_enabled {
+                    if let Err(global_err) = self.db.update_global_proxy_config(prev_global).await {
+                        failures.push(global_err.to_string());
+                    }
+                }
+            }
+            if !failures.is_empty() {
+                return Err(format!(
+                    "{error}; runtime compensation failed: {}",
+                    failures.join("; ")
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) async fn restore_managed_takeover_runtime(

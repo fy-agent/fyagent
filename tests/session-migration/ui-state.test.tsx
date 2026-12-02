@@ -5,9 +5,11 @@ import { describe, expect, it } from "vitest";
 import { StatusBanners } from "@/pages/sessions/components/StatusBanners";
 import {
   classifyRestoreResults,
+  getSessionExtractionCompatibility,
+  migratableSessionSchema,
   type RestoreAttempt,
 } from "@/shared/features/session-migration";
-import { restoreAttemptSample } from "./samples";
+import { restoreAttemptSample, sessionPackageSample } from "./samples";
 import {
   restoreAttemptFeedback,
   canRetryRestoreRequest,
@@ -296,5 +298,69 @@ describe("session migration verification presentation", () => {
       classifyRestoreResults([attempt({ stage: "nativeReadbackVerified" })])
         .isAllCleanSuccess,
     ).toBe(true);
+  });
+
+  it("shows compatibility mode only for unverified Codex CLI versions and hides it for verified versions", () => {
+    const buildSession = (
+      providerId: string,
+      cliVersion?: string,
+      verifiedVersions: string[] = ["=0.154.0", "=0.166.0"],
+    ) => {
+      const raw = structuredClone(sessionPackageSample());
+      const session = (raw.sessions as Array<Record<string, unknown>>)[0];
+      const origin = session.origin as Record<string, unknown>;
+      origin.providerId = providerId;
+      if (cliVersion === undefined) {
+        delete origin.cliVersion;
+      } else {
+        origin.cliVersion = cliVersion;
+      }
+      (session.extraction as Record<string, unknown>).ruleVerifiedVersions =
+        verifiedVersions;
+      return migratableSessionSchema.parse(session);
+    };
+
+    for (const version of [
+      "0.154.0",
+      "0.166.0",
+      "v0.166.0",
+      "0.166.0+build.1",
+      "v0.166.0+abc123",
+    ]) {
+      const compat = getSessionExtractionCompatibility(
+        buildSession("codex", version),
+      );
+      expect(compat.mode).toBe("verified");
+      expect(compat.badgeText).toBeUndefined();
+    }
+
+    const prerelease = getSessionExtractionCompatibility(
+      buildSession("codex", "0.166.0-rc.1"),
+    );
+    expect(prerelease.mode).toBe("tolerant");
+    expect(prerelease.badgeText).toBe("兼容模式提取（CLI v0.166.0-rc.1）");
+
+    const newer = getSessionExtractionCompatibility(
+      buildSession("codex", "0.180.0"),
+    );
+    expect(newer.mode).toBe("tolerant");
+    expect(newer.badgeText).toBe("兼容模式提取（CLI v0.180.0）");
+
+    const majorOne = getSessionExtractionCompatibility(
+      buildSession("codex", "v1.0.0"),
+    );
+    expect(majorOne.mode).toBe("tolerant");
+    expect(majorOne.badgeText).toBe("兼容模式提取（CLI v1.0.0）");
+
+    const absent = getSessionExtractionCompatibility(
+      buildSession("codex", undefined),
+    );
+    expect(absent.mode).toBe("tolerant");
+    expect(absent.badgeText).toBe("已按兼容规则提取（未记录版本）");
+
+    expect(
+      getSessionExtractionCompatibility(buildSession("hermes", undefined, ["=0.20.5"]))
+        .mode,
+    ).toBe("verified");
   });
 });

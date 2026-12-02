@@ -5,7 +5,7 @@
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::sql_helpers::{
-    fresh_input_sql, rollup_fresh_input_reported_sql, rollup_priced_count_sql,
+    fresh_input_sql, rollup_fresh_input_reported_sql, rollup_priced_count_sql, unmetered_error_sql,
     usage_fresh_input_reported_sql, usage_priced_sql, usage_rate_denominator_reported_sql,
     usage_total_reported_sql, INPUT_TOKEN_SEMANTICS_FRESH,
 };
@@ -120,6 +120,7 @@ impl Database {
     fn do_rollup_and_prune(conn: &rusqlite::Connection, cutoff: i64) -> Result<u64, AppError> {
         // Aggregate old logs, merging with any pre-existing rollup rows via LEFT JOIN.
         let effective_filter = effective_usage_log_filter("l");
+        let unmetered_err = unmetered_error_sql("l");
         let fresh_detail_input = fresh_input_sql("l");
         let fresh_old_input = fresh_input_sql("old");
         let priced = usage_priced_sql("l");
@@ -136,7 +137,7 @@ impl Database {
         let aggregation_sql = format!(
             "INSERT OR REPLACE INTO usage_daily_rollups
                 (date, app_type, provider_id, model, request_model, pricing_model,
-                 request_count, success_count,
+                 request_count, metered_request_count, success_count,
                  input_tokens, output_tokens,
                  cache_read_tokens, cache_creation_tokens,
                  input_reported, output_reported, cache_read_reported, cache_creation_reported,
@@ -145,6 +146,7 @@ impl Database {
             SELECT
                 d, a, p, m, rm, pm,
                 COALESCE(old.request_count, 0) + new_req,
+                COALESCE(old.metered_request_count, old.request_count, 0) + new_metered,
                 COALESCE(old.success_count, 0) + new_succ,
                 COALESCE({fresh_old_input}, 0) + new_in,
                 COALESCE(old.output_tokens, 0) + new_out,
@@ -172,12 +174,15 @@ impl Database {
                     COALESCE(l.request_model, '') as rm,
                     COALESCE(l.pricing_model, '') as pm,
                     COUNT(*) as new_req,
-                    SUM({priced}) AS new_priced, SUM({denominator_known}) AS new_denominator_known,
-                    SUM({fresh_known}) AS new_fresh_known, SUM({total_known}) AS new_total_known,
-                    SUM(l.input_reported OR l.input_tokens > 0) as new_in_reported,
-                    SUM(l.output_reported OR l.output_tokens > 0) as new_out_reported,
-                    SUM(l.cache_read_reported OR l.cache_read_tokens > 0) as new_cr_reported,
-                    SUM(l.cache_creation_reported OR l.cache_creation_tokens > 0) as new_cc_reported,
+                    SUM(CASE WHEN {unmetered_err} THEN 0 ELSE 1 END) as new_metered,
+                    SUM(NOT {unmetered_err} AND {priced}) AS new_priced,
+                    SUM(NOT {unmetered_err} AND {denominator_known}) AS new_denominator_known,
+                    SUM(NOT {unmetered_err} AND {fresh_known}) AS new_fresh_known,
+                    SUM(NOT {unmetered_err} AND {total_known}) AS new_total_known,
+                    SUM(NOT {unmetered_err} AND (l.input_reported OR l.input_tokens > 0)) as new_in_reported,
+                    SUM(NOT {unmetered_err} AND (l.output_reported OR l.output_tokens > 0)) as new_out_reported,
+                    SUM(NOT {unmetered_err} AND (l.cache_read_reported OR l.cache_read_tokens > 0)) as new_cr_reported,
+                    SUM(NOT {unmetered_err} AND (l.cache_creation_reported OR l.cache_creation_tokens > 0)) as new_cc_reported,
                     SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END) as new_succ,
                     COALESCE(SUM({fresh_detail_input}), 0) as new_in,
                     COALESCE(SUM(l.output_tokens), 0) as new_out,
@@ -624,6 +629,48 @@ mod tests {
         )?;
         assert_eq!(count, 13, "10 existing + 3 new");
         assert_eq!(input, 1300, "1000 existing + 300 new");
+        Ok(())
+    }
+
+    #[test]
+    fn test_rollup_separates_unmetered_429_errors_from_metered_request_count(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let old_ts = chrono::Utc::now().timestamp() - 40 * 86400;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_reported, output_reported, cache_read_reported, cache_creation_reported,
+                    total_cost_usd, cost_complete, latency_ms, status_code, created_at
+                 ) VALUES ('ok-old', 'p1', 'claude', 'claude-sonnet-4-6',
+                           100, 40, 20, 10, 1, 1, 1, 1, '0.25', 1, 100, 200, ?1)",
+                [old_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_reported, output_reported, cache_read_reported, cache_creation_reported,
+                    total_cost_usd, cost_complete, latency_ms, status_code, created_at
+                 ) VALUES ('err-429-old', 'p1', 'claude', 'claude-sonnet-4-6',
+                           0, 0, 0, 0, 0, 0, 0, 0, '0', 0, 50, 429, ?1)",
+                [old_ts + 1],
+            )?;
+        }
+
+        assert_eq!(db.rollup_and_prune(30)?, 2);
+
+        let conn = crate::database::lock_conn!(db.conn);
+        let counts: (i64, i64, i64, i64, i64) = conn.query_row(
+            "SELECT request_count, metered_request_count, priced_count, input_reported, total_reported
+             FROM usage_daily_rollups WHERE app_type = 'claude'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        assert_eq!(counts, (2, 1, 1, 1, 1));
         Ok(())
     }
 }

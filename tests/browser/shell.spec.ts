@@ -23,6 +23,7 @@ const navigationContract = [
 const visibleControlTestIds = [
   "theme-toggle",
   "usage-quota-trigger",
+  "change-history-trigger",
   "workspace-transfer",
   "about",
 ] as const;

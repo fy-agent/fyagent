@@ -128,6 +128,7 @@ export async function executeBatchAssignmentWithSnapshot(
     ids: string[];
     target: SkillTargetId;
     enabled: boolean;
+    expectedIdentities?: Record<string, Record<string, unknown>>;
   }) => Promise<{ snapshotId: string | null }>,
   onResult?: (result: BulkAssignmentResult) => void,
 ): Promise<BatchAssignmentOutcome> {

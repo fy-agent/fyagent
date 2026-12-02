@@ -1,14 +1,16 @@
 //! Read-only dashboard projections. Detail and retained daily rows share the legacy
 //! normalization and cross-source deduplication rules.
 use super::{
-    data_source_expr, effective_model_sql, effective_usage_log_filter_for_range,
-    folded_app_type_sql, fresh_input_sql, UsageSummary,
+    data_source_expr, effective_model_sql, effective_usage_log_filter,
+    effective_usage_log_filter_for_range, folded_app_type_sql, fresh_input_sql,
+    normalized_session_id_sql, UsageSummary,
 };
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::sql_helpers::{
-    rollup_fresh_input_reported_sql, rollup_priced_count_sql, usage_fresh_input_reported_sql,
-    usage_priced_sql, usage_rate_denominator_reported_sql, usage_total_reported_sql,
+    rollup_fresh_input_reported_sql, rollup_priced_count_sql, unmetered_error_sql,
+    usage_fresh_input_reported_sql, usage_priced_sql, usage_rate_denominator_reported_sql,
+    usage_total_reported_sql,
 };
 use chrono::{Days, Local, NaiveDate, TimeZone, Utc};
 use rusqlite::{params, Connection};
@@ -145,6 +147,7 @@ pub struct SessionUsageDetail {
 #[derive(Default)]
 struct Counters {
     requests: u64,
+    metered_requests: u64,
     fresh: u64,
     output: u64,
     creation: u64,
@@ -166,6 +169,7 @@ impl Counters {
     }
     fn add(&mut self, row: &Counters) {
         self.requests += row.requests;
+        self.metered_requests += row.metered_requests;
         self.fresh += row.fresh;
         self.output += row.output;
         self.creation += row.creation;
@@ -185,10 +189,20 @@ impl Counters {
         let readable = sources
             .iter()
             .any(|s| s.availability == "available" && s.last_sync_completed_at.is_some());
+        let source_unavailable_reason = sources.iter().find_map(|s| {
+            s.reason
+                .as_ref()
+                .filter(|r| matches!(r.code, "no_log_source" | "source_unreadable"))
+                .cloned()
+        });
         let empty_reason = if self.requests > 0 {
             None
         } else if missing_session {
-            Some(NO_SESSION)
+            if !readable {
+                source_unavailable_reason.or(Some(NO_SESSION))
+            } else {
+                Some(NO_SESSION)
+            }
         } else if readable {
             None
         } else {
@@ -199,8 +213,12 @@ impl Counters {
         };
         let counter = |value| Metric::from_result(empty_reason.clone().map_or(Ok(value), Err));
         let token = |reported, value| {
-            if reported == self.requests {
-                counter(value)
+            if let Some(reason) = &empty_reason {
+                Metric::from_result(Err(reason.clone()))
+            } else if self.requests == 0
+                || (self.metered_requests > 0 && reported == self.metered_requests)
+            {
+                Metric::from_result(Ok(value))
             } else {
                 Metric::from_result(Err(NO_TOKENS))
             }
@@ -208,20 +226,24 @@ impl Counters {
         let covered = |reported, value| {
             Metric::from_result(if let Some(reason) = &empty_reason {
                 Err(reason.clone())
-            } else if self.requests == 0 || reported != self.requests {
-                Err(NO_CACHE)
-            } else {
+            } else if self.requests == 0
+                || (self.metered_requests > 0 && reported == self.metered_requests)
+            {
                 Ok(value)
+            } else {
+                Err(NO_CACHE)
             })
         };
         let denominator = self.fresh + self.creation + self.read;
         let rate = if let Some(reason) = &empty_reason {
             Err(reason.clone())
-        } else if self.input_reported != self.requests {
+        } else if self.requests == 0 {
+            Err(NO_INPUT)
+        } else if self.metered_requests == 0 || self.input_reported != self.metered_requests {
             Err(NO_TOKENS)
-        } else if self.requests > 0 && self.read_reported != self.requests {
+        } else if self.read_reported != self.metered_requests {
             Err(NO_CACHE)
-        } else if self.read != 0 && self.denominator_reported != self.requests {
+        } else if self.read != 0 && self.denominator_reported != self.metered_requests {
             // Fresh-input protocols account for cache creation separately.
             Err(NO_CACHE)
         } else if denominator == 0 {
@@ -231,10 +253,12 @@ impl Counters {
         };
         let cost = if let Some(reason) = &empty_reason {
             Err(reason.clone())
-        } else if self.requests > 0
-            && self.priced == self.requests
-            && self.input_reported == self.requests
-            && self.output_reported == self.requests
+        } else if self.requests == 0 {
+            Ok(0.0)
+        } else if self.metered_requests > 0
+            && self.priced == self.metered_requests
+            && self.input_reported == self.metered_requests
+            && self.output_reported == self.metered_requests
         {
             Ok(self.usd)
         } else {
@@ -289,29 +313,50 @@ fn local_day_start(day: NaiveDate) -> Result<i64, AppError> {
     Err(AppError::Message("所选本地日期没有有效时间".into()))
 }
 
+fn escape_like_pattern(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len() + 2);
+    escaped.push('%');
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
 // The same input columns feed all grouping levels, so day/app/model/session
 // totals use exactly the same filters and normalized token units.
 fn detail_columns(session: &str) -> String {
     let source = data_source_expr("l");
+    let err = unmetered_error_sql("l");
+    let app = folded_app_type_sql("l.app_type");
+    let model = effective_model_sql("l");
+    let fresh = fresh_input_sql("l");
+    let priced = usage_priced_sql("l");
+    let denom = usage_rate_denominator_reported_sql("l");
+    let fresh_known = usage_fresh_input_reported_sql("l");
+    let total_known = usage_total_reported_sql("l");
     format!(
-        "date(l.created_at, 'unixepoch', 'localtime') AS day, {} AS app,
-        {} AS model_key, {source} AS source, {session} AS session_key,
-        l.created_at AS event_time, 1 AS requests, {} AS fresh,
+        "date(l.created_at, 'unixepoch', 'localtime') AS day, {app} AS app,
+        {model} AS model_key, {source} AS source, {session} AS session_key,
+        l.created_at AS event_time, 1 AS requests,
+        CASE WHEN {err} THEN 0 ELSE 1 END AS metered,
+        {fresh} AS fresh,
         l.output_tokens AS output, l.cache_creation_tokens AS creation, l.cache_read_tokens AS read,
-        (l.cache_creation_reported OR l.cache_creation_tokens > 0) AS creation_known,
-        (l.cache_read_reported OR l.cache_read_tokens > 0) AS read_known,
-        {} AS priced,
+        (NOT {err} AND (l.cache_creation_reported OR l.cache_creation_tokens > 0)) AS creation_known,
+        (NOT {err} AND (l.cache_read_reported OR l.cache_read_tokens > 0)) AS read_known,
+        (NOT {err} AND {priced}) AS priced,
         CAST(l.total_cost_usd AS REAL) AS usd,
-        (l.input_reported OR l.input_tokens > 0) AS input_known,
-        (l.output_reported OR l.output_tokens > 0) AS output_known,
-        {} AS denominator_known, {} AS fresh_known, {} AS total_known",
-        folded_app_type_sql("l.app_type"),
-        effective_model_sql("l"),
-        fresh_input_sql("l"),
-        usage_priced_sql("l"),
-        usage_rate_denominator_reported_sql("l"),
-        usage_fresh_input_reported_sql("l"),
-        usage_total_reported_sql("l")
+        (NOT {err} AND (l.input_reported OR l.input_tokens > 0)) AS input_known,
+        (NOT {err} AND (l.output_reported OR l.output_tokens > 0)) AS output_known,
+        (NOT {err} AND {denom}) AS denominator_known,
+        (NOT {err} AND {fresh_known}) AS fresh_known,
+        (NOT {err} AND {total_known}) AS total_known"
     )
 }
 
@@ -319,7 +364,7 @@ fn group_buckets(cte: &str) -> String {
     format!(
         "WITH raw AS ({cte})
         SELECT day, app, model_key, source, session_key, MAX(event_time)*1000,
-          SUM(requests), SUM(fresh), SUM(output), SUM(creation), SUM(read),
+          SUM(requests), SUM(metered), SUM(fresh), SUM(output), SUM(creation), SUM(read),
           SUM(creation_known), SUM(read_known), SUM(priced), SUM(usd), SUM(input_known), SUM(output_known), SUM(denominator_known), SUM(fresh_known), SUM(total_known)
         FROM raw GROUP BY day, app, model_key, source, session_key"
     )
@@ -345,19 +390,20 @@ fn read_buckets(
             last_event_ms: row.get(5)?,
             counters: Counters {
                 requests: row.get(6)?,
-                fresh: row.get(7)?,
-                output: row.get(8)?,
-                creation: row.get(9)?,
-                read: row.get(10)?,
-                creation_reported: row.get(11)?,
-                read_reported: row.get(12)?,
-                priced: row.get(13)?,
-                usd: row.get(14)?,
-                input_reported: row.get(15)?,
-                output_reported: row.get(16)?,
-                denominator_reported: row.get(17)?,
-                fresh_input_reported: row.get(18)?,
-                total_reported: row.get(19)?,
+                metered_requests: row.get(7)?,
+                fresh: row.get(8)?,
+                output: row.get(9)?,
+                creation: row.get(10)?,
+                read: row.get(11)?,
+                creation_reported: row.get(12)?,
+                read_reported: row.get(13)?,
+                priced: row.get(14)?,
+                usd: row.get(15)?,
+                input_reported: row.get(16)?,
+                output_reported: row.get(17)?,
+                denominator_reported: row.get(18)?,
+                fresh_input_reported: row.get(19)?,
+                total_reported: row.get(20)?,
                 source_ids: [format!("{app}:{source}")].into_iter().collect(),
             },
             app,
@@ -381,46 +427,71 @@ fn range_buckets(
             .ok_or_else(|| AppError::Message("本地日期超出范围".into()))?,
     )?;
     let dedup = effective_usage_log_filter_for_range(conn, "l", Some(lo), Some(hi - 1))?;
-    // Proxy session IDs are inferred by the router and cannot navigate to a
-    // native session. Preserve their tokens in the app/model/day totals.
+    let model_pattern = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| escape_like_pattern(&m.to_lowercase()));
+    // Native session rows always carry a navigable session ID. Proxy rows carry
+    // client-provided session IDs for Claude, prefixed `codex_`/`grokbuild_`
+    // session IDs for Responses clients, or IDs matching an existing native
+    // session; synthetic per-request proxy UUIDs stay excluded from rankings.
     let session = if sessions {
-        "CASE WHEN COALESCE(l.data_source, 'proxy') <> 'proxy' THEN NULLIF(l.session_id, '') END"
+        "CASE \
+            WHEN COALESCE(l.data_source, 'proxy') <> 'proxy' THEN NULLIF(l.session_id, '') \
+            WHEN l.session_id LIKE 'fygen\\_%' ESCAPE '\\' THEN NULL \
+            WHEN l.app_type = 'codex' AND l.session_id LIKE 'codex\\_%' ESCAPE '\\' THEN NULLIF(substr(l.session_id, 7), '') \
+            WHEN l.app_type = 'grokbuild' AND l.session_id LIKE 'grokbuild\\_%' ESCAPE '\\' THEN NULLIF(substr(l.session_id, 11), '') \
+            WHEN l.app_type IN ('claude', 'claude-desktop') THEN NULLIF(l.session_id, '') \
+            WHEN NULLIF(l.session_id, '') IS NOT NULL AND EXISTS ( \
+                SELECT 1 FROM proxy_request_logs s \
+                WHERE s.app_type = l.app_type \
+                  AND COALESCE(s.data_source, 'proxy') <> 'proxy' \
+                  AND s.session_id = l.session_id \
+            ) THEN l.session_id \
+        END"
     } else {
         "NULL"
     };
+    let detail_cols = detail_columns(session);
+    let l_app = folded_app_type_sql("l.app_type");
+    let l_model = effective_model_sql("l");
+    let r_app = folded_app_type_sql("r.app_type");
+    let r_model = effective_model_sql("r");
+    let r_fresh = fresh_input_sql("r");
+    let r_priced = rollup_priced_count_sql("r");
+    let r_denom = usage_rate_denominator_reported_sql("r");
+    let r_fresh_rep = rollup_fresh_input_reported_sql("r");
+    let r_total_rep = usage_total_reported_sql("r");
     let raw = format!(
-        "SELECT {} FROM proxy_request_logs l
+        "SELECT {detail_cols} FROM proxy_request_logs l
           WHERE l.created_at >= ?1 AND l.created_at < ?2 AND {dedup}
-            AND (?5 IS NULL OR {} = ?5) AND (?6 IS NULL OR {} = ?6)
+            AND (?5 IS NULL OR {l_app} = ?5)
+            AND (?6 IS NULL OR LOWER({l_model}) LIKE ?6 ESCAPE '\\')
         UNION ALL
-        SELECT r.date, {}, {}, 'daily_rollup', NULL, NULL, r.request_count, {},
+        SELECT r.date, {r_app}, {r_model}, 'daily_rollup', NULL, NULL, r.request_count, COALESCE(r.metered_request_count, r.request_count), {r_fresh},
           r.output_tokens, r.cache_creation_tokens, r.cache_read_tokens,
           MAX(r.cache_creation_reported, r.cache_creation_tokens > 0),
           MAX(r.cache_read_reported, r.cache_read_tokens > 0),
-          {}, CAST(r.total_cost_usd AS REAL),
+          {r_priced}, CAST(r.total_cost_usd AS REAL),
           MAX(r.input_reported, r.input_tokens > 0), MAX(r.output_reported, r.output_tokens > 0),
-          COALESCE(r.denominator_reported, r.request_count = 1 AND {}),
-          {},
-          COALESCE(r.total_reported, r.request_count = 1 AND {})
+          COALESCE(r.denominator_reported, r.request_count = 1 AND {r_denom}),
+          {r_fresh_rep},
+          COALESCE(r.total_reported, r.request_count = 1 AND {r_total_rep})
         FROM usage_daily_rollups r WHERE r.date BETWEEN ?3 AND ?4 AND r.request_count > 0
-            AND (?5 IS NULL OR {} = ?5) AND (?6 IS NULL OR {} = ?6)",
-        detail_columns(session),
-        folded_app_type_sql("l.app_type"),
-        effective_model_sql("l"),
-        folded_app_type_sql("r.app_type"),
-        effective_model_sql("r"),
-        fresh_input_sql("r"),
-        rollup_priced_count_sql("r"),
-        usage_rate_denominator_reported_sql("r"),
-        rollup_fresh_input_reported_sql("r"),
-        usage_total_reported_sql("r"),
-        folded_app_type_sql("r.app_type"),
-        effective_model_sql("r")
+            AND (?5 IS NULL OR {r_app} = ?5)
+            AND (?6 IS NULL OR LOWER({r_model}) LIKE ?6 ESCAPE '\\')"
     );
     read_buckets(
         conn,
         &group_buckets(&raw),
-        params![lo, hi, start.to_string(), end.to_string(), app, model],
+        params![
+            lo,
+            hi,
+            start.to_string(),
+            end.to_string(),
+            app,
+            model_pattern
+        ],
     )
 }
 
@@ -601,10 +672,11 @@ impl Database {
                     .entry((row.app, id))
                     .or_default()
                     .add(&row.counters);
-            } else {
+            } else if row.counters.metered_requests > 0 {
                 missing_session_ids = true;
             }
         }
+        sessions.retain(|_, c| c.metered_requests > 0);
         let by_app = ranked(apps)
             .into_iter()
             .map(|(app_type, c)| AppUsage {
@@ -619,7 +691,9 @@ impl Database {
                 metrics: c.metrics(&sources, false),
             })
             .collect();
-        let partial_totals = sessions.values().any(|c| c.total_reported != c.requests);
+        let partial_totals = sessions
+            .values()
+            .any(|c| c.metered_requests == 0 || c.total_reported != c.metered_requests);
         let session_coverage_reason = match (partial_totals, missing_session_ids) {
             (true, true) => Some(reason(
                 "session_ranking_incomplete",
@@ -663,8 +737,14 @@ impl Database {
         let conn = lock_conn!(self.conn);
         let app = usage_app_id(app);
         let legacy = Self::session_summary_from_conn(&conn, app, session_id)?;
-        let raw = format!("SELECT {} FROM proxy_request_logs l WHERE l.session_id = ?1 AND {} = ?2 AND {} <> 'proxy'",
-            detail_columns("NULL"), folded_app_type_sql("l.app_type"), data_source_expr("l"));
+        let detail_cols = detail_columns("NULL");
+        let session_expr = normalized_session_id_sql("l");
+        let app_expr = folded_app_type_sql("l.app_type");
+        let dedup = effective_usage_log_filter("l");
+        let raw = format!(
+            "SELECT {detail_cols} FROM proxy_request_logs l
+             WHERE NULLIF({session_expr}, '') = ?1 AND {app_expr} = ?2 AND {dedup}"
+        );
         let rows = read_buckets(&conn, &group_buckets(&raw), params![session_id, app])?;
         let sources = sources(&conn, &rows, Some(app), Utc::now().timestamp_millis())?;
         let mut counters = Counters::default();
@@ -683,7 +763,7 @@ fn ranked<K: Ord>(groups: BTreeMap<K, Counters>) -> Vec<(K, Counters)> {
     let mut groups: Vec<_> = groups.into_iter().collect();
     // Stable sort preserves the key order for equal totals.
     groups.sort_by_key(|(_, counts)| {
-        if counts.total_reported == counts.requests {
+        if counts.metered_requests > 0 && counts.total_reported == counts.metered_requests {
             (false, std::cmp::Reverse(counts.total()))
         } else {
             (true, std::cmp::Reverse(0))
@@ -1021,6 +1101,276 @@ mod tests {
                 .value,
             Some(27)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_inclusive_protocols_without_cache_creation_report_fresh_input() -> Result<(), AppError>
+    {
+        let db = Database::memory()?;
+        let now = Local::now();
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, app, source, model, input, output, cache_read) in [
+                ("g1", "grokbuild", "grok_session", "grok-4", 1000, 120, 400),
+                ("m1", "gemini", "proxy", "gemini-2.5-pro", 800, 90, 300),
+                ("c1", "codex", "proxy", "gpt-5.4", 600, 80, 200),
+            ] {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs(
+                        request_id, provider_id, app_type, model, data_source,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_token_semantics, input_reported, output_reported,
+                        cache_read_reported, cache_creation_reported,
+                        total_cost_usd, cost_complete, latency_ms, status_code, created_at
+                     ) VALUES (?1, 'p', ?2, ?3, ?4, ?5, ?6, ?7, 0, 1, 1, 1, 1, 0, '0.25', 1, 10, 200, ?8)",
+                    params![id, app, model, source, input, output, cache_read, now.timestamp()],
+                )?;
+            }
+        }
+
+        let grok = db.usage_dashboard(1, Some("grokbuild"), None)?.summary;
+        assert_eq!(grok.input_tokens.value, Some(600));
+        assert_eq!(grok.total_tokens.value, Some(1120));
+        assert_eq!(grok.cache_hit_rate.value, Some(0.4));
+
+        let gemini = db.usage_dashboard(1, Some("gemini"), None)?.summary;
+        assert_eq!(gemini.input_tokens.value, Some(500));
+        assert_eq!(gemini.total_tokens.value, Some(890));
+
+        let codex = db.usage_dashboard(1, Some("codex"), None)?.summary;
+        assert_eq!(codex.input_tokens.value, Some(400));
+        assert_eq!(codex.total_tokens.value, Some(680));
+
+        let all = db.usage_dashboard(1, None, None)?.summary;
+        assert_eq!(all.input_tokens.value, Some(600 + 500 + 400));
+        assert_eq!(all.output_tokens.value, Some(120 + 90 + 80));
+        assert_eq!(all.total_tokens.value, Some(1120 + 890 + 680));
+        assert_eq!(all.estimated_cost_usd.value, Some(0.75));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_proxy_errors_do_not_poison_valid_usage_metrics() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let now = Local::now();
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs(
+                    request_id, provider_id, app_type, model, session_id, data_source,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_token_semantics, input_reported, output_reported,
+                    cache_read_reported, cache_creation_reported,
+                    total_cost_usd, cost_complete, latency_ms, status_code, created_at
+                 ) VALUES
+                    ('ok-1', 'p', 'claude', 'claude-sonnet-4-6', 'sess-1', 'session_log', 100, 50, 200, 50, 2, 1, 1, 1, 1, '0.40', 1, 10, 200, ?1),
+                    ('err-429', 'p', 'claude', 'claude-sonnet-4-6', NULL, 'proxy', 0, 0, 0, 0, 2, 0, 0, 0, 0, '0', 0, 5, 429, ?1)",
+                [now.timestamp()],
+            )?;
+        }
+
+        for days in [1, 7, 30] {
+            let summary = db.usage_dashboard(days, Some("claude"), None)?.summary;
+            assert_eq!(summary.requests.value, Some(2));
+            assert_eq!(summary.total_tokens.value, Some(400));
+            assert_eq!(summary.input_tokens.value, Some(100));
+            assert_eq!(summary.output_tokens.value, Some(50));
+            assert_eq!(summary.cache_read_tokens.value, Some(200));
+            assert_eq!(summary.cache_creation_tokens.value, Some(50));
+            assert_eq!(summary.estimated_cost_usd.value, Some(0.4));
+            assert!(summary.cache_hit_rate.value.is_some());
+        }
+
+        let breakdown =
+            db.usage_day_breakdown(&now.date_naive().to_string(), Some("claude"), None)?;
+        assert_eq!(breakdown.summary.total_tokens.value, Some(400));
+        assert_eq!(breakdown.top_sessions.len(), 1);
+        assert_eq!(breakdown.top_sessions[0].session_id, "sess-1");
+        assert!(breakdown.session_coverage_reason.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_readable_day_reports_zero_cost_and_cache_counts_but_no_hit_rate() -> Result<(), AppError>
+    {
+        let db = Database::memory()?;
+        let now = Utc::now().timestamp_millis();
+        lock_conn!(db.conn).execute(
+            "INSERT INTO usage_source_sync (app_type, readable, last_success_at_ms, scan_status)
+             VALUES ('claude', 1, ?1, 'complete')",
+            [now],
+        )?;
+        let dash = db.usage_dashboard(7, Some("claude"), None)?;
+        assert_eq!(dash.summary.requests.value, Some(0));
+        assert_eq!(dash.summary.total_tokens.value, Some(0));
+        assert_eq!(dash.summary.cache_creation_tokens.value, Some(0));
+        assert_eq!(dash.summary.cache_read_tokens.value, Some(0));
+        assert_eq!(dash.summary.estimated_cost_usd.value, Some(0.0));
+        assert_eq!(
+            dash.summary.cache_hit_rate.reason.unwrap().code,
+            "no_cacheable_input"
+        );
+        for trend in dash.trends {
+            assert_eq!(trend.metrics.estimated_cost_usd.value, Some(0.0));
+            assert_eq!(trend.metrics.cache_read_tokens.value, Some(0));
+            assert_eq!(trend.metrics.cache_creation_tokens.value, Some(0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_takeover_sessions_appear_in_session_detail_and_top_sessions() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let now = Local::now();
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs(
+                    request_id, provider_id, app_type, model, session_id, data_source,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_token_semantics, input_reported, output_reported,
+                    cache_read_reported, cache_creation_reported,
+                    total_cost_usd, cost_complete, latency_ms, status_code, created_at
+                 ) VALUES
+                    ('session:msg_1', 'p', 'claude', 'claude-sonnet-4-6', 'claude-sess-1', 'proxy', 100, 40, 200, 20, 2, 1, 1, 1, 1, '0.30', 1, 10, 200, ?1),
+                    ('proxy-codex-1', 'p', 'codex', 'gpt-5.4', 'codex_thread-abc', 'proxy', 500, 50, 200, 0, 1, 1, 1, 1, 0, '0.20', 1, 10, 200, ?1),
+                    ('proxy-codex-synth', 'p', 'codex', 'gpt-5.4', 'random-uuid-not-prefixed', 'proxy', 100, 10, 0, 0, 1, 1, 1, 1, 0, '0.05', 1, 10, 200, ?1)",
+                [now.timestamp()],
+            )?;
+        }
+
+        let claude_detail = db.session_usage_detail("claude", "claude-sess-1")?;
+        assert_eq!(claude_detail.metrics.requests.value, Some(1));
+        assert_eq!(claude_detail.metrics.total_tokens.value, Some(360));
+        assert_eq!(claude_detail.legacy.total_requests, 1);
+
+        let codex_detail = db.session_usage_detail("codex", "thread-abc")?;
+        assert_eq!(codex_detail.metrics.requests.value, Some(1));
+        assert_eq!(codex_detail.metrics.input_tokens.value, Some(300));
+        assert_eq!(codex_detail.metrics.total_tokens.value, Some(550));
+        assert_eq!(codex_detail.legacy.total_requests, 1);
+
+        let breakdown = db.usage_day_breakdown(&now.date_naive().to_string(), None, None)?;
+        let session_ids: Vec<(String, String)> = breakdown
+            .top_sessions
+            .iter()
+            .map(|s| (s.app_type.clone(), s.session_id.clone()))
+            .collect();
+        assert_eq!(
+            session_ids,
+            vec![
+                ("codex".to_string(), "thread-abc".to_string()),
+                ("claude".to_string(), "claude-sess-1".to_string()),
+            ]
+        );
+        assert_eq!(
+            breakdown.session_coverage_reason.unwrap().code,
+            "session_id_unavailable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_and_unreadable_sources_report_source_reason_before_missing_session(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        for app in ["hermes", "openclaw"] {
+            let detail = db.session_usage_detail(app, "any-session")?;
+            assert_eq!(
+                detail.metrics.total_tokens.reason.unwrap().code,
+                "no_log_source"
+            );
+        }
+        lock_conn!(db.conn).execute(
+            "INSERT INTO usage_source_sync (app_type, readable, last_success_at_ms, scan_status)
+             VALUES ('claude', 0, NULL, 'scan_failed')",
+            [],
+        )?;
+        let failed = db.session_usage_detail("claude", "any-session")?;
+        assert_eq!(
+            failed.metrics.total_tokens.reason.unwrap().code,
+            "source_unreadable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn model_filter_matches_case_insensitive_substring_and_escapes_wildcards(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let now = Local::now();
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, model) in [
+                ("m1", "claude-sonnet-4-6"),
+                ("m2", "gpt-5.4"),
+                ("m3", "gpt_5%literal"),
+            ] {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs(
+                        request_id, provider_id, app_type, model, data_source,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_reported, output_reported, cache_read_reported, cache_creation_reported,
+                        total_cost_usd, cost_complete, latency_ms, status_code, created_at
+                     ) VALUES (?1, 'p', 'claude', ?2, 'session_log', 10, 5, 0, 0, 1, 1, 1, 1, '0.1', 1, 1, 200, ?3)",
+                    params![id, model, now.timestamp()],
+                )?;
+            }
+        }
+
+        let sonnet = db.usage_dashboard(1, None, Some("SONNET"))?.summary;
+        assert_eq!(sonnet.requests.value, Some(1));
+        assert_eq!(sonnet.total_tokens.value, Some(15));
+
+        let literal = db.usage_dashboard(1, None, Some("gpt_5%"))?.summary;
+        assert_eq!(literal.requests.value, Some(1));
+        assert_eq!(literal.total_tokens.value, Some(15));
+        Ok(())
+    }
+
+    #[test]
+    fn rolled_up_429_does_not_poison_summary_and_generated_claude_ids_stay_out_of_top_sessions(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let now = Local::now();
+        let old_ts = now.timestamp() - 5 * 86400;
+        {
+            let conn = lock_conn!(db.conn);
+            // Rollup day containing 1 healthy request + 1 unmetered 429.
+            conn.execute(
+                "INSERT INTO proxy_request_logs(
+                    request_id, provider_id, app_type, model, data_source, session_id,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_reported, output_reported, cache_read_reported, cache_creation_reported,
+                    total_cost_usd, cost_complete, latency_ms, status_code, created_at
+                 ) VALUES
+                   ('old-ok', 'p1', 'claude', 'claude-sonnet-4-6', 'proxy', 'claude-real-sess',
+                    100, 40, 20, 10, 1, 1, 1, 1, '0.25', 1, 100, 200, ?1),
+                   ('old-429', 'p1', 'claude', 'claude-sonnet-4-6', 'proxy', 'fygen_11111111-2222-3333-4444-555555555555',
+                    0, 0, 0, 0, 0, 0, 0, 0, '0', 0, 50, 429, ?2),
+                   ('recent-gen', 'p1', 'claude', 'claude-sonnet-4-6', 'proxy', 'fygen_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+                    50, 20, 0, 0, 1, 1, 1, 1, '0.10', 1, 80, 200, ?3),
+                   ('recent-client', 'p1', 'claude', 'claude-sonnet-4-6', 'proxy', 'client-sess-99',
+                    50, 20, 0, 0, 1, 1, 1, 1, '0.10', 1, 80, 200, ?3)",
+                params![old_ts, old_ts + 1, now.timestamp()],
+            )?;
+        }
+        assert_eq!(db.rollup_and_prune(3)?, 2);
+
+        let dash = db.usage_dashboard(7, Some("claude"), None)?;
+        assert_eq!(dash.summary.requests.value, Some(4));
+        assert_eq!(dash.summary.total_tokens.value, Some(310));
+        assert_eq!(dash.summary.estimated_cost_usd.value, Some(0.45));
+
+        let today = now.format("%Y-%m-%d").to_string();
+        let breakdown = db.usage_day_breakdown(&today, Some("claude"), None)?;
+        let session_ids: Vec<&str> = breakdown
+            .top_sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(session_ids, vec!["client-sess-99"]);
         Ok(())
     }
 }

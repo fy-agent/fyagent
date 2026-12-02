@@ -249,7 +249,7 @@ fn snapshotted_bind(
         return write();
     }
     let _scope = crate::config::file_mutation_scope();
-    let snapshot = super::snapshot::Capture::start(
+    let mut snapshot = super::snapshot::Capture::start(
         state,
         app.as_str(),
         if result.activated {
@@ -263,7 +263,12 @@ fn snapshotted_bind(
         !result.activated,
     )
     .map_err(|_| BindManagedProxyError::ApplyFailedRolledBack)?;
-    write()?;
+    if let Err(error) = write() {
+        if matches!(error, BindManagedProxyError::RollbackPartialStateUnknown) {
+            snapshot.preserve_staged();
+        }
+        return Err(error);
+    }
     result.snapshot_id = snapshot
         .finish(state)
         .map_err(|_| BindManagedProxyError::RollbackPartialStateUnknown)?;

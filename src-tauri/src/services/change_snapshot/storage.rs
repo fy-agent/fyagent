@@ -1,6 +1,7 @@
 use super::*;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::fs::{self, OpenOptions};
+use std::io::Read;
 
 pub(super) fn directory() -> PathBuf {
     #[cfg(test)]
@@ -143,7 +144,147 @@ pub(super) fn lease(directory: &Path) -> Result<Lease, AppError> {
     })
 }
 
-fn open(directory: &Path, create: bool) -> Result<Option<Connection>, AppError> {
+pub(crate) fn normalize_database_path(path: &Path) -> String {
+    let mut suffix = Vec::new();
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if let Ok(canonical) = fs::canonicalize(candidate) {
+            let mut resolved = canonical;
+            for component in suffix.into_iter().rev() {
+                resolved.push(component);
+            }
+            return resolved.to_string_lossy().into_owned();
+        }
+        let Some(name) = candidate.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        current = candidate.parent();
+    }
+    path.to_string_lossy().into_owned()
+}
+
+pub(crate) fn business_database_identity(
+    db: &crate::database::Database,
+) -> Result<String, AppError> {
+    let file_path = {
+        let conn = db
+            .conn
+            .lock()
+            .map_err(|e| AppError::Database(format!("Mutex lock failed: {e}")))?;
+        let mut stmt = conn.prepare("PRAGMA database_list")?;
+        let mut rows = stmt.query([])?;
+        let mut main_file = None;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "main" {
+                let file: String = row.get(2)?;
+                if !file.is_empty() {
+                    main_file = Some(PathBuf::from(file));
+                }
+                break;
+            }
+        }
+        main_file
+    };
+    let path = file_path.unwrap_or_else(|| config::get_app_config_dir().join("fyagent.db"));
+    Ok(normalize_database_path(&path))
+}
+
+pub(crate) fn verify_legacy_database_identity(
+    db: &crate::database::Database,
+    affected_paths: &[String],
+) -> Result<(), AppError> {
+    let active = business_database_identity(db)?;
+    let active_display = config::display_user_path(Path::new(&active));
+    let home = config::get_home_dir();
+    let matches = affected_paths.iter().any(|recorded| {
+        if recorded == &active_display {
+            return true;
+        }
+        let expanded = if let Some(rest) = recorded
+            .strip_prefix("~/")
+            .or_else(|| recorded.strip_prefix("~\\"))
+        {
+            home.join(rest)
+        } else {
+            PathBuf::from(recorded)
+        };
+        normalize_database_path(&expanded) == active
+    });
+    if !matches {
+        return Err(AppError::Conflict(
+            "旧快照缺少可验证的数据库标识或与当前数据库不一致，已拒绝撤销".into(),
+        ));
+    }
+    Ok(())
+}
+
+const SIDECAR_NAMES: [&str; 3] = [
+    "history.sqlite3-journal",
+    "history.sqlite3-wal",
+    "history.sqlite3-shm",
+];
+
+enum OpenError {
+    App(AppError),
+    NeedsJournalRecovery(rusqlite::Error),
+}
+
+impl From<AppError> for OpenError {
+    fn from(error: AppError) -> Self {
+        Self::App(error)
+    }
+}
+
+fn has_journal_sidecar(directory: &Path) -> bool {
+    SIDECAR_NAMES
+        .iter()
+        .any(|name| directory.join(name).try_exists().unwrap_or(false))
+}
+
+fn map_sqlite_open_error(directory: &Path, create: bool, err: rusqlite::Error) -> OpenError {
+    if !create
+        && has_journal_sidecar(directory)
+        && matches!(
+            &err,
+            rusqlite::Error::SqliteFailure(ffi_err, _)
+                if matches!(ffi_err.code, ErrorCode::ReadOnly | ErrorCode::CannotOpen)
+        )
+    {
+        return OpenError::NeedsJournalRecovery(err);
+    }
+    OpenError::App(AppError::from(err))
+}
+
+fn has_fyagent_sqlite_header(path: &Path) -> Result<bool, AppError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path).map_err(|e| AppError::io(path, e))?;
+    let mut header = [0u8; 100];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(AppError::io(path, e)),
+    }
+    let user_version = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    let app_id = i32::from_be_bytes([header[68], header[69], header[70], header[71]]);
+    Ok(&header[..16] == b"SQLite format 3\0".as_slice()
+        && app_id == 0x4659534E
+        && user_version == 1)
+}
+
+fn open_inner(directory: &Path, create: bool) -> Result<Option<Connection>, OpenError> {
     let path = directory.join("history.sqlite3");
     check_file(&path)?;
     if !path.try_exists().map_err(|e| AppError::io(&path, e))? && !create {
@@ -151,11 +292,7 @@ fn open(directory: &Path, create: bool) -> Result<Option<Connection>, AppError> 
     }
     prepare_directory(directory, create)?;
     // SQLite may open these itself, including during crash recovery.
-    for name in [
-        "history.sqlite3-journal",
-        "history.sqlite3-wal",
-        "history.sqlite3-shm",
-    ] {
+    for name in SIDECAR_NAMES {
         check_file(&directory.join(name))?;
     }
     if create {
@@ -169,7 +306,7 @@ fn open(directory: &Path, create: bool) -> Result<Option<Connection>, AppError> 
         match options.open(&path) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(AppError::io(&path, e)),
+            Err(e) => return Err(AppError::io(&path, e).into()),
         }
     }
     check_file(&path)?;
@@ -186,7 +323,7 @@ fn open(directory: &Path, create: bool) -> Result<Option<Connection>, AppError> 
                 .try_exists()
                 .map_err(|e| AppError::io(&sidecar, e))?
             {
-                return Err(error("snapshot_unrecognized_store"));
+                return Err(error("snapshot_unrecognized_store").into());
             }
         }
         if !create {
@@ -198,8 +335,10 @@ fn open(directory: &Path, create: bool) -> Result<Option<Connection>, AppError> 
     } else {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
-    let conn = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
+    let conn = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        .map_err(|err| map_sqlite_open_error(directory, create, err))?;
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")
+        .map_err(|err| map_sqlite_open_error(directory, create, err))?;
     if fresh {
         conn.execute_batch("BEGIN IMMEDIATE; PRAGMA application_id=0x4659534E; PRAGMA user_version=1;
             CREATE TABLE history(
@@ -210,22 +349,64 @@ fn open(directory: &Path, create: bool) -> Result<Option<Connection>, AppError> 
             CREATE TABLE files(
                 id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,
                 path TEXT NOT NULL, preimage BLOB, posthash TEXT, PRIMARY KEY(id,path)
-            ); COMMIT;")?;
+            ); COMMIT;")
+            .map_err(|err| map_sqlite_open_error(directory, create, err))?;
     } else {
-        let id: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let id: i32 = conn
+            .pragma_query_value(None, "application_id", |r| r.get(0))
+            .map_err(|err| map_sqlite_open_error(directory, create, err))?;
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|err| map_sqlite_open_error(directory, create, err))?;
         if id != 0x4659534E || version != 1 {
-            return Err(error("snapshot_unrecognized_store"));
+            return Err(error("snapshot_unrecognized_store").into());
         }
     }
     if create {
-        conn.execute_batch("PRAGMA secure_delete=ON")?;
+        conn.execute_batch("PRAGMA secure_delete=ON")
+            .map_err(|err| map_sqlite_open_error(directory, create, err))?;
     }
     Ok(Some(conn))
 }
 
+fn open(directory: &Path, create: bool) -> Result<Option<Connection>, AppError> {
+    match open_inner(directory, create) {
+        Ok(conn) => Ok(conn),
+        Err(OpenError::App(err)) => Err(err),
+        Err(OpenError::NeedsJournalRecovery(err)) => Err(AppError::from(err)),
+    }
+}
+
+fn recover_hot_journal(directory: &Path) -> Result<(), AppError> {
+    let path = directory.join("history.sqlite3");
+    check_file(&path)?;
+    for name in SIDECAR_NAMES {
+        check_file(&directory.join(name))?;
+    }
+    if !has_fyagent_sqlite_header(&path)? {
+        return Err(error("snapshot_unrecognized_store"));
+    }
+    let lease = lease(directory)?;
+    let conn = open(&lease.directory, true)?.ok_or_else(|| error("snapshot_store_missing"))?;
+    let _: i64 = conn.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
+    drop(conn);
+    drop(lease);
+    Ok(())
+}
+
 pub(super) fn reader(directory: &Path) -> Result<Option<Connection>, AppError> {
-    open(directory, false)
+    match open_inner(directory, false) {
+        Ok(conn) => Ok(conn),
+        Err(OpenError::App(err)) => Err(err),
+        Err(OpenError::NeedsJournalRecovery(sqlite_err)) => {
+            recover_hot_journal(directory)?;
+            match open_inner(directory, false) {
+                Ok(conn) => Ok(conn),
+                Err(OpenError::App(err)) => Err(err),
+                Err(OpenError::NeedsJournalRecovery(_)) => Err(AppError::from(sqlite_err)),
+            }
+        }
+    }
 }
 
 pub(super) fn writer(lease: &Lease) -> Result<Connection, AppError> {

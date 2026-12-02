@@ -525,10 +525,10 @@ function PromptsWorkspace({
         );
         liveEnabledOnCurrent = Boolean(freshCurrent?.enabled);
       } catch {
-        const latestCached = prompts.find(
-          (item) => item.id === editingPrompt.id,
-        );
-        liveEnabledOnCurrent = Boolean(latestCached?.enabled);
+        setBusy(false);
+        writeLock.current = false;
+        setDialogError("无法确认当前启用状态，请稍后重试保存。");
+        return;
       }
     }
 
@@ -914,12 +914,15 @@ function PromptsWorkspace({
                 <span className="fy-prompts-app-pill-name">
                   {APP_LABELS[id]}
                 </span>
-                <span
-                  className="fy-prompts-app-pill-count"
-                  data-active-count={count && count > 0 ? "true" : undefined}
-                >
-                  {count === null ? "读取中" : `${count} 条已启用`}
-                </span>
+                {count !== null && count > 0 ? (
+                  <span
+                    className="fy-prompts-app-pill-count"
+                    data-active-count="true"
+                    aria-label={`${count} 条已启用`}
+                  >
+                    {count}
+                  </span>
+                ) : null}
               </PressableButton>
             );
           })}

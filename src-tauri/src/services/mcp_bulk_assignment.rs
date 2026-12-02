@@ -13,18 +13,63 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
 };
 
 type Flags = BTreeMap<String, bool>;
+type SpecDigests = BTreeMap<String, String>;
 
 #[derive(Serialize, Deserialize)]
 struct Assignment {
     target: McpTargetId,
     before: Flags,
     after: Flags,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    spec_digests: SpecDigests,
+}
+
+fn hash_canonical_json(value: &Value, hasher: &mut Sha256) {
+    match value {
+        Value::Null => hasher.update(b"N;"),
+        Value::Bool(b) => hasher.update(if *b { b"T;" } else { b"F;" }),
+        Value::Number(n) => {
+            hasher.update(b"D");
+            let text = n.to_string();
+            hasher.update((text.len() as u64).to_be_bytes());
+            hasher.update(text.as_bytes());
+        }
+        Value::String(s) => {
+            hasher.update(b"S");
+            hasher.update((s.len() as u64).to_be_bytes());
+            hasher.update(s.as_bytes());
+        }
+        Value::Array(items) => {
+            hasher.update(b"A");
+            hasher.update((items.len() as u64).to_be_bytes());
+            for item in items {
+                hash_canonical_json(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            hasher.update(b"O");
+            hasher.update((sorted.len() as u64).to_be_bytes());
+            for (k, v) in sorted {
+                hasher.update((k.len() as u64).to_be_bytes());
+                hasher.update(k.as_bytes());
+                hash_canonical_json(v, hasher);
+            }
+        }
+    }
+}
+
+fn server_spec_digest(spec: &Value) -> String {
+    let mut hasher = Sha256::new();
+    hash_canonical_json(spec, &mut hasher);
+    format!("{:x}", hasher.finalize())
 }
 
 fn database_path() -> PathBuf {
@@ -178,9 +223,13 @@ pub(crate) fn apply_operations(
             target,
             before: Flags::new(),
             after: Flags::new(),
+            spec_digests: SpecDigests::new(),
         });
         assignment.before.insert(id.clone(), previous);
         assignment.after.insert(id.clone(), operation.enabled);
+        assignment
+            .spec_digests
+            .insert(id.clone(), server_spec_digest(&server.server));
         projections.push((target, server, operation.enabled));
     }
     if projections.is_empty() {
@@ -215,13 +264,25 @@ pub(crate) fn apply_operations(
         tracked_paths.clone(),
     )?;
     draft.add_affected_paths(&[database_path()]);
+    let db_identity = crate::services::change_snapshot::business_database_identity(&state.db)?;
     // Before the flag transaction commits, the recorded flags are the known
     // postimage. A crash after SQLite commit requires the ordinary DB conflict check.
     let recovery: Vec<_> = assignments
         .iter()
-        .map(|item| json!({"target":item.target, "before":item.before, "after":item.before}))
+        .map(|item| {
+            json!({
+                "target": item.target,
+                "before": item.before,
+                "after": item.before,
+                "spec_digests": item.spec_digests,
+            })
+        })
         .collect();
-    draft.stage_recovery(&json!({"kind":"mcpAssignment","assignments":recovery}))?;
+    draft.stage_recovery(&json!({
+        "kind": "mcpAssignment",
+        "database_path": db_identity,
+        "assignments": recovery,
+    }))?;
     let baseline = tracked_paths
         .iter()
         .map(|path| Ok((path.clone(), draft.preimage_hash(path).ok_or_else(invalid)?)))
@@ -263,7 +324,11 @@ pub(crate) fn apply_operations(
         return Err(error);
     }
     match draft.publish_expected(
-        json!({"kind":"mcpAssignment","assignments":assignments}),
+        json!({
+            "kind": "mcpAssignment",
+            "database_path": db_identity,
+            "assignments": assignments,
+        }),
         &expected,
     ) {
         Ok(summary) => Ok(summary.map(|item| item.snapshot_id)),
@@ -302,8 +367,18 @@ pub(crate) fn apply(
 
 pub(crate) struct McpAssignmentDomain<'a>(pub &'a AppState);
 
+struct Decoded {
+    assignments: Vec<Assignment>,
+    database_path: Option<String>,
+}
+
 impl McpAssignmentDomain<'_> {
-    fn decode(domain: &Value) -> Result<Vec<Assignment>, AppError> {
+    fn decode(domain: &Value) -> Result<Decoded, AppError> {
+        let database_path = match domain.get("database_path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) => Some(path.clone()),
+            Some(_) => return Err(invalid()),
+        };
         let assignments: Vec<Assignment> = if let Some(items) = domain.get("assignments") {
             serde_json::from_value(items.clone()).map_err(|_| invalid())?
         } else {
@@ -315,46 +390,113 @@ impl McpAssignmentDomain<'_> {
                 !seen.insert(item.target)
                     || item.before.is_empty()
                     || item.before.keys().ne(item.after.keys())
+                    || (!item.spec_digests.is_empty()
+                        && item.spec_digests.keys().ne(item.before.keys()))
             })
         {
             return Err(invalid());
         }
-        Ok(assignments)
+        Ok(Decoded {
+            assignments,
+            database_path,
+        })
     }
 
-    fn read(&self, assignments: &[Assignment]) -> Result<Vec<Flags>, AppError> {
+    fn verify_database_path(&self, recorded: Option<&str>) -> Result<(), AppError> {
+        let Some(recorded) = recorded else {
+            return Ok(());
+        };
+        let active = crate::services::change_snapshot::business_database_identity(&self.0.db)?;
+        if active != recorded {
+            return Err(AppError::Conflict(
+                "快照所属数据库与当前数据库不一致，已拒绝撤销".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read(&self, assignments: &[Assignment]) -> Result<Vec<(Flags, SpecDigests)>, AppError> {
         assignments
             .iter()
             .map(|item| {
-                item.after
-                    .keys()
-                    .map(|id| {
-                        let server = self
-                            .0
-                            .db
-                            .get_mcp_server(id)?
-                            .ok_or_else(database_conflict)?;
-                        Ok((id.clone(), server.apps.is_enabled_for_target(&item.target)))
-                    })
-                    .collect()
+                let mut flags = Flags::new();
+                let mut digests = SpecDigests::new();
+                for id in item.after.keys() {
+                    let server = self
+                        .0
+                        .db
+                        .get_mcp_server(id)?
+                        .ok_or_else(database_conflict)?;
+                    flags.insert(id.clone(), server.apps.is_enabled_for_target(&item.target));
+                    digests.insert(id.clone(), server_spec_digest(&server.server));
+                }
+                Ok((flags, digests))
             })
             .collect()
+    }
+
+    fn flags_drifted(assignments: &[Assignment], observed: &[(Flags, SpecDigests)]) -> bool {
+        assignments.len() != observed.len()
+            || assignments
+                .iter()
+                .zip(observed)
+                .any(|(item, (flags, _))| item.after != *flags)
+    }
+
+    fn spec_drifted(assignments: &[Assignment], observed: &[(Flags, SpecDigests)]) -> bool {
+        assignments.len() != observed.len()
+            || assignments
+                .iter()
+                .zip(observed)
+                .any(|(item, (_, digests))| {
+                    item.spec_digests
+                        .iter()
+                        .any(|(id, expected)| digests.get(id) != Some(expected))
+                })
+    }
+
+    fn spec_drift_error() -> AppError {
+        AppError::Message(
+            "MCP 服务器配置在快照后已修改，无法直接撤销此快照，请重新检查配置后再分配".into(),
+        )
     }
 }
 
 impl SnapshotDomain for McpAssignmentDomain<'_> {
     fn lock_for_undo(&self, domain: &Value) -> Result<Box<dyn std::any::Any>, AppError> {
-        let assignments = Self::decode(domain)?;
+        let decoded = Self::decode(domain)?;
         Ok(Box::new(lock_targets(
             self.0,
-            assignments.iter().map(|item| item.target),
+            decoded.assignments.iter().map(|item| item.target),
         )))
     }
 
+    fn verify_database_binding(
+        &self,
+        domain: &Value,
+        affected_paths: &[String],
+    ) -> Result<(), AppError> {
+        let decoded = Self::decode(domain)?;
+        if decoded.database_path.is_some() {
+            self.verify_database_path(decoded.database_path.as_deref())
+        } else {
+            crate::services::change_snapshot::verify_legacy_database_identity(
+                &self.0.db,
+                affected_paths,
+            )
+        }
+    }
+
     fn conflict_paths(&self, domain: &Value) -> Result<Vec<String>, AppError> {
-        let assignments = Self::decode(domain)?;
-        let drifted = match self.read(&assignments) {
-            Ok(current) => assignments.iter().map(|item| &item.after).ne(&current),
+        let decoded = Self::decode(domain)?;
+        self.verify_database_path(decoded.database_path.as_deref())?;
+        let drifted = match self.read(&decoded.assignments) {
+            Ok(current) => {
+                if Self::spec_drifted(&decoded.assignments, &current) {
+                    return Err(Self::spec_drift_error());
+                }
+                Self::flags_drifted(&decoded.assignments, &current)
+            }
             Err(AppError::Conflict(_)) => true,
             Err(error) => return Err(error),
         };
@@ -366,25 +508,32 @@ impl SnapshotDomain for McpAssignmentDomain<'_> {
     }
 
     fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError> {
-        let assignments = Self::decode(domain)?;
-        let current = self.read(&assignments)?;
-        if assignments.iter().map(|item| &item.after).ne(&current)
+        let decoded = Self::decode(domain)?;
+        self.verify_database_path(decoded.database_path.as_deref())?;
+        let observed = self.read(&decoded.assignments)?;
+        if Self::spec_drifted(&decoded.assignments, &observed) {
+            return Err(Self::spec_drift_error());
+        }
+        if Self::flags_drifted(&decoded.assignments, &observed)
             && !confirmed.contains(&config::display_user_path(&database_path()))
         {
             return Err(database_conflict());
         }
+        let current: Vec<Flags> = observed.into_iter().map(|(flags, _)| flags).collect();
         Ok(json!(current))
     }
 
     fn restore(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
-        let assignments = Self::decode(domain)?;
+        let decoded = Self::decode(domain)?;
+        self.verify_database_path(decoded.database_path.as_deref())?;
         let current: Vec<Flags> = serde_json::from_value(current.clone()).map_err(|_| invalid())?;
-        if current.len() != assignments.len() {
+        if current.len() != decoded.assignments.len() {
             return Err(invalid());
         }
         change_flags(
             self.0,
-            assignments
+            decoded
+                .assignments
                 .iter()
                 .zip(&current)
                 .map(|(item, flags)| (item.target, flags, &item.before)),
@@ -392,17 +541,24 @@ impl SnapshotDomain for McpAssignmentDomain<'_> {
     }
 
     fn compensate(&self, domain: &Value, current: &Value) -> Result<(), AppError> {
-        let assignments = Self::decode(domain)?;
+        let decoded = Self::decode(domain)?;
+        self.verify_database_path(decoded.database_path.as_deref())?;
         let current: Vec<Flags> = serde_json::from_value(current.clone()).map_err(|_| invalid())?;
-        if current.len() != assignments.len() {
+        if current.len() != decoded.assignments.len() {
             return Err(invalid());
         }
-        if self.read(&assignments)? == current {
+        let observed_flags: Vec<Flags> = self
+            .read(&decoded.assignments)?
+            .into_iter()
+            .map(|(flags, _)| flags)
+            .collect();
+        if observed_flags == current {
             return Ok(());
         }
         change_flags(
             self.0,
-            assignments
+            decoded
+                .assignments
                 .iter()
                 .zip(&current)
                 .map(|(item, flags)| (item.target, &item.before, flags)),

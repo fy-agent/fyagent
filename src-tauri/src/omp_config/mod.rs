@@ -654,14 +654,15 @@ pub fn apply_omp_save(request: &OmpApplyConfirmation) -> Result<OmpSaveResult, A
             Some(content_hash(bytes)),
         ));
     }
-    let draft = SnapshotDraft::capture(
+    let mut draft = SnapshotDraft::capture(
         "model_save",
         "保存 omp 模型配置",
         vec!["omp".into()],
         expected.iter().map(|(path, _)| path.clone()).collect(),
     )?;
     verify_prepared_preimage(&prepared)?;
-    apply_prepared_save(&prepared)?;
+    draft.stage_recovery(&serde_json::Value::Null)?;
+    apply_prepared_save(&prepared, &mut draft)?;
     let snapshot = draft.commit_expected(serde_json::Value::Null, &expected)?;
     result_success(prepared, snapshot.map(|entry| entry.snapshot_id))
 }
@@ -774,7 +775,10 @@ fn prepare_omp_save(plan: &OmpSavePlan) -> Result<PreparedOmpSave, AppError> {
     })
 }
 
-fn apply_prepared_save(prepared: &PreparedOmpSave) -> Result<(), AppError> {
+fn apply_prepared_save(
+    prepared: &PreparedOmpSave,
+    draft: &mut SnapshotDraft,
+) -> Result<(), AppError> {
     if prepared.models_changed {
         ensure_omp_parent_dir(&prepared.paths.models_path)?;
     }
@@ -790,11 +794,36 @@ fn apply_prepared_save(prepared: &PreparedOmpSave) -> Result<(), AppError> {
     }
 
     if prepared.models_changed {
-        write_private_maybe_fault(
+        if let Err(write_error) = write_private_maybe_fault(
             &prepared.paths.models_path,
             &prepared.patched_models,
             OmpWriteTarget::Models,
-        )?;
+        ) {
+            if ensure_content_hash(
+                &prepared.models_before.path,
+                &prepared.models_before.content_hash,
+            )
+            .is_err()
+            {
+                draft.preserve_staged();
+            }
+            return Err(write_error);
+        }
+        let expected_models_hash = content_hash(&prepared.patched_models);
+        if let Err(error) =
+            draft.checkpoint_file(&prepared.paths.models_path, Some(&expected_models_hash))
+        {
+            if draft
+                .rollback_expected_in_place(&[(
+                    prepared.paths.models_path.clone(),
+                    Some(expected_models_hash),
+                )])
+                .is_err()
+            {
+                draft.preserve_staged();
+            }
+            return Err(error);
+        }
     }
 
     if prepared.config_changed {
@@ -818,6 +847,14 @@ fn apply_prepared_save(prepared: &PreparedOmpSave) -> Result<(), AppError> {
             } else {
                 true
             };
+            let config_unchanged = ensure_content_hash(
+                &prepared.config_before.path,
+                &prepared.config_before.content_hash,
+            )
+            .is_ok();
+            if !restored || !config_unchanged {
+                draft.preserve_staged();
+            }
             if restored {
                 return Err(AppError::Config(format!(
                     "omp config.yml write failed; models.yml was restored. Please reread and preview again: {write_error}"

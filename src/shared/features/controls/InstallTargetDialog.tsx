@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 
 import {
   PRODUCT_DIRECTORY,
@@ -10,6 +10,7 @@ import { AssignmentPanel } from "../../ui/AssignmentPanel";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import type { DialogOriginRef } from "../../ui/dialogOrigin";
+import { InlineNotice } from "../../ui/primitives";
 
 import "./InstallTargetDialog.css";
 
@@ -164,39 +165,58 @@ export function InstallTargetDialog({
   ) => void;
 }) {
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const [userTouched, setUserTouched] = useState(false);
+  const [userTargets, setUserTargets] = useState<SkillTargetId[] | null>(null);
+  const userTouched = userTargets !== null;
   const detectedIds = useDetectedInstallTargets();
-  const compatibleSet =
-    compatibleApps && compatibleApps.length > 0
-      ? new Set(compatibleApps)
-      : null;
-  const initialDefaultTarget: SkillTargetId =
-    compatibleSet && !compatibleSet.has(defaultTarget)
-      ? compatibleApps![0]
-      : defaultTarget;
-  const [chosenTargets, setChosenTargets] = useState<SkillTargetId[]>([
-    initialDefaultTarget,
-  ]);
-  const [appliedDetected, setAppliedDetected] = useState(false);
+  const hasUnsupportedOnlyCompatibility =
+    compatibleApps !== undefined && compatibleApps.length === 0;
+  const compatibleSet = useMemo(
+    () =>
+      compatibleApps && compatibleApps.length > 0
+        ? new Set(compatibleApps)
+        : null,
+    [compatibleApps],
+  );
+  const initialDefaultTarget: SkillTargetId | null =
+    hasUnsupportedOnlyCompatibility
+      ? null
+      : compatibleSet && !compatibleSet.has(defaultTarget)
+        ? compatibleApps![0]
+        : defaultTarget;
 
-  const detectedCompatibleIds = SKILL_TARGETS.map((item) => item.id).filter(
-    (id) => detectedIds.has(id) && (!compatibleSet || compatibleSet.has(id)),
+  const detectedCompatibleIds = useMemo(
+    () =>
+      hasUnsupportedOnlyCompatibility
+        ? []
+        : SKILL_TARGETS.map((item) => item.id).filter(
+            (id) =>
+              detectedIds.has(id) && (!compatibleSet || compatibleSet.has(id)),
+          ),
+    [detectedIds, compatibleSet, hasUnsupportedOnlyCompatibility],
   );
 
-  if (!appliedDetected && !userTouched && detectedIds.size > 0) {
-    const autoTargets =
-      detectedCompatibleIds.length > 0
-        ? detectedCompatibleIds
-        : compatibleSet
-          ? [initialDefaultTarget]
-          : SKILL_TARGETS.map((item) => item.id).filter((id) =>
-              detectedIds.has(id),
-            );
-    if (autoTargets.length > 0) {
-      setAppliedDetected(true);
-      setChosenTargets(autoTargets);
+  const autoTargets = useMemo<SkillTargetId[]>(() => {
+    if (hasUnsupportedOnlyCompatibility) return [];
+    if (detectedIds.size > 0) {
+      if (detectedCompatibleIds.length > 0) return detectedCompatibleIds;
+      if (compatibleSet) {
+        return initialDefaultTarget ? [initialDefaultTarget] : [];
+      }
+      const detectedSkillTargets = SKILL_TARGETS.map((item) => item.id).filter(
+        (id) => detectedIds.has(id),
+      );
+      if (detectedSkillTargets.length > 0) return detectedSkillTargets;
     }
-  }
+    return initialDefaultTarget ? [initialDefaultTarget] : [];
+  }, [
+    compatibleSet,
+    detectedCompatibleIds,
+    detectedIds,
+    hasUnsupportedOnlyCompatibility,
+    initialDefaultTarget,
+  ]);
+
+  const chosenTargets = userTargets ?? autoTargets;
 
   return (
     <Dialog
@@ -223,7 +243,11 @@ export function InstallTargetDialog({
         </>
       }
     >
-      {detectedIds.size > 0 && (
+      {hasUnsupportedOnlyCompatibility ? (
+        <InlineNotice tone="warning">
+          此 Skill 声明仅适用于当前列表之外的软件，请手动勾选安装目标
+        </InlineNotice>
+      ) : !userTouched && detectedIds.size > 0 ? (
         <p className="fy-install-target-meta">
           {compatibleSet
             ? detectedCompatibleIds.length > 0
@@ -231,15 +255,14 @@ export function InstallTargetDialog({
               : "本机暂未检测到该 Skill 声明的适用软件，已预选推荐目标，可按需调整。"
             : `已默认勾选本机已安装的 ${detectedIds.size} 个兼容软件，可按需调整。`}
         </p>
-      )}
+      ) : null}
       <AssignmentPanel
         mode="checkbox"
         ariaLabel="安装目标"
         disabled={busy}
         detectedIds={detectedIds}
         onChange={(next) => {
-          setUserTouched(true);
-          setChosenTargets(next);
+          setUserTargets(next);
         }}
         targets={SKILL_TARGETS}
         values={chosenTargets}

@@ -123,6 +123,9 @@ describe("Discovery install confirmation", () => {
       ).toBeChecked();
     });
     expect(
+      dialog.getByText("已默认勾选本机已安装的 2 个兼容软件，可按需调整。"),
+    ).toBeVisible();
+    expect(
       dialog.queryByRole("button", { name: "下一步" }),
     ).not.toBeInTheDocument();
 
@@ -143,6 +146,26 @@ describe("Discovery install confirmation", () => {
       }),
       expect.anything(),
     );
+  });
+
+  it("hides the auto-detected target hint once the user modifies target checkboxes", async () => {
+    const user = userEvent.setup();
+    renderDiscovery([], ["codex", "claude-code"]);
+    await user.click(cardAction("Time", "安装"));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "安装 Time" }),
+    );
+
+    expect(
+      await dialog.findByText(
+        "已默认勾选本机已安装的 2 个兼容软件，可按需调整。",
+      ),
+    ).toBeVisible();
+
+    await user.click(dialog.getByRole("checkbox", { name: "Claude Code" }));
+    expect(
+      dialog.queryByText(/已默认勾选本机已安装的/),
+    ).not.toBeInTheDocument();
   });
 
   it("freezes chosenTargets after clicking next so late readiness responses cannot append clients on confirmation step (P1-2)", async () => {

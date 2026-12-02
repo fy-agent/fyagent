@@ -35,10 +35,8 @@ import { ModelConnectivityTest } from "./ModelConnectivityTest";
 import {
   ModelsPanelHeader,
   ModelsExistingSection,
-  ModelsWriteConfirmDialog,
   NoApiKeyOption,
   useModelsDraftCommit,
-  useModelsWriteConfirm,
 } from "./modelsShared";
 import { isHttpUrl, parseManualModelIds } from "./quickSetup";
 import { XaiSubscriptionSection } from "./XaiSubscriptionSection";
@@ -103,20 +101,8 @@ export function OpenCodeModelsPanel({
     "fetch" | "save" | "delete" | "reachability" | "subscription" | null
   >(null);
   const { notices, show, clear, dismiss } = useFieldNotices<NoticeField>();
-  const [pendingOverwrite, setPendingOverwrite] = useState<{
-    request: OpenCodeSaveModelsRequest;
-    token: string;
-    existingIds: string[];
-    revision: number;
-  } | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const deleteOriginRef = useRef<HTMLElement | null>(null);
-  const writeConfirm = useModelsWriteConfirm<{
-    request: OpenCodeSaveModelsRequest;
-    revision: number;
-    draftIds: string[];
-    targets: readonly ModelWriteTarget[];
-  }>();
   const writeLock = useRef(false);
   const mountedRef = useRef(true);
   const baseUrlInputRef = useRef<HTMLInputElement>(null);
@@ -212,9 +198,7 @@ export function OpenCodeModelsPanel({
     setOwnedByById({});
     setExistingSearch("");
     setDraftSearch("");
-    setPendingOverwrite(null);
     setPendingDeleteId(null);
-    writeConfirm.takePending();
     clear();
     draftCommit.markDirty();
     draftCommit.commitRevision(draftCommit.captureRevision());
@@ -386,23 +370,31 @@ export function OpenCodeModelsPanel({
     writeLock.current = true;
     setBusy("save");
     clear();
-    let shouldRefresh = true;
     let saved = false;
     let rereadNotice: { confirmed: Notice; unconfirmed: Notice } | null = null;
     try {
-      const result = await ports.opencodeModels.saveModels(request);
+      let result = await ports.opencodeModels.saveModels(request);
+      if (
+        result.state === "overwrite_confirmation_required" &&
+        result.token &&
+        !request.overwriteToken
+      ) {
+        result = await ports.opencodeModels.saveModels({
+          ...request,
+          overwriteToken: result.token,
+        });
+      }
+      if (result.state === "saved" && isChangeSnapshotId(result.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: result.snapshotId,
+          summary: "保存 OpenCode 模型配置",
+          apps: ["opencode"],
+        });
+      }
       if (!mountedRef.current) return;
       switch (result.state) {
         case "saved":
-          setPendingOverwrite(null);
           saved = true;
-          if (isChangeSnapshotId(result.snapshotId)) {
-            notifyUndoableChange({
-              snapshotId: result.snapshotId,
-              summary: "保存 OpenCode 模型配置",
-              apps: ["opencode"],
-            });
-          }
           rereadNotice = {
             confirmed: {
               tone: "info",
@@ -417,7 +409,6 @@ export function OpenCodeModelsPanel({
           };
           break;
         case "concurrent_modification":
-          setPendingOverwrite(null);
           rereadNotice = {
             confirmed: {
               tone: "warning",
@@ -432,39 +423,26 @@ export function OpenCodeModelsPanel({
           };
           break;
         case "overwrite_confirmation_required":
-          if (request.overwriteToken) {
-            setPendingOverwrite(null);
-            rereadNotice = {
-              confirmed: {
-                tone: "error",
-                title: "覆盖确认已失效",
-                description: "已刷新当前设置，请重新提交。",
-              },
-              unconfirmed: {
-                tone: "error",
-                title: "覆盖确认已失效",
-                description: "暂时无法刷新当前设置，请刷新后重新提交。",
-              },
-            };
-          } else {
-            shouldRefresh = false;
-            setPendingOverwrite({
-              request,
-              token: result.token,
-              existingIds: [...result.existingIds],
-              revision: submittedRevision,
-            });
-          }
+          rereadNotice = {
+            confirmed: {
+              tone: "error",
+              title: "覆盖确认已失效",
+              description: "已刷新当前设置，请重新提交。",
+            },
+            unconfirmed: {
+              tone: "error",
+              title: "覆盖确认已失效",
+              description: "暂时无法刷新当前设置，请刷新后重新提交。",
+            },
+          };
           break;
       }
     } catch (error) {
       if (mountedRef.current) {
-        setPendingOverwrite(null);
         const code = nativeErrorCode(error);
         if (
-          request.overwriteToken &&
-          (code === "OPENCODE_OVERWRITE_TOKEN_EXPIRED" ||
-            code === "OPENCODE_OVERWRITE_TOKEN_INVALID")
+          code === "OPENCODE_OVERWRITE_TOKEN_EXPIRED" ||
+          code === "OPENCODE_OVERWRITE_TOKEN_INVALID"
         ) {
           rereadNotice = {
             confirmed: {
@@ -488,9 +466,7 @@ export function OpenCodeModelsPanel({
       }
     } finally {
       if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
-      const rereadConfirmed = shouldRefresh
-        ? await refreshAuthoritativeState()
-        : false;
+      const rereadConfirmed = await refreshAuthoritativeState();
       if (mountedRef.current && saved) {
         if (rereadConfirmed) {
           draftCommit.commitRevision(submittedRevision);
@@ -516,13 +492,7 @@ export function OpenCodeModelsPanel({
   };
 
   const startSave = () => {
-    if (
-      readOnlyProvider ||
-      writeLock.current ||
-      apiWritesBlocked ||
-      writeConfirm.open
-    )
-      return;
+    if (readOnlyProvider || writeLock.current || apiWritesBlocked) return;
     const draftIds = collectDraftIds();
     if (draftIds.length === 0) {
       show("draft", { tone: "error", title: "请至少添加一个模型 ID" });
@@ -536,46 +506,11 @@ export function OpenCodeModelsPanel({
       show("save", { tone: "error", title: "请填写新供应商名称" });
       return;
     }
-    writeConfirm.requestConfirm({
-      request: buildSaveRequest(draftIds),
-      revision: draftCommit.captureRevision(),
-      draftIds,
-      targets: [
-        {
-          path: snapshot.path,
-          backupPath: snapshot.backupPath,
-          exists: snapshot.exists,
-        },
-      ],
-    });
-  };
-
-  const confirmWrite = () => {
-    if (readOnlyProvider || writeLock.current || apiWritesBlocked) return;
-    const pending = writeConfirm.takePending();
-    if (!pending) return;
-    setDraftModelIds(pending.draftIds);
+    const revision = draftCommit.captureRevision();
+    const request = buildSaveRequest(draftIds);
+    setDraftModelIds(draftIds);
     setManualDraft("");
-    void saveRequest(pending.request, pending.revision);
-  };
-
-  const confirmOverwrite = () => {
-    if (
-      readOnlyProvider ||
-      !pendingOverwrite ||
-      writeLock.current ||
-      apiWritesBlocked
-    )
-      return;
-    const frozen = pendingOverwrite;
-    setPendingOverwrite(null);
-    void saveRequest(
-      {
-        ...frozen.request,
-        overwriteToken: frozen.token,
-      },
-      frozen.revision,
-    );
+    void saveRequest(request, revision);
   };
 
   const deleteExistingModel = async (modelId: string) => {
@@ -661,7 +596,6 @@ export function OpenCodeModelsPanel({
             apiWritesBlocked
           }
           onClick={startSave}
-          dialogOriginRef={writeConfirm.originRef}
         >
           {busy === "save" ? "保存中…" : "保存并应用"}
         </Button>
@@ -692,27 +626,6 @@ export function OpenCodeModelsPanel({
         />
       )}
 
-      <XaiSubscriptionSection
-        key={subscriptionEpoch}
-        active={active}
-        app="opencode"
-        expectedRevision={snapshotQuery.data?.revision ?? null}
-        disabled={
-          busy !== null ||
-          loading ||
-          readFailed ||
-          writesBlocked ||
-          writeConfirm.open ||
-          pendingOverwrite !== null ||
-          pendingDeleteId !== null ||
-          pendingProviderSelection !== null
-        }
-        writeTargets={writeTargets}
-        onBeginWrite={beginSubscriptionWrite}
-        onEndWrite={endSubscriptionWrite}
-        onUnconfirmed={onBlockWrites}
-      />
-
       {loading && <Spinner label="正在读取 OpenCode 模型设置" />}
       {readFailed && (
         <InlineNotice tone="error">
@@ -728,12 +641,7 @@ export function OpenCodeModelsPanel({
           className="fy-control-select"
           value={selectedTarget}
           disabled={
-            busy !== null ||
-            loading ||
-            readFailed ||
-            writeConfirm.open ||
-            pendingOverwrite !== null ||
-            pendingDeleteId !== null
+            busy !== null || loading || readFailed || pendingDeleteId !== null
           }
           onChange={(event) => {
             const target = event.target.value;
@@ -1088,36 +996,27 @@ export function OpenCodeModelsPanel({
         </>
       )}
 
-      <Dialog
-        open={Boolean(pendingOverwrite)}
-        originRef={writeConfirm.originRef}
-        onOpenChange={(open) => {
-          if (!open && busy === null) setPendingOverwrite(null);
-        }}
-        title="确认覆盖已有模型"
-        description={
-          pendingOverwrite
-            ? `以下模型已存在：${pendingOverwrite.existingIds.slice(0, 6).join(", ")}${pendingOverwrite.existingIds.length > 6 ? "…" : ""}`
-            : undefined
+      <XaiSubscriptionSection
+        key={subscriptionEpoch}
+        active={active}
+        app="opencode"
+        collapsible
+        defaultExpanded={false}
+        expectedRevision={snapshotQuery.data?.revision ?? null}
+        disabled={
+          busy !== null ||
+          loading ||
+          readFailed ||
+          writesBlocked ||
+          pendingDeleteId !== null ||
+          pendingProviderSelection !== null
         }
-        actions={
-          <>
-            <Button
-              disabled={busy !== null}
-              onClick={() => setPendingOverwrite(null)}
-            >
-              取消
-            </Button>
-            <Button
-              className="fy-control-button-danger"
-              disabled={busy !== null}
-              onClick={confirmOverwrite}
-            >
-              {busy === "save" ? "处理中…" : "确认覆盖"}
-            </Button>
-          </>
-        }
+        writeTargets={writeTargets}
+        onBeginWrite={beginSubscriptionWrite}
+        onEndWrite={endSubscriptionWrite}
+        onUnconfirmed={onBlockWrites}
       />
+
       <Dialog
         open={pendingDeleteId !== null}
         originRef={deleteOriginRef}
@@ -1175,15 +1074,6 @@ export function OpenCodeModelsPanel({
             </Button>
           </>
         }
-      />
-      <ModelsWriteConfirmDialog
-        originRef={writeConfirm.originRef}
-        open={writeConfirm.open}
-        targets={writeConfirm.pending?.targets ?? []}
-        onConfirm={confirmWrite}
-        onCancel={() => {
-          writeConfirm.takePending();
-        }}
       />
     </CatalogDetail>
   );

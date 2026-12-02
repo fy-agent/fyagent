@@ -67,11 +67,7 @@ test("OpenCode refreshes a saved connection and saves only the selected new mode
   await expectNoHorizontalOverflow(page);
 
   await panel.getByRole("button", { name: "保存并应用", exact: true }).click();
-  const confirmation = page.getByRole("dialog", { name: "保存前确认" });
-  await expect(confirmation).toBeVisible();
-  await confirmation
-    .getByRole("button", { name: "确认保存", exact: true })
-    .click();
+  await expect(page.getByRole("dialog", { name: "保存前确认" })).toHaveCount(0);
   await expect(
     panel.getByText("OpenCode 模型配置已保存", { exact: true }),
   ).toBeVisible();

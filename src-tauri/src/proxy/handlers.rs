@@ -1774,16 +1774,16 @@ async fn handle_codex_chat_to_responses_transform(
 
     if is_stream || response.is_sse() {
         let stream = response.bytes_stream();
-        let raw_usage = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let raw_usage = std::sync::Arc::new(std::sync::Mutex::new(TokenUsage::default()));
         let observed = raw_usage.clone();
         let logging = usage_logging_enabled(state);
         let sse_stream =
             create_responses_sse_stream_with_usage_observer(stream, tool_context, move |chunk| {
                 if logging {
-                    *observed
+                    observed
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        TokenUsage::from_codex_response_auto(chunk);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .merge_codex_reported_from_body(chunk);
                 }
             });
         let sse_stream = record_responses_sse_stream(sse_stream, state.codex_chat_history.clone());
@@ -1807,12 +1807,10 @@ async fn handle_codex_chat_to_responses_transform(
                 move |events, first_token_ms| {
                     let mut usage =
                         TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
-                    usage.copy_reported_fields(
-                        raw_usage
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .as_ref(),
-                    );
+                    let observed_usage = raw_usage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    usage.copy_reported_fields(Some(&observed_usage));
                     // 上游遵守 OpenAI 语义省略 usage 时，Chat→Responses 转换器会合成一个
                     // 全 0 的 response.completed，from_codex_response 对 input/output 字段
                     // 存在（哪怕=0）即返回 Some。缺 nonzero 闸门会让全 0 usage 也被写入：
@@ -1919,7 +1917,8 @@ async fn handle_codex_chat_to_responses_transform(
             ));
         }
     };
-    let original_usage = TokenUsage::from_codex_response_auto(&chat_response);
+    let mut original_usage = TokenUsage::default();
+    original_usage.merge_codex_reported_from_body(&chat_response);
     let responses_response = transform_codex_chat::chat_completion_to_response_with_context(
         chat_response,
         &tool_context,
@@ -1942,7 +1941,7 @@ async fn handle_codex_chat_to_responses_transform(
     if let Some(mut usage) = TokenUsage::from_codex_response_auto(&responses_response)
         .filter(TokenUsage::has_billable_tokens)
     {
-        usage.copy_reported_fields(original_usage.as_ref());
+        usage.copy_reported_fields(Some(&original_usage));
         let model = responses_response
             .get("model")
             .and_then(|m| m.as_str())
@@ -2907,6 +2906,38 @@ fn sse_block_parts(block: &str) -> Option<(String, String)> {
     (!data_lines.is_empty()).then(|| (event_name, data_lines.join("\n")))
 }
 
+fn merge_usage_json(target: &mut Value, incoming: &Value) {
+    let Some(incoming_map) = incoming.as_object() else {
+        if target.is_null() {
+            *target = incoming.clone();
+        }
+        return;
+    };
+    if incoming_map.is_empty() {
+        if target.is_null() {
+            *target = incoming.clone();
+        }
+        return;
+    }
+    if !target.is_object() {
+        *target = Value::Object(serde_json::Map::new());
+    }
+    if let Some(target_map) = target.as_object_mut() {
+        for (key, value) in incoming_map {
+            if value.is_null() {
+                continue;
+            }
+            if value.is_object() {
+                if let Some(existing) = target_map.get_mut(key) {
+                    merge_usage_json(existing, value);
+                    continue;
+                }
+            }
+            target_map.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 /// 把 Chat Completions 流式 SSE 聚合为单个 chat.completion JSON（#2234 兜底）。
 ///
 /// 专供非流式分支使用：上游对 stream:false 返回了 SSE 体但 Content-Type 没标
@@ -2996,9 +3027,9 @@ fn chat_sse_to_response_value(body: &str) -> Result<Value, ProxyError> {
                     }
                 }
             }
-            // OpenAI 语义：usage 只在最终 chunk 非 null
+            // OpenAI 语义：usage 可能拆在多个 chunk，尾块也可能带空 usage: {}
             if let Some(u) = chunk.get("usage").filter(|u| !u.is_null()) {
-                usage = u.clone();
+                merge_usage_json(&mut usage, u);
             }
 
             // 代理上下文只存在单选择（n=1），仅聚合 index==0 的 choice
@@ -3664,6 +3695,23 @@ data: [DONE]\n\n";
         assert_eq!(response["choices"][0]["message"]["content"], "Hello");
         assert_eq!(response["choices"][0]["finish_reason"], "stop");
         assert_eq!(response["usage"]["prompt_tokens"], 10);
+    }
+
+    #[test]
+    fn chat_sse_to_response_value_merges_partial_usage_and_ignores_trailing_empty_usage() {
+        let sse = "data: {\"id\":\"chatcmpl-2\",\"model\":\"gpt-5.4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Ok\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n\
+data: {\"id\":\"chatcmpl-2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":25}}\n\n\
+data: {\"id\":\"chatcmpl-2\",\"choices\":[],\"usage\":{}}\n\n\
+data: [DONE]\n\n";
+
+        let response = chat_sse_to_response_value(sse).unwrap();
+
+        assert_eq!(response["usage"]["prompt_tokens"], 100);
+        assert_eq!(response["usage"]["completion_tokens"], 25);
+        assert_eq!(
+            response["usage"]["prompt_tokens_details"]["cached_tokens"],
+            40
+        );
     }
 
     #[test]

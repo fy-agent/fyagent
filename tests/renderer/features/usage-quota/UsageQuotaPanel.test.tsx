@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { detectCodingPlanProvider } from "@/domain/configuration/presets/codingPlanProviders";
 import { FeatureProvider } from "@/shared/features/provider";
 import type {
   QuotaChannel,
@@ -12,7 +13,10 @@ import type {
   UsageDayBreakdown,
   UsageMetrics,
 } from "@/shared/features/usage-quota";
-import { formatQuotaItemName } from "@/shared/features/usage-quota-ui/formatters";
+import {
+  formatQuotaItemName,
+  formatUsageSourceLabel,
+} from "@/shared/features/usage-quota-ui/formatters";
 import { SessionUsageStrip } from "@/shared/features/usage-quota-ui/SessionUsageStrip";
 import { UsageQuotaDialog } from "@/shared/features/usage-quota-ui/UsageQuotaDialog";
 import { UsageQuotaPanel } from "@/shared/features/usage-quota-ui/UsageQuotaPanel";
@@ -823,5 +827,152 @@ describe("UsageQuotaPanel & SessionUsageStrip", () => {
     ).toBeVisible();
     await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("debounces model filter input, scopes discovered models by appType, and distinguishes session_log vs proxy sources", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    const dashboardMock = vi.fn(
+      async ({
+        appType,
+        model,
+      }: {
+        days: 1 | 7 | 30;
+        appType?: string | null;
+        model?: string | null;
+      }): Promise<UsageDashboard> => ({
+        summary: makeMetrics({
+          totalTokens: num(model ? 42_000 : 125_000),
+        }),
+        trends: [{ date: "2026-12-01", metrics: makeMetrics() }],
+        sources:
+          appType === "codex"
+            ? [
+                {
+                  sourceId: "codex:codex_session",
+                  appType: "codex",
+                  availability: "available",
+                  reason: null,
+                  lastSyncCompletedAt: Date.now() - 60_000,
+                  lastRecordedAt: Date.now() - 120_000,
+                },
+              ]
+            : [
+                {
+                  sourceId: "claude:session_log",
+                  appType: "claude",
+                  availability: "available",
+                  reason: null,
+                  lastSyncCompletedAt: Date.now() - 60_000,
+                  lastRecordedAt: Date.now() - 120_000,
+                },
+                {
+                  sourceId: "claude:proxy",
+                  appType: "claude",
+                  availability: "available",
+                  reason: null,
+                  lastSyncCompletedAt: null,
+                  lastRecordedAt: Date.now() - 30_000,
+                },
+              ],
+      }),
+    );
+
+    const breakdownMock = vi.fn(
+      async ({
+        date,
+        appType,
+      }: {
+        date: string;
+        appType?: string | null;
+        model?: string | null;
+      }): Promise<UsageDayBreakdown> => ({
+        date,
+        summary: makeMetrics(),
+        byApp: [],
+        byModel:
+          appType === "codex"
+            ? [
+                {
+                  model: "gpt-5.4",
+                  metrics: makeMetrics({ totalTokens: num(50_000) }),
+                },
+              ]
+            : [
+                {
+                  model: "claude-sonnet-4-6",
+                  metrics: makeMetrics({ totalTokens: num(80_000) }),
+                },
+              ],
+        topSessions: [],
+        sessionCoverageReason: null,
+        sources: [],
+      }),
+    );
+
+    ports.usageQuota.dashboard = dashboardMock;
+    ports.usageQuota.dayBreakdown = breakdownMock;
+    ports.usageQuota.listQuotaChannels = vi.fn(async () => []);
+
+    const { container } = renderWithPorts(ports, <UsageQuotaPanel />);
+
+    // Initial load discovers Claude model in datalist
+    await waitFor(() => {
+      const options = Array.from(container.querySelectorAll("datalist option")).map(
+        (el) => el.getAttribute("value"),
+      );
+      expect(options).toEqual(["claude-sonnet-4-6"]);
+    });
+
+    // Open sources drawer -> distinguishes 本地日志 vs 本地代理
+    await user.click(screen.getByRole("button", { name: "来源明细" }));
+    const drawer = screen.getByTestId("uq-sources-detail");
+    expect(within(drawer).getByText("Claude Code · 本地日志")).toBeVisible();
+    expect(within(drawer).getByText("Claude Code · 本地代理")).toBeVisible();
+    expect(within(drawer).getByText(/实时记录/)).toBeVisible();
+    expect(formatUsageSourceLabel("claude", "claude:daily_rollup")).toBe(
+      "Claude Code · 历史归档",
+    );
+
+    // Rapid model typing fires only ONE debounced dashboard call instead of per-keystroke calls
+    const callsBeforeType = dashboardMock.mock.calls.length;
+    const modelInput = screen.getByLabelText("模型筛选");
+    await user.type(modelInput, "sonnet");
+    await waitFor(() => {
+      expect(dashboardMock).toHaveBeenLastCalledWith({
+        days: 7,
+        appType: null,
+        model: "sonnet",
+      });
+    });
+    expect(dashboardMock.mock.calls.length).toBe(callsBeforeType + 1);
+    const filteredTokensCard = await screen.findByTestId("uq-kpi-tokens");
+    expect(within(filteredTokensCard).getByText("42.0K")).toBeVisible();
+
+    // Clear button resets filter immediately (serving cached unfiltered summary)
+    await user.click(screen.getByRole("button", { name: "清除模型筛选" }));
+    expect(modelInput).toHaveValue("");
+    const unfilteredTokensCard = await screen.findByTestId("uq-kpi-tokens");
+    expect(
+      await within(unfilteredTokensCard).findByText("125.0K"),
+    ).toBeVisible();
+
+    // Switching appType scopes datalist models so Claude models do not leak into Codex
+    await user.selectOptions(screen.getByLabelText("软件筛选"), "codex");
+    await waitFor(() => {
+      const options = Array.from(container.querySelectorAll("datalist option")).map(
+        (el) => el.getAttribute("value"),
+      );
+      expect(options).toEqual(["gpt-5.4"]);
+    });
+
+    // Kimi global domain matches Coding Plan detector alongside .com
+    expect(detectCodingPlanProvider("https://api.kimi.com/coding/v1")).toBe(
+      "kimi",
+    );
+    expect(detectCodingPlanProvider("https://api.kimi.ai/coding/v1")).toBe(
+      "kimi",
+    );
   });
 });

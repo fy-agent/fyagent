@@ -146,6 +146,19 @@ impl TokenUsage {
         self.cache_creation_reported = original.is_some_and(|u| u.cache_creation_reported);
     }
 
+    /// Merge per-field reported presence from a Codex/OpenAI usage object
+    /// without clearing flags previously observed on earlier chunks.
+    pub(crate) fn merge_codex_reported_from_body(&mut self, body: &Value) {
+        let Some(usage) = body.get("usage").filter(|u| u.is_object()) else {
+            return;
+        };
+        let has = |key: &str| usage.get(key).and_then(Value::as_u64).is_some();
+        self.input_reported |= has("prompt_tokens") || has("input_tokens");
+        self.output_reported |= has("completion_tokens") || has("output_tokens");
+        self.cache_read_reported |= openai_cache_read_tokens(usage).is_some();
+        self.cache_creation_reported |= openai_cache_write_tokens(usage).is_some();
+    }
+
     /// 生成稳定 request_id。Claude 不加作用域，以便继续与 session JSONL 的
     /// `session:{message_id}` 主键收敛；其他协议加入 app/provider 作用域，避免
     /// 不同上游复用 envelope id 时互相覆盖。
@@ -537,40 +550,30 @@ impl TokenUsage {
     pub fn from_gemini_stream_chunks(chunks: &[Value]) -> Option<Self> {
         let mut total_input = 0u32;
         let mut total_tokens = 0u32;
-        let mut total_cache_read = None;
+        let mut total_cache_read: Option<u32> = None;
         let mut input_reported = false;
-        let mut output_reported = false;
+        let mut total_reported = false;
         let mut model: Option<String> = None;
         let mut message_id: Option<String> = None;
 
         for chunk in chunks {
             if let Some(usage) = chunk.get("usageMetadata") {
-                // 输入 tokens (通常在所有 chunk 中保持不变)
-                input_reported = usage
-                    .get("promptTokenCount")
-                    .and_then(Value::as_u64)
-                    .is_some();
-                output_reported = input_reported
-                    && usage
-                        .get("totalTokenCount")
-                        .and_then(Value::as_u64)
-                        .is_some();
-                total_input = usage
-                    .get("promptTokenCount")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
+                // 输入 tokens (通常在所有 chunk 中保持不变；后续 chunk 省略时保留已观测值)
+                if let Some(prompt) = usage.get("promptTokenCount").and_then(Value::as_u64) {
+                    input_reported = true;
+                    total_input = prompt as u32;
+                }
 
                 // 总 tokens (包含输入 + 输出 + 思考)
-                total_tokens = usage
-                    .get("totalTokenCount")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
+                if let Some(total) = usage.get("totalTokenCount").and_then(Value::as_u64) {
+                    total_reported = true;
+                    total_tokens = total as u32;
+                }
 
-                // 缓存读取 tokens
-                total_cache_read = usage
-                    .get("cachedContentTokenCount")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32);
+                // 缓存读取 tokens（后续 chunk 省略该字段时保留已观测值）
+                if let Some(cached) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
+                    total_cache_read = Some(cached as u32);
+                }
             }
 
             // 提取实际使用的模型名称（modelVersion 字段）
@@ -584,6 +587,7 @@ impl TokenUsage {
             }
         }
 
+        let output_reported = input_reported && total_reported;
         // 输出 tokens = 总 tokens - 输入 tokens
         let total_output = total_tokens.saturating_sub(total_input);
 
@@ -1393,5 +1397,54 @@ mod tests {
         assert_eq!(usage.cache_read_tokens, 0);
         assert_eq!(usage.cache_creation_tokens, 0);
         assert_eq!(usage.model, None);
+    }
+
+    #[test]
+    fn test_gemini_stream_chunks_preserve_cached_tokens_when_later_chunk_omits_it() {
+        let chunks = vec![
+            json!({
+                "responseId": "gem-1",
+                "modelVersion": "gemini-2.5-pro",
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "cachedContentTokenCount": 600,
+                    "totalTokenCount": 1050
+                }
+            }),
+            json!({
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "totalTokenCount": 1200
+                }
+            }),
+        ];
+        let usage = TokenUsage::from_gemini_stream_chunks(&chunks).unwrap();
+        assert_eq!(usage.input_tokens, 1000);
+        assert_eq!(usage.output_tokens, 200);
+        assert_eq!(usage.cache_read_tokens, 600);
+        assert!(usage.input_reported);
+        assert!(usage.output_reported);
+        assert!(usage.cache_read_reported);
+    }
+
+    #[test]
+    fn test_merge_codex_reported_from_body_accumulates_partial_and_ignores_empty_usage() {
+        let mut observed = TokenUsage::default();
+        observed.merge_codex_reported_from_body(&json!({
+            "usage": {
+                "prompt_tokens": 500,
+                "prompt_tokens_details": { "cached_tokens": 200 }
+            }
+        }));
+        observed.merge_codex_reported_from_body(&json!({
+            "usage": { "completion_tokens": 40 }
+        }));
+        observed.merge_codex_reported_from_body(&json!({
+            "usage": {}
+        }));
+        assert!(observed.input_reported);
+        assert!(observed.output_reported);
+        assert!(observed.cache_read_reported);
+        assert!(!observed.cache_creation_reported);
     }
 }

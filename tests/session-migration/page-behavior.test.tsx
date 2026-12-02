@@ -797,4 +797,39 @@ describe("session migration page batch export behavior", () => {
     expect(attemptSummary).not.toBeNull();
     expect(attemptSummary).not.toHaveTextContent("存在异常");
   });
+
+  it("renders a lightweight compatibility tag on detail pane only for unverified Codex CLI versions without raising diagnostic anomalies", async () => {
+    const user = userEvent.setup();
+    const verifiedA = migrationPreview("codex", "session-a", 1);
+    verifiedA.origin.cliVersion = "0.166.0";
+    verifiedA.extraction.ruleVerifiedVersions = ["=0.154.0", "=0.166.0"];
+
+    const tolerantB = migrationPreview("codex", "session-b", 2);
+    tolerantB.origin.cliVersion = "0.180.0";
+    tolerantB.extraction.ruleVerifiedVersions = ["=0.154.0", "=0.166.0"];
+
+    const ports = pagePorts({
+      preview: async (_providerId, sourcePath) =>
+        sourcePath === sourceA ? verifiedA : tolerantB,
+    });
+    renderPage(ports);
+
+    await screen.findByText("来源 A", { exact: true });
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    await waitFor(() =>
+      expect(ports.sessions.previewSessionMigration).toHaveBeenCalledWith(
+        "codex",
+        sourceA,
+      ),
+    );
+    expect(screen.queryByText(/兼容模式提取|已按兼容规则提取/u)).toBeNull();
+
+    await user.click(screen.getByText("来源 B", { exact: true }));
+    expect(
+      await screen.findByText("兼容模式提取（CLI v0.180.0）", { exact: true }),
+    ).toBeVisible();
+    const summary = screen.getByText("高级诊断").closest("summary");
+    expect(summary).not.toBeNull();
+    expect(summary).not.toHaveTextContent("存在异常");
+  });
 });

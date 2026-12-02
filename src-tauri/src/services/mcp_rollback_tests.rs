@@ -364,6 +364,7 @@ fn interrupted_bulk_assignment_is_recoverable_before_the_next_save() {
         vec![path.clone()],
     )
     .unwrap();
+    draft.add_affected_paths(&[crate::config::get_app_config_dir().join("fyagent.db")]);
     let original_flags = serde_json::json!({"interrupted":false});
     draft
         .stage_recovery(&serde_json::json!({"kind":"mcpAssignment","assignment":{
@@ -684,4 +685,145 @@ fn mixed_mcp_batch_reads_identity_only_after_obtaining_every_target_lock() {
         serde_json::to_value(&item).unwrap()
     );
     assert_eq!(snapshot_ids(), snapshots_before);
+}
+
+#[test]
+#[serial_test::serial]
+fn bulk_assignment_undo_detects_server_spec_edit_while_disabled() {
+    use super::bulk_assignment::{apply_operations, McpAssignmentDomain};
+    use crate::services::change_snapshot::undo;
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&codex, HANDWRITTEN);
+    let mut item = server("echo", &[Codex]);
+    item.server = json!({
+        "command": "echo",
+        "args": ["v1"],
+        "env": {"B": "2", "A": "1", "API_KEY": "super-secret-mcp-token"}
+    });
+    state.db.save_mcp_server(&item).unwrap();
+    McpService::sync_server_to_target(&item, &Codex).unwrap();
+    let live_before_disable = fs::read_to_string(&codex).unwrap();
+
+    // Disable on Codex -> snapshot captures the live file preimage and spec digest.
+    let snapshot_id = apply_operations(&state, &[operation(Codex, false, None)])
+        .unwrap()
+        .unwrap();
+    let live_after_disable = fs::read_to_string(&codex).unwrap();
+    assert!(!live_after_disable.contains("super-secret-mcp-token"));
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+
+    // Edit the server command in DB while Codex stays disabled (live file untouched).
+    let mut edited = state.db.get_mcp_server("managed").unwrap().unwrap();
+    edited.server = json!({
+        "command": "node",
+        "args": ["v2.js"],
+        "env": {"A": "1", "B": "2", "API_KEY": "super-secret-mcp-token"}
+    });
+    state.db.save_mcp_server(&edited).unwrap();
+
+    let domain = McpAssignmentDomain(&state);
+    let db_display =
+        crate::config::display_user_path(&crate::config::get_app_config_dir().join("fyagent.db"));
+    // Both normal undo and force undo must refuse when the server spec changed after the snapshot.
+    assert!(matches!(
+        undo(&snapshot_id, false, None, &domain),
+        Err(crate::error::AppError::Message(_))
+    ));
+    assert!(matches!(
+        undo(&snapshot_id, true, Some(&[db_display]), &domain),
+        Err(crate::error::AppError::Message(_))
+    ));
+    assert_eq!(fs::read_to_string(&codex).unwrap(), live_after_disable);
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+
+    // Equivalent spec with different JSON key order matches the deterministic digest.
+    let mut reordered = state.db.get_mcp_server("managed").unwrap().unwrap();
+    reordered.server = json!({
+        "env": {"API_KEY": "super-secret-mcp-token", "A": "1", "B": "2"},
+        "args": ["v1"],
+        "command": "echo"
+    });
+    state.db.save_mcp_server(&reordered).unwrap();
+    assert_eq!(
+        undo(&snapshot_id, false, None, &domain).unwrap().status,
+        "undone"
+    );
+    assert_eq!(fs::read_to_string(&codex).unwrap(), live_before_disable);
+    assert!(
+        state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn legacy_mcp_snapshot_without_database_path_requires_matching_affected_db_path() {
+    use super::bulk_assignment::McpAssignmentDomain;
+    use crate::services::change_snapshot::{undo, SnapshotDraft};
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    state.db.save_mcp_server(&server("echo", &[Codex])).unwrap();
+
+    // Legacy snapshot without database_path and without fyagent.db in affected_paths must be rejected.
+    let mut draft = SnapshotDraft::capture(
+        "mcp_batch_assign",
+        "旧批量分配",
+        vec!["codex".into()],
+        vec![],
+    )
+    .unwrap();
+    let legacy_domain = json!({
+        "kind": "mcpAssignment",
+        "assignment": {
+            "target": "codex",
+            "before": { "managed": false },
+            "after": { "managed": true }
+        }
+    });
+    let snapshot = draft.publish(legacy_domain).unwrap().unwrap();
+    drop(draft);
+
+    let domain = McpAssignmentDomain(&state);
+    assert!(matches!(
+        undo(&snapshot.snapshot_id, false, None, &domain),
+        Err(crate::error::AppError::Conflict(_))
+    ));
+    assert!(
+        state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
 }

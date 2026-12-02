@@ -34,7 +34,7 @@ use windows::{
             GetLastError, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_CANNOT_IMPERSONATE,
             ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NO_DATA,
             ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-            ERROR_SEM_TIMEOUT, GENERIC_READ, HANDLE, HLOCAL, WAIT_TIMEOUT,
+            ERROR_SEM_TIMEOUT, GENERIC_READ, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             Authorization::{
@@ -60,7 +60,7 @@ use windows::{
             },
             Threading::{
                 CreateEventW, GetCurrentThread, OpenProcess, OpenThreadToken,
-                QueryFullProcessImageNameW, SetEvent, PROCESS_NAME_WIN32,
+                QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
             },
             IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
@@ -87,14 +87,17 @@ use crate::{
 };
 
 use super::super::helper_transport::{
-    enter_helper_gate, leave_helper_gate, quarantine_helper_gate, read_only_request,
-    HelperGateState, PipePhase, PipeRead,
+    enter_helper_gate, leave_helper_gate, quarantine_helper_gate, read_only_failure_disposition,
+    read_only_request, HelperGateState, PipePhase, PipeRead, ReadOnlyFailureDisposition,
 };
 
 const PIPE_DEFAULT_TIMEOUT_MS: u32 = 30_000;
 /// Longest time a helper request waits for an active helper lifetime to
 /// finish. Parallel readiness reads queue here instead of failing at once.
 const HELPER_GATE_WAIT: Duration = Duration::from_secs(30);
+/// Grace period for a cancelled or disconnected read-only helper child to exit
+/// cleanly before failing closed into quarantine.
+const READ_ONLY_CANCEL_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) struct SystemWindowsContextRevalidator;
 
@@ -404,11 +407,7 @@ fn run_unpinned_tool_helper(
     ) {
         Ok(terminal) => finish_settled_tool(gate, lifetime, terminal),
         Err(error) if read_only_request(action) => {
-            // An observation has no installer job to keep alive. Retain the
-            // unsettled lifetime before reporting the failed observation.
-            let _ = lifetime.controls().cancel();
-            gate.retain(lifetime);
-            Err(error)
+            finish_or_retain_read_only_failure(action, gate, lifetime, error)
         }
         Err(error) => cancel_and_quarantine(gate, lifetime, error),
     }
@@ -756,6 +755,12 @@ struct AdmittedHelperProcess {
     _image: PinnedHelperImage,
 }
 
+impl AdmittedHelperProcess {
+    fn wait_for_exit(&self, cancel_wait: Duration) -> bool {
+        wait_for_process_exit(self._process_handle.raw(), cancel_wait)
+    }
+}
+
 struct HelperLifetime {
     pin: Option<Box<dyn WindowsVerifiedFilePin>>,
     bridge: Option<ProtectedPackageBridge>,
@@ -832,6 +837,16 @@ impl HelperLifetime {
 
     fn mark_settled(&mut self) {
         self.settled = true;
+    }
+
+    fn has_no_package_resources(&self) -> bool {
+        self.pin.is_none() && self.bridge.is_none()
+    }
+
+    fn wait_for_read_only_exit(&self, cancel_wait: Duration) -> bool {
+        self.process
+            .as_ref()
+            .is_some_and(|process| process.wait_for_exit(cancel_wait))
     }
 
     fn cleanup_bridge(mut self) {
@@ -1289,16 +1304,54 @@ fn fail_before_admission(
     Err(error)
 }
 
-/// Writes one redacted line for a helper request that ended before
-/// admission. The DTO details are already redacted diagnostic fields.
+/// Writes one redacted line for a failed helper request. The DTO details are
+/// already redacted diagnostic fields.
 fn log_helper_failure(error: &InstallerError) {
     let dto = error.to_dto();
     log::warn!(
-        "current-user helper request failed before admission: code={:?} platform_error_code={} message={}",
+        "current-user helper request failed: code={:?} platform_error_code={} message={}",
         dto.code,
         dto.details.platform_error_code.as_deref().unwrap_or("none"),
         dto.details.redacted_message.as_deref().unwrap_or("none"),
     );
+}
+
+fn finish_or_retain_read_only_failure(
+    action: UserHelperAction,
+    gate: HelperGateLease,
+    mut lifetime: HelperLifetime,
+    error: InstallerError,
+) -> Result<ToolOperationResult, InstallerError> {
+    // A read-only observation/preflight owns no package pin or installer job.
+    // Log the failure, signal cancel, disconnect the pipe so any blocked write
+    // wakes up, and wait briefly for the child to exit before releasing the
+    // single gate back to Idle. If child exit cannot be confirmed, fail closed
+    // into quarantine.
+    log_helper_failure(&error);
+    let _ = lifetime.controls().cancel();
+    drop(lifetime.server.take());
+    let has_package_resources = !lifetime.has_no_package_resources();
+    let process_reaped =
+        !has_package_resources && lifetime.wait_for_read_only_exit(READ_ONLY_CANCEL_WAIT);
+    match read_only_failure_disposition(action, has_package_resources, process_reaped) {
+        ReadOnlyFailureDisposition::ReleaseGate => {
+            lifetime.mark_settled();
+            lifetime.cleanup_bridge();
+            gate.finish();
+        }
+        ReadOnlyFailureDisposition::Quarantine => {
+            log::warn!(
+                "read-only current-user helper did not exit within bounded wait window; retaining quarantined lifetime"
+            );
+            gate.retain(lifetime);
+        }
+    }
+    Err(error)
+}
+
+fn wait_for_process_exit(handle: HANDLE, timeout: Duration) -> bool {
+    let millis = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+    unsafe { WaitForSingleObject(handle, millis) == WAIT_OBJECT_0 }
 }
 
 fn cancel_and_quarantine(
@@ -2282,5 +2335,53 @@ mod tests {
         assert!(source.contains("OpenThreadToken"));
         assert!(!source.contains("OpenProcessToken"));
         assert!(source.contains("QueryFullProcessImageNameW"));
+    }
+
+    #[test]
+    fn read_only_failure_wait_confirms_exited_and_quarantines_stalled_child() {
+        use std::process::{Command, Stdio};
+
+        let mut exited = Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn exited child");
+        let _ = exited.wait();
+        let exited_handle = HANDLE(exited.as_raw_handle());
+        assert!(wait_for_process_exit(exited_handle, Duration::from_secs(1)));
+
+        let mut stalled = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stalled child");
+        let stalled_handle = HANDLE(stalled.as_raw_handle());
+        let exited_in_window = wait_for_process_exit(stalled_handle, Duration::from_millis(50));
+        let _ = stalled.kill();
+        let _ = stalled.wait();
+        assert!(
+            !exited_in_window,
+            "stalled child must fail closed into quarantine without forced kill"
+        );
+    }
+
+    #[test]
+    fn read_only_failure_path_logs_reaps_and_only_quarantines_unconfirmed_exit() {
+        let source = production_source();
+        let read_only_fn = source
+            .split_once("fn finish_or_retain_read_only_failure(")
+            .expect("read-only failure recovery helper must exist")
+            .1
+            .split_once("\nfn wait_for_process_exit(")
+            .expect("read-only failure recovery helper must precede wait helper")
+            .0;
+        assert!(read_only_fn.contains("log_helper_failure(&error);"));
+        assert!(read_only_fn.contains("lifetime.controls().cancel()"));
+        assert!(read_only_fn.contains("read_only_failure_disposition("));
+        assert!(read_only_fn.contains("lifetime.mark_settled();"));
+        assert!(read_only_fn.contains("gate.finish();"));
+        assert!(read_only_fn.contains("gate.retain(lifetime);"));
     }
 }

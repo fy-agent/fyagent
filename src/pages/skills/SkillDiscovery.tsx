@@ -53,7 +53,6 @@ import {
   isMarketSkill,
   nativeSkillTargetLabel,
   skillCardBody,
-  skillDetailMeta,
   skillDocsAction,
   skillHubCategoryLabel,
   skillInstallDirectoryName,
@@ -129,7 +128,22 @@ function buildDiscoveryPreviewTarget(
     return {
       key: `skillhub:${skill.key}`,
       title: skill.name,
-      descriptionMeta: skillDetailMeta(skill),
+      descriptionMeta: [
+        "Skill 市场",
+        skillHubCategoryLabel(skill.category),
+        skill.slug ?? skill.repoName,
+        skill.ownerName,
+        skill.version
+          ? /^\d/.test(skill.version)
+            ? `v${skill.version}`
+            : skill.version
+          : null,
+        typeof skill.installs === "number"
+          ? `${skill.installs.toLocaleString()} 次安装`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
       fallbackBody: description,
       fallbackSourceType: "skillhub",
       fallbackTrustLevel: "community",
@@ -274,7 +288,11 @@ function DiscoveryCard({
   const meta = market
     ? [
         skillHubCategoryLabel(skill.category),
-        skill.version ? `v${skill.version}` : null,
+        skill.version
+          ? /^\d/.test(skill.version)
+            ? `v${skill.version}`
+            : skill.version
+          : null,
         skill.ownerName,
       ]
         .filter(Boolean)
@@ -369,6 +387,8 @@ export function SkillDiscovery({
   }, [search]);
 
   const discoveryQuery = debouncedSearch.trim();
+  const skillsShQueryReady = Array.from(discoveryQuery).length >= 2;
+  const skillsShWaitingForQuery = source === "skills_sh" && !skillsShQueryReady;
   const curatedQueryText = search.trim().toLocaleLowerCase();
   const installed = useInstalledSkills();
   const curatedQuery = useCuratedSkillScenes(true);
@@ -380,8 +400,8 @@ export function SkillDiscovery({
   );
   const skillsSh = useSkillsShSearch(
     discoveryQuery,
-    page,
-    source === "skills_sh",
+    1,
+    source === "skills_sh" && skillsShQueryReady,
   );
 
   const installedItems = useMemo(() => installed.data ?? [], [installed.data]);
@@ -460,12 +480,13 @@ export function SkillDiscovery({
         source: "skillhub" as const,
       }));
     }
+    if (!skillsShQueryReady) return [];
     return (skillsSh.data?.skills ?? []).map((item) => ({
       ...item,
       description: "",
       source: "skills_sh" as const,
     }));
-  }, [source, market.data?.skills, skillsSh.data?.skills]);
+  }, [source, skillsShQueryReady, market.data?.skills, skillsSh.data?.skills]);
 
   const totalCount =
     source === "skillhub"
@@ -674,7 +695,8 @@ export function SkillDiscovery({
               )}
             </div>
 
-            {activeSourceQuery.error &&
+            {!skillsShWaitingForQuery &&
+              activeSourceQuery.error &&
               activeSourceQuery.data !== undefined && (
                 <InlineNotice tone="error">
                   Skill 市场刷新失败，正在显示上一次成功数据：
@@ -682,7 +704,9 @@ export function SkillDiscovery({
                 </InlineNotice>
               )}
 
-            {activeSourceQuery.error && activeSourceQuery.data === undefined ? (
+            {!skillsShWaitingForQuery &&
+            activeSourceQuery.error &&
+            activeSourceQuery.data === undefined ? (
               <EmptyState
                 title="Skill 市场搜索失败"
                 description={errorMessage(activeSourceQuery.error)}
@@ -693,7 +717,8 @@ export function SkillDiscovery({
                 }
               />
             ) : (installed.data === undefined && installed.isPending) ||
-              (activeSourceQuery.data === undefined &&
+              (!skillsShWaitingForQuery &&
+                activeSourceQuery.data === undefined &&
                 activeSourceQuery.isPending) ? (
               <EmptyState title="正在加载发现内容">
                 <Spinner />
@@ -702,8 +727,8 @@ export function SkillDiscovery({
               <EmptyState
                 title="没有发现结果"
                 description={
-                  source === "skills_sh" && !discoveryQuery
-                    ? "输入关键词搜索 skills.sh，或切换到 SkillHub 浏览分类。"
+                  skillsShWaitingForQuery
+                    ? "输入至少 2 个字符搜索 skills.sh（例如 review、frontend），或切换到 SkillHub 浏览分类。"
                     : "试试其他关键词或分类。"
                 }
               />
@@ -726,12 +751,19 @@ export function SkillDiscovery({
               </div>
             )}
 
-            <FeaturePagination
-              page={currentPage}
-              totalPages={totalPages}
-              ariaLabel="Skill 市场分页"
-              onPageChange={goToPage}
-            />
+            {source === "skillhub" ? (
+              <FeaturePagination
+                page={currentPage}
+                totalPages={totalPages}
+                ariaLabel="Skill 市场分页"
+                onPageChange={goToPage}
+              />
+            ) : skills.length > 0 ? (
+              <p className="fy-feature-description" role="status">
+                已显示 {skills.length} 条 skills.sh
+                结果；需要更精准的结果时可补充关键词。
+              </p>
+            ) : null}
           </section>
         </div>
       )}
@@ -765,10 +797,14 @@ export function SkillDiscovery({
             title={`安装 ${pendingSkill.name}`}
             busy={busy || installedLoading || pendingSkillInstalled}
             defaultTarget={defaultTarget}
-            compatibleApps={pendingSkill.compatibleApps?.filter(
-              (id): id is SkillTargetId =>
-                SKILL_TARGET_IDS.includes(id as SkillTargetId),
-            )}
+            compatibleApps={
+              pendingSkill.compatibleApps?.length
+                ? pendingSkill.compatibleApps.filter(
+                    (id): id is SkillTargetId =>
+                      SKILL_TARGET_IDS.includes(id as SkillTargetId),
+                  )
+                : undefined
+            }
             pathForTarget={(target) =>
               skillInstallDestination(
                 target,

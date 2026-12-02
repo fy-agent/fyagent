@@ -59,18 +59,6 @@ function agentItem(
     .filter({ has: page.getByRole("heading", { name, exact: true }) });
 }
 
-async function confirmSaveDisclosure(
-  page: Parameters<typeof openRendererPage>[0],
-) {
-  const dialog = page.getByRole("dialog", { name: "保存前确认" });
-  await expect(dialog).toBeVisible();
-  const modifiedFiles = dialog.getByText("将修改", { exact: true });
-  await expect(modifiedFiles).toHaveCount(2);
-  await expect(modifiedFiles.nth(0)).toBeVisible();
-  await expect(modifiedFiles.nth(1)).toBeVisible();
-  await dialog.getByRole("button", { name: "确认保存" }).click();
-}
-
 async function expectSingleSavePreview(
   page: Parameters<typeof openRendererPage>[0],
 ) {
@@ -585,8 +573,6 @@ test("WorkBuddy write failures stay redacted and clear the submitted credential"
   await page.getByLabel("API Key", { exact: true }).fill(apiKey);
   await page.getByLabel("自定义模型 ID").fill("failure-model");
   await page.getByRole("button", { name: "保存并应用" }).click();
-  await expectSingleSavePreview(page);
-  await page.getByRole("button", { name: "应用更改" }).click();
 
   await expect(page.locator("body")).toContainText("保存失败，已恢复原配置");
   await expect(page.locator("body")).not.toContainText(apiKey);
@@ -624,8 +610,6 @@ test("WorkBuddy concurrent modification rereads authority instead of claiming su
     .fill("browser-conflict-secret");
   await page.getByLabel("自定义模型 ID").fill("conflict-model");
   await page.getByRole("button", { name: "保存并应用" }).click();
-  await expectSingleSavePreview(page);
-  await page.getByRole("button", { name: "应用更改" }).click();
 
   await expect(page.locator("body")).toContainText("预览已过期");
   await expect(page.locator("body")).not.toContainText(
@@ -759,7 +743,7 @@ test("Models shared API key reveal toggle stays anchored inside the input", asyn
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/models?target=codex");
 
-  await expect(page.getByText("ChatGPT · Browser Fixture")).toBeVisible();
+  await expect(page.getByTestId("provider-status")).toBeVisible();
   await expect(page.getByLabel("配置名称")).toHaveValue("FyAgent Codex");
   const input = page.getByLabel("API Key", { exact: true });
   await input.scrollIntoViewIfNeeded();
@@ -827,24 +811,7 @@ test("Claude quick setup updates its reserved row with exact settings and switch
   await page.getByLabel("API Key", { exact: true }).fill(apiKey);
   await page.getByLabel("模型 ID", { exact: true }).fill("claude-browser");
   await page.getByRole("button", { name: "保存并设为当前配置" }).click();
-  const disclosure = page.getByRole("dialog", { name: "保存前确认" });
-  await expect(disclosure).toBeVisible();
-  await expect(
-    disclosure.getByText("~/.claude/settings.json", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    disclosure.getByText("~/.claude.json", { exact: true }),
-  ).toBeVisible();
-  await expect(disclosure).not.toContainText(apiKey);
-  const previewCalls = (await featureFixtureCalls(page)).filter(
-    (call) => call.command === "preview_claude_quick_setup",
-  );
-  expect(
-    (await featureFixtureCalls(page)).filter(
-      (call) => call.command === "apply_claude_quick_setup_preview",
-    ),
-  ).toEqual([]);
-  await confirmSaveDisclosure(page);
+  await expect(page.getByRole("dialog", { name: "保存前确认" })).toHaveCount(0);
   await expect(page.getByLabel("API Key", { exact: true })).toHaveValue("");
 
   await expect
@@ -856,6 +823,9 @@ test("Claude quick setup updates its reserved row with exact settings and switch
     )
     .toBe(1);
   const calls = await featureFixtureCalls(page);
+  const previewCalls = calls.filter(
+    (call) => call.command === "preview_claude_quick_setup",
+  );
   const applyCalls = calls.filter(
     (call) => call.command === "apply_claude_quick_setup_preview",
   );
