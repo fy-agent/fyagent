@@ -627,7 +627,7 @@ describe("AuthPage", () => {
     expect(within(detail).getByText("custom")).toBeVisible();
     expect(
       within(detail).getByText(
-        "FyAgent 暂时不能改写该软件的本地登录。已保存的账号不代表软件已登录，请使用官方登录入口。",
+        "请在对应软件内通过官方入口完成登录；此处保存的账号仅用于记录与切换参考。",
       ),
     ).toBeVisible();
     expect(within(detail).queryByText("已连接")).not.toBeInTheDocument();

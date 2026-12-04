@@ -147,7 +147,7 @@ describe("FirstUseGuide", () => {
       screen.queryByRole("button", { name: "跳过引导" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "检查已装软件配置" }),
+      screen.getByRole("button", { name: "查看 Codex 配置" }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "同步已有 Skills 到其他工具" }),
@@ -552,7 +552,7 @@ describe("FirstUseGuide", () => {
     );
 
     await user.click(
-      await screen.findByRole("button", { name: "检查已装软件配置" }),
+      await screen.findByRole("button", { name: "查看 Codex 配置" }),
     );
 
     await waitFor(() => {

@@ -15,11 +15,11 @@ Choose a software and session, then read the original or Q&A preview. An unsuppo
 
 | Displayed item | Meaning                                                                             |
 | -------------- | ----------------------------------------------------------------------------------- |
-| 「包导入」     | Package validated and import record created                                         |
-| 「目标写入」   | Target local storage write completed; review the record if failed or unconfirmed    |
+| 「包导入」     | Migration package validated                                                         |
+| 「目标写入」   | Target local storage write completed; review the result if failed or pending check  |
 | 「目标读回」   | Local target session history checked                                                |
 | 「实机闭环」   | Tracks opening the target app, checking after restart, and continuing conversations |
 
-Use 「重试同一恢复」 only when every selected session is confirmed unchanged for the same restore and the interface allows retry. If results are missing, incomplete, still pending or unknown, use 「查看导入记录」 and inspect the target session list first to avoid duplicate imports. Refresh failed reads and retain the package and target files while resolving the issue.
+Use 「重试同一恢复」 only when every selected session in the same request to the same target has not been written to the target location and the interface allows retry; sessions already imported or awaiting verification are not imported again. If results are missing, incomplete, or still pending verification, use 「重新核对导入结果」 and inspect the target session list first to avoid duplicate imports. Refresh failed reads and retain the package and target files while resolving the issue.
 
 [Back to manual](README.md)

@@ -297,9 +297,12 @@ an apply instruction.
   remounting a child Provider panel does not clear the block. An explicit
   subscription exit may clear only its own target after the complete recovery
   readback specified in [Managed Account Subscriptions](./managed-account-subscriptions.md).
-- Codex does not call the direct apply path. It creates a parsed Change Plan
-  through `createCodexProviderUpsertPlan`, shows the closed preview, and applies
-  only its `planId` and `planDigest` through the Change Plan workspace.
+- Codex does not call the legacy direct apply path. It creates a parsed Change
+  Plan through `createCodexProviderUpsertPlan`; when the plan is `ready` without
+  elevated risk (`!hasElevatedPlanRisk(plan)`), it applies only `{planId, planDigest}`
+  immediately and emits the 10-second Undo Toast on completion, surfacing
+  `SavePlanWorkspace` only when the plan carries elevated risk or enters preview/apply
+  recovery.
 - Codex image-extension and WebSocket choices exist only in the Codex request.
   The page sanitizes returned warning codes against the closed
   `CodexProviderMutationWarning` union.

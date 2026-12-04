@@ -67,12 +67,13 @@ and `SavePlanWorkspace` never forwards its request to apply.
 ### Default silent snapshots and focused confirmation
 
 Ordinary model configuration saves across managed clients (Codex, WorkBuddy,
-Claude Code, OpenCode, Grok Build, and Oh My Pi) and Skill/MCP resource
-assignments apply directly by default, backed by silent atomic local snapshots
-(`~/.fyagent/change-snapshots`), a 10-second one-click Undo Toast
-(`notifyUndoableChange`), and the TopBar Change History timeline (`#464`). Do
-not add heavy blocking two-step confirmation walls to ordinary reversible saves
-or toggles across clients.
+Claude Code, OpenCode, Grok Build, and Oh My Pi) apply directly by default,
+backed by silent atomic local snapshots (`~/.fyagent/change-snapshots`), a
+10-second one-click Undo Toast (`notifyUndoableChange`), and the TopBar Change
+History timeline (`#464`). Single low-risk Skill/MCP switches apply directly
+through ordinary save without an Undo Toast, while bulk Skill/MCP assignments
+use explicit preview-then-confirm (`预览所选 -> 确认执行` or matrix draft apply)
+and record an atomic batch snapshot with undo support.
 
 `SavePlanWorkspace` and `ChangePlanWorkspace` are reserved for elevated-risk
 plans (for example, `hasElevatedPlanRisk(nextPlan)`), preview/apply recovery
@@ -89,9 +90,11 @@ keyboard-accessible closed details disclosure. Never translate opaque provider
 codes into invented values.
 
 After admission, show the job progress and readback result; do not ask the user
-to regenerate a consumed plan while its job is running. When apply or readback
-encounters an unconfirmed or abnormal state, surface a clear one-click retry or
-refresh action rather than permanently locking out subsequent operations.
+to regenerate a consumed plan while its job is running. When post-admission
+readback or settlement fails, surface a one-click read-only check/retry action;
+when saved-source apply throws before admission is known (`admissionUnknown`),
+lock subsequent switches and instruct the user to reopen FyAgent to inspect the
+current configuration.
 
 ### File-impact disclosure
 
@@ -132,8 +135,10 @@ apply still sends only the existing opaque plan identity/digest.
   late UI replies. It removes that observer; it does not cancel an already
   admitted native job.
 - Saved-source switching treats an apply exception before admission can be
-  classified as unknown authority. It blocks later source/account writes until
-  the user reopens and rereads; it never automatically repeats the write.
+  classified (`admissionUnknown`) as unknown authority. It locks later
+  source/account writes and prompts the user to reopen FyAgent to inspect the
+  configuration (without offering an in-place `重新检查` button in that state);
+  it never automatically repeats the write.
 - An immediate `getChangeJob` after successful admission is part of the
   explicit busy operation. It is not a second polling scheduler.
 
@@ -194,15 +199,16 @@ apply still sends only the existing opaque plan identity/digest.
 | Snapshot revision is lower than cached authority                                                                               | Retain the newer snapshot.                                                                                           |
 | Job read fails                                                                                                                 | Cache only a closed error code, retain the last snapshot, and stop automatic polling.                                |
 | Final observer leaves                                                                                                          | Cancel obsolete acceptance and make the zero-retention job query collectible.                                        |
-| Saved-source apply admission is unknown                                                                                        | Pause duplicate writes until refreshed; provide an explicit refresh/reopen action, never automatic apply retry.      |
-| Terminal owner readback fails                                                                                                  | Keep the operation visible and offer a one-click read-only reconciliation retry rather than a permanent lockout.     |
+| Saved-source apply admission is unknown                                                                                        | Lock subsequent source/account writes and prompt reopening FyAgent to inspect configuration; no local `重新检查` button or automatic apply retry. |
+| Terminal owner readback fails                                                                                                  | Keep the operation visible and offer a one-click read-only reconciliation retry (`重新检查`) rather than an inescapable dead end.                 |
 | A raw diagnostic, credential or executable write request escapes its owning draft into a cache, route, ordinary display or log | Security regression; parsed native `writeTargets` remain explicitly allowed display metadata, never apply authority. |
 
 ## 5. Good / Base / Bad Cases
 
 - **Good:** Models creates a typed Codex/WorkBuddy plan from the mounted draft,
-  renders the neutral preview, applies only the opaque identity, observes the
-  parsed job through `useChangeJob`, and commits state only after owner readback.
+  applies `{planId, planDigest}` directly when ready without elevated risk (or
+  renders `SavePlanWorkspace` on elevated risk/recovery), observes the parsed
+  job through `useChangeJob`, and commits state only after owner readback.
 - **Good:** Auth switches a saved Codex source, keeps the admitted job visible
   after `currentId` changes, then rereads both Provider and account authority.
 - **Base:** a persistent route is hidden while a native job continues. Query

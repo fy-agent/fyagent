@@ -344,7 +344,7 @@ describe("session migration page batch export behavior", () => {
     expect(reopened.getByLabelText("绑定目标机器工作区目录：")).toBeDisabled();
     expect(restore).toHaveBeenCalledTimes(1);
 
-    const review = reopened.getByRole("button", { name: "查看导入记录" });
+    const review = reopened.getByRole("button", { name: "重新核对导入结果" });
     await user.click(review);
     await waitFor(() => expect(review).toBeEnabled());
     expect(

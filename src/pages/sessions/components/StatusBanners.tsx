@@ -176,7 +176,7 @@ export function StatusBanners({
         </div>
       )}
 
-      {/* 1. 最终答复待判定 */}
+      {/* 1. 无法确定最终答复 */}
       {showIndeterminate && (
         <div className="fy-status-banner banner-danger" role="alert">
           <div className="fy-status-banner-icon">
@@ -184,7 +184,7 @@ export function StatusBanners({
           </div>
           <div className="fy-status-banner-content">
             <div className="fy-status-banner-title">
-              最终答复待判定 · 此来源暂不可导出
+              无法确定最终答复 · 此来源暂不可导出
             </div>
             <div className="fy-status-banner-desc">
               这段会话中有答复尚未完成或状态不明确，无法可靠确定最终答复原文。请等待答复完成后重新预览。
@@ -319,7 +319,7 @@ export function StatusBanners({
                       disabled={reviewingAttempts}
                       onClick={onReviewRestore}
                     >
-                      {reviewingAttempts ? "正在核对…" : "查看导入记录"}
+                      {reviewingAttempts ? "正在核对…" : "重新核对导入结果"}
                     </Button>
                   </div>
                 )}

@@ -444,7 +444,7 @@ export function SessionsDetailPane({
                           onReviewRestoreWithFeedback(activeAttempt)
                         }
                       >
-                        {reviewingAttempts ? "正在核对…" : "查看导入记录"}
+                        {reviewingAttempts ? "正在核对…" : "重新核对导入结果"}
                       </Button>
                     </div>
                   </div>

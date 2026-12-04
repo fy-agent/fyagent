@@ -1022,6 +1022,7 @@ export interface RestoreClassification {
  */
 export function classifyRestoreResults(
   attempts: RestoreAttempt[] | null | undefined,
+  options?: { hasIncompleteSelection?: boolean },
 ): RestoreClassification {
   if (!attempts) {
     return {
@@ -1037,6 +1038,21 @@ export function classifyRestoreResults(
     };
   }
 
+  if (options?.hasIncompleteSelection && attempts.length > 0) {
+    return {
+      kind: "needsReconciliation",
+      isAllCleanSuccess: false,
+      hasFailed: true,
+      hasReconciliation: true,
+      hasAmbiguous: false,
+      hasPending: false,
+      bannerTone: "error",
+      summaryTitle: "尚未收到完整导入结果",
+      summaryDescription:
+        "部分所选会话尚未返回导入结果，请点击「重新核对导入结果」并检查目标会话列表，不要重复创建副本。",
+    };
+  }
+
   if (attempts.length === 0) {
     return {
       kind: "empty",
@@ -1048,7 +1064,7 @@ export function classifyRestoreResults(
       bannerTone: "error",
       summaryTitle: "暂无导入记录",
       summaryDescription:
-        "未收到恢复记录，当前结果无法确认。请刷新恢复记录后核对，不要重复创建副本。",
+        "尚未收到导入记录，请点击「重新核对导入结果」并检查目标会话列表，不要重复创建副本。",
     };
   }
 

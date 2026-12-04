@@ -145,7 +145,10 @@ limitation or recovery step; do not explain an already-labelled control.
   `暂无说明` / `暂无描述`. An unknown operational state is different: preserve
   unknown authentication, stale reads, missing files and unsupported actions.
 - Ordinary document reads do not need an `已读取` badge. Missing, dirty,
-  failed and stale states remain visible; never remove user-authored content.
+  failed and stale states remain visible; never remove user-authored content
+  (for example, non-empty legacy session `userAttestation.note` text remains
+  preserved read-only inside collapsed `高级诊断` details rather than rendering
+  a first-screen self-attestation banner).
 - Omit an optional target subtitle when it exactly repeats the software heading;
   retain a different target/configuration name. A normal Health badge plus the
   fixed local-check limitation does not also need a paragraph restating success;
@@ -165,13 +168,15 @@ ban, or punctuation-based test of authorship is part of this contract.
 
 ### Confirmation and safety copy
 
-Ordinary reversible configuration saves and resource assignments apply directly
-with silent local snapshots and a 10-second Undo Toast rather than multi-item
-pre-write confirmation walls. Claude's Agent card may offer the closed CLI
-installer and official login confirmation, and a completed managed login states
-simply `账号已保存` without appending defensive disclaimers. Where elevated-risk
-or conflict confirmation dialogs appear, state the affected paths and action
-concisely in plain user language.
+Ordinary model configuration saves apply directly with silent local snapshots
+and a 10-second Undo Toast rather than multi-item pre-write confirmation walls;
+single low-risk Skill/MCP toggles apply directly via ordinary save, while bulk
+assignments (`预览所选 -> 确认执行` or matrix draft apply) preview the batch
+selection before writing and record an undoable batch snapshot. Claude's Agent
+card may offer the closed CLI installer and official login confirmation, and a
+completed managed login states simply `账号已保存` without appending defensive
+disclaimers. Where elevated-risk or conflict confirmation dialogs appear, state
+the affected paths and action concisely in plain user language.
 
 Do not explain opaque plan identity, digest validation, write adapters,
 receipt stores, idempotency, or event replay in the product surface. Those

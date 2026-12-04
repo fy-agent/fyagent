@@ -1,4 +1,6 @@
 import { SessionStages } from "@/pages/sessions/components/SessionStages";
+import { SessionEvidenceDetails } from "@/pages/sessions/components/SessionEvidenceDetails";
+import { ConversationStream } from "@/pages/sessions/components/ConversationStream";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
@@ -28,7 +30,10 @@ describe("session migration verification presentation", () => {
     const failed = attempt({ stage: "failed", lastError: error });
     expect(restoreAttemptFeedback(failed).phase).toContain("失败阶段未记录");
     expect(restoreAttemptFeedback(failed).writeSummary).toContain(
-      "未改动原会话记录",
+      "本次未向目标位置写入会话记录",
+    );
+    expect(restoreAttemptFeedback(failed).nextStep).toContain(
+      "所选会话均未写入目标位置时可直接重试",
     );
     expect(
       restoreAttemptFeedback(
@@ -152,7 +157,7 @@ describe("session migration verification presentation", () => {
     expect(
       screen.getByText("已写入目标存储 · 待读回验证", { exact: true }),
     ).toBeVisible();
-    expect(screen.getByText("导入核对已完成", { exact: true })).toBeVisible();
+    expect(screen.getByText("迁移包已校验", { exact: true })).toBeVisible();
     expect(
       screen.getByText("系统已确认写入目标存储", { exact: true }),
     ).toBeVisible();
@@ -169,7 +174,7 @@ describe("session migration verification presentation", () => {
     ).toBeNull();
   });
 
-  it("keeps user attestation visible after readback without a second self-report action", () => {
+  it("omits first-screen attestation banners after readback without a second self-report action", () => {
     render(
       <StatusBanners
         stage="nativeReadbackVerified"
@@ -218,22 +223,28 @@ describe("session migration verification presentation", () => {
     },
   );
 
-  it("keeps user-provided notes out of the default attestation summary", () => {
+  it("omits user-provided notes from StatusBanners while preserving non-empty legacy notes inside collapsed SessionEvidenceDetails", () => {
+    const withNote = attempt({
+      stage: "nativeReadbackVerified",
+      userAttestation: {
+        attestedAt: 1_795_478_402_000,
+        claimedStage: "nextTurnReplyVerified",
+        note: "private user note",
+      },
+    });
     render(
-      <StatusBanners
-        stage="nativeReadbackVerified"
-        activeAttempt={attempt({
-          stage: "nativeReadbackVerified",
-          userAttestation: {
-            attestedAt: 1_795_478_402_000,
-            claimedStage: "nextTurnReplyVerified",
-            note: "private user note",
-          },
-        })}
-      />,
+      <>
+        <StatusBanners
+          stage="nativeReadbackVerified"
+          activeAttempt={withNote}
+        />
+        <SessionEvidenceDetails attempt={withNote} />
+      </>,
     );
     expect(screen.queryByText(/标记手动确认续聊/u)).toBeNull();
-    expect(screen.queryByText("private user note", { exact: true })).toBeNull();
+    expect(
+      screen.getByText("历史备注：private user note", { exact: true }),
+    ).not.toBeVisible();
   });
 
   it("presents unresolved side effects as reconciliation, not safe failure", () => {
@@ -267,7 +278,27 @@ describe("session migration verification presentation", () => {
     ).not.toBeInTheDocument();
 
     rerender(<StatusBanners hasIncompleteTurn isIndeterminate />);
+    expect(
+      screen.getByText("无法确定最终答复 · 此来源暂不可导出", { exact: true }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/无法可靠确定最终答复原文/u)).toBeInTheDocument();
+
+    render(
+      <ConversationStream
+        turns={[
+          {
+            turnNumber: 1,
+            userMessage: { seq: 0, kind: "userText", text: "Q" },
+            isIncomplete: false,
+            isIndeterminate: true,
+          },
+        ]}
+        rawMessages={[]}
+      />,
+    );
+    expect(
+      screen.getByText("本轮未生成完整回复", { exact: true }),
+    ).toBeInTheDocument();
   });
   it("never presents native readback as a real model reply", () => {
     render(<StatusBanners stage="nativeReadbackVerified" />);
@@ -294,6 +325,15 @@ describe("session migration verification presentation", () => {
       classifyRestoreResults([attempt({ stage: "nativeReadbackVerified" })])
         .isAllCleanSuccess,
     ).toBe(true);
+    expect(classifyRestoreResults([]).summaryTitle).toBe("暂无导入记录");
+    expect(
+      classifyRestoreResults([attempt({ stage: "nativeReadbackVerified" })], {
+        hasIncompleteSelection: true,
+      }),
+    ).toMatchObject({
+      isAllCleanSuccess: false,
+      summaryTitle: "尚未收到完整导入结果",
+    });
   });
 
   it("shows compatibility mode only for unverified Codex CLI versions and hides it for verified versions", () => {

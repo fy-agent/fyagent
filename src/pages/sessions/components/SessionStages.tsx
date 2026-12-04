@@ -87,7 +87,7 @@ export function SessionStages({
             {probe?.detectedVersion ? `（${probe.detectedVersion}）` : ""}
           </dd>
           <dt>包导入</dt>
-          <dd>{attempt ? "导入核对已完成" : "暂无导入记录"}</dd>
+          <dd>{attempt ? "迁移包已校验" : "暂无导入记录"}</dd>
           <dt>目标写入</dt>
           <dd>
             {targetWritten

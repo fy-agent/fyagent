@@ -334,7 +334,7 @@ describe("session package import behavior", () => {
     );
     await user.click(screen.getByRole("radio", { name: /另存为新副本/u }));
     await user.click(restore);
-    await user.click(screen.getByRole("button", { name: "查看导入记录" }));
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
     await waitFor(() => expect(onReviewRestore).toHaveBeenCalledTimes(1));
     expect(restore).toBeDisabled();
     expect(props.onRestore).toHaveBeenCalledTimes(1);
@@ -378,7 +378,7 @@ describe("session package import behavior", () => {
     await user.click(
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
-    await screen.findByText("未改动原会话记录。");
+    await screen.findByText("本次未向目标位置写入会话记录。");
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "重试同一恢复" }));
     await screen.findByText("已写入，待读回验证", { exact: true });
@@ -411,7 +411,7 @@ describe("session package import behavior", () => {
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
     await screen.findByText("目标恢复调用 · 未收到完整结果");
-    await user.click(screen.getByRole("button", { name: "查看导入记录" }));
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
     await screen.findByText("目标读回调用失败");
     expect(onVerifyReadback).toHaveBeenCalledTimes(1);
     expect(
@@ -577,6 +577,29 @@ describe("session package import behavior", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows incomplete summary title instead of empty-record title when partial results do not cover all selected snapshots", async () => {
+    const user = userEvent.setup();
+    renderDialog({
+      onRestore: vi.fn(async () => [
+        {
+          ...attempt("nativeReadbackVerified"),
+          snapshotId: `fys1:${"9".repeat(64)}`,
+        },
+      ]),
+    });
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+
+    expect(
+      await screen.findByText("尚未收到完整导入结果", { exact: true }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("暂无导入记录", { exact: true }),
+    ).not.toBeInTheDocument();
+  });
+
   it("preserves an unconfirmed request when the controlled dialog closes and reopens", async () => {
     const user = userEvent.setup();
     const onRestore = vi.fn(async () => {
@@ -703,7 +726,9 @@ describe("session package import behavior", () => {
         screen.getByRole("button", { name: "确认恢复至目标软件" }),
       );
       await screen.findByText("目标恢复调用 · 未收到完整结果");
-      await user.click(screen.getByRole("button", { name: "查看导入记录" }));
+      await user.click(
+        screen.getByRole("button", { name: "重新核对导入结果" }),
+      );
       await waitFor(() => expect(onReviewRestore).toHaveBeenCalledTimes(1));
       await waitFor(() =>
         expect(screen.queryByRole("button", { name: "正在核对…" })).toBeNull(),
