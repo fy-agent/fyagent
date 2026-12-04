@@ -801,12 +801,19 @@ export function ImportPackageDialog({
 
       setRestoreResult(finalAttempts);
       setRestoreError(readbackFailure);
-      setUnconfirmedRequest(
+      const nextUnconfirmed =
         hasUnconfirmedRestore(finalAttempts) ||
-          (finalAttempts.some((attempt) => attempt.stage === "failed") &&
-            !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)),
-      );
-      onReviewResolved?.(finalAttempts, frozenRequestRef.current?.requestId);
+        (finalAttempts.some((attempt) => attempt.stage === "failed") &&
+          !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current));
+      setUnconfirmedRequest(nextUnconfirmed);
+      if (
+        !nextUnconfirmed &&
+        !finalAttempts.some(
+          (attempt) => attempt.stage === "needsReconciliation",
+        )
+      ) {
+        onReviewResolved?.(finalAttempts, frozenRequestRef.current?.requestId);
+      }
       if (
         !readbackFailure &&
         classifyRestoreResults(finalAttempts).isAllCleanSuccess
@@ -874,13 +881,17 @@ export function ImportPackageDialog({
               item.targetProviderId === selectedTargetProviderId,
           ),
         );
-      setUnconfirmedRequest(
+      const nextUnconfirmed =
         hasUnconfirmedRestore(next) ||
-          (next.some((item) => item.stage === "failed") &&
-            !canRetryRestoreRequest(next, frozenRequestRef.current)) ||
-          !completeSelection,
-      );
-      if (completeSelection) {
+        (next.some((item) => item.stage === "failed") &&
+          !canRetryRestoreRequest(next, frozenRequestRef.current)) ||
+        !completeSelection;
+      setUnconfirmedRequest(nextUnconfirmed);
+      if (
+        completeSelection &&
+        !nextUnconfirmed &&
+        !next.some((item) => item.stage === "needsReconciliation")
+      ) {
         onReviewResolved?.(next, frozenRequestRef.current?.requestId);
       }
       if (

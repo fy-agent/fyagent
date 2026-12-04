@@ -85,7 +85,8 @@ export function StatusBanners({
   const showVerifiedSuccess =
     stage !== undefined && VERIFIED_RESTORE_STAGES.has(stage);
   const showUnresolvedAttempt = Boolean(
-    activeAttempt &&
+    !showFailureFeedback &&
+      activeAttempt &&
       UNRESOLVED_ATTEMPT_STAGES.has(activeAttempt.stage) &&
       !(compactUnresolvedAttempt && activeAttempt.stage === "failed"),
   );

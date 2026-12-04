@@ -19,6 +19,7 @@ import {
   type MigratableSession,
   type RestoreAttempt,
   type RestoreRequest,
+  type RestoreStage,
   type SessionMeta,
 } from "@/shared/features/session-migration";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
@@ -1509,6 +1510,168 @@ describe("session migration page batch export behavior", () => {
         stage: "failed",
       }),
     );
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText("目标恢复调用 · 未收到完整结果"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("does not claim no writes occurred when detail-pane review fails after a retry lost its response", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const pkgSample = sessionPackageSchema.parse(sessionPackageSample());
+    const ports = pagePorts({
+      preview: async () => previewA,
+    });
+    configureSupportedImport(ports, []);
+
+    let restoreCalls = 0;
+    let firstFailedAttempt: RestoreAttempt | null = null;
+    ports.sessions.restoreSessionPackage = vi.fn(
+      async (request: RestoreRequest) => {
+        restoreCalls += 1;
+        if (restoreCalls === 1) {
+          firstFailedAttempt = restoreAttemptSchema.parse(
+            restoreAttemptSample({
+              attemptId: "12121212-1212-4212-8212-121212121212",
+              requestId: request.requestId,
+              origin: pkgSample.sessions[0].origin,
+              snapshotId: request.snapshotIds[0],
+              targetWorkspace: request.targetWorkspace,
+              stage: "failed",
+            }),
+          );
+          return [firstFailedAttempt];
+        }
+        throw new Error("retry ipc timeout");
+      },
+    );
+    let listShouldFail = false;
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      if (listShouldFail) {
+        throw new Error("db list failed");
+      }
+      return firstFailedAttempt ? [firstFailedAttempt] : [];
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    const retryBtn = await within(dialog).findByRole("button", {
+      name: "重试同一恢复",
+    });
+    expect(retryBtn).toBeEnabled();
+
+    // Retry loses response; select the cached attempt in "恢复记录", then fail list refresh while reconcile returns []
+    await user.click(retryBtn);
+    await within(dialog).findByText("目标恢复调用 · 未收到完整结果");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(
+      await screen.findByText("写入结果尚未确认", {
+        exact: true,
+        selector: ".fy-attempt-stage-badge",
+      }),
+    );
+    listShouldFail = true;
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+
+    expect(
+      await screen.findByText("导入结果核对失败", { exact: true }),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        "本次选择的目标会话是否写入尚未确认，可能存在部分写入。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("本次未向目标位置写入会话记录。", { exact: true }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the unresolved page toast and lock when reconciliation returns needsReconciliation in dialog or detail pane", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const pkgSample = sessionPackageSchema.parse(sessionPackageSample());
+    const ports = pagePorts({
+      preview: async () => previewA,
+    });
+    configureSupportedImport(ports, []);
+
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("ipc timeout");
+    });
+    let currentStage: RestoreStage = "needsReconciliation";
+    const buildAttempt = () => {
+      const req = vi.mocked(ports.sessions.restoreSessionPackage).mock
+        .calls[0]?.[0];
+      if (!req) return [];
+      return [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "34343434-3434-4434-8434-343434343434",
+            requestId: req.requestId,
+            origin: pkgSample.sessions[0].origin,
+            snapshotId: req.snapshotIds[0],
+            targetProviderId: "codex",
+            targetWorkspace: req.targetWorkspace,
+            stage: currentStage,
+          }),
+        ),
+      ];
+    };
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => buildAttempt());
+    ports.sessions.listRestoreAttempts = vi.fn(async () => buildAttempt());
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("目标恢复调用 · 未收到完整结果").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+
+    // 1) Reconcile inside dialog -> returns needsReconciliation -> page toast MUST remain
+    await user.click(
+      within(dialog).getByRole("button", { name: "重新核对导入结果" }),
+    );
+    await within(dialog).findByText("写入结果尚未确认", {
+      exact: true,
+      selector: "strong",
+    });
+    expect(
+      screen.getByText("目标恢复调用 · 未收到完整结果", { exact: true }),
+    ).toBeVisible();
+
+    // 2) Close dialog, switch to "恢复记录", click "重新核对导入结果" on detail pane while still needsReconciliation -> page toast MUST remain
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(
+      await screen.findByText("写入结果尚未确认", {
+        exact: true,
+        selector: ".fy-attempt-stage-badge",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(ports.sessions.reconcileRestoreAttempts).toHaveBeenCalledTimes(2),
+    );
+    expect(
+      screen.getByText("目标恢复调用 · 未收到完整结果", { exact: true }),
+    ).toBeVisible();
+
+    // 3) Once reconciliation resolves out of needsReconciliation (e.g. failed), detail-pane review clears the page toast
+    currentStage = "failed";
     await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
     await waitFor(() =>
       expect(

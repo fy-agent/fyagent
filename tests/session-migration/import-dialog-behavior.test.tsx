@@ -113,6 +113,7 @@ function renderDialog(
     onPickDirectory: () => Promise<string | null>;
     localProbes: Record<string, LocalProviderProbe>;
     onReviewRestore: () => Promise<RestoreAttempt[]>;
+    onReviewResolved: (attempts: RestoreAttempt[], requestId?: string) => void;
     onVerifyReadback: (attemptId: string) => Promise<RestoreAttempt>;
   }> = {},
 ) {
@@ -569,6 +570,40 @@ describe("session package import behavior", () => {
     expect(
       screen.queryByText(/未调用目标恢复|未写入目标会话|尚未调用目标恢复/u),
     ).not.toBeInTheDocument();
+  });
+
+  it("does not fire onReviewResolved when reconciliation returns needsReconciliation records", async () => {
+    const user = userEvent.setup();
+    const onRestore = vi.fn(
+      async (_value: RestoreRequest): Promise<RestoreAttempt[]> => {
+        throw new Error("timeout");
+      },
+    );
+    const onReviewRestore = vi.fn(async () => {
+      const request = onRestore.mock.calls[0][0];
+      return [
+        {
+          ...attempt("needsReconciliation"),
+          requestId: request.requestId,
+          snapshotId: request.snapshotIds[0],
+        },
+      ];
+    });
+    const onReviewResolved = vi.fn();
+    renderDialog({ onRestore, onReviewRestore, onReviewResolved });
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    await screen.findByText("目标恢复调用 · 未收到完整结果");
+
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await screen.findByText("写入结果尚未确认", {
+      exact: true,
+      selector: "strong",
+    });
+    expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
+    expect(onReviewResolved).not.toHaveBeenCalled();
   });
 
   it("resolves a missing response from the matching receipt instead of writing again", async () => {

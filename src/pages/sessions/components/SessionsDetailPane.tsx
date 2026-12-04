@@ -130,7 +130,7 @@ export function SessionsDetailPane({
   );
 
   const unresolvedAttemptFeedback =
-    hasUnresolvedActiveAttempt && activeAttempt
+    !activeReadbackFeedback && hasUnresolvedActiveAttempt && activeAttempt
       ? restoreAttemptFeedback(activeAttempt)
       : null;
 

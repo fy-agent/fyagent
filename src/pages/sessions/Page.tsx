@@ -45,6 +45,7 @@ import {
 
 import {
   canRetryRestoreRequest,
+  hasUnconfirmedRestore,
   readFailureFeedback,
   restoreAttemptFeedback,
   unresolvedRestoreFeedback,
@@ -149,8 +150,12 @@ export function SessionsPage() {
     enabled: isNative && visible,
   });
 
+  const [unresolvedRequestId, setUnresolvedRequestId] = useState<string | null>(
+    null,
+  );
+
   const {
-    data: attempts = [],
+    data: rawAttempts = [],
     isError: attemptsError,
     error: attemptsLoadError,
     refetch: refetchAttempts,
@@ -159,6 +164,18 @@ export function SessionsPage() {
     queryFn: async () => ports.sessions.listRestoreAttempts(),
     enabled: isNative && visible,
   });
+
+  const attempts = useMemo(
+    () =>
+      unresolvedRequestId
+        ? rawAttempts.map((item) =>
+            item.requestId === unresolvedRequestId && item.stage === "failed"
+              ? { ...item, stage: "needsReconciliation" as const }
+              : item,
+          )
+        : rawAttempts,
+    [rawAttempts, unresolvedRequestId],
+  );
 
   const { data: localProbes = {}, refetch: refetchLocalProbes } = useQuery<
     Record<string, LocalProviderProbe>
@@ -671,6 +688,7 @@ export function SessionsPage() {
     if (lastRestoreContextRef.current) {
       lastRestoreContextRef.current.unresolved = false;
     }
+    setUnresolvedRequestId(null);
     if (lastRestoreToastIdRef.current !== null) {
       dismissToast(lastRestoreToastIdRef.current);
       lastRestoreToastIdRef.current = null;
@@ -691,6 +709,26 @@ export function SessionsPage() {
     );
   };
 
+  const isRequestReconciliationResolved = (
+    request: RestoreRequest | null,
+    matchingAttempts: RestoreAttempt[],
+  ) => {
+    if (!request || !isCompleteRestoreSelection(request, matchingAttempts)) {
+      return false;
+    }
+    const selectedSet = new Set(request.snapshotIds);
+    const relevant = matchingAttempts.filter(
+      (attempt) =>
+        selectedSet.has(attempt.snapshotId) &&
+        attempt.targetProviderId === request.targetProviderId,
+    );
+    return (
+      relevant.length > 0 &&
+      !hasUnconfirmedRestore(relevant) &&
+      !relevant.some((attempt) => attempt.stage === "needsReconciliation")
+    );
+  };
+
   const handleRestore = async (request: RestoreRequest) => {
     clearLastRestoreToast();
     lastRestoreContextRef.current = {
@@ -707,6 +745,7 @@ export function SessionsPage() {
       ) {
         lastRestoreContextRef.current.unresolved = true;
       }
+      setUnresolvedRequestId(request.requestId);
       const unresolved = unresolvedRestoreFeedback(err);
       lastRestoreToastIdRef.current = notify({
         tone: "error",
@@ -958,7 +997,7 @@ export function SessionsPage() {
         receipts = reconciled;
         const cached =
           queryClient.getQueryData<RestoreAttempt[]>(["sessions-attempts"]) ??
-          attempts;
+          rawAttempts;
         queryClient.setQueryData(
           ["sessions-attempts"],
           mergeRestoreAttempts(cached, reconciled),
@@ -1193,7 +1232,7 @@ export function SessionsPage() {
                   (item) => item.requestId === activeContext.request.requestId,
                 );
                 if (
-                  isCompleteRestoreSelection(
+                  isRequestReconciliationResolved(
                     activeContext.request,
                     matchingActiveReceipts,
                   )
@@ -1203,8 +1242,14 @@ export function SessionsPage() {
               })
               .catch((error) => {
                 if (attempt) {
+                  const activeContext = lastRestoreContextRef.current;
+                  const canUseAttemptFeedback =
+                    !activeContext?.unresolved && attempt.stage !== "failed";
+                  const baseFeedback = canUseAttemptFeedback
+                    ? restoreAttemptFeedback(attempt)
+                    : unresolvedRestoreFeedback(error);
                   setAttemptReadbackError(attempt.attemptId, {
-                    ...restoreAttemptFeedback(attempt),
+                    ...baseFeedback,
                     phase: "导入结果核对失败",
                     message: parseMigrationError(error).message,
                   });
@@ -1248,12 +1293,24 @@ export function SessionsPage() {
         }}
         onRestore={handleRestore}
         onReviewRestore={handleReviewRestore}
-        onReviewResolved={(_attempts, resolvedRequestId) => {
+        onReviewResolved={(resolvedAttempts, resolvedRequestId) => {
+          if (
+            hasUnconfirmedRestore(resolvedAttempts) ||
+            resolvedAttempts.some(
+              (attempt) => attempt.stage === "needsReconciliation",
+            )
+          ) {
+            return;
+          }
           const activeContext = lastRestoreContextRef.current;
           if (
             !activeContext?.unresolved ||
             (resolvedRequestId !== undefined &&
-              activeContext.request.requestId === resolvedRequestId)
+              activeContext.request.requestId === resolvedRequestId &&
+              isRequestReconciliationResolved(
+                activeContext.request,
+                resolvedAttempts,
+              ))
           ) {
             clearLastRestoreToast();
           }
