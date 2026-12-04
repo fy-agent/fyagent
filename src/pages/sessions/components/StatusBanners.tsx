@@ -187,7 +187,7 @@ export function StatusBanners({
               无法确定最终答复 · 此来源暂不可导出
             </div>
             <div className="fy-status-banner-desc">
-              该会话缺少完整回复记录，暂无法导出最终答复。
+              无法从现有记录判定最终答复，暂无法导出此会话。
             </div>
           </div>
         </div>

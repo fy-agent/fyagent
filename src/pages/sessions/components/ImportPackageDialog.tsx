@@ -162,7 +162,12 @@ export interface ImportPackageDialogProps {
   originRef: DialogOriginRef | undefined;
   onImportSuccess?: (
     attempts: RestoreAttempt[],
-    meta?: { autoVerified: boolean; completeSelection?: boolean },
+    meta?: {
+      autoVerified: boolean;
+      completeSelection?: boolean;
+      packageKey?: string;
+      requestId?: string;
+    },
   ) => void;
   onReviewRestore?: () => Promise<RestoreAttempt[]>;
   onVerifyReadback?: (attemptId: string) => Promise<RestoreAttempt>;
@@ -696,6 +701,11 @@ export function ImportPackageDialog({
       onImportSuccess?.(finalAttempts, {
         autoVerified: ranAutoVerify,
         completeSelection,
+        packageKey: `${request.packagePath}::${readResult.package.sessions
+          .map((s) => s.snapshotId)
+          .sort()
+          .join(",")}`,
+        requestId: request.requestId,
       });
     } catch (err) {
       if (executionToken !== activeExecutionTokenRef.current) return;
@@ -724,10 +734,14 @@ export function ImportPackageDialog({
             (previous) => previous.attemptId === attempt.attemptId,
           ),
       );
-      const selected = Array.from(selectedSnapshotIds);
+      const expectedSnapshotIds = frozenRequestRef.current
+        ? frozenRequestRef.current.snapshotIds
+        : restoreResult
+          ? restoreResult.map((item) => item.snapshotId)
+          : Array.from(selectedSnapshotIds);
       const complete =
-        selected.length > 0 &&
-        selected.every((id) =>
+        expectedSnapshotIds.length > 0 &&
+        expectedSnapshotIds.every((id) =>
           relevant.some(
             (attempt) =>
               attempt.snapshotId === id &&
@@ -757,6 +771,13 @@ export function ImportPackageDialog({
         onImportSuccess?.(finalAttempts, {
           autoVerified: true,
           completeSelection: true,
+          packageKey: readResult
+            ? `${packagePath.trim()}::${readResult.package.sessions
+                .map((s) => s.snapshotId)
+                .sort()
+                .join(",")}`
+            : undefined,
+          requestId: frozenRequestRef.current?.requestId,
         });
       }
     } catch (err) {
@@ -793,9 +814,12 @@ export function ImportPackageDialog({
       } else {
         setRestoreError(null);
       }
+      const expectedSnapshotIds = frozenRequestRef.current
+        ? frozenRequestRef.current.snapshotIds
+        : next.map((item) => item.snapshotId);
       const completeSelection =
-        selectedSnapshotIds.size > 0 &&
-        Array.from(selectedSnapshotIds).every((id) =>
+        expectedSnapshotIds.length > 0 &&
+        expectedSnapshotIds.every((id) =>
           next.some(
             (item) =>
               item.snapshotId === id &&
@@ -817,6 +841,13 @@ export function ImportPackageDialog({
         onImportSuccess?.(next, {
           autoVerified: true,
           completeSelection: true,
+          packageKey: readResult
+            ? `${packagePath.trim()}::${readResult.package.sessions
+                .map((s) => s.snapshotId)
+                .sort()
+                .join(",")}`
+            : undefined,
+          requestId: frozenRequestRef.current?.requestId,
         });
       }
     } catch (error) {
@@ -865,10 +896,15 @@ export function ImportPackageDialog({
   };
 
   // Determine result banner presentation using shared classifier
+  const expectedSnapshotIds = frozenRequest
+    ? frozenRequest.snapshotIds
+    : restoreResult
+      ? restoreResult.map((attempt) => attempt.snapshotId)
+      : Array.from(selectedSnapshotIds);
   const hasIncompleteSelection = Boolean(
     restoreResult &&
       restoreResult.length > 0 &&
-      !Array.from(selectedSnapshotIds).every((id) =>
+      !expectedSnapshotIds.every((id) =>
         restoreResult.some(
           (attempt) =>
             attempt.snapshotId === id &&
@@ -879,9 +915,15 @@ export function ImportPackageDialog({
   const canRetry = restoreResult
     ? canRetryRestoreRequest(restoreResult, frozenRequest)
     : false;
+  const canRetryButtonEnabled =
+    canRetry &&
+    !isRestoring &&
+    !isAutoVerifying &&
+    !reviewing &&
+    probeSupport.supported;
   const classification = classifyRestoreResults(restoreResult, {
     hasIncompleteSelection,
-    canRetryBatch: canRetry,
+    canRetryBatch: canRetryButtonEnabled,
   });
 
   const targetProviderLabel =
@@ -923,12 +965,7 @@ export function ImportPackageDialog({
             </Button>
             {canRetry && (
               <Button
-                disabled={
-                  isRestoring ||
-                  isAutoVerifying ||
-                  reviewing ||
-                  !probeSupport.supported
-                }
+                disabled={!canRetryButtonEnabled}
                 onClick={() => {
                   if (frozenRequestRef.current)
                     void handleExecuteRestore(frozenRequestRef.current);

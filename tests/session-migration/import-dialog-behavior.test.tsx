@@ -392,6 +392,57 @@ describe("session package import behavior", () => {
     expect(onRestore.mock.calls[1][0]).toEqual(onRestore.mock.calls[0][0]);
   });
 
+  it("does not tell the user to click retry directly when the target client becomes unsupported", async () => {
+    const user = userEvent.setup();
+    const onRestore = vi.fn(async (request: RestoreRequest) => [
+      {
+        ...attempt("failed"),
+        requestId: request.requestId,
+        snapshotId: request.snapshotIds[0],
+      },
+    ]);
+    const props = {
+      onReadPackage: vi.fn(async () => multiProviderPackage()),
+      onRestore,
+      onPickPackageFile: vi.fn(async () => "/tmp/package.json"),
+      onPickDirectory: vi.fn(async () => "/tmp/target-workspace"),
+      initialTargetWorkspace: "/tmp/target-workspace",
+      originRef: undefined,
+    };
+    const { rerender } = render(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={{ codex: probe("codex", true) }}
+      />,
+    );
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    await screen.findByText(
+      "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+      { exact: true },
+    );
+
+    rerender(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={{ codex: probe("codex", false) }}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "重试同一恢复" })).toBeDisabled();
+    expect(
+      screen.queryByText(
+        "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+        { exact: true },
+      ),
+    ).not.toBeInTheDocument();
+  });
+
   it("resolves a missing response from the matching receipt instead of writing again", async () => {
     const user = userEvent.setup();
     const onRestore = vi.fn(

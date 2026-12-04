@@ -473,6 +473,133 @@ describe("session migration page batch export behavior", () => {
     },
   );
 
+  it("aligns page failure toast retry guidance with retryable batch state and isolates previous package requests across packages", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    const basePkg = sessionPackageSchema.parse(sessionPackageSample());
+    const pkgA = sessionPackageSchema.parse({
+      ...basePkg,
+      sessions: [
+        basePkg.sessions[0],
+        {
+          ...basePkg.sessions[0],
+          snapshotId: `fys1:${"2".repeat(64)}`,
+          origin: {
+            ...basePkg.sessions[0].origin,
+            originId: "22222222-2222-4222-8222-222222222222",
+            sessionId: "session-b",
+          },
+        },
+      ],
+    });
+    const pkgBSnapshot1 = `fys1:${"3".repeat(64)}`;
+    const pkgBSnapshot2 = `fys1:${"4".repeat(64)}`;
+    const pkgBAttempt = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1",
+        requestId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2",
+        snapshotId: pkgBSnapshot1,
+        stage: "nativeWritten",
+      }),
+    );
+    const pkgB = sessionPackageSchema.parse({
+      ...basePkg,
+      sessions: [
+        {
+          ...basePkg.sessions[0],
+          snapshotId: pkgBSnapshot1,
+          origin: {
+            ...basePkg.sessions[0].origin,
+            originId: "33333333-3333-4333-8333-333333333333",
+            sessionId: "session-c",
+          },
+        },
+        {
+          ...basePkg.sessions[0],
+          snapshotId: pkgBSnapshot2,
+          origin: {
+            ...basePkg.sessions[0].origin,
+            originId: "44444444-4444-4444-8444-444444444444",
+            sessionId: "session-d",
+          },
+        },
+      ],
+    });
+
+    configureSupportedImport(ports, []);
+    let currentPkg: "A" | "B" = "A";
+    ports.sessions.readSessionPackage = vi.fn(async () =>
+      currentPkg === "A"
+        ? { package: pkgA, attempts: [] }
+        : { package: pkgB, attempts: [pkgBAttempt] },
+    );
+    let restoreCall = 0;
+    ports.sessions.restoreSessionPackage = vi.fn(
+      async (request: {
+        snapshotIds: string[];
+        requestId: string;
+        targetWorkspace: string;
+      }) => {
+        restoreCall += 1;
+        return request.snapshotIds.map((snapshotId: string, idx: number) =>
+          restoreAttemptSchema.parse(
+            restoreAttemptSample({
+              attemptId: `11111111-1111-4111-8111-0000000000${restoreCall}${idx}`,
+              requestId: request.requestId,
+              snapshotId,
+              targetWorkspace: request.targetWorkspace,
+              stage: restoreCall === 1 ? "failed" : "nativeReadbackVerified",
+            }),
+          ),
+        );
+      },
+    );
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => [pkgBAttempt]);
+    ports.sessions.listRestoreAttempts = vi.fn(async () => [pkgBAttempt]);
+    ports.sessions.verifyNativeReadback = vi.fn(async () =>
+      restoreAttemptSchema.parse({
+        ...pkgBAttempt,
+        stage: "nativeReadbackVerified",
+      }),
+    );
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // 1) Package A first fails cleanly on all selected items -> both dialog & page toast show retryable copy
+    const dialogA = await executePageImport(user);
+    const matches = await screen.findAllByText(
+      "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+      { exact: true },
+    );
+    expect(matches.length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/不要重新提交整个批次/u)).not.toBeInTheDocument();
+
+    // Retry Package A to clean completion, then close dialog
+    await user.click(
+      within(dialogA).getByRole("button", { name: "重试同一恢复" }),
+    );
+    await screen.findByText(/已确认保存 2 个会话/u);
+    await user.click(within(dialogA).getByRole("button", { name: "完成" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 2) Switch to Package B (which already has 1 pending nativeWritten attempt) and reconcile/verify it
+    currentPkg = "B";
+    await user.click(screen.getByRole("button", { name: /导入会话包/u }));
+    const dialogB = await screen.findByRole("dialog");
+    await user.click(within(dialogB).getByRole("button", { name: "选择文件" }));
+    await user.click(
+      within(dialogB).getByRole("button", { name: "解析会话包" }),
+    );
+    await within(dialogB).findByText("已写入，待读回验证", { exact: true });
+    await user.click(
+      within(dialogB).getByRole("button", { name: "重新核对导入结果" }),
+    );
+    expect(await screen.findByText(/已确认保存 1 个会话/u)).toBeVisible();
+  });
+
   it("shows a probe failure as unknown instead of claiming not installed", async () => {
     const user = userEvent.setup();
     const ports = pagePorts({

@@ -75,13 +75,14 @@ through ordinary save without an Undo Toast, while bulk Skill/MCP assignments
 use explicit preview-then-confirm (`预览所选 -> 确认执行` or matrix draft apply)
 and record an atomic batch snapshot with undo support.
 
-`SavePlanWorkspace` and `ChangePlanWorkspace` are reserved for elevated-risk
-plans (for example, `hasElevatedPlanRisk(nextPlan)`), preview/apply recovery
+`SavePlanWorkspace` and `ChangePlanWorkspace` are used for in-progress queued or
+running jobs (`planned` / `running`), elevated-risk plans requiring pre-apply
+review (for example, `hasElevatedPlanRisk(nextPlan)`), preview/apply recovery
 states, and explicit saved Codex source switching in Auth. When a Codex or
-WorkBuddy form save enters `SavePlanWorkspace` due to elevated risk or preview
-recovery, keep the submitted draft while previewing and return to that draft
-when the workspace closes without applying. Neither preview creation nor
-cancellation writes files.
+WorkBuddy form save enters `SavePlanWorkspace` before apply due to elevated risk
+or preview recovery, keep the submitted draft while previewing and return to
+that draft when the workspace closes without applying. Neither preview creation
+nor cancellation writes files.
 
 When a confirmation workspace is shown before admission, display the concise
 operation summary, deduplicated native write scope, and actionable warnings.
@@ -206,9 +207,10 @@ apply still sends only the existing opaque plan identity/digest.
 ## 5. Good / Base / Bad Cases
 
 - **Good:** Models creates a typed Codex/WorkBuddy plan from the mounted draft,
-  applies `{planId, planDigest}` directly when ready without elevated risk (or
-  renders `SavePlanWorkspace` on elevated risk/recovery), observes the parsed
-  job through `useChangeJob`, and commits state only after owner readback.
+  applies `{planId, planDigest}` directly when ready without elevated risk (and
+  renders `SavePlanWorkspace` while queued/running, on elevated risk, or on
+  recovery), observes the parsed job through `useChangeJob`, and commits state
+  only after owner readback.
 - **Good:** Auth switches a saved Codex source, keeps the admitted job visible
   after `currentId` changes, then rereads both Provider and account authority.
 - **Base:** a persistent route is hidden while a native job continues. Query

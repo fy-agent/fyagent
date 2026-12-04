@@ -44,6 +44,7 @@ import {
 } from "../../shared/features/session-migration";
 
 import {
+  canRetryRestoreRequest,
   readFailureFeedback,
   restoreAttemptFeedback,
   type SessionFailureFeedback,
@@ -639,7 +640,11 @@ export function SessionsPage() {
     [ports.sessions],
   );
 
-  const lastRestoreRequestRef = useRef<RestoreRequest | null>(null);
+  const currentImportPackageKeyRef = useRef<string | null>(null);
+  const lastRestoreContextRef = useRef<{
+    packageKey: string | null;
+    request: RestoreRequest;
+  } | null>(null);
 
   const isCompleteRestoreSelection = (
     request: RestoreRequest | null,
@@ -656,7 +661,10 @@ export function SessionsPage() {
   };
 
   const handleRestore = async (request: RestoreRequest) => {
-    lastRestoreRequestRef.current = request;
+    lastRestoreContextRef.current = {
+      packageKey: currentImportPackageKeyRef.current,
+      request,
+    };
     let res: RestoreAttempt[];
     try {
       res = await ports.sessions.restoreSessionPackage(request);
@@ -666,8 +674,13 @@ export function SessionsPage() {
     }
     const hasIncompleteSelection =
       res.length > 0 && !isCompleteRestoreSelection(request, res);
+    const canRetryBatch =
+      canRetryRestoreRequest(res, request) &&
+      isProviderRestoreSupported(importProbes?.[request.targetProviderId])
+        .supported;
     const classification = classifyRestoreResults(res, {
       hasIncompleteSelection,
+      canRetryBatch,
     });
 
     if (
@@ -1141,7 +1154,15 @@ export function SessionsPage() {
       <ImportPackageDialog
         open={importOpen}
         onOpenChange={setImportOpen}
-        onReadPackage={(path) => ports.sessions.readSessionPackage(path)}
+        onReadPackage={async (path) => {
+          const res = await ports.sessions.readSessionPackage(path);
+          currentImportPackageKeyRef.current = `${path.trim()}::${res.package.sessions
+            .map((s) => s.snapshotId)
+            .sort()
+            .join(",")}`;
+          lastRestoreContextRef.current = null;
+          return res;
+        }}
         onRestore={handleRestore}
         onReviewRestore={handleReviewRestore}
         onVerifyReadback={async (attemptId) => {
@@ -1160,11 +1181,18 @@ export function SessionsPage() {
         originRef={importOriginRef}
         onImportSuccess={(verifiedAttempts, meta) => {
           void refreshSessions();
+          const activeContext = lastRestoreContextRef.current;
+          const matchesActiveRequest =
+            activeContext !== null &&
+            activeContext.packageKey ===
+              (meta?.packageKey ?? currentImportPackageKeyRef.current) &&
+            meta?.requestId !== undefined &&
+            activeContext.request.requestId === meta.requestId;
           const hasIncompleteSelection =
             meta?.completeSelection === false ||
-            (lastRestoreRequestRef.current !== null &&
+            (matchesActiveRequest &&
               !isCompleteRestoreSelection(
-                lastRestoreRequestRef.current,
+                activeContext.request,
                 verifiedAttempts,
               ));
           const classification = classifyRestoreResults(verifiedAttempts, {

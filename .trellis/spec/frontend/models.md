@@ -301,8 +301,9 @@ an apply instruction.
   Plan through `createCodexProviderUpsertPlan`; when the plan is `ready` without
   elevated risk (`!hasElevatedPlanRisk(plan)`), it applies only `{planId, planDigest}`
   immediately and emits the 10-second Undo Toast on completion, surfacing
-  `SavePlanWorkspace` only when the plan carries elevated risk or enters preview/apply
-  recovery.
+  `SavePlanWorkspace` when the admitted job is still queued/running (`planned` /
+  `running`), when the plan carries elevated risk requiring pre-apply review, or
+  when preview/apply enters a recovery state.
 - Codex image-extension and WebSocket choices exist only in the Codex request.
   The page sanitizes returned warning codes against the closed
   `CodexProviderMutationWarning` union.
@@ -387,9 +388,10 @@ keeps its API-key workflow, and a saved source is not live entitlement evidence.
 - Normal save captures the current draft revision and native expected revision,
   creates a WorkBuddy Change Plan, and applies `{planId, planDigest}` directly
   through `ChangePlansPort` when ready without elevated risk (emitting the
-  10-second Undo Toast on completion), surfacing `SavePlanWorkspace` only on
-  elevated risk or preview/apply recovery. A stale plan is regenerated rather
-  than retried with an old digest.
+  10-second Undo Toast on completion), surfacing `SavePlanWorkspace` when the
+  admitted job is queued/running (`planned` / `running`), when elevated risk
+  requires pre-apply review, or when preview/apply enters recovery. A stale plan
+  is regenerated rather than retried with an old digest.
 - Terminal Change Plan handling rereads both WorkBuddy queries. An unconfirmed
   job keeps writes blocked; success/warning commits the captured draft revision
   only when the job is not an unconfirmed authority state.
@@ -636,7 +638,7 @@ Correct:
 if (target === "codex") {
   const plan = await ports.changePlans.createCodexProviderUpsertPlan(request);
   // Apply immediately with plan.planId + plan.planDigest when ready without elevated risk;
-  // surface SavePlanWorkspace on elevated risk or preview/apply recovery.
+  // surface SavePlanWorkspace while a job is queued/running, on elevated risk, or on recovery.
 } else if (target === "claude") {
   const preview = await ports.providers.previewClaudeQuickSetup(request);
   // Apply the retained preview identity directly and handle per-file outcomes.
