@@ -1355,4 +1355,165 @@ describe("session migration page batch export behavior", () => {
       screen.queryByText("目标恢复调用 · 未收到完整结果"),
     ).not.toBeInTheDocument();
   });
+
+  it("does not return stale cached failed attempts when refresh fails and reconcileRestoreAttempts returns empty after a lost retry", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    let restoreCalls = 0;
+    let firstFailedAttempt: RestoreAttempt | null = null;
+    ports.sessions.restoreSessionPackage = vi.fn(
+      async (request: RestoreRequest) => {
+        restoreCalls += 1;
+        if (restoreCalls === 1) {
+          firstFailedAttempt = restoreAttemptSchema.parse(
+            restoreAttemptSample({
+              attemptId: "cccccccc-3333-4333-8333-333333333333",
+              requestId: request.requestId,
+              snapshotId: request.snapshotIds[0],
+              targetWorkspace: request.targetWorkspace,
+              stage: "failed",
+            }),
+          );
+          return [firstFailedAttempt];
+        }
+        throw new Error("retry ipc timeout");
+      },
+    );
+    let listShouldFail = false;
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      if (listShouldFail) {
+        throw new Error("db list failed");
+      }
+      return firstFailedAttempt ? [firstFailedAttempt] : [];
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    const retryBtn = await within(dialog).findByRole("button", {
+      name: "重试同一恢复",
+    });
+    expect(retryBtn).toBeEnabled();
+
+    // Retry loses response, and subsequent list refresh begins failing while reconcile returns []
+    listShouldFail = true;
+    await user.click(retryBtn);
+    await within(dialog).findByText("目标恢复调用 · 未收到完整结果");
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "重新核对导入结果" }),
+    );
+    await waitFor(() =>
+      expect(ports.sessions.reconcileRestoreAttempts).toHaveBeenCalledTimes(1),
+    );
+    expect(
+      within(dialog).queryByText("本次未向目标位置写入会话记录。", {
+        exact: true,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "重试同一恢复" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "确认恢复至目标软件" }),
+    ).toBeDisabled();
+  });
+
+  it("does not dismiss the unresolved page toast for a new copy request when reviewing an older failed attempt on the detail pane", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const pkgSample = sessionPackageSchema.parse(sessionPackageSample());
+    const sharedSnapshotId = pkgSample.sessions[0].snapshotId;
+    const oldFailedAttempt = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "dddddddd-4444-4444-8444-444444444444",
+        requestId: "00000000-0000-4000-8000-000000000099",
+        origin: pkgSample.sessions[0].origin,
+        snapshotId: sharedSnapshotId,
+        targetProviderId: "codex",
+        targetWorkspace: "/tmp/fyagent-session-migration",
+        stage: "failed",
+      }),
+    );
+    const ports = pagePorts({
+      preview: async () => previewA,
+    });
+    configureSupportedImport(ports, [oldFailedAttempt]);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("saveAsNewCopy timeout");
+    });
+    let newCopyResolved: RestoreAttempt | null = null;
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () =>
+      newCopyResolved ? [newCopyResolved] : [],
+    );
+    ports.sessions.listRestoreAttempts = vi.fn(async () =>
+      newCopyResolved
+        ? [oldFailedAttempt, newCopyResolved]
+        : [oldFailedAttempt],
+    );
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // Open import dialog, choose "另存为新副本", submit -> loses response and posts page toast
+    await user.click(screen.getByRole("button", { name: /导入会话包/u }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "选择文件" }));
+    await user.click(
+      within(dialog).getByRole("button", { name: "解析会话包" }),
+    );
+    await user.click(
+      await within(dialog).findByRole("radio", { name: /另存为新副本/u }),
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("目标恢复调用 · 未收到完整结果").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+    const newCopyReq = vi.mocked(ports.sessions.restoreSessionPackage).mock
+      .calls[0][0];
+    expect(newCopyReq.snapshotIds).toEqual([sharedSnapshotId]);
+
+    // Close dialog, switch to "恢复记录", select historical failed attempt, and click review on detail pane
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(await screen.findByText("恢复失败", { exact: true }));
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(ports.sessions.reconcileRestoreAttempts).toHaveBeenCalledTimes(1),
+    );
+
+    // Because only oldFailedAttempt (same snapshotId + targetProviderId, different requestId) exists, the new copy's unresolved toast MUST stay visible
+    expect(
+      screen.getByText("目标恢复调用 · 未收到完整结果", { exact: true }),
+    ).toBeVisible();
+
+    // Once newCopyReq itself resolves, reviewing from the detail pane dismisses the unresolved toast immediately
+    newCopyResolved = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "eeeeeeee-5555-4555-8555-555555555555",
+        requestId: newCopyReq.requestId,
+        origin: pkgSample.sessions[0].origin,
+        snapshotId: sharedSnapshotId,
+        targetProviderId: "codex",
+        targetWorkspace: newCopyReq.targetWorkspace,
+        stage: "failed",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText("目标恢复调用 · 未收到完整结果"),
+      ).not.toBeInTheDocument(),
+    );
+  });
 });

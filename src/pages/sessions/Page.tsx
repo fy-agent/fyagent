@@ -664,9 +664,13 @@ export function SessionsPage() {
   const lastRestoreContextRef = useRef<{
     packageKey: string | null;
     request: RestoreRequest;
+    unresolved: boolean;
   } | null>(null);
 
   const clearLastRestoreToast = useCallback(() => {
+    if (lastRestoreContextRef.current) {
+      lastRestoreContextRef.current.unresolved = false;
+    }
     if (lastRestoreToastIdRef.current !== null) {
       dismissToast(lastRestoreToastIdRef.current);
       lastRestoreToastIdRef.current = null;
@@ -692,11 +696,17 @@ export function SessionsPage() {
     lastRestoreContextRef.current = {
       packageKey: currentImportPackageKeyRef.current,
       request,
+      unresolved: false,
     };
     let res: RestoreAttempt[];
     try {
       res = await ports.sessions.restoreSessionPackage(request);
     } catch (err) {
+      if (
+        lastRestoreContextRef.current?.request.requestId === request.requestId
+      ) {
+        lastRestoreContextRef.current.unresolved = true;
+      }
       const unresolved = unresolvedRestoreFeedback(err);
       lastRestoreToastIdRef.current = notify({
         tone: "error",
@@ -942,14 +952,17 @@ export function SessionsPage() {
           queryClient.setQueryData(["sessions-attempts"], receipts);
         }
       } catch (refreshError) {
+        if (reconciled.length === 0) {
+          throw refreshError;
+        }
+        receipts = reconciled;
         const cached =
           queryClient.getQueryData<RestoreAttempt[]>(["sessions-attempts"]) ??
           attempts;
-        if (reconciled.length === 0 && cached.length === 0) {
-          throw refreshError;
-        }
-        receipts = mergeRestoreAttempts(cached, reconciled);
-        queryClient.setQueryData(["sessions-attempts"], receipts);
+        queryClient.setQueryData(
+          ["sessions-attempts"],
+          mergeRestoreAttempts(cached, reconciled),
+        );
       }
       setReadbackErrors((prev) => {
         if (prev.size === 0) return prev;
@@ -1174,11 +1187,16 @@ export function SessionsPage() {
           onReviewRestoreWithFeedback={(attempt) =>
             void handleReviewRestore()
               .then((receipts) => {
-                const activeReq =
-                  lastRestoreContextRef.current?.request ?? null;
+                const activeContext = lastRestoreContextRef.current;
+                if (!activeContext?.unresolved) return;
+                const matchingActiveReceipts = receipts.filter(
+                  (item) => item.requestId === activeContext.request.requestId,
+                );
                 if (
-                  !activeReq ||
-                  isCompleteRestoreSelection(activeReq, receipts)
+                  isCompleteRestoreSelection(
+                    activeContext.request,
+                    matchingActiveReceipts,
+                  )
                 ) {
                   clearLastRestoreToast();
                 }
@@ -1230,7 +1248,16 @@ export function SessionsPage() {
         }}
         onRestore={handleRestore}
         onReviewRestore={handleReviewRestore}
-        onReviewResolved={() => clearLastRestoreToast()}
+        onReviewResolved={(_attempts, resolvedRequestId) => {
+          const activeContext = lastRestoreContextRef.current;
+          if (
+            !activeContext?.unresolved ||
+            (resolvedRequestId !== undefined &&
+              activeContext.request.requestId === resolvedRequestId)
+          ) {
+            clearLastRestoreToast();
+          }
+        }}
         onVerifyReadback={async (attemptId) => {
           try {
             return await ports.sessions.verifyNativeReadback(attemptId);

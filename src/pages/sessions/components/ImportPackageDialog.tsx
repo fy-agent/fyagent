@@ -170,7 +170,7 @@ export interface ImportPackageDialogProps {
     },
   ) => void;
   onReviewRestore?: () => Promise<RestoreAttempt[]>;
-  onReviewResolved?: (attempts: RestoreAttempt[]) => void;
+  onReviewResolved?: (attempts: RestoreAttempt[], requestId?: string) => void;
   onVerifyReadback?: (attemptId: string) => Promise<RestoreAttempt>;
   onOpenRestoredSession?: (
     attemptId: string,
@@ -806,7 +806,7 @@ export function ImportPackageDialog({
           (finalAttempts.some((attempt) => attempt.stage === "failed") &&
             !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)),
       );
-      onReviewResolved?.(finalAttempts);
+      onReviewResolved?.(finalAttempts, frozenRequestRef.current?.requestId);
       if (
         !readbackFailure &&
         classifyRestoreResults(finalAttempts).isAllCleanSuccess
@@ -881,7 +881,7 @@ export function ImportPackageDialog({
           !completeSelection,
       );
       if (completeSelection) {
-        onReviewResolved?.(next);
+        onReviewResolved?.(next, frozenRequestRef.current?.requestId);
       }
       if (
         completeSelection &&
@@ -1271,12 +1271,18 @@ export function ImportPackageDialog({
                 </div>
                 <p className="fy-conflict-desc">
                   {probeSupport.reason ||
-                    "当前客户端未安装或版本不受支持，禁止执行写入恢复。"}
+                    (unconfirmedRequest || isRestoring || isAutoVerifying
+                      ? "当前客户端暂不可用，请先检查软件安装与运行状态。"
+                      : "当前客户端未安装或版本不受支持，禁止执行写入恢复。")}
                 </p>
                 <p className="fy-conflict-desc">
-                  {localProbes === null
-                    ? "等待本次探测结果，尚未调用目标恢复。"
-                    : "目标能力拒绝：未调用目标恢复，未写入目标会话。"}
+                  {unconfirmedRequest || isRestoring || isAutoVerifying
+                    ? localProbes === null
+                      ? "正在检测目标软件状态；本轮导入结果待核对，请勿重复提交。"
+                      : "当前无法连接目标软件，请先检查软件状态后再重新核对导入结果。"
+                    : localProbes === null
+                      ? "等待本次探测结果，尚未调用目标恢复。"
+                      : "目标能力拒绝：未调用目标恢复，未写入目标会话。"}
                 </p>
               </div>
             ) : (

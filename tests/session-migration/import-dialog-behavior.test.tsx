@@ -496,6 +496,81 @@ describe("session package import behavior", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("does not claim no restore was invoked or written when probe fails while an unconfirmed request is pending", async () => {
+    const user = userEvent.setup();
+    let count = 0;
+    const onRestore = vi.fn(async (request: RestoreRequest) => {
+      count += 1;
+      if (count > 1) throw new Error("timeout");
+      return [
+        {
+          ...attempt("failed"),
+          requestId: request.requestId,
+          snapshotId: request.snapshotIds[0],
+        },
+      ];
+    });
+    const props = {
+      onReadPackage: vi.fn(async () => multiProviderPackage()),
+      onRestore,
+      onPickPackageFile: vi.fn(async () => "/tmp/package.json"),
+      onPickDirectory: vi.fn(async () => "/tmp/target-workspace"),
+      initialTargetWorkspace: "/tmp/target-workspace",
+      originRef: undefined,
+    };
+    const { rerender } = render(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={{ codex: probe("codex", true) }}
+      />,
+    );
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "重试同一恢复" }),
+    );
+    await screen.findByText("目标恢复调用 · 未收到完整结果");
+
+    // Simulate reopening dialog: probe initially null, then probe fails
+    rerender(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={null}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "正在检测目标软件状态；本轮导入结果待核对，请勿重复提交。",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/未调用目标恢复|未写入目标会话|尚未调用目标恢复/u),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={{ codex: probe("codex", false) }}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "当前无法连接目标软件，请先检查软件状态后再重新核对导入结果。",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/未调用目标恢复|未写入目标会话|尚未调用目标恢复/u),
+    ).not.toBeInTheDocument();
+  });
+
   it("resolves a missing response from the matching receipt instead of writing again", async () => {
     const user = userEvent.setup();
     const onRestore = vi.fn(
