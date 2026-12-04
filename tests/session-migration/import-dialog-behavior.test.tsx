@@ -379,6 +379,13 @@ describe("session package import behavior", () => {
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
     await screen.findByText("本次未向目标位置写入会话记录。");
+    expect(
+      screen.getByText(
+        "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/不要重新提交整个批次/u)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "重试同一恢复" }));
     await screen.findByText("已写入，待读回验证", { exact: true });
@@ -528,6 +535,7 @@ describe("session package import behavior", () => {
       ).not.toBeInTheDocument();
       if (stage === "failed") {
         expect(screen.getByText(/目标数据库正在被占用/u)).toBeInTheDocument();
+        expect(screen.getByText(/不要重新提交整个批次/u)).toBeInTheDocument();
         expect(screen.queryByText(/"database_locked"/u)).toBeNull();
       }
     },

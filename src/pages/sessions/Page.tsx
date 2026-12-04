@@ -639,7 +639,24 @@ export function SessionsPage() {
     [ports.sessions],
   );
 
+  const lastRestoreRequestRef = useRef<RestoreRequest | null>(null);
+
+  const isCompleteRestoreSelection = (
+    request: RestoreRequest | null,
+    returnedAttempts: RestoreAttempt[],
+  ) => {
+    if (!request || request.snapshotIds.length === 0) return false;
+    return request.snapshotIds.every((id) =>
+      returnedAttempts.some(
+        (attempt) =>
+          attempt.snapshotId === id &&
+          attempt.targetProviderId === request.targetProviderId,
+      ),
+    );
+  };
+
   const handleRestore = async (request: RestoreRequest) => {
+    lastRestoreRequestRef.current = request;
     let res: RestoreAttempt[];
     try {
       res = await ports.sessions.restoreSessionPackage(request);
@@ -647,7 +664,11 @@ export function SessionsPage() {
       await refreshRestoreAttempts().catch(() => undefined);
       void refreshSessions();
     }
-    const classification = classifyRestoreResults(res);
+    const hasIncompleteSelection =
+      res.length > 0 && !isCompleteRestoreSelection(request, res);
+    const classification = classifyRestoreResults(res, {
+      hasIncompleteSelection,
+    });
 
     if (
       classification.kind === "empty" ||
@@ -1139,9 +1160,20 @@ export function SessionsPage() {
         originRef={importOriginRef}
         onImportSuccess={(verifiedAttempts, meta) => {
           void refreshSessions();
+          const hasIncompleteSelection =
+            meta?.completeSelection === false ||
+            (lastRestoreRequestRef.current !== null &&
+              !isCompleteRestoreSelection(
+                lastRestoreRequestRef.current,
+                verifiedAttempts,
+              ));
+          const classification = classifyRestoreResults(verifiedAttempts, {
+            hasIncompleteSelection,
+          });
           if (
             meta?.autoVerified &&
-            classifyRestoreResults(verifiedAttempts).isAllCleanSuccess &&
+            !hasIncompleteSelection &&
+            classification.isAllCleanSuccess &&
             verifiedAttempts.length > 0
           ) {
             const pId = verifiedAttempts[0].targetProviderId;

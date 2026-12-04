@@ -162,7 +162,7 @@ export interface ImportPackageDialogProps {
   originRef: DialogOriginRef | undefined;
   onImportSuccess?: (
     attempts: RestoreAttempt[],
-    meta?: { autoVerified: boolean },
+    meta?: { autoVerified: boolean; completeSelection?: boolean },
   ) => void;
   onReviewRestore?: () => Promise<RestoreAttempt[]>;
   onVerifyReadback?: (attemptId: string) => Promise<RestoreAttempt>;
@@ -678,19 +678,25 @@ export function ImportPackageDialog({
       if (readbackFailure) {
         setRestoreError(readbackFailure);
       }
+      const completeSelection =
+        request.snapshotIds.length > 0 &&
+        request.snapshotIds.every((id) =>
+          finalAttempts.some(
+            (attempt) =>
+              attempt.snapshotId === id &&
+              attempt.targetProviderId === request.targetProviderId,
+          ),
+        );
       setUnconfirmedRequest(
         hasUnconfirmedRestore(finalAttempts) ||
           (finalAttempts.some((attempt) => attempt.stage === "failed") &&
             !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)) ||
-          !request.snapshotIds.every((id) =>
-            finalAttempts.some(
-              (attempt) =>
-                attempt.snapshotId === id &&
-                attempt.targetProviderId === request.targetProviderId,
-            ),
-          ),
+          !completeSelection,
       );
-      onImportSuccess?.(finalAttempts, { autoVerified: ranAutoVerify });
+      onImportSuccess?.(finalAttempts, {
+        autoVerified: ranAutoVerify,
+        completeSelection,
+      });
     } catch (err) {
       if (executionToken !== activeExecutionTokenRef.current) return;
       setUnconfirmedRequest(true);
@@ -748,7 +754,10 @@ export function ImportPackageDialog({
             !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)),
       );
       if (ranAutoVerify && !readbackFailure) {
-        onImportSuccess?.(finalAttempts, { autoVerified: true });
+        onImportSuccess?.(finalAttempts, {
+          autoVerified: true,
+          completeSelection: true,
+        });
       }
     } catch (err) {
       if (token === activeExecutionTokenRef.current)
@@ -784,20 +793,31 @@ export function ImportPackageDialog({
       } else {
         setRestoreError(null);
       }
+      const completeSelection =
+        selectedSnapshotIds.size > 0 &&
+        Array.from(selectedSnapshotIds).every((id) =>
+          next.some(
+            (item) =>
+              item.snapshotId === id &&
+              item.targetProviderId === selectedTargetProviderId,
+          ),
+        );
       setUnconfirmedRequest(
         hasUnconfirmedRestore(next) ||
           (next.some((item) => item.stage === "failed") &&
             !canRetryRestoreRequest(next, frozenRequestRef.current)) ||
-          !Array.from(selectedSnapshotIds).every((id) =>
-            next.some(
-              (item) =>
-                item.snapshotId === id &&
-                item.targetProviderId === selectedTargetProviderId,
-            ),
-          ),
+          !completeSelection,
       );
-      if (classifyRestoreResults(next).isAllCleanSuccess) {
-        onImportSuccess?.(next, { autoVerified: true });
+      if (
+        completeSelection &&
+        classifyRestoreResults(next, {
+          hasIncompleteSelection: !completeSelection,
+        }).isAllCleanSuccess
+      ) {
+        onImportSuccess?.(next, {
+          autoVerified: true,
+          completeSelection: true,
+        });
       }
     } catch (error) {
       if (token === activeExecutionTokenRef.current)
@@ -856,12 +876,13 @@ export function ImportPackageDialog({
         ),
       ),
   );
-  const classification = classifyRestoreResults(restoreResult, {
-    hasIncompleteSelection,
-  });
   const canRetry = restoreResult
     ? canRetryRestoreRequest(restoreResult, frozenRequest)
     : false;
+  const classification = classifyRestoreResults(restoreResult, {
+    hasIncompleteSelection,
+    canRetryBatch: canRetry,
+  });
 
   const targetProviderLabel =
     PROVIDER_LABELS[selectedTargetProviderId] ?? selectedTargetProviderId;

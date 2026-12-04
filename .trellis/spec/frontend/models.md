@@ -385,9 +385,11 @@ keeps its API-key workflow, and a saved source is not live entitlement evidence.
   the write request. A model ID containing the submitted API key is rejected
   before save.
 - Normal save captures the current draft revision and native expected revision,
-  shows `ModelsWriteConfirmDialog`, creates a WorkBuddy Change Plan, and applies
-  through `ChangePlansPort`. A stale plan is regenerated rather than retried
-  with an old digest.
+  creates a WorkBuddy Change Plan, and applies `{planId, planDigest}` directly
+  through `ChangePlansPort` when ready without elevated risk (emitting the
+  10-second Undo Toast on completion), surfacing `SavePlanWorkspace` only on
+  elevated risk or preview/apply recovery. A stale plan is regenerated rather
+  than retried with an old digest.
 - Terminal Change Plan handling rereads both WorkBuddy queries. An unconfirmed
   job keeps writes blocked; success/warning commits the captured draft revision
   only when the job is not an unconfirmed authority state.
@@ -633,10 +635,11 @@ Correct:
 ```ts
 if (target === "codex") {
   const plan = await ports.changePlans.createCodexProviderUpsertPlan(request);
-  // Show parsed preview; apply later with plan.planId + plan.planDigest only.
+  // Apply immediately with plan.planId + plan.planDigest when ready without elevated risk;
+  // surface SavePlanWorkspace on elevated risk or preview/apply recovery.
 } else if (target === "claude") {
   const preview = await ports.providers.previewClaudeQuickSetup(request);
-  // Show the parsed scope; confirmation consumes this identity only.
+  // Apply the retained preview identity directly and handle per-file outcomes.
   const result = await ports.providers.applyClaudeQuickSetupPreview({
     previewId: preview.previewId,
   });

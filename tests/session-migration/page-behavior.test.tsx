@@ -412,6 +412,67 @@ describe("session migration page batch export behavior", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each(["nativeReadbackVerified", "nativeWritten"] as const)(
+    "does not emit a global success toast when only a subset of selected snapshots returns (%s)",
+    async (initialStage) => {
+      const user = userEvent.setup();
+      const ports = pagePorts({
+        preview: async () => migrationPreview("codex", "session-a", 1),
+      });
+      const basePkg = sessionPackageSchema.parse(sessionPackageSample());
+      const secondSnapshotId = `fys1:${"2".repeat(64)}`;
+      const twoSessionPackage = sessionPackageSchema.parse({
+        ...basePkg,
+        sessions: [
+          basePkg.sessions[0],
+          {
+            ...basePkg.sessions[0],
+            snapshotId: secondSnapshotId,
+            origin: {
+              ...basePkg.sessions[0].origin,
+              originId: "22222222-2222-4222-8222-222222222222",
+              sessionId: "session-b",
+            },
+          },
+        ],
+      });
+      const returnedAttempt = restoreAttemptSchema.parse(
+        restoreAttemptSample({
+          snapshotId: basePkg.sessions[0].snapshotId,
+          stage: initialStage,
+        }),
+      );
+      configureSupportedImport(ports, [returnedAttempt]);
+      ports.sessions.readSessionPackage = vi.fn(async () => ({
+        package: twoSessionPackage,
+        attempts: [],
+      }));
+      ports.sessions.verifyNativeReadback = vi.fn(async () =>
+        restoreAttemptSchema.parse({
+          ...returnedAttempt,
+          stage: "nativeReadbackVerified",
+        }),
+      );
+
+      renderPage(ports);
+      await screen.findByText("来源 A", { exact: true });
+
+      const dialog = await executePageImport(user);
+      expect(
+        await within(dialog).findByText("尚未收到完整导入结果", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      expect(screen.queryByText(/已确认保存/u)).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("已恢复到 Codex", {
+          exact: true,
+          selector: ":not(.fy-attempt-stage-pill)",
+        }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
   it("shows a probe failure as unknown instead of claiming not installed", async () => {
     const user = userEvent.setup();
     const ports = pagePorts({

@@ -274,31 +274,43 @@ describe("session migration verification presentation", () => {
       }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByText(/无法可靠确定最终答复原文/u),
+      screen.queryByText("该会话缺少完整回复记录，暂无法导出最终答复。", {
+        exact: true,
+      }),
     ).not.toBeInTheDocument();
 
     rerender(<StatusBanners hasIncompleteTurn isIndeterminate />);
     expect(
       screen.getByText("无法确定最终答复 · 此来源暂不可导出", { exact: true }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/无法可靠确定最终答复原文/u)).toBeInTheDocument();
+    expect(
+      screen.getByText("该会话缺少完整回复记录，暂无法导出最终答复。", {
+        exact: true,
+      }),
+    ).toBeInTheDocument();
 
     render(
       <ConversationStream
         turns={[
           {
             turnNumber: 1,
-            userMessage: { seq: 0, kind: "userText", text: "Q" },
+            userMessage: { seq: 0, kind: "userText", text: "Q1" },
             isIncomplete: false,
             isIndeterminate: true,
+          },
+          {
+            turnNumber: 2,
+            userMessage: { seq: 1, kind: "userText", text: "Q2" },
+            isIncomplete: true,
+            isIndeterminate: false,
           },
         ]}
         rawMessages={[]}
       />,
     );
     expect(
-      screen.getByText("本轮未生成完整回复", { exact: true }),
-    ).toBeInTheDocument();
+      screen.getAllByText("本轮未生成完整回复", { exact: true }),
+    ).toHaveLength(2);
   });
   it("never presents native readback as a real model reply", () => {
     render(<StatusBanners stage="nativeReadbackVerified" />);
@@ -334,6 +346,16 @@ describe("session migration verification presentation", () => {
       isAllCleanSuccess: false,
       summaryTitle: "尚未收到完整导入结果",
     });
+    expect(
+      classifyRestoreResults([attempt({ stage: "failed" })], {
+        canRetryBatch: true,
+      }).summaryDescription,
+    ).toContain("可直接点击「重试同一恢复」重新执行");
+    expect(
+      classifyRestoreResults([attempt({ stage: "failed" })], {
+        canRetryBatch: false,
+      }).summaryDescription,
+    ).toContain("不要重新提交整个批次");
   });
 
   it("shows compatibility mode only for unverified Codex CLI versions and hides it for verified versions", () => {

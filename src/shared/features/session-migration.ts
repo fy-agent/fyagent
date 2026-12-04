@@ -1022,7 +1022,7 @@ export interface RestoreClassification {
  */
 export function classifyRestoreResults(
   attempts: RestoreAttempt[] | null | undefined,
-  options?: { hasIncompleteSelection?: boolean },
+  options?: { hasIncompleteSelection?: boolean; canRetryBatch?: boolean },
 ): RestoreClassification {
   if (!attempts) {
     return {
@@ -1134,8 +1134,9 @@ export function classifyRestoreResults(
       hasPending,
       bannerTone: "error",
       summaryTitle: "恢复未完全成功",
-      summaryDescription:
-        "有会话未完成恢复。请逐项核对阶段与写入范围，保留已完成的记录，不要重新提交整个批次。",
+      summaryDescription: options?.canRetryBatch
+        ? "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。"
+        : "有会话未完成恢复。请逐项核对阶段与写入范围，保留已完成的记录，不要重新提交整个批次。",
     };
   }
 
