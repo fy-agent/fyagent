@@ -41,6 +41,7 @@ const forbiddenFragments = [
   "尚未确认",
   "回读",
   "回执",
+  "投影",
   "单次写权限",
   "未用演示数据填充",
 ] as const;

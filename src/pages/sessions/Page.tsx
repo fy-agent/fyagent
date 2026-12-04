@@ -131,6 +131,7 @@ function isCoveredByUnresolvedRequest(
   if (attempt.requestId === activeContext.request.requestId) return true;
   return (
     activeContext.request.requestKind === "defaultImport" &&
+    attempt.requestKind === "defaultImport" &&
     attempt.targetProviderId === activeContext.request.targetProviderId &&
     activeContext.request.snapshotIds.includes(attempt.snapshotId)
   );

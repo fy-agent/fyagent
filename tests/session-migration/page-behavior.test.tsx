@@ -1745,4 +1745,63 @@ describe("session migration page batch export behavior", () => {
     ).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText(/可能存在部分写入/u)).not.toBeInTheDocument();
   });
+
+  it("does not alter a settled saveAsNewCopy failed attempt when an unrelated defaultImport loses its response", async () => {
+    const user = userEvent.setup();
+    const session = sessionPackageSchema.parse(sessionPackageSample())
+      .sessions[0];
+    const settledCopy = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        origin: session.origin,
+        snapshotId: session.snapshotId,
+        targetProviderId: "codex",
+        requestKind: "saveAsNewCopy",
+        idempotencySlot: undefined,
+        stage: "failed",
+      }),
+    );
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.listRestoreAttempts = vi.fn(async () => [settledCopy]);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("IPC timeout");
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => {
+      throw new Error("review unavailable");
+    });
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+    const dialog = await executePageImport(user);
+    await within(dialog).findByText("目标恢复调用 · 未收到完整结果", {
+      exact: true,
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    expect(
+      screen.queryByText("写入结果待核对", {
+        selector: ".fy-attempt-stage-badge",
+        exact: true,
+      }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      await screen.findByText("恢复失败", {
+        selector: ".fy-attempt-stage-badge",
+        exact: true,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    expect(
+      await screen.findByText("导入结果核对失败", { exact: true }),
+    ).toBeVisible();
+    expect(
+      screen.getAllByText("本次未向目标位置写入会话记录。", { exact: true })
+        .length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/可能存在部分写入/u)).not.toBeInTheDocument();
+  });
 });
