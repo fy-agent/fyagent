@@ -169,7 +169,7 @@ function restartExpectationLabel(
     case "not_required":
       return null;
     case "unknown":
-      return "尚未确认";
+      return "待核对";
     default:
       return assertNever(value);
   }

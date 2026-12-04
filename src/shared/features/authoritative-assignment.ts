@@ -103,21 +103,24 @@ export function useAuthoritativeAssignmentMutation<
         } catch (err) {
           stage = "readback";
           originalError = err;
-          failureReason = extractFailureReason(err, "回读状态失败");
+          failureReason = extractFailureReason(err, "读取最新状态失败");
           throw err;
         }
 
         if (readback.error) {
           stage = "readback";
           originalError = readback.error;
-          failureReason = extractFailureReason(readback.error, "回读状态失败");
+          failureReason = extractFailureReason(
+            readback.error,
+            "读取最新状态失败",
+          );
           throw new Error(failureReason);
         }
 
         const observed = readValue(readback.data, itemId);
         if (observed !== enabled) {
           stage = "mismatch";
-          failureReason = "回读状态与预期不一致";
+          failureReason = "读取到的状态与预期不一致";
           throw new Error(failureReason);
         }
 

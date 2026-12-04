@@ -55,7 +55,7 @@ export function unresolvedRestoreFeedback(
   return {
     phase: "目标恢复调用 · 未收到完整结果",
     message: parseMigrationError(error).message,
-    writeSummary: "本次选择的目标会话是否写入尚未确认，可能存在部分写入。",
+    writeSummary: "本次选择的目标会话写入结果待核对，可能存在部分写入。",
     nextStep:
       "草稿与本次请求已保留。请先重新核对导入结果；结果核对完成前不要再次写入或另存副本。",
   };
@@ -116,7 +116,7 @@ export function restoreAttemptFeedback(
       return {
         phase: "导入结果核对",
         message,
-        writeSummary: "目标会话是否完整写入尚未确认，可能存在部分写入。",
+        writeSummary: "目标会话完整写入状态待核对，可能存在部分写入。",
         nextStep: "请先重新核对导入结果与目标会话列表，禁止盲目重试。",
       };
   }

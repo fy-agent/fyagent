@@ -423,7 +423,7 @@ export function SessionsDetailPane({
                   <div className="fy-diagnostic-note">
                     <strong>
                       {activeAttempt.stage === "needsReconciliation"
-                        ? "写入结果尚未确认"
+                        ? "写入结果待核对"
                         : activeAttempt.stage === "ambiguous"
                           ? "恢复状态待确认"
                           : activeAttempt.stage === "failed"

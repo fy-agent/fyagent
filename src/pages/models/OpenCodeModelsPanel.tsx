@@ -603,7 +603,7 @@ export function OpenCodeModelsPanel({
       <FieldFeedback id="opencode-save-error" notice={notices.save} />
       {writesBlocked && (
         <InlineNotice tone="warning">
-          当前设置尚未确认，已暂停修改。请重新打开模型页面后检查配置。
+          当前设置状态待核对，已暂停修改。请重新打开模型页面后检查配置。
         </InlineNotice>
       )}
 

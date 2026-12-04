@@ -328,7 +328,7 @@ describe("session migration page batch export behavior", () => {
 
     const dialog = await executePageImport(user);
     expect(
-      await within(dialog).findByText(/目标存储身份尚未确认/u),
+      await within(dialog).findByText(/无法识别目标存储身份/u),
     ).toBeVisible();
     expect(
       within(dialog).queryByText(/完成首次初始化/u),
@@ -798,7 +798,7 @@ describe("session migration page batch export behavior", () => {
     await user.click(
       within(dialog).getByRole("button", { name: "解析会话包" }),
     );
-    await within(dialog).findByText("写入结果尚未确认", {
+    await within(dialog).findByText("写入结果待核对", {
       exact: true,
       selector: "strong",
     });
@@ -877,7 +877,7 @@ describe("session migration page batch export behavior", () => {
     await screen.findByText("来源 A", { exact: true });
     await user.click(screen.getByText("来源 A", { exact: true }));
     expect(
-      await screen.findByText("写入结果尚未确认", {
+      await screen.findByText("写入结果待核对", {
         exact: true,
         selector: ".fy-status-banner-title",
       }),
@@ -1574,7 +1574,7 @@ describe("session migration page batch export behavior", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await user.click(screen.getByRole("button", { name: /恢复记录/u }));
     await user.click(
-      await screen.findByText("写入结果尚未确认", {
+      await screen.findByText("写入结果待核对", {
         exact: true,
         selector: ".fy-attempt-stage-badge",
       }),
@@ -1586,10 +1586,9 @@ describe("session migration page batch export behavior", () => {
       await screen.findByText("导入结果核对失败", { exact: true }),
     ).toBeVisible();
     expect(
-      screen.getByText(
-        "本次选择的目标会话是否写入尚未确认，可能存在部分写入。",
-        { exact: true },
-      ),
+      screen.getByText("本次选择的目标会话写入结果待核对，可能存在部分写入。", {
+        exact: true,
+      }),
     ).toBeVisible();
     expect(
       screen.queryByText("本次未向目标位置写入会话记录。", { exact: true }),
@@ -1644,7 +1643,7 @@ describe("session migration page batch export behavior", () => {
     await user.click(
       within(dialog).getByRole("button", { name: "重新核对导入结果" }),
     );
-    await within(dialog).findByText("写入结果尚未确认", {
+    await within(dialog).findByText("写入结果待核对", {
       exact: true,
       selector: "strong",
     });
@@ -1657,7 +1656,7 @@ describe("session migration page batch export behavior", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await user.click(screen.getByRole("button", { name: /恢复记录/u }));
     await user.click(
-      await screen.findByText("写入结果尚未确认", {
+      await screen.findByText("写入结果待核对", {
         exact: true,
         selector: ".fy-attempt-stage-badge",
       }),
@@ -1678,5 +1677,72 @@ describe("session migration page batch export behavior", () => {
         screen.queryByText("目标恢复调用 · 未收到完整结果"),
       ).not.toBeInTheDocument(),
     );
+  });
+
+  it("keeps deterministic no-write feedback on detail-pane review failure when first restore failed cleanly without an unresolved retry", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const ports = pagePorts({
+      preview: async () => previewA,
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.readSessionPackage = vi.fn(async () => ({
+      package: sessionPackageSchema.parse({
+        ...sessionPackageSample(),
+        sessions: [previewA],
+      }),
+      attempts: [],
+    }));
+
+    let firstFailedAttempt: RestoreAttempt | null = null;
+    ports.sessions.restoreSessionPackage = vi.fn(
+      async (request: RestoreRequest) => {
+        firstFailedAttempt = restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "56565656-5656-4656-8656-565656565656",
+            requestId: request.requestId,
+            origin: previewA.origin,
+            snapshotId: request.snapshotIds[0],
+            targetProviderId: "codex",
+            targetWorkspace: request.targetWorkspace,
+            stage: "failed",
+          }),
+        );
+        return [firstFailedAttempt];
+      },
+    );
+    let listShouldFail = false;
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      if (listShouldFail) {
+        throw new Error("db list failed");
+      }
+      return firstFailedAttempt ? [firstFailedAttempt] : [];
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // First restore fails deterministically; user closes dialog WITHOUT clicking retry
+    const dialog = await executePageImport(user);
+    await within(dialog).findByRole("button", { name: "重试同一恢复" });
+    await user.click(within(dialog).getByRole("button", { name: "完成" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Open session detail -> advanced diagnostics -> click "重新核对导入结果" while reconcile returns [] and refresh throws
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    const summary = await screen.findByText("高级诊断", { exact: true });
+    await user.click(summary);
+    listShouldFail = true;
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+
+    expect(
+      await screen.findByText("导入结果核对失败", { exact: true }),
+    ).toBeVisible();
+    expect(
+      screen.getAllByText("本次未向目标位置写入会话记录。", { exact: true })
+        .length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/可能存在部分写入/u)).not.toBeInTheDocument();
   });
 });

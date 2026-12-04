@@ -83,7 +83,7 @@ export function SessionStages({
           <dd>
             {writer.supported
               ? "本机版本支持写入恢复"
-              : "本机写入能力尚未确认或不受支持"}
+              : "本机写入能力待核验或暂不支持"}
             {probe?.detectedVersion ? `（${probe.detectedVersion}）` : ""}
           </dd>
           <dt>包导入</dt>
@@ -94,7 +94,7 @@ export function SessionStages({
               ? "系统已确认写入目标存储"
               : attempt
                 ? restoreAttemptFeedback(attempt).writeSummary
-                : "尚未确认目标写入"}
+                : "目标写入待核对"}
           </dd>
           <dt>目标读回</dt>
           <dd>

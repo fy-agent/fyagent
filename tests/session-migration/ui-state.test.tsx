@@ -39,7 +39,7 @@ describe("session migration verification presentation", () => {
       restoreAttemptFeedback(
         attempt({ stage: "needsReconciliation", lastError: error }),
       ).writeSummary,
-    ).toContain("尚未确认");
+    ).toContain("待核对");
     expect(
       restoreAttemptFeedback(
         attempt({ stage: "nativeWritten", lastError: error }),
@@ -256,7 +256,7 @@ describe("session migration verification presentation", () => {
     );
 
     expect(
-      screen.getByText("写入结果尚未确认", { exact: true }),
+      screen.getByText("写入结果待核对", { exact: true }),
     ).toBeInTheDocument();
     expect(screen.getByText(/禁止盲目重试/u)).toBeInTheDocument();
     expect(

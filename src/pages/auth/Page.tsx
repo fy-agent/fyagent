@@ -533,9 +533,9 @@ export function AuthPage() {
             ? "配置已写入，等待重启。下一步：完全退出并重新打开该软件。重启完成前尚未生效。"
             : target?.action === "refresh"
               ? "已重新读取此连接的状态。"
-              : "此连接操作已完成并回读。"
+              : "此连接操作已完成并校验生效。"
           : (managedAuthReasonCopy(result.reasonCode) ??
-              "此连接尚未确认完成，请检查当前状态后重试。"),
+              "此连接结果待核对，请检查当前状态后重试。"),
         connection?.revision ?? target?.connection.revision,
       );
       return result;
@@ -837,7 +837,7 @@ export function AuthPage() {
       ) : null}
       {sourceBusy ? (
         <InlineNotice tone="info">
-          Codex 配置切换尚未确认完成，请先在软件连接中检查结果。
+          Codex 配置切换结果待核对，请先在软件连接中检查结果。
         </InlineNotice>
       ) : null}
       <ConnectionResults

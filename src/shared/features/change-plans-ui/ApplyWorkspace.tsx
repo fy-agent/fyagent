@@ -217,7 +217,7 @@ export function ApplyWorkspace({
                   <dd>{view.partialTruth.compensatedCount}</dd>
                 </div>
                 <div>
-                  <dt>尚未确认</dt>
+                  <dt>待核对</dt>
                   <dd>{view.partialTruth.unverifiedCount}</dd>
                 </div>
                 <div>
@@ -226,7 +226,7 @@ export function ApplyWorkspace({
                     {view.partialTruth.remainingEffects.length > 0
                       ? view.partialTruth.remainingEffects.join("、")
                       : view.partialTruth.unconfirmed
-                        ? "尚未确认，请检查当前配置"
+                        ? "待核对，请检查当前配置"
                         : "没有检测到残留更改"}
                   </dd>
                 </div>

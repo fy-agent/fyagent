@@ -152,7 +152,9 @@ describe("AuthPage honest source, freshness, and stale-result guards (#454)", ()
     const dialog = screen.getByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "确认" }));
 
-    expect(await screen.findByText("此连接操作已完成并回读。")).toBeVisible();
+    expect(
+      await screen.findByText("此连接操作已完成并校验生效。"),
+    ).toBeVisible();
 
     // Switch to Connections tab and trigger refresh returning a newer connection revision ->
     // stale completed banner MUST disappear and honest unknown source badge appears!
@@ -165,7 +167,7 @@ describe("AuthPage honest source, freshness, and stale-result guards (#454)", ()
     );
     await waitFor(() =>
       expect(
-        screen.queryByText("此连接操作已完成并回读。"),
+        screen.queryByText("此连接操作已完成并校验生效。"),
       ).not.toBeInTheDocument(),
     );
     expect(within(connDetail).getByText("来源未知")).toBeVisible();

@@ -290,7 +290,7 @@ export function StatusBanners({
           <div className="fy-status-banner-content">
             <div className="fy-status-banner-title">
               {stage === "needsReconciliation"
-                ? "写入结果尚未确认"
+                ? "写入结果待核对"
                 : stage === "ambiguous"
                   ? "恢复状态待确认"
                   : stage === "failed"

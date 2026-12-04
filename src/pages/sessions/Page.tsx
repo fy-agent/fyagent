@@ -117,6 +117,25 @@ function mergeRestoreAttempts(
   return Array.from(byId.values());
 }
 
+type ActiveRestoreContext = {
+  packageKey: string | null;
+  request: RestoreRequest;
+  unresolved: boolean;
+};
+
+function isCoveredByUnresolvedRequest(
+  attempt: RestoreAttempt,
+  activeContext: ActiveRestoreContext | null,
+): boolean {
+  if (!activeContext?.unresolved) return false;
+  if (attempt.requestId === activeContext.request.requestId) return true;
+  return (
+    activeContext.request.requestKind === "defaultImport" &&
+    attempt.targetProviderId === activeContext.request.targetProviderId &&
+    activeContext.request.snapshotIds.includes(attempt.snapshotId)
+  );
+}
+
 export function SessionsPage() {
   const { isNative } = detectRuntime();
   const { ports, notify, dismissToast } = useFeatures();
@@ -150,9 +169,8 @@ export function SessionsPage() {
     enabled: isNative && visible,
   });
 
-  const [unresolvedRequestId, setUnresolvedRequestId] = useState<string | null>(
-    null,
-  );
+  const [unresolvedContext, setUnresolvedContext] =
+    useState<ActiveRestoreContext | null>(null);
 
   const {
     data: rawAttempts = [],
@@ -167,14 +185,15 @@ export function SessionsPage() {
 
   const attempts = useMemo(
     () =>
-      unresolvedRequestId
+      unresolvedContext?.unresolved
         ? rawAttempts.map((item) =>
-            item.requestId === unresolvedRequestId && item.stage === "failed"
+            item.stage === "failed" &&
+            isCoveredByUnresolvedRequest(item, unresolvedContext)
               ? { ...item, stage: "needsReconciliation" as const }
               : item,
           )
         : rawAttempts,
-    [rawAttempts, unresolvedRequestId],
+    [rawAttempts, unresolvedContext],
   );
 
   const { data: localProbes = {}, refetch: refetchLocalProbes } = useQuery<
@@ -678,17 +697,13 @@ export function SessionsPage() {
 
   const currentImportPackageKeyRef = useRef<string | null>(null);
   const lastRestoreToastIdRef = useRef<number | null>(null);
-  const lastRestoreContextRef = useRef<{
-    packageKey: string | null;
-    request: RestoreRequest;
-    unresolved: boolean;
-  } | null>(null);
+  const lastRestoreContextRef = useRef<ActiveRestoreContext | null>(null);
 
   const clearLastRestoreToast = useCallback(() => {
     if (lastRestoreContextRef.current) {
       lastRestoreContextRef.current.unresolved = false;
     }
-    setUnresolvedRequestId(null);
+    setUnresolvedContext(null);
     if (lastRestoreToastIdRef.current !== null) {
       dismissToast(lastRestoreToastIdRef.current);
       lastRestoreToastIdRef.current = null;
@@ -740,12 +755,13 @@ export function SessionsPage() {
     try {
       res = await ports.sessions.restoreSessionPackage(request);
     } catch (err) {
-      if (
-        lastRestoreContextRef.current?.request.requestId === request.requestId
-      ) {
-        lastRestoreContextRef.current.unresolved = true;
-      }
-      setUnresolvedRequestId(request.requestId);
+      const nextContext: ActiveRestoreContext = {
+        packageKey: currentImportPackageKeyRef.current,
+        request,
+        unresolved: true,
+      };
+      lastRestoreContextRef.current = nextContext;
+      setUnresolvedContext(nextContext);
       const unresolved = unresolvedRestoreFeedback(err);
       lastRestoreToastIdRef.current = notify({
         tone: "error",
@@ -1242,12 +1258,13 @@ export function SessionsPage() {
               })
               .catch((error) => {
                 if (attempt) {
-                  const activeContext = lastRestoreContextRef.current;
-                  const canUseAttemptFeedback =
-                    !activeContext?.unresolved && attempt.stage !== "failed";
-                  const baseFeedback = canUseAttemptFeedback
-                    ? restoreAttemptFeedback(attempt)
-                    : unresolvedRestoreFeedback(error);
+                  const coveredByUnresolved = isCoveredByUnresolvedRequest(
+                    attempt,
+                    lastRestoreContextRef.current,
+                  );
+                  const baseFeedback = coveredByUnresolved
+                    ? unresolvedRestoreFeedback(error)
+                    : restoreAttemptFeedback(attempt);
                   setAttemptReadbackError(attempt.attemptId, {
                     ...baseFeedback,
                     phase: "导入结果核对失败",

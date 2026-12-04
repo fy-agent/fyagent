@@ -476,9 +476,7 @@ describe("session package import behavior", () => {
     await user.click(retryBtn);
     await screen.findByText("目标恢复调用 · 未收到完整结果");
     expect(
-      screen.getByText(
-        "本次选择的目标会话是否写入尚未确认，可能存在部分写入。",
-      ),
+      screen.getByText("本次选择的目标会话写入结果待核对，可能存在部分写入。"),
     ).toBeVisible();
     expect(
       screen.queryByText("本次未向目标位置写入会话记录。", { exact: true }),
@@ -598,7 +596,7 @@ describe("session package import behavior", () => {
     await screen.findByText("目标恢复调用 · 未收到完整结果");
 
     await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
-    await screen.findByText("写入结果尚未确认", {
+    await screen.findByText("写入结果待核对", {
       exact: true,
       selector: "strong",
     });
@@ -723,7 +721,7 @@ describe("session package import behavior", () => {
   });
 
   it.each([
-    ["needsReconciliation", "写入结果尚未确认"],
+    ["needsReconciliation", "写入结果待核对"],
     ["ambiguous", "恢复操作待确认"],
     ["failed", "恢复未完全成功"],
   ] as const)(
@@ -1020,14 +1018,14 @@ describe("session package import behavior", () => {
     await user.click(
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
-    await screen.findByText("写入结果尚未确认", {
+    await screen.findByText("写入结果待核对", {
       exact: true,
       selector: "strong",
     });
     expect(
       screen.getByText("已写入，目标完整历史已通过系统读回。"),
     ).toBeVisible();
-    expect(screen.getByText(/目标会话是否完整写入尚未确认/u)).toBeVisible();
+    expect(screen.getByText(/目标会话完整写入状态待核对/u)).toBeVisible();
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
   });
 

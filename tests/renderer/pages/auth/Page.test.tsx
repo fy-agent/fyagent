@@ -264,7 +264,7 @@ describe("AuthPage", () => {
     const b = screen.getByRole("article", {
       name: "OpenCode Desktop · OpenAI 操作结果",
     });
-    expect(a).toHaveTextContent("此连接操作已完成并回读。");
+    expect(a).toHaveTextContent("此连接操作已完成并校验生效。");
     expect(b).toHaveTextContent("检测到软件在 FyAgent 外部修改了登录信息");
     const firstB = applyConnectionAction.mock.calls.find(
       ([request]) => request.connectionId === OPENCODE_CONNECTION_ID,
@@ -276,7 +276,7 @@ describe("AuthPage", () => {
     );
     await user.click(within(retry).getByRole("button", { name: "确认" }));
     await waitFor(() =>
-      expect(b).toHaveTextContent("此连接操作已完成并回读。"),
+      expect(b).toHaveTextContent("此连接操作已完成并校验生效。"),
     );
     expect(
       applyConnectionAction.mock.calls.filter(
@@ -288,7 +288,7 @@ describe("AuthPage", () => {
     );
     expect(bCalls).toHaveLength(2);
     expect(bCalls[1][1]).not.toBe(firstB);
-    expect(a).toHaveTextContent("此连接操作已完成并回读。");
+    expect(a).toHaveTextContent("此连接操作已完成并校验生效。");
     await user.click(
       within(a).getByRole("button", { name: "关闭Codex · OpenAI结果" }),
     );
