@@ -541,7 +541,7 @@ export function ImportPackageDialog({
               phase: "目标读回校验失败",
               message: parseMigrationError(verified.lastError).message,
               nextStep:
-                "草稿和已写入事实已保留。可点击「重新校验」或核对恢复回执，不再次写入。",
+                "草稿和已写入记录已保留。可点击「重新校验」或查看导入记录，不再次写入。",
             };
           }
         } catch (error) {
@@ -552,7 +552,7 @@ export function ImportPackageDialog({
               phase: "目标读回调用失败",
               message: parseMigrationError(error).message,
               nextStep:
-                "草稿和已写入事实已保留。可点击「重新校验」或核对恢复回执，不再次写入。",
+                "草稿和已写入记录已保留。可点击「重新校验」或查看导入记录，不再次写入。",
             };
           }
         }
@@ -779,7 +779,7 @@ export function ImportPackageDialog({
           phase: "目标读回校验失败",
           message: parseMigrationError(failedReadback.lastError).message,
           nextStep:
-            "草稿和已写入事实已保留。可点击「重新校验」或核对恢复回执，不再次写入。",
+            "草稿和已写入记录已保留。可点击「重新校验」或查看导入记录，不再次写入。",
         });
       } else {
         setRestoreError(null);
@@ -806,7 +806,7 @@ export function ImportPackageDialog({
           phase: "目标读回调用失败",
           message: parseMigrationError(error).message,
           nextStep:
-            "草稿和已写入事实已保留。可点击「重新校验」或核对恢复回执，不再次写入。",
+            "草稿和已写入记录已保留。可点击「重新校验」或查看导入记录，不再次写入。",
         });
     } finally {
       if (token === activeExecutionTokenRef.current) setReviewing(false);
@@ -923,7 +923,7 @@ export function ImportPackageDialog({
                 disabled={reviewing || isRestoring || isAutoVerifying}
                 onClick={() => void handleReviewRestore()}
               >
-                {reviewing ? "正在核对…" : "核对恢复回执"}
+                {reviewing ? "正在核对…" : "查看导入记录"}
               </Button>
             )}
             {canOpenSingleRestored && restoreResult?.[0] && (

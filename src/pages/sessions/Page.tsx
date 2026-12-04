@@ -735,7 +735,7 @@ export function SessionsPage() {
             ...restoreAttemptFeedback(updated),
             phase: "目标读回校验失败",
             message: parseMigrationError(updated.lastError).message,
-            nextStep: "可点击「重新校验」或核对恢复回执，不再次写入。",
+            nextStep: "可点击「重新校验」或查看导入记录，不再次写入。",
           };
           setAttemptReadbackError(attempt.attemptId, feedback);
           notify({
@@ -770,7 +770,7 @@ export function SessionsPage() {
           ...restoreAttemptFeedback(attempt),
           phase: "目标读回调用失败",
           message: parseMigrationError(err).message,
-          nextStep: "可点击「重新校验」或核对恢复回执，不再次写入。",
+          nextStep: "可点击「重新校验」或查看导入记录，不再次写入。",
         };
         setAttemptReadbackError(attempt.attemptId, feedback);
         notify({
@@ -847,7 +847,7 @@ export function SessionsPage() {
           ...restoreAttemptFeedback(activeAttempt),
           phase: "目标读回校验失败",
           message: parseMigrationError(activeAttempt.lastError).message,
-          nextStep: "可点击「重新校验」或核对恢复回执，不再次写入。",
+          nextStep: "可点击「重新校验」或查看导入记录，不再次写入。",
         },
       };
     }
@@ -1089,7 +1089,7 @@ export function SessionsPage() {
               if (attempt) {
                 setAttemptReadbackError(attempt.attemptId, {
                   ...restoreAttemptFeedback(attempt),
-                  phase: "恢复回执核对失败",
+                  phase: "导入记录核对失败",
                   message: parseMigrationError(error).message,
                 });
               }

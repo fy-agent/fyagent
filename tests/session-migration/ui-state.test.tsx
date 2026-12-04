@@ -28,7 +28,7 @@ describe("session migration verification presentation", () => {
     const failed = attempt({ stage: "failed", lastError: error });
     expect(restoreAttemptFeedback(failed).phase).toContain("失败阶段未记录");
     expect(restoreAttemptFeedback(failed).writeSummary).toContain(
-      "没有写入副作用",
+      "未改动原会话记录",
     );
     expect(
       restoreAttemptFeedback(
@@ -91,7 +91,7 @@ describe("session migration verification presentation", () => {
     expect(
       screen.getByText("已写入目标存储 · 待读回验证", { exact: true }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/标记手动确认续聊/u)).toBeInTheDocument();
+    expect(screen.queryByText(/标记手动确认续聊/u)).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "系统读回核验" }),
     ).not.toBeInTheDocument();
@@ -152,9 +152,7 @@ describe("session migration verification presentation", () => {
     expect(
       screen.getByText("已写入目标存储 · 待读回验证", { exact: true }),
     ).toBeVisible();
-    expect(
-      screen.getByText("会话包已核验并建立恢复回执", { exact: true }),
-    ).toBeVisible();
+    expect(screen.getByText("导入核对已完成", { exact: true })).toBeVisible();
     expect(
       screen.getByText("系统已确认写入目标存储", { exact: true }),
     ).toBeVisible();
@@ -185,7 +183,7 @@ describe("session migration verification presentation", () => {
       />,
     );
     expect(screen.getByText("已恢复到 Codex", { exact: true })).toBeVisible();
-    expect(screen.getByText(/标记手动确认续聊/u)).toBeVisible();
+    expect(screen.queryByText(/标记手动确认续聊/u)).toBeNull();
     expect(
       screen.queryByText("真实模型续聊回复验证通过", { exact: true }),
     ).toBeNull();
@@ -234,10 +232,8 @@ describe("session migration verification presentation", () => {
         })}
       />,
     );
-    expect(screen.getByText(/标记手动确认续聊/u)).toBeVisible();
-    expect(
-      screen.getByText("private user note", { exact: true }),
-    ).not.toBeVisible();
+    expect(screen.queryByText(/标记手动确认续聊/u)).toBeNull();
+    expect(screen.queryByText("private user note", { exact: true })).toBeNull();
   });
 
   it("presents unresolved side effects as reconciliation, not safe failure", () => {
@@ -359,8 +355,9 @@ describe("session migration verification presentation", () => {
     expect(absent.badgeText).toBe("已按兼容规则提取（未记录版本）");
 
     expect(
-      getSessionExtractionCompatibility(buildSession("hermes", undefined, ["=0.20.5"]))
-        .mode,
+      getSessionExtractionCompatibility(
+        buildSession("hermes", undefined, ["=0.20.5"]),
+      ).mode,
     ).toBe("verified");
   });
 });

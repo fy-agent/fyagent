@@ -44,7 +44,7 @@ export function SessionEvidenceDetails({
           <div>快照 ID：{attempt.snapshotId}</div>
           <div>内容 digest：{attempt.contentDigest}</div>
           <div>目标原生 ID：{attempt.targetNativeId || "待分配"}</div>
-          <div>系统回执阶段：{RESTORE_STAGE_LABELS[attempt.stage]}</div>
+          <div>导入核对：{RESTORE_STAGE_LABELS[attempt.stage]}</div>
         </>
       )}
     </div>

@@ -339,7 +339,7 @@
     ],
     [
       "src-tauri/src/services/prompt.rs",
-      "0bb3b6d54d13c9647189ed28d0ea4ce50f8f46e25b30acb881c14f3e6657419b"
+      "1d809aeaaa3a3b5a8100bc89c0c9ff5badcbbac1d7cf0f30f7c98fbc1ab34241"
     ],
     [
       "src-tauri/src/services/provider/claude_write_projection.rs",

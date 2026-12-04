@@ -344,7 +344,7 @@ describe("session migration page batch export behavior", () => {
     expect(reopened.getByLabelText("绑定目标机器工作区目录：")).toBeDisabled();
     expect(restore).toHaveBeenCalledTimes(1);
 
-    const review = reopened.getByRole("button", { name: "核对恢复回执" });
+    const review = reopened.getByRole("button", { name: "查看导入记录" });
     await user.click(review);
     await waitFor(() => expect(review).toBeEnabled());
     expect(
@@ -405,7 +405,7 @@ describe("session migration page batch export behavior", () => {
 
     const dialog = await executePageImport(user);
     expect(
-      await within(dialog).findByText(/未收到.*回执|没有.*恢复记录/u),
+      await within(dialog).findByText("暂无导入记录", { exact: true }),
     ).toBeVisible();
     expect(
       screen.queryByText("会话恢复写入完成", { exact: true }),

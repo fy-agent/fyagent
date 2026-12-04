@@ -227,7 +227,7 @@ export function SessionsDetailPane({
 
           <footer className="fy-sessions-bottom-bar">
             <div className="fy-bottom-info">
-              <span>可在上方「高级诊断」中查看技术阶段与回执标识。</span>
+              <span>可在上方「高级诊断」中查看导入核对与标识详情。</span>
             </div>
             <div className="fy-bottom-actions">
               <Button dialogOriginRef={guideOriginRef} onClick={onOpenGuide}>
@@ -444,7 +444,7 @@ export function SessionsDetailPane({
                           onReviewRestoreWithFeedback(activeAttempt)
                         }
                       >
-                        {reviewingAttempts ? "正在核对…" : "核对恢复回执"}
+                        {reviewingAttempts ? "正在核对…" : "查看导入记录"}
                       </Button>
                     </div>
                   </div>

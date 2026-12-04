@@ -717,7 +717,7 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   idempotencySlotTaken: "该会话已有恢复记录，请先核对已有记录",
   reconciliationRequired: "恢复结果尚未确认，请核对恢复记录",
   ambiguousNativeMatch: "目标会话映射存在歧义，请核对恢复记录",
-  receiptStoreFailed: "无法读写恢复回执，当前操作结果需进一步核对",
+  receiptStoreFailed: "无法读写导入记录，当前操作结果需进一步核对",
   attemptNotFound: "未找到指定的恢复记录",
   providerVersionUnsupported: "当前客户端版本尚未支持恢复迁移",
   provider_version_unsupported: "当前客户端版本尚未支持恢复迁移",
@@ -1046,7 +1046,7 @@ export function classifyRestoreResults(
       hasAmbiguous: false,
       hasPending: false,
       bannerTone: "error",
-      summaryTitle: "未收到恢复回执",
+      summaryTitle: "暂无导入记录",
       summaryDescription:
         "未收到恢复记录，当前结果无法确认。请刷新恢复记录后核对，不要重复创建副本。",
     };

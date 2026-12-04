@@ -1121,7 +1121,7 @@ export function createModelFeaturePorts(): Pick<
         ).managedProviderPorts.restoreManagedProxy(app),
       applyQuickSetupWithResult: (request, app) => {
         if (app === "claude")
-          throw new Error("Claude 保存需要先预览并确认保存范围");
+          throw new Error("请通过 Claude Code 模型设置保存配置");
         return invoke("apply_provider_quick_setup_with_result", {
           request: assertQuickSetupRequest(request, app),
           app,

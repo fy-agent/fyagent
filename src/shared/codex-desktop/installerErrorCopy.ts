@@ -53,7 +53,7 @@ export function codexInstallerErrorCopy(error: InstallerErrorDto): string {
     case "INSTALLATION_VERIFY_FAILED":
       return "无法确认 Codex 是否已经安装好，请刷新后再试。";
     case "LAUNCH_FAILED":
-      return "Codex 没有成功打开。请手动打开一次。";
+      return "未能自动打开 Codex，可从桌面或应用程序列表启动。";
     case "MAC_MULTIPLE_INSTALLATIONS":
     case "MULTIPLE_INSTALLATIONS":
     case "MAC_TARGET_PATH_CONFLICT":

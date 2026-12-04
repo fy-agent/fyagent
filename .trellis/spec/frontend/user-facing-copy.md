@@ -59,13 +59,17 @@ Keep product terms when users must identify or act on them:
 Desktop lifecycle launch is **「打开软件」**, not 「打开应用」 and not a
 helper/XPC/transaction label.
 
-Do not expose internal-only concepts as interface labels:
+Do not expose internal-only concepts or cold-water defensive disclaimers as
+interface copy:
 
 - Change Plan / Change Job identifiers;
-- adapters, projections, baselines, compensation engines;
+- adapters, projections, baselines, compensation engines, or write side effects (`写入副作用`);
+- receipt jargon (`恢复回执`, `权威回执`, `系统回执阶段`, `建立恢复回执`, `尚无匹配恢复回执`);
 - event sequence numbers, revisions, digests, opaque tokens;
 - “readiness”, “authoritative state”, “success evidence”, “optimistic state”,
-  or renderer/backend wiring.
+  or renderer/backend wiring;
+- defensive post-action disclaimers that undercut completed operations (`不代表外部软件已加载`,
+  `分配状态不代表连接已验证`, `不代表连接或实际运行`, `尚未确认软件连接`, `安装来源尚未确认`).
 
 An internal reason code may map to ordinary language, but the code itself is
 not user copy.
@@ -88,18 +92,15 @@ not user copy.
   Tooling-backed Claude Code and Grok Build CLI actions do not justify a
   second Settings command table. No product exposes npm, Shell, PowerShell,
   WinGet, copy-all or remote-script installation bundles to the user.
-- Grok default install copy may say the official npm package is used. It must
-  not claim that Grok sign-in or inference works on mainland networks. Do not
-  show registry URLs, integrity hashes, or npm command lines.
+- Grok default install copy may state that the official npm package is used,
+  without showing registry URLs, integrity hashes, or npm command lines.
 - Native CLI install and owner switches are explicit secondary actions.
-- Windows vendor-wizard success copy states that the installer opened and the
-  user should finish it, then refresh. It must not say the product is installed.
-- OpenCode Windows x64 may be offered as a current-user official installer.
-  ARM64 remains unavailable. Catalog description states Skills/model/MCP support
-  only; do not add 「本机识别和启动暂无法确认」. Claude Code now uses its
-  CLI-only lifecycle and must not promise Claude Desktop support. Destination labels may use the
-  display name and must not be treated as the scanned folder
-  (`@opencode-aidesktop`).
+- Windows vendor-wizard copy states that the installer opened and prompts the
+  user to refresh after finishing the setup wizard.
+- OpenCode Windows x64 may be offered as a current-user official installer
+  (ARM64 remains unavailable), and Claude Code uses its CLI lifecycle. Catalog
+  descriptions state supported capabilities concisely; destination labels use
+  the product display name rather than internal folder names (`@opencode-aidesktop`).
 - Conflict and upgrade dialogs may show source/version/default, never an
   absolute path, SID, package family, or the command that will run.
 - Public `docs/user-manual/**` must match that policy. Agent Desktop products
@@ -164,25 +165,17 @@ ban, or punctuation-based test of authorship is part of this contract.
 
 ### Confirmation and safety copy
 
-Claude's Agent card may offer the closed CLI installer and official login
-confirmation. A completed managed login says the account is saved and requires
-separate confirmation before replacing consumer credentials. File-impact
-dialogs show actual changed/created and preserved paths plus backup locations.
-File undo must not be described as server-side OAuth revocation, and a
-vendor-owned login/logout must not be promised to be reversible by FyAgent's
-file backup.
-
-Explain:
-
-- what setting or file will change;
-- whether confirmation is still required;
-- whether an existing value will be overwritten;
-- whether a backup or rollback is available;
-- what the user should verify afterward.
+Ordinary reversible configuration saves and resource assignments apply directly
+with silent local snapshots and a 10-second Undo Toast rather than multi-item
+pre-write confirmation walls. Claude's Agent card may offer the closed CLI
+installer and official login confirmation, and a completed managed login states
+simply `账号已保存` without appending defensive disclaimers. Where elevated-risk
+or conflict confirmation dialogs appear, state the affected paths and action
+concisely in plain user language.
 
 Do not explain opaque plan identity, digest validation, write adapters,
-idempotency, or event replay in the product surface. Those remain engineering
-contracts and tests.
+receipt stores, idempotency, or event replay in the product surface. Those
+remain engineering contracts and tests.
 
 ### Tone and structure
 

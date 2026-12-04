@@ -72,7 +72,7 @@ describe("managed auth summaries", () => {
     expect(fixtureSummary([saved])).toMatchObject({
       connected: 0,
       label: "账号已保存",
-      summary: "账号已保存，尚未确认软件连接",
+      summary: "账号已保存",
       tone: "warning",
     });
     expect(

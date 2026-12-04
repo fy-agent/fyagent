@@ -49,7 +49,7 @@ export function SessionStages({
         : stage === "restartReadbackVerified"
           ? "系统已验证重启后读回；下一轮请求与回复尚未核验"
           : stage === "targetOpened"
-            ? "系统回执记录目标已打开；重启与续聊尚未核验"
+            ? "已记录打开目标软件；重启与续聊尚未核验"
             : "软件实际打开、重启和真实续聊闭环尚未核验";
   return (
     <div
@@ -87,9 +87,7 @@ export function SessionStages({
             {probe?.detectedVersion ? `（${probe.detectedVersion}）` : ""}
           </dd>
           <dt>包导入</dt>
-          <dd>
-            {attempt ? "会话包已核验并建立恢复回执" : "尚无匹配的包导入回执"}
-          </dd>
+          <dd>{attempt ? "导入核对已完成" : "暂无导入记录"}</dd>
           <dt>目标写入</dt>
           <dd>
             {targetWritten
@@ -106,7 +104,7 @@ export function SessionStages({
           <dd>{nativeLoop}</dd>
           <dt>系统恢复确认</dt>
           <dd>
-            {attempt ? RESTORE_STAGE_LABELS[attempt.stage] : "尚无匹配恢复回执"}
+            {attempt ? RESTORE_STAGE_LABELS[attempt.stage] : "暂无导入记录"}
           </dd>
         </dl>
       </div>

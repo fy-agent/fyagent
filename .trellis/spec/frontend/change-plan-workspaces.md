@@ -64,25 +64,34 @@ and `SavePlanWorkspace` never forwards its request to apply.
 
 ## 3. Contracts
 
-### Focused confirmation and execution
+### Default silent snapshots and focused confirmation
 
-Codex and WorkBuddy form saves create the read-only plan directly and use this
-workspace as their only write confirmation. Do not put another confirmation
-dialog before plan creation. Freeze native file targets with the request, keep
-the submitted draft while previewing, and return to that draft when the preview
-closes without applying. Neither preview creation nor cancellation writes files.
+Ordinary model configuration saves across managed clients (Codex, WorkBuddy,
+Claude Code, OpenCode, Grok Build, and Oh My Pi) and Skill/MCP resource
+assignments apply directly by default, backed by silent atomic local snapshots
+(`~/.fyagent/change-snapshots`), a 10-second one-click Undo Toast
+(`notifyUndoableChange`), and the TopBar Change History timeline (`#464`). Do
+not add heavy blocking two-step confirmation walls to ordinary reversible saves
+or toggles across clients.
 
-Before admission, show the operation summary, deduplicated native write scope,
-necessary restart or meaningful warnings, and recovery limitations. Do not repeat
-notice-only write/switch risks already described by that summary. Read scope,
-credential capability and preview expiry remain in a keyboard-accessible closed
-details disclosure. Never translate opaque provider codes into invented values.
+`SavePlanWorkspace` and `ChangePlanWorkspace` are reserved for elevated-risk
+plans (for example, `hasElevatedPlanRisk(nextPlan)`), preview/apply recovery
+states, and explicit saved Codex source switching in Auth. When a Codex or
+WorkBuddy form save enters `SavePlanWorkspace` due to elevated risk or preview
+recovery, keep the submitted draft while previewing and return to that draft
+when the workspace closes without applying. Neither preview creation nor
+cancellation writes files.
 
-After admission, replace the preview with the job progress and readback result;
-do not ask the user to regenerate a consumed plan while its job is running.
-Pending steps retain their waiting presentation. Missing remaining-effect or
-manual-action entries are not evidence of successful recovery when native
-unverified steps remain. Preserve those unknowns and the actual recovery state.
+When a confirmation workspace is shown before admission, display the concise
+operation summary, deduplicated native write scope, and actionable warnings.
+Read scope, credential capability, and preview expiry remain in a
+keyboard-accessible closed details disclosure. Never translate opaque provider
+codes into invented values.
+
+After admission, show the job progress and readback result; do not ask the user
+to regenerate a consumed plan while its job is running. When apply or readback
+encounters an unconfirmed or abnormal state, surface a clear one-click retry or
+refresh action rather than permanently locking out subsequent operations.
 
 ### File-impact disclosure
 
@@ -154,21 +163,23 @@ apply still sends only the existing opaque plan identity/digest.
   add per-job defaults, custom eviction timers, `setInterval`, or a parallel
   promise cache.
 
-### Terminal reconciliation and evidence
+### Terminal reconciliation and recovery
 
-- Shared presentation never infers success from an admitted apply or a consumed
-  plan. Product owners reconcile terminal jobs against their authoritative
-  resources before enabling another write or committing a draft.
+- Product owners reconcile terminal jobs against their authoritative resources
+  before committing a draft, while ordinary ready saves return an undoable
+  `snapshotId` immediately on completion.
 - Auth rereads both Codex Provider summary and managed-auth overview. Either
-  failure retains the job/blocking state and exposes a read-only retry; retrying
-  reconciliation must not rewrite the plan.
+  failure retains the current state and exposes a one-click read-only refresh/retry
+  action; retrying reconciliation must not rewrite the plan.
 - Models callbacks perform the readbacks required by the owning Codex or
-  WorkBuddy contract. An unconfirmed/partial authority state remains blocked.
+  WorkBuddy contract. Abnormal or unconfirmed states provide an explicit
+  refresh/retry recovery path instead of permanently locking out subsequent
+  user actions.
 - The admitted job remains visible even when readback changes `currentId`.
   Mounted workspaces suppress duplicate delivery of the same observed terminal
   identity; a later higher native revision may require reconciliation again.
-- Recoverable-job discovery may show bounded guidance; it never automatically
-  resumes or repeats a configuration write.
+- Recoverable-job discovery may show bounded guidance with a refresh action; it
+  never automatically resumes or repeats a configuration write.
 
 ## 4. Validation & Error Matrix
 
@@ -183,8 +194,8 @@ apply still sends only the existing opaque plan identity/digest.
 | Snapshot revision is lower than cached authority                                                                               | Retain the newer snapshot.                                                                                           |
 | Job read fails                                                                                                                 | Cache only a closed error code, retain the last snapshot, and stop automatic polling.                                |
 | Final observer leaves                                                                                                          | Cancel obsolete acceptance and make the zero-retention job query collectible.                                        |
-| Saved-source apply admission is unknown                                                                                        | Block subsequent source/account writes; require reopen/reread, never automatic apply retry.                          |
-| Terminal owner readback fails                                                                                                  | Keep the operation visible and blocked; offer read-only reconciliation retry.                                        |
+| Saved-source apply admission is unknown                                                                                        | Pause duplicate writes until refreshed; provide an explicit refresh/reopen action, never automatic apply retry.      |
+| Terminal owner readback fails                                                                                                  | Keep the operation visible and offer a one-click read-only reconciliation retry rather than a permanent lockout.     |
 | A raw diagnostic, credential or executable write request escapes its owning draft into a cache, route, ordinary display or log | Security regression; parsed native `writeTargets` remain explicitly allowed display metadata, never apply authority. |
 
 ## 5. Good / Base / Bad Cases

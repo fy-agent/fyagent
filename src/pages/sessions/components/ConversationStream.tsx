@@ -208,7 +208,7 @@ export function ConversationStream({
               <header className="fy-message-header">
                 <div className="fy-message-role-tag role-indeterminate">
                   <WarningIcon size={14} weight="bold" />
-                  <span>最终答复待判定（无法确认是否为最终答复）</span>
+                  <span>对话进行中</span>
                 </div>
               </header>
               <div className="fy-indeterminate-notice">

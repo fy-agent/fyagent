@@ -393,19 +393,25 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
           >
             <p className="fy-first-use-section-label">从一个小目标开始</p>
             <div className="fy-first-use-quick-goal-list">
-              {entries.some((entry) => entry.id === "codex") ? (
-                <PressableButton
-                  className="fy-first-use-quick-goal"
-                  aria-label="检查我的 Codex 配置"
-                  disabled={isPending || !visible}
-                  onClick={() =>
-                    void handleQuickGoal("/agents?target=codex&section=models")
-                  }
-                >
-                  <strong>检查我的 Codex 配置</strong>
-                  <span>查看当前生效模型、认证状态与 Skills / MCP</span>
-                </PressableButton>
-              ) : null}
+              {(() => {
+                const targetEntry =
+                  entries.find((entry) => entry.id === "codex") ?? entries[0];
+                return targetEntry ? (
+                  <PressableButton
+                    className="fy-first-use-quick-goal"
+                    aria-label="检查已装软件配置"
+                    disabled={isPending || !visible}
+                    onClick={() =>
+                      void handleQuickGoal(
+                        `/agents?target=${targetEntry.id}&section=models`,
+                      )
+                    }
+                  >
+                    <strong>检查已装软件配置</strong>
+                    <span>查看各软件当前生效模型、认证状态与 Skills / MCP</span>
+                  </PressableButton>
+                ) : null;
+              })()}
               <PressableButton
                 className="fy-first-use-quick-goal"
                 aria-label="同步已有 Skills 到其他工具"

@@ -334,7 +334,7 @@ describe("session package import behavior", () => {
     );
     await user.click(screen.getByRole("radio", { name: /另存为新副本/u }));
     await user.click(restore);
-    await user.click(screen.getByRole("button", { name: "核对恢复回执" }));
+    await user.click(screen.getByRole("button", { name: "查看导入记录" }));
     await waitFor(() => expect(onReviewRestore).toHaveBeenCalledTimes(1));
     expect(restore).toBeDisabled();
     expect(props.onRestore).toHaveBeenCalledTimes(1);
@@ -378,7 +378,7 @@ describe("session package import behavior", () => {
     await user.click(
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
-    await screen.findByText("本机权威回执已确认该会话没有写入副作用。");
+    await screen.findByText("未改动原会话记录。");
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "重试同一恢复" }));
     await screen.findByText("已写入，待读回验证", { exact: true });
@@ -411,7 +411,7 @@ describe("session package import behavior", () => {
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
     await screen.findByText("目标恢复调用 · 未收到完整结果");
-    await user.click(screen.getByRole("button", { name: "核对恢复回执" }));
+    await user.click(screen.getByRole("button", { name: "查看导入记录" }));
     await screen.findByText("目标读回调用失败");
     expect(onVerifyReadback).toHaveBeenCalledTimes(1);
     expect(
@@ -570,7 +570,7 @@ describe("session package import behavior", () => {
     );
 
     expect(
-      await screen.findByText(/未收到.*回执|没有.*恢复记录/u),
+      await screen.findByText("暂无导入记录", { exact: true }),
     ).toBeVisible();
     expect(
       screen.queryByText("恢复执行完成", { exact: true }),
@@ -703,7 +703,7 @@ describe("session package import behavior", () => {
         screen.getByRole("button", { name: "确认恢复至目标软件" }),
       );
       await screen.findByText("目标恢复调用 · 未收到完整结果");
-      await user.click(screen.getByRole("button", { name: "核对恢复回执" }));
+      await user.click(screen.getByRole("button", { name: "查看导入记录" }));
       await waitFor(() => expect(onReviewRestore).toHaveBeenCalledTimes(1));
       await waitFor(() =>
         expect(screen.queryByRole("button", { name: "正在核对…" })).toBeNull(),

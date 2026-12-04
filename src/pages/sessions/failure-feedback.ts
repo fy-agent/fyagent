@@ -57,7 +57,7 @@ export function unresolvedRestoreFeedback(
     message: parseMigrationError(error).message,
     writeSummary: "本次选择的目标会话是否写入尚未确认，可能存在部分写入。",
     nextStep:
-      "草稿与本次请求已保留。先核对恢复回执；结果未确认时禁止再次写入或另存副本。",
+      "草稿与本次请求已保留。请先查看导入记录；结果未确认前不要再次写入或另存副本。",
   };
 }
 
@@ -75,15 +75,15 @@ export function restoreAttemptFeedback(
       return {
         phase: "迁移包已核验",
         message,
-        writeSummary: "回执记录尚未进入目标写入。",
-        nextStep: "核对恢复记录后再继续，不重复创建副本。",
+        writeSummary: "尚未进入目标写入。",
+        nextStep: "查看导入记录后再继续，不重复创建副本。",
       };
     case "nativeWritten":
       return {
         phase: "目标读回",
         message,
         writeSummary: "已写入目标会话，完整历史尚未通过目标读回。",
-        nextStep: "请重新校验或核对恢复回执，不要重复写入。",
+        nextStep: "请重新校验或查看导入记录，不要重复写入。",
       };
     case "nativeReadbackVerified":
     case "targetOpened":
@@ -100,7 +100,7 @@ export function restoreAttemptFeedback(
       return {
         phase: "恢复失败 · 失败阶段未记录",
         message,
-        writeSummary: "本机权威回执已确认该会话没有写入副作用。",
+        writeSummary: "未改动原会话记录。",
         nextStep:
           "完整选中集合均已确认未写入后，可重试同一请求；不重写已完成或未确认的会话。",
       };
@@ -109,15 +109,15 @@ export function restoreAttemptFeedback(
         phase: "目标写入处理中",
         message,
         writeSummary: "已进入目标写入调用，结果尚未确认。",
-        nextStep: "等待并核对恢复回执，不重复提交。",
+        nextStep: "等待并查看导入记录，不重复提交。",
       };
     case "ambiguous":
     case "needsReconciliation":
       return {
-        phase: "恢复结果核对",
+        phase: "导入核对",
         message,
         writeSummary: "目标会话是否完整写入尚未确认，可能存在部分写入。",
-        nextStep: "先核对恢复回执与目标会话列表，禁止盲目重试。",
+        nextStep: "请先查看导入记录与目标会话列表，禁止盲目重试。",
       };
   }
 }

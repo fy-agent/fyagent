@@ -621,7 +621,9 @@ describe("AuthPage", () => {
       name: "Codex 连接详情",
     });
     expect(within(detail).getAllByText("账号已保存").length).toBeGreaterThan(0);
-    expect(screen.getByText("账号已保存，尚未确认软件连接")).toBeVisible();
+    expect(
+      screen.queryByText("账号已保存，尚未确认软件连接"),
+    ).not.toBeInTheDocument();
     expect(within(detail).getByText("custom")).toBeVisible();
     expect(
       within(detail).getByText(
