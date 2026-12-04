@@ -443,7 +443,7 @@ describe("session package import behavior", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("disables the retry button and clears retryable banner copy when a retry loses its response", async () => {
+  it("clears previous failed restoreResult and disables retry when a retry loses its response", async () => {
     const user = userEvent.setup();
     let count = 0;
     const onRestore = vi.fn(async (request: RestoreRequest) => {
@@ -462,6 +462,11 @@ describe("session package import behavior", () => {
     await user.click(
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
+    expect(
+      await screen.findByText("本次未向目标位置写入会话记录。", {
+        exact: true,
+      }),
+    ).toBeVisible();
     const retryBtn = await screen.findByRole("button", {
       name: "重试同一恢复",
     });
@@ -469,7 +474,20 @@ describe("session package import behavior", () => {
 
     await user.click(retryBtn);
     await screen.findByText("目标恢复调用 · 未收到完整结果");
-    expect(screen.getByRole("button", { name: "重试同一恢复" })).toBeDisabled();
+    expect(
+      screen.getByText(
+        "本次选择的目标会话是否写入尚未确认，可能存在部分写入。",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("本次未向目标位置写入会话记录。", { exact: true }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "重试同一恢复" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    ).toBeDisabled();
     expect(
       screen.queryByText(
         "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",

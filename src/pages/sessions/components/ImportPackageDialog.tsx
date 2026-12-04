@@ -170,6 +170,7 @@ export interface ImportPackageDialogProps {
     },
   ) => void;
   onReviewRestore?: () => Promise<RestoreAttempt[]>;
+  onReviewResolved?: (attempts: RestoreAttempt[]) => void;
   onVerifyReadback?: (attemptId: string) => Promise<RestoreAttempt>;
   onOpenRestoredSession?: (
     attemptId: string,
@@ -189,6 +190,7 @@ export function ImportPackageDialog({
   originRef,
   onImportSuccess,
   onReviewRestore,
+  onReviewResolved,
   onVerifyReadback,
   onOpenRestoredSession,
 }: ImportPackageDialogProps) {
@@ -651,6 +653,7 @@ export function ImportPackageDialog({
     }
 
     notifiedSuccessKeyRef.current = null;
+    setRestoreResult(null);
     setRestoreError(null);
     setIsRestoring(true);
 
@@ -673,9 +676,9 @@ export function ImportPackageDialog({
       (currentBindingKey !== bindingKeyRef.current || !requestId)
     ) {
       requestId = crypto.randomUUID();
-      requestIdRef.current = requestId;
       bindingKeyRef.current = currentBindingKey;
     }
+    requestIdRef.current = requestId;
 
     try {
       const request: RestoreRequest = retryRequest || {
@@ -742,6 +745,7 @@ export function ImportPackageDialog({
       });
     } catch (err) {
       if (executionToken !== activeExecutionTokenRef.current) return;
+      setRestoreResult(null);
       setUnconfirmedRequest(true);
       setRestoreError(unresolvedRestoreFeedback(err));
     } finally {
@@ -802,6 +806,7 @@ export function ImportPackageDialog({
           (finalAttempts.some((attempt) => attempt.stage === "failed") &&
             !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)),
       );
+      onReviewResolved?.(finalAttempts);
       if (
         !readbackFailure &&
         classifyRestoreResults(finalAttempts).isAllCleanSuccess
@@ -875,6 +880,9 @@ export function ImportPackageDialog({
             !canRetryRestoreRequest(next, frozenRequestRef.current)) ||
           !completeSelection,
       );
+      if (completeSelection) {
+        onReviewResolved?.(next);
+      }
       if (
         completeSelection &&
         classifyRestoreResults(next, {

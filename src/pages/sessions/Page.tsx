@@ -98,6 +98,24 @@ function getAttemptSeverityRank(stage: RestoreStage): number {
   }
 }
 
+function mergeRestoreAttempts(
+  base: RestoreAttempt[],
+  reconciled: RestoreAttempt[],
+): RestoreAttempt[] {
+  if (reconciled.length === 0) return base;
+  const byId = new Map<string, RestoreAttempt>();
+  for (const item of base) {
+    byId.set(item.attemptId, item);
+  }
+  for (const item of reconciled) {
+    const existing = byId.get(item.attemptId);
+    if (!existing || item.updatedAt >= existing.updatedAt) {
+      byId.set(item.attemptId, item);
+    }
+  }
+  return Array.from(byId.values());
+}
+
 export function SessionsPage() {
   const { isNative } = detectRuntime();
   const { ports, notify, dismissToast } = useFeatures();
@@ -909,13 +927,30 @@ export function SessionsPage() {
   const handleReviewRestore = async () => {
     setReviewingAttempts(true);
     try {
+      let reconciled: RestoreAttempt[];
       try {
-        await ports.sessions.reconcileRestoreAttempts();
+        reconciled = await ports.sessions.reconcileRestoreAttempts();
       } catch (error) {
         await refreshRestoreAttempts().catch(() => undefined);
         throw error;
       }
-      const receipts = await refreshRestoreAttempts();
+      let receipts: RestoreAttempt[];
+      try {
+        const refreshed = await refreshRestoreAttempts();
+        receipts = mergeRestoreAttempts(refreshed, reconciled);
+        if (reconciled.length > 0) {
+          queryClient.setQueryData(["sessions-attempts"], receipts);
+        }
+      } catch (refreshError) {
+        const cached =
+          queryClient.getQueryData<RestoreAttempt[]>(["sessions-attempts"]) ??
+          attempts;
+        if (reconciled.length === 0 && cached.length === 0) {
+          throw refreshError;
+        }
+        receipts = mergeRestoreAttempts(cached, reconciled);
+        queryClient.setQueryData(["sessions-attempts"], receipts);
+      }
       setReadbackErrors((prev) => {
         if (prev.size === 0) return prev;
         let changed = false;
@@ -1137,15 +1172,26 @@ export function SessionsPage() {
             });
           }}
           onReviewRestoreWithFeedback={(attempt) =>
-            void handleReviewRestore().catch((error) => {
-              if (attempt) {
-                setAttemptReadbackError(attempt.attemptId, {
-                  ...restoreAttemptFeedback(attempt),
-                  phase: "导入结果核对失败",
-                  message: parseMigrationError(error).message,
-                });
-              }
-            })
+            void handleReviewRestore()
+              .then((receipts) => {
+                const activeReq =
+                  lastRestoreContextRef.current?.request ?? null;
+                if (
+                  !activeReq ||
+                  isCompleteRestoreSelection(activeReq, receipts)
+                ) {
+                  clearLastRestoreToast();
+                }
+              })
+              .catch((error) => {
+                if (attempt) {
+                  setAttemptReadbackError(attempt.attemptId, {
+                    ...restoreAttemptFeedback(attempt),
+                    phase: "导入结果核对失败",
+                    message: parseMigrationError(error).message,
+                  });
+                }
+              })
           }
           onVerifyReadback={() =>
             void handleVerifyReadback(activeAttempt ?? undefined)
@@ -1184,6 +1230,7 @@ export function SessionsPage() {
         }}
         onRestore={handleRestore}
         onReviewRestore={handleReviewRestore}
+        onReviewResolved={() => clearLastRestoreToast()}
         onVerifyReadback={async (attemptId) => {
           try {
             return await ports.sessions.verifyNativeReadback(attemptId);
