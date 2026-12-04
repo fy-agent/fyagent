@@ -443,6 +443,41 @@ describe("session package import behavior", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("disables the retry button and clears retryable banner copy when a retry loses its response", async () => {
+    const user = userEvent.setup();
+    let count = 0;
+    const onRestore = vi.fn(async (request: RestoreRequest) => {
+      count += 1;
+      if (count > 1) throw new Error("timeout");
+      return [
+        {
+          ...attempt("failed"),
+          requestId: request.requestId,
+          snapshotId: request.snapshotIds[0],
+        },
+      ];
+    });
+    renderDialog({ onRestore });
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    const retryBtn = await screen.findByRole("button", {
+      name: "重试同一恢复",
+    });
+    expect(retryBtn).toBeEnabled();
+
+    await user.click(retryBtn);
+    await screen.findByText("目标恢复调用 · 未收到完整结果");
+    expect(screen.getByRole("button", { name: "重试同一恢复" })).toBeDisabled();
+    expect(
+      screen.queryByText(
+        "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+        { exact: true },
+      ),
+    ).not.toBeInTheDocument();
+  });
+
   it("resolves a missing response from the matching receipt instead of writing again", async () => {
     const user = userEvent.setup();
     const onRestore = vi.fn(

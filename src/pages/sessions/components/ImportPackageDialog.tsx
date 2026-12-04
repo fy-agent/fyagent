@@ -230,6 +230,7 @@ export function ImportPackageDialog({
   const bindingKeyRef = useRef<string>("");
   const requestIdRef = useRef<string>("");
   const frozenRequestRef = useRef<RestoreRequest | null>(null);
+  const notifiedSuccessKeyRef = useRef<string | null>(null);
   const [frozenRequest, setFrozenRequest] = useState<RestoreRequest | null>(
     null,
   );
@@ -294,6 +295,26 @@ export function ImportPackageDialog({
     }
   };
 
+  const clearAttemptContext = useCallback(() => {
+    bindingKeyRef.current = "";
+    requestIdRef.current = "";
+    frozenRequestRef.current = null;
+    notifiedSuccessKeyRef.current = null;
+    setFrozenRequest(null);
+    setRestoreResult(null);
+    setRestoreError(null);
+    setUnconfirmedRequest(false);
+  }, []);
+
+  const computeSuccessKey = (
+    pkgKey: string | undefined,
+    attempts: RestoreAttempt[],
+  ) =>
+    `${pkgKey ?? ""}::${attempts
+      .map((a) => `${a.attemptId}:${a.stage}`)
+      .sort()
+      .join(",")}`;
+
   const handleReadPackage = useCallback(
     async (overridePath?: string) => {
       if (bindingLocked || readingRef.current) return;
@@ -308,6 +329,7 @@ export function ImportPackageDialog({
         return;
       }
       readingRef.current = true;
+      clearAttemptContext();
       setReadError(null);
       setIsReading(true);
       const token = ++activeExecutionTokenRef.current;
@@ -348,7 +370,7 @@ export function ImportPackageDialog({
         }
       }
     },
-    [bindingLocked, onReadPackage, packagePath],
+    [bindingLocked, clearAttemptContext, onReadPackage, packagePath],
   );
 
   const handleDroppedFilePath = useCallback(
@@ -628,6 +650,7 @@ export function ImportPackageDialog({
       return;
     }
 
+    notifiedSuccessKeyRef.current = null;
     setRestoreError(null);
     setIsRestoring(true);
 
@@ -698,13 +721,23 @@ export function ImportPackageDialog({
             !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)) ||
           !completeSelection,
       );
+      const pkgKey = `${request.packagePath}::${readResult.package.sessions
+        .map((s) => s.snapshotId)
+        .sort()
+        .join(",")}`;
+      if (
+        completeSelection &&
+        classifyRestoreResults(finalAttempts).isAllCleanSuccess
+      ) {
+        notifiedSuccessKeyRef.current = computeSuccessKey(
+          pkgKey,
+          finalAttempts,
+        );
+      }
       onImportSuccess?.(finalAttempts, {
         autoVerified: ranAutoVerify,
         completeSelection,
-        packageKey: `${request.packagePath}::${readResult.package.sessions
-          .map((s) => s.snapshotId)
-          .sort()
-          .join(",")}`,
+        packageKey: pkgKey,
         requestId: request.requestId,
       });
     } catch (err) {
@@ -756,8 +789,10 @@ export function ImportPackageDialog({
         return;
       }
 
-      const { finalAttempts, readbackFailure, ranAutoVerify } =
-        await runAutoReadback(relevant, token);
+      const { finalAttempts, readbackFailure } = await runAutoReadback(
+        relevant,
+        token,
+      );
       if (token !== activeExecutionTokenRef.current) return;
 
       setRestoreResult(finalAttempts);
@@ -767,18 +802,26 @@ export function ImportPackageDialog({
           (finalAttempts.some((attempt) => attempt.stage === "failed") &&
             !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)),
       );
-      if (ranAutoVerify && !readbackFailure) {
-        onImportSuccess?.(finalAttempts, {
-          autoVerified: true,
-          completeSelection: true,
-          packageKey: readResult
-            ? `${packagePath.trim()}::${readResult.package.sessions
-                .map((s) => s.snapshotId)
-                .sort()
-                .join(",")}`
-            : undefined,
-          requestId: frozenRequestRef.current?.requestId,
-        });
+      if (
+        !readbackFailure &&
+        classifyRestoreResults(finalAttempts).isAllCleanSuccess
+      ) {
+        const pkgKey = readResult
+          ? `${packagePath.trim()}::${readResult.package.sessions
+              .map((s) => s.snapshotId)
+              .sort()
+              .join(",")}`
+          : undefined;
+        const successKey = computeSuccessKey(pkgKey, finalAttempts);
+        if (notifiedSuccessKeyRef.current !== successKey) {
+          notifiedSuccessKeyRef.current = successKey;
+          onImportSuccess?.(finalAttempts, {
+            autoVerified: true,
+            completeSelection: true,
+            packageKey: pkgKey,
+            requestId: frozenRequestRef.current?.requestId,
+          });
+        }
       }
     } catch (err) {
       if (token === activeExecutionTokenRef.current)
@@ -838,17 +881,22 @@ export function ImportPackageDialog({
           hasIncompleteSelection: !completeSelection,
         }).isAllCleanSuccess
       ) {
-        onImportSuccess?.(next, {
-          autoVerified: true,
-          completeSelection: true,
-          packageKey: readResult
-            ? `${packagePath.trim()}::${readResult.package.sessions
-                .map((s) => s.snapshotId)
-                .sort()
-                .join(",")}`
-            : undefined,
-          requestId: frozenRequestRef.current?.requestId,
-        });
+        const pkgKey = readResult
+          ? `${packagePath.trim()}::${readResult.package.sessions
+              .map((s) => s.snapshotId)
+              .sort()
+              .join(",")}`
+          : undefined;
+        const successKey = computeSuccessKey(pkgKey, next);
+        if (notifiedSuccessKeyRef.current !== successKey) {
+          notifiedSuccessKeyRef.current = successKey;
+          onImportSuccess?.(next, {
+            autoVerified: true,
+            completeSelection: true,
+            packageKey: pkgKey,
+            requestId: frozenRequestRef.current?.requestId,
+          });
+        }
       }
     } catch (error) {
       if (token === activeExecutionTokenRef.current)
@@ -880,6 +928,7 @@ export function ImportPackageDialog({
     bindingKeyRef.current = "";
     requestIdRef.current = "";
     frozenRequestRef.current = null;
+    notifiedSuccessKeyRef.current = null;
     setFrozenRequest(null);
     setIsRestoring(false);
     setIsAutoVerifying(false);
@@ -917,6 +966,7 @@ export function ImportPackageDialog({
     : false;
   const canRetryButtonEnabled =
     canRetry &&
+    !unconfirmedRequest &&
     !isRestoring &&
     !isAutoVerifying &&
     !reviewing &&
@@ -957,8 +1007,7 @@ export function ImportPackageDialog({
                 canRetry
               }
               onClick={() => {
-                setRestoreResult(null);
-                setRestoreError(null);
+                clearAttemptContext();
               }}
             >
               重新配置
@@ -1033,8 +1082,8 @@ export function ImportPackageDialog({
             <Button
               disabled={bindingLocked}
               onClick={() => {
+                clearAttemptContext();
                 setReadResult(null);
-                setRestoreError(null);
               }}
             >
               上一步

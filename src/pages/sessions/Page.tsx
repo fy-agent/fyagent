@@ -47,6 +47,7 @@ import {
   canRetryRestoreRequest,
   readFailureFeedback,
   restoreAttemptFeedback,
+  unresolvedRestoreFeedback,
   type SessionFailureFeedback,
 } from "./failure-feedback";
 import type { ConversationTurn } from "./components/ConversationStream";
@@ -99,7 +100,7 @@ function getAttemptSeverityRank(stage: RestoreStage): number {
 
 export function SessionsPage() {
   const { isNative } = detectRuntime();
-  const { ports, notify } = useFeatures();
+  const { ports, notify, dismissToast } = useFeatures();
   const queryClient = useQueryClient();
   const visible = usePersistentVisibility();
   const pageRef = useRef<HTMLDivElement>(null);
@@ -641,10 +642,18 @@ export function SessionsPage() {
   );
 
   const currentImportPackageKeyRef = useRef<string | null>(null);
+  const lastRestoreToastIdRef = useRef<number | null>(null);
   const lastRestoreContextRef = useRef<{
     packageKey: string | null;
     request: RestoreRequest;
   } | null>(null);
+
+  const clearLastRestoreToast = useCallback(() => {
+    if (lastRestoreToastIdRef.current !== null) {
+      dismissToast(lastRestoreToastIdRef.current);
+      lastRestoreToastIdRef.current = null;
+    }
+  }, [dismissToast]);
 
   const isCompleteRestoreSelection = (
     request: RestoreRequest | null,
@@ -661,6 +670,7 @@ export function SessionsPage() {
   };
 
   const handleRestore = async (request: RestoreRequest) => {
+    clearLastRestoreToast();
     lastRestoreContextRef.current = {
       packageKey: currentImportPackageKeyRef.current,
       request,
@@ -668,6 +678,14 @@ export function SessionsPage() {
     let res: RestoreAttempt[];
     try {
       res = await ports.sessions.restoreSessionPackage(request);
+    } catch (err) {
+      const unresolved = unresolvedRestoreFeedback(err);
+      lastRestoreToastIdRef.current = notify({
+        tone: "error",
+        title: unresolved.phase,
+        description: unresolved.nextStep,
+      });
+      throw err;
     } finally {
       await refreshRestoreAttempts().catch(() => undefined);
       void refreshSessions();
@@ -688,7 +706,7 @@ export function SessionsPage() {
       classification.kind === "needsReconciliation" ||
       classification.kind === "failed"
     ) {
-      notify({
+      lastRestoreToastIdRef.current = notify({
         tone: "error",
         title: classification.summaryTitle,
         description: classification.summaryDescription,
@@ -698,7 +716,7 @@ export function SessionsPage() {
       (classification.kind === "pending" &&
         !res.some((attempt) => attempt.stage === "nativeWritten"))
     ) {
-      notify({
+      lastRestoreToastIdRef.current = notify({
         tone: "info",
         title: classification.summaryTitle,
         description: classification.summaryDescription,
@@ -706,7 +724,7 @@ export function SessionsPage() {
     } else if (classification.isAllCleanSuccess) {
       const providerLabel =
         PROVIDER_LABELS[request.targetProviderId] ?? request.targetProviderId;
-      notify({
+      lastRestoreToastIdRef.current = notify({
         tone: "success",
         title: `已恢复到 ${providerLabel}`,
         description: `已确认保存 ${res.length} 个会话。${getProviderOpenGuide(request.targetProviderId).nextStepHint}`,
@@ -1155,6 +1173,7 @@ export function SessionsPage() {
         open={importOpen}
         onOpenChange={setImportOpen}
         onReadPackage={async (path) => {
+          clearLastRestoreToast();
           const res = await ports.sessions.readSessionPackage(path);
           currentImportPackageKeyRef.current = `${path.trim()}::${res.package.sessions
             .map((s) => s.snapshotId)
@@ -1204,9 +1223,10 @@ export function SessionsPage() {
             classification.isAllCleanSuccess &&
             verifiedAttempts.length > 0
           ) {
+            clearLastRestoreToast();
             const pId = verifiedAttempts[0].targetProviderId;
             const providerLabel = PROVIDER_LABELS[pId] ?? pId;
-            notify({
+            lastRestoreToastIdRef.current = notify({
               tone: "success",
               title: `已恢复到 ${providerLabel}`,
               description: `已确认保存 ${verifiedAttempts.length} 个会话。${getProviderOpenGuide(pId).nextStepHint}`,
