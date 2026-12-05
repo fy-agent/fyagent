@@ -240,14 +240,25 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
             return true;
           }
           case "batch_toggle_skill_app": {
-            const ids = Array.isArray(payload.ids)
-              ? (payload.ids as string[])
-              : [];
-            const target = String(payload.target);
-            const enabled = Boolean(payload.enabled);
+            const operations = Array.isArray(payload.operations)
+              ? (payload.operations as Array<{
+                  id: string;
+                  target: string;
+                  enabled: boolean;
+                }>)
+              : (Array.isArray(payload.ids)
+                  ? (payload.ids as string[])
+                  : []
+                ).map((id) => ({
+                  id,
+                  target: String(payload.target),
+                  enabled: Boolean(payload.enabled),
+                }));
             let changed = false;
-            for (const id of ids) {
-              const row = skills.find((skill) => skill.id === id);
+            for (const op of operations) {
+              const row = skills.find((skill) => skill.id === op.id);
+              const target = String(op.target);
+              const enabled = Boolean(op.enabled);
               if (
                 !row ||
                 !targets.includes(target) ||
@@ -458,9 +469,13 @@ test("Skills imports one of seventy only after preview confirmation, then verifi
     writes(finished, "batch_toggle_skill_app").map((event) => event.payload),
   ).toEqual([
     expect.objectContaining({
-      ids: ["local:sprint-directory-69"],
-      target: "codex",
-      enabled: true,
+      operations: [
+        expect.objectContaining({
+          id: "local:sprint-directory-69",
+          target: "codex",
+          enabled: true,
+        }),
+      ],
     }),
   ]);
   expect(finished.skillApps["local:sprint-directory-69"]).toEqual({
