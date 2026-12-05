@@ -42,8 +42,9 @@ describe("local Skill import selection", () => {
         <SkillsPage />
       </FeatureProvider>,
     );
-    await user.click(await screen.findByRole("button", { name: "更多" }));
-    await user.click(screen.getByRole("button", { name: "导入本地 Skill" }));
+    await user.click(
+      await screen.findByRole("button", { name: "导入本地 Skill" }),
+    );
     const dialog = await screen.findByRole("dialog", {
       name: "导入本地 Skills",
     });
@@ -104,8 +105,9 @@ describe("local Skill import selection", () => {
         <SkillsPage />
       </FeatureProvider>,
     );
-    await user.click(await screen.findByRole("button", { name: "更多" }));
-    await user.click(screen.getByRole("button", { name: "导入本地 Skill" }));
+    await user.click(
+      await screen.findByRole("button", { name: "导入本地 Skill" }),
+    );
     const dialog = await screen.findByRole("dialog", {
       name: "导入本地 Skills",
     });
@@ -163,8 +165,9 @@ describe("local Skill import selection", () => {
         <SkillsPage />
       </FeatureProvider>,
     );
-    await user.click(await screen.findByRole("button", { name: "更多" }));
-    await user.click(screen.getByRole("button", { name: "导入本地 Skill" }));
+    await user.click(
+      await screen.findByRole("button", { name: "导入本地 Skill" }),
+    );
     const dialog = await screen.findByRole("dialog", {
       name: "导入本地 Skills",
     });

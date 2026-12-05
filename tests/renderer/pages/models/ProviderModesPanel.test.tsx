@@ -1,10 +1,15 @@
 import { useState } from "react";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProviderModesPanel } from "@/pages/models/ProviderModesPanel";
+import {
+  getUndoToastsSnapshot,
+  resetUndoToastStore,
+} from "@/shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import type { RuntimeEnvironment } from "@/shared/platform/types";
 import type {
   AppMode,
   AppModeView,
@@ -12,6 +17,15 @@ import type {
 } from "@/domain/configuration/types/proxy";
 import type { Provider } from "@/domain/configuration/types";
 import { TooltipProvider } from "@/shared/ui/primitives";
+
+const runtimeMock = vi.hoisted(() => ({
+  current: { isNative: true, platform: "windows" } as RuntimeEnvironment,
+}));
+
+vi.mock("@/shared/platform/runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/shared/platform/runtime")>()),
+  detectRuntime: () => runtimeMock.current,
+}));
 
 vi.mock("@/domain/configuration/presets/presetModelMetadata", () => ({
   codexPresetModelSources: () => [
@@ -62,6 +76,7 @@ function setup(
   stale = false,
   firstProvider?: Provider,
   readStack?: () => Promise<ProxyStack>,
+  onConfigChanged?: () => void,
 ) {
   const ports = createBrowserFeaturePorts();
   let mode: AppModeView = {
@@ -118,9 +133,32 @@ function setup(
     };
   });
   ports.providers.restartCodexDaemon = vi.fn(async () => "restarted" as const);
-  ports.providers.update = vi.fn(async (_app, provider) => {
+  ports.providers.add = vi.fn(async (targetApp, provider) => {
     providers[provider.id] = provider;
-    return true;
+    return {
+      snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+      value: true,
+      liveConfigChanged: false,
+      app: targetApp,
+    };
+  });
+  ports.providers.update = vi.fn(async (targetApp, provider) => {
+    providers[provider.id] = provider;
+    return {
+      snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+      value: true,
+      liveConfigChanged: false,
+      app: targetApp,
+    };
+  });
+  ports.providers.switch = vi.fn(async (targetApp, id) => {
+    mode = { ...mode, directProviderId: id };
+    return {
+      snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+      value: { warnings: [] },
+      liveConfigChanged: true,
+      app: targetApp,
+    };
   });
   ports.providers.fetchModels = vi.fn(async () => [
     { id: "model-b" },
@@ -135,6 +173,7 @@ function setup(
         disabled={false}
         view={view}
         onViewChange={setView}
+        onConfigChanged={onConfigChanged}
       />
     );
   }
@@ -149,6 +188,31 @@ function setup(
 }
 
 describe("upstream provider modes", () => {
+  beforeEach(() => {
+    runtimeMock.current = { isNative: true, platform: "windows" };
+    resetUndoToastStore();
+  });
+
+  it("shows platform-appropriate Codex desktop quit guidance on Windows and macOS", async () => {
+    const user = userEvent.setup();
+    setup("codex", undefined, true);
+    await screen.findByText("A");
+    await user.click(screen.getByRole("tab", { name: "聚合" }));
+    const winNotice = await screen.findByText(/Codex 仍在使用旧模型列表/);
+    expect(winNotice).toHaveTextContent("从系统托盘退出");
+    expect(winNotice.textContent).not.toContain("⌘");
+  });
+
+  it("shows ⌘Q quit guidance on macOS for stale Codex clients", async () => {
+    runtimeMock.current = { isNative: true, platform: "macos" };
+    const user = userEvent.setup();
+    setup("codex", undefined, true);
+    await screen.findByText("A");
+    await user.click(screen.getByRole("tab", { name: "聚合" }));
+    const macNotice = await screen.findByText(/Codex 仍在使用旧模型列表/);
+    expect(macNotice).toHaveTextContent("按 ⌘Q 退出");
+  });
+
   it("shows Stack read failure instead of an empty count and recovers on retry", async () => {
     const user = userEvent.setup();
     let unavailable = true;
@@ -220,7 +284,6 @@ describe("upstream provider modes", () => {
   it("creates a Codex supplier with image extension explicitly off", async () => {
     const user = userEvent.setup();
     const { ports } = setup("codex");
-    ports.providers.add = vi.fn(async () => true);
     await screen.findByText("A");
     await user.click(screen.getByRole("button", { name: "添加供应商" }));
     const editor = screen.getByRole("dialog", { name: "添加供应商" });
@@ -248,6 +311,54 @@ describe("upstream provider modes", () => {
     expect(saved.settingsConfig.config).not.toContain(
       "x-openai-actor-authorization",
     );
+    expect(getUndoToastsSnapshot()).toEqual([
+      expect.objectContaining({
+        snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+        apps: ["codex"],
+      }),
+    ]);
+  });
+
+  it("emits undoable snapshot toasts and notifies onConfigChanged on direct switch and provider update", async () => {
+    const user = userEvent.setup();
+    const onConfigChanged = vi.fn();
+    const { ports } = setup(
+      "claude",
+      undefined,
+      false,
+      undefined,
+      undefined,
+      onConfigChanged,
+    );
+    await screen.findByText("B");
+    await user.click(screen.getAllByRole("button", { name: "直连使用" })[0]);
+    await waitFor(() =>
+      expect(ports.providers.switch).toHaveBeenCalledWith("claude", "B"),
+    );
+    expect(onConfigChanged).toHaveBeenCalledTimes(1);
+    expect(getUndoToastsSnapshot()).toEqual([
+      expect.objectContaining({
+        snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+        summary: "切换 Claude Code 模型为 B",
+        apps: ["claude"],
+      }),
+    ]);
+
+    resetUndoToastStore();
+    await user.click(screen.getAllByRole("button", { name: "编辑模型" })[0]);
+    const editor = screen.getByRole("dialog", { name: "编辑 A 的模型" });
+    await user.click(
+      within(editor).getByRole("button", { name: "保存供应商" }),
+    );
+    await waitFor(() => expect(ports.providers.update).toHaveBeenCalledOnce());
+    expect(onConfigChanged).toHaveBeenCalledTimes(2);
+    expect(getUndoToastsSnapshot()).toEqual([
+      expect.objectContaining({
+        snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+        summary: "更新 Claude Code 供应商 A",
+        apps: ["claude"],
+      }),
+    ]);
   });
 
   it("ignores fetched models from a connection edited while the request was running", async () => {

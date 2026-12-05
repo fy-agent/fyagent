@@ -55,9 +55,9 @@ export function unresolvedRestoreFeedback(
   return {
     phase: "目标恢复调用 · 未收到完整结果",
     message: parseMigrationError(error).message,
-    writeSummary: "本次选择的目标会话是否写入尚未确认，可能存在部分写入。",
+    writeSummary: "本次选择的目标会话写入结果待核对，可能存在部分写入。",
     nextStep:
-      "草稿与本次请求已保留。先核对恢复回执；结果未确认时禁止再次写入或另存副本。",
+      "草稿与本次请求已保留。请先重新核对导入结果；结果核对完成前不要再次写入或另存副本。",
   };
 }
 
@@ -75,15 +75,15 @@ export function restoreAttemptFeedback(
       return {
         phase: "迁移包已核验",
         message,
-        writeSummary: "回执记录尚未进入目标写入。",
-        nextStep: "核对恢复记录后再继续，不重复创建副本。",
+        writeSummary: "尚未进入目标写入。",
+        nextStep: "重新核对导入结果后再继续，不重复创建副本。",
       };
     case "nativeWritten":
       return {
         phase: "目标读回",
         message,
-        writeSummary: "已写入目标会话，尚未完成读回校验。",
-        nextStep: "点击「重新校验」确认内容，无需重复写入。",
+        writeSummary: "已写入目标会话，完整历史尚未通过目标读回。",
+        nextStep: "请重新校验或重新核对导入结果，不要重复写入。",
       };
     case "nativeReadbackVerified":
     case "targetOpened":
@@ -93,31 +93,31 @@ export function restoreAttemptFeedback(
       return {
         phase: RESTORE_STAGE_LABELS[attempt.stage],
         message,
-        writeSummary: "已写入并校验通过。",
-        nextStep: "打开目标软件即可继续对话。",
+        writeSummary: "已写入，目标完整历史已通过系统读回。",
+        nextStep: "可打开目标软件继续对话。",
       };
     case "failed":
       return {
         phase: "恢复失败 · 失败阶段未记录",
         message,
-        writeSummary: "本机权威回执已确认该会话没有写入副作用。",
+        writeSummary: "本次未向目标位置写入会话记录。",
         nextStep:
-          "完整选中集合均已确认未写入后，可重试同一请求；不重写已完成或未确认的会话。",
+          "所选会话均未写入目标位置时可直接重试；已有会话完成导入或结果待核对时不会重复导入。",
       };
     case "nativeWritePending":
       return {
         phase: "目标写入处理中",
         message,
-        writeSummary: "已进入目标写入调用，结果尚未确认。",
-        nextStep: "等待并核对恢复回执，不重复提交。",
+        writeSummary: "已进入目标写入调用，结果待核对。",
+        nextStep: "等待并重新核对导入结果，不重复提交。",
       };
     case "ambiguous":
     case "needsReconciliation":
       return {
-        phase: "恢复结果核对",
+        phase: "导入结果核对",
         message,
-        writeSummary: "目标会话是否完整写入尚未确认，可能存在部分写入。",
-        nextStep: "先核对恢复回执与目标会话列表，禁止盲目重试。",
+        writeSummary: "目标会话完整写入状态待核对，可能存在部分写入。",
+        nextStep: "请先重新核对导入结果与目标会话列表，禁止盲目重试。",
       };
   }
 }

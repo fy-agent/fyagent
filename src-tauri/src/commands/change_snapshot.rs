@@ -1,0 +1,72 @@
+//! Confirmation paths narrow an undo to conflicts shown by the client.
+//! The native snapshot ID determines the restore targets.
+use crate::error::AppError;
+use crate::services::change_snapshot::{self, ChangeSnapshotSummary, UndoChangeSnapshotResult};
+use crate::services::snapshot_domains::ManagedSnapshotDomain;
+use crate::store::AppState;
+use tauri::{AppHandle, Manager};
+
+#[tauri::command]
+pub(crate) async fn list_change_snapshots(
+    limit: Option<usize>,
+) -> Result<Vec<ChangeSnapshotSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || change_snapshot::list(limit))
+        .await
+        .map_err(|_| "无法读取变更历史".to_owned())?
+        .map_err(|_| "无法读取本机变更历史，请检查应用数据目录".to_owned())
+}
+
+#[tauri::command]
+pub(crate) async fn undo_change_snapshot(
+    app_handle: AppHandle,
+    snapshot_id: String,
+    force_overwrite_external: Option<bool>,
+    expected_conflict_paths: Option<Vec<String>>,
+) -> Result<UndoChangeSnapshotResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        let result = change_snapshot::undo(
+            &snapshot_id,
+            force_overwrite_external.unwrap_or(false),
+            expected_conflict_paths.as_deref(),
+            &ManagedSnapshotDomain(&state),
+        )
+        .map_err(|error| match error {
+            AppError::Config(code)
+                if code == "snapshot_not_found" || code == "snapshot_invalid_id" =>
+            {
+                "找不到这条变更记录，请刷新历史列表".to_owned()
+            }
+            AppError::Config(code) if code == "snapshot_compensation_incomplete" => {
+                "撤销中断，请检查受影响的文件和当前配置".to_owned()
+            }
+            _ => "无法安全撤销这次变更，请重新读取当前配置".to_owned(),
+        })?;
+        refresh_tray_after_undo(&result.status, || {
+            crate::tray::refresh_tray_menu(&app_handle)
+        });
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "无法撤销变更".to_owned())?
+}
+
+fn refresh_tray_after_undo(status: &str, refresh: impl FnOnce()) {
+    if status == "undone" {
+        refresh();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_refreshes_once_after_a_successful_undo() {
+        let mut refreshes = 0;
+        for status in ["conflict", "undone", "already_undone"] {
+            refresh_tray_after_undo(status, || refreshes += 1);
+        }
+        assert_eq!(refreshes, 1);
+    }
+}

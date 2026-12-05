@@ -266,6 +266,8 @@ export function reasonCopy(code: AgentReasonCode): string | null {
       return "无法在该系统位置安装此应用。";
     case "helper_removal_failed":
       return "无法移除系统安装组件。";
+    case "helper_observation_unconfirmed":
+      return "未能确认当前安装状态，请重新扫描或继续安装。若重试仍未恢复，请重启 FyAgent 后再试。";
     default:
       return null;
   }

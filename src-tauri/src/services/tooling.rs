@@ -123,6 +123,20 @@ pub struct ToolVersion {
 }
 
 impl ToolVersion {
+    #[cfg(any(target_os = "windows", test))]
+    fn failed_windows_probe(name: &str, message: String) -> Self {
+        Self {
+            name: name.to_string(),
+            version: None,
+            latest_version: None,
+            error: Some(message),
+            installed_but_broken: false,
+            distribution_owner: None,
+            latest_source: None,
+            latest_authority: None,
+        }
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -180,18 +194,43 @@ const GROK_CLI_LIFECYCLE_ONLY_MESSAGE: &str =
 const ELEVATED_WINDOWS_CLI_BOUNDARY_MESSAGE: &str =
     "CLI inspection and lifecycle actions are unavailable in the elevated Windows release.";
 
-/// Reported when the Windows current-user helper did not run (busy gate,
-/// no Explorer desktop view, or launch not invoked). The CLI state is then
-/// unknown: it must not be shown as unavailable or as not installed.
+/// Fixed public message when the current-user helper could not confirm CLI state.
 pub(crate) const WINDOWS_HELPER_UNCONFIRMED_MESSAGE: &str =
     "暂时无法读取当前 Windows 用户的 CLI 状态，请稍后刷新。";
 
 #[cfg(any(windows, test))]
-fn windows_helper_left_state_unconfirmed(platform_error_code: Option<&str>) -> bool {
-    matches!(
-        platform_error_code,
-        Some("helper_busy" | "shell_desktop_unavailable" | "helper_launch_not_invoked")
-    )
+fn windows_helper_left_state_unconfirmed(
+    action: fyagent_user_helper::GrokToolAction,
+    error_code: crate::codex_desktop::error::InstallerErrorCode,
+    platform_error_code: Option<&str>,
+) -> bool {
+    use crate::codex_desktop::error::InstallerErrorCode;
+    use fyagent_user_helper::GrokToolAction;
+    if error_code != InstallerErrorCode::WindowsDeploymentFailed {
+        return false;
+    }
+    match platform_error_code {
+        Some("helper_busy" | "shell_desktop_unavailable" | "helper_launch_not_invoked") => true,
+        Some(
+            "helper_launch_pending"
+            | "helper_pipe_interrupted"
+            | "helper_handshake_interrupted"
+            | "helper_quarantined",
+        ) => matches!(action, GrokToolAction::Observe | GrokToolAction::Preflight),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn windows_helper_probe_failure_for_test(
+    tool: &str,
+    error: crate::codex_desktop::error::InstallerError,
+) -> ToolVersion {
+    match tool {
+        "claude" => claude::tests::probe_failure(error),
+        "grok" => grok::tests::probe_failure(error),
+        _ => panic!("no current-user probe for this tool"),
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -515,16 +554,7 @@ async fn formal_windows_grok_version() -> ToolVersion {
                 latest_authority: latest_authority.map(|authority| authority.wire().to_string()),
             }
         }
-        Err(error) => ToolVersion {
-            name: "grok".to_string(),
-            version: None,
-            latest_version: None,
-            error: Some(error),
-            installed_but_broken: false,
-            distribution_owner: None,
-            latest_source: None,
-            latest_authority: None,
-        },
+        Err(error) => ToolVersion::failed_windows_probe("grok", error),
     }
 }
 
@@ -3324,13 +3354,22 @@ mod tests {
     }
 
     #[test]
-    fn only_helper_outcomes_where_nothing_ran_leave_cli_state_unconfirmed() {
+    fn helper_probe_requires_a_known_unconfirmed_reason() {
+        use crate::codex_desktop::error::InstallerErrorCode::WindowsDeploymentFailed;
+        use fyagent_user_helper::GrokToolAction::{Observe, Preflight};
         for code in [
             "helper_busy",
             "shell_desktop_unavailable",
             "helper_launch_not_invoked",
+            "helper_launch_pending",
         ] {
-            assert!(windows_helper_left_state_unconfirmed(Some(code)));
+            for action in [Observe, Preflight] {
+                assert!(windows_helper_left_state_unconfirmed(
+                    action,
+                    WindowsDeploymentFailed,
+                    Some(code)
+                ));
+            }
         }
         for code in [
             None,
@@ -3338,7 +3377,11 @@ mod tests {
             Some("grok_tool_execution_failed"),
             Some("tool_target_changed"),
         ] {
-            assert!(!windows_helper_left_state_unconfirmed(code));
+            assert!(!windows_helper_left_state_unconfirmed(
+                Observe,
+                WindowsDeploymentFailed,
+                code
+            ));
         }
         assert!(!WINDOWS_HELPER_UNCONFIRMED_MESSAGE.contains("not installed"));
         assert!(!WINDOWS_HELPER_UNCONFIRMED_MESSAGE.contains("unavailable"));

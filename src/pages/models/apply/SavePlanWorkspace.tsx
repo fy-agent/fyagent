@@ -20,6 +20,7 @@ export interface SavePlanWorkspaceProps<Request> {
   active: boolean;
   reconciliation?: SaveReconciliation;
   canApply?: boolean;
+  initialJob?: ChangeJobSnapshot | null;
   onApplyStart?: () => void;
   onApplyError?: () => void;
   writeTargets?: readonly FileWriteTarget[];
@@ -35,6 +36,7 @@ export function SavePlanWorkspace<Request>({
   active,
   reconciliation,
   canApply = true,
+  initialJob = null,
   onApplyStart,
   onApplyError,
   writeTargets,
@@ -48,11 +50,13 @@ export function SavePlanWorkspace<Request>({
   label,
   title,
   description,
+  descriptionTone = "muted",
 }: SavePlanWorkspaceProps<Request> & {
   create: (request: Request) => Promise<ChangePlan>;
   label: string;
   title: string;
   description: string;
+  descriptionTone?: "muted" | "danger";
 }) {
   const { ports } = useFeatures();
   const visible = usePersistentVisibility();
@@ -68,7 +72,14 @@ export function SavePlanWorkspace<Request>({
     error: readError,
     setJob,
   } = useChangeJob(ports.changePlans, active && !busy);
+  const effectiveJob = job ?? initialJob;
   const displayError = error ?? readError ?? previewError;
+
+  useEffect(() => {
+    if (initialJob && !job) {
+      setJob(initialJob);
+    }
+  }, [initialJob, job, setJob]);
 
   useEffect(
     () => () => {
@@ -166,17 +177,27 @@ export function SavePlanWorkspace<Request>({
     }
   };
 
-  if (!active || (!request && !plan && !displayError)) return null;
+  if (!active || (!request && !plan && !displayError && !effectiveJob))
+    return null;
+
   return (
     <section className="fy-models-section" aria-label={label}>
       <h3>{title}</h3>
-      <p className="fy-models-muted">{description}</p>
-      {plan || job || displayError ? (
+      <p
+        className={
+          descriptionTone === "danger"
+            ? "fy-models-secret-warning"
+            : "fy-models-muted"
+        }
+      >
+        {description}
+      </p>
+      {plan || effectiveJob || displayError ? (
         <ApplyWorkspace
           reconciliation={reconciliation}
           writeTargets={writeTargets}
           plan={plan}
-          job={job}
+          job={effectiveJob}
           busy={busy}
           actionsDisabled={!canApply}
           error={displayError}

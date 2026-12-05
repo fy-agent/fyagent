@@ -22,10 +22,9 @@
 //!   costUsdTicks 反推 output 未加计 reasoning），不参与计费。
 //! - `costUsdTicks`（1 tick = 1e-10 USD）是 CLI 自报的本轮精确成本，6 个实测
 //!   样本与本地定价 grok-4.5-build 2/6/0.30 分毫不差。**有自报且完整时
-//!   total_cost 以自报为准**（回填只补 total<=0 的行、不修正错价，入账后无
-//!   修复路径，所以定价漂移窗口不能押在本地价上）；本地定价负责分项成本与
+//!   total_cost 以自报为准**；本地定价负责分项成本与
 //!   漂移告警。`costIsPartial` 标记自报为下界：有本地价回退本地全额复算并
-//!   抑制漂移告警，无价才用下界入账（分项记 0）。
+//!   抑制漂移告警，无价才保留下界并标为不完整，待有价时回填。
 //! - 防接管态双算不用指纹去重：接管态下 CLI 照写 updates.jsonl，但轮事件是
 //!   聚合值（多 loop 求和），与代理逐请求行结构性不相等。改用「沉降窗 +
 //!   接管活动时间窗守卫」：只导入足够旧的事件（届时接管态的代理行必已
@@ -59,6 +58,9 @@ const SETTLE_WINDOW_SECONDS: i64 = 60;
 /// 单个模型的本轮用量（从 `modelUsage` 或顶层 usage 提取，均为逐轮口径）
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct GrokCounters {
+    input_reported: bool,
+    output_reported: bool,
+    cache_read_reported: bool,
     input: u64,
     output: u64,
     cached: u64,
@@ -246,7 +248,9 @@ fn sync_single_grok_file(
         };
 
         for (model, turn) in &event.per_model {
-            if turn.is_zero() {
+            if turn.is_zero()
+                && !(turn.input_reported && turn.output_reported && !event.prompt_id.is_empty())
+            {
                 continue;
             }
             if takeover_active {
@@ -281,10 +285,7 @@ fn sync_single_grok_file(
             ) {
                 Ok(true) => result.imported += 1,
                 Ok(false) => result.skipped += 1,
-                Err(_) => {
-                    log::warn!("[GROK-SYNC] 会话用量记录插入失败");
-                    result.skipped += 1;
-                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -376,6 +377,18 @@ fn parse_grok_usage_events(content: &str) -> Vec<GrokUsageEvent> {
 fn parse_grok_counters(value: &serde_json::Value) -> GrokCounters {
     let get = |key: &str| value.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
     GrokCounters {
+        input_reported: value
+            .get("inputTokens")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        output_reported: value
+            .get("outputTokens")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        cache_read_reported: value
+            .get("cachedReadTokens")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
         input: get("inputTokens"),
         output: get("outputTokens"),
         cached: get("cachedReadTokens"),
@@ -423,6 +436,7 @@ fn insert_grok_session_entry(
         cache_creation_tokens: 0,
         model: Some(model.to_string()),
         message_id: None,
+        ..Default::default()
     };
 
     let pricing = find_model_pricing(&conn, model);
@@ -431,9 +445,8 @@ fn insert_grok_session_entry(
     // 插入成功（changed）后才发，避免重扫时重复刷日志
     let mut deferred_warn: Option<String> = None;
 
-    // total_cost 取值优先级（🔴 回填机制只补 total<=0 的行、从不修正已有正值，
-    // 见 backfill_missing_usage_costs；本导入器 UPSERT 也不因 cost 单独变化而
-    // 更新——所以入账时就必须写对，事后没有修复路径）：
+    let cost_complete = pricing.is_some() || (reported.is_some() && !cost_is_partial);
+    // total_cost 取值优先级：
     // 1. 有自报且完整 → 以自报为准（上游 ground truth，定价漂移窗口内也准确；
     //    本地定价负责分项与漂移告警，漂移时分项与 total 允许暂不自洽）；
     // 2. 自报不完整（costIsPartial）→ 有本地价用本地全额复算（token 数完整），
@@ -507,64 +520,81 @@ fn insert_grok_session_entry(
     // 万一撞上非本导入器的行也绝不改写它。
     // input_token_semantics 显式写 TOTAL——xAI 口径 inputTokens 含 cache read，
     // 与代理路径的 grokbuild 行（logger）保持同一语义，勿依赖列默认值。
-    conn.execute(
+    let measurement_changed = "(input_tokens != excluded.input_tokens
+        OR output_tokens != excluded.output_tokens OR cache_read_tokens != excluded.cache_read_tokens
+        OR model != excluded.model)";
+    let stored_priced = crate::services::sql_helpers::usage_priced_sql("proxy_request_logs");
+    // Keep the originally priced amount on unchanged inputs, even when a later scan
+    // sees a different tariff, an upstream lower bound or a missing local price.
+    let replace_cost = format!(
+        "({measurement_changed} OR
+        (NOT {stored_priced} AND (excluded.cost_complete OR cost_complete IS NULL)))"
+    );
+    let sql = format!(
         "INSERT INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
             provider_type, is_streaming, cost_multiplier, created_at, data_source,
-            input_token_semantics
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+            input_token_semantics, cache_read_reported, input_reported, output_reported, cost_complete
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
         ON CONFLICT(request_id) DO UPDATE SET
+            cost_complete = CASE WHEN {replace_cost} THEN excluded.cost_complete ELSE {stored_priced} END,
+            cache_read_reported = excluded.cache_read_reported,
+            input_reported = excluded.input_reported, output_reported = excluded.output_reported,
             model = excluded.model,
             input_tokens = excluded.input_tokens,
             output_tokens = excluded.output_tokens,
             cache_read_tokens = excluded.cache_read_tokens,
-            input_cost_usd = excluded.input_cost_usd,
-            output_cost_usd = excluded.output_cost_usd,
-            cache_read_cost_usd = excluded.cache_read_cost_usd,
-            cache_creation_cost_usd = excluded.cache_creation_cost_usd,
-            total_cost_usd = excluded.total_cost_usd,
+            input_cost_usd = CASE WHEN {replace_cost} THEN excluded.input_cost_usd ELSE input_cost_usd END,
+            output_cost_usd = CASE WHEN {replace_cost} THEN excluded.output_cost_usd ELSE output_cost_usd END,
+            cache_read_cost_usd = CASE WHEN {replace_cost} THEN excluded.cache_read_cost_usd ELSE cache_read_cost_usd END,
+            cache_creation_cost_usd = CASE WHEN {replace_cost} THEN excluded.cache_creation_cost_usd ELSE cache_creation_cost_usd END,
+            total_cost_usd = CASE WHEN {replace_cost} THEN excluded.total_cost_usd ELSE total_cost_usd END,
             latency_ms = excluded.latency_ms
         WHERE data_source = 'grok_session'
-          AND (input_tokens != excluded.input_tokens
-           OR output_tokens != excluded.output_tokens
-           OR cache_read_tokens != excluded.cache_read_tokens
-           OR latency_ms != excluded.latency_ms
-           OR model != excluded.model)",
-        rusqlite::params![
+          AND ({replace_cost} OR cost_complete IS NULL OR latency_ms != excluded.latency_ms
+           OR cache_read_reported != excluded.cache_read_reported
+           OR input_reported != excluded.input_reported OR output_reported != excluded.output_reported)"
+    );
+    let changed = conn
+        .prepare_cached(&sql)?
+        .execute(rusqlite::params![
             request_id,
-            "_grok_session",     // provider_id
-            "grokbuild",         // app_type
+            "_grok_session", // provider_id
+            "grokbuild",     // app_type
             model,
-            model,               // request_model = model
+            model, // request_model = model
             usage.input_tokens,
             usage.output_tokens,
             usage.cache_read_tokens,
-            0i64,                // cache_creation_tokens
+            0i64, // cache_creation_tokens
             input_cost,
             output_cost,
             cache_read_cost,
             cache_creation_cost,
             total_cost,
             turn.api_ms.min(i64::MAX as u64) as i64, // latency_ms（本轮 API 时长）
-            Option::<i64>::None, // first_token_ms
-            200i64,              // status_code
-            Option::<String>::None, // error_message
+            Option::<i64>::None,                     // first_token_ms
+            200i64,                                  // status_code
+            Option::<String>::None,                  // error_message
             session_id,
             Some("grok_session"), // provider_type
-            1i64,                // is_streaming
-            "1.0",               // cost_multiplier
+            1i64,                 // is_streaming
+            "1.0",                // cost_multiplier
             created_at,
-            "grok_session",      // data_source
+            "grok_session", // data_source
             INPUT_TOKEN_SEMANTICS_TOTAL,
-        ],
-    )
-    .map_err(|e| AppError::Database(format!("插入 Grok Build 会话日志失败: {e}")))?;
+            turn.cache_read_reported,
+            turn.input_reported,
+            turn.output_reported,
+            cost_complete,
+        ])
+        .map_err(|e| AppError::Database(format!("插入 Grok Build 会话日志失败: {e}")))?;
 
     // changes() > 0 表示新插入或已更新，== 0 表示值完全相同（无实际变更）
-    let changed = conn.changes() > 0;
+    let changed = changed > 0;
     if changed {
         if let Some(msg) = deferred_warn {
             log::warn!("[GROK-SYNC] {msg}");
@@ -692,6 +722,9 @@ mod tests {
         assert_eq!(
             events[0].per_model[0].1,
             GrokCounters {
+                input_reported: true,
+                output_reported: true,
+                cache_read_reported: true,
                 input: 16632,
                 output: 104,
                 cached: 0,
@@ -1266,6 +1299,115 @@ mod tests {
         )?;
         let expected = Decimal::from(338_880_000u64) / Decimal::from(10_000_000_000u64);
         assert_eq!(Decimal::from_str(&total).expect("decimal"), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn grok_rescan_preserves_complete_cost_until_measurement_changes() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let model = "test-grok-historical-price";
+        let mut turn = GrokCounters {
+            input: 1000,
+            input_reported: true,
+            output_reported: true,
+            cost_ticks: 500_000_000,
+            ..Default::default()
+        };
+        let save = |turn: &GrokCounters, partial: bool| {
+            insert_grok_session_entry(&db, "req", turn, partial, model, "session", OLD_EPOCH)
+        };
+        let read = || -> Result<(f64, bool, i64), AppError> {
+            Ok(lock_conn!(db.conn).query_row("SELECT CAST(total_cost_usd AS REAL), cost_complete, latency_ms FROM proxy_request_logs WHERE request_id='req'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
+        };
+        assert!(save(&turn, false)?);
+        turn.cost_ticks = 1000;
+        turn.api_ms = 1;
+        assert!(save(&turn, true)?);
+        assert_eq!(read()?, (0.05, true, 1));
+        lock_conn!(db.conn).execute(
+            "INSERT INTO model_pricing
+            (model_id, display_name, input_cost_per_million, output_cost_per_million)
+            VALUES (?1, ?1, '1', '1')",
+            [model],
+        )?;
+        assert!(!save(&turn, true)?);
+        assert_eq!(read()?, (0.05, true, 1));
+        turn.input = 2000;
+        assert!(save(&turn, true)?);
+        assert_eq!(read()?, (0.002, true, 1));
+        lock_conn!(db.conn).execute("DELETE FROM model_pricing WHERE model_id=?1", [model])?;
+        assert!(!save(&turn, true)?);
+        turn.input = 3000;
+        assert!(save(&turn, true)?);
+        assert!(!read()?.1);
+        turn.cost_ticks = 200_000_000;
+        assert!(save(&turn, false)?);
+        assert_eq!(read()?, (0.02, true, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn cost_completeness_survives_sync_backfill_and_rollup() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let temp = tempdir().expect("tempdir");
+        let yesterday = (chrono::Local::now().date_naive() - chrono::Days::new(1))
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let free = "test-explicit-free";
+        let partial = "test-partial-unpriced";
+        let recovered = "test-partial-repriced";
+        let price_sql = "INSERT INTO model_pricing
+            (model_id, display_name, input_cost_per_million, output_cost_per_million)
+            VALUES (?1, ?1, ?2, ?2)";
+        lock_conn!(db.conn).execute(price_sql, [free, "0"])?;
+        let lines = [
+            usage_event_line(yesterday, "p1", &model_counters(free, 1000, 100, 0, 1)),
+            usage_event_line_partial(
+                yesterday,
+                "p2",
+                &model_counters_with_ticks(partial, 1000, 100, 0, 1, 1000),
+            ),
+            usage_event_line_partial(
+                yesterday,
+                "p3",
+                &model_counters_with_ticks(recovered, 1000, 100, 0, 1, 1000),
+            ),
+        ];
+        let path = write_session_file(temp.path(), "cost-evidence", &lines);
+        assert_eq!(
+            sync_single_grok_file(&db, &path, &Default::default())?.imported,
+            3
+        );
+
+        let cost = |model| -> Result<serde_json::Value, AppError> {
+            let dashboard =
+                serde_json::to_value(db.usage_dashboard(7, Some("grokbuild"), Some(model))?)
+                    .unwrap();
+            Ok(dashboard["summary"]["estimatedCostUsd"]["value"].clone())
+        };
+        assert_eq!(cost(free)?, serde_json::json!(0.0));
+        assert!(cost(partial)?.is_null());
+        assert!(cost(recovered)?.is_null());
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "UPDATE model_pricing SET input_cost_per_million = '9' WHERE model_id = ?1",
+                [free],
+            )?;
+            conn.execute(price_sql, [recovered, "1"])?;
+        }
+        db.backfill_missing_usage_costs()?;
+        assert_eq!(cost(free)?, serde_json::json!(0.0));
+        assert_eq!(cost(recovered)?, serde_json::json!(0.0011));
+        assert_eq!(db.rollup_and_prune(0)?, 3);
+        assert_eq!(cost(free)?, serde_json::json!(0.0));
+        assert!(cost(partial)?.is_null());
+        assert_eq!(cost(recovered)?, serde_json::json!(0.0011));
         Ok(())
     }
 

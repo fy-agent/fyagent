@@ -18,6 +18,10 @@ function memoizePort<T>(load: () => Promise<T>): () => Promise<T> {
 
 export function createTauriFeaturePorts(): FeaturePorts {
   const appUpdater = memoizePort(() => import("./app-updater"));
+  const usageQuota = memoizePort(async () => {
+    const { createUsageQuotaPort } = await import("./feature-ports/usageQuota");
+    return createUsageQuotaPort();
+  });
   const codexDesktop = memoizePort(async () => {
     const { createCodexDesktopPort } = await import(
       "./feature-ports/codexDesktop"
@@ -62,6 +66,12 @@ export function createTauriFeaturePorts(): FeaturePorts {
     );
     return createChangePlansPort();
   });
+  const changeSnapshots = memoizePort(async () => {
+    const { createChangeSnapshotsPort } = await import(
+      "./feature-ports/changeSnapshots"
+    );
+    return createChangeSnapshotsPort();
+  });
   const qoderTrae = memoizePort(async () => {
     const { createQoderTraeFeaturePorts } = await import(
       "./feature-ports/qoderTrae"
@@ -76,6 +86,15 @@ export function createTauriFeaturePorts(): FeaturePorts {
   });
 
   return {
+    usageQuota: {
+      dashboard: async (...args) => (await usageQuota()).dashboard(...args),
+      dayBreakdown: async (...args) =>
+        (await usageQuota()).dayBreakdown(...args),
+      session: async (...args) => (await usageQuota()).session(...args),
+      sync: async () => (await usageQuota()).sync(),
+      listQuotaChannels: async () => (await usageQuota()).listQuotaChannels(),
+      quota: async (...args) => (await usageQuota()).quota(...args),
+    },
     appUpdater: {
       isSupported: true,
       getState: async () => (await appUpdater()).appUpdaterPort.getState(),
@@ -155,6 +174,19 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await changePlans()).getChangeJob(...args),
       listRecoverableChangeJobs: async () =>
         (await changePlans()).listRecoverableChangeJobs(),
+    },
+    changeSnapshots: {
+      list: async (limit) => (await changeSnapshots()).list(limit),
+      undo: async (snapshotId, forceOverwriteExternal, expectedConflictPaths) =>
+        (await changeSnapshots()).undo(
+          snapshotId,
+          forceOverwriteExternal,
+          expectedConflictPaths,
+        ),
+      batchToggleSkillApp: async (args) =>
+        (await changeSnapshots()).batchToggleSkillApp(args),
+      batchToggleMcpApp: async (args) =>
+        (await changeSnapshots()).batchToggleMcpApp(args),
     },
     ...createAgentFeaturePorts(),
     qoderwork: {

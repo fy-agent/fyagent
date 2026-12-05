@@ -18,6 +18,14 @@ use std::{
 mod native;
 mod registry;
 
+#[cfg(all(
+    target_os = "windows",
+    any(test, all(feature = "test-hooks", debug_assertions))
+))]
+pub(crate) use native::test_snapshot_sids;
+#[cfg(target_os = "windows")]
+pub(crate) use native::{snapshot_user_sids, with_snapshot_user};
+
 #[cfg(target_os = "windows")]
 pub(crate) use registry::{
     create_or_open_shell_user_environment_update, is_rejected_symbolic_link_component,
@@ -430,9 +438,9 @@ pub(crate) fn user_roaming_app_data_dir() -> PathBuf {
 }
 
 pub(crate) fn shell_command_search_paths() -> Vec<PathBuf> {
-    require_interactive_user_context()
-        .shell_command_paths()
-        .to_vec()
+    interactive_user_context()
+        .map(|context| context.shell_command_paths().to_vec())
+        .unwrap_or_default()
 }
 
 #[cfg(target_os = "windows")]
@@ -520,10 +528,13 @@ pub(crate) fn webview_user_data_dir(identifier: &str) -> PathBuf {
 /// a discovered command.
 #[cfg(target_os = "windows")]
 pub(crate) fn safe_command_search_paths() -> Vec<PathBuf> {
-    let home = user_home_dir();
-    let local = user_local_app_data_dir();
-    let roaming = user_roaming_app_data_dir();
-    let mut paths = shell_command_search_paths();
+    let Some(context) = interactive_user_context() else {
+        return Vec::new();
+    };
+    let home = context.user_profile();
+    let local = context.user_local_app_data();
+    let roaming = context.user_roaming_app_data();
+    let mut paths = context.shell_command_paths().to_vec();
     let supplemental = [
         home.join(".local").join("bin"),
         home.join(".npm-global").join("bin"),

@@ -1,17 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode, useState } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { XaiSubscriptionSection } from "@/pages/models/XaiSubscriptionSection";
+import {
+  getUndoToastsSnapshot,
+  resetUndoToastStore,
+} from "@/shared/features/change-snapshots-ui/undoToastStore";
 import type { FeaturePorts } from "@/shared/features/ports";
 import { FeatureProvider } from "@/shared/features/provider";
 import { featureKeys } from "@/shared/features/queries";
@@ -50,6 +48,7 @@ function configuredPorts() {
     truncated: false,
   }));
   ports.providers.bindManagedProxy = vi.fn(async (request) => ({
+    snapshotId: "11111111-1111-4111-8111-111111111191",
     providerId,
     providerName: "My SuperGrok",
     app: request.app,
@@ -62,6 +61,7 @@ function configuredPorts() {
     writeTargets,
   }));
   ports.opencodeModels.bindManagedProxy = vi.fn(async () => ({
+    snapshotId: "11111111-1111-4111-8111-111111111192",
     providerId,
     providerName: "OpenCode subscription",
     app: "opencode" as const,
@@ -126,6 +126,8 @@ function renderSection(
   ports: FeaturePorts,
   app: "claude" | "codex" | "grokbuild" | "opencode" = "claude",
   active = true,
+  collapsible?: boolean,
+  defaultExpanded?: boolean,
 ) {
   const onBegin = vi.fn(() => true);
   const onEnd = vi.fn();
@@ -138,6 +140,8 @@ function renderSection(
           {...(app === "opencode"
             ? { app, expectedRevision: "revision-before" }
             : { app })}
+          collapsible={collapsible}
+          defaultExpanded={defaultExpanded}
           writeTargets={
             app === "opencode"
               ? [
@@ -192,17 +196,34 @@ async function selectAccountAndModel(
 }
 
 describe("Managed subscription selection and application", () => {
-  it("binds OpenCode with the confirmed revision, rereads its own snapshot and never switches another target", async () => {
+  beforeEach(() => {
+    resetUndoToastStore();
+  });
+
+  it("supports collapsible mode starting collapsed and toggling via 展开设置 / 收起", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    renderSection(ports, "claude", true, true, false);
+    const toggle = screen.getByRole("button", { name: "展开设置" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "管理订阅账号" })).toBeNull();
+    await user.click(toggle);
+    expect(screen.getByRole("button", { name: "收起" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(
+      await screen.findByRole("button", { name: "管理订阅账号" }),
+    ).toBeVisible();
+  });
+
+  it("binds OpenCode in one click with the confirmed revision, fires undo toast, and rereads its own snapshot", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
     renderSection(ports, "opencode");
     await selectAccountAndModel(user);
     await user.click(screen.getByRole("button", { name: "应用到 OpenCode" }));
-    const dialog = await screen.findByRole("dialog");
-    expect(
-      within(dialog).getByText("~/.config/opencode/opencode.json"),
-    ).toBeVisible();
-    await user.click(within(dialog).getByRole("button", { name: "确认应用" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(
       await screen.findByText("已将账号订阅应用到 OpenCode"),
     ).toBeVisible();
@@ -217,6 +238,12 @@ describe("Managed subscription selection and application", () => {
     expect(ports.managedAuth.getOverview).toHaveBeenCalledTimes(2);
     expect(ports.providers.bindManagedProxy).not.toHaveBeenCalled();
     expect(ports.providers.getSummary).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toEqual([
+      expect.objectContaining({
+        snapshotId: "11111111-1111-4111-8111-111111111192",
+        apps: ["opencode"],
+      }),
+    ]);
   });
 
   it.each(["missing-provider", "different-default"])(
@@ -234,11 +261,6 @@ describe("Managed subscription selection and application", () => {
       const { onUnconfirmed } = renderSection(ports, "opencode");
       await selectAccountAndModel(user);
       await user.click(screen.getByRole("button", { name: "应用到 OpenCode" }));
-      await user.click(
-        within(await screen.findByRole("dialog")).getByRole("button", {
-          name: "确认应用",
-        }),
-      );
       expect(
         await screen.findByText("设置已保存，当前状态待确认"),
       ).toBeVisible();
@@ -252,7 +274,7 @@ describe("Managed subscription selection and application", () => {
     },
   );
 
-  it("uses an explicitly chosen account and suggested model without claiming entitlement, then rereads both owners", async () => {
+  it("uses an explicitly chosen account and suggested model without claiming entitlement, deduplicates clicks, and rereads both owners", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
     renderSection(ports);
@@ -268,20 +290,15 @@ describe("Managed subscription selection and application", () => {
     expect(ports.providers.fetchXaiManagedModels).toHaveBeenCalledWith(
       secondAccountId,
     );
-    await user.click(
-      screen.getByRole("button", { name: "应用到 Claude Code" }),
-    );
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(/second@example.com/)).toBeVisible();
-    expect(within(dialog).getByText("~/.claude/settings.json")).toBeVisible();
-    const confirmation = within(dialog).getByRole("button", {
-      name: "确认应用",
+    const applyButton = screen.getByRole("button", {
+      name: "应用到 Claude Code",
     });
-    fireEvent.click(confirmation);
-    fireEvent.click(confirmation);
+    fireEvent.click(applyButton);
+    fireEvent.click(applyButton);
     expect(
       await screen.findByText("已将账号订阅应用到 Claude Code"),
     ).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(ports.providers.bindManagedProxy).toHaveBeenCalledExactlyOnceWith({
       app: "claude",
       accountId: secondAccountId,
@@ -290,6 +307,12 @@ describe("Managed subscription selection and application", () => {
     expect(ports.providers.getSummary).toHaveBeenCalledWith("claude");
     expect(ports.managedAuth.getOverview).toHaveBeenCalledTimes(2);
     expect(screen.getByText(/实际调用与额度使用以服务返回为准/)).toBeVisible();
+    expect(getUndoToastsSnapshot()).toEqual([
+      expect.objectContaining({
+        snapshotId: "11111111-1111-4111-8111-111111111191",
+        apps: ["claude"],
+      }),
+    ]);
   });
 
   it("clears the previous account's model choice and requires a new selection", async () => {
@@ -318,7 +341,7 @@ describe("Managed subscription selection and application", () => {
     );
   });
 
-  it("saves a Codex draft and hands off to the existing source workspace without applying a plan", async () => {
+  it("saves a Codex draft smoothly and hands off to the existing source workspace without applying a plan", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
     ports.changePlans.applyChangePlan = vi.fn();
@@ -326,11 +349,6 @@ describe("Managed subscription selection and application", () => {
     await selectAccountAndModel(user);
     await user.click(
       screen.getByRole("button", { name: "保存 Codex 订阅配置" }),
-    );
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "确认保存",
-      }),
     );
     expect(await screen.findByText(/当前请求来源尚未切换/)).toBeVisible();
     expect(ports.providers.bindManagedProxy).toHaveBeenCalledWith({
@@ -347,20 +365,17 @@ describe("Managed subscription selection and application", () => {
     );
   });
 
-  it("blocks a selected account that expires while confirmation is open", async () => {
+  it("blocks a selected account that expires after selection", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
     renderSection(ports);
     await selectAccountAndModel(user);
-    await user.click(
-      screen.getByRole("button", { name: "应用到 Claude Code" }),
-    );
     fireEvent.click(screen.getByTestId("expire-account"));
-    expect(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "确认应用",
-      }),
-    ).toBeDisabled();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "应用到 Claude Code" }),
+      ).toBeDisabled(),
+    );
     expect(ports.providers.bindManagedProxy).not.toHaveBeenCalled();
   });
 
@@ -421,11 +436,6 @@ describe("Managed subscription selection and application", () => {
       await user.click(
         screen.getByRole("button", { name: "应用到 Claude Code" }),
       );
-      await user.click(
-        within(await screen.findByRole("dialog")).getByRole("button", {
-          name: "确认应用",
-        }),
-      );
       expect(await screen.findByText("未能应用订阅配置")).toBeVisible();
       expect(view.onUnconfirmed).not.toHaveBeenCalled();
       expect(
@@ -444,11 +454,6 @@ describe("Managed subscription selection and application", () => {
     await selectAccountAndModel(user);
     await user.click(
       screen.getByRole("button", { name: "应用到 Claude Code" }),
-    );
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "确认应用",
-      }),
     );
     expect(
       await screen.findByText("无法确认当前设置", {}, { timeout: 3000 }),
@@ -482,11 +487,6 @@ describe("Managed subscription selection and application", () => {
     await user.click(
       screen.getByRole("button", { name: "应用到 Claude Code" }),
     );
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "确认应用",
-      }),
-    );
     expect(ports.providers.bindManagedProxy).toHaveBeenCalledOnce();
     view.unmount();
     finishBinding();
@@ -514,17 +514,22 @@ describe("Managed subscription selection and application", () => {
       expect(
         await screen.findByText(/ChatGPT 官方账号不能自动获取模型列表/),
       ).toBeVisible();
-      const appDisplayLabel =
+      expect(
+        screen.getByText(
+          "本机订阅转发：使用期间请保持 FyAgent 在后台运行（客户端显示 API/custom 属正常）。",
+        ),
+      ).toBeVisible();
+      const targetName =
         app === "codex"
           ? "Codex"
           : app === "claude"
             ? "Claude Code"
             : "Grok Build";
       expect(
-        screen.getByText(new RegExp(`非 ${appDisplayLabel} 原生登录`)),
-      ).toBeVisible();
+        screen.getByText(new RegExp(`不同于 ${targetName} 原生直连`)),
+      ).toBeInTheDocument();
       if (app !== "codex") {
-        expect(screen.queryByText(/不是 Codex 原生官方登录/)).toBeNull();
+        expect(screen.queryByText(/Codex/)).not.toBeInTheDocument();
       }
       const modelOptions = screen.getByRole("button", { name: "查看模型选项" });
       expect(modelOptions).toBeEnabled();
@@ -541,14 +546,6 @@ describe("Managed subscription selection and application", () => {
             ? "应用到 Claude Code"
             : "应用到 Grok Build";
       await user.click(screen.getByRole("button", { name: label }));
-      const dialog = await screen.findByRole("dialog");
-      if (app !== "codex")
-        expect(within(dialog).getByText(writeTargets[0].path)).toBeVisible();
-      await user.click(
-        within(dialog).getByRole("button", {
-          name: app === "codex" ? "确认保存" : "确认应用",
-        }),
-      );
       await waitFor(() =>
         expect(
           ports.providers.bindManagedProxy,
@@ -576,15 +573,26 @@ describe("Managed subscription selection and application", () => {
     const view = renderSection(ports, "grokbuild");
     await selectAccountAndModel(user);
     await user.click(screen.getByRole("button", { name: "应用到 Grok Build" }));
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "确认应用",
-      }),
-    );
     expect(await screen.findByText("设置已保存，当前状态待确认")).toBeVisible();
     expect(view.onUnconfirmed).toHaveBeenCalledOnce();
     expect(
       screen.queryByText("已将账号订阅应用到 Grok Build"),
     ).not.toBeInTheDocument();
   });
+
+  it.each([
+    ["claude", "Claude Code"],
+    ["grokbuild", "Grok Build"],
+  ] as const)(
+    "guides %s users to restore via in-page proxy recovery instead of nonexistent native auth writes",
+    async (app, label) => {
+      const ports = configuredPorts();
+      renderSection(ports, app);
+      const summary = await screen.findByText("关于本机转发与切回官方");
+      const details = summary.closest("details")!;
+      expect(details).toHaveTextContent(label);
+      expect(details).toHaveTextContent("退出本机转发并恢复原配置");
+      expect(details).not.toHaveTextContent("请到账号与认证连接");
+    },
+  );
 });

@@ -21,8 +21,6 @@ use std::sync::Arc;
 struct TestHome(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
 impl TestHome {
     fn set(path: &std::path::Path) -> Self {
-        #[cfg(target_os = "windows")]
-        crate::initialize_windows_user_context().expect("Windows test user context");
         let previous = std::env::var_os("FYAGENT_TEST_HOME");
         let data_home = std::env::var_os("XDG_DATA_HOME");
         let guard = Self(previous, data_home);
@@ -150,6 +148,8 @@ fn subscription_vault_binding_rejects_missing_purpose_and_conflicting_provider()
         ProviderService::bind_xai_managed(&state, &auth, request("codex", &credential.identity_id))
             .unwrap();
     assert!(again.already_bound);
+    assert!(bound.snapshot_id.is_some());
+    assert!(again.snapshot_id.is_none());
     let mut altered = state
         .db
         .get_provider_by_id(&bound.provider_id, "codex")
@@ -170,6 +170,27 @@ fn subscription_vault_binding_rejects_missing_purpose_and_conflicting_provider()
             .settings_config,
         altered.settings_config
     );
+    let preview = crate::services::change_snapshot::undo(
+        bound.snapshot_id.as_deref().unwrap(),
+        false,
+        None,
+        &crate::services::provider::snapshot::ProviderDomain(&state),
+    )
+    .unwrap();
+    assert_eq!(preview.status, "conflict");
+    let undo = crate::services::change_snapshot::undo(
+        bound.snapshot_id.as_deref().unwrap(),
+        true,
+        Some(&preview.conflict_paths),
+        &crate::services::provider::snapshot::ProviderDomain(&state),
+    )
+    .unwrap();
+    assert_eq!(undo.status, "undone");
+    assert!(state
+        .db
+        .get_provider_by_id(&bound.provider_id, "codex")
+        .unwrap()
+        .is_none());
     auth.repository
         .transfer_refresh_owner(
             &credential.credential_id,
@@ -353,10 +374,14 @@ fn check_concurrent_targets(use_change_plan: bool) {
                 .unwrap(),
             )
         });
-        assert_eq!(
-            events_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            ("codex".into(), "waiting".into())
-        );
+        // Change Plan waits on the outer snapshot transaction. A manual
+        // takeover still reaches the shared activation lock and waits there.
+        if !use_change_plan {
+            assert_eq!(
+                events_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                ("codex".into(), "waiting".into())
+            );
+        }
         assert!(
             matches!(
                 events_rx.recv_timeout(Duration::from_millis(150)),

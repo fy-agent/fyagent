@@ -8,8 +8,6 @@ struct TestHomeGuard(
 );
 impl TestHomeGuard {
     fn set(home: &std::path::Path) -> Self {
-        #[cfg(target_os = "windows")]
-        crate::initialize_windows_user_context().expect("Windows test user context");
         let mut guard = Self(std::env::var_os("FYAGENT_TEST_HOME"), None);
         std::env::set_var("FYAGENT_TEST_HOME", home);
         guard.1 = Some(crate::settings::get_settings());
@@ -762,4 +760,34 @@ async fn refresh_saved_credential_never_follows_same_origin_redirect() {
         std::io::ErrorKind::WouldBlock
     );
     assert_eq!(read_config(temp.path()), config);
+}
+
+#[test]
+#[serial]
+fn snapshot_from_opencode_save_restores_exact_original_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(temp.path());
+    write_config(temp.path(), &seeded_config());
+    let path = try_get_opencode_config_path().unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let revision = get_opencode_model_snapshot().unwrap().revision;
+    let result = save_opencode_models(save_request(revision, &["new-model"], &[])).unwrap();
+    let SaveOpenCodeModelsOutcome::Saved {
+        snapshot_id: Some(id),
+        ..
+    } = result
+    else {
+        panic!("successful save must identify the snapshot for this write");
+    };
+    let state =
+        crate::store::AppState::new(std::sync::Arc::new(crate::Database::memory().unwrap()));
+    let result = crate::services::change_snapshot::undo(
+        &id,
+        false,
+        None,
+        &crate::services::snapshot_domains::ManagedSnapshotDomain(&state),
+    )
+    .unwrap();
+    assert_eq!(result.status, "undone");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
 }

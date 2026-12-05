@@ -9,6 +9,7 @@ use super::transform_gemini::{
     synthesize_tool_call_id, AnthropicToolSchemaHints,
 };
 use crate::proxy::sse::{strip_sse_field, SseBuffer};
+use crate::proxy::usage::parser::ReportedTokenObserver;
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde_json::{json, Value};
@@ -234,12 +235,33 @@ fn encode_sse(event_name: &str, payload: &Value) -> Bytes {
     ))
 }
 
+#[cfg(test)]
 pub fn create_anthropic_sse_stream_from_gemini<E: std::error::Error + Send + 'static>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     shadow_store: Option<Arc<GeminiShadowStore>>,
     provider_id: Option<String>,
     session_id: Option<String>,
     tool_schema_hints: Option<AnthropicToolSchemaHints>,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    create_anthropic_sse_stream_from_gemini_observed(
+        stream,
+        shadow_store,
+        provider_id,
+        session_id,
+        tool_schema_hints,
+        ReportedTokenObserver::default(),
+    )
+}
+
+pub(crate) fn create_anthropic_sse_stream_from_gemini_observed<
+    E: std::error::Error + Send + 'static,
+>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    shadow_store: Option<Arc<GeminiShadowStore>>,
+    provider_id: Option<String>,
+    session_id: Option<String>,
+    tool_schema_hints: Option<AnthropicToolSchemaHints>,
+    observer: ReportedTokenObserver,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = SseBuffer::default();
@@ -293,6 +315,9 @@ pub fn create_anthropic_sse_stream_from_gemini<E: std::error::Error + Send + 'st
                             Err(_) => continue,
                         };
 
+                        if let Some(usage) = chunk_json.get("usageMetadata") {
+                            observer.observe_gemini(usage);
+                        }
                         if message_id.is_none() {
                             message_id = chunk_json
                                 .get("responseId")

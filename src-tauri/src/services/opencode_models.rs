@@ -7,10 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::change_snapshot::{transaction_lock, SnapshotDraft};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::opencode_config::{
@@ -155,6 +156,8 @@ pub struct OpenCodeModelSnapshot {
 pub enum SaveOpenCodeModelsOutcome {
     #[serde(rename = "saved")]
     Saved {
+        #[serde(rename = "snapshotId")]
+        snapshot_id: Option<String>,
         revision: String,
         #[serde(rename = "modelCount")]
         model_count: usize,
@@ -403,14 +406,15 @@ fn editable_provider<'a>(config: &'a Value, id: &str) -> Result<&'a Value, OpenC
 pub(crate) fn save_opencode_models(
     request: SaveOpenCodeModelsRequest,
 ) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto> {
-    let _guard = lock_opencode_config();
-    save_opencode_models_locked(&request, None)
+    save_opencode_models_with_preferred_id(request, None)
 }
 
 pub(crate) fn save_opencode_models_with_preferred_id(
     request: SaveOpenCodeModelsRequest,
     preferred_new_id: Option<&str>,
 ) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto> {
+    let _transaction =
+        transaction_lock().map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
     let _guard = lock_opencode_config();
     save_opencode_models_locked(&request, preferred_new_id)
 }
@@ -525,18 +529,58 @@ fn save_opencode_models_locked(
     reject_secret_model_ids(&config, credential)?;
 
     let backup_path = config_path.with_file_name("opencode.json.backup");
+    let previous_hash = previous_bytes
+        .as_deref()
+        .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+    let mut paths = vec![config_path.clone()];
+    if previous_bytes.is_some() {
+        paths.push(backup_path.clone());
+    }
+    let draft = SnapshotDraft::capture(
+        "model_save",
+        "保存 OpenCode 模型配置",
+        vec!["opencode".into()],
+        paths,
+    )
+    .map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
+    if read_config_contents(&config_path)
+        .map_err(|_| error(OpenCodeModelsErrorCode::ConfigUnavailable))?
+        != previous_bytes
+    {
+        return Ok(SaveOpenCodeModelsOutcome::ConcurrentModification);
+    }
+    let _scope =
+        crate::config::file_restore_scope(vec![(config_path.clone(), previous_hash.clone())])
+            .map_err(|_| error(OpenCodeModelsErrorCode::ConfigUnavailable))?;
+    let mut expected = Vec::new();
     if previous_bytes.is_some() {
         crate::config::backup_existing_file_to(&config_path, &backup_path)
-            .map_err(|_| OpenCodeModelsErrorDto::new(OpenCodeModelsErrorCode::BackupFailed))?;
+            .map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
+        expected.push((backup_path, previous_hash));
     }
-    let written = write_opencode_config_value_at_path(&config_path, &config)
-        .map_err(|_| OpenCodeModelsErrorDto::new(OpenCodeModelsErrorCode::WriteFailed))?;
+    let written = match write_opencode_config_value_at_path(&config_path, &config) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            draft
+                .rollback_expected(&expected)
+                .map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
+            return Err(error(OpenCodeModelsErrorCode::WriteFailed));
+        }
+    };
+    expected.push((
+        config_path.clone(),
+        Some(format!("{:x}", Sha256::digest(&written))),
+    ));
+    let snapshot = draft
+        .commit_expected(Value::Null, &expected)
+        .map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
     let reread = read_config_contents(&config_path)
         .map_err(|_| error(OpenCodeModelsErrorCode::WriteFailed))?
         .filter(|bytes| bytes == &written)
         .ok_or_else(|| error(OpenCodeModelsErrorCode::WriteFailed))?;
     let model_count = existing_model_ids(&parse_config_object(&reread)?, &provider_id)?.len();
     Ok(SaveOpenCodeModelsOutcome::Saved {
+        snapshot_id: snapshot.map(|entry| entry.snapshot_id),
         revision: revision_for(&reread),
         model_count,
         created_entries: created,

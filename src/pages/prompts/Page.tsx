@@ -1,13 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  useCallback,
-  useMemo,
-  useRef,
-  useState,
-  type ChangeEvent,
-  type FormEvent,
-  type MouseEvent,
-} from "react";
+import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
 import { type BlockerFunction } from "react-router-dom";
 
 import { getPromptAppBrand } from "../../shared/assets/apps";
@@ -32,18 +24,17 @@ import {
   type ManagedPrompt,
   type PromptAppId,
 } from "../../shared/features/types";
-import { CatalogDetail } from "../../shared/ui/catalog";
 import { Button, PressableButton } from "../../shared/ui/Button";
 import { ConfirmDialog } from "../../shared/ui/Dialog";
 import {
   captureDialogOrigin,
   type DialogOriginRef,
 } from "../../shared/ui/dialogOrigin";
+import { AnimatePresence } from "../../shared/ui/motion";
 import {
   Badge,
   EmptyState,
   InlineNotice,
-  Input,
   Spinner,
   Switch,
 } from "../../shared/ui/primitives";
@@ -59,12 +50,18 @@ import {
   featureTabTriggerId,
 } from "../../shared/ui/FeatureTabs";
 import { SplitPanes } from "../../shared/ui/split";
+import { useDialogState } from "../../shared/ui/useDialogState";
 import {
   usePersistentSearchParams,
   useStickyVisibleValue,
 } from "../../shared/ui/usePersistentSearchParams";
 
 import { PresetBrowser } from "./PresetBrowser";
+import {
+  PromptEditorDialog,
+  type PromptDraft,
+  type PromptSaveAction,
+} from "./PromptEditorDialog";
 import { FDE_PROMPT_PRESETS, type PromptPreset } from "./presets";
 
 import "./page.css";
@@ -84,7 +81,7 @@ const APP_LABELS = {
 } as Record<PromptAppId, string>;
 
 const REFRESH_WARNING = "写入可能已完成，但状态刷新失败";
-const PROMPT_SPLIT_LABELS = ["调整列表与编辑的宽度"];
+const PROMPT_SPLIT_LABELS = ["调整列表与详情的宽度"];
 const PROMPT_TABS_ID = "prompt-views";
 const PROMPT_VIEWS = [
   { id: "library", label: "我的提示词" },
@@ -92,26 +89,18 @@ const PROMPT_VIEWS = [
 ] as const;
 type PromptView = (typeof PROMPT_VIEWS)[number]["id"];
 
-interface PromptDraft {
-  name: string;
-  description: string;
-  content: string;
-}
-
-interface EditorState {
-  mode: "new" | "edit";
-  prompt: ManagedPrompt | null;
-  draft: PromptDraft;
-  baseline: PromptDraft | null;
-}
+type EditorSeed =
+  | { mode: "new"; fromPreset: false }
+  | { mode: "new"; fromPreset: true; preset: PromptPreset }
+  | { mode: "edit"; prompt: ManagedPrompt };
 
 type DiscardIntent =
   | { kind: "close-editor" }
-  | { kind: "select"; id: string }
-  | { kind: "new" }
   | { kind: "preset"; preset: PromptPreset }
   | { kind: "route" }
   | null;
+
+const EMPTY_DRAFT: PromptDraft = { name: "", description: "", content: "" };
 
 function toDraft(prompt: ManagedPrompt): PromptDraft {
   return {
@@ -129,56 +118,21 @@ function isSameDraft(first: PromptDraft, second: PromptDraft): boolean {
   );
 }
 
+function isSameTargets(
+  first: readonly PromptAppId[],
+  second: readonly PromptAppId[],
+): boolean {
+  return (
+    first.length === second.length &&
+    first.every((item, index) => item === second[index])
+  );
+}
+
 function createPromptId(): string {
   // Opaque IDs need uniqueness, not UUID syntax. Avoid a new dependency on
   // randomUUID's secure-context/WebView availability for native library saves.
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return `prompt-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
-}
-
-function createNewEditor(): EditorState {
-  return {
-    mode: "new",
-    prompt: null,
-    draft: { name: "", description: "", content: "" },
-    baseline: null,
-  };
-}
-
-function createEditEditor(prompt: ManagedPrompt): EditorState {
-  const draft = toDraft(prompt);
-  return {
-    mode: "edit",
-    prompt,
-    draft,
-    baseline: { ...draft },
-  };
-}
-
-function resolveEditor(
-  editor: EditorState | null,
-  selected: ManagedPrompt | null,
-): EditorState | null {
-  if (editor?.mode === "new") return editor;
-  const dirty =
-    editor !== null &&
-    (editor.baseline === null || !isSameDraft(editor.draft, editor.baseline));
-  if (dirty) {
-    // Keep the user's text, but refresh lifecycle metadata from the selected
-    // query row so a stale editor snapshot cannot undo a recent toggle.
-    return selected && editor?.prompt?.id === selected.id
-      ? { ...editor, prompt: selected }
-      : editor;
-  }
-  if (!selected) return null;
-  if (
-    editor?.prompt?.id === selected.id &&
-    editor.baseline !== null &&
-    isSameDraft(editor.baseline, toDraft(selected))
-  ) {
-    return editor;
-  }
-  return createEditEditor(selected);
 }
 
 function formatTimestamp(timestamp: number | undefined): string {
@@ -251,6 +205,11 @@ function PromptsWorkspace({
   onAppChange: (value: PromptAppId) => void;
 }) {
   const dialogOriginRef = useRef<HTMLElement | null>(null);
+  const discardOriginRef = useRef<HTMLElement | null>(null);
+  const editorContentRef = useRef<HTMLTextAreaElement | null>(null);
+  const sessionTargetsRef = useRef<
+    Map<PromptAppId, { id: string; completedAction: PromptSaveAction | null }>
+  >(new Map());
   const queryClient = useQueryClient();
   const { ports, notify } = useFeatures();
   const promptsQuery = usePrompts(app);
@@ -258,7 +217,16 @@ function PromptsWorkspace({
   const liveFileQuery = usePromptLiveFile(app);
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [editor, setEditor] = useState<EditorState | null>(null);
+  const [editorSeed, setEditorSeed, editorSessionKey] =
+    useDialogState<EditorSeed>();
+  const [editorDraft, setEditorDraft] = useState<PromptDraft>(EMPTY_DRAFT);
+  const [editorBaseline, setEditorBaseline] =
+    useState<PromptDraft>(EMPTY_DRAFT);
+  const [editorTargets, setEditorTargets] = useState<PromptAppId[]>([app]);
+  const [editorBaselineTargets, setEditorBaselineTargets] = useState<
+    PromptAppId[]
+  >([app]);
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ManagedPrompt | null>(null);
   const [discardIntent, setDiscardIntent] = useState<DiscardIntent>(null);
   const [busy, setBusy] = useState(false);
@@ -271,12 +239,11 @@ function PromptsWorkspace({
     () => searchPrompts(prompts, search),
     [prompts, search],
   );
-  const selected =
-    editor?.mode === "new"
-      ? null
-      : selectedId
-        ? (prompts.find((prompt) => prompt.id === selectedId) ?? null)
-        : (filtered[0] ?? null);
+  const selected = selectedId
+    ? (prompts.find((prompt) => prompt.id === selectedId) ??
+      filtered[0] ??
+      null)
+    : (filtered[0] ?? null);
   const enabledByApp = useMemo(() => {
     const counts = {} as Record<PromptAppId, number | null>;
     for (const [index, id] of PROMPT_APP_IDS.entries()) {
@@ -290,9 +257,17 @@ function PromptsWorkspace({
     return counts;
   }, [promptLibraries]);
 
+  const liveEditingPrompt =
+    editorSeed?.mode === "edit"
+      ? (prompts.find((item) => item.id === editorSeed.prompt.id) ??
+        editorSeed.prompt)
+      : null;
+
   const editorDirty =
-    editor !== null &&
-    (editor.baseline === null || !isSameDraft(editor.draft, editor.baseline));
+    editorSeed !== null &&
+    ((editorSeed.mode === "new" && editorSeed.fromPreset) ||
+      !isSameDraft(editorDraft, editorBaseline) ||
+      !isSameTargets(editorTargets, editorBaselineTargets));
   const shouldBlockNavigation = useCallback<BlockerFunction>(
     ({ currentLocation, nextLocation }) =>
       editorDirty &&
@@ -305,7 +280,6 @@ function PromptsWorkspace({
   const navigationOriginRef = usePrimaryBlockerOrigin();
   const activeDiscardIntent: DiscardIntent =
     discardIntent ?? (blocker.state === "blocked" ? { kind: "route" } : null);
-  const activeEditor = resolveEditor(editor, selected);
 
   const refresh = async (targetApp: PromptAppId): Promise<boolean> => {
     // A write's readback must not reuse a snapshot requested before it finished.
@@ -380,6 +354,10 @@ function PromptsWorkspace({
     return "refreshed";
   };
 
+  const nativeUnavailable =
+    promptsQuery.data === undefined && isNativeOnlyError(promptsQuery.error);
+  const readFailed = promptsQuery.error && promptsQuery.data === undefined;
+
   const requestAppChange = (nextApp: PromptAppId) => {
     if (nextApp === app || busy) return;
     onAppChange(nextApp);
@@ -387,48 +365,64 @@ function PromptsWorkspace({
 
   const requestSelect = (id: string) => {
     if (busy || id === selected?.id) return;
-    if (editorDirty) {
-      setDiscardIntent({ kind: "select", id });
-      return;
-    }
-    setEditor(null);
     setSelectedId(id);
   };
 
   const requestNew = () => {
     if (busy || nativeUnavailable) return;
-    if (editor?.mode === "new" && !editorDirty) return;
-    if (editorDirty) {
-      setDiscardIntent({ kind: "new" });
-      return;
-    }
-    setSelectedId(null);
-    setEditor(createNewEditor());
+    sessionTargetsRef.current.clear();
+    setDialogError(null);
+    setWriteError(null);
+    setEditorDraft({ ...EMPTY_DRAFT });
+    setEditorBaseline({ ...EMPTY_DRAFT });
+    setEditorTargets([app]);
+    setEditorBaselineTargets([app]);
+    setEditorSeed({ mode: "new", fromPreset: false });
+  };
+
+  const requestEdit = (prompt: ManagedPrompt) => {
+    if (busy || nativeUnavailable) return;
+    const draft = toDraft(prompt);
+    sessionTargetsRef.current.clear();
+    setDialogError(null);
+    setWriteError(null);
+    setEditorDraft({ ...draft });
+    setEditorBaseline({ ...draft });
+    setEditorTargets([app]);
+    setEditorBaselineTargets([app]);
+    setEditorSeed({ mode: "edit", prompt });
   };
 
   const requestEditorClose = () => {
     if (busy) return;
     if (editorDirty) {
+      const active = document.activeElement;
+      const inDialog =
+        active instanceof HTMLElement &&
+        active.closest('[role="dialog"]') !== null;
+      discardOriginRef.current = inDialog ? active : editorContentRef.current;
       setDiscardIntent({ kind: "close-editor" });
       return;
     }
-    setEditor(selected ? createEditEditor(selected) : null);
+    sessionTargetsRef.current.clear();
+    setDialogError(null);
+    setEditorSeed(null);
   };
 
   const applyPreset = (preset: PromptPreset) => {
-    setSelectedId(null);
-    setEditor({
-      mode: "new",
-      prompt: null,
-      draft: {
-        name: preset.name,
-        description: preset.description,
-        content: preset.content,
-      },
-      baseline: null,
-    });
+    sessionTargetsRef.current.clear();
+    setDialogError(null);
     setWriteError(null);
     setView("library");
+    setEditorDraft({
+      name: preset.name,
+      description: preset.description,
+      content: preset.content,
+    });
+    setEditorBaseline({ ...EMPTY_DRAFT });
+    setEditorTargets([app]);
+    setEditorBaselineTargets([app]);
+    setEditorSeed({ mode: "new", fromPreset: true, preset });
   };
 
   const requestPreset = (
@@ -436,14 +430,12 @@ function PromptsWorkspace({
     event: MouseEvent<HTMLButtonElement>,
   ) => {
     if (busy || promptsQuery.data === undefined) return;
+    captureDialogOrigin(
+      dialogOriginRef,
+      event.currentTarget,
+      document.getElementById(featureTabTriggerId(PROMPT_TABS_ID, "presets")),
+    );
     if (editorDirty) {
-      // The preview button unmounts after confirmation. The shared dialog
-      // returns to the active tab if this persistent source tab changed.
-      captureDialogOrigin(
-        dialogOriginRef,
-        event.currentTarget,
-        document.getElementById(featureTabTriggerId(PROMPT_TABS_ID, "presets")),
-      );
       setDiscardIntent({ kind: "preset", preset });
       return;
     }
@@ -460,77 +452,244 @@ function PromptsWorkspace({
   const confirmDiscard = () => {
     const intent = activeDiscardIntent;
     setDiscardIntent(null);
-    if (intent?.kind === "select") {
-      setEditor(null);
-      setSelectedId(intent.id);
-    } else if (intent?.kind === "new") {
-      setSelectedId(null);
-      setEditor(createNewEditor());
-    } else if (intent?.kind === "preset") {
+    if (intent?.kind === "preset") {
       applyPreset(intent.preset);
     } else if (intent?.kind === "close-editor") {
-      setEditor(selected ? createEditEditor(selected) : null);
+      sessionTargetsRef.current.clear();
+      setDialogError(null);
+      setEditorSeed(null);
     } else if (intent?.kind === "route" && blocker.state === "blocked") {
-      setEditor(null);
+      sessionTargetsRef.current.clear();
+      setDialogError(null);
+      setEditorSeed(null);
       blocker.proceed();
     }
   };
 
-  const updateDraft =
-    (field: keyof PromptDraft) =>
-    (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-      const value = event.target.value;
-      setEditor((current) => {
-        const base = current ?? (selected ? createEditEditor(selected) : null);
-        return base
-          ? { ...base, draft: { ...base.draft, [field]: value } }
-          : current;
+  const updateDraft = (field: keyof PromptDraft, value: string) => {
+    setEditorDraft((current) => ({ ...current, [field]: value }));
+    // Keep generated IDs for this session so retries update in place instead of
+    // creating duplicates, while marking completed targets dirty for re-sync.
+    for (const [targetId, entry] of sessionTargetsRef.current.entries()) {
+      sessionTargetsRef.current.set(targetId, {
+        ...entry,
+        completedAction: null,
       });
-      setWriteError(null);
-    };
-
-  const persistEditor = async (enableAfterSave: boolean) => {
-    if (!activeEditor || busy || !activeEditor.draft.name.trim()) return;
-    const now = Math.floor(Date.now() / 1000);
-    const prompt: ManagedPrompt = {
-      id: activeEditor.prompt?.id ?? createPromptId(),
-      name: activeEditor.draft.name.trim(),
-      description: activeEditor.draft.description.trim() || undefined,
-      content: activeEditor.draft.content.trim(),
-      enabled:
-        selected &&
-        activeEditor.prompt &&
-        selected.id === activeEditor.prompt.id
-          ? selected.enabled
-          : (activeEditor.prompt?.enabled ?? false),
-      createdAt: activeEditor.prompt?.createdAt ?? now,
-      updatedAt: now,
-    };
-    const result = await write(
-      enableAfterSave
-        ? "提示词已保存并启用"
-        : activeEditor.mode === "new"
-          ? "提示词已创建"
-          : "提示词已保存",
-      async () => {
-        await ports.prompts.upsert(app, prompt);
-        if (enableAfterSave) {
-          await ports.prompts.enable(app, prompt.id);
-        }
-      },
-    );
-    if (result !== "failed") {
-      const savedPrompt = enableAfterSave
-        ? { ...prompt, enabled: true }
-        : prompt;
-      setSelectedId(savedPrompt.id);
-      setEditor(createEditEditor(savedPrompt));
     }
+    setDialogError(null);
   };
 
-  const saveEditor = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    await persistEditor(false);
+  const updateTargets = (targets: PromptAppId[]) => {
+    setEditorTargets(targets);
+    setDialogError(null);
+  };
+
+  const saveEditor = async (action: PromptSaveAction) => {
+    if (
+      !editorSeed ||
+      busy ||
+      !editorDraft.name.trim() ||
+      editorTargets.length === 0 ||
+      writeLock.current
+    ) {
+      return;
+    }
+
+    const targets = [...editorTargets];
+    const trimmedName = editorDraft.name.trim();
+    const trimmedDesc = editorDraft.description.trim() || undefined;
+    const trimmedContent = editorDraft.content.trim();
+    const editingPrompt = editorSeed.mode === "edit" ? editorSeed.prompt : null;
+
+    if (action === "save-and-enable" && !trimmedContent) {
+      setDialogError(
+        "提示词正文为空，不能启用。请填写正文或选择「仅保存草稿」。",
+      );
+      return;
+    }
+
+    writeLock.current = true;
+    setBusy(true);
+    setWriteError(null);
+    setDialogError(null);
+    setRefreshWarning(false);
+
+    // Check live enabled state on the current app right before saving so a
+    // stale dialog-open snapshot never re-enables this prompt over a newer one.
+    let liveEnabledOnCurrent = false;
+    if (editingPrompt !== null && targets.includes(app)) {
+      try {
+        const freshList = await ports.prompts.getAll(app);
+        const freshCurrent = freshList.find(
+          (item) => item.id === editingPrompt.id,
+        );
+        liveEnabledOnCurrent = Boolean(freshCurrent?.enabled);
+      } catch {
+        setBusy(false);
+        writeLock.current = false;
+        setDialogError("无法确认当前启用状态，请稍后重试保存。");
+        return;
+      }
+    }
+
+    if (
+      editingPrompt !== null &&
+      targets.includes(app) &&
+      liveEnabledOnCurrent &&
+      !trimmedContent
+    ) {
+      setBusy(false);
+      writeLock.current = false;
+      setDialogError("已启用的提示词正文不能为空，请填写正文后再保存。");
+      return;
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const attemptedTargets = new Set<PromptAppId>();
+    const succeeded: PromptAppId[] = [];
+    const failed: Array<{ target: PromptAppId; message: string }> = [];
+    let savedCurrentPromptId: string | null = null;
+
+    for (const targetApp of targets) {
+      const existingSession = sessionTargetsRef.current.get(targetApp);
+      if (existingSession?.completedAction === action) {
+        succeeded.push(targetApp);
+        if (targetApp === app) savedCurrentPromptId = existingSession.id;
+        continue;
+      }
+
+      const isCurrentEdit = targetApp === app && editingPrompt !== null;
+      const targetId =
+        existingSession?.id ??
+        (isCurrentEdit ? editingPrompt.id : createPromptId());
+      const targetCreatedAt = isCurrentEdit
+        ? (editingPrompt.createdAt ?? now)
+        : now;
+      sessionTargetsRef.current.set(targetApp, {
+        id: targetId,
+        completedAction: null,
+      });
+      attemptedTargets.add(targetApp);
+
+      try {
+        if (action === "save-current") {
+          await ports.prompts.upsert(targetApp, {
+            id: targetId,
+            name: trimmedName,
+            description: trimmedDesc,
+            content: trimmedContent,
+            enabled: isCurrentEdit ? liveEnabledOnCurrent : false,
+            createdAt: targetCreatedAt,
+            updatedAt: now,
+          });
+        } else if (action === "save-draft") {
+          await ports.prompts.upsert(targetApp, {
+            id: targetId,
+            name: trimmedName,
+            description: trimmedDesc,
+            content: trimmedContent,
+            enabled: isCurrentEdit ? liveEnabledOnCurrent : false,
+            createdAt: targetCreatedAt,
+            updatedAt: now,
+          });
+        } else {
+          if (isCurrentEdit && liveEnabledOnCurrent) {
+            await ports.prompts.upsert(targetApp, {
+              id: targetId,
+              name: trimmedName,
+              description: trimmedDesc,
+              content: trimmedContent,
+              enabled: true,
+              createdAt: targetCreatedAt,
+              updatedAt: now,
+            });
+          } else {
+            await ports.prompts.upsert(targetApp, {
+              id: targetId,
+              name: trimmedName,
+              description: trimmedDesc,
+              content: trimmedContent,
+              enabled: false,
+              createdAt: targetCreatedAt,
+              updatedAt: now,
+            });
+            await ports.prompts.enable(targetApp, targetId);
+          }
+        }
+        sessionTargetsRef.current.set(targetApp, {
+          id: targetId,
+          completedAction: action,
+        });
+        succeeded.push(targetApp);
+        if (targetApp === app) savedCurrentPromptId = targetId;
+      } catch (error) {
+        failed.push({ target: targetApp, message: errorMessage(error) });
+      }
+    }
+
+    // Refresh EVERY touched target (including targets where upsert succeeded
+    // before enable failed) so cached libraries stay truthful.
+    const targetsToRefresh = [...attemptedTargets];
+    let allRefreshed = true;
+    if (targetsToRefresh.length > 0) {
+      const refreshResults = await Promise.all(
+        targetsToRefresh.map((targetApp) => refresh(targetApp)),
+      );
+      allRefreshed = refreshResults.every(Boolean);
+    }
+
+    setBusy(false);
+    writeLock.current = false;
+
+    if (failed.length > 0) {
+      const failedLabels = failed
+        .map((item) => APP_LABELS[item.target])
+        .join("、");
+      const message =
+        succeeded.length > 0
+          ? `部分软件同步失败（失败：${failedLabels}；已完成：${succeeded.map((id) => APP_LABELS[id]).join("、")}），草稿已保留，请检查后重试。`
+          : targets.length === 1
+            ? `${editorSeed.mode === "new" ? "提示词创建失败" : "提示词保存失败"}：${failed[0].message}`
+            : `提示词保存失败（${failedLabels}）：${failed[0].message}`;
+      setDialogError(message);
+      if (savedCurrentPromptId) setSelectedId(savedCurrentPromptId);
+      return;
+    }
+
+    sessionTargetsRef.current.clear();
+
+    if (!allRefreshed) {
+      setRefreshWarning(true);
+      notify({ tone: "error", title: REFRESH_WARNING });
+      if (savedCurrentPromptId) setSelectedId(savedCurrentPromptId);
+      setEditorSeed(null);
+      return;
+    }
+
+    if (savedCurrentPromptId) setSelectedId(savedCurrentPromptId);
+    setDialogError(null);
+    setEditorSeed(null);
+
+    const multi = targets.length > 1;
+    const targetSummary = targets.map((id) => APP_LABELS[id]).join("、");
+    const successTitle =
+      action === "save-current"
+        ? "提示词已保存"
+        : action === "save-and-enable"
+          ? multi
+            ? `提示词已保存并启用（${targetSummary}）`
+            : "提示词已保存并启用"
+          : multi &&
+              editingPrompt !== null &&
+              targets.includes(app) &&
+              liveEnabledOnCurrent
+            ? `已保存 ${APP_LABELS[app]} 提示词，其余软件已存为草稿`
+            : multi
+              ? `提示词草稿已保存到 ${targetSummary}`
+              : editorSeed.mode === "new"
+                ? "提示词已创建"
+                : "提示词已保存";
+    notify({ tone: "success", title: successTitle });
   };
 
   const importFromFile = async () => {
@@ -562,7 +721,6 @@ function PromptsWorkspace({
     );
     if (result !== "failed" && importedId) {
       setSelectedId(importedId);
-      setEditor(null);
     }
   };
 
@@ -583,10 +741,6 @@ function PromptsWorkspace({
     setDeleteTarget(prompt);
   };
 
-  const nativeUnavailable =
-    promptsQuery.data === undefined && isNativeOnlyError(promptsQuery.error);
-  const readFailed = promptsQuery.error && promptsQuery.data === undefined;
-
   const workspaceBody = nativeUnavailable ? (
     <EmptyState
       title="请使用 FyAgent 桌面应用"
@@ -604,41 +758,32 @@ function PromptsWorkspace({
         <Button onClick={() => void promptsQuery.refetch()}>重试</Button>
       }
     />
-  ) : prompts.length === 0 && activeEditor?.mode !== "new" ? (
+  ) : prompts.length === 0 ? (
     <EmptyState
       title={`${APP_LABELS[app]} 还没有提示词`}
-      description="可以新建提示词，或从当前文件导入。"
+      description="创建一条系统提示词并启用，或从当前文件导入。"
+      actions={
+        <Button
+          className="fy-control-button-primary"
+          disabled={busy || nativeUnavailable}
+          dialogOriginRef={dialogOriginRef}
+          onClick={requestNew}
+        >
+          新建提示词
+        </Button>
+      }
     />
-  ) : filtered.length === 0 && activeEditor?.mode !== "new" && !selected ? (
+  ) : filtered.length === 0 && !selected ? (
     <EmptyState
       title="没有匹配的提示词"
       actions={<Button onClick={() => setSearch("")}>清空搜索</Button>}
     />
-  ) : prompts.length === 0 && activeEditor?.mode === "new" ? (
-    <div className="fy-prompts-split-wrapper">
-      <PromptEditorPane
-        originRef={dialogOriginRef}
-        appLabel={APP_LABELS[app]}
-        busy={busy}
-        editor={activeEditor}
-        enabled={false}
-        liveError={liveFileQuery.error}
-        livePending={
-          liveFileQuery.isPending && liveFileQuery.data === undefined
-        }
-        liveValue={liveFileQuery.data}
-        onCloseNew={requestEditorClose}
-        onDraftChange={updateDraft}
-        onSave={saveEditor}
-        onSaveAndEnable={() => void persistEditor(true)}
-      />
-    </div>
   ) : (
     <div className="fy-prompts-split-wrapper">
       <SplitPanes
         className="fy-prompts-split"
-        maxWidths={[280]}
-        minWidths={[200, 380]}
+        maxWidths={[340]}
+        minWidths={[220, 360]}
         separatorLabels={PROMPT_SPLIT_LABELS}
       >
         <section
@@ -652,7 +797,7 @@ function PromptsWorkspace({
           search.trim() &&
           !filtered.some((prompt) => prompt.id === selected.id) ? (
             <p className="fy-feature-description">
-              当前编辑的提示词不在搜索结果中。
+              当前查看的提示词不在搜索结果中。
             </p>
           ) : null}
           <FeatureList id="prompts-list" className="fy-prompts-library-list">
@@ -667,41 +812,31 @@ function PromptsWorkspace({
                 title={prompt.name}
                 onSelect={() => requestSelect(prompt.id)}
               >
-                {prompt.description && (
+                {prompt.enabled || prompt.description ? (
                   <span className="fy-prompts-card-desc">
-                    {prompt.description}
+                    {[prompt.enabled ? "已启用" : null, prompt.description]
+                      .filter(Boolean)
+                      .join(" · ")}
                   </span>
-                )}
+                ) : null}
               </FeatureListItem>
             ))}
           </FeatureList>
         </section>
-        {activeEditor ? (
-          <PromptEditorPane
+        {selected ? (
+          <PromptDetailPane
             originRef={dialogOriginRef}
             appLabel={APP_LABELS[app]}
             busy={busy}
-            editor={activeEditor}
-            enabled={selected?.enabled ?? false}
+            prompt={selected}
             liveError={liveFileQuery.error}
             livePending={
               liveFileQuery.isPending && liveFileQuery.data === undefined
             }
             liveValue={liveFileQuery.data}
-            onCloseNew={requestEditorClose}
-            onDelete={selected ? () => requestDelete(selected) : undefined}
-            onDraftChange={updateDraft}
-            onSave={saveEditor}
-            onSaveAndEnable={
-              activeEditor.mode === "new"
-                ? () => void persistEditor(true)
-                : undefined
-            }
-            onToggle={
-              selected
-                ? (enabled) => void togglePrompt(selected, enabled)
-                : undefined
-            }
+            onEdit={() => requestEdit(selected)}
+            onDelete={() => requestDelete(selected)}
+            onToggle={(enabled) => void togglePrompt(selected, enabled)}
           />
         ) : (
           <section
@@ -717,13 +852,20 @@ function PromptsWorkspace({
 
   return (
     <div
-      className="fy-feature-page fy-split-page fy-catalog-page fy-prompts-page"
+      className="fy-feature-page fy-split-page fy-prompts-page"
       data-testid="prompts-page"
       data-data-source="native"
       aria-label="提示词"
     >
       <header className="fy-feature-header">
         <h1 className="fy-prompts-page-title">提示词管理</h1>
+        <FeatureTabs<PromptView>
+          id={PROMPT_TABS_ID}
+          label="提示词来源"
+          value={view}
+          options={PROMPT_VIEWS}
+          onChange={setView}
+        />
         {view === "library" && (
           <div className="fy-feature-actions">
             <Button
@@ -732,17 +874,60 @@ function PromptsWorkspace({
             >
               从文件导入
             </Button>
-            <Button
-              className="fy-control-button-primary"
-              disabled={busy || nativeUnavailable}
-              onClick={requestNew}
-              dialogOriginRef={dialogOriginRef}
-            >
-              新建提示词
-            </Button>
+            {prompts.length > 0 && (
+              <Button
+                className="fy-control-button-primary"
+                disabled={busy || nativeUnavailable}
+                onClick={requestNew}
+                dialogOriginRef={dialogOriginRef}
+              >
+                新建提示词
+              </Button>
+            )}
           </div>
         )}
       </header>
+
+      <nav className="fy-prompts-app-switcher" aria-label="提示词应用">
+        <div className="fy-prompts-app-strip">
+          {PROMPT_APP_IDS.map((id) => {
+            const active = id === app;
+            const brand = getPromptAppBrand(id);
+            const count = enabledByApp[id];
+            return (
+              <PressableButton
+                key={id}
+                type="button"
+                className="fy-prompts-app-pill"
+                aria-current={active ? "true" : undefined}
+                data-testid={`prompt-app-${id}`}
+                disabled={busy}
+                dialogOriginRef={dialogOriginRef}
+                onClick={() => requestAppChange(id)}
+              >
+                <img
+                  className="fy-prompts-app-pill-icon"
+                  src={brand.iconUrl}
+                  alt=""
+                  aria-hidden="true"
+                />
+                <span className="fy-prompts-app-pill-name">
+                  {APP_LABELS[id]}
+                </span>
+                {count !== null && count > 0 ? (
+                  <span
+                    className="fy-prompts-app-pill-count"
+                    data-active-count="true"
+                    aria-label={`${count} 条已启用`}
+                  >
+                    {count}
+                  </span>
+                ) : null}
+              </PressableButton>
+            );
+          })}
+        </div>
+      </nav>
 
       {writeError && <InlineNotice tone="error">{writeError}</InlineNotice>}
       {refreshWarning && (
@@ -758,92 +943,65 @@ function PromptsWorkspace({
         </InlineNotice>
       )}
 
-      <div className="fy-feature-workspace fy-prompts-workspace">
-        <nav
-          aria-label="提示词应用"
-          className="fy-prompts-app-bar"
-          role="navigation"
-        >
-          <div className="fy-prompts-app-pills" role="list">
-            {PROMPT_APP_IDS.map((id) => {
-              const count = enabledByApp[id];
-              const brand = getPromptAppBrand(id);
-              return (
-                <div key={id} role="listitem">
-                  <PressableButton
-                    type="button"
-                    className="fy-prompts-app-pill"
-                    data-testid={`prompt-app-${id}`}
-                    aria-current={id === app ? "true" : undefined}
-                    disabled={busy}
-                    onClick={() => requestAppChange(id)}
-                  >
-                    <img
-                      className="fy-prompts-app-pill-icon"
-                      src={brand.iconUrl}
-                      alt=""
-                      aria-hidden="true"
-                    />
-                    <span className="fy-prompts-app-pill-label">
-                      {APP_LABELS[id]}
-                    </span>
-                    {count !== null && count > 0 ? (
-                      <span className="fy-prompts-app-pill-count">{count}</span>
-                    ) : null}
-                  </PressableButton>
-                </div>
-              );
-            })}
-          </div>
-        </nav>
-        <CatalogDetail
-          ariaLabel={`${APP_LABELS[app]} 提示词工作区`}
-          className="fy-prompts-main-detail"
-        >
-          <div className="fy-prompts-topbar-row">
-            <FeatureTabs<PromptView>
-              id={PROMPT_TABS_ID}
-              label="提示词来源"
-              value={view}
-              options={PROMPT_VIEWS}
-              onChange={setView}
-            />
-            {view === "library" && (
-              <div className="fy-prompts-search-inline">
-                <FeatureSearch
-                  ariaLabel="搜索提示词"
-                  placeholder="搜索名称、描述、内容或 ID"
-                  value={search}
-                  disabled={nativeUnavailable}
-                  onValueChange={setSearch}
-                />
-              </div>
-            )}
-          </div>
-          <FeatureTabPanel
-            tabsId={PROMPT_TABS_ID}
-            value="library"
-            active={view === "library"}
-            layout="workspace"
-          >
-            {workspaceBody}
-          </FeatureTabPanel>
-          <FeatureTabPanel
-            tabsId={PROMPT_TABS_ID}
-            value="presets"
-            active={view === "presets"}
-            layout="workspace"
-            unmountOnExit
-          >
-            <PresetBrowser
-              appLabel={APP_LABELS[app]}
-              canUse={!busy && promptsQuery.data !== undefined}
-              originRef={dialogOriginRef}
-              onUse={requestPreset}
-            />
-          </FeatureTabPanel>
-        </CatalogDetail>
-      </div>
+      <FeatureTabPanel
+        tabsId={PROMPT_TABS_ID}
+        value="library"
+        active={view === "library"}
+        layout="workspace"
+      >
+        <div className="fy-feature-workspace fy-prompts-workspace">
+          {prompts.length > 0 && (
+            <div className="fy-feature-toolbar fy-prompts-search-toolbar">
+              <FeatureSearch
+                ariaLabel="搜索提示词"
+                placeholder="搜索名称、描述、内容或 ID"
+                value={search}
+                disabled={nativeUnavailable}
+                onValueChange={setSearch}
+              />
+            </div>
+          )}
+          {workspaceBody}
+        </div>
+      </FeatureTabPanel>
+      <FeatureTabPanel
+        tabsId={PROMPT_TABS_ID}
+        value="presets"
+        active={view === "presets"}
+        layout="workspace"
+        unmountOnExit
+      >
+        <PresetBrowser
+          appLabel={APP_LABELS[app]}
+          canUse={!busy && promptsQuery.data !== undefined}
+          originRef={dialogOriginRef}
+          onUse={requestPreset}
+        />
+      </FeatureTabPanel>
+
+      <AnimatePresence>
+        {editorSeed !== null && (
+          <PromptEditorDialog
+            key={editorSessionKey}
+            open
+            originRef={dialogOriginRef}
+            contentInputRef={editorContentRef}
+            mode={editorSeed.mode}
+            currentApp={app}
+            appLabels={APP_LABELS}
+            prompt={liveEditingPrompt}
+            draft={editorDraft}
+            selectedTargets={editorTargets}
+            busy={busy}
+            error={dialogError}
+            onDraftChange={updateDraft}
+            onTargetsChange={updateTargets}
+            onRequestClose={requestEditorClose}
+            onValidationError={setDialogError}
+            onSubmit={(action) => void saveEditor(action)}
+          />
+        )}
+      </AnimatePresence>
 
       <ConfirmDialog
         originRef={dialogOriginRef}
@@ -864,9 +1022,11 @@ function PromptsWorkspace({
 
       <ConfirmDialog
         originRef={
-          activeDiscardIntent && activeDiscardIntent.kind !== "route"
-            ? dialogOriginRef
-            : navigationOriginRef
+          activeDiscardIntent?.kind === "close-editor"
+            ? discardOriginRef
+            : activeDiscardIntent?.kind === "preset"
+              ? dialogOriginRef
+              : navigationOriginRef
         }
         open={activeDiscardIntent !== null}
         title="放弃未保存的提示词更改"
@@ -879,184 +1039,85 @@ function PromptsWorkspace({
   );
 }
 
-function PromptIdentityFields({
-  autoFocusName = false,
-  busy,
-  description,
-  name,
-  onDraftChange,
-}: {
-  autoFocusName?: boolean;
-  busy: boolean;
-  description: string;
-  name: string;
-  onDraftChange: (
-    field: keyof PromptDraft,
-  ) => (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
-}) {
-  return (
-    <div className="fy-prompts-editor-identity">
-      <label className="fy-control-field">
-        名称
-        <Input
-          autoFocus={autoFocusName}
-          aria-label="名称"
-          value={name}
-          disabled={busy}
-          onChange={onDraftChange("name")}
-        />
-      </label>
-      <label className="fy-control-field">
-        描述
-        <textarea
-          className="fy-control-textarea fy-prompts-editor-description"
-          aria-label="描述"
-          rows={2}
-          value={description}
-          disabled={busy}
-          onChange={onDraftChange("description")}
-        />
-      </label>
-    </div>
-  );
-}
-
-function PromptEditorPane({
+function PromptDetailPane({
   originRef,
   appLabel,
   busy,
-  editor,
-  enabled,
+  prompt,
   liveError,
   livePending,
   liveValue,
-  onCloseNew,
+  onEdit,
   onDelete,
-  onDraftChange,
-  onSave,
-  onSaveAndEnable,
   onToggle,
 }: {
-  originRef?: DialogOriginRef;
+  originRef: DialogOriginRef;
   appLabel: string;
   busy: boolean;
-  editor: EditorState;
-  enabled: boolean;
+  prompt: ManagedPrompt;
   liveError: unknown;
   livePending: boolean;
   liveValue: string | null | undefined;
-  onCloseNew: () => void;
-  onDelete?: () => void;
-  onDraftChange: (
-    field: keyof PromptDraft,
-  ) => (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
-  onSave: (event: FormEvent<HTMLFormElement>) => void;
-  onSaveAndEnable?: () => void;
-  onToggle?: (enabled: boolean) => void;
+  onEdit: () => void;
+  onDelete: () => void;
+  onToggle: (enabled: boolean) => void;
 }) {
-  const title =
-    editor.mode === "new"
-      ? `新建 ${appLabel} 提示词`
-      : (editor.prompt?.name ?? "提示词");
-
   return (
     <section
       className="fy-feature-panel fy-prompts-editor-pane"
       aria-label="提示词详情"
     >
-      <form
-        id="fy-prompts-editor-form"
-        className="fy-prompts-editor-form"
-        onSubmit={onSave}
-      >
-        <header className="fy-prompts-editor-head">
-          <div className="fy-prompts-editor-header-info">
-            <div className="fy-prompts-editor-title-row">
-              <h2 title={title}>{title}</h2>
-              {editor.mode === "edit" && enabled && (
-                <Badge tone="accent">已启用</Badge>
-              )}
-            </div>
-            {editor.prompt && onToggle ? (
-              <div className="fy-prompts-editor-toggle-row">
-                <Switch
-                  checked={enabled}
-                  disabled={busy}
-                  label={`${enabled ? "停用" : "启用"}${editor.prompt.name}`}
-                  onCheckedChange={onToggle}
-                />
-              </div>
-            ) : null}
-            <div className="fy-prompts-editor-meta">
-              {appLabel} ·{" "}
-              {editor.mode === "new"
-                ? "未保存草稿"
-                : `更新于 ${formatTimestamp(editor.prompt?.updatedAt)}`}
-            </div>
+      <header className="fy-prompts-editor-head">
+        <div className="fy-prompts-editor-header-info">
+          <div className="fy-prompts-editor-title-row">
+            <h2 title={prompt.name}>{prompt.name}</h2>
+            {prompt.enabled && <Badge tone="accent">已启用</Badge>}
           </div>
-          <div className="fy-feature-actions fy-prompts-editor-actions">
-            {editor.mode === "new" && onSaveAndEnable ? (
-              <Button
-                className="fy-control-button-primary"
-                disabled={busy || !editor.draft.name.trim()}
-                onClick={onSaveAndEnable}
-                type="button"
-              >
-                {busy ? "保存中…" : "保存并启用"}
-              </Button>
-            ) : null}
-            <Button
-              className={
-                editor.mode === "new" && onSaveAndEnable
-                  ? undefined
-                  : "fy-control-button-primary"
-              }
-              disabled={busy || !editor.draft.name.trim()}
-              type="submit"
-            >
-              {busy ? "保存中…" : "保存"}
-            </Button>
-            {editor.mode === "new" ? (
-              <Button
-                dialogOriginRef={originRef}
-                disabled={busy}
-                onClick={onCloseNew}
-                type="button"
-              >
-                取消
-              </Button>
-            ) : (
-              <Button
-                className="fy-control-button-danger"
-                disabled={busy}
-                onClick={onDelete}
-                dialogOriginRef={originRef}
-                type="button"
-              >
-                删除
-              </Button>
-            )}
+          <div className="fy-prompts-editor-toggle-row">
+            <Switch
+              checked={prompt.enabled}
+              disabled={busy}
+              label={`${prompt.enabled ? "停用" : "启用"}${prompt.name}`}
+              onCheckedChange={onToggle}
+            />
+            <span className="fy-prompts-editor-meta">
+              {appLabel} · 更新于 {formatTimestamp(prompt.updatedAt)}
+            </span>
           </div>
-        </header>
-        <PromptIdentityFields
-          autoFocusName={editor.mode === "new"}
-          busy={busy}
-          description={editor.draft.description}
-          name={editor.draft.name}
-          onDraftChange={onDraftChange}
-        />
-        <label className="fy-control-field fy-prompts-editor-content-field">
-          内容
-          <textarea
-            className="fy-control-textarea fy-prompts-editor-content"
-            aria-label="内容"
-            value={editor.draft.content}
+          {prompt.description ? (
+            <p className="fy-prompts-detail-desc">{prompt.description}</p>
+          ) : null}
+        </div>
+        <div className="fy-feature-actions fy-prompts-editor-actions">
+          <Button
+            className="fy-control-button-primary"
             disabled={busy}
-            spellCheck={false}
-            onChange={onDraftChange("content")}
-          />
-        </label>
-      </form>
+            onClick={onEdit}
+            dialogOriginRef={originRef}
+            type="button"
+          >
+            编辑
+          </Button>
+          <Button
+            className="fy-control-button-danger"
+            disabled={busy}
+            onClick={onDelete}
+            dialogOriginRef={originRef}
+            type="button"
+          >
+            删除
+          </Button>
+        </div>
+      </header>
+      <div className="fy-prompts-detail-body">
+        <textarea
+          className="fy-control-textarea fy-prompts-editor-content"
+          aria-label="内容"
+          value={prompt.content}
+          readOnly
+          spellCheck={false}
+        />
+      </div>
       <details className="fy-prompts-live">
         <summary>当前使用的内容 · {appLabel}</summary>
         {livePending ? (

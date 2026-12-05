@@ -161,7 +161,7 @@ describe("About database recovery composition", () => {
         within(dialog).getByRole("button", { name: "检查当前数据库" }),
       );
       expect(
-        await within(dialog).findByText(/当前数据库读取正常/u),
+        await within(dialog).findByText(/当前数据库可读取/u),
       ).toBeVisible();
       expect(checkReadability).toHaveBeenCalledTimes(1);
       expect(within(dialog).getByText(new RegExp(result))).toBeVisible();
@@ -223,7 +223,7 @@ describe("About database recovery composition", () => {
         }),
       );
       expect(
-        await within(dialog).findByText(/备份未能完成恢复准备/u),
+        await within(dialog).findByText(/当前数据库未被替换/u),
       ).toBeVisible();
       await close(dialog);
       dialog = await open();

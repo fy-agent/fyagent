@@ -14,6 +14,9 @@ import type {
   ModelWriteTarget,
   ProviderAppId,
 } from "../../shared/features/models";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { formatSnapshotAppLabel } from "../../shared/features/change-snapshots-ui/formatters";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { useFeatures } from "../../shared/features/provider";
 import {
   featureKeys,
@@ -23,14 +26,12 @@ import {
   isXaiSubscriptionModelId,
   xaiBindErrorCode,
 } from "../../shared/features/xai-subscription";
-import { FileWriteDisclosure } from "../../shared/features/controls/FileWriteDisclosure";
 import { Button } from "../../shared/ui/Button";
 import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
 } from "../../shared/ui/Collapsible";
-import { Dialog } from "../../shared/ui/Dialog";
 import { InlineNotice, Input, Spinner } from "../../shared/ui/primitives";
 import { FieldFeedback, type Notice } from "./feedback";
 import { GroupedModelChips } from "./modelChips";
@@ -78,7 +79,6 @@ export function XaiSubscriptionSection(props: Props) {
   const [modelId, setModelId] = useState("");
   const [modelIds, setModelIds] = useState<string[]>([]);
   const [manualModel, setManualModel] = useState(false);
-  const [pending, setPending] = useState<CliBindRequest | null>(null);
   const [busy, setBusy] = useState<"fetch" | "bind" | "restore" | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [saved, setSaved] = useState<
@@ -86,8 +86,6 @@ export function XaiSubscriptionSection(props: Props) {
   >(null);
   const lock = useRef(false);
   const mounted = useRef(true);
-  const originRef = useRef<HTMLElement | null>(null);
-  const cancelRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -95,6 +93,8 @@ export function XaiSubscriptionSection(props: Props) {
     };
   }, []);
 
+  const targetLabel = TARGET_LABELS[props.app];
+  const showBody = !props.collapsible || expanded;
   const accounts =
     overview.data?.accounts.filter(
       (item) => item.provider === "xai" || item.provider === "openai",
@@ -108,12 +108,6 @@ export function XaiSubscriptionSection(props: Props) {
     busy !== null;
   const canBind =
     accountReady && isXaiSubscriptionModelId(modelId.trim()) && !locked;
-  const pendingAccountReady =
-    !overview.isError &&
-    accounts.some(
-      (item) =>
-        item.accountId === pending?.accountId && item.health === "ready",
-    );
 
   const openAuth = (connections = false) => {
     const descriptor = agentReturnDescriptorFromManagementSearch(search);
@@ -188,15 +182,13 @@ export function XaiSubscriptionSection(props: Props) {
     }
   };
 
-  const confirmBind = async () => {
-    if (!pending || !pendingAccountReady || locked || lock.current) return;
+  const executeBind = async (request: CliBindRequest) => {
+    if (!accountReady || locked || lock.current) return;
     if (!props.onBeginWrite()) return;
     lock.current = true;
     setBusy("bind");
     setNotice(null);
     setSaved(null);
-    const request = pending;
-    setPending(null);
     let bindingReturned = false;
     try {
       const result =
@@ -208,6 +200,13 @@ export function XaiSubscriptionSection(props: Props) {
             })
           : await ports.providers.bindManagedProxy(request);
       bindingReturned = true;
+      if (isChangeSnapshotId(result.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: result.snapshotId,
+          summary: `切换 ${formatSnapshotAppLabel(request.app)} 模型为 ${result.providerName || request.modelId}`,
+          apps: [request.app],
+        });
+      }
       const configKey =
         request.app === "opencode"
           ? featureKeys.openCodeModelSnapshot
@@ -322,17 +321,14 @@ export function XaiSubscriptionSection(props: Props) {
     }
   };
 
-  const targetLabel = TARGET_LABELS[props.app];
-  const showBody = !props.collapsible || expanded;
-
   return (
     <section className="fy-models-section" aria-label="账号订阅设置">
-      <div className="fy-models-collapsible-header">
+      <div className="fy-models-collapsible-header fy-models-config-heading">
         <div>
           <h3 className="fy-models-section-title">使用账号订阅（实验性）</h3>
           <p className="fy-models-muted">
-            本机账号订阅转发，非 {targetLabel} 原生登录（客户端显示 API 或
-            custom 属正常）；使用时请保持 FyAgent 在后台运行。
+            本机订阅转发：使用期间请保持 FyAgent 在后台运行（客户端显示
+            API/custom 属正常）。
           </p>
         </div>
         {props.collapsible ? (
@@ -371,6 +367,16 @@ export function XaiSubscriptionSection(props: Props) {
       ) : null}
       {showBody ? (
         <>
+          <details className="fy-models-details">
+            <summary>关于本机转发与切回官方</summary>
+            <p className="fy-models-muted">
+              {props.app === "codex"
+                ? "此方式通过 FyAgent 本机转发订阅请求（不同于 Codex 原生直连）；完全退出 FyAgent 后会停止转发。若要让 Codex 切回官方账号，可使用本页的退出本机转发并恢复原配置，或前往账号与认证连接后完全退出并重新打开 Codex。账号是否支持调用及额度使用，以服务返回为准。"
+                : props.app === "opencode"
+                  ? "此方式通过 FyAgent 本机转发订阅请求（不同于 OpenCode 原生直连）；完全退出 FyAgent 后会停止转发。若要改回 OpenCode 原有来源，请在模型管理或账号与认证调整提供商连接后重启 OpenCode。账号是否支持调用及额度使用，以服务返回为准。"
+                  : `此方式通过 FyAgent 本机转发订阅请求（不同于 ${targetLabel} 原生直连）；完全退出 FyAgent 后会停止转发。若要停用转发并恢复原先配置或改用官方登录，请直接使用本页的退出本机转发并恢复原配置，再在 ${targetLabel} 内使用官方账号登录。账号是否支持调用及额度使用，以服务返回为准。`}
+            </p>
+          </details>
           {overview.isPending ? <Spinner label="正在读取订阅账号" /> : null}
           {overview.isError ? (
             <InlineNotice tone="warning">
@@ -503,9 +509,8 @@ export function XaiSubscriptionSection(props: Props) {
           <div className="fy-models-inline-fields">
             <Button
               disabled={!canBind || props.writeTargets.length === 0}
-              dialogOriginRef={originRef}
               onClick={() =>
-                setPending(
+                void executeBind(
                   props.app === "opencode"
                     ? {
                         app: "opencode",
@@ -521,70 +526,21 @@ export function XaiSubscriptionSection(props: Props) {
                 )
               }
             >
-              {props.app === "codex"
-                ? "保存 Codex 订阅配置"
-                : `应用到 ${TARGET_LABELS[props.app]}`}
+              {busy === "bind"
+                ? props.app === "codex"
+                  ? "保存中…"
+                  : "应用中…"
+                : props.app === "codex"
+                  ? `保存 ${targetLabel} 订阅配置`
+                  : `应用到 ${targetLabel}`}
             </Button>
           </div>
           <FieldFeedback notice={notice} />
           {saved?.app === "codex" ? (
             <Button disabled={locked} onClick={() => openAuth(true)}>
-              继续预览 Codex 配置
+              继续预览 {targetLabel} 配置
             </Button>
           ) : null}
-          <Dialog
-            open={pending !== null}
-            originRef={originRef}
-            initialFocusRef={cancelRef}
-            onOpenChange={(open) => {
-              if (!open && !lock.current) setPending(null);
-            }}
-            title={
-              pending
-                ? `确认${pending.app === "codex" ? "保存" : "应用"} ${TARGET_LABELS[pending.app]} 订阅配置`
-                : "确认订阅配置"
-            }
-            description={
-              pending?.app === "codex"
-                ? "先保存账号和模型选择，再到账号与认证预览并确认切换。"
-                : "将目标软件连接到 FyAgent 的本机转发服务，并保留原配置备份。"
-            }
-            actions={
-              <>
-                <Button
-                  ref={cancelRef}
-                  disabled={busy === "bind"}
-                  onClick={() => setPending(null)}
-                >
-                  取消
-                </Button>
-                <Button
-                  className="fy-control-button-primary"
-                  disabled={locked || !pendingAccountReady}
-                  onClick={() => void confirmBind()}
-                >
-                  确认{pending?.app === "codex" ? "保存" : "应用"}
-                </Button>
-              </>
-            }
-          >
-            {pending ? (
-              <>
-                <p>
-                  账号：
-                  {accounts.find((item) => item.accountId === pending.accountId)
-                    ?.displayName ??
-                    accounts.find(
-                      (item) => item.accountId === pending.accountId,
-                    )?.login}
-                </p>
-                <p>模型：{pending.modelId}</p>
-              </>
-            ) : null}
-            {pending && pending.app !== "codex" ? (
-              <FileWriteDisclosure targets={props.writeTargets} />
-            ) : null}
-          </Dialog>
         </>
       ) : null}
     </section>

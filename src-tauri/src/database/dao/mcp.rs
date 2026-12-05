@@ -298,6 +298,33 @@ impl Database {
         Ok(server)
     }
 
+    /// Compare and change only the selected target flags, all or none.
+    pub(crate) fn change_mcp_assignment_flags(
+        &self,
+        changes: &[(McpTargetId, &str, bool, bool)],
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        for &(target, id, before, after) in changes {
+            let column = mcp_target_column(&target);
+            let sql =
+                format!("UPDATE mcp_servers SET {column} = ?1 WHERE id = ?2 AND {column} = ?3");
+            if tx.execute(&sql, params![after, id, before])? != 1 {
+                return Err(AppError::Conflict(format!("MCP {id}")));
+            }
+        }
+        for &(target, id, _, after) in changes {
+            let column = mcp_target_column(&target);
+            let read = format!("SELECT {column} FROM mcp_servers WHERE id=?1");
+            let actual: Option<bool> = tx.query_row(&read, [id], |row| row.get(0)).optional()?;
+            if actual != Some(after) {
+                return Err(AppError::Conflict(format!("MCP {id}")));
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 保存 MCP 服务器
     pub fn save_mcp_server(&self, server: &McpServer) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);

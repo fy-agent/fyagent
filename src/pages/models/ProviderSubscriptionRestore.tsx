@@ -229,7 +229,7 @@ export function ProviderSubscriptionRestore({
         <InlineNotice tone={notice === "restored" ? "info" : "warning"}>
           <p>
             {notice === "restored"
-              ? `已退出 ${labels[app]} 代理并回读恢复后的配置。请重新打开软件或新建会话。`
+              ? `已退出 ${labels[app]} 代理并校验恢复后的配置。请重新打开软件或新建会话。`
               : uncertain
                 ? "未能确认配置已完整恢复，已暂停此目标的后续修改。请先退出相关软件并保留外部改动，再重新检查恢复状态。"
                 : notice === "changed"

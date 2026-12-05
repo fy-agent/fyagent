@@ -100,26 +100,31 @@ for (const populated of [false, true])
     await promptsFixture(page, populated);
     const health = monitorPageHealth(page);
     await openRendererPage(page, "/prompts");
-    const detail = page.locator(".fy-prompts-main-detail");
-    await expect(detail).toBeVisible();
-    await expect
-      .poll(async () => (await detail.boundingBox())!.width)
-      .toBeGreaterThan(280);
-    const search = page.getByRole("searchbox", { name: "搜索提示词" });
-    await expect(search).toBeVisible();
-    expect((await search.boundingBox())!.width).toBeGreaterThan(180);
-    if (populated) {
-      const editor = page.getByRole("textbox", {
+    await expect(
+      page.getByRole("navigation", { name: "提示词应用" }),
+    ).toBeVisible();
+    if (!populated) {
+      await expect(
+        page.getByRole("button", { name: "新建提示词" }),
+      ).toBeVisible();
+    } else {
+      const detail = page.locator(".fy-prompts-editor-pane");
+      await expect(detail).toBeVisible();
+      await expect
+        .poll(async () => (await detail.boundingBox())!.width)
+        .toBeGreaterThan(280);
+      const search = page.getByRole("searchbox", { name: "搜索提示词" });
+      await expect(search).toBeVisible();
+      expect((await search.boundingBox())!.width).toBeGreaterThan(180);
+      await detail.getByRole("button", { name: "编辑", exact: true }).click();
+      const dialog = page.getByRole("dialog");
+      const editor = dialog.getByRole("textbox", {
         name: "内容",
         exact: true,
       });
       await expect(editor).toHaveValue("Initial fixture draft");
       await editor.fill("Keep this unsaved draft");
       await page.setViewportSize({ width: 616, height: 800 });
-      await expect(page.locator(".fy-prompts-split")).toHaveAttribute(
-        "data-stacked",
-        "true",
-      );
       await editor.scrollIntoViewIfNeeded();
       await expect(editor).toHaveValue("Keep this unsaved draft");
       expect((await editor.boundingBox())!.width).toBeGreaterThan(180);
@@ -130,7 +135,7 @@ for (const populated of [false, true])
     await expectHealthyPage(page, health);
   });
 
-test("real separators clamp pointer and keyboard resizing, reset, and preserve the editor", async ({
+test("real separators clamp pointer and keyboard resizing, reset, and preserve the detail view", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -141,9 +146,10 @@ test("real separators clamp pointer and keyboard resizing, reset, and preserve t
   await page.addStyleTag({
     content: "::-webkit-scrollbar { width: 15px; height: 15px; }",
   });
-  const rail = page.locator(".fy-prompts-library-pane");
-  const handle = page.getByRole("separator", { name: "调整列表与编辑的宽度" });
+  const listPane = page.locator(".fy-prompts-library-pane");
+  const handle = page.getByRole("separator", { name: "调整列表与详情的宽度" });
   await expect(handle).toBeVisible();
+  const initialWidth = (await listPane.boundingBox())!.width;
   const drag = async (delta: number) => {
     const box = (await handle.boundingBox())!;
     await page.mouse.move(box.x + box.width / 2, box.y + 80);
@@ -155,23 +161,25 @@ test("real separators clamp pointer and keyboard resizing, reset, and preserve t
   };
   await drag(900);
   await expect
-    .poll(async () => (await rail.boundingBox())!.width)
-    .toBeGreaterThan(260);
-  expect((await rail.boundingBox())!.width).toBeLessThanOrEqual(281);
+    .poll(async () => (await listPane.boundingBox())!.width)
+    .toBeGreaterThan(320);
+  expect((await listPane.boundingBox())!.width).toBeLessThanOrEqual(341);
   await drag(-900);
   await expect
-    .poll(async () => (await rail.boundingBox())!.width)
-    .toBeLessThan(220);
-  expect((await rail.boundingBox())!.width).toBeGreaterThanOrEqual(199);
+    .poll(async () => (await listPane.boundingBox())!.width)
+    .toBeLessThan(240);
+  expect((await listPane.boundingBox())!.width).toBeGreaterThanOrEqual(219);
   await handle.focus();
   await page.keyboard.press("ArrowRight");
   await expect
-    .poll(async () => (await rail.boundingBox())!.width)
-    .toBeGreaterThan(210);
+    .poll(async () => (await listPane.boundingBox())!.width)
+    .toBeGreaterThan(225);
   await handle.dblclick();
   await expect
-    .poll(async () => Math.abs((await rail.boundingBox())!.width - 248))
-    .toBeLessThan(2);
+    .poll(async () =>
+      Math.abs((await listPane.boundingBox())!.width - initialWidth),
+    )
+    .toBeLessThan(4);
   await expect(
     page.getByRole("textbox", { name: "内容", exact: true }),
   ).toHaveValue("Initial fixture draft");

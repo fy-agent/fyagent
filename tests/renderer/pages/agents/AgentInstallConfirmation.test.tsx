@@ -25,14 +25,14 @@ function show(preflight: AgentInstallPreflight) {
 }
 
 describe("Agent install space confirmation", () => {
-  it("discloses the download-cap budget and requires explicit confirmation", () => {
+  it("discloses the estimated volume and requires explicit confirmation without 3x algorithm copy", () => {
     const actions = show(
       installPreflightFixture({ agentId: "qoderwork", action: "install" }),
     );
     expect(screen.getByText(/预计需预留 6.0 GiB/)).toHaveTextContent(
       "当前可用 10.0 GiB",
     );
-    expect(screen.getByText(/暂按 2 GiB 上限的 3 倍预留空间/)).toBeInTheDocument();
+    expect(screen.queryByText(/3 倍/)).not.toBeInTheDocument();
     expect(actions.confirm).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "开始安装" }));
     expect(actions.confirm).toHaveBeenCalledOnce();
@@ -46,9 +46,7 @@ describe("Agent install space confirmation", () => {
       spaceBudgetBasis: "source_size",
     });
     expect(screen.getByText(/预计需预留 3.0 GiB/)).toBeVisible();
-    expect(screen.getByText(/按安装包大小的 3 倍预留/)).toHaveTextContent(
-      "确认时会重新检查",
-    );
+    expect(screen.queryByText(/3 倍/)).not.toBeInTheDocument();
   });
 
   it("discloses the selected update and authorization while cancellation starts no action", () => {
@@ -62,9 +60,10 @@ describe("Agent install space confirmation", () => {
       screen.getByRole("dialog", { name: "更新 QoderWork" }),
     ).toBeVisible();
     expect(screen.getByText(/QoderWork · 1.2.4/)).toBeVisible();
+    expect(screen.getByText(/拒绝授权将取消安装/)).toBeVisible();
+    fireEvent.click(screen.getByText("安装位置与来源"));
     expect(screen.getByText("系统应用程序文件夹")).toBeVisible();
     expect(screen.getByText(/更新所选位置，保留现有配置/)).toBeVisible();
-    expect(screen.getByText(/拒绝授权将取消安装/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "暂不开始" }));
     expect(actions.dismissPreflight).toHaveBeenCalledOnce();
     expect(actions.confirm).not.toHaveBeenCalled();
@@ -87,7 +86,7 @@ describe("Agent install space confirmation", () => {
     expect(screen.queryByText(/预计需预留 6.0/)).not.toBeInTheDocument();
   });
 
-  it("shows package reserve budget for npm CLI installation", () => {
+  it("shows package reserve budget for npm CLI installation without 3x algorithm copy", () => {
     show({
       ...installPreflightFixture({
         agentId: "claude-code",
@@ -101,12 +100,10 @@ describe("Agent install space confirmation", () => {
       spaceBudgetBasis: "package_reserve",
     });
     expect(screen.getByText(/预计需预留 0.6 GiB/)).toBeVisible();
-    expect(
-      screen.getByText(/按 npm 包及依赖大小的 3 倍预留安装空间/),
-    ).toHaveTextContent("确认时会重新检查");
+    expect(screen.queryByText(/3 倍/)).not.toBeInTheDocument();
   });
 
-  it("keeps a prerelease out of the recommended install label", () => {
+  it("keeps a prerelease out of the recommended install label and collapses Windows troubleshooting by default", () => {
     show({
       ...installPreflightFixture({ agentId: "opencode", action: "install" }),
       versionOrChannel: "2.0.20-nightly.1",
@@ -117,7 +114,11 @@ describe("Agent install space confirmation", () => {
         /QoderWork · 2\.0\.20-nightly\.1（预发版，不在推荐安装名单）/,
       ),
     ).toBeVisible();
-    fireEvent.click(screen.getByText("安装详情与来源"));
+    const summary = screen.getByText("登录卡住或终端找不到命令？");
+    const details = summary.closest("details");
+    expect(details).not.toBeNull();
+    expect(details).not.toHaveAttribute("open");
+    fireEvent.click(summary);
     expect(screen.getByText(/环境变量/)).toBeVisible();
   });
 

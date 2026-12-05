@@ -17,6 +17,7 @@ use super::transform_responses::{
     web_search_results_from_output_item, web_search_tool_result_error,
 };
 use crate::proxy::sse::{json_document_candidate, strip_sse_field, SseBuffer};
+use crate::proxy::usage::parser::ReportedTokenObserver;
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde_json::{json, Value};
@@ -2368,18 +2369,36 @@ fn order_anthropic_web_search_result_stream(
 ///
 /// 状态机跟踪: message_id, current_model, has_sent_message_start, item/content index map
 /// SSE 解析支持 named events (event: + data: 行)
+#[cfg(test)]
 pub fn create_anthropic_sse_stream_from_responses<E: std::error::Error + Send + 'static>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     create_anthropic_sse_stream_from_responses_with_web_search_options(stream, None, None)
 }
 
+#[cfg(test)]
 pub(crate) fn create_anthropic_sse_stream_from_responses_with_web_search_options<
     E: std::error::Error + Send + 'static,
 >(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     hosted_web_search_name: Option<String>,
     max_web_search_uses: Option<u64>,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    create_anthropic_sse_stream_from_responses_observed(
+        stream,
+        hosted_web_search_name,
+        max_web_search_uses,
+        ReportedTokenObserver::default(),
+    )
+}
+
+pub(crate) fn create_anthropic_sse_stream_from_responses_observed<
+    E: std::error::Error + Send + 'static,
+>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    hosted_web_search_name: Option<String>,
+    max_web_search_uses: Option<u64>,
+    observer: ReportedTokenObserver,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     let can_preserve_web_search_citations = hosted_web_search_name
         .as_deref()
@@ -2392,6 +2411,7 @@ pub(crate) fn create_anthropic_sse_stream_from_responses_with_web_search_options
         hosted_web_search_name.clone(),
         max_web_search_uses,
         can_preserve_web_search_citations,
+        observer,
     );
     order_anthropic_web_search_result_stream(raw_stream, hosted_web_search_name)
 }
@@ -2401,6 +2421,7 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
     hosted_web_search_name: String,
     max_web_search_uses: Option<u64>,
     can_preserve_web_search_citations: bool,
+    observer: ReportedTokenObserver,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = SseBuffer::with_json_fallback();
@@ -2459,6 +2480,9 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
                     if let Some(document) = tail.as_deref().and_then(json_document_candidate) {
                         match serde_json::from_str::<Value>(document) {
                             Ok(body) => {
+                                if let Some(usage) = body.get("usage") {
+                                    observer.observe_openai(usage);
+                                }
                                 for event in responses_json_to_anthropic_sse(
                                     body,
                                     Some(hosted_web_search_name.as_str()),
@@ -2594,6 +2618,9 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
                             // ================================================
                             "response.created" => {
                                 let response_obj = response_object_from_event(&data);
+                                if let Some(usage) = response_obj.get("usage") {
+                                    observer.observe_openai(usage);
+                                }
                                 if let Some(id) = response_obj.get("id").and_then(|i| i.as_str()) {
                                     message_id = Some(id.to_string());
                                 }
@@ -3546,6 +3573,9 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
                             // ================================================
                             "response.completed" | "response.incomplete" => {
                                 let response_obj = response_object_from_event(&data);
+                                if let Some(usage) = response_obj.get("usage") {
+                                    observer.observe_openai(usage);
+                                }
                                 if matches!(
                                     response_obj.get("status").and_then(Value::as_str),
                                     Some("failed" | "cancelled")
@@ -4755,6 +4785,7 @@ mod tests {
             "web_search".to_string(),
             None,
             true,
+            ReportedTokenObserver::default(),
         )
         .collect::<Vec<_>>()
         .await

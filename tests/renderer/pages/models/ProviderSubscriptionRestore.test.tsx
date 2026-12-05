@@ -200,11 +200,11 @@ describe("Provider subscription exit", () => {
       expect(onBegin).toHaveBeenCalledOnce();
       expect(onEnd).not.toHaveBeenCalled();
       expect(onRecoveryConfirmed).not.toHaveBeenCalled();
-      expect(screen.queryByText(/已退出.*并回读/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/已退出.*并校验/)).not.toBeInTheDocument();
       await act(async () => overview.resolve(managedAuthOverviewFixture()));
       await waitFor(() => expect(onEnd).toHaveBeenCalledOnce());
       expect(screen.getByRole("status")).toHaveTextContent(
-        `已退出 ${label} 代理并回读`,
+        `已退出 ${label} 代理并校验`,
       );
       expect(queries.getQueryData(featureKeys.providerSummary(app))).toEqual(
         liveSummary(app),
@@ -518,7 +518,7 @@ describe("Provider subscription exit", () => {
       );
       const { onUnconfirmed } = renderRestore(ports);
       await confirm(user);
-      expect(await screen.findByText(/已退出 Codex 代理并回读/)).toBeVisible();
+      expect(await screen.findByText(/已退出 Codex 代理并校验/)).toBeVisible();
       expect(onUnconfirmed).not.toHaveBeenCalled();
     },
   );
@@ -599,11 +599,11 @@ describe("Provider subscription exit", () => {
     );
     await confirm(user, "Claude Code");
     expect(
-      await screen.findByText(/已退出 Claude Code 代理并回读/),
+      await screen.findByText(/已退出 Claude Code 代理并校验/),
     ).toBeVisible();
     await confirm(user, "Grok Build");
     expect(await screen.findByText(/未能确认配置已完整恢复/)).toBeVisible();
-    expect(screen.getByText(/已退出 Claude Code 代理并回读/)).toBeVisible();
+    expect(screen.getByText(/已退出 Claude Code 代理并校验/)).toBeVisible();
     expect(vi.mocked(ports.providers.restoreManagedProxy).mock.calls).toEqual([
       ["claude"],
       ["grokbuild"],

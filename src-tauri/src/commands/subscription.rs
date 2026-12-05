@@ -40,3 +40,23 @@ pub async fn get_subscription_quota(
     }
     inner
 }
+
+use crate::services::subscription::quota_channels::{self, Channel, Descriptor, Snapshot};
+
+#[tauri::command]
+pub(crate) async fn list_usage_quota_channels(
+    state: State<'_, AppState>,
+) -> Result<Vec<Descriptor>, String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || quota_channels::list(&db))
+        .await
+        .map_err(|_| "读取已配置额度渠道失败")?
+}
+
+#[tauri::command]
+pub(crate) async fn get_usage_quota_channel(
+    state: State<'_, AppState>,
+    channel: Channel,
+) -> Result<Snapshot, String> {
+    Ok(quota_channels::observe(state.db.clone(), channel).await)
+}

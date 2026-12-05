@@ -18,6 +18,7 @@ import {
   MCP_TARGETS,
   SKILLHUB_MARKET_OWNER,
   SKILL_TARGETS,
+  type AgentInstallReadiness,
   type InstalledSkill,
   type McpServer,
   type SkillHubSkill,
@@ -51,11 +52,33 @@ async function confirmInstallPath(
   path: string,
   confirmName = "确认安装",
 ) {
+  await user.click(within(dialog).getByRole("button", { name: "下一步" }));
+  expect(dialog).toHaveTextContent(path);
+  expect(
+    within(dialog).queryByRole("group", { name: "安装目标" }),
+  ).not.toBeInTheDocument();
+  await user.click(within(dialog).getByRole("button", { name: confirmName }));
+}
+
+async function confirmDirectInstall(
+  user: UserEvent,
+  dialog: HTMLElement,
+  path: string,
+  confirmName = "安装",
+) {
+  expect(
+    within(dialog).queryByRole("button", { name: "下一步" }),
+  ).not.toBeInTheDocument();
+  await user.click(within(dialog).getByText(/查看写入路径/));
   expect(dialog).toHaveTextContent(path);
   await user.click(within(dialog).getByRole("button", { name: confirmName }));
 }
 
-function installedSkill(id: string, name: string): InstalledSkill {
+function installedSkill(
+  id: string,
+  name: string,
+  overrides: Partial<InstalledSkill> = {},
+): InstalledSkill {
   return {
     id,
     name,
@@ -63,6 +86,7 @@ function installedSkill(id: string, name: string): InstalledSkill {
     apps: createAssignments(["claude"]),
     installedAt: 1,
     updatedAt: 1,
+    ...overrides,
   };
 }
 
@@ -726,14 +750,16 @@ describe("MCP management", () => {
       screen.getByRole("switch", { name: "WorkBuddy MCP 分配" }),
     );
 
-    const trustNotice = await screen.findByText(/连接器 → 自定义连接器/);
-    expect(trustNotice).toBeVisible();
-    expect(
-      screen.queryByRole("dialog", { name: "需要在 WorkBuddy 中信任 MCP" }),
-    ).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "知道了" }));
+    const trust = await screen.findByRole("status", {
+      name: "WorkBuddy 信任提示",
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(trust).toHaveTextContent("连接器 → 自定义连接器");
+    await user.click(within(trust).getByRole("button", { name: "知道了" }));
     await waitFor(() =>
-      expect(screen.queryByText(/连接器 → 自定义连接器/)).not.toBeInTheDocument(),
+      expect(
+        screen.queryByRole("status", { name: "WorkBuddy 信任提示" }),
+      ).not.toBeInTheDocument(),
     );
   });
 
@@ -789,8 +815,8 @@ describe("MCP management", () => {
       );
       expect(ports.mcp.toggleApp).not.toHaveBeenCalled();
       expect(
-        screen.queryByRole("dialog", {
-          name: "需要在 WorkBuddy 中信任 MCP",
+        screen.queryByRole("status", {
+          name: "WorkBuddy 信任提示",
         }),
       ).not.toBeInTheDocument();
     } finally {
@@ -933,19 +959,22 @@ describe("MCP management", () => {
     expect(
       within(picker)
         .getAllByRole("checkbox")
-        .map((option) =>
-          option.textContent?.replace(/✓/g, "").replace(/\s+/g, " ").trim(),
-        ),
+        .map((option) => option.getAttribute("aria-label")),
     ).toEqual(MCP_TARGETS.map((app) => app.label));
+    // Uncheck default Claude Code and check WorkBuddy
     await user.click(
       within(picker).getByRole("checkbox", { name: "Claude Code" }),
     );
     await user.click(
       within(picker).getByRole("checkbox", { name: "WorkBuddy" }),
     );
+    expect(
+      within(picker).queryByRole("button", { name: "下一步" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(picker).getByText("查看写入路径（1 个软件）"));
     expect(upsert).not.toHaveBeenCalled();
     expect(picker).toHaveTextContent("~/.workbuddy/mcp.json");
-    await user.click(within(picker).getByRole("button", { name: "确认安装" }));
+    await user.click(within(picker).getByRole("button", { name: "安装" }));
 
     await waitFor(() => expect(upsert).toHaveBeenCalledTimes(1));
     expect(upsert.mock.calls[0]?.[0]).toMatchObject({
@@ -953,13 +982,15 @@ describe("MCP management", () => {
       apps: createMcpAssignments(["workbuddy"]),
       server: { type: "stdio", command: "uvx", args: ["mcp-server-time"] },
     });
-    expect(
-      await screen.findByText(/连接器 → 自定义连接器/),
-    ).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "知道了" }));
+    const trust = await screen.findByRole("status", {
+      name: "WorkBuddy 信任提示",
+    });
+    expect(trust).toHaveTextContent("连接器");
+    expect(trust).toHaveTextContent("自定义连接器");
+    await user.click(within(trust).getByRole("button", { name: "知道了" }));
     await waitFor(() =>
       expect(
-        screen.queryByText(/连接器 → 自定义连接器/),
+        screen.queryByRole("status", { name: "WorkBuddy 信任提示" }),
       ).not.toBeInTheDocument(),
     );
   });
@@ -1105,7 +1136,7 @@ describe("MCP management", () => {
     const picker = await screen.findByRole("dialog", {
       name: "安装 AntV 图表 MCP",
     });
-    await confirmInstallPath(user, picker, "~/.claude.json");
+    await confirmDirectInstall(user, picker, "~/.claude.json");
 
     await waitFor(() => expect(upsert).toHaveBeenCalledTimes(1));
     const installed = upsert.mock.calls[0]?.[0];
@@ -1116,7 +1147,7 @@ describe("MCP management", () => {
       expect.arrayContaining(["-y", "@antv/mcp-server-chart"]),
     );
     expect(
-      screen.queryByRole("dialog", { name: "需要在 WorkBuddy 中信任 MCP" }),
+      screen.queryByRole("status", { name: "WorkBuddy 信任提示" }),
     ).not.toBeInTheDocument();
   });
 
@@ -1179,11 +1210,23 @@ describe("Skills management", () => {
       screen.getByRole("tablist", { name: "Skills 视图" }),
     );
     expect(
+      within(header).getByRole("button", { name: "导入本地 Skill" }),
+    ).toBeVisible();
+    expect(
+      within(header).getByRole("button", { name: "从 ZIP 安装" }),
+    ).toBeVisible();
+    expect(
       within(header).getByRole("button", { name: "检查更新" }),
     ).toBeVisible();
     expect(within(header).getByRole("button", { name: "更多" })).toBeVisible();
 
     await user.click(screen.getByRole("tab", { name: "发现" }));
+    expect(
+      within(header).getByRole("button", { name: "导入本地 Skill" }),
+    ).toBeVisible();
+    expect(
+      within(header).getByRole("button", { name: "从 ZIP 安装" }),
+    ).toBeVisible();
     expect(
       within(header).getByRole("button", { name: "检查更新" }),
     ).toBeVisible();
@@ -1215,7 +1258,6 @@ describe("Skills management", () => {
 
     renderFeature(<SkillsPage />, ports);
     await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("button", { name: "更多" }));
     expect(
       screen.queryByRole("button", { name: "管理仓库" }),
     ).not.toBeInTheDocument();
@@ -1524,7 +1566,7 @@ describe("Skills management", () => {
     const picker = await screen.findByRole("dialog", {
       name: "安装 Review Skill",
     });
-    await confirmInstallPath(user, picker, "~/.claude/skills/review-skill");
+    await confirmDirectInstall(user, picker, "~/.claude/skills/review-skill");
     await waitFor(() => expect(install).toBeDisabled());
     fireEvent.click(install);
     expect(ports.skills.installSkillHub).toHaveBeenCalledTimes(1);
@@ -1564,7 +1606,7 @@ describe("Skills management", () => {
     await screen.findByText("还没有安装 Skill");
     await user.click(screen.getByRole("tab", { name: "发现" }));
     await user.click(await screen.findByRole("button", { name: "安装" }));
-    await confirmInstallPath(
+    await confirmDirectInstall(
       user,
       await screen.findByRole("dialog", { name: "安装 Review Skill" }),
       "~/.claude/skills/review-skill",
@@ -1646,16 +1688,13 @@ describe("Skills management", () => {
     expect(
       within(picker)
         .getAllByRole("checkbox")
-        .map((option) =>
-          option.textContent?.replace(/✓/g, "").replace(/\s+/g, " ").trim(),
-        ),
+        .map((option) => option.getAttribute("aria-label")),
     ).toEqual(SKILL_TARGETS.map((app) => app.label));
     expect(
       within(picker).getByRole("checkbox", {
         name: "Claude Code",
-        checked: true,
       }),
-    ).toBeVisible();
+    ).toBeChecked();
     expect(
       picker.querySelectorAll("img.fy-feature-assignment-icon"),
     ).toHaveLength(SKILL_TARGETS.length);
@@ -1665,8 +1704,11 @@ describe("Skills management", () => {
     await user.click(
       within(picker).getByRole("checkbox", { name: "WorkBuddy" }),
     );
-    expect(installSkillHub).not.toHaveBeenCalled();
-    await confirmInstallPath(user, picker, "~/.workbuddy/skills/review-skill");
+    await confirmDirectInstall(
+      user,
+      picker,
+      "~/.workbuddy/skills/review-skill",
+    );
     await waitFor(() =>
       expect(installSkillHub).toHaveBeenCalledWith("review-skill", "workbuddy"),
     );
@@ -1787,7 +1829,7 @@ describe("Skills management", () => {
     await user.click(
       within(article as HTMLElement).getByRole("button", { name: "安装" }),
     );
-    await confirmInstallPath(
+    await confirmDirectInstall(
       user,
       await screen.findByRole("dialog", { name: "安装 腾讯文档" }),
       "~/.claude/skills/tencent-docs",
@@ -1978,7 +2020,6 @@ describe("Skills management", () => {
 
     renderFeature(<SkillsPage />, ports);
     await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("button", { name: "更多" }));
     await user.click(screen.getByRole("button", { name: "从 ZIP 安装" }));
 
     await waitFor(() => expect(ports.skills.pickZip).toHaveBeenCalledTimes(1));
@@ -1987,16 +2028,18 @@ describe("Skills management", () => {
     expect(screen.queryByText("ZIP 安装完成")).not.toBeInTheDocument();
   });
 
-  it("picks a ZIP install target with AssignmentPanel before installing", async () => {
+  it("picks multiple ZIP install targets in one step with AssignmentPanel before installing", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     ports.skills.pickZip = vi.fn(async () => "C:/skills/review.zip");
-    const installFromZip = vi.fn(async () => []);
+    const created = installedSkill("zip-skill", "Zip Skill");
+    const installFromZip = vi.fn(async () => [created]);
+    const toggleApp = vi.fn(async () => true);
     ports.skills.installFromZip = installFromZip;
+    ports.skills.toggleApp = toggleApp;
 
     renderFeature(<SkillsPage />, ports);
     await screen.findByText("还没有安装 Skill");
-    await user.click(screen.getByRole("button", { name: "更多" }));
     await user.click(screen.getByRole("button", { name: "从 ZIP 安装" }));
 
     const picker = await screen.findByRole("dialog", { name: "从 ZIP 安装" });
@@ -2006,25 +2049,28 @@ describe("Skills management", () => {
     expect(
       within(picker)
         .getAllByRole("checkbox")
-        .map((option) =>
-          option.textContent?.replace(/✓/g, "").replace(/\s+/g, " ").trim(),
-        ),
+        .map((option) => option.getAttribute("aria-label")),
     ).toEqual(SKILL_TARGETS.map((app) => app.label));
-    await user.click(
-      within(picker).getByRole("checkbox", { name: "Claude Code" }),
-    );
     await user.click(
       within(picker).getByRole("checkbox", { name: "WorkBuddy" }),
     );
+    expect(
+      within(picker).queryByRole("button", { name: "下一步" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(picker).getByText("查看写入路径（2 个软件）"));
     expect(installFromZip).not.toHaveBeenCalled();
     expect(picker).toHaveTextContent("~/.workbuddy/skills");
+    expect(picker).toHaveTextContent("~/.claude/skills");
     expect(picker).toHaveTextContent("具体文件夹名由 ZIP 内的 Skill 决定。");
-    await user.click(within(picker).getByRole("button", { name: "确认安装" }));
+    await user.click(within(picker).getByRole("button", { name: "安装" }));
     await waitFor(() =>
       expect(installFromZip).toHaveBeenCalledWith(
         "C:/skills/review.zip",
         "workbuddy",
       ),
+    );
+    await waitFor(() =>
+      expect(toggleApp).toHaveBeenCalledWith("zip-skill", "claude", true),
     );
   });
 
@@ -2065,5 +2111,189 @@ describe("Skills management", () => {
     await waitFor(() =>
       expect(restoreBackup).toHaveBeenCalledWith("backup-a", "qoderwork"),
     );
+  });
+
+  it("does not overwrite a conflicted unmanaged extra target during multi-target Skill install (P1-3)", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const created = installedSkill("zip-review", "Zip Review", {
+      directory: "review-skill",
+    });
+    let managed = false;
+    ports.skills.pickZip = vi.fn(async () => "C:/skills/review.zip");
+    ports.skills.scanUnmanaged = vi.fn(async () =>
+      managed
+        ? []
+        : [
+            {
+              directory: "review-skill",
+              name: "Modified OpenCode Copy",
+              foundIn: ["opencode"],
+              path: "~/.config/opencode/skills/review-skill",
+            },
+          ],
+    );
+    ports.skills.installFromZip = vi.fn(async () => {
+      managed = true;
+      return [created];
+    });
+    const toggleApp = vi.fn(async () => true);
+    ports.skills.toggleApp = toggleApp;
+
+    renderFeature(<SkillsPage />, ports);
+    await screen.findByText("还没有安装 Skill");
+    await user.click(screen.getByRole("button", { name: "从 ZIP 安装" }));
+    const picker = await screen.findByRole("dialog", { name: "从 ZIP 安装" });
+    // Default is Claude Code; add OpenCode (comes after Claude Code in SKILL_TARGETS)
+    await user.click(
+      within(picker).getByRole("checkbox", { name: "OpenCode" }),
+    );
+    await user.click(within(picker).getByRole("button", { name: "安装" }));
+
+    await waitFor(() =>
+      expect(ports.skills.installFromZip).toHaveBeenCalledWith(
+        "C:/skills/review.zip",
+        "claude",
+      ),
+    );
+    expect(toggleApp).not.toHaveBeenCalledWith("zip-review", "opencode", true);
+    expect(
+      await screen.findByText(/存在同名本地目录已跳过（未覆盖）：OpenCode/),
+    ).toBeVisible();
+  });
+
+  it("never matches another author's Skill during SkillHub fallback when first target is skipped (P1-4)", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const otherAuthorsSkill = installedSkill(
+      "other-owner/shared-name/shared-name",
+      "Other Author Skill",
+      {
+        directory: "shared-name",
+        repoOwner: "other-author",
+        repoName: "shared-name",
+      },
+    );
+    ports.skills.getInstalled = vi.fn(async () => [otherAuthorsSkill]);
+    ports.skills.installSkillHub = vi.fn(async () => []);
+    const toggleApp = vi.fn(async () => true);
+    ports.skills.toggleApp = toggleApp;
+    ports.skills.searchSkillHub = async () => ({
+      query: "",
+      totalCount: 1,
+      skills: [
+        {
+          ...marketSkill(),
+          key: "skillhub:shared-name",
+          slug: "shared-name",
+          name: "Official Shared Skill",
+          directory: "shared-name",
+          repoOwner: "skillhub.cn",
+          repoName: "shared-name",
+        },
+      ],
+    });
+
+    renderFeature(<SkillsPage />, ports);
+    await screen.findByRole("heading", { name: "Other Author Skill" });
+    await user.click(screen.getByRole("tab", { name: "发现" }));
+    await user.click(await screen.findByRole("button", { name: "安装" }));
+    const picker = await screen.findByRole("dialog", {
+      name: "安装 Official Shared Skill",
+    });
+    await user.click(
+      within(picker).getByRole("checkbox", { name: "OpenCode" }),
+    );
+    await user.click(within(picker).getByRole("button", { name: "安装" }));
+
+    await waitFor(() =>
+      expect(ports.skills.installSkillHub).toHaveBeenCalledWith(
+        "shared-name",
+        "claude",
+      ),
+    );
+    expect(toggleApp).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText(/首目标已存在同名目录或未返回新安装的 Skill/),
+    ).toBeVisible();
+  });
+
+  it("reports skipped ZIP installs honestly instead of claiming success (P2-5)", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.skills.pickZip = vi.fn(async () => "C:/skills/already-installed.zip");
+    ports.skills.installFromZip = vi.fn(async () => []);
+
+    renderFeature(<SkillsPage />, ports);
+    await screen.findByText("还没有安装 Skill");
+    await user.click(screen.getByRole("button", { name: "从 ZIP 安装" }));
+    const picker = await screen.findByRole("dialog", { name: "从 ZIP 安装" });
+    await user.click(within(picker).getByRole("button", { name: "安装" }));
+
+    expect(
+      await screen.findByText("ZIP 中的 Skill已存在，已跳过重复安装"),
+    ).toBeVisible();
+    expect(screen.queryByText("ZIP 安装完成")).not.toBeInTheDocument();
+  });
+
+  it("reports MCP install notice based on readback and readiness without claiming unconfigured Grok Build wrote files (P2-6)", async () => {
+    const user = userEvent.setup();
+    const store: Record<string, McpServer> = {};
+    const ports = createBrowserFeaturePorts();
+    ports.mcp.getAll = vi.fn(async () => ({ ...store }));
+    ports.mcp.upsert = vi.fn(async (server: McpServer) => {
+      store[server.id] = server;
+    });
+    ports.agentInstallReadiness.get = vi.fn(
+      async (agentId) =>
+        ({
+          contractVersion: 5,
+          agentId,
+          reviewedAt: "2026-04-01",
+          installState:
+            agentId === "claude-code" ? "installed" : "not_installed",
+          configurationEligibility:
+            agentId === "claude-code"
+              ? { state: "eligible", evidence: "cli_detected" }
+              : { state: "not_detected", evidence: "none" },
+          inventoryState:
+            agentId === "claude-code" ? "single" : "not_observed",
+          requiresTargetSelection: false,
+          updateState: "up_to_date",
+          releaseId: null,
+          localVersion: null,
+          remoteVersion: null,
+          authOwnership: "agent_owned",
+          authState: "unknown",
+          sourceKind: "cli_tooling",
+          allowedActions: [],
+          reasonCodes: [],
+        }) satisfies AgentInstallReadiness,
+    );
+
+    renderFeature(<McpPage />, ports);
+    await screen.findByText("还没有 MCP 服务");
+    await user.click(screen.getByRole("tab", { name: "发现" }));
+    const card = screen
+      .getByRole("heading", { name: "Time" })
+      .closest("article");
+    await user.click(
+      within(card as HTMLElement).getByRole("button", { name: "安装" }),
+    );
+    const picker = await screen.findByRole("dialog", { name: "安装 Time" });
+    await user.click(
+      within(picker).getByRole("checkbox", { name: "Grok Build" }),
+    );
+    await user.click(within(picker).getByRole("button", { name: "安装" }));
+
+    expect(
+      await screen.findByText("MCP 已保存到 Claude Code"),
+    ).toBeVisible();
+    expect(
+      await screen.findByText(/Grok Build 未检测到本地安装或配置目录/),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/MCP 已安装到 .*Grok Build/),
+    ).not.toBeInTheDocument();
   });
 });

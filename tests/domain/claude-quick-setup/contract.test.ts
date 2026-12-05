@@ -60,7 +60,12 @@ describe("Claude private consent DTO", () => {
       ],
     };
     expect(parseClaudeQuickSetupOutcome(outcome)).toEqual(outcome);
+    const receipt = { ...outcome, snapshotId: previewId };
+    expect(parseClaudeQuickSetupOutcome(receipt)).toEqual(receipt);
     for (const invalid of [
+      { ...receipt, snapshotId: null },
+      { ...receipt, snapshotId: "../snapshot" },
+      { ...receipt, preimage: "hidden" },
       { ...outcome, overall: "applied" },
       { ...outcome, overall: "stale" },
       { ...outcome, providerState: "unchanged" },

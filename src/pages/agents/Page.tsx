@@ -192,6 +192,9 @@ export function AgentsPage() {
           key={directoryEntry.agentId}
           entry={directoryEntry}
           catalogEntry={catalogEntry}
+          installReadiness={
+            scanController.state.results[directoryEntry.agentId]
+          }
           section={section}
           keepingCurrent={searchParams.get("intent") === "keep"}
           onBack={returnToDirectory}

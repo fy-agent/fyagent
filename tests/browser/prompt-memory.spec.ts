@@ -89,11 +89,11 @@ async function expectPromptNativeOnly(page: Page): Promise<void> {
     }),
   ).toBeVisible();
   await expect(promptPage.locator(".fy-control-empty")).toBeVisible();
-  await expect(page.getByRole("button", { name: "新建提示词" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "从文件导入" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "新建提示词" })).toHaveCount(0);
   await expect(
     page.getByRole("searchbox", { name: "搜索提示词" }),
-  ).toBeDisabled();
+  ).toHaveCount(0);
   await expect(page.locator('section[aria-label="提示词列表"]')).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "提示词内容" })).toHaveCount(
     0,
@@ -208,9 +208,7 @@ test("switches all eight routes and keeps Prompt and Memory controls reachable",
   await expectPromptNativeOnly(page);
   for (const control of [
     page.getByTestId("prompt-app-claude"),
-    page.getByRole("searchbox", { name: "搜索提示词" }),
     page.getByRole("button", { name: "从文件导入" }),
-    page.getByRole("button", { name: "新建提示词" }),
     page.getByText("请使用 FyAgent 桌面应用", { exact: true }),
   ]) {
     await expectReachable(control);

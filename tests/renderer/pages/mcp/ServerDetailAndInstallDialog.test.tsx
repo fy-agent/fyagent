@@ -259,6 +259,7 @@ describe("InstallDialog pre-install fact preview", () => {
     );
 
     await user.type(screen.getByLabelText(/API Token/), "my-raw-secret-999");
+    await user.click(screen.getByRole("button", { name: "下一步" }));
 
     const preview = await screen.findByTestId("mcp-install-facts-preview");
     expect(preview).toHaveTextContent("Claude Code");

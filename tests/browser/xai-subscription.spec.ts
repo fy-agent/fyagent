@@ -24,13 +24,6 @@ test("OpenCode applies an existing ChatGPT subscription through its own revision
     .check();
   await section.getByLabel("订阅模型 ID").fill("chatgpt-fixture-model");
   await section.getByRole("button", { name: "应用到 OpenCode" }).click();
-  const dialog = page.getByRole("dialog", {
-    name: "确认应用 OpenCode 订阅配置",
-  });
-  await expect(
-    dialog.getByText("~/.config/opencode/opencode.json", { exact: true }),
-  ).toBeVisible();
-  await dialog.getByRole("button", { name: "确认应用" }).click();
   await expect(section.getByText("已将账号订阅应用到 OpenCode")).toBeVisible();
   const calls = await featureFixtureCalls(page);
   expect(
@@ -109,11 +102,6 @@ test("saved Grok subscription can be selected for Claude and continued through t
     .getByRole("button", { name: "grok-subscription-fixture-2" })
     .click();
   await section.getByRole("button", { name: "应用到 Claude Code" }).click();
-  let dialog = page.getByRole("dialog", {
-    name: "确认应用 Claude Code 订阅配置",
-  });
-  await expect(dialog.getByText(/grok-subscription-fixture-2/)).toBeVisible();
-  await dialog.getByRole("button", { name: "确认应用" }).click();
   await expect(
     section.getByText("已将账号订阅应用到 Claude Code"),
   ).toBeVisible();
@@ -135,8 +123,6 @@ test("saved Grok subscription can be selected for Claude and continued through t
     .getByRole("button", { name: "grok-subscription-fixture-1" })
     .click();
   await section.getByRole("button", { name: "保存 Codex 订阅配置" }).click();
-  dialog = page.getByRole("dialog", { name: "确认保存 Codex 订阅配置" });
-  await dialog.getByRole("button", { name: "确认保存" }).click();
   await expect(section.getByText(/当前请求来源尚未切换/)).toBeVisible();
   await section.getByRole("button", { name: "继续预览 Codex 配置" }).click();
   await expect(page).toHaveURL(/#\/auth\?consumer=codex&view=connections$/);
@@ -190,10 +176,6 @@ test("subscription rejection remains local to its target", async ({ page }) => {
     .getByRole("button", { name: "grok-subscription-fixture-1" })
     .click();
   await section.getByRole("button", { name: "应用到 Claude Code" }).click();
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "确认应用" })
-    .click();
   await expect(section.getByText("未能应用订阅配置")).toBeVisible();
   await expect(section.getByText(/所选账号暂时不能用于本机转发/)).toBeVisible();
   await section.getByRole("button", { name: "管理订阅账号" }).click();
@@ -225,13 +207,6 @@ test("ChatGPT account can be bound to Grok Build through the existing model targ
     .check();
   await section.getByLabel("订阅模型 ID").fill("chatgpt-fixture-model");
   await section.getByRole("button", { name: "应用到 Grok Build" }).click();
-  const dialog = page.getByRole("dialog", {
-    name: "确认应用 Grok Build 订阅配置",
-  });
-  await expect(
-    dialog.getByText("~/.config/grokbuild/config", { exact: true }),
-  ).toBeVisible();
-  await dialog.getByRole("button", { name: "确认应用" }).click();
   await expect(
     section.getByText("已将账号订阅应用到 Grok Build"),
   ).toBeVisible();
@@ -303,13 +278,6 @@ for (const source of [
         await section.getByLabel("订阅模型 ID").fill(source.modelId);
       }
       await section.getByRole("button", { name: action, exact: true }).click();
-      await page
-        .getByRole("dialog")
-        .getByRole("button", {
-          name: draft ? "确认保存" : "确认应用",
-          exact: true,
-        })
-        .click();
       await expect(
         section.getByText(
           draft ? /当前请求来源尚未切换/ : `已将账号订阅应用到 ${target.name}`,

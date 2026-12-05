@@ -41,15 +41,41 @@ pub async fn get_usage_summary(
     .await
 }
 
+#[tauri::command]
+pub async fn get_usage_dashboard(
+    state: State<'_, AppState>,
+    days: u32,
+    app_type: Option<String>,
+    model: Option<String>,
+) -> Result<UsageDashboard, AppError> {
+    run_db_query(&state, move |db| {
+        db.usage_dashboard(days, app_type.as_deref(), model.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_usage_day_breakdown(
+    state: State<'_, AppState>,
+    date: String,
+    app_type: Option<String>,
+    model: Option<String>,
+) -> Result<DayBreakdown, AppError> {
+    run_db_query(&state, move |db| {
+        db.usage_day_breakdown(&date, app_type.as_deref(), model.as_deref())
+    })
+    .await
+}
+
 /// 获取单个会话的使用量汇总（会话阅读页头部）
 #[tauri::command]
 pub async fn get_session_usage_summary(
     state: State<'_, AppState>,
     app_type: String,
     session_id: String,
-) -> Result<UsageSummary, AppError> {
+) -> Result<SessionUsageDetail, AppError> {
     run_db_query(&state, move |db| {
-        db.get_session_usage_summary(&app_type, &session_id)
+        db.session_usage_detail(&app_type, &session_id)
     })
     .await
 }

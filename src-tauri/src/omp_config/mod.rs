@@ -7,6 +7,7 @@
 
 use crate::config::{atomic_write_private, get_home_dir};
 use crate::error::AppError;
+use crate::services::change_snapshot::{transaction_lock, SnapshotDraft};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValueSerde;
@@ -156,6 +157,7 @@ pub struct OmpApplyConfirmation {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OmpSaveResult {
+    pub snapshot_id: Option<String>,
     pub models_path: String,
     pub config_path: String,
     pub models_revision: String,
@@ -632,10 +634,37 @@ pub fn preview_omp_save(plan: &OmpSavePlan) -> Result<OmpSavePreview, AppError> 
 }
 
 pub fn apply_omp_save(request: &OmpApplyConfirmation) -> Result<OmpSaveResult, AppError> {
+    let _transaction = transaction_lock()?;
     let _guard = lock_omp_file()?;
     let prepared = take_pending_plan(request)?;
+    let mut expected = Vec::new();
+    if prepared.models_changed {
+        expected.push((
+            prepared.paths.models_path.clone(),
+            Some(content_hash(&prepared.patched_models)),
+        ));
+    }
+    if prepared.config_changed {
+        let bytes = prepared
+            .patched_config
+            .as_ref()
+            .expect("changed config has patched bytes");
+        expected.push((
+            prepared.paths.config_path.clone(),
+            Some(content_hash(bytes)),
+        ));
+    }
+    let mut draft = SnapshotDraft::capture(
+        "model_save",
+        "保存 omp 模型配置",
+        vec!["omp".into()],
+        expected.iter().map(|(path, _)| path.clone()).collect(),
+    )?;
     verify_prepared_preimage(&prepared)?;
-    apply_prepared_save(prepared)
+    draft.stage_recovery(&serde_json::Value::Null)?;
+    apply_prepared_save(&prepared, &mut draft)?;
+    let snapshot = draft.commit_expected(serde_json::Value::Null, &expected)?;
+    result_success(prepared, snapshot.map(|entry| entry.snapshot_id))
 }
 
 fn prepare_omp_save(plan: &OmpSavePlan) -> Result<PreparedOmpSave, AppError> {
@@ -746,7 +775,10 @@ fn prepare_omp_save(plan: &OmpSavePlan) -> Result<PreparedOmpSave, AppError> {
     })
 }
 
-fn apply_prepared_save(prepared: PreparedOmpSave) -> Result<OmpSaveResult, AppError> {
+fn apply_prepared_save(
+    prepared: &PreparedOmpSave,
+    draft: &mut SnapshotDraft,
+) -> Result<(), AppError> {
     if prepared.models_changed {
         ensure_omp_parent_dir(&prepared.paths.models_path)?;
     }
@@ -762,11 +794,36 @@ fn apply_prepared_save(prepared: PreparedOmpSave) -> Result<OmpSaveResult, AppEr
     }
 
     if prepared.models_changed {
-        write_private_maybe_fault(
+        if let Err(write_error) = write_private_maybe_fault(
             &prepared.paths.models_path,
             &prepared.patched_models,
             OmpWriteTarget::Models,
-        )?;
+        ) {
+            if ensure_content_hash(
+                &prepared.models_before.path,
+                &prepared.models_before.content_hash,
+            )
+            .is_err()
+            {
+                draft.preserve_staged();
+            }
+            return Err(write_error);
+        }
+        let expected_models_hash = content_hash(&prepared.patched_models);
+        if let Err(error) =
+            draft.checkpoint_file(&prepared.paths.models_path, Some(&expected_models_hash))
+        {
+            if draft
+                .rollback_expected_in_place(&[(
+                    prepared.paths.models_path.clone(),
+                    Some(expected_models_hash),
+                )])
+                .is_err()
+            {
+                draft.preserve_staged();
+            }
+            return Err(error);
+        }
     }
 
     if prepared.config_changed {
@@ -790,6 +847,14 @@ fn apply_prepared_save(prepared: PreparedOmpSave) -> Result<OmpSaveResult, AppEr
             } else {
                 true
             };
+            let config_unchanged = ensure_content_hash(
+                &prepared.config_before.path,
+                &prepared.config_before.content_hash,
+            )
+            .is_ok();
+            if !restored || !config_unchanged {
+                draft.preserve_staged();
+            }
             if restored {
                 return Err(AppError::Config(format!(
                     "omp config.yml write failed; models.yml was restored. Please reread and preview again: {write_error}"
@@ -801,10 +866,13 @@ fn apply_prepared_save(prepared: PreparedOmpSave) -> Result<OmpSaveResult, AppEr
         }
     }
 
-    result_success(prepared)
+    Ok(())
 }
 
-fn result_success(prepared: PreparedOmpSave) -> Result<OmpSaveResult, AppError> {
+fn result_success(
+    prepared: PreparedOmpSave,
+    snapshot_id: Option<String>,
+) -> Result<OmpSaveResult, AppError> {
     let models = read_models_snapshot(
         &prepared.paths.models_path,
         &prepared.paths.legacy_json_path,
@@ -820,6 +888,7 @@ fn result_success(prepared: PreparedOmpSave) -> Result<OmpSaveResult, AppError> 
         None
     };
     Ok(OmpSaveResult {
+        snapshot_id,
         models_path: display_path(&prepared.paths.models_path),
         config_path: display_path(&prepared.paths.config_path),
         models_revision: models.revision,
@@ -1522,7 +1591,7 @@ fn ensure_omp_parent_dir(path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn lock_omp_file() -> Result<MutexGuard<'static, ()>, AppError> {
+pub(crate) fn lock_omp_file() -> Result<MutexGuard<'static, ()>, AppError> {
     OMP_FILE_LOCK
         .lock()
         .map_err(|e| AppError::Config(format!("omp file lock is poisoned: {e}")))
@@ -1561,11 +1630,10 @@ pub mod test_support {
             pi_config_dir: Option<&str>,
             pi_coding_agent_dir: Option<&str>,
         ) -> Self {
-            #[cfg(target_os = "windows")]
-            crate::initialize_windows_user_context().expect("Windows test user context");
+            let home = dir.path().canonicalize().expect("physical test home");
             let input = OmpResolverInput {
-                home: dir.path().to_path_buf(),
-                cwd: dir.path().join("working-directory"),
+                cwd: home.join("working-directory"),
+                home,
                 cli_profile: cli_profile.map(ToOwned::to_owned),
                 omp_profile: omp_profile.map(ToOwned::to_owned),
                 pi_profile: pi_profile.map(ToOwned::to_owned),

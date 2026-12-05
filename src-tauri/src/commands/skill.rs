@@ -6,10 +6,12 @@
 
 use crate::app_config::{InstalledSkill, SkillTargetId, UnmanagedSkill};
 use crate::error::format_skill_error;
+use crate::services::batch_toggle::{self, BatchToggleOperation};
 use crate::services::skill::{
-    DiscoverAvailablePageRequest, DiscoverableSkill, DiscoverableSkillsPage, ImportSkillSelection,
-    MigrationResult, Skill, SkillBackupEntry, SkillDiscoveryStatus, SkillHubSearchResult,
-    SkillRepo, SkillService, SkillStorageLocation, SkillUninstallResult, SkillUpdateInfo,
+    self, CuratedSkillScene, DiscoverAvailablePageRequest, DiscoverableSkill,
+    DiscoverableSkillsPage, ImportSkillSelection, MigrationResult, PreviewSkillRequest, Skill,
+    SkillBackupEntry, SkillDiscoveryStatus, SkillHubSearchResult, SkillPreview, SkillRepo,
+    SkillService, SkillStorageLocation, SkillUninstallResult, SkillUpdateInfo,
     SkillsShSearchResult,
 };
 use crate::store::AppState;
@@ -134,6 +136,28 @@ pub fn toggle_skill_app(
     Ok(true)
 }
 
+#[tauri::command]
+pub async fn batch_toggle_skill_app(
+    app_state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+    target: Option<String>,
+    enabled: Option<bool>,
+    operations: Option<Vec<BatchToggleOperation>>,
+) -> Result<serde_json::Value, String> {
+    let operations = batch_toggle::normalize(operations, ids, target, enabled, None, |target| {
+        SkillTargetId::from_str(target).map(SkillTargetId::as_str)
+    })
+    .map_err(|e| e.to_string())?;
+    let db = Arc::clone(&app_state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::skill::bulk_assignment::apply_operations(&db, &operations)
+            .map(|snapshot_id| serde_json::json!({"snapshotId":snapshot_id}))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "无法完成 Skill 批量分配".to_owned())?
+}
+
 /// 扫描未管理的 Skills
 #[tauri::command]
 pub fn scan_unmanaged_skills(
@@ -159,6 +183,18 @@ pub fn import_skills_from_apps(
 }
 
 // ========== 发现功能命令 ==========
+
+#[tauri::command]
+pub fn get_curated_skill_scenes() -> Vec<CuratedSkillScene> {
+    skill::get_curated_skill_scenes()
+}
+
+#[tauri::command]
+pub async fn preview_discoverable_skill(
+    request: PreviewSkillRequest,
+) -> Result<SkillPreview, String> {
+    skill::preview_discoverable_skill(request).await
+}
 
 /// 发现可安装的 Skills（从仓库获取）
 #[tauri::command]

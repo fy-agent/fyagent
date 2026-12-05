@@ -7,7 +7,17 @@ use fyagent_user_helper::GrokNpmInstallPlan;
 use crate::{agent_install::AgentReasonCode, services::external_agents::AgentCatalogId};
 
 #[cfg(any(target_os = "windows", test))]
-fn map_cli_helper_platform_error(code: Option<&str>) -> AgentReasonCode {
+fn map_cli_helper_platform_error(
+    error_code: crate::codex_desktop::error::InstallerErrorCode,
+    code: Option<&str>,
+) -> AgentReasonCode {
+    if super::windows_helper_left_state_unconfirmed(
+        fyagent_user_helper::GrokToolAction::Preflight,
+        error_code,
+        code,
+    ) {
+        return AgentReasonCode::HelperObservationUnconfirmed;
+    }
     match code {
         Some("tool_permission_denied") => AgentReasonCode::PermissionDenied,
         Some("grok_tool_host_missing") => AgentReasonCode::ToolHostMissing,
@@ -162,7 +172,10 @@ pub(super) async fn check(
     .await
     .map_err(|_| AgentReasonCode::InteractiveUserUnavailable)?
     .map_err(|error| {
-        map_cli_helper_platform_error(error.to_dto().details.platform_error_code.as_deref())
+        map_cli_helper_platform_error(
+            error.code(),
+            error.to_dto().details.platform_error_code.as_deref(),
+        )
     })?;
     if (action == crate::agent_install::AgentActionId::Install && observed.detected)
         || (action == crate::agent_install::AgentActionId::Update && !observed.detected)
@@ -219,20 +232,34 @@ mod tests {
 
     #[test]
     fn helper_platform_errors_keep_space_and_conflict_actionable() {
+        use crate::codex_desktop::error::InstallerErrorCode::WindowsDeploymentFailed;
+        for code in [
+            "helper_pipe_interrupted",
+            "helper_handshake_interrupted",
+            "helper_quarantined",
+        ] {
+            assert_eq!(
+                map_cli_helper_platform_error(WindowsDeploymentFailed, Some(code)),
+                AgentReasonCode::HelperObservationUnconfirmed
+            );
+        }
         assert_eq!(
-            map_cli_helper_platform_error(Some("insufficient_disk_space")),
+            map_cli_helper_platform_error(WindowsDeploymentFailed, Some("insufficient_disk_space")),
             AgentReasonCode::InsufficientDiskSpace
         );
         assert_eq!(
-            map_cli_helper_platform_error(Some("tool_candidate_conflict")),
+            map_cli_helper_platform_error(WindowsDeploymentFailed, Some("tool_candidate_conflict")),
             AgentReasonCode::CandidateConflict
         );
         assert_eq!(
-            map_cli_helper_platform_error(Some("tool_target_changed")),
+            map_cli_helper_platform_error(WindowsDeploymentFailed, Some("tool_target_changed")),
             AgentReasonCode::TargetChanged
         );
         assert_eq!(
-            map_cli_helper_platform_error(Some("grok_tool_execution_failed")),
+            map_cli_helper_platform_error(
+                WindowsDeploymentFailed,
+                Some("grok_tool_execution_failed")
+            ),
             AgentReasonCode::InteractiveUserUnavailable
         );
     }

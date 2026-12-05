@@ -235,7 +235,7 @@ impl SkillService {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        Self::sync_to_app_dir(directory, target)
+        Self::sync_skill_projection(directory, target, before.is_some())
     }
 }
 
@@ -258,7 +258,7 @@ fn covered_by_discovery_hash(tree: &VendorTreeSnapshot) -> bool {
 // POSIX rename can silently replace an empty directory created by an
 // external tool between our check and publication (or rollback).
 #[cfg(target_os = "macos")]
-fn rename_new_directory(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn rename_new_directory(from: &Path, to: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
@@ -270,7 +270,7 @@ fn rename_new_directory(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn rename_new_directory(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn rename_new_directory(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |path: &Path| -> io::Result<Vec<u16>> {

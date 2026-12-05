@@ -63,6 +63,7 @@ struct ChatToResponsesState {
     tools: BTreeMap<usize, ToolCallState>,
     next_tool_index_to_add: usize,
     output_items: Vec<(u32, Value)>,
+    merged_chat_usage: Option<serde_json::Map<String, Value>>,
     latest_usage: Option<Value>,
     finish_reason: Option<String>,
     tool_context: CodexToolContext,
@@ -85,6 +86,7 @@ impl Default for ChatToResponsesState {
             tools: BTreeMap::new(),
             next_tool_index_to_add: 0,
             output_items: Vec::new(),
+            merged_chat_usage: None,
             latest_usage: None,
             finish_reason: None,
             tool_context: CodexToolContext::default(),
@@ -118,8 +120,16 @@ impl ChatToResponsesState {
 
         events.extend(self.ensure_response_started());
 
-        if let Some(usage) = chunk.get("usage").filter(|v| !v.is_null()) {
-            self.latest_usage = Some(chat_usage_to_responses_usage(Some(usage)));
+        if let Some(usage) = chunk.get("usage").filter(|v| v.is_object()) {
+            let merged = self
+                .merged_chat_usage
+                .get_or_insert_with(serde_json::Map::new);
+            merge_chat_usage_value(merged, usage);
+            if !merged.is_empty() {
+                self.latest_usage = Some(chat_usage_to_responses_usage(Some(&Value::Object(
+                    merged.clone(),
+                ))));
+            }
         }
 
         let Some(choice) = chunk
@@ -722,6 +732,73 @@ fn chat_delta_reasoning_text(delta: &Value) -> Option<String> {
     extract_reasoning_field_text(delta)
 }
 
+fn merge_chat_usage_value(target: &mut serde_json::Map<String, Value>, incoming: &Value) {
+    let Some(incoming_obj) = incoming.as_object() else {
+        return;
+    };
+    let incoming_has_input = incoming_obj
+        .get("prompt_tokens")
+        .or_else(|| incoming_obj.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .is_some();
+    let incoming_has_output = incoming_obj
+        .get("completion_tokens")
+        .or_else(|| incoming_obj.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .is_some();
+    let incoming_has_total = incoming_obj
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .is_some();
+    if (incoming_has_input || incoming_has_output) && !incoming_has_total {
+        target.remove("total_tokens");
+    }
+    if incoming_obj
+        .get("prompt_tokens")
+        .is_some_and(|v| !v.is_null())
+    {
+        target.remove("input_tokens");
+    } else if incoming_obj
+        .get("input_tokens")
+        .is_some_and(|v| !v.is_null())
+    {
+        target.remove("prompt_tokens");
+    }
+    if incoming_obj
+        .get("completion_tokens")
+        .is_some_and(|v| !v.is_null())
+    {
+        target.remove("output_tokens");
+    } else if incoming_obj
+        .get("output_tokens")
+        .is_some_and(|v| !v.is_null())
+    {
+        target.remove("completion_tokens");
+    }
+    for (key, value) in incoming_obj {
+        if value.is_null() {
+            continue;
+        }
+        if let Some(incoming_nested) = value.as_object() {
+            let entry = target
+                .entry(key.clone())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !entry.is_object() {
+                *entry = Value::Object(serde_json::Map::new());
+            }
+            if let Some(target_nested) = entry.as_object_mut() {
+                for (nested_k, nested_v) in incoming_nested {
+                    if !nested_v.is_null() {
+                        target_nested.insert(nested_k.clone(), nested_v.clone());
+                    }
+                }
+            }
+        } else {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 /// Create a stream that converts Chat Completions SSE chunks into Responses SSE events.
 #[allow(dead_code)]
 pub fn create_responses_sse_stream_from_chat<E: std::error::Error + Send + 'static>(
@@ -735,6 +812,16 @@ pub fn create_responses_sse_stream_from_chat<E: std::error::Error + Send + 'stat
 pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error + Send + 'static>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     tool_context: CodexToolContext,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    create_responses_sse_stream_with_usage_observer(stream, tool_context, |_| {})
+}
+
+pub(crate) fn create_responses_sse_stream_with_usage_observer<
+    E: std::error::Error + Send + 'static,
+>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    tool_context: CodexToolContext,
+    mut observe_usage: impl FnMut(&Value) + Send + 'static,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = SseBuffer::default();
@@ -793,6 +880,9 @@ pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error +
                             break;
                         }
 
+                        if chunk.get("usage").is_some_and(Value::is_object) {
+                            observe_usage(&chunk);
+                        }
                         for event in state.handle_chat_chunk(&chunk) {
                             yield Ok(event);
                         }
@@ -1578,5 +1668,29 @@ mod tests {
         assert!(empty.contains("event: response.failed"));
         assert!(empty.contains("compaction_summary_empty"));
         assert!(!empty.contains("event: response.completed"));
+    }
+
+    #[tokio::test]
+    async fn merges_partial_and_empty_usage_chunks_without_dropping_prior_counts() {
+        let output = collect_with_context(
+            vec![
+                "data: {\"id\":\"chatcmpl_u\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"total_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n",
+                "data: {\"id\":\"chatcmpl_u\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":25}}\n\n",
+                "data: {\"id\":\"chatcmpl_u\",\"choices\":[],\"usage\":{}}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            CodexToolContext::default(),
+        )
+        .await;
+        let events = parse_sse_events(&output);
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .expect("response.completed");
+        let usage = &completed["response"]["usage"];
+        assert_eq!(usage["input_tokens"], 100);
+        assert_eq!(usage["output_tokens"], 25);
+        assert_eq!(usage["total_tokens"], 125);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 40);
     }
 }

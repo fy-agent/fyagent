@@ -1,4 +1,5 @@
 import * as z from "zod/mini";
+import { isChangeSnapshotId } from "./change-snapshots";
 import { fileWriteTargetSchema, parseFileDisplayPath } from "./file-writes";
 
 const target = z.enum(["claude_settings", "claude_mcp"]);
@@ -27,6 +28,7 @@ const previewSchema = z.strictObject({
   preservedPaths: z.array(displayPath).check(z.maxLength(2)),
 });
 const outcomeSchema = z.strictObject({
+  snapshotId: z.optional(z.string().check(z.refine(isChangeSnapshotId))),
   contractVersion: z.literal(1),
   overall: z.enum(["applied", "partial", "stale", "rolledBack", "unknown"]),
   providerState: z.enum(["applied", "rolledBack", "unchanged", "unknown"]),

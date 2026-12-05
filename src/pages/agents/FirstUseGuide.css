@@ -145,6 +145,55 @@
   border-color: transparent;
 }
 
+.fy-first-use-quick-goals {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fy-first-use-section-label {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.fy-first-use-quick-goal-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 10px;
+}
+
+.fy-first-use-quick-goal {
+  display: grid;
+  align-content: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 16px;
+  text-align: start;
+  color: var(--fy-text);
+  background: var(--fy-surface-inset);
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-panel);
+  cursor: pointer;
+}
+
+.fy-first-use-quick-goal:hover:not(:disabled) {
+  background: var(--fy-surface-hover);
+  border-color: var(--fy-border-strong);
+}
+
+.fy-first-use-quick-goal strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.fy-first-use-quick-goal span {
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .fy-first-use-existing-config-content {
   display: grid;
   gap: 10px;

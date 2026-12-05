@@ -79,7 +79,7 @@ describe("API protocol native boundary", () => {
         },
         "claude",
       ),
-    ).toThrow("Claude 保存需要先预览");
+    ).toThrow("请通过 Claude Code 模型设置保存配置");
     expect(invoke).not.toHaveBeenCalled();
   });
 

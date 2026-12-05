@@ -78,6 +78,8 @@ pub use mcp::{
 };
 pub use prompt::Prompt;
 pub use provider::{Provider, ProviderMeta};
+#[cfg(all(target_os = "windows", feature = "test-hooks", debug_assertions))]
+pub use services::change_snapshot::register_snapshot_test_home;
 pub use services::provider::{EditorSave, EditorView};
 pub use services::{
     profile::{ProfilePayload, ProfileScope, ProfileService},
@@ -2125,6 +2127,10 @@ pub fn run() {
             commands::cancel_change_job,
             commands::get_change_job,
             commands::list_recoverable_change_jobs,
+            commands::list_change_snapshots,
+            commands::undo_change_snapshot,
+            commands::batch_toggle_skill_app,
+            commands::batch_toggle_mcp_app,
             commands::get_external_agent_status,
             commands::launch_external_agent,
             commands::get_qoderwork_hooks,
@@ -2344,6 +2350,8 @@ pub fn run() {
             commands::import_skills_from_apps,
             commands::discover_available_skills,
             commands::discover_available_skills_page,
+            commands::get_curated_skill_scenes,
+            commands::preview_discoverable_skill,
             commands::check_skill_updates,
             commands::update_skill,
             commands::migrate_skill_storage,
@@ -2405,6 +2413,10 @@ pub fn run() {
             commands::get_auto_failover_enabled,
             commands::set_auto_failover_enabled,
             // Usage statistics
+            commands::get_usage_dashboard,
+            commands::get_usage_day_breakdown,
+            commands::list_usage_quota_channels,
+            commands::get_usage_quota_channel,
             commands::get_usage_summary,
             commands::get_session_usage_summary,
             commands::get_usage_summary_by_app,

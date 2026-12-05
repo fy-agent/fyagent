@@ -84,6 +84,8 @@ pub struct ClaudeFileOutcome {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeQuickSetupOutcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_id: Option<String>,
     contract_version: u8,
     pub(crate) overall: ClaudeOverall,
     provider_state: ClaudeProviderState,
@@ -110,6 +112,7 @@ impl ClaudeQuickSetupOutcome {
         state: ClaudeFileState,
     ) -> Self {
         Self {
+            snapshot_id: None,
             contract_version: 1,
             overall,
             provider_state,
@@ -420,6 +423,9 @@ impl ProviderService {
         let Some(draft) = draft else {
             return ClaudeQuickSetupOutcome::stale();
         };
+        let Ok(_transaction) = crate::services::change_snapshot::transaction_lock() else {
+            return ClaudeQuickSetupOutcome::unknown();
+        };
         let _guard = futures::executor::block_on(state.proxy_service.lock_switch_for_app("claude"));
         if draft.created.elapsed() >= TTL {
             return ClaudeQuickSetupOutcome::stale();
@@ -429,6 +435,18 @@ impl ProviderService {
             Ok(current) if projected.matches(&current) => {}
             _ => return ClaudeQuickSetupOutcome::stale(),
         }
+        let _scope = crate::config::file_mutation_scope();
+        let Ok(mut snapshot) = super::snapshot::Capture::start(
+            state,
+            "claude",
+            "model_save",
+            projected.provider.uses_subscription_proxy(),
+            Some(&projected.provider.name),
+            &[&projected.provider.id],
+            false,
+        ) else {
+            return ClaudeQuickSetupOutcome::unknown();
+        };
         let result = Self::apply_provider_activation_with_claude_projection_locked(
             state,
             AppType::Claude,
@@ -471,7 +489,19 @@ impl ProviderService {
             }
             Err(_) => (ClaudeOverall::Unknown, ClaudeProviderState::Unknown),
         };
+        let snapshot_id = if matches!(overall, ClaudeOverall::Applied | ClaudeOverall::Partial) {
+            match snapshot.finish(state) {
+                Ok(id) => id,
+                Err(_) => return ClaudeQuickSetupOutcome::unknown(),
+            }
+        } else {
+            if overall == ClaudeOverall::Unknown {
+                snapshot.preserve_staged();
+            }
+            None
+        };
         ClaudeQuickSetupOutcome {
+            snapshot_id,
             contract_version: 1,
             overall,
             provider_state,

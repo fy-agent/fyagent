@@ -125,9 +125,7 @@ export function ConversationStream({
           }}
         >
           <InfoIcon size={16} />
-          <span>
-            当前为原文浏览模式（此客户端版本暂不支持直接导出迁移包）。
-          </span>
+          <span>当前展示本机原始对话记录。</span>
         </div>
 
         {rawMessages.map((msg, idx) => {
@@ -210,7 +208,7 @@ export function ConversationStream({
               <header className="fy-message-header">
                 <div className="fy-message-role-tag role-indeterminate">
                   <WarningIcon size={14} weight="bold" />
-                  <span>最终答复待判定（无法确认是否为最终答复）</span>
+                  <span>本轮未生成完整回复</span>
                 </div>
               </header>
               <div className="fy-indeterminate-notice">
@@ -227,7 +225,7 @@ export function ConversationStream({
             <article className="fy-message-card fy-message-incomplete">
               <header className="fy-message-header">
                 <div className="fy-message-role-tag role-incomplete">
-                  <span>轮次未完成 · 等待模型答复中被中断</span>
+                  <span>本轮未生成完整回复</span>
                 </div>
               </header>
               <div className="fy-incomplete-notice">

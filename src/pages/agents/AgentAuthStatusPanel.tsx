@@ -259,11 +259,7 @@ function AgentAuthStatusPanelInner({
 
   if (!enabled) return null;
   if (observationQuery.isPending) {
-    return mode === "compact" ? (
-      <span className="fy-agent-auth-compact" role="status">
-        认证：读取中
-      </span>
-    ) : (
+    return mode === "compact" ? null : (
       <section className="fy-agent-section" aria-label="认证状态">
         <h3>认证状态</h3>
         <div className="fy-agent-auth-panel-loading">
@@ -274,9 +270,7 @@ function AgentAuthStatusPanelInner({
     );
   }
   if (observationQuery.isError || !observationQuery.data) {
-    return mode === "compact" ? (
-      <span className="fy-agent-auth-compact">认证：不可读取</span>
-    ) : (
+    return mode === "compact" ? null : (
       <section className="fy-agent-section" aria-label="认证状态">
         <h3>认证状态</h3>
         <InlineNotice tone="warning">
@@ -290,15 +284,15 @@ function AgentAuthStatusPanelInner({
   const observation = session.snapshot?.observation ?? observationQuery.data;
   if (mode === "compact") {
     if (
-      observation.kind === "handoff_only" ||
-      observation.kind === "fyagent_managed" ||
-      observation.kind === "unavailable"
+      observation.authority !== "verified" ||
+      (observation.kind !== "account" &&
+        observation.kind !== "provider_connections")
     ) {
       return null;
     }
     return (
       <span className="fy-agent-auth-compact" data-auth-kind={observation.kind}>
-        认证：{observationSummary(observation)}
+        {observationSummary(observation)}
       </span>
     );
   }

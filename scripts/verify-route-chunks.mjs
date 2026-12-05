@@ -28,16 +28,21 @@ export const RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES = Object.freeze([
   "shared/platform/tauri/feature-ports/sessionMigration.ts",
   "shared/platform/tauri/feature-ports/managedAuth.ts",
   "shared/platform/tauri/feature-ports/changePlans.ts",
+  "shared/platform/tauri/feature-ports/changeSnapshots.ts",
   "shared/platform/tauri/feature-ports/qoderTrae.ts",
   "shared/platform/tauri/feature-ports/content.ts",
   "shared/platform/tauri/feature-ports/workspaceTransfer.ts",
+  "shared/platform/tauri/feature-ports/usageQuota.ts",
+  "shared/platform/browser/usageQuotaPreview.ts",
 ]);
 
 export const RENDERER_DEFERRED_SHELL_ENTRIES = Object.freeze([
   "widgets/app-shell/AboutDialog.tsx",
   "widgets/app-shell/CodexReloadBanner.tsx",
+  "shared/features/change-snapshots-ui/ChangeHistoryDialog.tsx",
   "shared/features/database-recovery-ui/DatabaseRecoveryDialog.tsx",
   "shared/features/workspace-transfer-ui/WorkspaceTransferDialog.tsx",
+  "shared/features/usage-quota-ui/UsageQuotaDialog.tsx",
 ]);
 
 const updateSection = "shared/features/app-updater-ui/UpdateSection.tsx";

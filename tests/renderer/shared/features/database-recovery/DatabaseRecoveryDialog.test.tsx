@@ -143,6 +143,9 @@ describe("finite database recovery dialog through the native adapter", () => {
     ).toBeVisible();
     expect(screen.getByText("before-restore.db")).toBeVisible();
     expect(
+      screen.queryByText(/列表可读不能确认数据库内容已恢复/u),
+    ).not.toBeInTheDocument();
+    expect(
       screen.queryByRole("button", { name: "确认恢复" }),
     ).not.toBeInTheDocument();
   });
@@ -200,7 +203,7 @@ describe("finite database recovery dialog through the native adapter", () => {
       ).not.toBeInTheDocument();
       expect(restore).toHaveBeenCalledTimes(1);
       expect(
-        screen.getByText(/本次恢复操作已结束/u),
+        screen.getByText(/列表可读不能确认数据库内容已恢复/u),
       ).toBeVisible();
     },
   );
@@ -235,7 +238,7 @@ describe("finite database recovery dialog through the native adapter", () => {
       await screen.findByRole("button", { name: "检查当前数据库" }),
     );
     expect(
-      await screen.findByText(/当前数据库读取正常/u),
+      await screen.findByText(/当前数据库可读取。此检查不能确认/u),
     ).toBeVisible();
     expect(screen.getByText(/无法确认数据库是否已替换/u)).toBeVisible();
     expect(
@@ -258,11 +261,11 @@ describe("finite database recovery dialog through the native adapter", () => {
     await user.click(
       await screen.findByRole("button", { name: "检查当前数据库" }),
     );
-    expect(await screen.findByText(/暂时无法读取当前数据库/u)).toBeVisible();
+    expect(await screen.findByText(/无法确认当前数据库可读取/u)).toBeVisible();
     expect(screen.queryByText(/CANARY/u)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "检查当前数据库" }));
     expect(
-      await screen.findByText(/当前数据库读取正常/u),
+      await screen.findByText(/当前数据库可读取。此检查不能确认/u),
     ).toBeVisible();
     expect(check).toHaveBeenCalledTimes(2);
     expect(restore).toHaveBeenCalledTimes(1);
@@ -409,15 +412,35 @@ describe("finite database recovery dialog through the native adapter", () => {
     });
   });
 
-  it("shows the four file types and current-device credential limitation", async () => {
+  it("shows concise pre-restore privacy and cross-device credential limitations without redundant file taxonomies", async () => {
     const { user, open, restore } = setup();
     await open();
-    await user.click(screen.getByText("文件用途与限制"));
-    for (const label of ["配置迁移包", "私有 .db 副本", "脱敏 SQL", "云快照"])
-      expect(screen.getByText(label)).toBeVisible();
+    await user.click(screen.getByText("恢复前说明与限制"));
+    expect(screen.getByText("私有 .db 备份")).toBeVisible();
+    expect(screen.getByText("换机迁移")).toBeVisible();
     expect(screen.getByText(/可能含登录凭据，请勿分享/u)).toBeVisible();
-    expect(screen.getByText(/不能直接在其他设备复用/u)).toBeVisible();
+    expect(screen.getByText(/迁移到其他设备后需重新登录/u)).toBeVisible();
+    expect(screen.getByText(/旧版明文密钥仍需妥善保管/u)).toBeVisible();
+    expect(screen.queryByText("脱敏 SQL")).not.toBeInTheDocument();
+    expect(screen.queryByText("云快照")).not.toBeInTheDocument();
     expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("reports precheckFailed as a safety precheck block rather than unreadable file", async () => {
+    const { user, open, select, restore } = setup();
+    restore.mockResolvedValueOnce({
+      ...notCommitted,
+      phase: "precheck",
+      resultCode: "precheckFailed",
+    });
+    await open();
+    await select();
+    await user.click(screen.getByRole("button", { name: "确认恢复" }));
+    expect(
+      await screen.findByText(/备份文件未通过安全预检，已阻止恢复/u),
+    ).toBeVisible();
+    expect(screen.queryByText(/无法读取/u)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试恢复" })).toBeEnabled();
   });
 
   it("cancels through Escape with zero recovery calls", async () => {

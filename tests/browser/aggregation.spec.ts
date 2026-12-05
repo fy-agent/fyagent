@@ -108,7 +108,7 @@ test("Claude adds an independent supplier with a batch of published models", asy
   await expect(editor).toBeHidden();
   await expect(page.getByText("模型已保存。", { exact: true })).toBeVisible();
   const saved = (await featureFixtureCalls(page)).find(
-    (call) => call.command === "add_provider",
+    (call) => call.command === "add_provider_with_result",
   );
   expect(saved?.payload).toMatchObject({
     app: "claude",

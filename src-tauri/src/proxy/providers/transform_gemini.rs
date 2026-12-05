@@ -1215,15 +1215,14 @@ pub(crate) fn build_anthropic_usage(usage: Option<&Value>) -> Value {
         .unwrap_or(0);
     let cached_tokens = usage
         .get("cachedContentTokenCount")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
+        .and_then(|value| value.as_u64());
     // Gemini 的 promptTokenCount 含缓存命中（cachedContentTokenCount）；而 Anthropic
     // 语义下 input_tokens 必须是不含 cache 的 fresh input、cache_read 单列。本路径转成
     // Anthropic 后以 app_type=claude 记账，calculator 对 claude 设 input_includes_cache_read
     // =false 不再从 input 扣 cache，因此这里必须先扣减，否则缓存 token 会被双重计费
     // （一次按完整 input 价、一次按 cache_read 价）。output 仍按 total-prompt 计算
     // （prompt 是总输入，扣减只作用于 input/cache 的拆分，不影响 output）。
-    let input_tokens = prompt_tokens.saturating_sub(cached_tokens);
+    let input_tokens = prompt_tokens.saturating_sub(cached_tokens.unwrap_or(0));
     let output_tokens = total_tokens.saturating_sub(prompt_tokens);
 
     let mut result = json!({
@@ -1231,7 +1230,7 @@ pub(crate) fn build_anthropic_usage(usage: Option<&Value>) -> Value {
         "output_tokens": output_tokens
     });
 
-    if cached_tokens > 0 {
+    if let Some(cached_tokens) = cached_tokens {
         result["cache_read_input_tokens"] = json!(cached_tokens);
     }
 

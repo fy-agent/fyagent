@@ -374,7 +374,7 @@ describe("Renderer feature ports", () => {
     invoke.mockClear();
     await expect(
       ports.providers.applyQuickSetupWithResult(request, "claude"),
-    ).rejects.toThrow("Claude 保存需要先预览");
+    ).rejects.toThrow("请通过 Claude Code 模型设置保存配置");
     expect(invoke).not.toHaveBeenCalled();
     const browser = createBrowserFeaturePorts();
     await expect(
@@ -383,6 +383,56 @@ describe("Renderer feature ports", () => {
     await expect(
       browser.providers.applyClaudeQuickSetupPreview({ previewId }),
     ).rejects.toThrow(NATIVE_ONLY_ERROR);
+  });
+
+  it("wires provider add, update, and switch to *_with_result commands with snapshotId", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const ports = createTauriFeaturePorts();
+    const provider = {
+      id: "provider-snap",
+      name: "Snapshot Provider",
+      settingsConfig: { env: { ANTHROPIC_MODEL: "claude-sonnet-4" } },
+    };
+    const addResult = {
+      snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+      value: true,
+      liveConfigChanged: false,
+      app: "claude" as const,
+    };
+    const updateResult = {
+      snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+      value: true,
+      liveConfigChanged: true,
+      app: "claude" as const,
+    };
+    const switchResult = {
+      snapshotId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+      value: { warnings: [] },
+      liveConfigChanged: true,
+      app: "claude" as const,
+    };
+    invoke
+      .mockResolvedValueOnce(addResult)
+      .mockResolvedValueOnce(updateResult)
+      .mockResolvedValueOnce(switchResult);
+
+    expect(await ports.providers.add("claude", provider)).toEqual(addResult);
+    expect(await ports.providers.update("claude", provider)).toEqual(
+      updateResult,
+    );
+    expect(await ports.providers.switch("claude", provider.id)).toEqual(
+      switchResult,
+    );
+    expect(invoke.mock.calls).toEqual([
+      [
+        "add_provider_with_result",
+        { app: "claude", provider, addToLive: false },
+      ],
+      ["update_provider_with_result", { app: "claude", provider }],
+      ["switch_provider_with_result", { app: "claude", id: provider.id }],
+    ]);
   });
 
   beforeEach(() => {
@@ -869,6 +919,7 @@ describe("Renderer feature ports", () => {
         return {
           state: "saved",
           revision: "oc-rev-2",
+          snapshotId: "8a763938-8073-4948-9f72-e552ffbed23f",
           modelCount: 1,
           createdEntries: 1,
           updatedEntries: 0,
@@ -932,13 +983,17 @@ describe("Renderer feature ports", () => {
       exists: true,
     });
     await ports.opencodeModels.fetchProviderModels(openCodeFetch);
-    await ports.opencodeModels.saveModels({
+    const savedOpenCode = await ports.opencodeModels.saveModels({
       providerId: "gateway",
       providerName: "Gateway",
       baseUrl: openCodeFetch.baseUrl,
       apiKey: openCodeFetch.apiKey,
       selectedModelIds: ["model-a"],
       expectedRevision: "oc-rev",
+    });
+    expect(savedOpenCode).toMatchObject({
+      state: "saved",
+      snapshotId: "8a763938-8073-4948-9f72-e552ffbed23f",
     });
     await expect(
       ports.opencodeModels.checkReachability("https://example.test/v1"),
@@ -1553,6 +1608,52 @@ describe("Renderer feature ports", () => {
     await expect(ports.codexDesktop.getJob()).rejects.toThrow(
       CODEX_DESKTOP_PAYLOAD_ERROR,
     );
+  });
+
+  it("reads discovery previews through native commands and preserves nullable metadata", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const { skills } = createTauriFeaturePorts();
+    const request = { sourceType: "skillhub", slug: "example" } as const;
+    const preview = {
+      name: "Example",
+      summary: "",
+      sourceType: "skillhub",
+      sourceRepo: null,
+      sourceUrl: "https://skillhub.cn/skills/example",
+      author: null,
+      version: null,
+      trustLevel: "community",
+      compatibleApps: ["gemini", "hermes"],
+      previewMarkdown: "Instructions",
+      files: ["SKILL.md"],
+      contentStatus: "full",
+      notice: null,
+    };
+    invoke
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ query: "example", skills: [], totalCount: 0 });
+    expect(await skills.getCuratedScenes()).toEqual([]);
+    expect(await skills.previewDiscoverableSkill(request)).toEqual(preview);
+    expect((await skills.searchSkillsSh("example", 21, 0)).totalCount).toBe(0);
+    expect(invoke.mock.calls).toEqual([
+      ["get_curated_skill_scenes"],
+      ["preview_discoverable_skill", { request }],
+      ["search_skills_sh", { query: "example", limit: 21, offset: 0 }],
+    ]);
+    for (const invalid of [
+      { ...preview, sourceType: "unknown" },
+      { ...preview, sourceRepo: undefined },
+      { ...preview, installed: true },
+    ]) {
+      invoke.mockResolvedValueOnce(invalid);
+      await expect(skills.previewDiscoverableSkill(request)).rejects.toThrow();
+    }
+    await expect(
+      createBrowserFeaturePorts().skills.previewDiscoverableSkill(request),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
   });
 
   it("uses exact existing Tauri commands and camelCase payloads", async () => {

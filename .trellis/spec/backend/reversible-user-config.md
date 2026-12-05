@@ -21,9 +21,34 @@ config::file_recovery(path) -> optional native recovery receipt
 config::restore_file_recovery(path, receiptId) -> Result<(), AppError>
 ```
 
-User file-recovery UI and commands are retired. Internal proxy recovery and
-write-failure compensation retain the common writer and native receipts.
-`allow-user-config-recovery` grants only the proxy restoration preview.
+Internal proxy recovery and write-failure compensation retain the common writer
+and per-file receipts. `allow-user-config-recovery` grants only the proxy
+restoration preview.
+
+Managed model writes and bulk Skill/MCP assignments publish a separate
+operation-level history under the fixed device-local `~/.fyagent/change-snapshots`
+directory. The 30 retained entries cover actual changes. A successful writer
+can return its own `snapshotId` for immediate undo. Each batch is one entry.
+
+`allow-change-snapshots` grants `list_change_snapshots({limit?})` and
+`undo_change_snapshot({snapshotId,forceOverwriteExternal?,expectedConflictPaths?})` to the local main
+window. Summaries expose display paths. The native service retains the original
+bytes, credential references, guarded directory projections and assignment
+flags. Undo checks all resources before applying, returns `conflictPaths` for
+external drift, and verifies restoration before recording `undoneAt`.
+On force, the caller can echo the displayed paths in `expectedConflictPaths`.
+A newly conflicting path returns the full current list before any restoration.
+For callers that omit the list, the running host remembers paths reported for
+that snapshot. Overlapping legacy prompts can authorize only their common paths.
+Successful undo refreshes the native tray menu.
+Replaying a completed undo returns `already_undone`.
+
+When an MCP batch is interrupted, its durable preimages and last checkpointed
+file hashes remain available in history. A change after the last checkpoint
+requires confirmation. Provider saves also retain a scoped baseline when the
+post-write state cannot be read. An older interrupted stage without a usable
+domain records a recovery notice and retains its preimages. On macOS, the
+private ledger refuses extended ACLs on its directory, database and sidecars.
 
 ## 3. Contracts
 

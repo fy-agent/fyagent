@@ -24,11 +24,15 @@
     "allow-agent-auth",
     "allow-managed-auth",
     "allow-user-config-recovery",
+    "allow-change-snapshots",
+    "allow-batch-assignment",
     "allow-config-pack",
     "allow-session-migration",
     "allow-model-management-loop",
     "allow-workspace-transfer",
+    "allow-usage-quota-dashboard",
     "allow-mcp-remote-probe",
+    "allow-skill-discovery-preview",
     "allow-app-updater"
   ]
 }

@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-batch-assignment"
+description = "Assign selected Skills or MCP servers to a supported local tool."
+commands.allow = ["batch_toggle_skill_app", "batch_toggle_mcp_app"]

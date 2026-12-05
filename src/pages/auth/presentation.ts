@@ -52,7 +52,7 @@ const reasonCopies: Record<ManagedAuthReasonCode, string> = {
   credential_too_large: "凭据太长，超过可安全保存的上限，无法保存。",
   connection_unavailable: "暂时无法确认软件连接状态。",
   native_projection_unavailable:
-    "FyAgent 暂时不能改写该软件的本地登录。已保存的账号不代表软件已登录，请使用官方登录入口。",
+    "请在对应软件内通过官方入口完成登录；此处保存的账号仅用于记录与切换参考。",
   target_selection_required: "检测到多个安装实例，请先选择要管理的软件。",
   target_changed: "软件安装状态已变化，请刷新后重试。",
   pending_restart: "凭据已更新，软件需要重新启动后才能使用。",
@@ -417,10 +417,10 @@ export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
     }
     if (connection.consumer === "codex" && forwarded) {
       return {
-        title: `当前使用第三方模型（${source}）`,
-        next: connection.officialSessionPreserved
-          ? "官方登录已保留，点击下方「切回官方」即可改用官方账号。"
-          : "点击下方连接或切换即可改用官方账号。",
+        title: connection.officialSessionPreserved
+          ? `当前请求走 ${source}（官方登录已保留）`
+          : `当前请求走 ${source}`,
+        next: "",
       };
     }
     if (connection.consumer === "fyagent_proxy") {

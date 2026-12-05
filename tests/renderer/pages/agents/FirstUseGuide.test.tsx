@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FirstUseGuide } from "@/pages/agents/FirstUseGuide";
 import { FeatureProvider } from "@/shared/features/provider";
+import { useFirstUseGuideState } from "@/shared/features/queries";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import type { FeaturePorts } from "@/shared/features/ports";
 import type {
@@ -66,7 +67,12 @@ describe("FirstUseGuide", () => {
 
   function LocationProbe() {
     const location = useLocation();
-    return <div data-testid="location">{location.search}</div>;
+    return (
+      <div data-testid="location">
+        {location.pathname}
+        {location.search}
+      </div>
+    );
   }
 
   function renderGuide(
@@ -135,7 +141,16 @@ describe("FirstUseGuide", () => {
       screen.getByRole("button", { name: "两者都用" }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "跳过引导" }),
+      screen.getByRole("button", { name: "查看全部软件" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "跳过引导" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "查看 Codex 配置" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "同步已有 Skills 到其他工具" }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("region", { name: "首次安装路径" }),
@@ -179,7 +194,6 @@ describe("FirstUseGuide", () => {
         existingSummary: undefined,
       });
     });
-    expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
   });
 
   it("offers keep or replace dialog when real non-secret existing configuration is detected", async () => {
@@ -506,15 +520,63 @@ describe("FirstUseGuide", () => {
     },
   );
 
-  it("supports skipping and dismissing the first-use guide", async () => {
+  it("supports dismissing the first-use guide via the single exit button", async () => {
     const user = userEvent.setup();
     renderGuide();
 
-    const skipBtn = screen.getByRole("button", { name: "跳过引导" });
-    await user.click(skipBtn);
+    const exitBtn = screen.getByRole("button", { name: "查看全部软件" });
+    await user.click(exitBtn);
 
     await waitFor(() => {
       expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("persists dismissal and navigates even when dismissing unmounts FirstUseGuide", async () => {
+    const user = userEvent.setup();
+
+    function UnmountingGuideHost() {
+      const guideState = useFirstUseGuideState(true);
+      return guideState.data === "pending" ? (
+        <FirstUseGuide entries={mockCatalogEntries} />
+      ) : null;
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/agents"]}>
+        <FeatureProvider ports={ports}>
+          <UnmountingGuideHost />
+          <LocationProbe />
+        </FeatureProvider>
+      </MemoryRouter>,
+    );
+
+    await user.click(
+      await screen.findByRole("button", { name: "查看 Codex 配置" }),
+    );
+
+    await waitFor(() => {
+      expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "/agents?target=codex&section=models",
+      );
+    });
+    expect(
+      screen.queryByRole("region", { name: "首次使用引导" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("navigates to /skills when starting from the sync skills quick goal", async () => {
+    const user = userEvent.setup();
+    renderGuide();
+
+    await user.click(
+      screen.getByRole("button", { name: "同步已有 Skills 到其他工具" }),
+    );
+
+    await waitFor(() => {
+      expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("location")).toHaveTextContent("/skills");
     });
   });
 
@@ -537,5 +599,70 @@ describe("FirstUseGuide", () => {
     await waitFor(() => {
       expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("does not prematurely dismiss the guide when entering recommendation setup for an unconfigured agent", async () => {
+    const user = userEvent.setup();
+    const onConfigure = vi.fn();
+    renderGuide({ onConfigure });
+
+    await user.click(screen.getByRole("button", { name: "编程开发" }));
+    const codexBtn = screen
+      .getByText("Codex")
+      .closest("article")!
+      .querySelector("button")!;
+    await user.click(codexBtn);
+
+    await waitFor(() => {
+      expect(onConfigure).toHaveBeenCalledWith({
+        agentId: "codex",
+        intent: "replace",
+        existingSummary: undefined,
+      });
+    });
+    expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
+  });
+
+  it("blocks leaving the guide and reports an error if persisting dismissal fails on 保留现有配置", async () => {
+    const user = userEvent.setup();
+    const onConfigure = vi.fn();
+    ports.providers.getSummary = vi.fn(async () => ({
+      providers: {},
+      currentId: "",
+      writeTargets: [],
+      live: {
+        target: "codex" as const,
+        state: "configured" as const,
+        exists: true as const,
+        connection: {
+          baseUrl: "https://api.example.com/v1",
+          modelId: "gpt-5.4",
+          protocol: "responses" as const,
+        },
+      },
+    }));
+    ports.settings.dismissFirstUseGuide = vi.fn(async () => {
+      throw new Error("settings write failed");
+    });
+    renderGuide({ onConfigure });
+
+    await user.click(screen.getByRole("button", { name: "编程开发" }));
+    const codexBtn = screen
+      .getByText("Codex")
+      .closest("article")!
+      .querySelector("button")!;
+    await user.click(codexBtn);
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "确认 Codex 配置方式",
+    });
+    await user.click(
+      within(dialog).getByRole("button", { name: "保留现有配置" }),
+    );
+
+    expect(
+      await screen.findByText("暂时无法保存引导状态，请重试。"),
+    ).toBeVisible();
+    expect(onConfigure).not.toHaveBeenCalled();
   });
 });

@@ -986,6 +986,80 @@ pub fn get_current_provider(app_type: &AppType) -> Option<String> {
     }
 }
 
+/// Snapshot undo edits a single pointer in the latest on-disk document. Keep
+/// unrelated changes made by an external settings editor, including new keys.
+fn snapshot_pointer_key(app: &AppType) -> Result<&'static str, AppError> {
+    match app {
+        AppType::Claude => Ok("currentProviderClaude"),
+        AppType::Codex => Ok("currentProviderCodex"),
+        AppType::GrokBuild => Ok("currentProviderGrokbuild"),
+        AppType::OpenCode => Ok("currentProviderOpencode"),
+        _ => Err(AppError::Config("provider_snapshot_unsupported".into())),
+    }
+}
+
+fn pointer_document() -> Result<(PathBuf, Option<Vec<u8>>, serde_json::Value), AppError> {
+    let path = AppSettings::settings_path()
+        .ok_or_else(|| AppError::Config("settings_unavailable".into()))?;
+    let bytes = crate::config::read_user_file(&path)?;
+    let json = match &bytes {
+        Some(data) => serde_json::from_slice(data)
+            .map_err(|_| AppError::Conflict(crate::config::display_user_path(&path)))?,
+        None => serde_json::json!({}),
+    };
+    if !json.is_object() {
+        return Err(AppError::Conflict(crate::config::display_user_path(&path)));
+    }
+    Ok((path, bytes, json))
+}
+
+pub(crate) fn snapshot_current_provider(app: &AppType) -> Result<Option<String>, AppError> {
+    let key = snapshot_pointer_key(app)?;
+    let (path, _, document) = pointer_document()?;
+    match document.get(key) {
+        Some(serde_json::Value::String(id)) => Ok(Some(id.clone())),
+        None | Some(serde_json::Value::Null) => Ok(None),
+        _ => Err(AppError::Conflict(crate::config::display_user_path(&path))),
+    }
+}
+
+pub(crate) fn restore_current_provider(
+    app: &AppType,
+    expected: Option<&str>,
+    id: Option<&str>,
+) -> Result<(), AppError> {
+    let key = snapshot_pointer_key(app)?;
+    let mut guard = settings_store()
+        .write()
+        .map_err(|_| AppError::Config("settings_unavailable".into()))?;
+    let (path, bytes, mut document) = pointer_document()?;
+    let observed = match document.get(key) {
+        Some(serde_json::Value::String(id)) => Some(id.as_str()),
+        None | Some(serde_json::Value::Null) => None,
+        _ => return Err(AppError::Conflict(crate::config::display_user_path(&path))),
+    };
+    if observed != expected {
+        return Err(AppError::Conflict(crate::config::display_user_path(&path)));
+    }
+    if let Some(id) = id {
+        document[key] = serde_json::Value::String(id.to_owned())
+    } else {
+        document
+            .as_object_mut()
+            .expect("validated settings object")
+            .remove(key);
+    }
+    let serialized = serde_json::to_vec_pretty(&document)
+        .map_err(|source| AppError::JsonSerialize { source })?;
+    let settings =
+        AppSettings::from_json(std::str::from_utf8(&serialized).expect("serialized UTF-8"))
+            .map_err(|e| AppError::json(&path, e))?;
+    let hash = crate::live::engine::digest(bytes.as_deref());
+    crate::config::restore_file_preimage_if_owned(&path, Some(&serialized), hash.as_deref())?;
+    *guard = settings;
+    Ok(())
+}
+
 /// 设置指定应用类型的当前供应商 ID（保存到本地 settings）
 ///
 /// 这是设备级别的设置，不随数据库同步。

@@ -65,6 +65,15 @@ export const isHttpUrl = (value: string): boolean => {
 export const CLAUDE_EXPLICIT_V1_WARNING =
   "服务地址已包含 /v1。Claude 会继续追加版本路径，可能请求到 /v1/v1/…。通常应填写不含末尾 /v1 的地址；请按服务商文档确认。";
 
+export function invalidBaseUrlMessage(
+  target?: ProviderQuickSetupTarget,
+): string {
+  if (target === "claude") {
+    return "请输入有效的 http(s) 服务地址（例如 https://api.anthropic.com，无需末尾 /v1）";
+  }
+  return "请输入只带 /v1 的 https 接口地址（例如 https://api.deepseek.com/v1）";
+}
+
 export function claudeBaseUrlHasExplicitV1Path(value: string): boolean {
   try {
     const parsed = new URL(value.trim());
@@ -109,9 +118,7 @@ export function validateQuickSetup(
     errors.protocol = "当前目标不支持所选协议。";
 
   if (!value.name) errors.name = "请输入配置名称";
-  if (!isHttpUrl(value.baseUrl))
-    errors.baseUrl =
-      "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）";
+  if (!isHttpUrl(value.baseUrl)) errors.baseUrl = invalidBaseUrlMessage(target);
   if (!value.apiKey && !(target === "codex" && retainCodexCredential))
     errors.apiKey = "请输入 API Key";
   const credentialError = providerApiCredentialError(

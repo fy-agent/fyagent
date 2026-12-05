@@ -314,6 +314,28 @@ impl WindowsWorkBuddyStorage {
         Ok(())
     }
 
+    pub(super) fn restore_history_file(
+        &self,
+        name: &str,
+        bytes: Option<&[u8]>,
+        expected_hash: Option<&str>,
+    ) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let mut leaf = self.open_leaf(name, LeafAccess::Restore)?;
+        let current = leaf
+            .as_mut()
+            .map(|file| read_bounded(&mut file.file))
+            .transpose()?;
+        let hash = current
+            .as_ref()
+            .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        if hash.as_deref() != expected_hash {
+            return Err(integrity_error());
+        }
+        self.restore_held(name, leaf.as_ref(), bytes)
+    }
+
     fn restore_held(
         &self,
         name: &str,
@@ -337,9 +359,11 @@ impl WindowsWorkBuddyStorage {
             let current = self
                 .open_leaf(name, LeafAccess::Read)?
                 .ok_or_else(integrity_error)?;
-            let _ = current;
             self.recheck()?;
             revalidate_production_context(self.production_context)?;
+            if current.identity != held.identity {
+                return Err(integrity_error());
+            }
             mark_delete_by_handle(&held.file)?;
         }
         Ok(())
@@ -479,21 +503,15 @@ impl WindowsWorkBuddyStorage {
                 existing.recheck()?;
                 copy_dacl(&existing.file, &temp.file)?;
             }
-            match existing {
-                Some(_) => {
-                    if self.open_leaf(target_name, LeafAccess::Read)?.is_none() {
-                        return Err(integrity_error());
-                    }
-                }
-                None => {
-                    if self.open_leaf(target_name, LeafAccess::Read)?.is_some() {
-                        return Err(integrity_error());
-                    }
-                }
-            }
             revalidate_production_context(self.production_context)?;
             if let Some(existing) = existing {
                 existing.recheck()?;
+            }
+            // Bind the target name to the exact leaf used for the preimage
+            // and DACL, including the case where the target was absent.
+            let current = self.open_leaf(target_name, LeafAccess::Read)?;
+            if current.as_ref().map(|leaf| leaf.identity) != existing.map(|leaf| leaf.identity) {
+                return Err(integrity_error());
             }
             let target_existed = existing.is_some();
             #[cfg(test)]
@@ -1121,6 +1139,35 @@ mod tests {
         assert_eq!(
             storage.read_backup().unwrap().as_deref(),
             Some(b"older backup".as_slice())
+        );
+        assert_no_temp_leaves(&directory);
+    }
+
+    #[test]
+    fn restore_rejects_a_different_held_leaf_with_identical_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".workbuddy");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join(super::MODELS_FILE_NAME), b"same").unwrap();
+        fs::write(directory.join(super::BACKUP_FILE_NAME), b"same").unwrap();
+        let storage = WindowsWorkBuddyStorage::open(home.path(), false).unwrap();
+        let held = storage
+            .open_leaf(super::BACKUP_FILE_NAME, super::LeafAccess::Restore)
+            .unwrap()
+            .unwrap();
+        for bytes in [Some(b"preimage".as_slice()), None] {
+            assert!(storage
+                .restore_held(super::MODELS_FILE_NAME, Some(&held), bytes)
+                .is_err());
+        }
+        drop(held);
+        assert_eq!(
+            storage.read_models().unwrap().as_deref(),
+            Some(&b"same"[..])
+        );
+        assert_eq!(
+            storage.read_backup().unwrap().as_deref(),
+            Some(&b"same"[..])
         );
         assert_no_temp_leaves(&directory);
     }

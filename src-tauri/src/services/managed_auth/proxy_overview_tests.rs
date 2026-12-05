@@ -20,8 +20,6 @@ impl Drop for TestHome {
 }
 
 fn fixture() -> (TestHome, ManagedAuthService<MemorySecretBackend>, AppState) {
-    #[cfg(target_os = "windows")]
-    crate::initialize_windows_user_context().expect("Windows test user context");
     let directory = tempfile::tempdir().unwrap();
     let previous = std::env::var_os("FYAGENT_TEST_HOME");
     let guard = TestHome {

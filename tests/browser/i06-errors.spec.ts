@@ -313,10 +313,13 @@ for (const usageExpanded of [false, true]) {
       const health = monitorPageHealth(page);
       await openRendererPage(page, "/prompts?target=claude");
       const scope = page.getByTestId("prompts-page");
-      const name = scope.getByRole("textbox", { name: "名称", exact: true });
+      const heading = scope.getByRole("heading", {
+        name: "I06 existing prompt",
+        exact: true,
+      });
       const body = scope.getByRole("textbox", { name: "内容", exact: true });
-      await expect(name).toHaveValue("I06 existing prompt");
-      await name.fill("I06 unsaved prompt draft");
+      await expect(heading).toBeVisible();
+      await expect(body).toHaveValue("Original library text");
       if (usageExpanded) {
         await scope.locator(".fy-prompts-live summary").click();
         await expect(
@@ -332,7 +335,7 @@ for (const usageExpanded of [false, true]) {
       await expectPhysicallyVisible(error);
       await expect(error).toContainText("未导入");
       await expect(error).toContainText(source.action);
-      await expect(name).toHaveValue("I06 unsaved prompt draft");
+      await expect(heading).toBeVisible();
       await expect(body).toHaveValue("Original library text");
       await expect(
         scope.getByText("提示词已从文件导入", { exact: true }),
@@ -382,8 +385,8 @@ test("I06 Prompt unknown import failure hides raw details and asks for result re
   await openRendererPage(page, "/prompts?target=claude");
   const scope = page.getByTestId("prompts-page");
   await expect(
-    scope.getByRole("textbox", { name: "名称", exact: true }),
-  ).toHaveValue("I06 existing prompt");
+    scope.getByRole("heading", { name: "I06 existing prompt", exact: true }),
+  ).toBeVisible();
   await scope.getByRole("button", { name: "从文件导入", exact: true }).click();
   const error = scope.getByText(
     "提示词导入遇到问题：提示词导入未确认完成。请先刷新管理列表核对结果，再决定是否重试。",

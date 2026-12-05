@@ -13,7 +13,10 @@ import { UploadSimpleIcon } from "@phosphor-icons/react/dist/csr/UploadSimple";
 
 import { useFeatures } from "../../shared/features/provider";
 import { detectRuntime } from "../../shared/platform/runtime";
-import { formatPrimaryShortcut } from "../../shared/platform/shortcuts";
+import {
+  formatPrimaryShortcut,
+  matchesPrimaryShortcutModifier,
+} from "../../shared/platform/shortcuts";
 import { Button } from "../../shared/ui/Button";
 import { SplitPanes } from "../../shared/ui/split/SplitPanes";
 import { useDialogState } from "../../shared/ui/useDialogState";
@@ -31,16 +34,21 @@ import type {
 } from "../../shared/features/session-migration";
 import {
   classifyRestoreResults,
+  getParentDirectory,
   getSessionStableKey,
   isProviderRestoreSupported,
   parseMigrationError,
+  PROVIDER_LABELS,
   RESTORE_STAGE_LABELS,
   SUPPORTED_PROVIDER_IDS,
 } from "../../shared/features/session-migration";
 
 import {
+  canRetryRestoreRequest,
+  hasUnconfirmedRestore,
   readFailureFeedback,
   restoreAttemptFeedback,
+  unresolvedRestoreFeedback,
   type SessionFailureFeedback,
 } from "./failure-feedback";
 import type { ConversationTurn } from "./components/ConversationStream";
@@ -48,15 +56,27 @@ import {
   ExportPreviewDialog,
   type ExportTargetItem,
 } from "./components/ExportPreviewDialog";
-import { ImportPackageDialog } from "./components/ImportPackageDialog";
+import {
+  ImportPackageDialog,
+  type RestoredOpenTarget,
+} from "./components/ImportPackageDialog";
 import { RemapWorkspaceDialog } from "./components/RemapWorkspaceDialog";
 import { StartupGuideDialog } from "./components/StartupGuideDialog";
+import { getProviderOpenGuide } from "./provider-guides";
 import { SessionsDetailPane } from "./components/SessionsDetailPane";
 import { SessionsMasterPane } from "./components/SessionsMasterPane";
 
 import "./page.css";
 
 const EMPTY_MESSAGES: SessionMessage[] = [];
+
+const PROBE_ERROR_CODES = new Set([
+  "probe_error",
+  "probeError",
+  "probeFailed",
+  "probe_failed",
+  "capabilityProbeFailed",
+]);
 
 function getAttemptSeverityRank(stage: RestoreStage): number {
   switch (stage) {
@@ -79,9 +99,47 @@ function getAttemptSeverityRank(stage: RestoreStage): number {
   }
 }
 
+function mergeRestoreAttempts(
+  base: RestoreAttempt[],
+  reconciled: RestoreAttempt[],
+): RestoreAttempt[] {
+  if (reconciled.length === 0) return base;
+  const byId = new Map<string, RestoreAttempt>();
+  for (const item of base) {
+    byId.set(item.attemptId, item);
+  }
+  for (const item of reconciled) {
+    const existing = byId.get(item.attemptId);
+    if (!existing || item.updatedAt >= existing.updatedAt) {
+      byId.set(item.attemptId, item);
+    }
+  }
+  return Array.from(byId.values());
+}
+
+type ActiveRestoreContext = {
+  packageKey: string | null;
+  request: RestoreRequest;
+  unresolved: boolean;
+};
+
+function isCoveredByUnresolvedRequest(
+  attempt: RestoreAttempt,
+  activeContext: ActiveRestoreContext | null,
+): boolean {
+  if (!activeContext?.unresolved) return false;
+  if (attempt.requestId === activeContext.request.requestId) return true;
+  return (
+    activeContext.request.requestKind === "defaultImport" &&
+    attempt.requestKind === "defaultImport" &&
+    attempt.targetProviderId === activeContext.request.targetProviderId &&
+    activeContext.request.snapshotIds.includes(attempt.snapshotId)
+  );
+}
+
 export function SessionsPage() {
   const { isNative } = detectRuntime();
-  const { ports, notify } = useFeatures();
+  const { ports, notify, dismissToast } = useFeatures();
   const queryClient = useQueryClient();
   const visible = usePersistentVisibility();
   const pageRef = useRef<HTMLDivElement>(null);
@@ -112,8 +170,11 @@ export function SessionsPage() {
     enabled: isNative && visible,
   });
 
+  const [unresolvedContext, setUnresolvedContext] =
+    useState<ActiveRestoreContext | null>(null);
+
   const {
-    data: attempts = [],
+    data: rawAttempts = [],
     isError: attemptsError,
     error: attemptsLoadError,
     refetch: refetchAttempts,
@@ -122,6 +183,19 @@ export function SessionsPage() {
     queryFn: async () => ports.sessions.listRestoreAttempts(),
     enabled: isNative && visible,
   });
+
+  const attempts = useMemo(
+    () =>
+      unresolvedContext?.unresolved
+        ? rawAttempts.map((item) =>
+            item.stage === "failed" &&
+            isCoveredByUnresolvedRequest(item, unresolvedContext)
+              ? { ...item, stage: "needsReconciliation" as const }
+              : item,
+          )
+        : rawAttempts,
+    [rawAttempts, unresolvedContext],
+  );
 
   const { data: localProbes = {}, refetch: refetchLocalProbes } = useQuery<
     Record<string, LocalProviderProbe>
@@ -185,14 +259,16 @@ export function SessionsPage() {
           rawMessages: EMPTY_MESSAGES,
           sourceRead: "pending" as const,
           migratable: null,
-          error: null,
+          sourceReadError: null,
+          extractionError: null,
         };
       }
       const sourcePath = selectedSession.sourcePath || "";
       let rawMsgs: SessionMessage[];
       let sourceRead: "available" | "failed" = "available";
       let migratable: MigratableSession | null = null;
-      let errPayload: SessionFailureFeedback | null = null;
+      let sourceReadError: SessionFailureFeedback | null = null;
+      let extractionError: SessionFailureFeedback | null = null;
 
       try {
         rawMsgs = await ports.sessions.getSessionMessages(
@@ -202,7 +278,7 @@ export function SessionsPage() {
       } catch (err) {
         rawMsgs = EMPTY_MESSAGES;
         sourceRead = "failed";
-        errPayload = readFailureFeedback(err, "source");
+        sourceReadError = readFailureFeedback(err, "source");
       }
 
       try {
@@ -211,16 +287,15 @@ export function SessionsPage() {
           sourcePath,
         );
       } catch (err) {
-        if (!errPayload) {
-          errPayload = readFailureFeedback(err, "extraction");
-        }
+        extractionError = readFailureFeedback(err, "extraction");
       }
 
       return {
         rawMessages: rawMsgs,
         sourceRead,
         migratable,
-        error: errPayload,
+        sourceReadError,
+        extractionError,
       };
     },
     enabled: isNative && visible && Boolean(selectedSession),
@@ -228,7 +303,8 @@ export function SessionsPage() {
 
   const rawMessages = sessionDetailData?.rawMessages ?? EMPTY_MESSAGES;
   const migratableSession = sessionDetailData?.migratable ?? null;
-  const structuredError = sessionDetailData?.error ?? null;
+  const sourceReadError = sessionDetailData?.sourceReadError ?? null;
+  const extractionError = sessionDetailData?.extractionError ?? null;
 
   const defaultWorkspaceFallback = useMemo(() => {
     return sessions.find((s: SessionMeta) => s.projectDir)?.projectDir ?? "";
@@ -242,6 +318,7 @@ export function SessionsPage() {
 
   const [exportTargets, setExportTargets, exportSessionKey] =
     useDialogState<ExportTargetItem[]>();
+  const [lastExportDir, setLastExportDir] = useState("");
   const [importOpen, setImportOpen] = useState(false);
   const [importProbes, setImportProbes] = useState<Record<
     string,
@@ -249,19 +326,23 @@ export function SessionsPage() {
   > | null>(null);
   const importProbeGeneration = useRef(0);
   const [remapOpen, setRemapOpen, remapSessionKey] = useDialogState<boolean>();
-  const [guideOpen, setGuideOpen, guideSessionKey] = useDialogState<boolean>();
+  const [guideTarget, setGuideTarget, guideSessionKey] =
+    useDialogState<RestoredOpenTarget>();
 
   const [exportOriginRef] = useState<DialogOriginRef>({ current: null });
   const [importOriginRef] = useState<DialogOriginRef>({ current: null });
   const [remapOriginRef] = useState<DialogOriginRef>({ current: null });
   const [guideOriginRef] = useState<DialogOriginRef>({ current: null });
 
-  const [verifyingReadback, setVerifyingReadback] = useState(false);
-  const [readbackError, setReadbackError] = useState<{
-    attemptId: string;
-    feedback: SessionFailureFeedback;
-  } | null>(null);
+  const [verifyingAttemptIds, setVerifyingAttemptIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const verifyingAttemptIdsRef = useRef<Set<string>>(new Set());
+  const [readbackErrors, setReadbackErrors] = useState<
+    Map<string, SessionFailureFeedback>
+  >(() => new Map());
   const [reviewingAttempts, setReviewingAttempts] = useState(false);
+  const autoVerifiedAttemptIdsRef = useRef<Set<string>>(new Set());
 
   const refreshSessions = useCallback(async () => {
     await Promise.all([
@@ -354,6 +435,10 @@ export function SessionsPage() {
 
   const restoreSupport = isProviderRestoreSupported(activeProviderProbe);
   const isCapabilityVerified = restoreSupport.supported;
+  const isProbeError = Boolean(
+    activeProviderProbe?.reasonCode &&
+      PROBE_ERROR_CODES.has(activeProviderProbe.reasonCode),
+  );
 
   const canOpenTarget =
     isCapabilityVerified &&
@@ -413,8 +498,8 @@ export function SessionsPage() {
   }, [migratableSession]);
 
   const hasIndeterminate = Boolean(
-    structuredError?.code === "finalAnswerIndeterminate" ||
-      structuredError?.code?.toLowerCase().includes("indeterminate"),
+    extractionError?.code === "finalAnswerIndeterminate" ||
+      extractionError?.code?.toLowerCase().includes("indeterminate"),
   );
 
   const hasIncomplete = useMemo(
@@ -451,6 +536,18 @@ export function SessionsPage() {
     setExportTargets(targets);
   }, [selectedKeys, sessions, selectedSession, notify, setExportTargets]);
 
+  const handleExportCurrentSession = useCallback(() => {
+    if (!selectedSession) return;
+    setExportTargets([
+      {
+        providerId: selectedSession.providerId,
+        sourcePath: selectedSession.sourcePath || "",
+        sessionId: selectedSession.sessionId,
+        title: selectedSession.title || selectedSession.sessionId,
+      },
+    ]);
+  }, [selectedSession, setExportTargets]);
+
   const handleOpenImport = useCallback(() => {
     const generation = ++importProbeGeneration.current;
     setImportProbes(null);
@@ -470,7 +567,7 @@ export function SessionsPage() {
   }, [queryClient, refetchLocalProbes]);
 
   const hasOpenDialog = Boolean(
-    exportTargets || importOpen || remapOpen || guideOpen,
+    exportTargets || importOpen || remapOpen || guideTarget,
   );
   useEffect(() => {
     if (!visible || hasOpenDialog) return;
@@ -480,9 +577,7 @@ export function SessionsPage() {
         e.defaultPrevented ||
         e.isComposing ||
         e.repeat ||
-        e.altKey ||
-        e.shiftKey ||
-        !(e.metaKey || e.ctrlKey)
+        !matchesPrimaryShortcutModifier(e)
       ) {
         return;
       }
@@ -577,10 +672,14 @@ export function SessionsPage() {
       itemsToExport,
       targetPath,
     );
+    const savedDir = getParentDirectory(result.path);
+    if (savedDir) {
+      setLastExportDir(savedDir);
+    }
     notify({
       tone: "success",
-      title: "导出迁移包成功",
-      description: `文件保存至: ${result.path} (${result.sessionCount} 个会话, ${result.byteLen} 字节)`,
+      title: "会话包导出完成",
+      description: `已保存 ${result.sessionCount} 个会话至 ${result.path}`,
     });
     void refreshSessions();
     return result;
@@ -597,140 +696,416 @@ export function SessionsPage() {
     [ports.sessions],
   );
 
+  const currentImportPackageKeyRef = useRef<string | null>(null);
+  const lastRestoreToastIdRef = useRef<number | null>(null);
+  const lastRestoreContextRef = useRef<ActiveRestoreContext | null>(null);
+
+  const clearLastRestoreToast = useCallback(() => {
+    if (lastRestoreContextRef.current) {
+      lastRestoreContextRef.current.unresolved = false;
+    }
+    setUnresolvedContext(null);
+    if (lastRestoreToastIdRef.current !== null) {
+      dismissToast(lastRestoreToastIdRef.current);
+      lastRestoreToastIdRef.current = null;
+    }
+  }, [dismissToast]);
+
+  const isCompleteRestoreSelection = (
+    request: RestoreRequest | null,
+    returnedAttempts: RestoreAttempt[],
+  ) => {
+    if (!request || request.snapshotIds.length === 0) return false;
+    return request.snapshotIds.every((id) =>
+      returnedAttempts.some(
+        (attempt) =>
+          attempt.snapshotId === id &&
+          attempt.targetProviderId === request.targetProviderId,
+      ),
+    );
+  };
+
+  const isRequestReconciliationResolved = (
+    request: RestoreRequest | null,
+    matchingAttempts: RestoreAttempt[],
+  ) => {
+    if (!request || !isCompleteRestoreSelection(request, matchingAttempts)) {
+      return false;
+    }
+    const selectedSet = new Set(request.snapshotIds);
+    const relevant = matchingAttempts.filter(
+      (attempt) =>
+        selectedSet.has(attempt.snapshotId) &&
+        attempt.targetProviderId === request.targetProviderId,
+    );
+    return (
+      relevant.length > 0 &&
+      !hasUnconfirmedRestore(relevant) &&
+      !relevant.some((attempt) => attempt.stage === "needsReconciliation")
+    );
+  };
+
   const handleRestore = async (request: RestoreRequest) => {
+    clearLastRestoreToast();
+    lastRestoreContextRef.current = {
+      packageKey: currentImportPackageKeyRef.current,
+      request,
+      unresolved: false,
+    };
     let res: RestoreAttempt[];
     try {
       res = await ports.sessions.restoreSessionPackage(request);
+    } catch (err) {
+      const nextContext: ActiveRestoreContext = {
+        packageKey: currentImportPackageKeyRef.current,
+        request,
+        unresolved: true,
+      };
+      lastRestoreContextRef.current = nextContext;
+      setUnresolvedContext(nextContext);
+      const unresolved = unresolvedRestoreFeedback(err);
+      lastRestoreToastIdRef.current = notify({
+        tone: "error",
+        title: unresolved.phase,
+        description: unresolved.nextStep,
+      });
+      throw err;
     } finally {
       await refreshRestoreAttempts().catch(() => undefined);
       void refreshSessions();
     }
-    return res;
-  };
+    const hasIncompleteSelection =
+      res.length > 0 && !isCompleteRestoreSelection(request, res);
+    const canRetryBatch =
+      canRetryRestoreRequest(res, request) &&
+      isProviderRestoreSupported(importProbes?.[request.targetProviderId])
+        .supported;
+    const classification = classifyRestoreResults(res, {
+      hasIncompleteSelection,
+      canRetryBatch,
+    });
 
-  const handleImportCompleted = (finalAttempts: RestoreAttempt[]) => {
-    void refreshSessions();
-    const classification = classifyRestoreResults(finalAttempts);
     if (
       classification.kind === "empty" ||
       classification.kind === "needsReconciliation" ||
       classification.kind === "failed"
     ) {
-      notify({
+      lastRestoreToastIdRef.current = notify({
         tone: "error",
         title: classification.summaryTitle,
         description: classification.summaryDescription,
       });
+    } else if (
+      classification.kind === "ambiguous" ||
+      (classification.kind === "pending" &&
+        !res.some((attempt) => attempt.stage === "nativeWritten"))
+    ) {
+      lastRestoreToastIdRef.current = notify({
+        tone: "info",
+        title: classification.summaryTitle,
+        description: classification.summaryDescription,
+      });
     } else if (classification.isAllCleanSuccess) {
-      notify({
+      const providerLabel =
+        PROVIDER_LABELS[request.targetProviderId] ?? request.targetProviderId;
+      lastRestoreToastIdRef.current = notify({
         tone: "success",
-        title: "会话恢复完成",
-        description: `已恢复 ${finalAttempts.length} 个会话，可在目标软件中继续对话。`,
+        title: `已恢复到 ${providerLabel}`,
+        description: `已确认保存 ${res.length} 个会话。${getProviderOpenGuide(request.targetProviderId).nextStepHint}`,
       });
     }
+
+    return res;
   };
 
-  const handleVerifyReadback = async () => {
-    if (!activeAttempt) return;
-    const attempt = activeAttempt;
-    setReadbackError(null);
-    setVerifyingReadback(true);
-    try {
-      const updated = await ports.sessions.verifyNativeReadback(
-        activeAttempt.attemptId,
-      );
-      if (updated.stage === "nativeReadbackVerified") {
-        notify({
-          tone: "success",
-          title: "读回核验成功",
-          description: "已确认目标软件本地存储中包含该会话记录。",
-        });
-      } else if (updated.stage === "needsReconciliation") {
+  const setAttemptReadbackError = useCallback(
+    (attemptId: string, feedback: SessionFailureFeedback) => {
+      setReadbackErrors((prev) => {
+        const next = new Map(prev);
+        next.set(attemptId, feedback);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const clearAttemptReadbackError = useCallback((attemptId: string) => {
+    setReadbackErrors((prev) => {
+      if (!prev.has(attemptId)) return prev;
+      const next = new Map(prev);
+      next.delete(attemptId);
+      return next;
+    });
+  }, []);
+
+  const handleVerifyReadback = useCallback(
+    async (targetAttempt?: RestoreAttempt) => {
+      const attempt = targetAttempt ?? activeAttempt;
+      if (!attempt) return;
+      if (verifyingAttemptIdsRef.current.has(attempt.attemptId)) return;
+
+      clearAttemptReadbackError(attempt.attemptId);
+      verifyingAttemptIdsRef.current.add(attempt.attemptId);
+      setVerifyingAttemptIds((prev) => {
+        const next = new Set(prev);
+        next.add(attempt.attemptId);
+        return next;
+      });
+      try {
+        const updated = await ports.sessions.verifyNativeReadback(
+          attempt.attemptId,
+        );
+        if (updated.stage === "nativeReadbackVerified") {
+          clearAttemptReadbackError(attempt.attemptId);
+          const providerLabel =
+            PROVIDER_LABELS[updated.targetProviderId] ??
+            updated.targetProviderId;
+          notify({
+            tone: "success",
+            title: `已恢复到 ${providerLabel}`,
+            description: getProviderOpenGuide(updated.targetProviderId)
+              .nextStepHint,
+          });
+        } else if (updated.stage === "nativeWritten" && updated.lastError) {
+          const feedback: SessionFailureFeedback = {
+            ...restoreAttemptFeedback(updated),
+            phase: "目标读回校验失败",
+            message: parseMigrationError(updated.lastError).message,
+            nextStep: "可点击「重新校验」或重新核对导入结果，不再次写入。",
+          };
+          setAttemptReadbackError(attempt.attemptId, feedback);
+          notify({
+            tone: "error",
+            title: "自动读回校验失败",
+            description: feedback.message,
+          });
+        } else if (updated.stage === "needsReconciliation") {
+          clearAttemptReadbackError(attempt.attemptId);
+          notify({
+            tone: "error",
+            title: "读回状态不一致",
+            description: "本地读回核对未完全匹配，需要对账，请勿重复写入。",
+          });
+        } else if (updated.stage === "failed") {
+          clearAttemptReadbackError(attempt.attemptId);
+          notify({
+            tone: "error",
+            title: "读回校验失败",
+            description: restoreAttemptFeedback(updated).writeSummary,
+          });
+        } else {
+          notify({
+            tone: "info",
+            title: "恢复状态已更新",
+            description: `当前状态: ${RESTORE_STAGE_LABELS[updated.stage as RestoreStage] ?? updated.stage}`,
+          });
+        }
+        void refreshSessions();
+      } catch (err) {
+        const feedback: SessionFailureFeedback = {
+          ...restoreAttemptFeedback(attempt),
+          phase: "目标读回调用失败",
+          message: parseMigrationError(err).message,
+          nextStep: "可点击「重新校验」或重新核对导入结果，不再次写入。",
+        };
+        setAttemptReadbackError(attempt.attemptId, feedback);
         notify({
           tone: "error",
-          title: "读回状态不一致",
-          description: "本地读回核对未完全匹配，需要对账，请勿重复写入。",
+          title: "自动读回校验失败",
+          description: feedback.message,
         });
-      } else if (updated.stage === "failed") {
-        notify({
-          tone: "error",
-          title: "读回核验失败",
-          description: restoreAttemptFeedback(updated).writeSummary,
-        });
-      } else {
-        notify({
-          tone: "info",
-          title: "读回核验状态更新",
-          description: `当前恢复阶段: ${RESTORE_STAGE_LABELS[updated.stage as RestoreStage] ?? updated.stage}`,
+      } finally {
+        await refreshRestoreAttempts().catch(() => undefined);
+        verifyingAttemptIdsRef.current.delete(attempt.attemptId);
+        setVerifyingAttemptIds((prev) => {
+          if (!prev.has(attempt.attemptId)) return prev;
+          const next = new Set(prev);
+          next.delete(attempt.attemptId);
+          return next;
         });
       }
-      void refreshSessions();
-    } catch (err) {
-      const feedback = {
-        ...restoreAttemptFeedback(attempt),
-        phase: "目标读回调用失败",
-        message: parseMigrationError(err).message,
-        nextStep: "请点击「重新校验」或刷新恢复状态，无需重复写入。",
-      };
-      setReadbackError({ attemptId: attempt.attemptId, feedback });
-      notify({
-        tone: "error",
-        title: "读回核验发生错误",
-        description: feedback.message,
-      });
-    } finally {
-      await refreshRestoreAttempts().catch(() => undefined);
-      setVerifyingReadback(false);
+    },
+    [
+      activeAttempt,
+      clearAttemptReadbackError,
+      notify,
+      ports.sessions,
+      refreshRestoreAttempts,
+      refreshSessions,
+      setAttemptReadbackError,
+    ],
+  );
+
+  // Automatically trigger readback verification once when selecting a nativeWritten attempt
+  useEffect(() => {
+    if (
+      !visible ||
+      importOpen ||
+      !activeAttempt ||
+      activeAttempt.stage !== "nativeWritten"
+    ) {
+      return;
     }
-  };
+    if (
+      verifyingAttemptIds.has(activeAttempt.attemptId) ||
+      autoVerifiedAttemptIdsRef.current.has(activeAttempt.attemptId)
+    ) {
+      return;
+    }
+    autoVerifiedAttemptIdsRef.current.add(activeAttempt.attemptId);
+    void handleVerifyReadback(activeAttempt);
+  }, [
+    activeAttempt,
+    handleVerifyReadback,
+    importOpen,
+    verifyingAttemptIds,
+    visible,
+  ]);
+
+  const isActiveAttemptVerifying = Boolean(
+    activeAttempt && verifyingAttemptIds.has(activeAttempt.attemptId),
+  );
+
+  const activeReadbackError = useMemo(() => {
+    if (!activeAttempt) return null;
+    const recorded = readbackErrors.get(activeAttempt.attemptId);
+    if (recorded) {
+      return { attemptId: activeAttempt.attemptId, feedback: recorded };
+    }
+    if (
+      activeAttempt.stage === "nativeWritten" &&
+      activeAttempt.lastError &&
+      !isActiveAttemptVerifying
+    ) {
+      return {
+        attemptId: activeAttempt.attemptId,
+        feedback: {
+          ...restoreAttemptFeedback(activeAttempt),
+          phase: "目标读回校验失败",
+          message: parseMigrationError(activeAttempt.lastError).message,
+          nextStep: "可点击「重新校验」或重新核对导入结果，不再次写入。",
+        },
+      };
+    }
+    return null;
+  }, [activeAttempt, isActiveAttemptVerifying, readbackErrors]);
 
   const handleReviewRestore = async () => {
     setReviewingAttempts(true);
     try {
+      let reconciled: RestoreAttempt[];
       try {
-        await ports.sessions.reconcileRestoreAttempts();
+        reconciled = await ports.sessions.reconcileRestoreAttempts();
       } catch (error) {
         await refreshRestoreAttempts().catch(() => undefined);
         throw error;
       }
-      const receipts = await refreshRestoreAttempts();
+      let receipts: RestoreAttempt[];
+      try {
+        const refreshed = await refreshRestoreAttempts();
+        receipts = mergeRestoreAttempts(refreshed, reconciled);
+        if (reconciled.length > 0) {
+          queryClient.setQueryData(["sessions-attempts"], receipts);
+        }
+      } catch (refreshError) {
+        if (reconciled.length === 0) {
+          throw refreshError;
+        }
+        receipts = reconciled;
+        const cached =
+          queryClient.getQueryData<RestoreAttempt[]>(["sessions-attempts"]) ??
+          rawAttempts;
+        queryClient.setQueryData(
+          ["sessions-attempts"],
+          mergeRestoreAttempts(cached, reconciled),
+        );
+      }
+      setReadbackErrors((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Map(prev);
+        for (const receipt of receipts) {
+          if (
+            next.has(receipt.attemptId) &&
+            receipt.stage !== "nativeWritten"
+          ) {
+            next.delete(receipt.attemptId);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
       return receipts;
     } finally {
       setReviewingAttempts(false);
     }
   };
 
+  const openGuideFor = useCallback(
+    (target?: RestoredOpenTarget) => {
+      if (target) {
+        setGuideTarget(target);
+        return;
+      }
+      setGuideTarget({
+        providerId: activeAttempt
+          ? activeAttempt.targetProviderId
+          : (selectedSession?.providerId ?? "codex"),
+        nativeSessionId:
+          activeAttempt?.targetNativeId || selectedSession?.sessionId,
+      });
+    },
+    [activeAttempt, selectedSession, setGuideTarget],
+  );
+
+  const handleOpenRestoredByAttemptId = useCallback(
+    async (attemptId: string, target?: RestoredOpenTarget) => {
+      const matchedAttempt = attempts.find((a) => a.attemptId === attemptId);
+      const resolvedTarget: RestoredOpenTarget | undefined =
+        target ??
+        (matchedAttempt
+          ? {
+              providerId: matchedAttempt.targetProviderId,
+              nativeSessionId: matchedAttempt.targetNativeId,
+            }
+          : undefined);
+      try {
+        const opened = await ports.sessions.openRestoredSession(attemptId);
+        if (opened) {
+          notify({
+            tone: "success",
+            title: "已请求打开目标软件",
+            description: "已向目标客户端发起唤起请求，请在目标软件中继续对话。",
+          });
+        } else {
+          notify({
+            tone: "info",
+            title: "未能直接唤起客户端",
+            description: "已为您打开对应软件的启动指引。",
+          });
+          openGuideFor(resolvedTarget);
+        }
+      } catch (err) {
+        notify({
+          tone: "error",
+          title: "拉起目标客户端失败",
+          description: parseMigrationError(err).message,
+        });
+        openGuideFor(resolvedTarget);
+      }
+    },
+    [attempts, notify, openGuideFor, ports.sessions],
+  );
+
   const handleResumeInTarget = async () => {
     if (!activeAttempt) {
-      setGuideOpen(true);
+      openGuideFor();
       return;
     }
-    try {
-      const opened = await ports.sessions.openRestoredSession(
-        activeAttempt.attemptId,
-      );
-      if (opened) {
-        notify({
-          tone: "success",
-          title: "已请求打开目标软件",
-          description: "已向目标客户端发起唤起请求。请在目标客户端中继续对话。",
-        });
-      } else {
-        notify({
-          tone: "info",
-          title: "未能直接唤起客户端",
-          description: "已为您打开对应软件的手动续聊指引。",
-        });
-        setGuideOpen(true);
-      }
-    } catch (err) {
-      notify({
-        tone: "error",
-        title: "拉起目标客户端失败",
-        description: parseMigrationError(err).message,
-      });
-      setGuideOpen(true);
-    }
+    await handleOpenRestoredByAttemptId(activeAttempt.attemptId, {
+      providerId: activeAttempt.targetProviderId,
+      nativeSessionId: activeAttempt.targetNativeId,
+    });
   };
 
   if (!isNative) {
@@ -832,23 +1207,27 @@ export function SessionsPage() {
           activeProviderProbe={activeProviderProbe}
           canOpenTarget={canOpenTarget}
           isCapabilityVerified={isCapabilityVerified}
+          isProbeError={isProbeError}
           capabilityReason={capabilityReason}
           targetWorkspace={targetWorkspace}
           sourceRead={sessionDetailData?.sourceRead ?? "pending"}
           loadingDetail={loadingDetail}
           migratableSession={migratableSession}
-          structuredError={structuredError}
+          sourceReadError={viewMode === "sessions" ? sourceReadError : null}
+          extractionError={viewMode === "sessions" ? extractionError : null}
           hasIndeterminate={hasIndeterminate}
           hasIncomplete={hasIncomplete}
           conversationTurns={conversationTurns}
           rawMessages={rawMessages}
-          readbackError={readbackError}
+          readbackError={activeReadbackError}
           reviewingAttempts={reviewingAttempts}
-          verifyingReadback={verifyingReadback}
+          verifyingReadback={isActiveAttemptVerifying}
+          exportOriginRef={exportOriginRef}
           remapOriginRef={remapOriginRef}
           guideOriginRef={guideOriginRef}
+          onExportCurrent={handleExportCurrentSession}
           onOpenRemap={() => setRemapOpen(true)}
-          onOpenGuide={() => setGuideOpen(true)}
+          onOpenGuide={() => openGuideFor()}
           onResumeInTarget={() => void handleResumeInTarget()}
           onRetrySource={() => {
             if (!selectedSession) return;
@@ -862,20 +1241,42 @@ export function SessionsPage() {
             });
           }}
           onReviewRestoreWithFeedback={(attempt) =>
-            void handleReviewRestore().catch((error) => {
-              if (attempt) {
-                setReadbackError({
-                  attemptId: attempt.attemptId,
-                  feedback: {
-                    ...restoreAttemptFeedback(attempt),
-                    phase: "恢复回执核对失败",
+            void handleReviewRestore()
+              .then((receipts) => {
+                const activeContext = lastRestoreContextRef.current;
+                if (!activeContext?.unresolved) return;
+                const matchingActiveReceipts = receipts.filter(
+                  (item) => item.requestId === activeContext.request.requestId,
+                );
+                if (
+                  isRequestReconciliationResolved(
+                    activeContext.request,
+                    matchingActiveReceipts,
+                  )
+                ) {
+                  clearLastRestoreToast();
+                }
+              })
+              .catch((error) => {
+                if (attempt) {
+                  const coveredByUnresolved = isCoveredByUnresolvedRequest(
+                    attempt,
+                    lastRestoreContextRef.current,
+                  );
+                  const baseFeedback = coveredByUnresolved
+                    ? unresolvedRestoreFeedback(error)
+                    : restoreAttemptFeedback(attempt);
+                  setAttemptReadbackError(attempt.attemptId, {
+                    ...baseFeedback,
+                    phase: "导入结果核对失败",
                     message: parseMigrationError(error).message,
-                  },
-                });
-              }
-            })
+                  });
+                }
+              })
           }
-          onVerifyReadback={() => void handleVerifyReadback()}
+          onVerifyReadback={() =>
+            void handleVerifyReadback(activeAttempt ?? undefined)
+          }
         />
       </SplitPanes>
 
@@ -890,6 +1291,7 @@ export function SessionsPage() {
           onPreviewSession={handlePreviewSession}
           onExport={handleExport}
           onPickExportPath={handlePickExportPath}
+          defaultExportDir={lastExportDir || undefined}
           originRef={exportOriginRef}
         />
       )}
@@ -897,9 +1299,40 @@ export function SessionsPage() {
       <ImportPackageDialog
         open={importOpen}
         onOpenChange={setImportOpen}
-        onReadPackage={(path) => ports.sessions.readSessionPackage(path)}
+        onReadPackage={async (path) => {
+          clearLastRestoreToast();
+          const res = await ports.sessions.readSessionPackage(path);
+          currentImportPackageKeyRef.current = `${path.trim()}::${res.package.sessions
+            .map((s) => s.snapshotId)
+            .sort()
+            .join(",")}`;
+          lastRestoreContextRef.current = null;
+          return res;
+        }}
         onRestore={handleRestore}
         onReviewRestore={handleReviewRestore}
+        onReviewResolved={(resolvedAttempts, resolvedRequestId) => {
+          if (
+            hasUnconfirmedRestore(resolvedAttempts) ||
+            resolvedAttempts.some(
+              (attempt) => attempt.stage === "needsReconciliation",
+            )
+          ) {
+            return;
+          }
+          const activeContext = lastRestoreContextRef.current;
+          if (
+            !activeContext?.unresolved ||
+            (resolvedRequestId !== undefined &&
+              activeContext.request.requestId === resolvedRequestId &&
+              isRequestReconciliationResolved(
+                activeContext.request,
+                resolvedAttempts,
+              ))
+          ) {
+            clearLastRestoreToast();
+          }
+        }}
         onVerifyReadback={async (attemptId) => {
           try {
             return await ports.sessions.verifyNativeReadback(attemptId);
@@ -908,12 +1341,47 @@ export function SessionsPage() {
             void refreshSessions();
           }
         }}
+        onOpenRestoredSession={handleOpenRestoredByAttemptId}
         onPickPackageFile={() => ports.sessions.pickPackageFile()}
         onPickDirectory={() => ports.sessions.pickDirectory()}
         localProbes={importProbes}
         initialTargetWorkspace={targetWorkspace}
         originRef={importOriginRef}
-        onImportSuccess={handleImportCompleted}
+        onImportSuccess={(verifiedAttempts, meta) => {
+          void refreshSessions();
+          const activeContext = lastRestoreContextRef.current;
+          const matchesActiveRequest =
+            activeContext !== null &&
+            activeContext.packageKey ===
+              (meta?.packageKey ?? currentImportPackageKeyRef.current) &&
+            meta?.requestId !== undefined &&
+            activeContext.request.requestId === meta.requestId;
+          const hasIncompleteSelection =
+            meta?.completeSelection === false ||
+            (matchesActiveRequest &&
+              !isCompleteRestoreSelection(
+                activeContext.request,
+                verifiedAttempts,
+              ));
+          const classification = classifyRestoreResults(verifiedAttempts, {
+            hasIncompleteSelection,
+          });
+          if (
+            meta?.autoVerified &&
+            !hasIncompleteSelection &&
+            classification.isAllCleanSuccess &&
+            verifiedAttempts.length > 0
+          ) {
+            clearLastRestoreToast();
+            const pId = verifiedAttempts[0].targetProviderId;
+            const providerLabel = PROVIDER_LABELS[pId] ?? pId;
+            lastRestoreToastIdRef.current = notify({
+              tone: "success",
+              title: `已恢复到 ${providerLabel}`,
+              description: `已确认保存 ${verifiedAttempts.length} 个会话。${getProviderOpenGuide(pId).nextStepHint}`,
+            });
+          }
+        }}
       />
 
       {remapOpen && (
@@ -942,21 +1410,15 @@ export function SessionsPage() {
         />
       )}
 
-      {guideOpen && (
+      {guideTarget && (
         <StartupGuideDialog
           key={guideSessionKey}
-          open={Boolean(guideOpen)}
+          open={Boolean(guideTarget)}
           onOpenChange={(open) => {
-            if (!open) setGuideOpen(null);
+            if (!open) setGuideTarget(null);
           }}
-          providerId={
-            activeAttempt
-              ? activeAttempt.targetProviderId
-              : (selectedSession?.providerId ?? "codex")
-          }
-          nativeSessionId={
-            activeAttempt?.targetNativeId || selectedSession?.sessionId
-          }
+          providerId={guideTarget.providerId}
+          nativeSessionId={guideTarget.nativeSessionId}
           originRef={guideOriginRef}
         />
       )}

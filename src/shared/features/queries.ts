@@ -1,9 +1,17 @@
-import { keepPreviousData, useQueries, useQuery } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useQueries,
+  useQuery,
+  type QueryClient,
+} from "@tanstack/react-query";
 
 import { usePersistentVisibility } from "../ui/PersistentSurface";
+import type { FeaturePorts } from "./ports";
 import { useFeatures } from "./provider";
 import type { ManagedAuthConnectionActionRequest } from "./managed-auth";
+import type { PreviewSkillRequest } from "./skill-discovery";
 import {
+  PRODUCT_DIRECTORY,
   PROMPT_APP_IDS,
   SKILL_DISCOVERY_PAGE_SIZE,
   SKILLHUB_CATEGORY_ALL,
@@ -12,6 +20,7 @@ import {
   type PromptAppId,
   type SkillDiscoveryStatus,
   type SkillHubCategoryFilter,
+  type SkillTargetId,
 } from "./types";
 import type { ProviderAppId } from "./types";
 
@@ -72,9 +81,68 @@ export const featureKeys = {
   sshHosts: [scope, "workspace-transfer", "ssh-hosts"] as const,
   sshPushProfiles: [scope, "workspace-transfer", "ssh-push-profiles"] as const,
   wslDistros: [scope, "workspace-transfer", "wsl-distros"] as const,
+  usageQuotaDashboardPrefix: [scope, "usage-quota", "dashboard"] as const,
+  usageQuotaDayBreakdownPrefix: [
+    scope,
+    "usage-quota",
+    "day-breakdown",
+  ] as const,
+  usageQuotaSessionPrefix: [scope, "usage-quota", "session"] as const,
+  usageQuotaDashboard: (
+    days: 1 | 7 | 30,
+    appType: string | null,
+    model: string | null,
+  ) =>
+    [
+      scope,
+      "usage-quota",
+      "dashboard",
+      days,
+      appType ?? "",
+      model ?? "",
+    ] as const,
+  usageQuotaDayBreakdown: (
+    date: string,
+    appType: string | null,
+    model: string | null,
+  ) =>
+    [
+      scope,
+      "usage-quota",
+      "day-breakdown",
+      date,
+      appType ?? "",
+      model ?? "",
+    ] as const,
+  usageQuotaSession: (appType: string, sessionId: string) =>
+    [scope, "usage-quota", "session", appType, sessionId] as const,
+  usageQuotaChannels: (openSessionId: number) =>
+    [scope, "usage-quota", "channels", openSessionId] as const,
+  usageQuotaChannel: (
+    kind: string,
+    appType: string,
+    providerId: string | null,
+    openSessionId: number,
+    globalRefreshEpoch: number,
+    localRefreshEpoch: number,
+  ) =>
+    [
+      scope,
+      "usage-quota",
+      "channel",
+      kind,
+      appType,
+      providerId ?? "",
+      openSessionId,
+      globalRefreshEpoch,
+      localRefreshEpoch,
+    ] as const,
   skills: [scope, "skills", "installed"] as const,
   skillBackups: [scope, "skills", "backups"] as const,
+  skillCuratedScenes: [scope, "skills", "curated-scenes"] as const,
   skillDiscovery: [scope, "skills", "discovery"] as const,
+  skillDiscoveryPreview: (request: PreviewSkillRequest | null) =>
+    [scope, "skills", "discovery-preview", request] as const,
   skillUnmanaged: [scope, "skills", "unmanaged"] as const,
   skillUpdates: [scope, "skills", "updates"] as const,
   mcp: [scope, "mcp"] as const,
@@ -274,12 +342,12 @@ export function useOmpCliDiscovery(enabled = true) {
   });
 }
 
-export function useInstalledSkills() {
+export function useInstalledSkills(enabled = true) {
   const { ports } = useFeatures();
   return useQuery({
     queryKey: featureKeys.skills,
     queryFn: ports.skills.getInstalled,
-    enabled: useVisibleEnabled(),
+    enabled: useVisibleEnabled(enabled),
   });
 }
 export function useSkillBackups(enabled = true) {
@@ -370,12 +438,95 @@ export function useSkillHubSearch(
     placeholderData: keepPreviousData,
   });
 }
-export function useMcpServers() {
+export function useCuratedSkillScenes(enabled = true) {
+  const { ports } = useFeatures();
+  return useQuery({
+    queryKey: featureKeys.skillCuratedScenes,
+    queryFn: ports.skills.getCuratedScenes,
+    enabled: useVisibleEnabled(enabled),
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+export function useSkillDiscoveryPreview(
+  request: PreviewSkillRequest | null,
+  enabled = true,
+) {
+  const { ports } = useFeatures();
+  return useQuery({
+    queryKey: featureKeys.skillDiscoveryPreview(request),
+    queryFn: () => ports.skills.previewDiscoverableSkill(request!),
+    enabled: useVisibleEnabled(enabled && request !== null),
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+export function useSkillsShSearch(
+  query: string,
+  page: number,
+  enabled: boolean,
+) {
+  const { ports } = useFeatures();
+  const limit = SKILL_DISCOVERY_PAGE_SIZE;
+  return useQuery({
+    queryKey: [...featureKeys.skillDiscovery, "skills-sh", query, page],
+    queryFn: async () => {
+      const load = (nextPage: number) =>
+        ports.skills.searchSkillsSh(
+          query,
+          limit,
+          Math.max(0, nextPage - 1) * limit,
+        );
+      const result = await load(page);
+      const totalPages = Math.max(1, Math.ceil(result.totalCount / limit));
+      if (page <= 1 || page <= totalPages) return result;
+      return load(totalPages);
+    },
+    enabled: useVisibleEnabled(enabled),
+    placeholderData: keepPreviousData,
+  });
+}
+
+const ASSIGNMENT_DIRECTORY_ENTRIES = PRODUCT_DIRECTORY.flatMap((entry) =>
+  entry.assignmentId === null
+    ? []
+    : [{ assignmentId: entry.assignmentId, agentId: entry.agentId }],
+);
+
+export function useAssignmentTargetInstallStates(
+  enabled: boolean,
+): Partial<Record<SkillTargetId, boolean>> {
+  const { ports } = useFeatures();
+  const active = useVisibleEnabled(enabled);
+  const queries = useQueries({
+    queries: ASSIGNMENT_DIRECTORY_ENTRIES.map((entry) => ({
+      queryKey: featureKeys.agentInstallReadiness(entry.agentId),
+      queryFn: () => ports.agentInstallReadiness.get(entry.agentId),
+      enabled: active,
+      retry: false,
+      staleTime: 60_000,
+    })),
+  });
+  const states: Partial<Record<SkillTargetId, boolean>> = {};
+  for (const [index, entry] of ASSIGNMENT_DIRECTORY_ENTRIES.entries()) {
+    const installState = queries[index]?.data?.installState;
+    if (
+      installState === "installed" ||
+      installState === "installed_not_runnable"
+    ) {
+      states[entry.assignmentId] = true;
+    } else if (installState === "not_installed") {
+      states[entry.assignmentId] = false;
+    }
+  }
+  return states;
+}
+export function useMcpServers(enabled = true) {
   const { ports } = useFeatures();
   return useQuery({
     queryKey: featureKeys.mcp,
     queryFn: ports.mcp.getAll,
-    enabled: useVisibleEnabled(),
+    enabled: useVisibleEnabled(enabled),
   });
 }
 export function usePrompts(app: PromptAppId) {
@@ -462,4 +613,23 @@ export function useWorkBuddySubscriptionSource(enabled = true) {
     enabled: useVisibleEnabled(enabled),
     retry: false,
   });
+}
+
+export function markFirstUseGuideCompleted(
+  queryClient: QueryClient,
+  ports: Pick<FeaturePorts, "settings">,
+): void {
+  const cached = queryClient.getQueryData<"pending" | "dismissed">(
+    featureKeys.firstUseGuide,
+  );
+  if (cached === "dismissed") return;
+  void ports.settings
+    .dismissFirstUseGuide()
+    .then((state) => {
+      queryClient.setQueryData(featureKeys.firstUseGuide, state);
+    })
+    .catch(() => {
+      // Non-native test ports or transient settings errors must never undo
+      // an already-completed model configuration write.
+    });
 }

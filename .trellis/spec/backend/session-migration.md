@@ -46,6 +46,11 @@ bodies or authentication material. Native history stays in the provider store.
 - A genuine unanswered user message is preserved at its original position.
   An assistant message whose final status cannot be determined blocks the
   whole export, including ambiguity in the middle of a conversation.
+- Codex exports the lossless response-item text. If the response omits its
+  phase, its matching completed message can supply the phase. When both
+  omit it, the completed turn must identify that exact response uniquely
+  by turn, message ID, text and event order. An incomplete or contradictory
+  record keeps the original conversation available to the display reader.
 - Tool calls/results, progress, reasoning, files, attachments and runtime
   injections do not enter the transcript. Classify by versioned structured
   provenance, never by a guess that the last assistant must be final.
@@ -97,9 +102,17 @@ bodies or authentication material. Native history stays in the provider store.
 
 ### Capability and evidence
 
-- Keep all seven provider rows visible. Extraction support and write support
-  are separate gates, each pinned to actual verified versions and the local
-  executable/store. A missing implementation is a concrete capability gap.
+- Keep all seven provider rows visible. A Codex source needs one rollout
+  header and at least one nonblank user question followed by a nonblank final
+  answer. Plain JSONL and bounded `.jsonl.zst` archives use the same
+  classification. Once a complete turn exists, preserve other open questions.
+- Codex extraction fixtures cover 0.154.0 and 0.166.0. Stable versions from
+  0.154.0 up to 1.0.0 (exclusive), and headers without a CLI version, go
+  through the same full record checks. Preserve the recorded version in
+  `origin.cliVersion` when present. The local Codex probe's
+  `extractionSupported` means the app can inspect a source file. Only a
+  successful preview establishes that file's exportability. Verified native
+  write and continuation stages stay tied to the target CLI and store.
 - For a verified Codex writer, readiness requires a parseable UUID in the
   native `installation_id` (bounded read, at most 256 bytes). A failed read sets
   `writeSupported: false` and `targetStoreUnidentified` without creating either

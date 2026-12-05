@@ -29,7 +29,7 @@ const reasons: Record<AgentCatalogId, string> = {
   codex: "支持桌面端与终端编码开发，可一键接入主流大模型",
   "claude-code": "在终端中理解、修改和测试代码，支持第三方兼容网关",
   opencode: "开源多端编码工具，支持同时连接多个自定义模型 Provider",
-  omp: "轻量终端编码 Agent，支持通过 YAML 无损管理自有模型",
+  omp: "轻量命令行编程助手，支持接入自定义模型与切换默认模型",
 };
 
 export function firstUseRecommendations(

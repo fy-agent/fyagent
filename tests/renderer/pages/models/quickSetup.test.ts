@@ -70,7 +70,8 @@ describe("models quick setup helpers", () => {
       modelId: "model-a",
     });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.errors.baseUrl).toContain("https://");
+    if (!result.ok)
+      expect(result.errors.baseUrl).toContain("https://api.deepseek.com/v1");
   });
 
   it("builds the exact minimal quick-setup request", () => {
@@ -202,5 +203,29 @@ describe("models quick setup helpers", () => {
     ["not a url", false],
   ])("detects an explicit Claude v1 path in %s", (baseUrl, expected) => {
     expect(claudeBaseUrlHasExplicitV1Path(baseUrl)).toBe(expected);
+  });
+
+  it("gives Claude a non-/v1 URL example while keeping /v1 examples for OpenAI-compatible targets", () => {
+    const base = {
+      name: "Gateway",
+      baseUrl: "invalid",
+      apiKey: "sk-test",
+      modelId: "model-a",
+    };
+    const claudeResult = validateQuickSetup(base, "claude");
+    expect(claudeResult.ok).toBe(false);
+    if (!claudeResult.ok) {
+      expect(claudeResult.errors.baseUrl).toContain(
+        "https://api.anthropic.com",
+      );
+      expect(claudeResult.errors.baseUrl).toContain("无需末尾 /v1");
+    }
+    const codexResult = validateQuickSetup(base, "codex");
+    expect(codexResult.ok).toBe(false);
+    if (!codexResult.ok) {
+      expect(codexResult.errors.baseUrl).toContain(
+        "https://api.deepseek.com/v1",
+      );
+    }
   });
 });

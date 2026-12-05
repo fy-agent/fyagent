@@ -452,7 +452,7 @@ export const RESTORE_STAGE_LABELS: Record<RestoreStage, string> = {
   restartReadbackVerified: "目标软件重启读回验证通过",
   nextTurnRequestVerified: "下轮请求历史核验通过",
   nextTurnReplyVerified: "真实模型续聊回复验证通过",
-  needsReconciliation: "写入结果尚未确认",
+  needsReconciliation: "写入结果待核对",
   ambiguous: "状态歧义",
   failed: "恢复失败",
 };
@@ -462,6 +462,84 @@ export const RESTORE_STAGE_LABELS: Record<RestoreStage, string> = {
 export interface CanExportResult {
   allowed: boolean;
   reason?: string;
+}
+
+export type ExtractionCompatibilityMode = "verified" | "tolerant";
+
+export interface SessionExtractionCompatibility {
+  mode: ExtractionCompatibilityMode;
+  cliVersion?: string;
+  badgeText?: string;
+  detailHint?: string;
+}
+
+function normalizeSemverVersion(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed.replace(/^[vV]/, "");
+  return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(
+    normalized,
+  )
+    ? normalized
+    : undefined;
+}
+
+function stripSemverBuildMetadata(version: string): string {
+  const plusIndex = version.indexOf("+");
+  return plusIndex === -1 ? version : version.slice(0, plusIndex);
+}
+
+function versionMatchesVerifiedRequirement(
+  version: string,
+  requirement: string,
+): boolean {
+  const trimmed = requirement.trim();
+  if (!trimmed) return false;
+  const exact = trimmed.startsWith("=") ? trimmed.slice(1).trim() : trimmed;
+  const normalizedReq = normalizeSemverVersion(exact);
+  return (
+    normalizedReq !== undefined &&
+    stripSemverBuildMetadata(normalizedReq) ===
+      stripSemverBuildMetadata(version)
+  );
+}
+
+/**
+ * Classifies whether a session matched a fixture-verified CLI version or was
+ * extracted through Codex's tolerant structural compatibility path.
+ *
+ * Non-Codex providers only admit verified versions, and verified Codex
+ * versions (e.g. 0.154.0, 0.166.0) never display a compatibility tag.
+ */
+export function getSessionExtractionCompatibility(
+  session: MigratableSession | null | undefined,
+): SessionExtractionCompatibility {
+  if (!session || session.origin.providerId !== "codex") {
+    return { mode: "verified" };
+  }
+  const normalizedVersion = normalizeSemverVersion(session.origin.cliVersion);
+  const isVerified =
+    normalizedVersion !== undefined &&
+    session.extraction.ruleVerifiedVersions.some((requirement) =>
+      versionMatchesVerifiedRequirement(normalizedVersion, requirement),
+    );
+  if (isVerified) {
+    return {
+      mode: "verified",
+      cliVersion: normalizedVersion,
+    };
+  }
+  return {
+    mode: "tolerant",
+    cliVersion: normalizedVersion,
+    badgeText: normalizedVersion
+      ? `兼容模式提取（CLI v${normalizedVersion}）`
+      : "已按兼容规则提取（未记录版本）",
+    detailHint: normalizedVersion
+      ? `该会话来自 Codex v${normalizedVersion}，当前已按兼容规则提取问答原文；建议导出前确认预览内容。`
+      : "该会话未记录 Codex 版本号，当前已按兼容规则提取问答原文；建议导出前确认预览内容。",
+  };
 }
 
 /**
@@ -556,6 +634,31 @@ export function getSessionStableKey(session: {
 }
 
 /**
+ * Extracts the parent directory of an exported package path, preserving root
+ * boundaries (`/` for `/package.json`, `D:\` for `D:\package.json`).
+ */
+export function getParentDirectory(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (!trimmed) return "";
+  if (/^[/\\]+$/.test(trimmed)) return trimmed[0];
+  if (/^[A-Za-z]:[/\\]+$/.test(trimmed)) {
+    return `${trimmed.slice(0, 2)}${trimmed[2]}`;
+  }
+
+  const normalized = trimmed.replace(/[/\\]+$/, "");
+  const lastSlash = Math.max(
+    normalized.lastIndexOf("/"),
+    normalized.lastIndexOf("\\"),
+  );
+  if (lastSlash < 0) return normalized;
+  if (lastSlash === 0) return normalized[0];
+  if (lastSlash === 2 && /^[A-Za-z]:[/\\]/.test(normalized)) {
+    return normalized.slice(0, 3);
+  }
+  return normalized.slice(0, lastSlash);
+}
+
+/**
  * Computes a deterministic binding key for a restore confirmation action.
  * If user parameters do not change, the exact same requestId must be reused for idempotency.
  * Note: packageDigest is excluded because selected snapshotIds already uniquely cover content.
@@ -604,7 +707,7 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   identityFieldInvalid: "迁移包的会话身份字段无效",
   packageWriteFailed: "无法保存迁移包，请检查保存位置与权限",
   capabilityProbeFailed: "无法核验目标客户端的恢复能力，请重新探测",
-  targetStoreUnidentified: "目标存储身份尚未确认，已拒绝恢复",
+  targetStoreUnidentified: "无法识别目标存储身份，已拒绝恢复",
   providerMismatch: "会话来源与目标客户端不一致，已拒绝恢复",
   targetDirectoryNotFound: "目标工作区目录不存在，请重新选择",
   nativeImportFailed: "目标客户端导入调用失败，请核对恢复记录",
@@ -612,9 +715,9 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   nativeReadbackMismatch: "目标存储读回内容与会话快照不一致",
   sourceSnapshotConflict: "来源已有不同快照的恢复记录，请先核对已有记录",
   idempotencySlotTaken: "该会话已有恢复记录，请先核对已有记录",
-  reconciliationRequired: "恢复结果尚未确认，请核对恢复记录",
+  reconciliationRequired: "恢复结果待核对，请核对恢复记录",
   ambiguousNativeMatch: "目标会话映射存在歧义，请核对恢复记录",
-  receiptStoreFailed: "无法读写恢复回执，当前操作结果需进一步核对",
+  receiptStoreFailed: "无法读写导入记录，当前操作结果需进一步核对",
   attemptNotFound: "未找到指定的恢复记录",
   providerVersionUnsupported: "当前客户端版本尚未支持恢复迁移",
   provider_version_unsupported: "当前客户端版本尚未支持恢复迁移",
@@ -631,8 +734,8 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   readback_mismatch: "目标存储读回数据与迁移包不一致",
   idempotencyConflict: "当前恢复请求正在处理或已存在相同绑定",
   idempotency_conflict: "当前恢复请求正在处理或已存在相同绑定",
-  needsReconciliation: "写入结果尚未确认，请核对恢复记录",
-  needs_reconciliation: "写入结果尚未确认，请核对恢复记录",
+  needsReconciliation: "写入结果待核对，请核对恢复记录",
+  needs_reconciliation: "写入结果待核对，请核对恢复记录",
   database_locked: "目标数据库正在被占用，请先关闭目标客户端",
   permission_denied: "文件系统权限不足，无法读写目标路径",
   workspace_not_found: "指定的工作区目录不存在",
@@ -643,6 +746,128 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   providerNotInstalled: "本地未安装该客户端",
   provider_not_installed: "本地未安装该客户端",
 };
+
+const SAFE_SOURCE_UNREADABLE_EXACT_REASONS: ReadonlyMap<string, string> =
+  new Map([
+    [
+      "会话中没有可提取的完整问答，需要一条用户提问和随后的最终回复。",
+      "会话中没有可提取的完整问答，需要一条用户提问和随后的最终回复。",
+    ],
+    [
+      "无法确认提问和最终回复属于同一轮，不能将不同轮次导出为一组问答。",
+      "无法确认提问和最终回复属于同一轮，不能将不同轮次导出为一组问答。",
+    ],
+    ["会话文件为空", "会话文件为空，没有可导出的问答内容。"],
+    [
+      "会话文件应以唯一的 session_meta 会话头开头",
+      "会话文件应以唯一的 session_meta 会话头开头。",
+    ],
+    ["会话头缺少有效的 payload 对象", "会话头缺少有效的 payload 对象。"],
+    [
+      "no user or final-answer message survived extraction",
+      "会话中没有可提取的用户提问或最终答复。",
+    ],
+    ["session not found", "源存储中未找到该会话记录。"],
+    ["orphaned native parts", "源存储存在孤立消息片段，结构不完整。"],
+  ]);
+
+const SAFE_INDETERMINATE_EXACT_REASONS: ReadonlySet<string> = new Set([
+  "记录了最终回复事件，但找不到与之匹配的完整回复正文",
+  "记录缺少有效的 payload 对象",
+  "无法识别记录类型，或事件缺少 type 字段",
+  "用户消息的来源标记无法识别或相互冲突",
+  "用户消息的 content_item_kinds 必须为非空列表",
+  "用户消息的逐块 provenance 无法识别或相互冲突",
+  "用户消息的逐块 provenance 数量不匹配或格式损坏",
+  "用户消息的 content_item_kinds 与逐块 provenance 冲突",
+  "用户消息缺少可验证的来源标记 content_item_kinds",
+  "用户消息缺少有效的 input_text 正文块",
+  "最终回复缺少有效的 output_text 正文块",
+  "缺少回复阶段 phase，无法确认最终回复",
+  "用户消息事件缺少轮次 ID",
+  "用户消息事件缺少内容列表",
+  "用户消息事件缺少文本内容",
+  "用户消息事件包含未知内容类型",
+  "记录了用户消息事件，但找不到同一轮匹配的真实用户正文",
+  "已完成事件缺少有效的 item.type",
+  "助手消息事件缺少轮次 ID",
+  "同一轮出现重复的开始事件",
+  "同一轮出现重复的结束事件",
+  "助手消息事件缺少消息 ID",
+  "同一轮的助手消息事件 ID 重复",
+  "同一轮出现多个相同 ID 的助手回复正文",
+  "助手消息事件包含无法识别的回复阶段",
+  "助手回复正文与同一消息事件的内容不一致",
+  "助手回复正文和同一消息事件的阶段不一致",
+  "助手消息事件与正文顺序不符合本轮记录",
+  "记录了助手消息事件，但找不到同一轮同一消息 ID 的完整回复正文",
+  "轮次结束事件记录了助手消息，但同轮回复正文缺失或内容不匹配",
+  "同一轮存在多个与结束事件相同的正文，无法确认最终回复",
+]);
+
+function formatSafeDetailReason(
+  code: string,
+  detail: unknown,
+): string | undefined {
+  if (typeof detail !== "object" || detail === null) {
+    return undefined;
+  }
+  const rawReason = (detail as Record<string, unknown>).reason;
+  if (typeof rawReason !== "string") {
+    return undefined;
+  }
+  const reason = rawReason.trim();
+  if (!reason) {
+    return undefined;
+  }
+
+  if (code === "sourceUnreadable") {
+    const exact = SAFE_SOURCE_UNREADABLE_EXACT_REASONS.get(reason);
+    if (exact) {
+      return exact;
+    }
+    const malformedLine = reason.match(/^JSONL 第 (\d+) 行格式错误/);
+    if (malformedLine) {
+      return `会话文件 JSONL 第 ${malformedLine[1]} 行格式错误，请检查 JSON 语法或重复字段。`;
+    }
+    const badTimestampLine = reason.match(/^JSONL 第 (\d+) 行的时间戳无效/);
+    if (badTimestampLine) {
+      return `会话文件 JSONL 第 ${badTimestampLine[1]} 行的时间戳无效。`;
+    }
+    const unreadableLine = reason.match(/^无法读取 JSONL 第 (\d+) 行/);
+    if (unreadableLine) {
+      return `无法读取会话文件 JSONL 第 ${unreadableLine[1]} 行，请检查文件编码与完整性。`;
+    }
+    if (reason.startsWith("无法解压 Codex 会话")) {
+      return "无法解压压缩格式的 Codex 会话文件，请检查文件是否完整。";
+    }
+    const headerField = reason.match(
+      /^会话头的 (id|cli_version) 必须为非空字符串$/,
+    );
+    if (headerField) {
+      return `会话头的 ${headerField[1]} 必须为非空字符串。`;
+    }
+    return undefined;
+  }
+
+  if (code === "finalAnswerIndeterminate") {
+    if (SAFE_INDETERMINATE_EXACT_REASONS.has(reason)) {
+      return `${ERROR_CODE_MESSAGES.finalAnswerIndeterminate}（${reason}）`;
+    }
+    if (reason.startsWith("无法识别的回复记录类型")) {
+      return `${ERROR_CODE_MESSAGES.finalAnswerIndeterminate}（包含无法识别的回复记录类型）`;
+    }
+    if (reason.startsWith("无法识别的消息角色")) {
+      return `${ERROR_CODE_MESSAGES.finalAnswerIndeterminate}（包含无法识别的消息角色）`;
+    }
+    if (reason.startsWith("无法识别的回复阶段")) {
+      return `${ERROR_CODE_MESSAGES.finalAnswerIndeterminate}（包含无法识别的回复阶段）`;
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
 
 /**
  * Parses structured error payloads or JSON strings from native Tauri IPC
@@ -704,10 +929,15 @@ export function parseMigrationError(err: unknown): ParsedMigrationError {
     )
       ? ERROR_CODE_MESSAGES[code]
       : undefined;
+    const safeDetailMessage = knownMessage
+      ? formatSafeDetailReason(code, rec.detail)
+      : undefined;
     return {
       code: knownMessage ? code : "unknown",
       message:
-        knownMessage || "会话操作未完成，请检查当前状态后重试或核对恢复记录",
+        safeDetailMessage ||
+        knownMessage ||
+        "会话操作未完成，请检查当前状态后重试或核对恢复记录",
       detail: detailStr,
     };
   }
@@ -751,7 +981,7 @@ export function isProviderRestoreSupported(probe?: LocalProviderProbe): {
       return {
         supported: false,
         reason:
-          "尚未确认 Codex 的本地存储。请在当前账号下启动 Codex，完成首次初始化后重新打开导入。",
+          "未检测到 Codex 的本地存储。请在当前账号下启动 Codex，完成首次初始化后重新打开导入。",
       };
     }
     return {
@@ -792,6 +1022,7 @@ export interface RestoreClassification {
  */
 export function classifyRestoreResults(
   attempts: RestoreAttempt[] | null | undefined,
+  options?: { hasIncompleteSelection?: boolean; canRetryBatch?: boolean },
 ): RestoreClassification {
   if (!attempts) {
     return {
@@ -807,6 +1038,21 @@ export function classifyRestoreResults(
     };
   }
 
+  if (options?.hasIncompleteSelection && attempts.length > 0) {
+    return {
+      kind: "needsReconciliation",
+      isAllCleanSuccess: false,
+      hasFailed: true,
+      hasReconciliation: true,
+      hasAmbiguous: false,
+      hasPending: false,
+      bannerTone: "error",
+      summaryTitle: "尚未收到完整导入结果",
+      summaryDescription:
+        "部分所选会话尚未返回导入结果，请点击「重新核对导入结果」并检查目标会话列表，不要重复创建副本。",
+    };
+  }
+
   if (attempts.length === 0) {
     return {
       kind: "empty",
@@ -816,9 +1062,9 @@ export function classifyRestoreResults(
       hasAmbiguous: false,
       hasPending: false,
       bannerTone: "error",
-      summaryTitle: "未收到恢复回执",
+      summaryTitle: "暂无导入记录",
       summaryDescription:
-        "未收到恢复记录，当前结果无法确认。请刷新恢复记录后核对，不要重复创建副本。",
+        "尚未收到导入记录，请点击「重新核对导入结果」并检查目标会话列表，不要重复创建副本。",
     };
   }
 
@@ -872,7 +1118,7 @@ export function classifyRestoreResults(
       hasAmbiguous,
       hasPending,
       bannerTone: "error",
-      summaryTitle: "写入结果尚未确认",
+      summaryTitle: "写入结果待核对",
       summaryDescription:
         "目前无法确认目标软件是否完整保存了会话，禁止盲目重试。请先核对恢复记录。",
     };
@@ -888,8 +1134,9 @@ export function classifyRestoreResults(
       hasPending,
       bannerTone: "error",
       summaryTitle: "恢复未完全成功",
-      summaryDescription:
-        "有会话未完成恢复。请逐项核对阶段与写入范围，保留已完成的记录，不要重新提交整个批次。",
+      summaryDescription: options?.canRetryBatch
+        ? "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。"
+        : "有会话未完成恢复。请逐项核对阶段与写入范围，保留已完成的记录，不要重新提交整个批次。",
     };
   }
 
@@ -920,7 +1167,7 @@ export function classifyRestoreResults(
       ? "已写入，待读回验证"
       : "恢复处理中",
     summaryDescription: attempts.some((a) => a.stage === "nativeWritten")
-      ? "目标软件尚未确认完整历史。请在恢复记录中核验后继续对话。"
+      ? "目标软件完整历史待核验。请在恢复记录中核验后继续对话。"
       : "恢复操作尚未完成，请查看恢复记录，不要重复创建副本。",
   };
 }

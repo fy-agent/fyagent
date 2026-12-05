@@ -414,7 +414,6 @@ describe("OpenCode subscription restoration", () => {
     await user.type(screen.getByLabelText("自定义模型 ID"), "new-model");
     await user.click(screen.getByRole("button", { name: "填入" }));
     await user.click(screen.getByRole("button", { name: "保存并应用" }));
-    await user.click(screen.getByRole("button", { name: "确认保存" }));
     await waitFor(() =>
       expect(ports.opencodeModels.saveModels).toHaveBeenCalledExactlyOnceWith({
         providerId: secondApiProvider.id,

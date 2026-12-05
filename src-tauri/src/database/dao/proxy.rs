@@ -65,29 +65,31 @@ impl Database {
     /// 获取全局代理配置（统一字段）
     ///
     /// 从 claude 行读取（三行镜像一致）
+    pub(crate) fn read_global_proxy_config(&self) -> Result<Option<GlobalProxyConfig>, AppError> {
+        use rusqlite::OptionalExtension;
+        let conn = lock_conn!(self.conn);
+        conn.query_row(
+            "SELECT proxy_enabled, listen_address, listen_port, enable_logging
+                 FROM proxy_config WHERE app_type = 'claude'",
+            [],
+            |row| {
+                Ok(GlobalProxyConfig {
+                    proxy_enabled: row.get::<_, i32>(0)? != 0,
+                    listen_address: row.get(1)?,
+                    listen_port: row.get::<_, i32>(2)? as u16,
+                    enable_logging: row.get::<_, i32>(3)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
     pub async fn get_global_proxy_config(&self) -> Result<GlobalProxyConfig, AppError> {
         // 使用 block 限制 conn 的作用域，避免跨 await 持有锁
-        let result = {
-            let conn = lock_conn!(self.conn);
-            conn.query_row(
-                "SELECT proxy_enabled, listen_address, listen_port, enable_logging
-                 FROM proxy_config WHERE app_type = 'claude'",
-                [],
-                |row| {
-                    Ok(GlobalProxyConfig {
-                        proxy_enabled: row.get::<_, i32>(0)? != 0,
-                        listen_address: row.get(1)?,
-                        listen_port: row.get::<_, i32>(2)? as u16,
-                        enable_logging: row.get::<_, i32>(3)? != 0,
-                    })
-                },
-            )
-        };
-        // conn 已在 block 结束时释放
-
-        match result {
-            Ok(config) => Ok(config),
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
+        match self.read_global_proxy_config()? {
+            Some(config) => Ok(config),
+            None => {
                 // 如果不存在，创建默认配置
                 self.init_proxy_config_rows().await?;
                 Ok(GlobalProxyConfig {
@@ -97,7 +99,6 @@ impl Database {
                     enable_logging: true,
                 })
             }
-            Err(e) => Err(AppError::Database(e.to_string())),
         }
     }
 
@@ -173,15 +174,13 @@ impl Database {
     }
 
     /// 获取应用级代理配置
-    pub async fn get_proxy_config_for_app(
+    pub(crate) fn read_proxy_config_for_app(
         &self,
         app_type: &str,
-    ) -> Result<AppProxyConfig, AppError> {
-        // 使用 block 限制 conn 的作用域，避免跨 await 持有锁
-        let app_type_owned = app_type.to_string();
-        let result = {
-            let conn = lock_conn!(self.conn);
-            conn.query_row(
+    ) -> Result<Option<AppProxyConfig>, AppError> {
+        use rusqlite::OptionalExtension;
+        let conn = lock_conn!(self.conn);
+        conn.query_row(
                 "SELECT app_type, enabled, auto_failover_enabled,
                         max_retries, streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
                         circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
@@ -205,30 +204,40 @@ impl Database {
                     })
                 },
             )
-        };
-        // conn 已在 block 结束时释放
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))
+    }
 
-        match result {
-            Ok(config) => Ok(config),
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
+    pub async fn get_proxy_config_for_app(
+        &self,
+        app_type: &str,
+    ) -> Result<AppProxyConfig, AppError> {
+        // 使用 block 限制 conn 的作用域，避免跨 await 持有锁
+        match self.read_proxy_config_for_app(app_type)? {
+            Some(config) => Ok(config),
+            None => {
                 // 如果不存在，创建默认配置
                 self.init_proxy_config_rows().await?;
-                Ok(AppProxyConfig {
-                    app_type: app_type_owned,
-                    enabled: false,
-                    auto_failover_enabled: false,
-                    max_retries: 3,
-                    streaming_first_byte_timeout: 60,
-                    streaming_idle_timeout: 120,
-                    non_streaming_timeout: 600,
-                    circuit_failure_threshold: 4,
-                    circuit_success_threshold: 2,
-                    circuit_timeout_seconds: 60,
-                    circuit_error_rate_threshold: 0.6,
-                    circuit_min_requests: 10,
-                })
+                Ok(Self::uninitialized_app_proxy_config(app_type))
             }
-            Err(e) => Err(AppError::Database(e.to_string())),
+        }
+    }
+
+    /// Logical settings returned on first use, before a per-app row exists.
+    pub(crate) fn uninitialized_app_proxy_config(app_type: &str) -> AppProxyConfig {
+        AppProxyConfig {
+            app_type: app_type.to_owned(),
+            enabled: false,
+            auto_failover_enabled: false,
+            max_retries: 3,
+            streaming_first_byte_timeout: 60,
+            streaming_idle_timeout: 120,
+            non_streaming_timeout: 600,
+            circuit_failure_threshold: 4,
+            circuit_success_threshold: 2,
+            circuit_timeout_seconds: 60,
+            circuit_error_rate_threshold: 0.6,
+            circuit_min_requests: 10,
         }
     }
 

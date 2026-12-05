@@ -3,6 +3,8 @@ import type {
   ChangeJobSnapshot,
   ChangePlan,
 } from "../../shared/features/change-plans";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import type {
   ModelWriteTarget,
   WorkBuddySubscriptionPlanRequest,
@@ -14,11 +16,20 @@ import {
   hasUnconfirmedAuthority,
   type SaveReconciliation,
 } from "../../shared/features/change-plans-ui/view-model";
+import { isActiveJobStatus } from "../../shared/features/change-plans-ui/changePlanErrors";
 import { Button } from "../../shared/ui/Button";
 import { Input } from "../../shared/ui/primitives";
 import { FieldFeedback, ModelsSection, type Notice } from "./feedback";
 import { GroupedModelChips } from "./modelChips";
+import { hasElevatedPlanRisk } from "./apply/planRisk";
 import { WorkBuddySubscriptionPlanWorkspace } from "./apply/WorkBuddySubscriptionPlanWorkspace";
+
+type PendingSubscription = {
+  request: WorkBuddySubscriptionPlanRequest;
+  plan: ChangePlan;
+  provider: "openai" | "xai";
+  accountName: string;
+};
 
 type Props = {
   active: boolean;
@@ -37,12 +48,8 @@ export function WorkBuddySubscriptionSection(props: Props) {
   const [accountId, setAccountId] = useState("");
   const [modelId, setModelId] = useState("");
   const [models, setModels] = useState<string[]>([]);
-  const [pending, setPending] = useState<{
-    request: WorkBuddySubscriptionPlanRequest;
-    plan: ChangePlan;
-    provider: "openai" | "xai";
-    accountName: string;
-  } | null>(null);
+  const [pending, setPending] = useState<PendingSubscription | null>(null);
+  const [autoJob, setAutoJob] = useState<ChangeJobSnapshot | null>(null);
   const [reconciliation, setReconciliation] = useState<SaveReconciliation>({
     status: "pending",
   });
@@ -105,75 +112,18 @@ export function WorkBuddySubscriptionSection(props: Props) {
         });
     }
   };
-  const preview = async () => {
-    if (
-      locked ||
-      localLock.current ||
-      !ready ||
-      !isXaiSubscriptionModelId(modelId.trim()) ||
-      !props.writeTargets.length ||
-      !props.onBeginWrite()
-    )
-      return;
-    localLock.current = true;
-    attempted.current = false;
-    uncertain.current = false;
-    setReconciliation({ status: "pending" });
-    setBusy(true);
-    setNotice(null);
-    const revision = ++generation.current;
-    const provider = selected.provider;
-    if (provider !== "openai" && provider !== "xai") return;
-    try {
-      const source = await ports.workbuddy.getSubscriptionSource();
-      if (revision !== generation.current) return;
-      const request = {
-        accountId,
-        modelId: modelId.trim(),
-        expectedRevision: source.revision,
-        expectedBindingVersion: source.bindingVersion,
-      };
-      const plan =
-        await ports.changePlans.createWorkBuddySubscriptionPlan(request);
-      if (revision !== generation.current) return;
-      // The native plan must disclose its frozen route, never a renderer guess.
-      const route = new URL(plan.targetProviderName);
-      if (
-        plan.operation !== "workbuddy_subscription_save" ||
-        !["http:", "https:"].includes(route.protocol) ||
-        route.username ||
-        route.password ||
-        route.search ||
-        route.hash
-      )
-        throw new Error("invalid-route-preview");
-      setPending({
-        request,
-        plan,
-        provider,
-        accountName: selected.displayName ?? selected.login,
-      });
-    } catch {
-      if (revision !== generation.current) return;
-      localLock.current = false;
-      props.onEndWrite();
-      setNotice({
-        tone: "error",
-        title: "无法预览订阅设置",
-        description: "请检查账号和当前配置后重试。",
-      });
-    } finally {
-      if (revision === generation.current) setBusy(false);
-    }
-  };
-  const terminal = async (job: ChangeJobSnapshot) => {
-    if (!pending) return;
+  const terminal = async (
+    job: ChangeJobSnapshot,
+    context: PendingSubscription | null = pending,
+    releaseWriteLock = false,
+  ) => {
+    if (!context) return;
     const revision = generation.current;
     const readbackRevision = ++readbackGeneration.current;
     setReconciliation({ status: "pending" });
     if (
-      job.planId !== pending.plan.planId ||
-      job.targetProviderId !== pending.plan.targetProviderId ||
+      job.planId !== context.plan.planId ||
+      job.targetProviderId !== context.plan.targetProviderId ||
       hasUnconfirmedAuthority(job) ||
       !["succeeded", "warning"].includes(job.status) ||
       job.resources.some((resource) => resource.status !== "matched") ||
@@ -198,13 +148,13 @@ export function WorkBuddySubscriptionSection(props: Props) {
       if (
         !source ||
         !result.revision ||
-        source.accountId !== pending.request.accountId ||
-        source.provider !== pending.provider ||
-        source.modelId !== pending.request.modelId ||
-        source.localBaseUrl !== pending.plan.targetProviderName ||
+        source.accountId !== context.request.accountId ||
+        source.provider !== context.provider ||
+        source.modelId !== context.request.modelId ||
+        source.localBaseUrl !== context.plan.targetProviderName ||
         result.bindingVersion !== source.bindingVersion ||
         source.bindingVersion !==
-          (pending.request.expectedBindingVersion ?? 0) + 1
+          (context.request.expectedBindingVersion ?? 0) + 1
       ) {
         markUnconfirmed();
         return;
@@ -215,12 +165,23 @@ export function WorkBuddySubscriptionSection(props: Props) {
         jobId: job.jobId,
         revision: job.revision,
       });
+      if (isChangeSnapshotId(job.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: job.snapshotId,
+          summary: "保存 WorkBuddy 订阅模型配置",
+          apps: ["workbuddy"],
+        });
+      }
       setNotice({
         tone: "info",
         title: "WorkBuddy 订阅配置已保存",
         description:
           "请保持 FyAgent 运行，并在 WorkBuddy 中检查模型。保存配置不代表对话调用成功。",
       });
+      if (releaseWriteLock) {
+        localLock.current = false;
+        props.onEndWrite();
+      }
       props.onSaved();
     } catch {
       if (
@@ -230,9 +191,116 @@ export function WorkBuddySubscriptionSection(props: Props) {
         markUnconfirmed();
     }
   };
+  const save = async () => {
+    if (
+      locked ||
+      localLock.current ||
+      !ready ||
+      !isXaiSubscriptionModelId(modelId.trim()) ||
+      !props.writeTargets.length ||
+      !props.onBeginWrite()
+    )
+      return;
+    localLock.current = true;
+    attempted.current = false;
+    uncertain.current = false;
+    setReconciliation({ status: "pending" });
+    setAutoJob(null);
+    setBusy(true);
+    setNotice(null);
+    const revision = ++generation.current;
+    const provider = selected.provider;
+    if (provider !== "openai" && provider !== "xai") {
+      localLock.current = false;
+      props.onEndWrite();
+      setBusy(false);
+      return;
+    }
+    let context: PendingSubscription;
+    try {
+      const source = await ports.workbuddy.getSubscriptionSource();
+      if (revision !== generation.current) return;
+      const request = {
+        accountId,
+        modelId: modelId.trim(),
+        expectedRevision: source.revision,
+        expectedBindingVersion: source.bindingVersion,
+      };
+      const plan =
+        await ports.changePlans.createWorkBuddySubscriptionPlan(request);
+      if (revision !== generation.current) return;
+      // The native plan must disclose its frozen route, never a renderer guess.
+      const route = new URL(plan.targetProviderName);
+      if (
+        plan.operation !== "workbuddy_subscription_save" ||
+        !["http:", "https:"].includes(route.protocol) ||
+        route.username ||
+        route.password ||
+        route.search ||
+        route.hash
+      )
+        throw new Error("invalid-route-preview");
+      context = {
+        request,
+        plan,
+        provider,
+        accountName: selected.displayName ?? selected.login,
+      };
+    } catch {
+      if (revision !== generation.current) return;
+      localLock.current = false;
+      props.onEndWrite();
+      setNotice({
+        tone: "error",
+        title: "无法保存订阅设置",
+        description: "请检查账号和当前配置后重试。",
+      });
+      setBusy(false);
+      return;
+    }
+    if (context.plan.status === "ready" && !hasElevatedPlanRisk(context.plan)) {
+      attempted.current = true;
+      try {
+        const outcome = await ports.changePlans.applyChangePlan({
+          planId: context.plan.planId,
+          planDigest: context.plan.planDigest,
+        });
+        if (revision !== generation.current) return;
+        if (outcome.kind === "rejected") {
+          markUnconfirmed();
+          return;
+        }
+        let finalJob = outcome.job;
+        try {
+          finalJob = await ports.changePlans.getChangeJob(outcome.job.jobId);
+        } catch {
+          if (revision === generation.current) markUnconfirmed();
+          return;
+        }
+        if (revision !== generation.current) return;
+        if (isActiveJobStatus(finalJob.status)) {
+          setAutoJob(finalJob);
+          setPending({
+            ...context,
+            plan: { ...context.plan, status: "consumed" },
+          });
+          return;
+        }
+        await terminal(finalJob, context, true);
+      } catch {
+        if (revision === generation.current) markUnconfirmed();
+      } finally {
+        if (revision === generation.current) setBusy(false);
+      }
+      return;
+    }
+    setPending(context);
+    if (revision === generation.current) setBusy(false);
+  };
   const dismiss = () => {
     generation.current++;
     setPending(null);
+    setAutoJob(null);
     localLock.current = false;
     if (attempted.current || uncertain.current) markUnconfirmed();
     else props.onEndWrite();
@@ -290,9 +358,9 @@ export function WorkBuddySubscriptionSection(props: Props) {
           !isXaiSubscriptionModelId(modelId.trim()) ||
           !props.writeTargets.length
         }
-        onClick={() => void preview()}
+        onClick={() => void save()}
       >
-        预览 WorkBuddy 订阅设置
+        {busy ? "保存中…" : "保存 WorkBuddy 订阅设置"}
       </Button>
       <FieldFeedback notice={notice} />
       {pending ? (
@@ -303,6 +371,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
           <WorkBuddySubscriptionPlanWorkspace
             reconciliation={reconciliation}
             active={props.active}
+            initialJob={autoJob}
             request={pending.request}
             plan={pending.plan}
             writeTargets={props.writeTargets}
@@ -326,7 +395,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
                   current ? { ...current, plan } : null,
                 );
             }}
-            onTerminal={(job) => void terminal(job)}
+            onTerminal={(job) => void terminal(job, pending, false)}
             onDismiss={dismiss}
           />
         </>

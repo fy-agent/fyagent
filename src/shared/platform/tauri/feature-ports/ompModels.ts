@@ -1,3 +1,4 @@
+import { isChangeSnapshotId } from "../../../features/change-snapshots";
 import { invoke } from "@tauri-apps/api/core";
 
 import {
@@ -15,7 +16,13 @@ import {
   type OmpSaveRequest,
   type OmpSaveResult,
 } from "../../../features/omp";
-import { hasExactKeys, isOneOf, isRecord, isStringArray } from "./validation";
+import {
+  hasRequiredAndOptionalKeys,
+  hasExactKeys,
+  isOneOf,
+  isRecord,
+  isStringArray,
+} from "./validation";
 
 function parseModelSummary(value: unknown): OmpModelSummary {
   if (
@@ -161,16 +168,21 @@ function parseOmpSavePreview(value: unknown): OmpSavePreview {
 function parseOmpSaveResult(value: unknown): OmpSaveResult {
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, [
-      "modelsPath",
-      "configPath",
-      "modelsRevision",
-      "configRevision",
-      "provider",
-      "defaultModel",
-      "modelsWritten",
-      "configWritten",
-    ]) ||
+    !hasRequiredAndOptionalKeys(
+      value,
+      [
+        "modelsPath",
+        "configPath",
+        "modelsRevision",
+        "configRevision",
+        "provider",
+        "defaultModel",
+        "modelsWritten",
+        "configWritten",
+      ],
+      ["snapshotId"],
+    ) ||
+    (value.snapshotId != null && !isChangeSnapshotId(value.snapshotId)) ||
     typeof value.modelsPath !== "string" ||
     typeof value.configPath !== "string" ||
     typeof value.modelsRevision !== "string" ||
@@ -182,6 +194,7 @@ function parseOmpSaveResult(value: unknown): OmpSaveResult {
     throw new OmpPortError("unknown");
   }
   return {
+    ...(value.snapshotId !== undefined ? { snapshotId: value.snapshotId } : {}),
     modelsPath: value.modelsPath,
     configPath: value.configPath,
     modelsRevision: value.modelsRevision,

@@ -104,6 +104,19 @@ describe("OpenCode subscription transport", () => {
     },
   );
 
+  it("returns the snapshot from this binding and rejects malformed IDs", async () => {
+    const response = {
+      ...result,
+      app: "opencode",
+      snapshotId: "68452713-3b66-4dd8-9429-0df4bfd207da",
+    };
+    const port = await openCodePorts();
+    invoke.mockResolvedValue(response);
+    await expect(port.bindManagedProxy(submitted)).resolves.toEqual(response);
+    invoke.mockResolvedValue({ ...response, snapshotId: "invalid" });
+    await expect(port.bindManagedProxy(submitted)).rejects.toThrow();
+  });
+
   it.each([null, "revision-before"])(
     "sends only explicit account/model and the confirmed config revision %s",
     async (expectedRevision) => {

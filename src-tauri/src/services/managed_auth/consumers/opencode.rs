@@ -787,8 +787,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn default_path_is_auth_json_under_opencode_data_dir() {
-        #[cfg(target_os = "windows")]
-        crate::initialize_windows_user_context().expect("Windows test user context");
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(home.path());
         assert_eq!(
             default_auth_json_path(),
             crate::opencode_config::get_opencode_data_dir().join(AUTH_JSON_NAME)

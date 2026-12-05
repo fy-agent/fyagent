@@ -667,6 +667,8 @@ impl ChangePlanService {
         if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)? {
             return Ok(existing);
         }
+        let _transaction = crate::services::change_snapshot::transaction_lock()
+            .map_err(|_| ChangePlanErrorCode::Internal)?;
         let _provider_guard = ProviderService::lock_provider_mutation(state, &AppType::Codex);
         if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)? {
             return Ok(existing);
@@ -869,7 +871,31 @@ impl ChangePlanService {
             &observer,
         )?;
 
+        let _file_scope = crate::config::file_mutation_scope();
+        let mut snapshot = crate::services::provider::snapshot::Capture::start(
+            state,
+            "codex",
+            if stored.public.operation == ChangeOperation::CodexProviderSwitch {
+                "model_switch"
+            } else {
+                "model_save"
+            },
+            observed.target.uses_subscription_proxy(),
+            Some(&observed.target.name),
+            &[&observed.target.id],
+            false,
+        )
+        .map_err(|_| ChangePlanErrorCode::Internal)?;
         let writer_result = adapter.managed_write();
+        if writer_result.is_ok() {
+            job.snapshot_id = snapshot
+                .finish(state)
+                .map_err(|_| ChangePlanErrorCode::Internal)?;
+        } else {
+            snapshot.preserve_staged();
+            drop(snapshot);
+        }
+
         if injected_fault == Some(ChangeFaultPoint::AfterManagedWriteBeforeRecord) {
             return Err(ChangePlanErrorCode::Internal);
         }
@@ -1019,6 +1045,8 @@ impl ChangePlanService {
         if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)? {
             return Ok(existing);
         }
+        let _transaction = crate::services::change_snapshot::transaction_lock()
+            .map_err(|_| ChangePlanErrorCode::Internal)?;
         let _guard = write_lock().blocking_lock();
         if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)? {
             return Ok(existing);
@@ -1188,7 +1216,27 @@ impl ChangePlanService {
             &observer,
         )?;
 
+        let _file_scope = crate::config::file_mutation_scope();
+        let mut snapshot = crate::services::provider::snapshot::Capture::start(
+            state,
+            "workbuddy",
+            "model_save",
+            true,
+            None,
+            &[],
+            false,
+        )
+        .map_err(|_| ChangePlanErrorCode::Internal)?;
         let writer_result = subscription::commit_subscription_locked(state, &draft);
+        if writer_result.is_ok() {
+            job.snapshot_id = snapshot
+                .finish(state)
+                .map_err(|_| ChangePlanErrorCode::Internal)?;
+        } else {
+            snapshot.preserve_staged();
+            drop(snapshot);
+        }
+
         if injected_fault == Some(ChangeFaultPoint::AfterManagedWriteBeforeRecord) {
             return Err(ChangePlanErrorCode::Internal);
         }
@@ -1267,6 +1315,8 @@ impl ChangePlanService {
         if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)? {
             return Ok(existing);
         }
+        let _transaction = crate::services::change_snapshot::transaction_lock()
+            .map_err(|_| ChangePlanErrorCode::Internal)?;
         let _guard = write_lock().blocking_lock();
         if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)? {
             return Ok(existing);
@@ -1436,7 +1486,27 @@ impl ChangePlanService {
             &observer,
         )?;
 
+        let _file_scope = crate::config::file_mutation_scope();
+        let mut snapshot = crate::services::provider::snapshot::Capture::start(
+            state,
+            "workbuddy",
+            "model_save",
+            false,
+            None,
+            &[],
+            false,
+        )
+        .map_err(|_| ChangePlanErrorCode::Internal)?;
         let writer_result = adapter.managed_write();
+        if writer_result.is_ok() {
+            job.snapshot_id = snapshot
+                .finish(state)
+                .map_err(|_| ChangePlanErrorCode::Internal)?;
+        } else {
+            snapshot.preserve_staged();
+            drop(snapshot);
+        }
+
         if injected_fault == Some(ChangeFaultPoint::AfterManagedWriteBeforeRecord) {
             return Err(ChangePlanErrorCode::Internal);
         }
@@ -2753,6 +2823,91 @@ mod tests {
 
     #[test]
     #[serial]
+    fn tracked_provider_edit_preserves_external_changes_until_forced_undo() {
+        let (_home, _guard, db, state, _current, target) = setup_switch_state();
+        let mut edited = target.clone();
+        edited.name = "Renamed provider".into();
+        let receipt = ProviderService::tracked_mutation(
+            &state,
+            AppType::Codex,
+            crate::services::provider::snapshot::Mutation::Update {
+                provider: &target,
+                original: None,
+            },
+            || ProviderService::update_for_tracked_mutation(&state, AppType::Codex, None, edited),
+        )
+        .unwrap();
+        let id = receipt.snapshot_id.expect("a row-only edit has an undo ID");
+        let mut external = db.get_provider_by_id(&target.id, "codex").unwrap().unwrap();
+        external.name = "External name".into();
+        db.save_provider("codex", &external).unwrap();
+        let owner = crate::services::provider::snapshot::ProviderDomain(&state);
+        let refused = crate::services::change_snapshot::undo(&id, false, None, &owner).unwrap();
+        assert_eq!(refused.status, "conflict");
+        assert_eq!(
+            refused.conflict_paths,
+            vec![crate::config::display_user_path(
+                &crate::config::get_app_config_dir().join("fyagent.db")
+            )]
+        );
+        assert_eq!(
+            db.get_provider_by_id(&target.id, "codex")
+                .unwrap()
+                .unwrap()
+                .name,
+            "External name"
+        );
+        assert_eq!(
+            crate::services::change_snapshot::undo(&id, true, None, &owner)
+                .unwrap()
+                .status,
+            "undone"
+        );
+        assert_eq!(
+            db.get_provider_by_id(&target.id, "codex")
+                .unwrap()
+                .unwrap()
+                .name,
+            target.name
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn undo_provider_key_rotation_recovers_the_old_native_handle() {
+        let (_home, _guard, db, state, _current, target) = setup_switch_state();
+        let old = db.get_provider_by_id(&target.id, "codex").unwrap().unwrap();
+        let mut rotated = target.clone();
+        rotated.settings_config["auth"]["OPENAI_API_KEY"] = json!("new-native-test-material");
+        let result = ProviderService::tracked_mutation(
+            &state,
+            AppType::Codex,
+            crate::services::provider::snapshot::Mutation::Update {
+                provider: &target,
+                original: None,
+            },
+            || ProviderService::update_for_tracked_mutation(&state, AppType::Codex, None, rotated),
+        )
+        .unwrap();
+        let new = db.get_provider_by_id(&target.id, "codex").unwrap().unwrap();
+        assert_ne!(
+            old.settings_config["credentialRef"],
+            new.settings_config["credentialRef"]
+        );
+        crate::services::provider::ProviderCredentials::cleanup(&db).unwrap();
+        let owner = crate::services::provider::snapshot::ProviderDomain(&state);
+        crate::services::change_snapshot::undo(&result.snapshot_id.unwrap(), false, None, &owner)
+            .unwrap();
+        let restored = db.get_provider_by_id(&target.id, "codex").unwrap().unwrap();
+        assert_eq!(
+            restored.settings_config["credentialRef"],
+            old.settings_config["credentialRef"]
+        );
+        crate::services::provider::ProviderCredentials::resolve(&db, "codex", &restored).unwrap();
+    }
+
+    #[test]
+    #[serial]
     fn plan_is_unique_stable_side_effect_free_and_secret_free() {
         let (home, _guard, db, state, current, target) = setup_switch_state();
         let before_live = read_live_settings(AppType::Codex).unwrap();
@@ -2808,7 +2963,8 @@ mod tests {
     #[test]
     #[serial]
     fn apply_uses_the_lock_held_provider_writer_once_without_reentrant_locking() {
-        let (_home, _guard, db, state, _current, target) = setup_switch_state();
+        let (_home, _guard, db, state, current, target) = setup_switch_state();
+        let live_before = std::fs::read(crate::codex_config::get_codex_config_path()).unwrap();
         let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
         let writer_calls = AtomicUsize::new(0);
 
@@ -2835,6 +2991,33 @@ mod tests {
         assert_eq!(
             db.get_current_provider(AppType::Codex.as_str()).unwrap(),
             Some(target.id)
+        );
+        let job = outcome.job.unwrap();
+        let snapshot_id = job
+            .snapshot_id
+            .as_deref()
+            .expect("Codex switch published a snapshot");
+        let persisted = db.get_change_job(&job.job_id).unwrap().unwrap();
+        assert_eq!(persisted.snapshot_id, job.snapshot_id);
+        let undo = crate::services::change_snapshot::undo(
+            snapshot_id,
+            false,
+            None,
+            &crate::services::provider::snapshot::ProviderDomain(&state),
+        )
+        .unwrap();
+        assert_eq!(undo.status, "undone");
+        assert_eq!(
+            db.get_current_provider("codex").unwrap().as_deref(),
+            Some(current.id.as_str())
+        );
+        assert_eq!(
+            crate::settings::get_current_provider(&AppType::Codex).as_deref(),
+            Some(current.id.as_str())
+        );
+        assert_eq!(
+            std::fs::read(crate::codex_config::get_codex_config_path()).unwrap(),
+            live_before
         );
     }
 
@@ -4375,6 +4558,24 @@ mod tests {
         .unwrap();
         assert_eq!(replay.kind, ChangeApplyOutcomeKind::IdempotentReplay);
         assert_eq!(writer_calls.load(Ordering::SeqCst), 1);
+        let snapshot = outcome
+            .job
+            .unwrap()
+            .snapshot_id
+            .expect("WorkBuddy save published a snapshot");
+        assert_eq!(
+            replay.job.unwrap().snapshot_id.as_deref(),
+            Some(snapshot.as_str())
+        );
+        let undo = crate::services::change_snapshot::undo(
+            &snapshot,
+            false,
+            None,
+            &crate::services::provider::snapshot::ProviderDomain(&state),
+        )
+        .unwrap();
+        assert_eq!(undo.status, "undone");
+        assert!(!home.path().join(".workbuddy/models.json").exists());
     }
 
     #[test]
@@ -4556,6 +4757,75 @@ mod tests {
             std::fs::read(home.path().join(".workbuddy/models.json")).unwrap(),
             original
         );
+    }
+
+    #[test]
+    #[serial]
+    fn partial_workbuddy_managed_write_failure_preserves_staged_recovery_snapshot() {
+        let (home, _guard, _db, state, _current, _target) = setup_switch_state();
+        write_workbuddy_models(
+            home.path(),
+            r#"{"models":[{"id":"model-a","url":"https://old.example.test/v1"}]}"#,
+        );
+        let models_path = home.path().join(".workbuddy/models.json");
+        let original = std::fs::read(&models_path).unwrap();
+        let prior_ids: std::collections::HashSet<String> =
+            crate::services::change_snapshot::list(None)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.snapshot_id)
+                .collect();
+        let plan =
+            ChangePlanService::plan_workbuddy_save(&state, workbuddy_save_request(None, None))
+                .unwrap();
+
+        let partial_path = models_path.clone();
+        let outcome = ChangePlanService::apply_with_writers(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            |_| Err::<WriterReceipt, ()>(()),
+            |_| Err::<WriterReceipt, ()>(()),
+            move |_| {
+                std::fs::write(&partial_path, br#"{"models":[{"id":"partial-write"}]}"#).unwrap();
+                Err(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.kind, ChangeApplyOutcomeKind::Admitted);
+        assert_eq!(
+            outcome.job.as_ref().map(|job| job.status),
+            Some(ChangeJobStatus::Failed)
+        );
+        assert_eq!(
+            std::fs::read(&models_path).unwrap(),
+            br#"{"models":[{"id":"partial-write"}]}"#
+        );
+
+        let recovered: Vec<_> = crate::services::change_snapshot::list(None)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| !prior_ids.contains(&entry.snapshot_id))
+            .collect();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].can_undo);
+        assert!(recovered[0].summary.starts_with("恢复中断操作"));
+
+        let owner = crate::services::provider::snapshot::ProviderDomain(&state);
+        let blocked =
+            crate::services::change_snapshot::undo(&recovered[0].snapshot_id, false, None, &owner)
+                .unwrap();
+        assert_eq!(blocked.status, "conflict");
+        let undone = crate::services::change_snapshot::undo(
+            &recovered[0].snapshot_id,
+            true,
+            Some(&blocked.conflict_paths),
+            &owner,
+        )
+        .unwrap();
+        assert_eq!(undone.status, "undone");
+        assert_eq!(std::fs::read(&models_path).unwrap(), original);
     }
 }
 

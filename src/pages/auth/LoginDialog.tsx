@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import type {
   ManagedAuthAccountSummary,
+  ManagedAuthConnectionSummary,
   ManagedAuthConsumer,
   ManagedAuthLoginMethod,
   ManagedAuthProvider,
@@ -37,13 +38,50 @@ function preferredMethod(
     : "device_code";
 }
 
+export type LoginAutoApplyState =
+  | { status: "idle" }
+  | { status: "applying" }
+  | { status: "applied"; pendingRestart?: boolean }
+  | { status: "partial"; message: string }
+  | { status: "failed"; message: string };
+
+function consumerSupportsImmediateApply(
+  consumer: ManagedAuthConsumer | null,
+  provider: ManagedAuthProvider | null,
+  connections: readonly ManagedAuthConnectionSummary[],
+): boolean {
+  if (!consumer || !provider) return false;
+  if (consumer === "fyagent_proxy" || consumer === "grokbuild") return false;
+  const match = connections.find(
+    (item) =>
+      item.consumer === consumer &&
+      (item.provider === null || item.provider === provider),
+  );
+  if (
+    match &&
+    (match.reasonCodes.includes("native_projection_unavailable") ||
+      match.reasonCodes.includes("connection_unavailable"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 interface LoginDialogProps {
   originRef?: DialogOriginRef;
   open: boolean;
   providers: ManagedAuthProviderSummary[];
+  connections?: readonly ManagedAuthConnectionSummary[];
   initialConsumer: ManagedAuthConsumer | null;
   reauthenticateAccount: ManagedAuthAccountSummary | null;
   controller: ManagedAuthLoginController;
+  autoApplyState?: LoginAutoApplyState;
+  onWillStartLogin?: (options: {
+    provider: ManagedAuthProvider;
+    consumer: ManagedAuthConsumer | null;
+    autoApply: boolean;
+  }) => void;
+  onWillRetryLogin?: () => void;
   onOpenChange: (open: boolean) => void;
   onFinished: () => void;
 }
@@ -57,9 +95,13 @@ function LoginDialogContent({
   originRef,
   open,
   providers,
+  connections = [],
   initialConsumer,
   reauthenticateAccount,
   controller,
+  autoApplyState = { status: "idle" },
+  onWillStartLogin,
+  onWillRetryLogin,
   onOpenChange,
   onFinished,
 }: LoginDialogProps) {
@@ -73,6 +115,17 @@ function LoginDialogContent({
         (initialConsumer === null || item.consumers.includes(initialConsumer)),
     )?.provider ??
     null;
+  const initialProviderSummary = providers.find(
+    (item) => item.provider === initialProvider,
+  );
+  const defaultConsumer = reauthenticateAccount
+    ? null
+    : (initialConsumer ??
+      initialProviderSummary?.consumers.find((candidate) =>
+        consumerSupportsImmediateApply(candidate, initialProvider, connections),
+      ) ??
+      initialProviderSummary?.consumers[0] ??
+      null);
   const [step, setStep] = useState<1 | 2 | 3>(
     reauthenticateAccount || initialConsumer ? 2 : 1,
   );
@@ -80,17 +133,15 @@ function LoginDialogContent({
     initialProvider,
   );
   const [consumer, setConsumer] = useState<ManagedAuthConsumer | null>(
-    initialConsumer,
+    defaultConsumer,
   );
   const [saveOnly, setSaveOnly] = useState(
-    reauthenticateAccount ? false : initialConsumer === null,
+    reauthenticateAccount ? false : defaultConsumer === null,
   );
+  const [autoApplyOnComplete, setAutoApplyOnComplete] = useState(true);
   const [method, setMethod] = useState<ManagedAuthLoginMethod>(() =>
     initialProvider
-      ? preferredMethod(
-          initialProvider,
-          providers.find((item) => item.provider === initialProvider),
-        )
+      ? preferredMethod(initialProvider, initialProviderSummary)
       : "device_code",
   );
   const [copied, setCopied] = useState(false);
@@ -133,22 +184,42 @@ function LoginDialogContent({
     (purpose !== "connect_consumer" ||
       (consumer !== null && availableConsumers.includes(consumer)));
 
+  const supportsImmediateApply =
+    !reauthenticateAccount &&
+    !saveOnly &&
+    consumerSupportsImmediateApply(consumer, provider, connections);
+
   const selectProvider = (next: ManagedAuthProvider) => {
     const summary = providers.find((item) => item.provider === next);
     setProvider(next);
     setMethod(preferredMethod(next, summary));
-    if (consumer !== null && !summary?.consumers.includes(consumer)) {
+    if (reauthenticateAccount) return;
+    const consumers = summary?.consumers ?? [];
+    if (consumers.length === 0) {
       setConsumer(null);
       setSaveOnly(true);
+    } else if (consumer === null || !consumers.includes(consumer)) {
+      setConsumer(
+        consumers.find((candidate) =>
+          consumerSupportsImmediateApply(candidate, next, connections),
+        ) ?? consumers[0],
+      );
+      setSaveOnly(false);
     }
   };
 
   const startLogin = async () => {
     if (!provider || !canContinueFromUse) return;
+    const selectedConsumer = purpose === "connect_consumer" ? consumer : null;
+    onWillStartLogin?.({
+      provider,
+      consumer: selectedConsumer,
+      autoApply: supportsImmediateApply && autoApplyOnComplete,
+    });
     await controller.start({
       provider,
       purpose,
-      consumer: purpose === "connect_consumer" ? consumer : null,
+      consumer: selectedConsumer,
       method,
       accountId: reauthenticateAccount?.accountId ?? null,
     });
@@ -183,7 +254,10 @@ function LoginDialogContent({
             {session.canRetry ? (
               <Button
                 disabled={controller.submitting}
-                onClick={() => void controller.retry()}
+                onClick={() => {
+                  onWillRetryLogin?.();
+                  void controller.retry();
+                }}
               >
                 重新登录
               </Button>
@@ -191,9 +265,10 @@ function LoginDialogContent({
             <Button
               className="fy-control-button-primary"
               ref={finishRef}
+              disabled={autoApplyState.status === "applying"}
               onClick={finish}
             >
-              完成
+              {autoApplyState.status === "applying" ? "正在应用…" : "完成"}
             </Button>
           </>
         );
@@ -307,11 +382,31 @@ function LoginDialogContent({
               tone={session.terminal ? "accent" : "neutral"}
             />
             {session.consumer ? (
-              <span>用于 {managedAuthConsumerLabel(session.consumer)}</span>
+              <span>
+                {autoApplyState.status === "applying"
+                  ? `正在将账号应用到 ${managedAuthConsumerLabel(session.consumer)}…`
+                  : autoApplyState.status === "applied"
+                    ? autoApplyState.pendingRestart
+                      ? `已自动应用到 ${managedAuthConsumerLabel(session.consumer)}（重启后生效）`
+                      : `已自动应用到 ${managedAuthConsumerLabel(session.consumer)}`
+                    : autoApplyState.status === "partial"
+                      ? `账号已保存；自动应用仅部分完成，请到软件连接核对 ${managedAuthConsumerLabel(session.consumer)}`
+                      : autoApplyState.status === "failed"
+                        ? `账号已保存；未能自动应用到 ${managedAuthConsumerLabel(session.consumer)}`
+                        : supportsImmediateApply &&
+                            autoApplyOnComplete &&
+                            !session.terminal
+                          ? `授权完成后将立即应用到 ${managedAuthConsumerLabel(session.consumer)}`
+                          : `保存用于 ${managedAuthConsumerLabel(session.consumer)} 的账号；连接前仍需确认文件更改`}
+              </span>
             ) : (
               <span>仅保存账号</span>
             )}
           </div>
+          {autoApplyState.status === "partial" ||
+          autoApplyState.status === "failed" ? (
+            <InlineNotice tone="warning">{autoApplyState.message}</InlineNotice>
+          ) : null}
           {session.method === "device_code" && session.userCode ? (
             <section className="fy-auth-device-code" aria-label="设备码登录">
               <p>在 {session.officialHost} 的官方页面输入以下设备码：</p>
@@ -423,6 +518,18 @@ function LoginDialogContent({
                   连接 {managedAuthConsumerLabel(candidate)}
                 </label>
               ))}
+              {supportsImmediateApply ? (
+                <label className="fy-auth-auto-apply-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={autoApplyOnComplete}
+                    onChange={(event) =>
+                      setAutoApplyOnComplete(event.currentTarget.checked)
+                    }
+                  />
+                  授权完成后立即应用到所选软件
+                </label>
+              ) : null}
             </fieldset>
           )}
           {provider === "openai" &&

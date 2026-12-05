@@ -15,6 +15,9 @@ use super::{SkillService, ZipInstallProvenance, SKILL_DISCOVERY_MAX_LIMIT};
 
 // skills.sh API types -------------------------------------------------------
 
+const SKILLS_SH_MIN_QUERY_CHARS: usize = 2;
+const SKILLS_SH_DEFAULT_LIMIT: usize = 30;
+
 #[derive(Debug, Clone, Deserialize)]
 struct SkillsShApiResponse {
     pub query: String,
@@ -35,6 +38,8 @@ struct SkillsShApiSkill {
     pub name: String,
     pub installs: u64,
     pub source: String,
+    #[serde(default, rename = "compatibleApps")]
+    compatible_apps: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +53,9 @@ pub struct SkillsShSearchResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillsShDiscoverableSkill {
+    pub source: String,
+    #[serde(default)]
+    pub compatible_apps: Vec<SkillTargetId>,
     pub key: String,
     pub name: String,
     pub directory: String,
@@ -123,6 +131,8 @@ struct SkillHubApiSkill {
     installs: Option<u64>,
     #[serde(default)]
     category: Option<String>,
+    #[serde(default, rename = "compatibleApps")]
+    compatible_apps: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +155,9 @@ pub struct SkillHubCategory {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillHubDiscoverableSkill {
+    pub source: String,
+    #[serde(default)]
+    pub compatible_apps: Vec<SkillTargetId>,
     pub key: String,
     pub slug: String,
     pub name: String,
@@ -180,20 +193,36 @@ fn official_skillhub_categories() -> Vec<SkillHubCategory> {
         .collect()
 }
 
+fn clamp_skills_sh_limit(limit: usize) -> usize {
+    limit.clamp(SKILLS_SH_DEFAULT_LIMIT, SKILL_DISCOVERY_MAX_LIMIT)
+}
+
+fn skills_sh_search_url(query: &str, limit: usize) -> Result<url::Url> {
+    let url = url::Url::parse_with_params(
+        "https://skills.sh/api/search",
+        &[("q", query), ("limit", &limit.to_string())],
+    )?;
+    Ok(url)
+}
+
 pub(super) async fn search_skills_sh(
     query: &str,
     limit: usize,
-    offset: usize,
+    _offset: usize,
 ) -> Result<SkillsShSearchResult> {
+    let trimmed = query.trim();
+    if trimmed.chars().count() < SKILLS_SH_MIN_QUERY_CHARS {
+        return Ok(SkillsShSearchResult {
+            skills: Vec::new(),
+            total_count: 0,
+            query: trimmed.to_string(),
+        });
+    }
+    // Live skills.sh ignores `offset` and caps `count = skills.len()`.
+    // Request a generous single-page batch without offset.
+    let effective_limit = clamp_skills_sh_limit(limit);
     let client = crate::proxy::http_client::get();
-    let url = url::Url::parse_with_params(
-        "https://skills.sh/api/search",
-        &[
-            ("q", query),
-            ("limit", &limit.to_string()),
-            ("offset", &offset.to_string()),
-        ],
-    )?;
+    let url = skills_sh_search_url(trimmed, effective_limit)?;
     let resp = client
         .get(url)
         .timeout(Duration::from_secs(10))
@@ -206,32 +235,34 @@ pub(super) async fn search_skills_sh(
     let skills = resp
         .skills
         .into_iter()
-        .filter_map(|skill| {
-            let parts: Vec<&str> = skill.source.splitn(2, '/').collect();
-            if parts.len() != 2 {
-                return None;
-            }
-            let (owner, repo) = (parts[0].to_string(), parts[1].to_string());
-            if SkillService::validate_repo_ref(&owner, &repo, "main").is_err() {
-                return None;
-            }
-            Some(SkillsShDiscoverableSkill {
-                key: skill.id,
-                name: skill.name,
-                directory: skill.skill_id,
-                repo_owner: owner.clone(),
-                repo_name: repo.clone(),
-                repo_branch: "main".to_string(),
-                installs: skill.installs,
-                readme_url: Some(format!("https://github.com/{owner}/{repo}")),
-            })
-        })
+        .filter_map(map_skills_sh_item)
         .collect();
 
     Ok(SkillsShSearchResult {
         skills,
         total_count: resp.count,
         query: resp.query,
+    })
+}
+
+fn map_skills_sh_item(skill: SkillsShApiSkill) -> Option<SkillsShDiscoverableSkill> {
+    let (owner, repo) = skill.source.split_once('/')?;
+    SkillService::validate_repo_ref(owner, repo, SkillService::DEFAULT_REPO_REF).ok()?;
+    if !is_valid_skillhub_slug(&skill.skill_id) {
+        return None;
+    }
+    Some(SkillsShDiscoverableSkill {
+        source: "skills_sh".into(),
+        compatible_apps: super::preview::compatible_apps(&skill.compatible_apps),
+        key: skill.id,
+        name: skill.name,
+        directory: skill.skill_id,
+        repo_owner: owner.into(),
+        repo_name: repo.into(),
+        // Both preview and installation resolve HEAD against the repository default.
+        repo_branch: SkillService::DEFAULT_REPO_REF.into(),
+        installs: skill.installs,
+        readme_url: Some(format!("https://github.com/{owner}/{repo}")),
     })
 }
 
@@ -367,6 +398,8 @@ fn map_skillhub_item(item: SkillHubApiSkill) -> Option<SkillHubDiscoverableSkill
     ])
     .unwrap_or_default();
     Some(SkillHubDiscoverableSkill {
+        source: "skillhub".into(),
+        compatible_apps: super::preview::compatible_apps(&item.compatible_apps),
         key: format!("skillhub:{}", item.slug),
         slug: item.slug.clone(),
         name,
@@ -522,6 +555,47 @@ mod tests {
     }
 
     #[test]
+    fn maps_only_explicit_compatible_target_ids() {
+        use serde_json::json;
+        for (input, expected) in [
+            (
+                json!(["codex", "unknown", 42, "codex", "Claude"]),
+                vec![SkillTargetId::Codex],
+            ),
+            (json!("all"), vec![]),
+            (json!({"codex": true}), vec![]),
+            (json!(null), vec![]),
+        ] {
+            let sh = serde_json::from_value(json!({
+                "id":"org/repo/skill", "skillId":"skill", "name":"Skill", "installs":42,
+                "source":"org/repo", "compatibleApps":input
+            }))
+            .unwrap();
+            let sh = map_skills_sh_item(sh).unwrap();
+            let hub =
+                serde_json::from_value(json!({"slug":"skill","compatibleApps":input})).unwrap();
+            let hub = map_skillhub_item(hub).unwrap();
+            assert_eq!(sh.source, "skills_sh");
+            assert_eq!(sh.repo_branch, "HEAD");
+            assert_eq!(hub.source, "skillhub");
+            assert_eq!(sh.compatible_apps, expected);
+            assert_eq!(hub.compatible_apps, expected);
+        }
+    }
+
+    #[test]
+    fn requires_exact_single_segment_skills_sh_directory() {
+        for id in ["", ".", "..", ".hidden", " skill", "a b", "a/b", r"a\b"] {
+            let row = serde_json::from_value(serde_json::json!({
+                "id":"org/repo/skill", "skillId":id, "name":"Skill", "installs":1,
+                "source":"org/repo"
+            }))
+            .unwrap();
+            assert!(map_skills_sh_item(row).is_none(), "{id:?}");
+        }
+    }
+
+    #[test]
     fn page_size_defaults_to_21_and_clamps_page_size_only() {
         assert_eq!(clamp_skillhub_page_size(0), 21);
         assert_eq!(clamp_skillhub_page_size(21), 21);
@@ -535,5 +609,28 @@ mod tests {
             .query_pairs()
             .any(|(key, value)| key == "page" && value == "2"));
         assert_eq!(official_skillhub_categories().len(), 12);
+    }
+
+    #[tokio::test]
+    async fn skills_sh_short_or_empty_query_returns_empty_without_network() {
+        for raw in ["", "   ", "a", " x ", "周"] {
+            let result = search_skills_sh(raw, 21, 0).await.unwrap();
+            assert!(result.skills.is_empty(), "{raw:?}");
+            assert_eq!(result.total_count, 0, "{raw:?}");
+            assert_eq!(result.query, raw.trim(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn skills_sh_limit_uses_generous_single_page_batch_without_offset() {
+        assert_eq!(clamp_skills_sh_limit(0), 30);
+        assert_eq!(clamp_skills_sh_limit(21), 30);
+        assert_eq!(clamp_skills_sh_limit(40), 40);
+        assert_eq!(clamp_skills_sh_limit(100), 50);
+        let url = skills_sh_search_url("review", clamp_skills_sh_limit(21)).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://skills.sh/api/search?q=review&limit=30"
+        );
     }
 }
