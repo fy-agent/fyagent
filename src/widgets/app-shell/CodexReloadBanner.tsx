@@ -85,7 +85,7 @@ export default function CodexReloadBanner() {
           : "Codex 命令行后台服务当前未运行，无需重启。",
       );
     } catch {
-      setFeedback("重启 Codex 命令行服务失败，请稍后在终端手动重试。");
+      setFeedback("重启 Codex 服务未成功，可点击重试或重新打开软件。");
     } finally {
       setRestarting(false);
     }

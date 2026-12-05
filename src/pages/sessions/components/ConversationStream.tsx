@@ -208,7 +208,7 @@ export function ConversationStream({
               <header className="fy-message-header">
                 <div className="fy-message-role-tag role-indeterminate">
                   <WarningIcon size={14} weight="bold" />
-                  <span>最终答复待判定（无法确认是否为最终答复）</span>
+                  <span>本轮未生成完整回复</span>
                 </div>
               </header>
               <div className="fy-indeterminate-notice">
@@ -225,7 +225,7 @@ export function ConversationStream({
             <article className="fy-message-card fy-message-incomplete">
               <header className="fy-message-header">
                 <div className="fy-message-role-tag role-incomplete">
-                  <span>轮次未完成 · 等待模型答复中被中断</span>
+                  <span>本轮未生成完整回复</span>
                 </div>
               </header>
               <div className="fy-incomplete-notice">

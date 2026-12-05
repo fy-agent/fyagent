@@ -27,7 +27,8 @@ interface FeatureContextValue {
   ports: FeaturePorts;
   installTarget: SkillTargetId;
   setInstallTarget: (target: SkillTargetId) => void;
-  notify: (message: Omit<ToastMessage, "id">) => void;
+  notify: (message: Omit<ToastMessage, "id">) => number;
+  dismissToast: (id: number) => void;
 }
 
 export interface OpenExternalOptions {
@@ -75,26 +76,36 @@ export function FeatureProvider({
   const [queryClient] = useState(createFeatureQueryClient);
   const [installTarget, setInstallTarget] = useState<SkillTargetId>("claude");
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const toastTimers = useRef(new Set<number>());
+  const toastTimers = useRef(new Map<number, number>());
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimers.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimers.current.delete(id);
+    }
+    setToasts((current) => current.filter((toast) => toast.id !== id));
+  }, []);
   const notify = useCallback((message: Omit<ToastMessage, "id">) => {
     const id = Date.now() + Math.random();
     setToasts((current) => [...current, { ...message, id }]);
     const timer = window.setTimeout(() => {
-      toastTimers.current.delete(timer);
+      toastTimers.current.delete(id);
       setToasts((current) => current.filter((toast) => toast.id !== id));
     }, 4200);
-    toastTimers.current.add(timer);
+    toastTimers.current.set(id, timer);
+    return id;
   }, []);
   useEffect(
     () => () => {
-      for (const timer of toastTimers.current) window.clearTimeout(timer);
+      for (const timer of toastTimers.current.values())
+        window.clearTimeout(timer);
       toastTimers.current.clear();
     },
     [],
   );
   const value = useMemo(
-    () => ({ ports, installTarget, setInstallTarget, notify }),
-    [installTarget, notify, ports],
+    () => ({ ports, installTarget, setInstallTarget, notify, dismissToast }),
+    [dismissToast, installTarget, notify, ports],
   );
   const openLock = useRef(false);
   const [openingUrl, setOpeningUrl] = useState<string | null>(null);

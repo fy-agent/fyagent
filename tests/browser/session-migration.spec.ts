@@ -200,7 +200,7 @@ test("keeps same-body sources distinct and preserves consecutive unfinished user
     await expect(page.getByText(body, { exact: true })).toBeVisible();
   }
   await expect(
-    page.getByText("轮次未完成 · 等待模型答复中被中断", { exact: true }),
+    page.getByText("本轮未生成完整回复", { exact: true }),
   ).toHaveCount(2);
   await expect(
     page.getByText(/LEAK_(?:TOOL|PROGRESS|REASONING|FILE)/u),
@@ -226,9 +226,9 @@ test("keeps disabled capability gated, collapses diagnostics by default, and omi
   await expect(
     page.getByRole("button", { name: "标记：我已手动续聊" }),
   ).toHaveCount(0);
-  await expect(
-    page.getByRole("button", { name: "系统读回核验" }),
-  ).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "系统读回核验" })).toHaveCount(
+    0,
+  );
   await expect(page.getByRole("button", { name: "返回列表" })).toHaveCount(0);
 
   const diagnostics = page.locator("details.fy-advanced-diagnostics");

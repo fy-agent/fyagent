@@ -162,9 +162,15 @@ export interface ImportPackageDialogProps {
   originRef: DialogOriginRef | undefined;
   onImportSuccess?: (
     attempts: RestoreAttempt[],
-    meta?: { autoVerified: boolean },
+    meta?: {
+      autoVerified: boolean;
+      completeSelection?: boolean;
+      packageKey?: string;
+      requestId?: string;
+    },
   ) => void;
   onReviewRestore?: () => Promise<RestoreAttempt[]>;
+  onReviewResolved?: (attempts: RestoreAttempt[], requestId?: string) => void;
   onVerifyReadback?: (attemptId: string) => Promise<RestoreAttempt>;
   onOpenRestoredSession?: (
     attemptId: string,
@@ -184,6 +190,7 @@ export function ImportPackageDialog({
   originRef,
   onImportSuccess,
   onReviewRestore,
+  onReviewResolved,
   onVerifyReadback,
   onOpenRestoredSession,
 }: ImportPackageDialogProps) {
@@ -225,6 +232,7 @@ export function ImportPackageDialog({
   const bindingKeyRef = useRef<string>("");
   const requestIdRef = useRef<string>("");
   const frozenRequestRef = useRef<RestoreRequest | null>(null);
+  const notifiedSuccessKeyRef = useRef<string | null>(null);
   const [frozenRequest, setFrozenRequest] = useState<RestoreRequest | null>(
     null,
   );
@@ -289,6 +297,26 @@ export function ImportPackageDialog({
     }
   };
 
+  const clearAttemptContext = useCallback(() => {
+    bindingKeyRef.current = "";
+    requestIdRef.current = "";
+    frozenRequestRef.current = null;
+    notifiedSuccessKeyRef.current = null;
+    setFrozenRequest(null);
+    setRestoreResult(null);
+    setRestoreError(null);
+    setUnconfirmedRequest(false);
+  }, []);
+
+  const computeSuccessKey = (
+    pkgKey: string | undefined,
+    attempts: RestoreAttempt[],
+  ) =>
+    `${pkgKey ?? ""}::${attempts
+      .map((a) => `${a.attemptId}:${a.stage}`)
+      .sort()
+      .join(",")}`;
+
   const handleReadPackage = useCallback(
     async (overridePath?: string) => {
       if (bindingLocked || readingRef.current) return;
@@ -303,6 +331,7 @@ export function ImportPackageDialog({
         return;
       }
       readingRef.current = true;
+      clearAttemptContext();
       setReadError(null);
       setIsReading(true);
       const token = ++activeExecutionTokenRef.current;
@@ -343,7 +372,7 @@ export function ImportPackageDialog({
         }
       }
     },
-    [bindingLocked, onReadPackage, packagePath],
+    [bindingLocked, clearAttemptContext, onReadPackage, packagePath],
   );
 
   const handleDroppedFilePath = useCallback(
@@ -541,7 +570,7 @@ export function ImportPackageDialog({
               phase: "目标读回校验失败",
               message: parseMigrationError(verified.lastError).message,
               nextStep:
-                "草稿和已写入事实已保留。可点击「重新校验」或核对恢复回执，不再次写入。",
+                "草稿和已写入记录已保留。可点击「重新校验」或重新核对导入结果，不再次写入。",
             };
           }
         } catch (error) {
@@ -552,7 +581,7 @@ export function ImportPackageDialog({
               phase: "目标读回调用失败",
               message: parseMigrationError(error).message,
               nextStep:
-                "草稿和已写入事实已保留。可点击「重新校验」或核对恢复回执，不再次写入。",
+                "草稿和已写入记录已保留。可点击「重新校验」或重新核对导入结果，不再次写入。",
             };
           }
         }
@@ -623,6 +652,8 @@ export function ImportPackageDialog({
       return;
     }
 
+    notifiedSuccessKeyRef.current = null;
+    setRestoreResult(null);
     setRestoreError(null);
     setIsRestoring(true);
 
@@ -645,9 +676,9 @@ export function ImportPackageDialog({
       (currentBindingKey !== bindingKeyRef.current || !requestId)
     ) {
       requestId = crypto.randomUUID();
-      requestIdRef.current = requestId;
       bindingKeyRef.current = currentBindingKey;
     }
+    requestIdRef.current = requestId;
 
     try {
       const request: RestoreRequest = retryRequest || {
@@ -678,21 +709,43 @@ export function ImportPackageDialog({
       if (readbackFailure) {
         setRestoreError(readbackFailure);
       }
+      const completeSelection =
+        request.snapshotIds.length > 0 &&
+        request.snapshotIds.every((id) =>
+          finalAttempts.some(
+            (attempt) =>
+              attempt.snapshotId === id &&
+              attempt.targetProviderId === request.targetProviderId,
+          ),
+        );
       setUnconfirmedRequest(
         hasUnconfirmedRestore(finalAttempts) ||
           (finalAttempts.some((attempt) => attempt.stage === "failed") &&
             !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)) ||
-          !request.snapshotIds.every((id) =>
-            finalAttempts.some(
-              (attempt) =>
-                attempt.snapshotId === id &&
-                attempt.targetProviderId === request.targetProviderId,
-            ),
-          ),
+          !completeSelection,
       );
-      onImportSuccess?.(finalAttempts, { autoVerified: ranAutoVerify });
+      const pkgKey = `${request.packagePath}::${readResult.package.sessions
+        .map((s) => s.snapshotId)
+        .sort()
+        .join(",")}`;
+      if (
+        completeSelection &&
+        classifyRestoreResults(finalAttempts).isAllCleanSuccess
+      ) {
+        notifiedSuccessKeyRef.current = computeSuccessKey(
+          pkgKey,
+          finalAttempts,
+        );
+      }
+      onImportSuccess?.(finalAttempts, {
+        autoVerified: ranAutoVerify,
+        completeSelection,
+        packageKey: pkgKey,
+        requestId: request.requestId,
+      });
     } catch (err) {
       if (executionToken !== activeExecutionTokenRef.current) return;
+      setRestoreResult(null);
       setUnconfirmedRequest(true);
       setRestoreError(unresolvedRestoreFeedback(err));
     } finally {
@@ -718,10 +771,14 @@ export function ImportPackageDialog({
             (previous) => previous.attemptId === attempt.attemptId,
           ),
       );
-      const selected = Array.from(selectedSnapshotIds);
+      const expectedSnapshotIds = frozenRequestRef.current
+        ? frozenRequestRef.current.snapshotIds
+        : restoreResult
+          ? restoreResult.map((item) => item.snapshotId)
+          : Array.from(selectedSnapshotIds);
       const complete =
-        selected.length > 0 &&
-        selected.every((id) =>
+        expectedSnapshotIds.length > 0 &&
+        expectedSnapshotIds.every((id) =>
           relevant.some(
             (attempt) =>
               attempt.snapshotId === id &&
@@ -736,19 +793,47 @@ export function ImportPackageDialog({
         return;
       }
 
-      const { finalAttempts, readbackFailure, ranAutoVerify } =
-        await runAutoReadback(relevant, token);
+      const { finalAttempts, readbackFailure } = await runAutoReadback(
+        relevant,
+        token,
+      );
       if (token !== activeExecutionTokenRef.current) return;
 
       setRestoreResult(finalAttempts);
       setRestoreError(readbackFailure);
-      setUnconfirmedRequest(
+      const nextUnconfirmed =
         hasUnconfirmedRestore(finalAttempts) ||
-          (finalAttempts.some((attempt) => attempt.stage === "failed") &&
-            !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current)),
-      );
-      if (ranAutoVerify && !readbackFailure) {
-        onImportSuccess?.(finalAttempts, { autoVerified: true });
+        (finalAttempts.some((attempt) => attempt.stage === "failed") &&
+          !canRetryRestoreRequest(finalAttempts, frozenRequestRef.current));
+      setUnconfirmedRequest(nextUnconfirmed);
+      if (
+        !nextUnconfirmed &&
+        !finalAttempts.some(
+          (attempt) => attempt.stage === "needsReconciliation",
+        )
+      ) {
+        onReviewResolved?.(finalAttempts, frozenRequestRef.current?.requestId);
+      }
+      if (
+        !readbackFailure &&
+        classifyRestoreResults(finalAttempts).isAllCleanSuccess
+      ) {
+        const pkgKey = readResult
+          ? `${packagePath.trim()}::${readResult.package.sessions
+              .map((s) => s.snapshotId)
+              .sort()
+              .join(",")}`
+          : undefined;
+        const successKey = computeSuccessKey(pkgKey, finalAttempts);
+        if (notifiedSuccessKeyRef.current !== successKey) {
+          notifiedSuccessKeyRef.current = successKey;
+          onImportSuccess?.(finalAttempts, {
+            autoVerified: true,
+            completeSelection: true,
+            packageKey: pkgKey,
+            requestId: frozenRequestRef.current?.requestId,
+          });
+        }
       }
     } catch (err) {
       if (token === activeExecutionTokenRef.current)
@@ -779,25 +864,58 @@ export function ImportPackageDialog({
           phase: "目标读回校验失败",
           message: parseMigrationError(failedReadback.lastError).message,
           nextStep:
-            "草稿和已写入事实已保留。可点击「重新校验」或核对恢复回执，不再次写入。",
+            "草稿和已写入记录已保留。可点击「重新校验」或重新核对导入结果，不再次写入。",
         });
       } else {
         setRestoreError(null);
       }
-      setUnconfirmedRequest(
-        hasUnconfirmedRestore(next) ||
-          (next.some((item) => item.stage === "failed") &&
-            !canRetryRestoreRequest(next, frozenRequestRef.current)) ||
-          !Array.from(selectedSnapshotIds).every((id) =>
-            next.some(
-              (item) =>
-                item.snapshotId === id &&
-                item.targetProviderId === selectedTargetProviderId,
-            ),
+      const expectedSnapshotIds = frozenRequestRef.current
+        ? frozenRequestRef.current.snapshotIds
+        : next.map((item) => item.snapshotId);
+      const completeSelection =
+        expectedSnapshotIds.length > 0 &&
+        expectedSnapshotIds.every((id) =>
+          next.some(
+            (item) =>
+              item.snapshotId === id &&
+              item.targetProviderId === selectedTargetProviderId,
           ),
-      );
-      if (classifyRestoreResults(next).isAllCleanSuccess) {
-        onImportSuccess?.(next, { autoVerified: true });
+        );
+      const nextUnconfirmed =
+        hasUnconfirmedRestore(next) ||
+        (next.some((item) => item.stage === "failed") &&
+          !canRetryRestoreRequest(next, frozenRequestRef.current)) ||
+        !completeSelection;
+      setUnconfirmedRequest(nextUnconfirmed);
+      if (
+        completeSelection &&
+        !nextUnconfirmed &&
+        !next.some((item) => item.stage === "needsReconciliation")
+      ) {
+        onReviewResolved?.(next, frozenRequestRef.current?.requestId);
+      }
+      if (
+        completeSelection &&
+        classifyRestoreResults(next, {
+          hasIncompleteSelection: !completeSelection,
+        }).isAllCleanSuccess
+      ) {
+        const pkgKey = readResult
+          ? `${packagePath.trim()}::${readResult.package.sessions
+              .map((s) => s.snapshotId)
+              .sort()
+              .join(",")}`
+          : undefined;
+        const successKey = computeSuccessKey(pkgKey, next);
+        if (notifiedSuccessKeyRef.current !== successKey) {
+          notifiedSuccessKeyRef.current = successKey;
+          onImportSuccess?.(next, {
+            autoVerified: true,
+            completeSelection: true,
+            packageKey: pkgKey,
+            requestId: frozenRequestRef.current?.requestId,
+          });
+        }
       }
     } catch (error) {
       if (token === activeExecutionTokenRef.current)
@@ -806,7 +924,7 @@ export function ImportPackageDialog({
           phase: "目标读回调用失败",
           message: parseMigrationError(error).message,
           nextStep:
-            "草稿和已写入事实已保留。可点击「重新校验」或核对恢复回执，不再次写入。",
+            "草稿和已写入记录已保留。可点击「重新校验」或重新核对导入结果，不再次写入。",
         });
     } finally {
       if (token === activeExecutionTokenRef.current) setReviewing(false);
@@ -829,6 +947,7 @@ export function ImportPackageDialog({
     bindingKeyRef.current = "";
     requestIdRef.current = "";
     frozenRequestRef.current = null;
+    notifiedSuccessKeyRef.current = null;
     setFrozenRequest(null);
     setIsRestoring(false);
     setIsAutoVerifying(false);
@@ -845,21 +964,36 @@ export function ImportPackageDialog({
   };
 
   // Determine result banner presentation using shared classifier
-  const classification = classifyRestoreResults(
+  const expectedSnapshotIds = frozenRequest
+    ? frozenRequest.snapshotIds
+    : restoreResult
+      ? restoreResult.map((attempt) => attempt.snapshotId)
+      : Array.from(selectedSnapshotIds);
+  const hasIncompleteSelection = Boolean(
     restoreResult &&
-      !Array.from(selectedSnapshotIds).every((id) =>
+      restoreResult.length > 0 &&
+      !expectedSnapshotIds.every((id) =>
         restoreResult.some(
           (attempt) =>
             attempt.snapshotId === id &&
             attempt.targetProviderId === selectedTargetProviderId,
         ),
-      )
-      ? []
-      : restoreResult,
+      ),
   );
   const canRetry = restoreResult
     ? canRetryRestoreRequest(restoreResult, frozenRequest)
     : false;
+  const canRetryButtonEnabled =
+    canRetry &&
+    !unconfirmedRequest &&
+    !isRestoring &&
+    !isAutoVerifying &&
+    !reviewing &&
+    probeSupport.supported;
+  const classification = classifyRestoreResults(restoreResult, {
+    hasIncompleteSelection,
+    canRetryBatch: canRetryButtonEnabled,
+  });
 
   const targetProviderLabel =
     PROVIDER_LABELS[selectedTargetProviderId] ?? selectedTargetProviderId;
@@ -892,20 +1026,14 @@ export function ImportPackageDialog({
                 canRetry
               }
               onClick={() => {
-                setRestoreResult(null);
-                setRestoreError(null);
+                clearAttemptContext();
               }}
             >
               重新配置
             </Button>
             {canRetry && (
               <Button
-                disabled={
-                  isRestoring ||
-                  isAutoVerifying ||
-                  reviewing ||
-                  !probeSupport.supported
-                }
+                disabled={!canRetryButtonEnabled}
                 onClick={() => {
                   if (frozenRequestRef.current)
                     void handleExecuteRestore(frozenRequestRef.current);
@@ -923,7 +1051,7 @@ export function ImportPackageDialog({
                 disabled={reviewing || isRestoring || isAutoVerifying}
                 onClick={() => void handleReviewRestore()}
               >
-                {reviewing ? "正在核对…" : "核对恢复回执"}
+                {reviewing ? "正在核对…" : "重新核对导入结果"}
               </Button>
             )}
             {canOpenSingleRestored && restoreResult?.[0] && (
@@ -973,8 +1101,8 @@ export function ImportPackageDialog({
             <Button
               disabled={bindingLocked}
               onClick={() => {
+                clearAttemptContext();
                 setReadResult(null);
-                setRestoreError(null);
               }}
             >
               上一步
@@ -1154,12 +1282,18 @@ export function ImportPackageDialog({
                 </div>
                 <p className="fy-conflict-desc">
                   {probeSupport.reason ||
-                    "当前客户端未安装或版本不受支持，禁止执行写入恢复。"}
+                    (unconfirmedRequest || isRestoring || isAutoVerifying
+                      ? "当前客户端暂不可用，请先检查软件安装与运行状态。"
+                      : "当前客户端未安装或版本不受支持，禁止执行写入恢复。")}
                 </p>
                 <p className="fy-conflict-desc">
-                  {localProbes === null
-                    ? "等待本次探测结果，尚未调用目标恢复。"
-                    : "目标能力拒绝：未调用目标恢复，未写入目标会话。"}
+                  {unconfirmedRequest || isRestoring || isAutoVerifying
+                    ? localProbes === null
+                      ? "正在检测目标软件状态；本轮导入结果待核对，请勿重复提交。"
+                      : "当前无法连接目标软件，请先检查软件状态后再重新核对导入结果。"
+                    : localProbes === null
+                      ? "等待本次探测结果，尚未调用目标恢复。"
+                      : "目标能力拒绝：未调用目标恢复，未写入目标会话。"}
                 </p>
               </div>
             ) : (

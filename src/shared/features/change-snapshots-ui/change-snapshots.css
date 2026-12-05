@@ -9,6 +9,11 @@
   pointer-events: none;
 }
 
+body:has([role="dialog"]:not([aria-label="变更历史与备份恢复"]))
+  .fy-undo-toast-region {
+  z-index: 190;
+}
+
 .fy-undo-toast {
   pointer-events: auto;
   display: grid;

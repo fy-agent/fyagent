@@ -44,8 +44,11 @@ import {
 } from "../../shared/features/session-migration";
 
 import {
+  canRetryRestoreRequest,
+  hasUnconfirmedRestore,
   readFailureFeedback,
   restoreAttemptFeedback,
+  unresolvedRestoreFeedback,
   type SessionFailureFeedback,
 } from "./failure-feedback";
 import type { ConversationTurn } from "./components/ConversationStream";
@@ -96,9 +99,47 @@ function getAttemptSeverityRank(stage: RestoreStage): number {
   }
 }
 
+function mergeRestoreAttempts(
+  base: RestoreAttempt[],
+  reconciled: RestoreAttempt[],
+): RestoreAttempt[] {
+  if (reconciled.length === 0) return base;
+  const byId = new Map<string, RestoreAttempt>();
+  for (const item of base) {
+    byId.set(item.attemptId, item);
+  }
+  for (const item of reconciled) {
+    const existing = byId.get(item.attemptId);
+    if (!existing || item.updatedAt >= existing.updatedAt) {
+      byId.set(item.attemptId, item);
+    }
+  }
+  return Array.from(byId.values());
+}
+
+type ActiveRestoreContext = {
+  packageKey: string | null;
+  request: RestoreRequest;
+  unresolved: boolean;
+};
+
+function isCoveredByUnresolvedRequest(
+  attempt: RestoreAttempt,
+  activeContext: ActiveRestoreContext | null,
+): boolean {
+  if (!activeContext?.unresolved) return false;
+  if (attempt.requestId === activeContext.request.requestId) return true;
+  return (
+    activeContext.request.requestKind === "defaultImport" &&
+    attempt.requestKind === "defaultImport" &&
+    attempt.targetProviderId === activeContext.request.targetProviderId &&
+    activeContext.request.snapshotIds.includes(attempt.snapshotId)
+  );
+}
+
 export function SessionsPage() {
   const { isNative } = detectRuntime();
-  const { ports, notify } = useFeatures();
+  const { ports, notify, dismissToast } = useFeatures();
   const queryClient = useQueryClient();
   const visible = usePersistentVisibility();
   const pageRef = useRef<HTMLDivElement>(null);
@@ -129,8 +170,11 @@ export function SessionsPage() {
     enabled: isNative && visible,
   });
 
+  const [unresolvedContext, setUnresolvedContext] =
+    useState<ActiveRestoreContext | null>(null);
+
   const {
-    data: attempts = [],
+    data: rawAttempts = [],
     isError: attemptsError,
     error: attemptsLoadError,
     refetch: refetchAttempts,
@@ -139,6 +183,19 @@ export function SessionsPage() {
     queryFn: async () => ports.sessions.listRestoreAttempts(),
     enabled: isNative && visible,
   });
+
+  const attempts = useMemo(
+    () =>
+      unresolvedContext?.unresolved
+        ? rawAttempts.map((item) =>
+            item.stage === "failed" &&
+            isCoveredByUnresolvedRequest(item, unresolvedContext)
+              ? { ...item, stage: "needsReconciliation" as const }
+              : item,
+          )
+        : rawAttempts,
+    [rawAttempts, unresolvedContext],
+  );
 
   const { data: localProbes = {}, refetch: refetchLocalProbes } = useQuery<
     Record<string, LocalProviderProbe>
@@ -639,22 +696,101 @@ export function SessionsPage() {
     [ports.sessions],
   );
 
+  const currentImportPackageKeyRef = useRef<string | null>(null);
+  const lastRestoreToastIdRef = useRef<number | null>(null);
+  const lastRestoreContextRef = useRef<ActiveRestoreContext | null>(null);
+
+  const clearLastRestoreToast = useCallback(() => {
+    if (lastRestoreContextRef.current) {
+      lastRestoreContextRef.current.unresolved = false;
+    }
+    setUnresolvedContext(null);
+    if (lastRestoreToastIdRef.current !== null) {
+      dismissToast(lastRestoreToastIdRef.current);
+      lastRestoreToastIdRef.current = null;
+    }
+  }, [dismissToast]);
+
+  const isCompleteRestoreSelection = (
+    request: RestoreRequest | null,
+    returnedAttempts: RestoreAttempt[],
+  ) => {
+    if (!request || request.snapshotIds.length === 0) return false;
+    return request.snapshotIds.every((id) =>
+      returnedAttempts.some(
+        (attempt) =>
+          attempt.snapshotId === id &&
+          attempt.targetProviderId === request.targetProviderId,
+      ),
+    );
+  };
+
+  const isRequestReconciliationResolved = (
+    request: RestoreRequest | null,
+    matchingAttempts: RestoreAttempt[],
+  ) => {
+    if (!request || !isCompleteRestoreSelection(request, matchingAttempts)) {
+      return false;
+    }
+    const selectedSet = new Set(request.snapshotIds);
+    const relevant = matchingAttempts.filter(
+      (attempt) =>
+        selectedSet.has(attempt.snapshotId) &&
+        attempt.targetProviderId === request.targetProviderId,
+    );
+    return (
+      relevant.length > 0 &&
+      !hasUnconfirmedRestore(relevant) &&
+      !relevant.some((attempt) => attempt.stage === "needsReconciliation")
+    );
+  };
+
   const handleRestore = async (request: RestoreRequest) => {
+    clearLastRestoreToast();
+    lastRestoreContextRef.current = {
+      packageKey: currentImportPackageKeyRef.current,
+      request,
+      unresolved: false,
+    };
     let res: RestoreAttempt[];
     try {
       res = await ports.sessions.restoreSessionPackage(request);
+    } catch (err) {
+      const nextContext: ActiveRestoreContext = {
+        packageKey: currentImportPackageKeyRef.current,
+        request,
+        unresolved: true,
+      };
+      lastRestoreContextRef.current = nextContext;
+      setUnresolvedContext(nextContext);
+      const unresolved = unresolvedRestoreFeedback(err);
+      lastRestoreToastIdRef.current = notify({
+        tone: "error",
+        title: unresolved.phase,
+        description: unresolved.nextStep,
+      });
+      throw err;
     } finally {
       await refreshRestoreAttempts().catch(() => undefined);
       void refreshSessions();
     }
-    const classification = classifyRestoreResults(res);
+    const hasIncompleteSelection =
+      res.length > 0 && !isCompleteRestoreSelection(request, res);
+    const canRetryBatch =
+      canRetryRestoreRequest(res, request) &&
+      isProviderRestoreSupported(importProbes?.[request.targetProviderId])
+        .supported;
+    const classification = classifyRestoreResults(res, {
+      hasIncompleteSelection,
+      canRetryBatch,
+    });
 
     if (
       classification.kind === "empty" ||
       classification.kind === "needsReconciliation" ||
       classification.kind === "failed"
     ) {
-      notify({
+      lastRestoreToastIdRef.current = notify({
         tone: "error",
         title: classification.summaryTitle,
         description: classification.summaryDescription,
@@ -664,7 +800,7 @@ export function SessionsPage() {
       (classification.kind === "pending" &&
         !res.some((attempt) => attempt.stage === "nativeWritten"))
     ) {
-      notify({
+      lastRestoreToastIdRef.current = notify({
         tone: "info",
         title: classification.summaryTitle,
         description: classification.summaryDescription,
@@ -672,7 +808,7 @@ export function SessionsPage() {
     } else if (classification.isAllCleanSuccess) {
       const providerLabel =
         PROVIDER_LABELS[request.targetProviderId] ?? request.targetProviderId;
-      notify({
+      lastRestoreToastIdRef.current = notify({
         tone: "success",
         title: `已恢复到 ${providerLabel}`,
         description: `已确认保存 ${res.length} 个会话。${getProviderOpenGuide(request.targetProviderId).nextStepHint}`,
@@ -735,7 +871,7 @@ export function SessionsPage() {
             ...restoreAttemptFeedback(updated),
             phase: "目标读回校验失败",
             message: parseMigrationError(updated.lastError).message,
-            nextStep: "可点击「重新校验」或核对恢复回执，不再次写入。",
+            nextStep: "可点击「重新校验」或重新核对导入结果，不再次写入。",
           };
           setAttemptReadbackError(attempt.attemptId, feedback);
           notify({
@@ -770,7 +906,7 @@ export function SessionsPage() {
           ...restoreAttemptFeedback(attempt),
           phase: "目标读回调用失败",
           message: parseMigrationError(err).message,
-          nextStep: "可点击「重新校验」或核对恢复回执，不再次写入。",
+          nextStep: "可点击「重新校验」或重新核对导入结果，不再次写入。",
         };
         setAttemptReadbackError(attempt.attemptId, feedback);
         notify({
@@ -847,7 +983,7 @@ export function SessionsPage() {
           ...restoreAttemptFeedback(activeAttempt),
           phase: "目标读回校验失败",
           message: parseMigrationError(activeAttempt.lastError).message,
-          nextStep: "可点击「重新校验」或核对恢复回执，不再次写入。",
+          nextStep: "可点击「重新校验」或重新核对导入结果，不再次写入。",
         },
       };
     }
@@ -857,13 +993,33 @@ export function SessionsPage() {
   const handleReviewRestore = async () => {
     setReviewingAttempts(true);
     try {
+      let reconciled: RestoreAttempt[];
       try {
-        await ports.sessions.reconcileRestoreAttempts();
+        reconciled = await ports.sessions.reconcileRestoreAttempts();
       } catch (error) {
         await refreshRestoreAttempts().catch(() => undefined);
         throw error;
       }
-      const receipts = await refreshRestoreAttempts();
+      let receipts: RestoreAttempt[];
+      try {
+        const refreshed = await refreshRestoreAttempts();
+        receipts = mergeRestoreAttempts(refreshed, reconciled);
+        if (reconciled.length > 0) {
+          queryClient.setQueryData(["sessions-attempts"], receipts);
+        }
+      } catch (refreshError) {
+        if (reconciled.length === 0) {
+          throw refreshError;
+        }
+        receipts = reconciled;
+        const cached =
+          queryClient.getQueryData<RestoreAttempt[]>(["sessions-attempts"]) ??
+          rawAttempts;
+        queryClient.setQueryData(
+          ["sessions-attempts"],
+          mergeRestoreAttempts(cached, reconciled),
+        );
+      }
       setReadbackErrors((prev) => {
         if (prev.size === 0) return prev;
         let changed = false;
@@ -1085,15 +1241,38 @@ export function SessionsPage() {
             });
           }}
           onReviewRestoreWithFeedback={(attempt) =>
-            void handleReviewRestore().catch((error) => {
-              if (attempt) {
-                setAttemptReadbackError(attempt.attemptId, {
-                  ...restoreAttemptFeedback(attempt),
-                  phase: "恢复回执核对失败",
-                  message: parseMigrationError(error).message,
-                });
-              }
-            })
+            void handleReviewRestore()
+              .then((receipts) => {
+                const activeContext = lastRestoreContextRef.current;
+                if (!activeContext?.unresolved) return;
+                const matchingActiveReceipts = receipts.filter(
+                  (item) => item.requestId === activeContext.request.requestId,
+                );
+                if (
+                  isRequestReconciliationResolved(
+                    activeContext.request,
+                    matchingActiveReceipts,
+                  )
+                ) {
+                  clearLastRestoreToast();
+                }
+              })
+              .catch((error) => {
+                if (attempt) {
+                  const coveredByUnresolved = isCoveredByUnresolvedRequest(
+                    attempt,
+                    lastRestoreContextRef.current,
+                  );
+                  const baseFeedback = coveredByUnresolved
+                    ? unresolvedRestoreFeedback(error)
+                    : restoreAttemptFeedback(attempt);
+                  setAttemptReadbackError(attempt.attemptId, {
+                    ...baseFeedback,
+                    phase: "导入结果核对失败",
+                    message: parseMigrationError(error).message,
+                  });
+                }
+              })
           }
           onVerifyReadback={() =>
             void handleVerifyReadback(activeAttempt ?? undefined)
@@ -1120,9 +1299,40 @@ export function SessionsPage() {
       <ImportPackageDialog
         open={importOpen}
         onOpenChange={setImportOpen}
-        onReadPackage={(path) => ports.sessions.readSessionPackage(path)}
+        onReadPackage={async (path) => {
+          clearLastRestoreToast();
+          const res = await ports.sessions.readSessionPackage(path);
+          currentImportPackageKeyRef.current = `${path.trim()}::${res.package.sessions
+            .map((s) => s.snapshotId)
+            .sort()
+            .join(",")}`;
+          lastRestoreContextRef.current = null;
+          return res;
+        }}
         onRestore={handleRestore}
         onReviewRestore={handleReviewRestore}
+        onReviewResolved={(resolvedAttempts, resolvedRequestId) => {
+          if (
+            hasUnconfirmedRestore(resolvedAttempts) ||
+            resolvedAttempts.some(
+              (attempt) => attempt.stage === "needsReconciliation",
+            )
+          ) {
+            return;
+          }
+          const activeContext = lastRestoreContextRef.current;
+          if (
+            !activeContext?.unresolved ||
+            (resolvedRequestId !== undefined &&
+              activeContext.request.requestId === resolvedRequestId &&
+              isRequestReconciliationResolved(
+                activeContext.request,
+                resolvedAttempts,
+              ))
+          ) {
+            clearLastRestoreToast();
+          }
+        }}
         onVerifyReadback={async (attemptId) => {
           try {
             return await ports.sessions.verifyNativeReadback(attemptId);
@@ -1139,14 +1349,33 @@ export function SessionsPage() {
         originRef={importOriginRef}
         onImportSuccess={(verifiedAttempts, meta) => {
           void refreshSessions();
+          const activeContext = lastRestoreContextRef.current;
+          const matchesActiveRequest =
+            activeContext !== null &&
+            activeContext.packageKey ===
+              (meta?.packageKey ?? currentImportPackageKeyRef.current) &&
+            meta?.requestId !== undefined &&
+            activeContext.request.requestId === meta.requestId;
+          const hasIncompleteSelection =
+            meta?.completeSelection === false ||
+            (matchesActiveRequest &&
+              !isCompleteRestoreSelection(
+                activeContext.request,
+                verifiedAttempts,
+              ));
+          const classification = classifyRestoreResults(verifiedAttempts, {
+            hasIncompleteSelection,
+          });
           if (
             meta?.autoVerified &&
-            classifyRestoreResults(verifiedAttempts).isAllCleanSuccess &&
+            !hasIncompleteSelection &&
+            classification.isAllCleanSuccess &&
             verifiedAttempts.length > 0
           ) {
+            clearLastRestoreToast();
             const pId = verifiedAttempts[0].targetProviderId;
             const providerLabel = PROVIDER_LABELS[pId] ?? pId;
-            notify({
+            lastRestoreToastIdRef.current = notify({
               tone: "success",
               title: `已恢复到 ${providerLabel}`,
               description: `已确认保存 ${verifiedAttempts.length} 个会话。${getProviderOpenGuide(pId).nextStepHint}`,

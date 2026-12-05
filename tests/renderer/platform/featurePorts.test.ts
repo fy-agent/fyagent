@@ -374,7 +374,7 @@ describe("Renderer feature ports", () => {
     invoke.mockClear();
     await expect(
       ports.providers.applyQuickSetupWithResult(request, "claude"),
-    ).rejects.toThrow("Claude 保存需要先预览");
+    ).rejects.toThrow("请通过 Claude Code 模型设置保存配置");
     expect(invoke).not.toHaveBeenCalled();
     const browser = createBrowserFeaturePorts();
     await expect(

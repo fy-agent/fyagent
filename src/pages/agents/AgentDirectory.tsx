@@ -121,7 +121,7 @@ function configurationObservationCopy(
     return `${observed}，可进入配置。存在多个安装，更新仍需确认目标。`;
   }
   if (readiness.inventoryState === "unknown") {
-    return `${observed}，可进入配置。安装来源尚未确认。`;
+    return `${observed}，可进入配置。`;
   }
   return evidence === "cli_detected" ? `${observed}，可进入配置。` : null;
 }

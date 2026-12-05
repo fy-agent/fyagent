@@ -396,13 +396,13 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
               {entries.some((entry) => entry.id === "codex") ? (
                 <PressableButton
                   className="fy-first-use-quick-goal"
-                  aria-label="检查我的 Codex 配置"
+                  aria-label="查看 Codex 配置"
                   disabled={isPending || !visible}
                   onClick={() =>
                     void handleQuickGoal("/agents?target=codex&section=models")
                   }
                 >
-                  <strong>检查我的 Codex 配置</strong>
+                  <strong>查看 Codex 配置</strong>
                   <span>查看当前生效模型、认证状态与 Skills / MCP</span>
                 </PressableButton>
               ) : null}

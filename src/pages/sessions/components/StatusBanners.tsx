@@ -2,7 +2,6 @@ import { Button } from "../../../shared/ui/Button";
 
 import { WarningIcon } from "@phosphor-icons/react/dist/csr/Warning";
 import { CheckCircleIcon } from "@phosphor-icons/react/dist/csr/CheckCircle";
-import { InfoIcon } from "@phosphor-icons/react/dist/csr/Info";
 import { XCircleIcon } from "@phosphor-icons/react/dist/csr/XCircle";
 import { ClockIcon } from "@phosphor-icons/react/dist/csr/Clock";
 import { ArrowsClockwiseIcon } from "@phosphor-icons/react/dist/csr/ArrowsClockwise";
@@ -83,11 +82,11 @@ export function StatusBanners({
     stage === "nativeWritten" && Boolean(verifyingReadback);
   const showNativeWrittenPending =
     stage === "nativeWritten" && !verifyingReadback && !failureFeedback;
-  const showLegacyAttestation = Boolean(activeAttempt?.userAttestation);
   const showVerifiedSuccess =
     stage !== undefined && VERIFIED_RESTORE_STAGES.has(stage);
   const showUnresolvedAttempt = Boolean(
-    activeAttempt &&
+    !showFailureFeedback &&
+      activeAttempt &&
       UNRESOLVED_ATTEMPT_STAGES.has(activeAttempt.stage) &&
       !(compactUnresolvedAttempt && activeAttempt.stage === "failed"),
   );
@@ -101,7 +100,6 @@ export function StatusBanners({
     !showCapabilityWarning &&
     !showNativeWrittenVerifying &&
     !showNativeWrittenPending &&
-    !showLegacyAttestation &&
     !showVerifiedSuccess &&
     !showUnresolvedAttempt
   ) {
@@ -179,7 +177,7 @@ export function StatusBanners({
         </div>
       )}
 
-      {/* 1. 最终答复待判定 */}
+      {/* 1. 无法确定最终答复 */}
       {showIndeterminate && (
         <div className="fy-status-banner banner-danger" role="alert">
           <div className="fy-status-banner-icon">
@@ -187,10 +185,10 @@ export function StatusBanners({
           </div>
           <div className="fy-status-banner-content">
             <div className="fy-status-banner-title">
-              最终答复待判定 · 此来源暂不可导出
+              无法确定最终答复 · 此来源暂不可导出
             </div>
             <div className="fy-status-banner-desc">
-              这段会话中有答复尚未完成或状态不明确，无法可靠确定最终答复原文。请等待答复完成后重新预览。
+              无法从现有记录判定最终答复，暂无法导出此会话。
             </div>
           </div>
         </div>
@@ -266,26 +264,6 @@ export function StatusBanners({
         </div>
       )}
 
-      {/* 历史持久化的只读备注（不提供填写表单） */}
-      {showLegacyAttestation && activeAttempt?.userAttestation && (
-        <div className="fy-user-attestation-notice" role="note">
-          <InfoIcon size={14} />
-          <span>
-            历史备注：已于{" "}
-            {new Date(
-              activeAttempt.userAttestation.attestedAt,
-            ).toLocaleString()}{" "}
-            标记手动确认续聊。
-          </span>
-          {activeAttempt.userAttestation.note && (
-            <details>
-              <summary>备注详情</summary>
-              <div>{activeAttempt.userAttestation.note}</div>
-            </details>
-          )}
-        </div>
-      )}
-
       {/* 6. 恢复并自动读回校验通过 */}
       {showVerifiedSuccess && (
         <div className="fy-status-banner banner-success" role="status">
@@ -312,7 +290,7 @@ export function StatusBanners({
           <div className="fy-status-banner-content">
             <div className="fy-status-banner-title">
               {stage === "needsReconciliation"
-                ? "写入结果尚未确认"
+                ? "写入结果待核对"
                 : stage === "ambiguous"
                   ? "恢复状态待确认"
                   : stage === "failed"
@@ -342,7 +320,7 @@ export function StatusBanners({
                       disabled={reviewingAttempts}
                       onClick={onReviewRestore}
                     >
-                      {reviewingAttempts ? "正在核对…" : "核对恢复回执"}
+                      {reviewingAttempts ? "正在核对…" : "重新核对导入结果"}
                     </Button>
                   </div>
                 )}

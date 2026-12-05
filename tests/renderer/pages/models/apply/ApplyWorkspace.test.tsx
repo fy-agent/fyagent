@@ -483,7 +483,7 @@ describe("ApplyWorkspace", () => {
     expect(
       screen.queryByRole("heading", { name: "将要更改" }),
     ).not.toBeInTheDocument();
-    expect(screen.getByText("尚未确认，请检查当前配置")).toBeVisible();
+    expect(screen.getByText("待核对，请检查当前配置")).toBeVisible();
     expect(screen.queryByText("没有检测到残留更改")).not.toBeInTheDocument();
     expect(screen.queryByText("无需额外操作")).not.toBeInTheDocument();
   });
@@ -532,7 +532,7 @@ describe("ApplyWorkspace", () => {
         })}
       />,
     );
-    expect(screen.getByText("尚未确认，请检查当前配置")).toBeVisible();
+    expect(screen.getByText("待核对，请检查当前配置")).toBeVisible();
     expect(screen.queryByText("无需额外操作")).not.toBeInTheDocument();
   });
 

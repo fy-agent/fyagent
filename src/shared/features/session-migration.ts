@@ -452,7 +452,7 @@ export const RESTORE_STAGE_LABELS: Record<RestoreStage, string> = {
   restartReadbackVerified: "目标软件重启读回验证通过",
   nextTurnRequestVerified: "下轮请求历史核验通过",
   nextTurnReplyVerified: "真实模型续聊回复验证通过",
-  needsReconciliation: "写入结果尚未确认",
+  needsReconciliation: "写入结果待核对",
   ambiguous: "状态歧义",
   failed: "恢复失败",
 };
@@ -707,7 +707,7 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   identityFieldInvalid: "迁移包的会话身份字段无效",
   packageWriteFailed: "无法保存迁移包，请检查保存位置与权限",
   capabilityProbeFailed: "无法核验目标客户端的恢复能力，请重新探测",
-  targetStoreUnidentified: "目标存储身份尚未确认，已拒绝恢复",
+  targetStoreUnidentified: "无法识别目标存储身份，已拒绝恢复",
   providerMismatch: "会话来源与目标客户端不一致，已拒绝恢复",
   targetDirectoryNotFound: "目标工作区目录不存在，请重新选择",
   nativeImportFailed: "目标客户端导入调用失败，请核对恢复记录",
@@ -715,9 +715,9 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   nativeReadbackMismatch: "目标存储读回内容与会话快照不一致",
   sourceSnapshotConflict: "来源已有不同快照的恢复记录，请先核对已有记录",
   idempotencySlotTaken: "该会话已有恢复记录，请先核对已有记录",
-  reconciliationRequired: "恢复结果尚未确认，请核对恢复记录",
+  reconciliationRequired: "恢复结果待核对，请核对恢复记录",
   ambiguousNativeMatch: "目标会话映射存在歧义，请核对恢复记录",
-  receiptStoreFailed: "无法读写恢复回执，当前操作结果需进一步核对",
+  receiptStoreFailed: "无法读写导入记录，当前操作结果需进一步核对",
   attemptNotFound: "未找到指定的恢复记录",
   providerVersionUnsupported: "当前客户端版本尚未支持恢复迁移",
   provider_version_unsupported: "当前客户端版本尚未支持恢复迁移",
@@ -734,8 +734,8 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   readback_mismatch: "目标存储读回数据与迁移包不一致",
   idempotencyConflict: "当前恢复请求正在处理或已存在相同绑定",
   idempotency_conflict: "当前恢复请求正在处理或已存在相同绑定",
-  needsReconciliation: "写入结果尚未确认，请核对恢复记录",
-  needs_reconciliation: "写入结果尚未确认，请核对恢复记录",
+  needsReconciliation: "写入结果待核对，请核对恢复记录",
+  needs_reconciliation: "写入结果待核对，请核对恢复记录",
   database_locked: "目标数据库正在被占用，请先关闭目标客户端",
   permission_denied: "文件系统权限不足，无法读写目标路径",
   workspace_not_found: "指定的工作区目录不存在",
@@ -981,7 +981,7 @@ export function isProviderRestoreSupported(probe?: LocalProviderProbe): {
       return {
         supported: false,
         reason:
-          "尚未确认 Codex 的本地存储。请在当前账号下启动 Codex，完成首次初始化后重新打开导入。",
+          "未检测到 Codex 的本地存储。请在当前账号下启动 Codex，完成首次初始化后重新打开导入。",
       };
     }
     return {
@@ -1022,6 +1022,7 @@ export interface RestoreClassification {
  */
 export function classifyRestoreResults(
   attempts: RestoreAttempt[] | null | undefined,
+  options?: { hasIncompleteSelection?: boolean; canRetryBatch?: boolean },
 ): RestoreClassification {
   if (!attempts) {
     return {
@@ -1037,6 +1038,21 @@ export function classifyRestoreResults(
     };
   }
 
+  if (options?.hasIncompleteSelection && attempts.length > 0) {
+    return {
+      kind: "needsReconciliation",
+      isAllCleanSuccess: false,
+      hasFailed: true,
+      hasReconciliation: true,
+      hasAmbiguous: false,
+      hasPending: false,
+      bannerTone: "error",
+      summaryTitle: "尚未收到完整导入结果",
+      summaryDescription:
+        "部分所选会话尚未返回导入结果，请点击「重新核对导入结果」并检查目标会话列表，不要重复创建副本。",
+    };
+  }
+
   if (attempts.length === 0) {
     return {
       kind: "empty",
@@ -1046,9 +1062,9 @@ export function classifyRestoreResults(
       hasAmbiguous: false,
       hasPending: false,
       bannerTone: "error",
-      summaryTitle: "未收到恢复回执",
+      summaryTitle: "暂无导入记录",
       summaryDescription:
-        "未收到恢复记录，当前结果无法确认。请刷新恢复记录后核对，不要重复创建副本。",
+        "尚未收到导入记录，请点击「重新核对导入结果」并检查目标会话列表，不要重复创建副本。",
     };
   }
 
@@ -1102,7 +1118,7 @@ export function classifyRestoreResults(
       hasAmbiguous,
       hasPending,
       bannerTone: "error",
-      summaryTitle: "写入结果尚未确认",
+      summaryTitle: "写入结果待核对",
       summaryDescription:
         "目前无法确认目标软件是否完整保存了会话，禁止盲目重试。请先核对恢复记录。",
     };
@@ -1118,8 +1134,9 @@ export function classifyRestoreResults(
       hasPending,
       bannerTone: "error",
       summaryTitle: "恢复未完全成功",
-      summaryDescription:
-        "有会话未完成恢复。请逐项核对阶段与写入范围，保留已完成的记录，不要重新提交整个批次。",
+      summaryDescription: options?.canRetryBatch
+        ? "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。"
+        : "有会话未完成恢复。请逐项核对阶段与写入范围，保留已完成的记录，不要重新提交整个批次。",
     };
   }
 
@@ -1150,7 +1167,7 @@ export function classifyRestoreResults(
       ? "已写入，待读回验证"
       : "恢复处理中",
     summaryDescription: attempts.some((a) => a.stage === "nativeWritten")
-      ? "目标软件尚未确认完整历史。请在恢复记录中核验后继续对话。"
+      ? "目标软件完整历史待核验。请在恢复记录中核验后继续对话。"
       : "恢复操作尚未完成，请查看恢复记录，不要重复创建副本。",
   };
 }

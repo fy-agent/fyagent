@@ -97,7 +97,10 @@ describe("useAuthoritativeAssignmentMutation", () => {
       useAuthoritativeAssignmentMutation({
         mutate,
         reread,
-        readValue: (snap: Record<string, boolean> | undefined, itemId: string) => snap?.[itemId],
+        readValue: (
+          snap: Record<string, boolean> | undefined,
+          itemId: string,
+        ) => snap?.[itemId],
       }),
     );
 
@@ -117,7 +120,12 @@ describe("useAuthoritativeAssignmentMutation", () => {
   it("captures readback failure stage and reason", async () => {
     const mutate = vi.fn(async () => true);
     const reread = vi
-      .fn<() => Promise<{ data: Record<string, boolean> | undefined; error: unknown }>>()
+      .fn<
+        () => Promise<{
+          data: Record<string, boolean> | undefined;
+          error: unknown;
+        }>
+      >()
       .mockResolvedValueOnce({
         data: undefined,
         error: new Error("readback network timeout"),
@@ -130,7 +138,10 @@ describe("useAuthoritativeAssignmentMutation", () => {
       useAuthoritativeAssignmentMutation({
         mutate,
         reread,
-        readValue: (snap: Record<string, boolean> | undefined, itemId: string) => snap?.[itemId],
+        readValue: (
+          snap: Record<string, boolean> | undefined,
+          itemId: string,
+        ) => snap?.[itemId],
       }),
     );
 
@@ -150,7 +161,12 @@ describe("useAuthoritativeAssignmentMutation", () => {
   it("captures mismatch stage and returns observed value from recovery reread", async () => {
     const mutate = vi.fn(async () => true);
     const reread = vi
-      .fn<() => Promise<{ data: Record<string, boolean> | undefined; error: unknown }>>()
+      .fn<
+        () => Promise<{
+          data: Record<string, boolean> | undefined;
+          error: unknown;
+        }>
+      >()
       .mockResolvedValueOnce({
         data: { alpha: false },
         error: null,
@@ -163,7 +179,10 @@ describe("useAuthoritativeAssignmentMutation", () => {
       useAuthoritativeAssignmentMutation({
         mutate,
         reread,
-        readValue: (snap: Record<string, boolean> | undefined, itemId: string) => snap?.[itemId],
+        readValue: (
+          snap: Record<string, boolean> | undefined,
+          itemId: string,
+        ) => snap?.[itemId],
       }),
     );
 
@@ -175,7 +194,7 @@ describe("useAuthoritativeAssignmentMutation", () => {
     expect(outcome.status).toBe("rejected");
     if (outcome.status !== "rejected") throw new Error("Expected rejected");
     expect(outcome.stage).toBe("mismatch");
-    expect(outcome.reason).toBe("回读状态与预期不一致");
+    expect(outcome.reason).toBe("读取到的状态与预期不一致");
     expect(outcome.observedValue).toBe(false);
     expect(reread).toHaveBeenCalledTimes(2);
   });
@@ -193,7 +212,10 @@ describe("useAuthoritativeAssignmentMutation", () => {
       useAuthoritativeAssignmentMutation({
         mutate,
         reread,
-        readValue: (snap: Record<string, boolean> | undefined, itemId: string) => snap?.[itemId],
+        readValue: (
+          snap: Record<string, boolean> | undefined,
+          itemId: string,
+        ) => snap?.[itemId],
       }),
     );
 

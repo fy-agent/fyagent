@@ -341,7 +341,7 @@ describe("Models page", () => {
     ).toBeDisabled();
     completeClaudeRestore = true;
     await confirmRestore("Claude Code");
-    await screen.findByText(/已退出 Claude Code 代理并回读恢复后的配置/);
+    await screen.findByText(/已退出 Claude Code 代理并校验恢复后的配置/);
     expect(
       screen.queryByRole("button", { name: "暂时无法确认当前设置" }),
     ).toBeNull();
@@ -410,7 +410,7 @@ describe("Models page", () => {
     });
     await waitFor(() => expect(recheck).toBeEnabled());
     await user.click(recheck);
-    await screen.findByText(/已退出 Claude Code 代理并回读恢复后的配置/);
+    await screen.findByText(/已退出 Claude Code 代理并校验恢复后的配置/);
     expect(
       screen.queryByRole("button", { name: "暂时无法确认当前设置" }),
     ).toBeNull();
@@ -463,13 +463,14 @@ describe("Models page", () => {
     );
     await user.click(screen.getByTestId("model-target-opencode"));
     expect(
-      await screen.findByText(/当前设置尚未确认，已暂停修改/),
+      await screen.findByText(/当前设置状态待核对，已暂停修改/),
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "保存并应用" })).toBeDisabled();
     await user.click(
-      within(
-        screen.getByRole("region", { name: "账号订阅设置" }),
-      ).getByRole("button", { name: "展开设置" }),
+      within(screen.getByRole("region", { name: "账号订阅设置" })).getByRole(
+        "button",
+        { name: "展开设置" },
+      ),
     );
     expect(
       screen.getByRole("button", { name: "应用到 OpenCode" }),
@@ -2660,7 +2661,9 @@ describe("production API presets", () => {
     const snapshotId = "22222222-2222-4222-8222-222222222201";
     const noticeOnlyPlan = {
       ...changePlanWorkBuddyWire,
-      risks: [{ code: "local_configuration_write", severity: "notice" as const }],
+      risks: [
+        { code: "local_configuration_write", severity: "notice" as const },
+      ],
     };
     const job = { ...succeededWorkBuddyJob(), snapshotId };
     stubWorkBuddySavePlan(ports, job, noticeOnlyPlan);

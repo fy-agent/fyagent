@@ -130,7 +130,7 @@ export function SessionsDetailPane({
   );
 
   const unresolvedAttemptFeedback =
-    hasUnresolvedActiveAttempt && activeAttempt
+    !activeReadbackFeedback && hasUnresolvedActiveAttempt && activeAttempt
       ? restoreAttemptFeedback(activeAttempt)
       : null;
 
@@ -227,7 +227,7 @@ export function SessionsDetailPane({
 
           <footer className="fy-sessions-bottom-bar">
             <div className="fy-bottom-info">
-              <span>可在上方「高级诊断」中查看技术阶段与回执标识。</span>
+              <span>可在上方「高级诊断」中查看导入核对与标识详情。</span>
             </div>
             <div className="fy-bottom-actions">
               <Button dialogOriginRef={guideOriginRef} onClick={onOpenGuide}>
@@ -423,7 +423,7 @@ export function SessionsDetailPane({
                   <div className="fy-diagnostic-note">
                     <strong>
                       {activeAttempt.stage === "needsReconciliation"
-                        ? "写入结果尚未确认"
+                        ? "写入结果待核对"
                         : activeAttempt.stage === "ambiguous"
                           ? "恢复状态待确认"
                           : activeAttempt.stage === "failed"
@@ -444,7 +444,7 @@ export function SessionsDetailPane({
                           onReviewRestoreWithFeedback(activeAttempt)
                         }
                       >
-                        {reviewingAttempts ? "正在核对…" : "核对恢复回执"}
+                        {reviewingAttempts ? "正在核对…" : "重新核对导入结果"}
                       </Button>
                     </div>
                   </div>

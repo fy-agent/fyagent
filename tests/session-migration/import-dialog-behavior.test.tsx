@@ -113,6 +113,7 @@ function renderDialog(
     onPickDirectory: () => Promise<string | null>;
     localProbes: Record<string, LocalProviderProbe>;
     onReviewRestore: () => Promise<RestoreAttempt[]>;
+    onReviewResolved: (attempts: RestoreAttempt[], requestId?: string) => void;
     onVerifyReadback: (attemptId: string) => Promise<RestoreAttempt>;
   }> = {},
 ) {
@@ -334,7 +335,7 @@ describe("session package import behavior", () => {
     );
     await user.click(screen.getByRole("radio", { name: /另存为新副本/u }));
     await user.click(restore);
-    await user.click(screen.getByRole("button", { name: "核对恢复回执" }));
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
     await waitFor(() => expect(onReviewRestore).toHaveBeenCalledTimes(1));
     expect(restore).toBeDisabled();
     expect(props.onRestore).toHaveBeenCalledTimes(1);
@@ -378,11 +379,229 @@ describe("session package import behavior", () => {
     await user.click(
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
-    await screen.findByText("本机权威回执已确认该会话没有写入副作用。");
+    await screen.findByText("本次未向目标位置写入会话记录。");
+    expect(
+      screen.getByText(
+        "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/不要重新提交整个批次/u)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "重试同一恢复" }));
     await screen.findByText("已写入，待读回验证", { exact: true });
     expect(onRestore.mock.calls[1][0]).toEqual(onRestore.mock.calls[0][0]);
+  });
+
+  it("does not tell the user to click retry directly when the target client becomes unsupported", async () => {
+    const user = userEvent.setup();
+    const onRestore = vi.fn(async (request: RestoreRequest) => [
+      {
+        ...attempt("failed"),
+        requestId: request.requestId,
+        snapshotId: request.snapshotIds[0],
+      },
+    ]);
+    const props = {
+      onReadPackage: vi.fn(async () => multiProviderPackage()),
+      onRestore,
+      onPickPackageFile: vi.fn(async () => "/tmp/package.json"),
+      onPickDirectory: vi.fn(async () => "/tmp/target-workspace"),
+      initialTargetWorkspace: "/tmp/target-workspace",
+      originRef: undefined,
+    };
+    const { rerender } = render(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={{ codex: probe("codex", true) }}
+      />,
+    );
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    await screen.findByText(
+      "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+      { exact: true },
+    );
+
+    rerender(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={{ codex: probe("codex", false) }}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "重试同一恢复" })).toBeDisabled();
+    expect(
+      screen.queryByText(
+        "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+        { exact: true },
+      ),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears previous failed restoreResult and disables retry when a retry loses its response", async () => {
+    const user = userEvent.setup();
+    let count = 0;
+    const onRestore = vi.fn(async (request: RestoreRequest) => {
+      count += 1;
+      if (count > 1) throw new Error("timeout");
+      return [
+        {
+          ...attempt("failed"),
+          requestId: request.requestId,
+          snapshotId: request.snapshotIds[0],
+        },
+      ];
+    });
+    renderDialog({ onRestore });
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    expect(
+      await screen.findByText("本次未向目标位置写入会话记录。", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    const retryBtn = await screen.findByRole("button", {
+      name: "重试同一恢复",
+    });
+    expect(retryBtn).toBeEnabled();
+
+    await user.click(retryBtn);
+    await screen.findByText("目标恢复调用 · 未收到完整结果");
+    expect(
+      screen.getByText("本次选择的目标会话写入结果待核对，可能存在部分写入。"),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("本次未向目标位置写入会话记录。", { exact: true }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "重试同一恢复" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    ).toBeDisabled();
+    expect(
+      screen.queryByText(
+        "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+        { exact: true },
+      ),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not claim no restore was invoked or written when probe fails while an unconfirmed request is pending", async () => {
+    const user = userEvent.setup();
+    let count = 0;
+    const onRestore = vi.fn(async (request: RestoreRequest) => {
+      count += 1;
+      if (count > 1) throw new Error("timeout");
+      return [
+        {
+          ...attempt("failed"),
+          requestId: request.requestId,
+          snapshotId: request.snapshotIds[0],
+        },
+      ];
+    });
+    const props = {
+      onReadPackage: vi.fn(async () => multiProviderPackage()),
+      onRestore,
+      onPickPackageFile: vi.fn(async () => "/tmp/package.json"),
+      onPickDirectory: vi.fn(async () => "/tmp/target-workspace"),
+      initialTargetWorkspace: "/tmp/target-workspace",
+      originRef: undefined,
+    };
+    const { rerender } = render(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={{ codex: probe("codex", true) }}
+      />,
+    );
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "重试同一恢复" }),
+    );
+    await screen.findByText("目标恢复调用 · 未收到完整结果");
+
+    // Simulate reopening dialog: probe initially null, then probe fails
+    rerender(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={null}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "正在检测目标软件状态；本轮导入结果待核对，请勿重复提交。",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/未调用目标恢复|未写入目标会话|尚未调用目标恢复/u),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <ImportPackageDialog
+        {...props}
+        open
+        onOpenChange={vi.fn()}
+        localProbes={{ codex: probe("codex", false) }}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "当前无法连接目标软件，请先检查软件状态后再重新核对导入结果。",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/未调用目标恢复|未写入目标会话|尚未调用目标恢复/u),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not fire onReviewResolved when reconciliation returns needsReconciliation records", async () => {
+    const user = userEvent.setup();
+    const onRestore = vi.fn(
+      async (_value: RestoreRequest): Promise<RestoreAttempt[]> => {
+        throw new Error("timeout");
+      },
+    );
+    const onReviewRestore = vi.fn(async () => {
+      const request = onRestore.mock.calls[0][0];
+      return [
+        {
+          ...attempt("needsReconciliation"),
+          requestId: request.requestId,
+          snapshotId: request.snapshotIds[0],
+        },
+      ];
+    });
+    const onReviewResolved = vi.fn();
+    renderDialog({ onRestore, onReviewRestore, onReviewResolved });
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    await screen.findByText("目标恢复调用 · 未收到完整结果");
+
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await screen.findByText("写入结果待核对", {
+      exact: true,
+      selector: "strong",
+    });
+    expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
+    expect(onReviewResolved).not.toHaveBeenCalled();
   });
 
   it("resolves a missing response from the matching receipt instead of writing again", async () => {
@@ -411,7 +630,7 @@ describe("session package import behavior", () => {
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
     await screen.findByText("目标恢复调用 · 未收到完整结果");
-    await user.click(screen.getByRole("button", { name: "核对恢复回执" }));
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
     await screen.findByText("目标读回调用失败");
     expect(onVerifyReadback).toHaveBeenCalledTimes(1);
     expect(
@@ -502,7 +721,7 @@ describe("session package import behavior", () => {
   });
 
   it.each([
-    ["needsReconciliation", "写入结果尚未确认"],
+    ["needsReconciliation", "写入结果待核对"],
     ["ambiguous", "恢复操作待确认"],
     ["failed", "恢复未完全成功"],
   ] as const)(
@@ -528,6 +747,7 @@ describe("session package import behavior", () => {
       ).not.toBeInTheDocument();
       if (stage === "failed") {
         expect(screen.getByText(/目标数据库正在被占用/u)).toBeInTheDocument();
+        expect(screen.getByText(/不要重新提交整个批次/u)).toBeInTheDocument();
         expect(screen.queryByText(/"database_locked"/u)).toBeNull();
       }
     },
@@ -570,10 +790,33 @@ describe("session package import behavior", () => {
     );
 
     expect(
-      await screen.findByText(/未收到.*回执|没有.*恢复记录/u),
+      await screen.findByText("暂无导入记录", { exact: true }),
     ).toBeVisible();
     expect(
       screen.queryByText("恢复执行完成", { exact: true }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows incomplete summary title instead of empty-record title when partial results do not cover all selected snapshots", async () => {
+    const user = userEvent.setup();
+    renderDialog({
+      onRestore: vi.fn(async () => [
+        {
+          ...attempt("nativeReadbackVerified"),
+          snapshotId: `fys1:${"9".repeat(64)}`,
+        },
+      ]),
+    });
+    await readPackage(user);
+    await user.click(
+      screen.getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+
+    expect(
+      await screen.findByText("尚未收到完整导入结果", { exact: true }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("暂无导入记录", { exact: true }),
     ).not.toBeInTheDocument();
   });
 
@@ -703,7 +946,9 @@ describe("session package import behavior", () => {
         screen.getByRole("button", { name: "确认恢复至目标软件" }),
       );
       await screen.findByText("目标恢复调用 · 未收到完整结果");
-      await user.click(screen.getByRole("button", { name: "核对恢复回执" }));
+      await user.click(
+        screen.getByRole("button", { name: "重新核对导入结果" }),
+      );
       await waitFor(() => expect(onReviewRestore).toHaveBeenCalledTimes(1));
       await waitFor(() =>
         expect(screen.queryByRole("button", { name: "正在核对…" })).toBeNull(),
@@ -773,14 +1018,14 @@ describe("session package import behavior", () => {
     await user.click(
       screen.getByRole("button", { name: "确认恢复至目标软件" }),
     );
-    await screen.findByText("写入结果尚未确认", {
+    await screen.findByText("写入结果待核对", {
       exact: true,
       selector: "strong",
     });
     expect(
       screen.getByText("已写入，目标完整历史已通过系统读回。"),
     ).toBeVisible();
-    expect(screen.getByText(/目标会话是否完整写入尚未确认/u)).toBeVisible();
+    expect(screen.getByText(/目标会话完整写入状态待核对/u)).toBeVisible();
     expect(screen.getByRole("button", { name: "重新配置" })).toBeDisabled();
   });
 

@@ -2689,7 +2689,7 @@ describe("V3 Agent directory and configuration shell", () => {
     renderPage(ports, "/agents");
 
     await user.click(
-      await screen.findByRole("button", { name: "检查我的 Codex 配置" }),
+      await screen.findByRole("button", { name: "查看 Codex 配置" }),
     );
 
     const codexDetail = await screen.findByRole("region", {

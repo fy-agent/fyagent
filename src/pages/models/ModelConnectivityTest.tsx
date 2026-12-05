@@ -229,7 +229,7 @@ export function ModelConnectivityTest({
         setNoticeState({
           notice: {
             tone: "warning",
-            title: "取消尚未确认",
+            title: "取消结果待核对",
             description: "后台测试仍可能运行，可再次取消；请等待测试终态。",
           },
           version: active.version,
