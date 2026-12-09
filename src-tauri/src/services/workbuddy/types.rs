@@ -123,6 +123,8 @@ impl fmt::Debug for SaveWorkBuddyModelsRequest {
 pub enum SaveWorkBuddyModelsOutcome {
     #[serde(rename = "saved")]
     Saved {
+        #[serde(default, rename = "snapshotId")]
+        snapshot_id: Option<String>,
         revision: String,
         #[serde(rename = "modelCount")]
         model_count: usize,

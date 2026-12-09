@@ -48,6 +48,9 @@ const CODEX_THREAD_REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
 /// 累计 token 用量（跟踪 total_token_usage 字段）
 #[derive(Debug, Clone, Default)]
 struct CumulativeTokens {
+    input_reported: bool,
+    output_reported: bool,
+    cache_read_reported: bool,
     input: u64,
     cached_input: u64,
     output: u64,
@@ -56,6 +59,9 @@ struct CumulativeTokens {
 /// 单次 API 调用的 token 增量
 #[derive(Debug)]
 struct DeltaTokens {
+    input_reported: bool,
+    output_reported: bool,
+    cache_read_reported: bool,
     input: u32,
     cached_input: u32,
     output: u32,
@@ -1058,11 +1064,17 @@ fn normalize_codex_model(raw: &str) -> String {
 fn compute_delta(prev: &Option<CumulativeTokens>, current: &CumulativeTokens) -> DeltaTokens {
     match prev {
         None => DeltaTokens {
+            input_reported: current.input_reported,
+            output_reported: current.output_reported,
+            cache_read_reported: current.cache_read_reported,
             input: current.input as u32,
             cached_input: current.cached_input as u32,
             output: current.output as u32,
         },
         Some(p) => DeltaTokens {
+            input_reported: current.input_reported && p.input_reported,
+            output_reported: current.output_reported && p.output_reported,
+            cache_read_reported: current.cache_read_reported && p.cache_read_reported,
             input: current.input.saturating_sub(p.input) as u32,
             cached_input: current.cached_input.saturating_sub(p.cached_input) as u32,
             output: current.output.saturating_sub(p.output) as u32,
@@ -1071,6 +1083,9 @@ fn compute_delta(prev: &Option<CumulativeTokens>, current: &CumulativeTokens) ->
 }
 
 fn update_high_water(high_water: &mut CumulativeTokens, current: &CumulativeTokens) {
+    high_water.input_reported |= current.input_reported;
+    high_water.output_reported |= current.output_reported;
+    high_water.cache_read_reported |= current.cache_read_reported;
     high_water.input = high_water.input.max(current.input);
     high_water.cached_input = high_water.cached_input.max(current.cached_input);
     high_water.output = high_water.output.max(current.output);
@@ -1093,6 +1108,19 @@ fn parse_cumulative_tokens(total_usage: &serde_json::Value) -> Option<Cumulative
         return None;
     }
     Some(CumulativeTokens {
+        input_reported: total_usage
+            .get("input_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        output_reported: total_usage
+            .get("output_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
+        cache_read_reported: total_usage
+            .get("cached_input_tokens")
+            .or_else(|| total_usage.get("cache_read_input_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .is_some(),
         input: total_usage
             .get("input_tokens")
             .and_then(|v| v.as_u64())
@@ -1455,6 +1483,9 @@ fn parse_codex_file(
                 let request_usage = last.clone();
                 let delta = if duplicate_snapshot {
                     DeltaTokens {
+                        input_reported: false,
+                        output_reported: false,
+                        cache_read_reported: false,
                         input: 0,
                         cached_input: 0,
                         output: 0,
@@ -1464,6 +1495,9 @@ fn parse_codex_file(
                     // subtracting cumulative snapshots, which may come from
                     // multiple independently advancing rate-limit lanes.
                     DeltaTokens {
+                        input_reported: last.input_reported,
+                        output_reported: last.output_reported,
+                        cache_read_reported: last.cache_read_reported,
                         input: last.input as u32,
                         cached_input: last.cached_input as u32,
                         output: last.output as u32,
@@ -2134,6 +2168,7 @@ fn insert_codex_session_entry_on_conn(
         cache_creation_tokens: 0,
         model: Some(model.to_string()),
         message_id: None,
+        ..Default::default()
     };
 
     let pricing = pricing_cache
@@ -2161,6 +2196,12 @@ fn insert_codex_session_entry_on_conn(
         ),
     };
 
+    let cost_complete = pricing.as_ref().is_some_and(|p| {
+        delta.cache_read_reported
+            || delta.input == 0
+            || p.cache_read_cost_per_million == p.input_cost_per_million
+    });
+
     let inserted_rows = conn
         .prepare_cached(
             "INSERT OR IGNORE INTO proxy_request_logs (
@@ -2168,8 +2209,8 @@ fn insert_codex_session_entry_on_conn(
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, cache_read_reported, input_reported, output_reported, cost_complete
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         )
         .and_then(|mut stmt| stmt.execute(rusqlite::params![
                 request_id,
@@ -2196,6 +2237,10 @@ fn insert_codex_session_entry_on_conn(
                 "1.0",               // cost_multiplier
                 created_at,
                 "codex_session",     // data_source
+                delta.cache_read_reported,
+                delta.input_reported,
+                delta.output_reported,
+                cost_complete,
             ]))
         .map_err(|e| AppError::Database(format!("插入 Codex 会话日志失败: {e}")))?;
 
@@ -2651,6 +2696,9 @@ mod tests {
     fn test_delta_first_event() {
         let prev = None;
         let current = CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 17934,
             cached_input: 9600,
             output: 454,
@@ -2665,11 +2713,17 @@ mod tests {
     #[test]
     fn test_delta_subsequent_event() {
         let prev = Some(CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 17934,
             cached_input: 9600,
             output: 454,
         });
         let current = CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 36722,
             cached_input: 27904,
             output: 804,
@@ -2683,12 +2737,18 @@ mod tests {
     #[test]
     fn test_delta_zero_at_task_boundary() {
         let prev = Some(CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 58346,
             cached_input: 46976,
             output: 1045,
         });
         // task 边界：相同的累计值
         let current = CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 58346,
             cached_input: 46976,
             output: 1045,
@@ -2701,11 +2761,17 @@ mod tests {
     fn test_delta_saturating_sub() {
         // 异常情况：当前值小于前值（不应发生，但需防护）
         let prev = Some(CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 100,
             cached_input: 50,
             output: 30,
         });
         let current = CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 80,
             cached_input: 40,
             output: 20,
@@ -3839,6 +3905,9 @@ mod tests {
         }
 
         let delta = DeltaTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 10,
             cached_input: 1,
             output: 2,
@@ -3868,6 +3937,9 @@ mod tests {
     fn test_codex_session_duplicate_is_observed_but_still_inserted() -> Result<(), AppError> {
         let db = Database::memory()?;
         let delta = DeltaTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 10,
             cached_input: 1,
             output: 2,
@@ -4376,11 +4448,17 @@ mod tests {
     fn test_cached_clamped_to_input() {
         // cached > input 的异常场景应被 min() 钳制
         let prev = Some(CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 100,
             cached_input: 0,
             output: 50,
         });
         let current = CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
             input: 110,       // delta = 10
             cached_input: 80, // delta = 80（异常：大于 input delta）
             output: 60,
@@ -4711,5 +4789,113 @@ mod tests {
         ];
 
         assert_eq!(parsed_latencies(&lines), vec![Some(30_090), Some(10_100)]);
+    }
+
+    #[test]
+    fn test_update_high_water_preserves_reported_flags_on_out_of_order_snapshots() {
+        let mut high_water = CumulativeTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
+            input: 500,
+            cached_input: 200,
+            output: 100,
+        };
+        let partial_earlier = CumulativeTokens {
+            input_reported: true,
+            output_reported: false,
+            cache_read_reported: false,
+            input: 400,
+            cached_input: 0,
+            output: 0,
+        };
+        update_high_water(&mut high_water, &partial_earlier);
+        assert!(high_water.input_reported);
+        assert!(high_water.output_reported);
+        assert!(high_water.cache_read_reported);
+        assert_eq!(high_water.input, 500);
+        assert_eq!(high_water.cached_input, 200);
+        assert_eq!(high_water.output, 100);
+    }
+
+    #[test]
+    fn test_codex_cost_complete_requires_cache_read_when_cache_price_differs(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        conn.execute(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+             ) VALUES
+                ('codex-tiered', 'codex-tiered', '2.0', '8.0', '0.5', '0'),
+                ('codex-flat', 'codex-flat', '2.0', '8.0', '2.0', '0')",
+            [],
+        )?;
+        let mut cache = HashMap::new();
+        let mut suspected = 0;
+        let unreported_cache = DeltaTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: false,
+            input: 1000,
+            cached_input: 0,
+            output: 100,
+        };
+        let reported_cache = DeltaTokens {
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: true,
+            input: 1000,
+            cached_input: 0,
+            output: 100,
+        };
+
+        assert!(insert_codex_session_entry_on_conn(
+            &conn,
+            "codex:tiered-unreported",
+            &unreported_cache,
+            "codex-tiered",
+            Some("s1"),
+            Some("2026-10-02T03:00:00Z"),
+            None,
+            &mut suspected,
+            &mut cache,
+        )?);
+        assert!(insert_codex_session_entry_on_conn(
+            &conn,
+            "codex:tiered-reported",
+            &reported_cache,
+            "codex-tiered",
+            Some("s1"),
+            Some("2026-10-02T03:00:01Z"),
+            None,
+            &mut suspected,
+            &mut cache,
+        )?);
+        assert!(insert_codex_session_entry_on_conn(
+            &conn,
+            "codex:flat-unreported",
+            &unreported_cache,
+            "codex-flat",
+            Some("s1"),
+            Some("2026-10-02T03:00:02Z"),
+            None,
+            &mut suspected,
+            &mut cache,
+        )?);
+
+        let complete = |id: &str| -> bool {
+            conn.query_row(
+                "SELECT cost_complete FROM proxy_request_logs WHERE request_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!complete("codex:tiered-unreported"));
+        assert!(complete("codex:tiered-reported"));
+        assert!(complete("codex:flat-unreported"));
+        Ok(())
     }
 }

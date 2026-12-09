@@ -559,7 +559,11 @@ fn handle_provider_click(
 
         // 切换供应商。需要本地路由的供应商也不在这里自动启动代理，
         // 由用户在页面/设置中手动开启。
-        crate::services::ProviderService::switch(app_state.inner(), app_type.clone(), provider_id)?;
+        let receipt = crate::services::ProviderService::switch_tracked(
+            app_state.inner(),
+            app_type.clone(),
+            provider_id,
+        )?;
 
         // 更新托盘菜单
         if let Ok(new_menu) = create_tray_menu(app, app_state.inner()) {
@@ -573,7 +577,8 @@ fn handle_provider_click(
             "appType": app_type_str,
             "proxyEnabled": proxy_enabled,
             "autoFailoverEnabled": auto_failover,
-            "providerId": provider_id
+            "providerId": provider_id,
+            "snapshotId":receipt.snapshot_id
         });
         if let Err(e) = app.emit("proxy-flags-changed", event_data.clone()) {
             log::error!("发射 proxy-flags-changed 事件失败: {e}");

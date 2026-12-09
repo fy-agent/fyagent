@@ -1,7 +1,7 @@
 //! Final-only extraction.
 //!
 //! There is no default pass-through. A message is only allowed into a package
-//! when a provider-specific, version-pinned, fixture-proven rule says what it
+//! when a provider-specific, fixture-proven rule says what it
 //! is. "No rule" and "rule cannot decide" both fail the export; neither
 //! degrades into "take the last assistant message", which is the mistake this
 //! module exists to prevent.
@@ -119,15 +119,14 @@ pub fn extract_session_with_source(
             detected_version: detected_version.map(str::to_string),
         })?;
     let source = rule.load_source(source_path)?;
-    // Codex/OpenCode persist a source version. A missing header is not made
-    // trustworthy by installing a newer CLI. Hermes's absence is structural,
-    // not a fallback from a malformed/unknown version.
+    // Only Hermes needs the local CLI version. Never use it to fill a gap in
+    // a Codex rollout's recorded provenance.
     let version = source.source_cli_version.as_deref().or_else(|| {
         (provider_id == "hermes")
             .then_some(detected_version)
             .flatten()
     });
-    if !version_satisfies(version, rule.verified_versions()) {
+    if !source_version_supported(rule, version) {
         return Err(MigrationError::ExtractionRuleVersionMismatch {
             provider_id: provider_id.to_string(),
             detected: version.map(str::to_string),
@@ -142,6 +141,28 @@ pub fn extract_session_with_source(
     Ok((session, source))
 }
 
+fn parse_codex_source_version(raw: &str) -> Option<semver::Version> {
+    let trimmed = raw.trim();
+    let normalized = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    semver::Version::parse(normalized).ok()
+}
+
+/// Admission to structural classification, independent of native-write evidence.
+fn source_version_supported(rule: &dyn ExtractionRule, version: Option<&str>) -> bool {
+    if rule.provider_id() == "codex" {
+        // The first fixture establishes the lower bound (`>= 0.154.0`,
+        // including `1.0.0+`, prereleases, and optional leading `v`). Headers
+        // without a version must still pass the same rollout checks.
+        return version.is_none_or(|raw| {
+            parse_codex_source_version(raw).is_some_and(|v| v >= semver::Version::new(0, 154, 0))
+        });
+    }
+    version_satisfies(version, rule.verified_versions())
+}
+
 /// Shared by [`extract_session`] and the rule fixtures, so a unit test
 /// exercises the same invariants as production.
 pub(crate) fn build_session(
@@ -153,8 +174,14 @@ pub(crate) fn build_session(
     let mut omitted = OmittedCounts::default();
     let mut session_bytes: u64 = 0;
 
+    let mut codex_turns =
+        (rule.provider_id() == "codex").then(rules::codex::TurnOwnership::default);
     for record in &source.records {
-        match rule.classify(record) {
+        let classification = rule.classify(record);
+        if let Some(turns) = &mut codex_turns {
+            turns.observe(record, &classification)?;
+        }
+        match classification {
             Classification::Skip => {}
             Classification::RealUser {
                 text,
@@ -198,6 +225,19 @@ pub(crate) fn build_session(
         }
     }
 
+    if rule.provider_id() == "codex"
+        && !messages.windows(2).any(|pair| {
+            pair[0].kind == MessageKind::UserText
+                && !pair[0].text.trim().is_empty()
+                && pair[1].kind == MessageKind::AssistantFinal
+                && !pair[1].text.trim().is_empty()
+        })
+    {
+        return Err(storage::unreadable(
+            rule.provider_id(),
+            "会话中没有可提取的完整问答，需要一条用户提问和随后的最终回复。",
+        ));
+    }
     if messages.is_empty() {
         return Err(MigrationError::SourceUnreadable {
             provider_id: rule.provider_id().to_string(),
@@ -369,7 +409,10 @@ pub fn normalize_version(raw: &str) -> Option<semver::Version> {
         .split_whitespace()
         .map(|part| part.trim_matches(|c: char| c == ',' || c == '(' || c == ')'))
         .find_map(|part| {
-            let candidate = part.strip_prefix('v').unwrap_or(part);
+            let candidate = part
+                .strip_prefix('v')
+                .or_else(|| part.strip_prefix('V'))
+                .unwrap_or(part);
             semver::Version::parse(candidate).ok()
         });
     token
@@ -391,41 +434,45 @@ pub(crate) fn source_basename(value: &str) -> Option<String> {
 
 /// Milliseconds from an RFC3339 string or a numeric seconds/milliseconds value.
 pub(crate) fn parse_timestamp_ms(value: &Value) -> Option<i64> {
-    if let Some(number) = value.as_i64() {
-        return Some(if number > 1_000_000_000_000 {
-            number
+    if let Some(number) = value.as_i64().or_else(|| value.as_f64().map(|n| n as i64)) {
+        return if number > 1_000_000_000_000 {
+            Some(number)
         } else {
-            number * 1000
-        });
-    }
-    if let Some(number) = value.as_f64() {
-        let number = number as i64;
-        return Some(if number > 1_000_000_000_000 {
-            number
-        } else {
-            number * 1000
-        });
+            number.checked_mul(1000)
+        };
     }
     chrono::DateTime::parse_from_rfc3339(value.as_str()?)
         .ok()
         .map(|parsed| parsed.timestamp_millis())
 }
 
-/// Read a JSONL source with the cumulative read budget enforced.
+/// Read a Codex rollout under the existing archive and source size limits.
 pub(crate) fn read_jsonl_records(
     provider_id: &str,
     path: &Path,
 ) -> MigrationResult<Vec<RawRecord>> {
-    use std::io::{BufRead, BufReader, Read};
-    let file = std::fs::File::open(path).map_err(|e| storage::unreadable(provider_id, e))?;
-    let mut reader = BufReader::new(file.take(limits::SOURCE_READ_BYTES + 1));
+    use crate::session_manager::providers::codex::{
+        is_compressed_rollout, read_compressed_rollout,
+    };
+    use std::io::{BufRead, BufReader, Cursor, Read};
+    let mut reader: Box<dyn BufRead> = if is_compressed_rollout(path) {
+        let bytes = read_compressed_rollout(path)
+            .map_err(|e| storage::unreadable(provider_id, format!("无法解压 Codex 会话：{e}")))?;
+        Box::new(Cursor::new(bytes))
+    } else {
+        let file = std::fs::File::open(path).map_err(|e| storage::unreadable(provider_id, e))?;
+        Box::new(BufReader::new(file.take(limits::SOURCE_READ_BYTES + 1)))
+    };
     let mut records = Vec::new();
     let mut read_bytes = 0_u64;
-    loop {
+    for line_number in 1.. {
         let mut line = String::new();
-        let bytes = reader
-            .read_line(&mut line)
-            .map_err(|e| storage::unreadable(provider_id, e))?;
+        let bytes = reader.read_line(&mut line).map_err(|e| {
+            storage::unreadable(
+                provider_id,
+                format!("无法读取 JSONL 第 {line_number} 行：{e}"),
+            )
+        })?;
         if bytes == 0 {
             break;
         }
@@ -435,8 +482,21 @@ pub(crate) fn read_jsonl_records(
         if trimmed.is_empty() {
             continue;
         }
-        let value = storage::parse_json(provider_id, trimmed)?;
-        let ts = value.get("timestamp").and_then(parse_timestamp_ms);
+        let value = storage::parse_json(provider_id, trimmed).map_err(|_| {
+            storage::unreadable(
+                provider_id,
+                format!("JSONL 第 {line_number} 行格式错误，请检查 JSON 语法或重复字段。"),
+            )
+        })?;
+        let ts = match value.get("timestamp") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(parse_timestamp_ms(raw).ok_or_else(|| {
+                storage::unreadable(
+                    provider_id,
+                    format!("JSONL 第 {line_number} 行的时间戳无效。"),
+                )
+            })?),
+        };
         records.push(RawRecord { value, ts });
     }
     Ok(records)
@@ -489,6 +549,40 @@ mod tests {
         assert!(!version_satisfies(Some("0.154.0"), &[]));
         assert!(version_satisfies(Some("0.154.0"), &["=0.154.0"]));
         assert!(!version_satisfies(Some("0.155.0"), &["=0.154.0"]));
+    }
+
+    #[test]
+    fn codex_source_range_accepts_v0_154_and_newer_including_prereleases_and_v_prefix() {
+        let rule = rules::rule_for("codex").unwrap();
+        for version in [
+            "0.154.0",
+            "v0.154.0",
+            "0.155.1",
+            "0.166.0",
+            "V0.166.0",
+            "0.167.0",
+            "0.171.0-alpha.1",
+            "0.200.0",
+            "1.0.0",
+            "1.0.0-rc.1",
+            "v1.2.3",
+        ] {
+            assert!(
+                source_version_supported(rule, Some(version)),
+                "expected codex source version {version} to be admitted"
+            );
+        }
+        for version in ["0.153.0", "0.154.0-alpha.1", "bad 0.166.0", "vv0.166.0", ""] {
+            assert!(
+                !source_version_supported(rule, Some(version)),
+                "expected codex source version {version:?} to be rejected"
+            );
+        }
+        assert!(source_version_supported(rule, None));
+        assert!(!source_version_supported(
+            rules::rule_for("opencode").unwrap(),
+            None
+        ));
     }
 
     #[test]

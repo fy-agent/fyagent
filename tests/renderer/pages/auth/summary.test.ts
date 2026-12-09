@@ -72,7 +72,7 @@ describe("managed auth summaries", () => {
     expect(fixtureSummary([saved])).toMatchObject({
       connected: 0,
       label: "账号已保存",
-      summary: "账号已保存，尚未确认软件连接",
+      summary: "账号已保存",
       tone: "warning",
     });
     expect(
@@ -146,6 +146,14 @@ describe("managed auth summaries", () => {
   });
 
   it("keeps all-connected and no-position groups explicit", () => {
+    expect(
+      fixtureSummary([managedAuthOverviewFixture().connections[0]]),
+    ).toMatchObject({
+      connected: 1,
+      total: 1,
+      label: "已连接",
+      tone: "accent",
+    });
     expect(
       fixtureSummary(managedAuthOverviewFixture().connections),
     ).toMatchObject({

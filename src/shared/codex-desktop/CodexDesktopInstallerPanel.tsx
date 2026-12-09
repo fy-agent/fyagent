@@ -25,7 +25,7 @@ const stateLabels: Readonly<Record<InstallerViewState, string>> = {
   remote_unavailable: "暂时无法读取可安装版本。",
   remote_unavailable_installed: "暂时无法读取最新版本，仍可启动本机版本。",
   job_checking: "正在确认版本信息。",
-  job_preflight: "正在检查安装环境。",
+  job_preflight: "正在执行安装前检查。",
   job_downloading: "正在下载 Codex Desktop。",
   job_installing: "正在安装 Codex Desktop。",
   job_verifying_installation: "正在验证安装结果。",

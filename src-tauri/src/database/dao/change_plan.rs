@@ -273,9 +273,19 @@ impl Database {
                 |row| {
                     let result_code: ChangeResultCode = parse_enum(row.get(5)?)?;
                     let stored_status: ChangeJobStatus = parse_enum(row.get(4)?)?;
-                    let steps: Vec<ChangeJobStep> = serde_json::from_str(&row.get::<_, String>(6)?)
+                    let stored_steps: serde_json::Value =
+                        serde_json::from_str(&row.get::<_, String>(6)?)
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    let snapshot_id = stored_steps
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find_map(|step| step.get("snapshotId").and_then(|id| id.as_str()))
+                        .map(str::to_owned);
+                    let steps: Vec<ChangeJobStep> = serde_json::from_value(stored_steps)
                         .map_err(|_| rusqlite::Error::InvalidQuery)?;
                     Ok(ChangeJobSnapshot {
+                        snapshot_id,
                         job_id: job_id.to_string(),
                         execution_id: job_id.to_string(),
                         plan_id: row.get(0)?,
@@ -325,6 +335,16 @@ impl Database {
         let tx = conn
             .transaction()
             .map_err(|error| AppError::Database(format!("start job update failed: {error}")))?;
+        let mut steps =
+            serde_json::to_value(&job.steps).map_err(|e| AppError::Database(e.to_string()))?;
+        if let Some(id) = &job.snapshot_id {
+            if let Some(step) = steps
+                .as_array_mut()
+                .and_then(|items| items.iter_mut().find(|step| step["kind"] == "snapshot"))
+            {
+                step["snapshotId"] = serde_json::Value::String(id.clone());
+            }
+        }
         let updated = tx
             .execute(
                 "UPDATE change_jobs SET revision=?2, event_seq=?3, status=?4, result_code=?5,
@@ -338,8 +358,7 @@ impl Database {
                     job.event_seq,
                     enum_json(persisted_job_status(job.status))?,
                     enum_json(job.result_code)?,
-                    serde_json::to_string(&job.steps)
-                        .map_err(|error| AppError::Database(error.to_string()))?,
+                    steps.to_string(),
                     serde_json::to_string(&job.resources)
                         .map_err(|error| AppError::Database(error.to_string()))?,
                     enum_json(job.restart_requirement)?,

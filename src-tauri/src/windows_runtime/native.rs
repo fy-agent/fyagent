@@ -284,6 +284,101 @@ fn shell_process_token() -> Result<OwnedHandle, WindowsStartupErrorCode> {
     Ok(OwnedHandle(shell_token))
 }
 
+/// On Windows the persistent history belongs to the interactive user. Treat its
+/// paths and file contents with that user's access rights throughout replay.
+pub(crate) fn with_snapshot_user<T, E>(
+    unavailable: impl Fn() -> E,
+    operation: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    with_verified_snapshot_token(unavailable, |_, _, _| operation())
+}
+
+pub(crate) fn snapshot_user_sids() -> Result<(String, String), WindowsStartupErrorCode> {
+    with_verified_snapshot_token(
+        || WindowsStartupErrorCode::InteractiveUserUnavailable,
+        |token, context, shell_elevated| {
+            let user = context.canonical_sid().to_owned();
+            let owner = token_owner_sid(token)?;
+            if !shell_elevated && owner != user {
+                return Err(WindowsStartupErrorCode::InteractiveUserUnavailable);
+            }
+            Ok((user, owner))
+        },
+    )
+}
+
+fn with_verified_snapshot_token<T, E>(
+    unavailable: impl Fn() -> E,
+    operation: impl FnOnce(HANDLE, &WindowsInteractiveUserContext, bool) -> Result<T, E>,
+) -> Result<T, E> {
+    use windows::Win32::{
+        Foundation::ERROR_NO_TOKEN,
+        Security::{ImpersonateLoggedOnUser, RevertToSelf},
+        System::Threading::{GetCurrentThread, OpenThreadToken},
+    };
+
+    let context = super::interactive_user_context().ok_or_else(&unavailable)?;
+    let check_identity = |token: HANDLE| -> Result<(), E> {
+        if token_session_id(token).map_err(|_| unavailable())? != context.shell_session_id()
+            || token_user_sid(token).map_err(|_| unavailable())? != context.canonical_sid()
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    };
+    let shell = shell_process_token().map_err(|_| unavailable())?;
+    check_identity(shell.get())?;
+    let shell_elevated = token_is_elevated(shell.get()).map_err(|_| unavailable())?;
+
+    // A nested history operation can reuse the already verified identity.
+    // Never replace another component's existing impersonation context.
+    let mut current = HANDLE::default();
+    match unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut current) } {
+        Ok(()) => {
+            let current = OwnedHandle(current);
+            check_identity(current.get())?;
+            if !shell_elevated && token_is_elevated(current.get()).map_err(|_| unavailable())? {
+                return Err(unavailable());
+            }
+            return operation(current.get(), context, shell_elevated);
+        }
+        Err(error) if error.code() == ERROR_NO_TOKEN.to_hresult() => {}
+        Err(_) => return Err(unavailable()),
+    }
+
+    unsafe { ImpersonateLoggedOnUser(shell.get()) }.map_err(|_| unavailable())?;
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            // Do not allow the runtime to recycle a thread with a leaked identity.
+            if unsafe { RevertToSelf() }.is_err() {
+                std::process::abort();
+            }
+        }
+    }
+    let _revert = Revert;
+    operation(shell.get(), context, shell_elevated)
+}
+
+fn token_is_elevated(token: HANDLE) -> Result<bool, WindowsStartupErrorCode> {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    }
+    .map_err(|_| WindowsStartupErrorCode::InteractiveUserUnavailable)?;
+    if returned < std::mem::size_of::<TOKEN_ELEVATION>() as u32 {
+        return Err(WindowsStartupErrorCode::InteractiveUserUnavailable);
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
 fn token_session_id(token: HANDLE) -> Result<u32, WindowsStartupErrorCode> {
     let mut session_id = 0_u32;
     let mut returned = 0_u32;
@@ -303,9 +398,33 @@ fn token_session_id(token: HANDLE) -> Result<u32, WindowsStartupErrorCode> {
     Ok(session_id)
 }
 
+// Files created by an elevated headless runner can be owned by its default
+// token owner (Administrators), even when its user SID is a different SID.
+#[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
+pub(crate) fn test_snapshot_sids() -> Result<(String, String), WindowsStartupErrorCode> {
+    let token = current_process_token()?;
+    Ok((token_user_sid(token.get())?, token_owner_sid(token.get())?))
+}
+
+fn token_owner_sid(token: HANDLE) -> Result<String, WindowsStartupErrorCode> {
+    use windows::Win32::Security::{TokenOwner, TOKEN_OWNER};
+    let info = token_information(token, TokenOwner)?;
+    let owner = unsafe { &*info.as_ptr().cast::<TOKEN_OWNER>() };
+    sid_to_string(owner.Owner)
+}
+
 fn token_user_sid(token: HANDLE) -> Result<String, WindowsStartupErrorCode> {
+    let info = token_information(token, TokenUser)?;
+    let user = unsafe { &*info.as_ptr().cast::<TOKEN_USER>() };
+    sid_to_string(user.User.Sid)
+}
+
+fn token_information(
+    token: HANDLE,
+    class: windows::Win32::Security::TOKEN_INFORMATION_CLASS,
+) -> Result<Vec<usize>, WindowsStartupErrorCode> {
     let mut required = 0_u32;
-    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut required) };
+    let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut required) };
     if required == 0 {
         return Err(WindowsStartupErrorCode::InteractiveUserUnavailable);
     }
@@ -316,7 +435,7 @@ fn token_user_sid(token: HANDLE) -> Result<String, WindowsStartupErrorCode> {
     unsafe {
         GetTokenInformation(
             token,
-            TokenUser,
+            class,
             Some(aligned.as_mut_ptr().cast()),
             required,
             &mut required,
@@ -324,8 +443,7 @@ fn token_user_sid(token: HANDLE) -> Result<String, WindowsStartupErrorCode> {
     }
     .map_err(|_| WindowsStartupErrorCode::InteractiveUserUnavailable)?;
 
-    let token_user = unsafe { &*aligned.as_ptr().cast::<TOKEN_USER>() };
-    sid_to_string(token_user.User.Sid)
+    Ok(aligned)
 }
 
 fn sid_to_string(sid: PSID) -> Result<String, WindowsStartupErrorCode> {
@@ -432,20 +550,7 @@ fn process_privilege_facts() -> Option<(bool, bool, Option<String>)> {
     let token = current_process_token().ok()?;
     let process_sid = token_user_sid(token.get()).ok();
 
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut returned = 0_u32;
-    let elevated = unsafe {
-        GetTokenInformation(
-            token.get(),
-            TokenElevation,
-            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned,
-        )
-    }
-    .is_ok()
-        && returned >= std::mem::size_of::<TOKEN_ELEVATION>() as u32
-        && elevation.TokenIsElevated != 0;
+    let elevated = token_is_elevated(token.get()).unwrap_or(false);
 
     let mut administrators =
         vec![0_usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(std::mem::size_of::<usize>(),)];

@@ -2,6 +2,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import * as z from "zod/mini";
 import type { ProvidersPort } from "../../../features/ports";
+import type {
+  ProviderMutationResult,
+  ProviderSwitchResult,
+} from "../../../features/types";
 import { reportFrontendError } from "../frontendLogger";
 
 const record = z.record(z.string(), z.unknown());
@@ -98,9 +102,21 @@ export const providerAggregationPorts: Pick<
       await invoke<unknown>("get_providers", { app }),
     ),
   add: (app, provider) =>
-    invoke("add_provider", { app, provider, addToLive: false }),
-  update: (app, provider) => invoke("update_provider", { app, provider }),
-  switch: (app, id) => invoke("switch_provider", { app, id }),
+    invoke<ProviderMutationResult<boolean>>("add_provider_with_result", {
+      app,
+      provider,
+      addToLive: false,
+    }),
+  update: (app, provider) =>
+    invoke<ProviderMutationResult<boolean>>("update_provider_with_result", {
+      app,
+      provider,
+    }),
+  switch: (app, id) =>
+    invoke<ProviderMutationResult<ProviderSwitchResult>>(
+      "switch_provider_with_result",
+      { app, id },
+    ),
   getMode: async (appType) =>
     z.parse(mode, await invoke<unknown>("get_app_mode", { appType })),
   setMode: async (appType, enabled, stack, route) => {

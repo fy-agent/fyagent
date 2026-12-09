@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-change-snapshots"
+description = "List local managed change summaries and undo a native-issued snapshot by ID."
+commands.allow = ["list_change_snapshots", "undo_change_snapshot"]

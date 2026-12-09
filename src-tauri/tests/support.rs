@@ -19,6 +19,8 @@ pub fn ensure_test_home() -> &'static Path {
             let _ = std::fs::remove_dir_all(&base);
         }
         std::fs::create_dir_all(&base).expect("create test home");
+        #[cfg(all(target_os = "windows", feature = "test-hooks", debug_assertions))]
+        fyagent_lib::register_snapshot_test_home(&base).expect("register isolated history home");
         // Windows 上 `dirs::home_dir()` 不受 HOME/USERPROFILE 影响（走 Known Folder API），
         // 用 FYAGENT_TEST_HOME 显式覆盖，以确保测试不会污染真实用户目录。
         std::env::set_var("FYAGENT_TEST_HOME", &base);

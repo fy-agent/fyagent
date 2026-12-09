@@ -311,12 +311,12 @@ fn session_migration_codex_extractor_keeps_only_verbatim_user_and_final_text() {
 }
 
 #[test]
-fn session_migration_codex_extractor_fails_closed_for_unknown_final_or_version() {
+fn session_migration_codex_requires_finality_and_preserves_version_provenance() {
     let unknown_final = extract_fixture("codex-final-indeterminate.jsonl", Some("0.154.0"))
         .expect_err("assistant text without phase must fail closed");
     assert_eq!(unknown_final.code(), "finalAnswerIndeterminate");
 
-    // Source headers, not the currently installed CLI, certify the format.
+    // The rollout supplies version provenance even when no CLI is installed.
     let source_version =
         extract_fixture("codex-golden.jsonl", None).expect("source header version is sufficient");
     assert_eq!(
@@ -341,10 +341,11 @@ fn session_migration_codex_extractor_fails_closed_for_unknown_final_or_version()
         .join("\n");
     std::fs::write(&source_path, text).unwrap();
     identity::with_local_state_dir(state.path(), || {
-        let unknown_version =
-            extract::extract_session("codex", &source_path.to_string_lossy(), Some("0.154.0"))
-                .expect_err("an installed CLI cannot certify an unknown source header");
-        assert_eq!(unknown_version.code(), "extractionRuleVersionMismatch");
+        let unversioned =
+            extract::extract_session("codex", &source_path.to_string_lossy(), Some("1.0.0"))
+                .expect("the source still provides structural evidence");
+        assert_eq!(unversioned.origin.cli_version, None);
+        assert_eq!(unversioned.messages, source_version.messages);
     });
 }
 

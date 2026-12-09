@@ -3,6 +3,8 @@
 
 use tauri_plugin_dialog::DialogExt;
 
+const IMPORT_EXTENSIONS: &[&str] = &["json", "fyagent-session"];
+
 #[tauri::command]
 pub(crate) async fn pick_session_package_file(
     app: tauri::AppHandle,
@@ -10,7 +12,7 @@ pub(crate) async fn pick_session_package_file(
     let file = tauri::async_runtime::spawn_blocking(move || {
         app.dialog()
             .file()
-            .add_filter("FyAgent 会话包", &["json"])
+            .add_filter("FyAgent 会话包", IMPORT_EXTENSIONS)
             .blocking_pick_file()
     })
     .await
@@ -55,4 +57,19 @@ pub(crate) async fn pick_session_package_export_path(
             .map_err(|_| "请选择本机上的保存位置".to_string())
     })
     .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IMPORT_EXTENSIONS;
+
+    #[test]
+    fn import_picker_offers_both_session_package_extensions() {
+        for extension in ["json", "fyagent-session"] {
+            assert!(
+                IMPORT_EXTENSIONS.contains(&extension),
+                "missing .{extension}"
+            );
+        }
+    }
 }

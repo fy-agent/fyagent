@@ -1002,8 +1002,6 @@ pub(crate) mod plan_tests {
 
     impl Fixture {
         pub(crate) fn new() -> Self {
-            #[cfg(target_os = "windows")]
-            crate::initialize_windows_user_context().unwrap();
             let home = tempfile::tempdir().unwrap();
             let previous_home = std::env::var_os("FYAGENT_TEST_HOME");
             let previous_data_home = std::env::var_os("XDG_DATA_HOME");

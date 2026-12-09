@@ -18,9 +18,31 @@ pub(super) fn toggle_target(
     enabled: bool,
 ) -> Result<()> {
     let _state_guard = skill_state_write_guard();
+    toggle_unlocked(db, id, app, enabled, true)
+}
+
+pub(super) fn toggle_unlocked(
+    db: &Arc<Database>,
+    id: &str,
+    app: &SkillTargetId,
+    enabled: bool,
+    cache_repos: bool,
+) -> Result<()> {
+    toggle_unlocked_with_readback(db, id, app, enabled, cache_repos, || Ok(()))
+}
+
+pub(super) fn toggle_unlocked_with_readback(
+    db: &Arc<Database>,
+    id: &str,
+    app: &SkillTargetId,
+    enabled: bool,
+    cache_repos: bool,
+    readback: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     // Reject before adoption can create SSOT/SQLite state.
-    let directory = if let Some(skill) = db.get_installed_skill(id)? {
-        skill.directory
+    let (directory, previously_enabled) = if let Some(skill) = db.get_installed_skill(id)? {
+        let previously_enabled = skill.apps.is_enabled_for_target(app);
+        (skill.directory, previously_enabled)
     } else {
         let observed = SkillService::scan_unmanaged_unlocked(db)?
             .into_iter()
@@ -31,19 +53,24 @@ pub(super) fn toggle_target(
             SkillService::require_writable_skill_resources(&observed)?;
             anyhow::bail!("无法停用未受管的 Skill {id}，已保留原目录");
         }
-        observed
+        (observed, false)
     };
-    SkillService::require_writable_skill_target(&directory, app)?;
-    let mut skill = SkillService::adopt_observed_if_needed(db, id)?;
-    skill.apps.set_enabled_for_target(app, enabled);
+    if enabled {
+        SkillService::require_available_skill_projection(&directory, app, previously_enabled)?;
+    } else {
+        SkillService::require_writable_skill_target(&directory, app)?;
+    }
+    let skill = SkillService::adopt_observed(db, id, cache_repos)?;
+    let previous = skill.apps.is_enabled_for_target(app);
 
     if enabled {
-        SkillService::sync_to_app_dir(&skill.directory, app)?;
+        SkillService::sync_skill_projection(&skill.directory, app, previously_enabled)?;
     } else {
         SkillService::remove_from_target(&skill.directory, app)?;
     }
 
-    db.update_skill_apps(id, &skill.apps)?;
+    readback()?;
+    db.change_skill_assignment_flag(id, *app, previous, enabled)?;
     log::info!("Skill {} 的 {:?} 状态已更新为 {}", skill.name, app, enabled);
     Ok(())
 }
@@ -63,7 +90,7 @@ pub(super) fn sync_to_target_unlocked(db: &Arc<Database>, app: &SkillTargetId) -
     if app.requires_copy() {
         for skill in skills.values() {
             if skill.apps.is_enabled_for_target(app) {
-                if let Err(err) = SkillService::sync_to_app_dir(&skill.directory, app) {
+                if let Err(err) = SkillService::sync_skill_projection(&skill.directory, app, true) {
                     log::warn!(
                         "同步 skill {} 到 {app:?} 失败，跳过该条: {err}",
                         skill.directory
@@ -113,7 +140,7 @@ pub(super) fn sync_to_target_unlocked(db: &Arc<Database>, app: &SkillTargetId) -
 
     for skill in skills.values() {
         if skill.apps.is_enabled_for_target(app) {
-            if let Err(err) = SkillService::sync_to_app_dir(&skill.directory, app) {
+            if let Err(err) = SkillService::sync_skill_projection(&skill.directory, app, true) {
                 log::warn!(
                     "同步 skill {} 到 {app:?} 失败，跳过该条: {err}",
                     skill.directory

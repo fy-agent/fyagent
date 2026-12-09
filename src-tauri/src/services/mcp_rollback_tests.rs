@@ -266,3 +266,564 @@ fn rollback_reports_external_edits_in_reverse_order_and_restores_other_targets()
     assert_eq!(fs::read(claude).unwrap(), CLAUDE_FILE.as_bytes());
     assert!(state.db.get_all_mcp_servers().unwrap().is_empty());
 }
+
+#[test]
+#[serial_test::serial]
+fn bulk_assignment_undo_preserves_drift_then_restores_flags_and_exact_config() {
+    use super::bulk_assignment::{apply, McpAssignmentDomain};
+    use crate::services::change_snapshot::undo;
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, HANDWRITTEN);
+    let ids = vec!["managed".to_owned(), "other".to_owned()];
+    for id in &ids {
+        let mut item = server("echo", &[]);
+        item.id = id.clone();
+        state.db.save_mcp_server(&item).unwrap();
+    }
+    let id = apply(&state, &ids, Codex, true).unwrap().unwrap();
+    assert!(ids
+        .iter()
+        .all(|id| state.db.get_mcp_server(id).unwrap().unwrap().apps.codex));
+    let domain = McpAssignmentDomain(&state);
+    seed(&path, "# external edit");
+    state
+        .db
+        .change_mcp_assignment_flags(&[(Codex, "managed", true, false)])
+        .unwrap();
+    let receipt = undo(&id, false, None, &domain).unwrap();
+    assert_eq!(receipt.status, "conflict");
+    let mut expected = vec![
+        crate::config::display_user_path(&path),
+        crate::config::display_user_path(&crate::config::get_app_config_dir().join("fyagent.db")),
+    ];
+    expected.sort();
+    assert_eq!(receipt.conflict_paths, expected);
+    let mut affected = receipt.snapshot.affected_paths;
+    affected.sort();
+    assert_eq!(affected, expected);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# external edit");
+    assert_eq!(undo(&id, true, None, &domain).unwrap().status, "undone");
+    assert_eq!(fs::read_to_string(&path).unwrap(), HANDWRITTEN);
+    assert!(ids
+        .iter()
+        .all(|id| !state.db.get_mcp_server(id).unwrap().unwrap().apps.codex));
+}
+
+#[test]
+#[serial_test::serial]
+fn bulk_assignment_undo_db_failure_restores_the_whole_file_and_all_flags() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, HANDWRITTEN);
+    let ids = vec!["managed".to_owned(), "other".to_owned()];
+    for id in &ids {
+        let mut item = server("echo", &[]);
+        item.id = id.clone();
+        state.db.save_mcp_server(&item).unwrap();
+    }
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_second BEFORE UPDATE ON mcp_servers WHEN OLD.id='other'
+         BEGIN SELECT RAISE(ABORT,'test refused second write'); END;",
+        )
+        .unwrap();
+    assert!(super::bulk_assignment::apply(&state, &ids, Codex, true).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), HANDWRITTEN);
+    assert!(ids
+        .iter()
+        .all(|id| !state.db.get_mcp_server(id).unwrap().unwrap().apps.codex));
+}
+
+#[test]
+#[serial_test::serial]
+fn interrupted_bulk_assignment_is_recoverable_before_the_next_save() {
+    use super::bulk_assignment::McpAssignmentDomain;
+    use crate::services::change_snapshot::{list, transaction_lock, undo, SnapshotDraft};
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, HANDWRITTEN);
+    let lock = transaction_lock().unwrap();
+    let mut item = server("echo", &[]);
+    item.id = "interrupted".into();
+    state.db.save_mcp_server(&item).unwrap();
+    let mut draft = SnapshotDraft::capture(
+        "mcp_batch_assign",
+        "批量分配 2 个 MCP",
+        vec!["codex".into()],
+        vec![path.clone()],
+    )
+    .unwrap();
+    draft.add_affected_paths(&[crate::config::get_app_config_dir().join("fyagent.db")]);
+    let original_flags = serde_json::json!({"interrupted":false});
+    draft
+        .stage_recovery(&serde_json::json!({"kind":"mcpAssignment","assignment":{
+            "target":Codex, "before":original_flags,"after":original_flags
+        }}))
+        .unwrap();
+    let scope = crate::config::file_mutation_scope();
+    McpService::sync_server_to_target(&item, &Codex).unwrap();
+    let hash = crate::config::file_mutation_expected_hash(&path)
+        .unwrap()
+        .unwrap();
+    draft.checkpoint_file(&path, hash.as_deref()).unwrap();
+    drop(scope);
+    // An unwinding writer loses its native lease before it can publish the batch.
+    let interrupted = std::panic::catch_unwind(move || {
+        let _in_flight = draft;
+        panic!("simulated interruption before flag commit");
+    });
+    assert!(interrupted.is_err());
+    let interrupted = list(None)
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.affected_paths
+                .contains(&crate::config::display_user_path(&path))
+                && row.summary.starts_with("恢复中断操作")
+        })
+        .unwrap();
+    let next = SnapshotDraft::capture("save", "另一笔保存", vec![], vec![]).unwrap();
+    drop(next);
+    drop(lock);
+    assert_eq!(
+        undo(
+            &interrupted.snapshot_id,
+            false,
+            None,
+            &McpAssignmentDomain(&state)
+        )
+        .unwrap()
+        .status,
+        "undone"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), HANDWRITTEN);
+    assert!(
+        !state
+            .db
+            .get_mcp_server(&item.id)
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+}
+
+fn snapshot_ids() -> Vec<String> {
+    crate::services::change_snapshot::list(None)
+        .unwrap()
+        .into_iter()
+        .map(|snapshot| snapshot.snapshot_id)
+        .collect()
+}
+
+fn operation(
+    target: crate::app_config::McpTargetId,
+    enabled: bool,
+    expected_identity: Option<Value>,
+) -> crate::services::batch_toggle::BatchToggleOperation {
+    crate::services::batch_toggle::BatchToggleOperation {
+        id: "managed".into(),
+        target: target.as_str().into(),
+        enabled,
+        expected_identity,
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn bulk_assignment_stages_one_mixed_snapshot_and_undo_confirms_every_drifted_resource() {
+    use super::bulk_assignment::{apply_operations, McpAssignmentDomain};
+    use crate::services::change_snapshot::{list, undo};
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let claude = crate::mcp::live_config_path(Claude).unwrap();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&claude, CLAUDE_FILE);
+    seed(&codex, HANDWRITTEN);
+    let item = server("echo", &[Claude]);
+    state.db.save_mcp_server(&item).unwrap();
+
+    let snapshots_before = snapshot_ids();
+    let id = apply_operations(
+        &state,
+        &[
+            operation(Codex, true, None),
+            operation(Claude, false, None),
+            operation(QoderWork, false, None),
+        ],
+    )
+    .unwrap()
+    .unwrap();
+
+    let original = serde_json::to_value(&item).unwrap();
+    let mut expected = original.clone();
+    expected["apps"]["claude"] = false.into();
+    expected["apps"]["codex"] = true.into();
+    assert_eq!(catalogue(&state)["managed"], expected);
+    let changed_claude = fs::read_to_string(&claude).unwrap();
+    assert!(
+        serde_json::from_str::<Value>(&changed_claude).unwrap()["mcpServers"]
+            .get("managed")
+            .is_none()
+    );
+    assert!(fs::read_to_string(&codex).unwrap().contains("echo"));
+
+    let snapshots: Vec<_> = list(None)
+        .unwrap()
+        .into_iter()
+        .filter(|snapshot| !snapshots_before.contains(&snapshot.snapshot_id))
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].snapshot_id, id);
+    assert_eq!(snapshots[0].action_type, "mcp_batch_assign");
+    assert_eq!(snapshots[0].apps, ["claude", "codex"]);
+    assert_eq!(
+        snapshots[0].summary,
+        "Claude Code、Codex 的 MCP 批量分配（启用 1 项，停用 1 项）"
+    );
+    assert_eq!(snapshots[0].affected_paths.len(), 3);
+
+    seed(&codex, "# external edit");
+    state
+        .db
+        .change_mcp_assignment_flags(&[(Claude, "managed", false, true)])
+        .unwrap();
+    let domain = McpAssignmentDomain(&state);
+    let receipt = undo(&id, false, None, &domain).unwrap();
+    let db_path = crate::config::get_app_config_dir().join("fyagent.db");
+    let mut conflicts = vec![
+        crate::config::display_user_path(&codex),
+        crate::config::display_user_path(&db_path),
+    ];
+    conflicts.sort();
+    assert_eq!(receipt.status, "conflict");
+    assert_eq!(receipt.conflict_paths, conflicts);
+    let confirmed = [crate::config::display_user_path(&codex)];
+    assert_eq!(
+        undo(&id, true, Some(&confirmed), &domain).unwrap().status,
+        "conflict"
+    );
+    assert_eq!(fs::read_to_string(&claude).unwrap(), changed_claude);
+    assert_eq!(fs::read_to_string(&codex).unwrap(), "# external edit");
+    assert_eq!(catalogue(&state)["managed"]["apps"]["codex"], true);
+
+    assert_eq!(
+        undo(&id, true, Some(&conflicts), &domain).unwrap().status,
+        "undone"
+    );
+    assert_eq!(fs::read_to_string(&claude).unwrap(), CLAUDE_FILE);
+    assert_eq!(fs::read_to_string(&codex).unwrap(), HANDWRITTEN);
+    assert_eq!(catalogue(&state)["managed"], original);
+}
+
+#[test]
+#[serial_test::serial]
+fn mixed_mcp_batch_rolls_back_both_targets_when_later_db_update_fails() {
+    use super::bulk_assignment::apply_operations;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let claude = crate::mcp::live_config_path(Claude).unwrap();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&claude, CLAUDE_FILE);
+    seed(&codex, HANDWRITTEN);
+    let item = server("echo", &[Claude]);
+    state.db.save_mcp_server(&item).unwrap();
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_codex BEFORE UPDATE OF enabled_codex ON mcp_servers
+             BEGIN SELECT RAISE(ABORT,'test rejected Codex write'); END;",
+        )
+        .unwrap();
+
+    let snapshots_before = snapshot_ids();
+    assert!(apply_operations(
+        &state,
+        &[operation(Claude, false, None), operation(Codex, true, None)],
+    )
+    .is_err());
+    assert_eq!(fs::read_to_string(&claude).unwrap(), CLAUDE_FILE);
+    assert_eq!(fs::read_to_string(&codex).unwrap(), HANDWRITTEN);
+    assert_eq!(
+        catalogue(&state)["managed"],
+        serde_json::to_value(&item).unwrap()
+    );
+    assert_eq!(snapshot_ids(), snapshots_before);
+}
+
+#[test]
+#[serial_test::serial]
+fn bulk_identity_accepts_the_view_shape_and_rejects_any_drift_before_writing() {
+    use super::bulk_assignment::apply_operations;
+    use crate::error::AppError;
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let claude = crate::mcp::live_config_path(Claude).unwrap();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&claude, CLAUDE_FILE);
+    seed(&codex, HANDWRITTEN);
+    let mut item = server("echo", &[]);
+    item.server = json!({"command":"echo", "env":{"A":"one","B":"two"}});
+    state.db.save_mcp_server(&item).unwrap();
+
+    let comparable = json!({
+        "id":"managed", "server":{"env":{"B":"two","A":"one"}, "command":"echo"},
+        "description":null, "tags":[], "apps":{"claude":true}, "sources":["gemini"]
+    });
+    let snapshots_before = snapshot_ids();
+    for stale in [
+        json!({"server":{"command":"outdated"}}),
+        json!({"apps":{"codex":false}}),
+        json!("not JSON"),
+        json!([]),
+    ] {
+        let result = apply_operations(
+            &state,
+            &[
+                operation(Claude, true, Some(comparable.clone())),
+                operation(Codex, false, Some(stale)),
+            ],
+        );
+        assert!(matches!(result, Err(AppError::Conflict(_))));
+        assert_eq!(
+            catalogue(&state)["managed"],
+            serde_json::to_value(&item).unwrap()
+        );
+        assert_eq!(fs::read_to_string(&claude).unwrap(), CLAUDE_FILE);
+        assert_eq!(fs::read_to_string(&codex).unwrap(), HANDWRITTEN);
+        assert_eq!(snapshot_ids(), snapshots_before);
+    }
+
+    assert!(apply_operations(
+        &state,
+        &[
+            operation(Claude, true, Some(comparable.clone())),
+            operation(Codex, true, Some(json!(comparable.to_string()))),
+        ],
+    )
+    .unwrap()
+    .is_some());
+}
+
+#[test]
+#[serial_test::serial]
+fn mixed_mcp_batch_reads_identity_only_after_obtaining_every_target_lock() {
+    use super::bulk_assignment::apply_operations;
+    use crate::error::AppError;
+    use futures::FutureExt;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let claude = crate::mcp::live_config_path(Claude).unwrap();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&claude, CLAUDE_FILE);
+    seed(&codex, HANDWRITTEN);
+    let mut item = server("echo", &[]);
+    state.db.save_mcp_server(&item).unwrap();
+
+    let snapshots_before = snapshot_ids();
+    std::thread::scope(|scope| {
+        let locked = futures::executor::block_on(state.proxy_service.lock_switch_for_app("codex"));
+        let worker = scope.spawn(|| {
+            apply_operations(
+                &state,
+                &[
+                    operation(Codex, true, Some(json!({"name":"Managed"}))),
+                    operation(Claude, true, Some(json!({"name":"Managed"}))),
+                ],
+            )
+        });
+        // Reverse request order must still acquire Claude before waiting on Codex.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state
+            .proxy_service
+            .lock_switch_for_app("claude")
+            .now_or_never()
+            .is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "batch did not acquire Claude first"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(fs::read_to_string(&claude).unwrap(), CLAUDE_FILE);
+        item.name = "Edited while waiting".into();
+        state.db.save_mcp_server(&item).unwrap();
+        drop(locked);
+        assert!(matches!(worker.join().unwrap(), Err(AppError::Conflict(_))));
+    });
+
+    assert_eq!(fs::read_to_string(&claude).unwrap(), CLAUDE_FILE);
+    assert_eq!(fs::read_to_string(&codex).unwrap(), HANDWRITTEN);
+    assert_eq!(
+        catalogue(&state)["managed"],
+        serde_json::to_value(&item).unwrap()
+    );
+    assert_eq!(snapshot_ids(), snapshots_before);
+}
+
+#[test]
+#[serial_test::serial]
+fn bulk_assignment_undo_detects_server_spec_edit_while_disabled() {
+    use super::bulk_assignment::{apply_operations, McpAssignmentDomain};
+    use crate::services::change_snapshot::undo;
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let codex = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&codex, HANDWRITTEN);
+    let mut item = server("echo", &[Codex]);
+    item.server = json!({
+        "command": "echo",
+        "args": ["v1"],
+        "env": {"B": "2", "A": "1", "API_KEY": "super-secret-mcp-token"}
+    });
+    state.db.save_mcp_server(&item).unwrap();
+    McpService::sync_server_to_target(&item, &Codex).unwrap();
+    let live_before_disable = fs::read_to_string(&codex).unwrap();
+
+    // Disable on Codex -> snapshot captures the live file preimage and spec digest.
+    let snapshot_id = apply_operations(&state, &[operation(Codex, false, None)])
+        .unwrap()
+        .unwrap();
+    let live_after_disable = fs::read_to_string(&codex).unwrap();
+    assert!(!live_after_disable.contains("super-secret-mcp-token"));
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+
+    // Edit the server command in DB while Codex stays disabled (live file untouched).
+    let mut edited = state.db.get_mcp_server("managed").unwrap().unwrap();
+    edited.server = json!({
+        "command": "node",
+        "args": ["v2.js"],
+        "env": {"A": "1", "B": "2", "API_KEY": "super-secret-mcp-token"}
+    });
+    state.db.save_mcp_server(&edited).unwrap();
+
+    let domain = McpAssignmentDomain(&state);
+    let db_display =
+        crate::config::display_user_path(&crate::config::get_app_config_dir().join("fyagent.db"));
+    // Both normal undo and force undo must refuse when the server spec changed after the snapshot.
+    assert!(matches!(
+        undo(&snapshot_id, false, None, &domain),
+        Err(crate::error::AppError::Message(_))
+    ));
+    assert!(matches!(
+        undo(&snapshot_id, true, Some(&[db_display]), &domain),
+        Err(crate::error::AppError::Message(_))
+    ));
+    assert_eq!(fs::read_to_string(&codex).unwrap(), live_after_disable);
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+
+    // Equivalent spec with different JSON key order matches the deterministic digest.
+    let mut reordered = state.db.get_mcp_server("managed").unwrap().unwrap();
+    reordered.server = json!({
+        "env": {"API_KEY": "super-secret-mcp-token", "A": "1", "B": "2"},
+        "args": ["v1"],
+        "command": "echo"
+    });
+    state.db.save_mcp_server(&reordered).unwrap();
+    assert_eq!(
+        undo(&snapshot_id, false, None, &domain).unwrap().status,
+        "undone"
+    );
+    assert_eq!(fs::read_to_string(&codex).unwrap(), live_before_disable);
+    assert!(
+        state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn legacy_mcp_snapshot_without_database_path_requires_matching_affected_db_path() {
+    use super::bulk_assignment::McpAssignmentDomain;
+    use crate::services::change_snapshot::{undo, SnapshotDraft};
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    state.db.save_mcp_server(&server("echo", &[Codex])).unwrap();
+
+    // Legacy snapshot without database_path and without fyagent.db in affected_paths must be rejected.
+    let mut draft = SnapshotDraft::capture(
+        "mcp_batch_assign",
+        "旧批量分配",
+        vec!["codex".into()],
+        vec![],
+    )
+    .unwrap();
+    let legacy_domain = json!({
+        "kind": "mcpAssignment",
+        "assignment": {
+            "target": "codex",
+            "before": { "managed": false },
+            "after": { "managed": true }
+        }
+    });
+    let snapshot = draft.publish(legacy_domain).unwrap().unwrap();
+    drop(draft);
+
+    let domain = McpAssignmentDomain(&state);
+    assert!(matches!(
+        undo(&snapshot.snapshot_id, false, None, &domain),
+        Err(crate::error::AppError::Conflict(_))
+    ));
+    assert!(
+        state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+}

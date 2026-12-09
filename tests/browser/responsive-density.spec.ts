@@ -351,7 +351,7 @@ test("an MCP editor keeps its actual draft node across density breakpoints and r
   // Route return remounts the portal. Wait for its normal keyboard focus;
   // a restored input value alone does not prove the modal is ready for Escape.
   await expect(
-    dialog.getByRole("combobox", { name: "模板", exact: true }),
+    dialog.getByRole("textbox", { name: "粘贴 MCP JSON 配置", exact: true }),
   ).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);

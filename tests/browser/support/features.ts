@@ -1187,6 +1187,15 @@ export async function installRichTauriFeatureFixture(
           case "switch_provider":
             currentProviderIds[String(payload.app)] = String(payload.id);
             return { warnings: [] };
+          case "switch_provider_with_result":
+            currentProviderIds[String(payload.app)] = String(payload.id);
+            return {
+              value: { warnings: [] },
+              liveConfigChanged: true,
+              app: String(payload.app),
+              warningCodes: [],
+              snapshotId: "snap-browser-switch",
+            };
           case "add_provider":
           case "update_provider": {
             const app = String(payload.app);
@@ -1198,6 +1207,24 @@ export async function installRichTauriFeatureFixture(
             aggregationProviders[app][id] = provider;
             providers[app][id] = { id, name: provider.name };
             return true;
+          }
+          case "add_provider_with_result":
+          case "update_provider_with_result": {
+            const app = String(payload.app);
+            const provider = structuredClone(payload.provider) as Record<
+              string,
+              unknown
+            >;
+            const id = String(provider.id);
+            aggregationProviders[app][id] = provider;
+            providers[app][id] = { id, name: provider.name };
+            return {
+              value: true,
+              liveConfigChanged: false,
+              app,
+              warningCodes: [],
+              snapshotId: "snap-browser-provider-save",
+            };
           }
           case "delete_provider": {
             const app = String(payload.app);

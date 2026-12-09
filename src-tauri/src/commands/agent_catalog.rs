@@ -1559,11 +1559,15 @@ mod tests {
             "allow-qoderwork-hooks-write",
             "allow-external-agent-endpoint-probe",
             "allow-change-plan",
+            "allow-change-snapshots",
+            "allow-batch-assignment",
             "allow-agent-install-readiness",
             "allow-session-migration",
             "allow-model-management-loop",
             "allow-workspace-transfer",
+            "allow-usage-quota-dashboard",
             "allow-mcp-remote-probe",
+            "allow-skill-discovery-preview",
             "allow-app-updater",
         ] {
             assert_eq!(
@@ -1615,10 +1619,14 @@ mod tests {
         assert!(allowed.is_disjoint(&recovery_commands));
         allowed.extend(recovery_commands);
         for manifest in [
+            include_str!("../../permissions/change-snapshots.toml"),
+            include_str!("../../permissions/batch-assignment.toml"),
             include_str!("../../permissions/config-pack.toml"),
             include_str!("../../permissions/session-migration.toml"),
             include_str!("../../permissions/model-management-loop.toml"),
             include_str!("../../permissions/workspace-transfer.toml"),
+            include_str!("../../permissions/usage-quota-dashboard.toml"),
+            include_str!("../../permissions/skill-discovery-preview.toml"),
             include_str!("../../permissions/allow-app-updater.toml"),
         ] {
             let commands = allowed_commands(manifest);
@@ -1700,10 +1708,20 @@ mod tests {
             "preview_wsl_config_sync",
             "apply_wsl_config_sync",
             "probe_remote_mcp_server",
+            "get_usage_dashboard",
+            "get_usage_day_breakdown",
+            "list_usage_quota_channels",
+            "get_usage_quota_channel",
+            "get_curated_skill_scenes",
+            "preview_discoverable_skill",
+            "list_change_snapshots",
+            "undo_change_snapshot",
+            "batch_toggle_skill_app",
+            "batch_toggle_mcp_app",
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 439, "review intentional handler changes");
+        assert_eq!(registered.len(), 449, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

@@ -292,7 +292,7 @@ async function revealByWheel(page: Page, target: Locator) {
 }
 
 const surroundingsSelector =
-  '[data-testid="top-bar"], [data-testid="content-viewport"], .fy-prompts-app-bar, .fy-prompts-library-pane, .fy-prompts-editor-pane, .fy-prompts-editor-head, .fy-prompts-editor-identity, .fy-prompts-live summary, .fy-prompts-editor-content, .fy-prompts-editor-description, .fy-prompts-live-content';
+  '[data-testid="top-bar"], [data-testid="content-viewport"], .fy-prompts-app-switcher, .fy-prompts-library-pane, .fy-prompts-editor-pane, .fy-prompts-editor-head, .fy-prompts-detail-desc, .fy-prompts-live summary, .fy-prompts-editor-content, .fy-prompts-live-content, .fy-prompts-dialog-description, .fy-prompts-dialog-content';
 
 async function surroundings(page: Page) {
   return page.locator(surroundingsSelector).evaluateAll((nodes) =>
@@ -309,17 +309,26 @@ async function surroundings(page: Page) {
   );
 }
 
+async function wheelToTop(page: Page, owner: Locator) {
+  for (let step = 0; step < 8; step++) {
+    const top = await owner.evaluate((node) => node.scrollTop);
+    if (top < 2) return;
+    await wheelInside(page, owner, -Math.max(400, top + 80));
+    await expect
+      .poll(() => owner.evaluate((node) => node.scrollTop))
+      .toBeLessThan(top);
+  }
+  await expect
+    .poll(() => owner.evaluate((node) => node.scrollTop))
+    .toBeLessThan(2);
+}
+
 async function expectIndependentWheel(page: Page, owner: Locator) {
   await revealByWheel(page, owner);
   expect(
     await owner.evaluate((node) => node.scrollHeight - node.clientHeight),
   ).toBeGreaterThan(100);
-  if ((await owner.evaluate((node) => node.scrollTop)) >= 2) {
-    await wheelInside(page, owner, -100_000);
-    await expect
-      .poll(() => owner.evaluate((node) => node.scrollTop))
-      .toBeLessThan(2);
-  }
+  await wheelToTop(page, owner);
   const before = await surroundings(page);
   const ownerIndex = await owner.evaluate(
     (ownerNode, selector) =>
@@ -347,10 +356,7 @@ async function expectIndependentWheel(page: Page, owner: Locator) {
       ).toBeLessThanOrEqual(1);
     }
   }
-  await wheelInside(page, owner, -100_000);
-  await expect
-    .poll(() => owner.evaluate((node) => node.scrollTop))
-    .toBeLessThan(2);
+  await wheelToTop(page, owner);
 }
 
 async function expectReachableFocus(control: Locator) {
@@ -400,7 +406,7 @@ async function capture(page: Page, info: TestInfo, state: string) {
 }
 
 for (const viewport of viewports) {
-  test(`I10 prompts layout and independent wheel at ${viewport.width}x${viewport.height}`, async ({
+  test(`I10 prompts layout, detail wheel, and wide editor dialog at ${viewport.width}x${viewport.height}`, async ({
     page,
   }, info) => {
     await page.setViewportSize(viewport);
@@ -409,26 +415,32 @@ for (const viewport of viewports) {
     const health = monitorPageHealth(page);
     await openRendererPage(page, "/prompts?target=claude");
     const scope = page.getByTestId("prompts-page");
+    // Top capsule switcher replaces the old middle app rail column
+    await expect(
+      scope.getByRole("navigation", { name: "提示词应用", exact: true }),
+    ).toBeVisible();
+    await expect(scope.locator(".fy-prompts-app-rail")).toHaveCount(0);
+
     const pane = scope.getByRole("region", { name: "提示词详情", exact: true });
     const body = pane.getByRole("textbox", { name: "内容", exact: true });
-    const name = pane.getByRole("textbox", { name: "名称", exact: true });
-    const desc = pane.getByRole("textbox", { name: "描述", exact: true });
     const live = pane.getByRole("textbox", {
       name: "当前使用的内容",
       exact: true,
     });
     const summary = pane.locator("summary");
-    await expect(name).toHaveValue(shortName);
+    await expect(
+      pane.getByRole("heading", { name: shortName, exact: true }),
+    ).toBeVisible();
     await expect(body).toHaveValue("短正文");
+    await expect(body).toHaveAttribute("readonly", "");
     await expect(pane.locator("details")).not.toHaveAttribute("open", "");
     await expect(live).not.toBeVisible();
     await capture(page, info, "short-collapsed");
+
     await scope
       .getByRole("region", { name: "提示词列表", exact: true })
       .getByRole("button", { name: new RegExp(longName) })
       .click();
-    await expect(name).toHaveValue(longName);
-    await expect(desc).toHaveValue(description);
     await expect(body).toHaveValue(content);
     const title = pane.getByRole("heading", { name: longName, exact: true });
     await expect(title).toHaveAttribute("title", longName);
@@ -440,44 +452,69 @@ for (const viewport of viewports) {
     expect(titleGeometry.height).toBeLessThanOrEqual(
       titleGeometry.lineHeight * 2 + 1,
     );
+
+    const detailDesc = pane.locator(".fy-prompts-detail-desc");
+    await expect(detailDesc).toBeVisible();
+    expect((await detailDesc.boundingBox())!.height).toBeLessThanOrEqual(86);
+    await expectIndependentWheel(page, detailDesc);
     await expectIndependentWheel(page, body);
-    await expectIndependentWheel(page, desc);
+
     await revealByWheel(page, summary);
     await summary.click();
     await expect(pane.locator("details")).toHaveAttribute("open", "");
     await expect(live).toHaveValue(liveContent);
     await expect(live).toHaveAttribute("readonly", "");
     await expectIndependentWheel(page, live);
+    // Even with a 40-line description and expanded live panel, body keeps readable height
+    expect((await body.boundingBox())!.height).toBeGreaterThanOrEqual(150);
     await capture(page, info, "long-live-expanded");
 
-    // Focus is Tab-order setup, not physical scrolling evidence.
-    await name.focus();
-    await page.keyboard.press("Shift+Tab");
-    await expect(
-      pane.getByRole("button", { name: "删除", exact: true }),
-    ).toBeFocused();
-    await page.keyboard.press("Shift+Tab");
-    await expect(
-      pane.getByRole("button", { name: "保存", exact: true }),
-    ).toBeFocused();
-    for (const control of [
-      pane.getByRole("button", { name: "删除", exact: true }),
-      name,
-      desc,
-      body,
-      summary,
-      live,
-    ]) {
-      await page.keyboard.press("Tab");
-      await expectReachableFocus(control);
-    }
-    await page.keyboard.press("Shift+Tab");
-    await expectReachableFocus(summary);
+    await summary.focus();
     await page.keyboard.press("Enter");
     await expect(live).not.toBeVisible();
-    await expect(name).toHaveValue(longName);
-    await expect(desc).toHaveValue(description);
-    await expect(body).toHaveValue(content);
+
+    // Open wide editor dialog and verify fields, independent wheel, and fixed footer
+    await pane.getByRole("button", { name: "编辑", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: `编辑 ${longName}` });
+    await expect(dialog).toBeVisible();
+    const dialogName = dialog.getByRole("textbox", {
+      name: "名称",
+      exact: true,
+    });
+    const dialogDesc = dialog.getByRole("textbox", {
+      name: "描述",
+      exact: true,
+    });
+    const dialogBody = dialog.getByRole("textbox", {
+      name: "内容",
+      exact: true,
+    });
+    await expect(dialogName).toHaveValue(longName);
+    await expect(dialogDesc).toHaveValue(description);
+    await expect(dialogBody).toHaveValue(content);
+    await expect(
+      dialog.getByRole("button", { name: "取消", exact: true }),
+    ).toBeInViewport();
+    await expect(
+      dialog.getByRole("button", { name: "仅保存草稿", exact: true }),
+    ).toBeInViewport();
+    await expect(
+      dialog.getByRole("button", { name: "保存并启用", exact: true }),
+    ).toBeInViewport();
+
+    await expectIndependentWheel(page, dialogBody);
+    await expectIndependentWheel(page, dialogDesc);
+
+    await dialogName.focus();
+    await expectReachableFocus(dialogName);
+    await page.keyboard.press("Tab");
+    await expectReachableFocus(dialogDesc);
+    await page.keyboard.press("Tab");
+    await expectReachableFocus(dialogBody);
+
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+
     await expectNoHorizontalOverflow(page);
     await expectHealthyPage(page, health);
     expect(
@@ -493,16 +530,16 @@ for (const viewport of viewports) {
   });
 }
 
-test("I10 minimum window keeps read/write errors visible and failed-save draft editable", async ({
+test("I10 minimum window keeps create dialog usable, restores focus on discard cancel, and preserves failed-save draft", async ({
   page,
 }, info) => {
   await page.setViewportSize({ width: 900, height: 600 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
   await installPromptFixture(page, "write-and-live-read");
   await openRendererPage(page, "/prompts?target=claude");
   const scope = page.getByTestId("prompts-page");
-  const body = scope.getByRole("textbox", { name: "内容", exact: true });
-  const draft = `${content}未保存的末行`;
-  await body.fill(draft);
+
+  // Verify live read error in detail pane without leaking raw native text
   await scope.locator(".fy-prompts-live summary").click();
   const readError = scope.getByText(
     "暂时无法读取当前使用的内容：请稍后重试。",
@@ -512,18 +549,74 @@ test("I10 minimum window keeps read/write errors visible and failed-save draft e
   await expect(readError).toBeInViewport();
   await expect(scope.getByText(/I10 fixture live read failed/)).toHaveCount(0);
   await capture(page, info, "live-read-error");
-  await scope.getByRole("button", { name: "保存", exact: true }).click();
-  const writeError = scope.getByText("提示词已保存失败：请稍后重试。", {
+
+  // Open #474 create dialog at 900x600: all fields + fixed footer in viewport,
+  // empty body blocks enable, Esc -> cancel discard restores focus inside dialog
+  await scope.getByRole("button", { name: "新建提示词", exact: true }).click();
+  const createDialog = page.getByRole("dialog", {
+    name: "新建 Claude Code 提示词",
+    exact: true,
+  });
+  await expect(createDialog).toBeVisible();
+  const createName = createDialog.getByRole("textbox", {
+    name: "名称",
+    exact: true,
+  });
+  const createBody = createDialog.getByRole("textbox", {
+    name: "内容",
+    exact: true,
+  });
+  const createEnable = createDialog.getByRole("button", {
+    name: "保存并启用",
+    exact: true,
+  });
+  await expect(createName).toBeInViewport();
+  await expect(createBody).toBeInViewport();
+  await expect(createEnable).toBeInViewport();
+  await createName.fill("小窗测试");
+  await expect(createEnable).toBeDisabled();
+  await createBody.fill("正文内容");
+  await expect(createEnable).toBeEnabled();
+  await createBody.focus();
+  await page.keyboard.press("Escape");
+  const discardConfirm = page.getByRole("dialog", {
+    name: "放弃未保存的提示词更改",
+    exact: true,
+  });
+  await expect(discardConfirm).toBeVisible();
+  await discardConfirm.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(discardConfirm).toHaveCount(0);
+  await expect(createBody).toBeFocused();
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("dialog", { name: "放弃未保存的提示词更改", exact: true })
+    .getByRole("button", { name: "确认", exact: true })
+    .click();
+  await expect(createDialog).toHaveCount(0);
+
+  // Edit existing prompt in wide dialog -> failed save preserves draft & allows edits
+  await scope.getByRole("button", { name: "编辑", exact: true }).click();
+  const editDialog = page.getByRole("dialog", {
+    name: `编辑 ${shortName}`,
+    exact: true,
+  });
+  const body = editDialog.getByRole("textbox", { name: "内容", exact: true });
+  const draft = `${content}未保存的末行`;
+  await body.fill(draft);
+  await editDialog
+    .getByRole("button", { name: "仅保存草稿", exact: true })
+    .click();
+  const writeError = editDialog.getByText("提示词保存失败：请稍后重试。", {
     exact: true,
   });
   await expect(writeError).toBeVisible();
   await expect(writeError).toBeInViewport();
-  await expect(scope.getByText(/I10 fixture library save failed/)).toHaveCount(
+  await expect(editDialog.getByText(/I10 fixture library save failed/)).toHaveCount(
     0,
   );
   await expect(body).toHaveValue(draft);
   await expect(
-    scope.getByRole("textbox", { name: "名称", exact: true }),
+    editDialog.getByRole("textbox", { name: "名称", exact: true }),
   ).toHaveValue(shortName);
   await capture(page, info, "save-error-draft-retained");
   await body.focus();

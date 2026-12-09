@@ -17,7 +17,8 @@ export function CodexSavePlanWorkspace(
       }
       label="保存 Codex Provider"
       title="保存并设为当前配置"
-      description="本地配置与备份含明文 API Key，请勿分享；确认后会自动备份并应用。"
+      description="本地配置文件与备份包内含明文密钥，请勿分享这些文件。"
+      descriptionTone="danger"
     />
   );
 }

@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type {
   ChangeJobSnapshot,
   ChangePlan,
   ChangePlanErrorCode,
 } from "../../shared/features/change-plans";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import type { FeaturePorts } from "../../shared/features/ports";
 import { useFeatures } from "../../shared/features/provider";
 import {
+  markFirstUseGuideCompleted,
   useWorkBuddyModelIds,
   useWorkBuddyStatus,
 } from "../../shared/features/queries";
@@ -40,7 +44,11 @@ import {
 } from "./modelsShared";
 import { WorkBuddySubscriptionSection } from "./WorkBuddySubscriptionSection";
 import { WorkBuddySavePlanWorkspace, hasUnconfirmedAuthority } from "./apply";
-import { changePlanErrorCode } from "../../shared/features/change-plans-ui/changePlanErrors";
+import { hasElevatedPlanRisk } from "./apply/planRisk";
+import {
+  changePlanErrorCode,
+  isActiveJobStatus,
+} from "../../shared/features/change-plans-ui/changePlanErrors";
 import {
   addUniqueModelIds,
   filterModelIds,
@@ -63,6 +71,7 @@ type WorkBuddyNoticeField =
 
 export function WorkBuddyPanel({ active }: { active: boolean }) {
   const { ports } = useFeatures();
+  const queryClient = useQueryClient();
   const statusQuery = useWorkBuddyStatus(active);
   const modelIdsQuery = useWorkBuddyModelIds(active);
   const [sourceMode, setSourceMode] = useState<"api" | "subscription">("api");
@@ -96,6 +105,8 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
   const [workBuddySavePlan, setWorkBuddySavePlan] = useState<ChangePlan | null>(
     null,
   );
+  const [workBuddyAutoJob, setWorkBuddyAutoJob] =
+    useState<ChangeJobSnapshot | null>(null);
   const [workBuddySavePreviewError, setWorkBuddySavePreviewError] = useState<{
     code: ChangePlanErrorCode;
     message?: string;
@@ -149,7 +160,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         tone: "error",
         title: "请输入有效的服务地址",
         description:
-          "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）。",
+          "只带 /v1 的 https 接口地址（例如 https://api.deepseek.com/v1）",
       });
       focusControl(baseUrlInputRef.current);
       return false;
@@ -343,24 +354,113 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
     setBusy("save");
     clear();
     setWorkBuddySavePreviewError(null);
+    setWorkBuddyAutoJob(null);
+    let nextPlan: ChangePlan;
     try {
-      const nextPlan = await ports.changePlans.createWorkBuddySavePlan(request);
-      if (!mountedRef.current) return;
-      setWorkBuddySaveRequest(request);
-      setWorkBuddySavePlan(nextPlan);
+      nextPlan = await ports.changePlans.createWorkBuddySavePlan(request);
     } catch (cause) {
-      if (!mountedRef.current) return;
-      setWorkBuddySaveRequest(request);
-      setWorkBuddySavePlan(null);
-      setWorkBuddySavePreviewError({ code: changePlanErrorCode(cause) });
-    } finally {
-      if (mountedRef.current) setBusy(null);
+      if (mountedRef.current) {
+        setWorkBuddySaveRequest(request);
+        setWorkBuddySavePlan(null);
+        setWorkBuddySavePreviewError({ code: changePlanErrorCode(cause) });
+        setBusy(null);
+      }
+      writeLock.current = false;
+      return;
     }
+    if (!mountedRef.current) {
+      writeLock.current = false;
+      return;
+    }
+    if (nextPlan.status === "ready" && !hasElevatedPlanRisk(nextPlan)) {
+      let outcome: Awaited<
+        ReturnType<typeof ports.changePlans.applyChangePlan>
+      >;
+      try {
+        outcome = await ports.changePlans.applyChangePlan({
+          planId: nextPlan.planId,
+          planDigest: nextPlan.planDigest,
+        });
+      } catch (applyCause) {
+        if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
+        if (mountedRef.current) {
+          setWorkBuddySaveRequest(request);
+          setWorkBuddySavePlan(nextPlan);
+          setWorkBuddySavePreviewError({
+            code: changePlanErrorCode(applyCause),
+          });
+          show("save", {
+            tone: "warning",
+            title: "无法确认当前配置",
+            description: "请重新打开页面并检查当前设置后再保存。",
+          });
+          setBusy(null);
+        }
+        return;
+      }
+      if (outcome.kind === "rejected") {
+        writeLock.current = false;
+        if (mountedRef.current) {
+          setWorkBuddySaveRequest(request);
+          setWorkBuddySavePlan(nextPlan);
+          setWorkBuddySavePreviewError({ code: outcome.errorCode });
+          setBusy(null);
+        }
+        return;
+      }
+      let finalJob = outcome.job;
+      try {
+        finalJob = await ports.changePlans.getChangeJob(outcome.job.jobId);
+      } catch {
+        // Retain the admitted job snapshot when status readback fails.
+      }
+      const unconfirmed = hasUnconfirmedAuthority(finalJob);
+      if (!mountedRef.current) {
+        if (
+          !isActiveJobStatus(finalJob.status) &&
+          !unconfirmed &&
+          (finalJob.status === "succeeded" || finalJob.status === "warning")
+        ) {
+          markFirstUseGuideCompleted(queryClient, ports);
+          if (isChangeSnapshotId(finalJob.snapshotId)) {
+            notifyUndoableChange({
+              snapshotId: finalJob.snapshotId,
+              summary: "保存 WorkBuddy 模型配置",
+              apps: ["workbuddy"],
+            });
+          }
+        }
+        return;
+      }
+      const consumedPlan: ChangePlan = { ...nextPlan, status: "consumed" };
+      if (!isActiveJobStatus(finalJob.status)) {
+        if (finalJob.status === "succeeded" && !unconfirmed) {
+          setBusy(null);
+          handleWorkBuddySaveTerminal(finalJob);
+          return;
+        }
+        setWorkBuddySaveRequest(request);
+        setWorkBuddySavePlan(consumedPlan);
+        setWorkBuddyAutoJob(finalJob);
+        setBusy(null);
+        return;
+      }
+      setWorkBuddySaveRequest(request);
+      setWorkBuddySavePlan(consumedPlan);
+      setWorkBuddyAutoJob(finalJob);
+      setBusy(null);
+      return;
+    }
+    setWorkBuddySaveRequest(request);
+    setWorkBuddySavePlan(nextPlan);
+    setBusy(null);
+    writeLock.current = false;
   };
 
   const handleWorkBuddySaveDismiss = () => {
     setWorkBuddySaveRequest(null);
     setWorkBuddySavePlan(null);
+    setWorkBuddyAutoJob(null);
     setWorkBuddySavePreviewError(null);
     setWorkBuddyWriteTargets([]);
     writeLock.current = false;
@@ -377,7 +477,10 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
     const unconfirmed = hasUnconfirmedAuthority(job);
     const applied =
       !unconfirmed && (job.status === "succeeded" || job.status === "warning");
-    if (applied) draftCommit.commitRevision(submittedRevision);
+    if (applied) {
+      draftCommit.commitRevision(submittedRevision);
+      markFirstUseGuideCompleted(queryClient, ports);
+    }
     if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
     void (async () => {
       const rereadConfirmed = await refreshAuthoritativeState();
@@ -394,6 +497,13 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         return;
       }
       if (applied) {
+        if (isChangeSnapshotId(job.snapshotId)) {
+          notifyUndoableChange({
+            snapshotId: job.snapshotId,
+            summary: "保存 WorkBuddy 模型配置",
+            apps: ["workbuddy"],
+          });
+        }
         show("save", {
           tone: "info",
           title: "WorkBuddy 模型配置已保存",
@@ -457,6 +567,13 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
       switch (result.state) {
         case "saved":
           setPendingDeleteId(null);
+          if (isChangeSnapshotId(result.snapshotId)) {
+            notifyUndoableChange({
+              snapshotId: result.snapshotId,
+              summary: "更新 WorkBuddy 模型配置",
+              apps: ["workbuddy"],
+            });
+          }
           notice = { tone: "info", title: "已删除该模型配置" };
           break;
         case "concurrent_modification":
@@ -600,6 +717,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         <WorkBuddySavePlanWorkspace
           key={workBuddySavePlan?.planId ?? "workbuddy-save-preview"}
           active={active}
+          initialJob={workBuddyAutoJob}
           writeTargets={workBuddyWriteTargets}
           request={workBuddySaveRequest}
           plan={workBuddySavePlan}

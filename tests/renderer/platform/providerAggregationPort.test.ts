@@ -63,8 +63,15 @@ describe("upstream aggregation commands", () => {
     invoke.mockResolvedValueOnce({ p: provider });
     const providers = await port.getAll("claude");
     expect(providers.p).toEqual(provider);
+    invoke.mockResolvedValueOnce({
+      value: true,
+      liveConfigChanged: false,
+      app: "claude",
+      warningCodes: [],
+      snapshotId: "snap-update-1",
+    });
     await port.update("claude", providers.p);
-    expect(invoke).toHaveBeenLastCalledWith("update_provider", {
+    expect(invoke).toHaveBeenLastCalledWith("update_provider_with_result", {
       app: "claude",
       provider,
     });

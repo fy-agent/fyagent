@@ -1,5 +1,10 @@
 import { createIdleUpdaterSnapshot } from "../../features/app-updater-contract";
+import type {
+  ChangeSnapshotsPort,
+  ChangeSnapshotSummary,
+} from "../../features/change-snapshots";
 import type { FeaturePorts } from "../../features/ports";
+import type { UsageQuotaPort } from "../../features/usage-quota";
 
 export const NATIVE_ONLY_ERROR = "此操作仅在 FyAgent 桌面应用中可用";
 
@@ -7,8 +12,198 @@ const rejectNativeOnly = async (): Promise<never> => {
   throw new Error(NATIVE_ONLY_ERROR);
 };
 
-export function createBrowserFeaturePorts(): FeaturePorts {
+const BROWSER_CONFLICT_SNAPSHOT_ID = "11111111-1111-4111-8111-111111111102";
+
+function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
+  const now = Date.now();
+  let previewSequence = 10;
+  const snapshots: ChangeSnapshotSummary[] = [
+    {
+      snapshotId: "11111111-1111-4111-8111-111111111101",
+      createdAt: new Date(now - 3 * 60_000).toISOString(),
+      actionType: "model_switch",
+      summary: "切换 Codex 模型为 DeepSeek",
+      apps: ["codex"],
+      affectedPaths: ["~/.codex/config.toml", "~/.codex/model_catalog.json"],
+      canUndo: true,
+      undoneAt: null,
+    },
+    {
+      snapshotId: BROWSER_CONFLICT_SNAPSHOT_ID,
+      createdAt: new Date(now - 18 * 60_000).toISOString(),
+      actionType: "model_save",
+      summary: "保存 Claude Code 模型配置",
+      apps: ["claude"],
+      affectedPaths: ["~/.claude/settings.json", "~/.claude.json"],
+      canUndo: true,
+      undoneAt: null,
+    },
+    {
+      snapshotId: "11111111-1111-4111-8111-111111111103",
+      createdAt: new Date(now - 2 * 3_600_000).toISOString(),
+      actionType: "skills_batch_assign",
+      summary: "批量分配 3 个 Skill",
+      apps: ["claude"],
+      affectedPaths: [
+        "~/.claude/skills/code-review",
+        "~/.claude/skills/doc-writer",
+      ],
+      canUndo: true,
+      undoneAt: null,
+    },
+    {
+      snapshotId: "11111111-1111-4111-8111-111111111104",
+      createdAt: new Date(now - 5 * 3_600_000).toISOString(),
+      actionType: "mcp_batch_assign",
+      summary: "取消分配 2 个 MCP",
+      apps: ["codex"],
+      affectedPaths: ["~/.codex/config.toml"],
+      canUndo: false,
+      undoneAt: new Date(now - 45 * 60_000).toISOString(),
+    },
+  ];
+
+  const cloneSummary = (
+    item: ChangeSnapshotSummary,
+  ): ChangeSnapshotSummary => ({
+    ...item,
+    apps: [...item.apps],
+    affectedPaths: [...item.affectedPaths],
+  });
+
+  const nextPreviewSnapshotId = (): string => {
+    previewSequence += 1;
+    const suffix = previewSequence.toString(16).padStart(12, "0");
+    return `11111111-1111-4111-8111-${suffix}`;
+  };
+
   return {
+    list: async (limit = 30) =>
+      snapshots.slice(0, Math.max(1, limit)).map(cloneSummary),
+    undo: async (
+      snapshotId,
+      forceOverwriteExternal = false,
+      expectedConflictPaths,
+    ) => {
+      const target = snapshots.find((item) => item.snapshotId === snapshotId);
+      if (!target) {
+        throw new Error("找不到这条变更记录，请刷新历史列表");
+      }
+      if (!target.canUndo || target.undoneAt !== null) {
+        return {
+          status: "already_undone",
+          snapshot: cloneSummary(target),
+          conflictPaths: [],
+        };
+      }
+      if (snapshotId === BROWSER_CONFLICT_SNAPSHOT_ID) {
+        const currentConflicts = ["~/.claude/settings.json"];
+        const acknowledged =
+          forceOverwriteExternal &&
+          (expectedConflictPaths === undefined ||
+            currentConflicts.every((item) =>
+              expectedConflictPaths.includes(item),
+            ));
+        if (!acknowledged) {
+          return {
+            status: "conflict",
+            snapshot: cloneSummary(target),
+            conflictPaths: currentConflicts,
+          };
+        }
+      }
+      target.canUndo = false;
+      target.undoneAt = new Date().toISOString();
+      return {
+        status: "undone",
+        snapshot: cloneSummary(target),
+        conflictPaths: [],
+      };
+    },
+    batchToggleSkillApp: async (args) => {
+      const ops = args.operations?.length
+        ? args.operations
+        : args.ids && args.target !== undefined && args.enabled !== undefined
+          ? args.ids.map((id) => ({
+              id,
+              target: args.target!,
+              enabled: args.enabled!,
+            }))
+          : [];
+      if (ops.length === 0) return { snapshotId: null };
+      const apps = [...new Set(ops.map((op) => op.target))];
+      const snapshotId = nextPreviewSnapshotId();
+      snapshots.unshift({
+        snapshotId,
+        createdAt: new Date().toISOString(),
+        actionType: "skills_batch_assign",
+        summary:
+          args.operations && args.operations.length > 0
+            ? `批量更新 ${ops.length} 项 Skill 分配`
+            : `${args.enabled ? "批量分配" : "取消分配"} ${ops.length} 个 Skill`,
+        apps,
+        affectedPaths: ops.map((op) => `~/.${op.target}/skills/${op.id}`),
+        canUndo: true,
+        undoneAt: null,
+      });
+      return { snapshotId };
+    },
+    batchToggleMcpApp: async (args) => {
+      const ops = args.operations?.length
+        ? args.operations
+        : args.ids && args.target !== undefined && args.enabled !== undefined
+          ? args.ids.map((id) => ({
+              id,
+              target: args.target!,
+              enabled: args.enabled!,
+            }))
+          : [];
+      if (ops.length === 0) return { snapshotId: null };
+      const apps = [...new Set(ops.map((op) => op.target))];
+      const snapshotId = nextPreviewSnapshotId();
+      snapshots.unshift({
+        snapshotId,
+        createdAt: new Date().toISOString(),
+        actionType: "mcp_batch_assign",
+        summary:
+          args.operations && args.operations.length > 0
+            ? `批量更新 ${ops.length} 项 MCP 分配`
+            : `${args.enabled ? "批量分配" : "取消分配"} ${ops.length} 个 MCP`,
+        apps,
+        affectedPaths: apps.map((app) => `~/.${app}/mcp.json`),
+        canUndo: true,
+        undoneAt: null,
+      });
+      return { snapshotId };
+    },
+  };
+}
+
+export function createBrowserFeaturePorts(): FeaturePorts {
+  let usageQuotaPreview: Promise<UsageQuotaPort> | null = null;
+  const loadUsageQuotaPreview = () => {
+    usageQuotaPreview ??= import("./usageQuotaPreview")
+      .then(({ createBrowserUsageQuotaPort }) => createBrowserUsageQuotaPort())
+      .catch((error) => {
+        usageQuotaPreview = null;
+        throw error;
+      });
+    return usageQuotaPreview;
+  };
+
+  return {
+    usageQuota: {
+      dashboard: async (...args) =>
+        (await loadUsageQuotaPreview()).dashboard(...args),
+      dayBreakdown: async (...args) =>
+        (await loadUsageQuotaPreview()).dayBreakdown(...args),
+      session: async (...args) =>
+        (await loadUsageQuotaPreview()).session(...args),
+      sync: async () => (await loadUsageQuotaPreview()).sync(),
+      listQuotaChannels: async () =>
+        (await loadUsageQuotaPreview()).listQuotaChannels(),
+      quota: async (...args) => (await loadUsageQuotaPreview()).quota(...args),
+    },
     appUpdater: {
       isSupported: false,
       getState: async () => createIdleUpdaterSnapshot(),
@@ -80,6 +275,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       getChangeJob: rejectNativeOnly,
       listRecoverableChangeJobs: rejectNativeOnly,
     },
+    changeSnapshots: createBrowserChangeSnapshotsPort(),
     externalAgents: {
       getStatus: async (agentId) => ({
         agentId,
@@ -199,6 +395,9 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       applySave: rejectNativeOnly,
     },
     skills: {
+      getCuratedScenes: async () => [],
+      previewDiscoverableSkill: rejectNativeOnly,
+      searchSkillsSh: async (query) => ({ skills: [], totalCount: 0, query }),
       getInstalled: async () => [],
       getBackups: async () => [],
       deleteBackup: rejectNativeOnly,

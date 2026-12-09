@@ -1,0 +1,316 @@
+use super::*;
+use std::collections::VecDeque;
+
+/// Callbacks run under the outer change lock. A domain must guard edits made
+/// between its preview and publication and verify its own persisted readback.
+pub(crate) trait SnapshotDomain {
+    fn lock_files_for_undo(&self, _apps: &[String]) -> Result<Box<dyn std::any::Any>, AppError> {
+        Ok(Box::new(()))
+    }
+    fn lock_for_undo(&self, _domain: &Value) -> Result<Box<dyn std::any::Any>, AppError> {
+        Ok(Box::new(()))
+    }
+    fn verify_database_binding(
+        &self,
+        _domain: &Value,
+        _affected_paths: &[String],
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn conflict_paths(&self, _domain: &Value) -> Result<Vec<String>, AppError> {
+        Ok(vec![])
+    }
+    fn preflight(&self, domain: &Value, confirmed: &[String]) -> Result<Value, AppError>;
+    fn restore(&self, domain: &Value, current: &Value) -> Result<(), AppError>;
+    fn compensate(&self, domain: &Value, current: &Value) -> Result<(), AppError>;
+    fn restore_file(
+        &self,
+        path: &Path,
+        bytes: Option<&[u8]>,
+        expected_hash: Option<&str>,
+    ) -> Result<(), AppError> {
+        restore_file(path, bytes, expected_hash)
+    }
+}
+
+pub(super) fn restore_file(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    expected_hash: Option<&str>,
+) -> Result<(), AppError> {
+    config::validate_user_file_path(path)?;
+    #[cfg(target_os = "windows")]
+    {
+        let paths = crate::services::workbuddy::current_paths();
+        if path == paths.models || path == paths.backup {
+            return crate::services::workbuddy::config::restore_history_file(
+                path,
+                bytes,
+                expected_hash,
+            );
+        }
+    }
+    config::restore_file_preimage_if_owned(path, bytes, expected_hash)
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoChangeSnapshotResult {
+    pub status: String,
+    pub snapshot: ChangeSnapshotSummary,
+    pub conflict_paths: Vec<String>,
+}
+
+pub(crate) fn undo(
+    id: &str,
+    force: bool,
+    expected_conflict_paths: Option<&[String]>,
+    domain: &impl SnapshotDomain,
+) -> Result<UndoChangeSnapshotResult, AppError> {
+    let _guard = transaction_lock()?;
+    as_user(|| {
+        undo_at(
+            &storage::directory(),
+            id,
+            force,
+            expected_conflict_paths,
+            domain,
+        )
+    })
+}
+
+// Older callers confirm by UUID alone. Keep their displayed paths in memory so
+// cancelling, losing a prompt or restarting the app never writes to the ledger.
+struct ReportedConflicts {
+    id: String,
+    paths: Vec<String>,
+    multiple_prompts: bool,
+}
+static REPORTED: Mutex<VecDeque<ReportedConflicts>> = Mutex::new(VecDeque::new());
+
+fn remember_conflicts(id: &str, paths: &[String], retry: bool) {
+    let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reported.iter_mut().find(|entry| entry.id == id) {
+        if !retry {
+            entry.multiple_prompts = true;
+        }
+        if entry.multiple_prompts {
+            // With multiple outstanding legacy prompts the caller cannot tell
+            // us which one it confirmed. Only their common paths are safe.
+            entry.paths.retain(|path| paths.contains(path));
+        } else {
+            entry.paths = paths.to_vec();
+        }
+    } else {
+        if reported.len() >= 30 {
+            reported.pop_front();
+        }
+        reported.push_back(ReportedConflicts {
+            id: id.to_owned(),
+            paths: paths.to_vec(),
+            multiple_prompts: false,
+        });
+    }
+}
+
+struct ChangeSnapshotFileEntry {
+    path: PathBuf,
+    preimage: Zeroizing<Option<Vec<u8>>>,
+    current: Zeroizing<Option<Vec<u8>>>,
+    observed: Option<String>,
+}
+
+pub(super) fn undo_at(
+    dir: &Path,
+    id: &str,
+    force: bool,
+    expected_conflict_paths: Option<&[String]>,
+    domain: &impl SnapshotDomain,
+) -> Result<UndoChangeSnapshotResult, AppError> {
+    if !uuid::Uuid::try_parse(id).is_ok_and(|uuid| {
+        uuid.get_version() == Some(uuid::Version::Random) && uuid.to_string() == id
+    }) {
+        return Err(error("snapshot_invalid_id"));
+    }
+    let db = storage::reader(dir)?.ok_or_else(|| error("snapshot_not_found"))?;
+    let lease = storage::lease(dir)?;
+    let sql = format!(
+        "SELECT {},domain FROM history WHERE id=? AND published IN (1,2)",
+        storage::COLUMNS
+    );
+    let (mut snapshot, document): (ChangeSnapshotSummary, String) = db
+        .query_row(&sql, [id], |row| Ok((storage::summary(row)?, row.get(7)?)))
+        .optional()?
+        .ok_or_else(|| error("snapshot_not_found"))?;
+    if !snapshot.can_undo {
+        return Ok(UndoChangeSnapshotResult {
+            status: "already_undone".into(),
+            snapshot,
+            conflict_paths: vec![],
+        });
+    }
+    let document: Value =
+        serde_json::from_str(&document).map_err(|_| error("snapshot_invalid_domain"))?;
+    let _domain_guard = if document.is_null() {
+        domain.lock_files_for_undo(&snapshot.apps)?
+    } else {
+        domain.lock_for_undo(&document)?
+    };
+    let mut writes = vec![];
+    let mut conflicts = vec![];
+    let mut unrestorable = false;
+    let legacy_paths;
+    let confirmed = if !force {
+        &[][..]
+    } else if let Some(paths) = expected_conflict_paths {
+        paths
+    } else {
+        legacy_paths = REPORTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.paths.clone())
+            .unwrap_or_default();
+        &legacy_paths
+    };
+    let mut stmt =
+        db.prepare("SELECT path,preimage,posthash FROM files WHERE id=? ORDER BY path")?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let path = PathBuf::from(row.get::<_, String>(0)?);
+        if path.starts_with(dir) {
+            return Err(error("snapshot_recursive_target"));
+        }
+        let current = match config::read_user_file(&path) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(AppError::Config(code))
+                if matches!(
+                    code.as_str(),
+                    "config_file_not_regular"
+                        | "config_directory_not_regular"
+                        | "config_file_size_or_type_invalid"
+                ) =>
+            {
+                conflicts.push(config::display_user_path(&path));
+                unrestorable = true;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let observed = digest(current.as_deref());
+        if row.get::<_, Option<String>>(2)? != observed {
+            conflicts.push(config::display_user_path(&path));
+        }
+        writes.push(ChangeSnapshotFileEntry {
+            path,
+            preimage: Zeroizing::new(row.get(1)?),
+            current,
+            observed,
+        });
+    }
+    drop(rows);
+    drop(stmt);
+    let mut current_domain = Value::Null;
+    if !document.is_null() {
+        domain.verify_database_binding(&document, &snapshot.affected_paths)?;
+        conflicts.extend(domain.conflict_paths(&document)?);
+        match domain.preflight(&document, confirmed) {
+            Ok(current) => current_domain = current,
+            Err(AppError::Conflict(resource)) => {
+                if !conflicts.contains(&resource) {
+                    // The state changed during preflight. Include any other
+                    // newly changed resources in the replacement prompt.
+                    conflicts.extend(domain.conflict_paths(&document)?);
+                }
+                conflicts.push(resource);
+                unrestorable = true;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if unrestorable || conflicts.iter().any(|path| !confirmed.contains(path)) {
+        conflicts.sort();
+        conflicts.dedup();
+        if expected_conflict_paths.is_none() {
+            remember_conflicts(id, &conflicts, force);
+        }
+        return Ok(UndoChangeSnapshotResult {
+            status: "conflict".into(),
+            snapshot,
+            conflict_paths: conflicts,
+        });
+    }
+
+    drop(db);
+    let db = storage::writer(&lease)?;
+    let mut attempted = 0;
+    let mut domain_attempted = false;
+    let result = (|| {
+        for file in &writes {
+            attempted += 1;
+            domain.restore_file(
+                &file.path,
+                file.preimage.as_deref(),
+                file.observed.as_deref(),
+            )?;
+            if Zeroizing::new(config::read_user_file(&file.path)?).as_deref()
+                != file.preimage.as_deref()
+            {
+                return Err(error("snapshot_readback_mismatch"));
+            }
+        }
+        if !document.is_null() {
+            domain_attempted = true;
+            domain.restore(&document, &current_domain)?;
+        }
+        let time = now();
+        db.execute(
+            "UPDATE history SET undone=?,published=1 WHERE id=? AND undone IS NULL",
+            params![time, id],
+        )?;
+        db.execute_batch("COMMIT")?;
+        snapshot.undone_at = Some(time);
+        snapshot.can_undo = false;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let mut failed = domain_attempted && domain.compensate(&document, &current_domain).is_err();
+        for file in writes[..attempted].iter().rev() {
+            // A failed write may have reached disk. Revert only our own bytes.
+            let compensation = (|| {
+                let current = Zeroizing::new(config::read_user_file(&file.path)?);
+                if current.as_deref() == file.preimage.as_deref() {
+                    domain.restore_file(
+                        &file.path,
+                        file.current.as_deref(),
+                        digest(file.preimage.as_deref()).as_deref(),
+                    )?;
+                    if Zeroizing::new(config::read_user_file(&file.path)?).as_deref()
+                        != file.current.as_deref()
+                    {
+                        return Err(error("snapshot_readback_mismatch"));
+                    }
+                } else if current.as_deref() != file.current.as_deref() {
+                    // A third state is not ours to overwrite or claim as compensated.
+                    return Err(error("snapshot_compensation_incomplete"));
+                }
+                Ok::<(), AppError>(())
+            })();
+            failed |= compensation.is_err();
+        }
+        if failed {
+            return Err(error("snapshot_compensation_incomplete"));
+        }
+        return Err(err);
+    }
+    REPORTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|entry| entry.id != id);
+    Ok(UndoChangeSnapshotResult {
+        status: "undone".into(),
+        snapshot,
+        conflict_paths: vec![],
+    })
+}

@@ -103,6 +103,16 @@ expose the Shell SID or paths and does not decide which user owns state.
   frozen context with a newly discovered account. Revalidation proves the
   session/SID/Profile/Local/Roaming identity projections only; it neither
   re-reads nor compares mutable PATH against the startup-frozen value.
+- Before accessing snapshot history, verify the live Explorer token's session
+  and user SID against the frozen Shell context. Impersonate that token when
+  the thread has none. An existing thread token must match both values and
+  may be elevated only when the verified Explorer token is elevated.
+- Create the snapshot directory with the active token's default owner and a
+  protected DACL containing one inheritable allow ACE for the Shell user.
+  Files inherit that ACE, and validation requires the same sole user SID on
+  every artifact. With an unelevated Explorer, the owner must be the Shell
+  user. With an elevated Explorer, the user and the verified active token's
+  default owner are both valid owners.
 
 ### Route every Windows user path through the frozen context
 
@@ -287,13 +297,14 @@ IShellFolderViewDual.Application -> IShellDispatch2`.
 
 ## 6. Tests Required
 
-- Unit-test binaries do not enter production `main`. Fixtures that construct
-  `AppState` without a test-home override or invoke real Windows inventory must
-  call `initialize_windows_user_context()` before those consumers and require
-  success. The production `OnceLock` owns repeated/concurrent initialization;
-  tests never replace its Shell identity with a synthetic context or weaken
-  `require_interactive_user_context()`. Temporary configuration/log paths remain
-  isolated through the existing test hooks, independently of identity admission.
+- Unit-test binaries do not enter production `main`. Windows path-only tests use
+  an isolated home, including a temporary default when no override is set.
+  Tests of real Windows inventory still require successful Shell-user discovery.
+  The production `OnceLock` holds only the result of that discovery.
+- Snapshot tests use the real Shell token when available, including when
+  Explorer is elevated. On a headless runner, unit tests and debug
+  `test-hooks` integration tests with a harness-registered temporary home use
+  the runner token's user and default owner for the same DACL and owner checks.
 - Portable Rust tests cover same-user, Bob/Alice, missing Shell/session/SID,
   noncanonical SID, each missing/non-absolute folder, immutable revalidation,
   redacted debug output, and stable error codes.

@@ -166,18 +166,14 @@ pub(crate) fn build_responses_usage_from_anthropic(usage: Option<&Value>) -> Val
         .pointer("/output_tokens_details/thinking_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let cache_read = u
-        .get("cache_read_input_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let cache_read = u.get("cache_read_input_tokens").and_then(|v| v.as_u64());
     let cache_creation = u
         .get("cache_creation_input_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+        .and_then(|v| v.as_u64());
 
     let input_tokens = fresh_input
-        .saturating_add(cache_read)
-        .saturating_add(cache_creation);
+        .saturating_add(cache_read.unwrap_or(0))
+        .saturating_add(cache_creation.unwrap_or(0));
     let total_tokens = input_tokens.saturating_add(output);
 
     let mut result = json!({
@@ -186,15 +182,15 @@ pub(crate) fn build_responses_usage_from_anthropic(usage: Option<&Value>) -> Val
         "total_tokens": total_tokens,
         "output_tokens_details": { "reasoning_tokens": reasoning }
     });
-    if cache_read > 0 || cache_creation > 0 {
-        result["input_tokens_details"] = json!({
-            "cached_tokens": cache_read,
-            "cache_write_tokens": cache_creation
-        });
+    if let Some(read) = cache_read {
+        result["input_tokens_details"]["cached_tokens"] = json!(read);
+    }
+    if let Some(write) = cache_creation {
+        result["input_tokens_details"]["cache_write_tokens"] = json!(write);
     }
     // Keep the legacy top-level alias for one compatibility window. New code reads
     // the official nested cache_write_tokens field first.
-    if cache_creation > 0 {
+    if let Some(cache_creation) = cache_creation {
         result["cache_creation_input_tokens"] = json!(cache_creation);
     }
     result

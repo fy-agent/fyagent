@@ -1,3 +1,4 @@
+import { isChangeSnapshotId } from "./change-snapshots";
 import type {
   ProviderQuickSetupRequest,
   WorkBuddySaveModelsRequest,
@@ -116,6 +117,7 @@ export type ChangePartialResult = {
 };
 
 export type ChangeJobSnapshot = {
+  readonly snapshotId?: string;
   readonly jobId: string;
   readonly executionId: string;
   readonly planId: string;
@@ -543,7 +545,11 @@ export function parseChangeJobSnapshot(value: unknown): ChangeJobSnapshot {
   ] as const;
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, keys) ||
+    !(
+      hasExactKeys(value, keys) ||
+      (hasExactKeys(value, [...keys, "snapshotId"]) &&
+        isChangeSnapshotId(value.snapshotId))
+    ) ||
     ![
       value.jobId,
       value.executionId,

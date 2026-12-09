@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // ── 供应商检测 ──────────────────────────────────────────────
 
 enum CodingPlanProvider {
-    Kimi,
+    KimiCn,
+    KimiGlobal,
     ZhipuCn,
     ZhipuEn,
     MiniMaxCn,
@@ -29,38 +30,46 @@ enum CodingPlanProvider {
     CommandCode,
 }
 
+pub(super) fn quota_endpoint(base_url: &str) -> Option<url::Url> {
+    let url = url::Url::parse(base_url).ok()?;
+    (url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
 fn detect_provider(base_url: &str) -> Option<CodingPlanProvider> {
-    let url = base_url.to_lowercase();
-    if url.contains("api.kimi.com/coding") {
-        Some(CodingPlanProvider::Kimi)
-    } else if url.contains("open.bigmodel.cn") || url.contains("bigmodel.cn") {
-        Some(CodingPlanProvider::ZhipuCn)
-    } else if url.contains("api.z.ai") {
-        Some(CodingPlanProvider::ZhipuEn)
-    } else if crate::codex_config::codex_url_host_matches_any(
-        base_url,
-        &["api.minimaxi.com", "api.minimax.cn"],
-    ) {
-        Some(CodingPlanProvider::MiniMaxCn)
-    } else if crate::codex_config::codex_url_host_matches_any(base_url, &["api.minimax.io"]) {
-        Some(CodingPlanProvider::MiniMaxEn)
-    } else if url.contains("zenmux") {
-        Some(CodingPlanProvider::ZenMux)
-    } else if url.contains("opencode.ai/zen/go") {
-        // 同时覆盖 /zen/go 与 /zen/go/v1 两档 base；Zen 按量版（/zen/v1）
-        // 没有任何用量/余额 API（实测 404），刻意不命中。
-        Some(CodingPlanProvider::OpencodeGo)
-    } else if url.contains("api.commandcode.ai/provider") {
-        Some(CodingPlanProvider::CommandCode)
-    } else if url.contains("volces.com/api/plan") || url.contains("volces.com/api/coding") {
-        // 仅匹配 Agent Plan（/api/plan[/v3]）与 Coding Plan（/api/coding[/v3]）
-        // 入口；DouBaoSeed 按量付费走 /api/v3 与 /api/compatible，没有套餐
-        // 额度，不在此命中。用量探测本身是双 plan 自动探测（GetAFPUsage →
-        // GetCodingPlanUsage），无需在此区分两种订阅。
-        Some(CodingPlanProvider::Volcengine)
-    } else {
-        None
+    let url = quota_endpoint(base_url)?;
+    let path = url.path().trim_end_matches('/');
+    let under = |prefix: &str| {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+    };
+    match url.host_str()? {
+        "api.kimi.com" if under("/coding") => Some(CodingPlanProvider::KimiCn),
+        "api.kimi.ai" if under("/coding") => Some(CodingPlanProvider::KimiGlobal),
+        "open.bigmodel.cn" | "bigmodel.cn" => Some(CodingPlanProvider::ZhipuCn),
+        "api.z.ai" => Some(CodingPlanProvider::ZhipuEn),
+        "api.minimaxi.com" | "api.minimax.cn" => Some(CodingPlanProvider::MiniMaxCn),
+        "api.minimax.io" => Some(CodingPlanProvider::MiniMaxEn),
+        "zenmux.ai" => Some(CodingPlanProvider::ZenMux),
+        "opencode.ai" if under("/zen/go") => Some(CodingPlanProvider::OpencodeGo),
+        "api.commandcode.ai" if under("/provider") => Some(CodingPlanProvider::CommandCode),
+        host if host.starts_with("ark.")
+            && host.ends_with(".volces.com")
+            && (under("/api/plan") || under("/api/coding")) =>
+        {
+            Some(CodingPlanProvider::Volcengine)
+        }
+        _ => None,
     }
+}
+
+pub(super) fn supports_endpoint(base_url: &str) -> bool {
+    detect_provider(base_url).is_some()
 }
 
 fn now_millis() -> i64 {
@@ -71,6 +80,9 @@ fn now_millis() -> i64 {
 }
 
 fn millis_to_iso8601(ms: i64) -> Option<String> {
+    if ms <= 0 {
+        return None;
+    }
     let secs = ms / 1000;
     let nsecs = ((ms % 1000) * 1_000_000) as u32;
     chrono::DateTime::from_timestamp(secs, nsecs).map(|dt| dt.to_rfc3339())
@@ -81,7 +93,9 @@ fn millis_to_iso8601(ms: i64) -> Option<String> {
 /// - 数字：自动判断秒/毫秒并转为 ISO 8601
 fn extract_reset_time(value: &serde_json::Value) -> Option<String> {
     if let Some(s) = value.as_str() {
-        return Some(s.to_string());
+        return chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|_| s.to_owned());
     }
     if let Some(n) = value.as_i64() {
         // 0/负时间戳（如火山 session 无活跃窗口回 -1）视为无重置时间
@@ -100,6 +114,7 @@ fn parse_f64(value: &serde_json::Value) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+        .filter(|v| v.is_finite())
 }
 
 fn make_error(msg: String) -> SubscriptionQuota {
@@ -119,11 +134,26 @@ fn make_error(msg: String) -> SubscriptionQuota {
 
 // ── Kimi For Coding ─────────────────────────────────────────
 
-async fn query_kimi(api_key: &str) -> Result<SubscriptionQuota, String> {
+fn kimi_tier(detail: &serde_json::Value, name: &str) -> Option<QuotaTier> {
+    let limit = detail
+        .get("limit")
+        .and_then(parse_f64)
+        .filter(|n| *n > 0.0)?;
+    let remaining = detail.get("remaining").and_then(parse_f64)?;
+    Some(QuotaTier {
+        name: name.to_owned(),
+        utilization: (limit - remaining).max(0.0) / limit * 100.0,
+        resets_at: detail.get("resetTime").and_then(extract_reset_time),
+        used_value_usd: None,
+        max_value_usd: None,
+    })
+}
+
+async fn query_kimi(endpoint: &str, api_key: &str) -> Result<SubscriptionQuota, String> {
     let client = crate::proxy::http_client::get();
 
     let resp = client
-        .get("https://api.kimi.com/coding/v1/usages")
+        .get(endpoint)
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Accept", "application/json")
         .timeout(std::time::Duration::from_secs(15))
@@ -168,51 +198,18 @@ async fn query_kimi(api_key: &str) -> Result<SubscriptionQuota, String> {
     };
 
     let mut tiers = Vec::new();
-
-    // 5 小时窗口限额（优先显示）
     if let Some(limits) = body.get("limits").and_then(|v| v.as_array()) {
-        for limit_item in limits {
-            if let Some(detail) = limit_item.get("detail") {
-                let limit = detail.get("limit").and_then(parse_f64).unwrap_or(1.0);
-                let remaining = detail.get("remaining").and_then(parse_f64).unwrap_or(0.0);
-                let resets_at = detail.get("resetTime").and_then(extract_reset_time);
-
-                let used = (limit - remaining).max(0.0);
-                let utilization = if limit > 0.0 {
-                    (used / limit) * 100.0
-                } else {
-                    0.0
-                };
-                tiers.push(QuotaTier {
-                    name: "five_hour".to_string(),
-                    utilization,
-                    resets_at,
-                    used_value_usd: None,
-                    max_value_usd: None,
-                });
-            }
-        }
+        tiers.extend(
+            limits
+                .iter()
+                .filter_map(|item| kimi_tier(item.get("detail")?, TIER_FIVE_HOUR)),
+        );
     }
-
-    // 总体用量（周限额）
-    if let Some(usage) = body.get("usage") {
-        let limit = usage.get("limit").and_then(parse_f64).unwrap_or(1.0);
-        let remaining = usage.get("remaining").and_then(parse_f64).unwrap_or(0.0);
-        let resets_at = usage.get("resetTime").and_then(extract_reset_time);
-
-        let used = (limit - remaining).max(0.0);
-        let utilization = if limit > 0.0 {
-            (used / limit) * 100.0
-        } else {
-            0.0
-        };
-        tiers.push(QuotaTier {
-            name: "weekly_limit".to_string(),
-            utilization,
-            resets_at,
-            used_value_usd: None,
-            max_value_usd: None,
-        });
+    if let Some(tier) = body
+        .get("usage")
+        .and_then(|usage| kimi_tier(usage, TIER_WEEKLY_LIMIT))
+    {
+        tiers.push(tier);
     }
 
     Ok(SubscriptionQuota {
@@ -266,7 +263,7 @@ fn classify_zhipu_window(item: &serde_json::Value) -> Option<ZhipuWindow> {
 /// 老套餐（2026-02-12 前订阅）只回 1 条
 /// `TOKENS_LIMIT`，自然降级为仅展示 `five_hour`；新套餐回 2 条。
 fn parse_zhipu_token_tiers(data: &serde_json::Value) -> Vec<QuotaTier> {
-    type Entry = (Option<i64>, f64, Option<String>);
+    type Entry = (Option<i64>, Option<f64>, Option<String>);
     let mut five_hour: Option<Entry> = None;
     let mut weekly: Option<Entry> = None;
     let mut unclassified: Vec<Entry> = Vec::new();
@@ -283,10 +280,7 @@ fn parse_zhipu_token_tiers(data: &serde_json::Value) -> Vec<QuotaTier> {
             {
                 continue;
             }
-            let percentage = limit_item
-                .get("percentage")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+            let percentage = limit_item.get("percentage").and_then(parse_f64);
             let reset_ms = limit_item.get("nextResetTime").and_then(|v| v.as_i64());
             let reset_iso = reset_ms.and_then(millis_to_iso8601);
             let entry = (reset_ms, percentage, reset_iso);
@@ -310,7 +304,7 @@ fn parse_zhipu_token_tiers(data: &serde_json::Value) -> Vec<QuotaTier> {
 
     let mut tiers = Vec::new();
     for (name, slot) in [(TIER_FIVE_HOUR, five_hour), (TIER_WEEKLY_LIMIT, weekly)] {
-        if let Some((_, percentage, resets_at)) = slot {
+        if let Some((_, Some(percentage), resets_at)) = slot {
             tiers.push(QuotaTier {
                 name: name.to_string(),
                 utilization: percentage,
@@ -332,7 +326,7 @@ fn parse_zhipu_token_tiers(data: &serde_json::Value) -> Vec<QuotaTier> {
 /// (they're already using this host to run coding) determine success — no
 /// cross-host fallback, no auth-error heuristics.
 fn zhipu_quota_base(base_url: &str) -> &'static str {
-    if base_url.to_lowercase().contains("bigmodel.cn") {
+    if matches!(detect_provider(base_url), Some(CodingPlanProvider::ZhipuCn)) {
         "https://open.bigmodel.cn"
     } else {
         "https://api.z.ai"
@@ -528,11 +522,11 @@ async fn query_minimax(api_key: &str, is_cn: bool) -> Result<SubscriptionQuota, 
 
 // ── ZenMux ──────────────────────────────────────────────────
 
-async fn query_zenmux(base_url: &str, api_key: &str) -> Result<SubscriptionQuota, String> {
+async fn query_zenmux_at(endpoint: &str, api_key: &str) -> Result<SubscriptionQuota, String> {
     let client = crate::proxy::http_client::get();
 
     let resp = client
-        .get(base_url)
+        .get(endpoint)
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Accept", "application/json")
         .timeout(std::time::Duration::from_secs(15))
@@ -592,43 +586,37 @@ async fn query_zenmux(base_url: &str, api_key: &str) -> Result<SubscriptionQuota
 
     let mut tiers = Vec::new();
 
-    // 5 小时窗口限额
-    if let Some(q5h) = data.get("quota_5_hour") {
-        let usage_pct = q5h
+    for (key, name) in [
+        ("quota_5_hour", TIER_FIVE_HOUR),
+        ("quota_7_day", TIER_WEEKLY_LIMIT),
+    ] {
+        let Some(window) = data.get(key) else {
+            continue;
+        };
+        let used_usd = window
+            .get("used_value_usd")
+            .and_then(parse_f64)
+            .filter(|n| *n >= 0.0);
+        let max_usd = window
+            .get("max_value_usd")
+            .and_then(parse_f64)
+            .filter(|n| *n >= 0.0);
+        let fraction = window
             .get("usage_percentage")
             .and_then(parse_f64)
-            .unwrap_or(0.0);
-        let resets_at = q5h
-            .get("resets_at")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let used_usd = q5h.get("used_value_usd").and_then(parse_f64);
-        let max_usd = q5h.get("max_value_usd").and_then(parse_f64);
+            .or_else(|| {
+                let max = window
+                    .get("max_flows")
+                    .and_then(parse_f64)
+                    .filter(|n| *n > 0.0)?;
+                Some(window.get("used_flows").and_then(parse_f64)? / max)
+            })
+            .or_else(|| Some(used_usd? / max_usd.filter(|n| *n > 0.0)?));
+        let Some(fraction) = fraction else { continue };
         tiers.push(QuotaTier {
-            name: "five_hour".to_string(),
-            utilization: usage_pct * 100.0,
-            resets_at,
-            used_value_usd: used_usd,
-            max_value_usd: max_usd,
-        });
-    }
-
-    // 7 天窗口限额
-    if let Some(q7d) = data.get("quota_7_day") {
-        let usage_pct = q7d
-            .get("usage_percentage")
-            .and_then(parse_f64)
-            .unwrap_or(0.0);
-        let resets_at = q7d
-            .get("resets_at")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let used_usd = q7d.get("used_value_usd").and_then(parse_f64);
-        let max_usd = q7d.get("max_value_usd").and_then(parse_f64);
-        tiers.push(QuotaTier {
-            name: "weekly_limit".to_string(),
-            utilization: usage_pct * 100.0,
-            resets_at,
+            name: name.to_owned(),
+            utilization: fraction * 100.0,
+            resets_at: window.get("resets_at").and_then(extract_reset_time),
             used_value_usd: used_usd,
             max_value_usd: max_usd,
         });
@@ -955,7 +943,7 @@ fn command_code_window_tier(window: Option<&serde_json::Value>, name: &str) -> O
     })
 }
 
-fn parse_command_code_quota(
+pub(super) fn parse_command_code_quota(
     credits_response: &serde_json::Value,
     subscription_response: Option<&serde_json::Value>,
     summary_response: &serde_json::Value,
@@ -968,27 +956,21 @@ fn parse_command_code_quota(
     // Command Code 的 monthly tier 是套餐级月度额度；purchased/free credits
     // 只参与月度百分比计算，不参与 5h/weekly rolling window。与 OpenCode Go
     // 一致，frontend 只展示三类窗口的百分比和重置倒计时。
-    let monthly_remaining = credit_values
-        .get("monthlyCredits")
+    let total_remaining = ["monthlyCredits", "purchasedCredits", "freeCredits"]
+        .iter()
+        .try_fold(0.0, |sum, key| {
+            Some(
+                sum + credit_values
+                    .get(key)
+                    .and_then(parse_f64)
+                    .filter(|n| *n >= 0.0)?,
+            )
+        })
+        .filter(|n| n.is_finite());
+    let total_spent = summary_response
+        .get("totalCost")
         .and_then(parse_f64)
-        .unwrap_or(0.0)
-        .max(0.0);
-    let purchased_remaining = credit_values
-        .get("purchasedCredits")
-        .and_then(parse_f64)
-        .unwrap_or(0.0)
-        .max(0.0);
-    let free_remaining = credit_values
-        .get("freeCredits")
-        .and_then(parse_f64)
-        .unwrap_or(0.0)
-        .max(0.0);
-    let total_remaining = monthly_remaining + purchased_remaining + free_remaining;
-    let Some(total_spent) = summary_response.get("totalCost").and_then(parse_f64) else {
-        return make_error("Missing 'totalCost' field in response".to_string());
-    };
-    let total_spent = total_spent.max(0.0);
-    let total_pool = total_spent + total_remaining;
+        .filter(|n| *n >= 0.0);
 
     let subscription = subscription_response.and_then(|body| body.get("data"));
     let period_end = subscription
@@ -1025,17 +1007,23 @@ fn parse_command_code_quota(
         }
     }
 
-    tiers.push(QuotaTier {
-        name: TIER_MONTHLY.to_string(),
-        utilization: if total_pool > 0.0 {
-            total_spent / total_pool * 100.0
-        } else {
-            0.0
-        },
-        resets_at: period_end,
-        used_value_usd: None,
-        max_value_usd: None,
-    });
+    if let Some((spent, pool)) = total_spent
+        .zip(total_remaining)
+        .map(|(spent, remaining)| (spent, spent + remaining))
+        .filter(|(_, pool)| *pool > 0.0)
+    {
+        tiers.push(QuotaTier {
+            name: TIER_MONTHLY.to_owned(),
+            utilization: spent / pool * 100.0,
+            resets_at: period_end,
+            used_value_usd: None,
+            max_value_usd: None,
+        });
+    }
+
+    if tiers.is_empty() && total_spent.is_none() && total_remaining.is_none() {
+        return make_error("Missing 'totalCost' field in response".to_owned());
+    }
 
     SubscriptionQuota {
         tool: "coding_plan".to_string(),
@@ -1045,7 +1033,7 @@ fn parse_command_code_quota(
         tiers,
         extra_usage: None,
         reset_credits: None,
-        credits_balance: None,
+        credits_balance: total_remaining.map(super::subscription::CreditBalance::CommandCode),
         error: None,
         queried_at: Some(now_millis()),
     }
@@ -1443,7 +1431,9 @@ fn parse_afp_tiers(result: &serde_json::Value) -> Vec<QuotaTier> {
         if quota <= 0.0 {
             continue;
         }
-        let used = win.get("Used").and_then(parse_f64).unwrap_or(0.0);
+        let Some(used) = win.get("Used").and_then(parse_f64) else {
+            continue;
+        };
         // 已用百分比；不做范围裁剪，与 parse_zhipu_token_tiers/parse_minimax_tiers
         // 的约定一致（下游渲染层负责显示策略）。
         let utilization = used / quota * 100.0;
@@ -1496,12 +1486,14 @@ fn parse_coding_plan_tiers(result: &serde_json::Value) -> Vec<QuotaTier> {
         let Some(name) = volcengine_coding_window(label) else {
             continue;
         };
-        let utilization = item
+        let Some(utilization) = item
             .get("Percent")
             .and_then(parse_f64)
             .or_else(|| item.get("UsedPercent").and_then(parse_f64))
             .or_else(|| item.get("UsagePercent").and_then(parse_f64))
-            .unwrap_or(0.0);
+        else {
+            continue;
+        };
         // 兼容秒/毫秒/字符串（extract_reset_time 内部已区分秒与毫秒）。
         let resets_at = item
             .get("ResetTime")
@@ -1742,6 +1734,11 @@ pub async fn get_coding_plan_quota(
         .map(|p| p.eq_ignore_ascii_case("zhipu_team"))
         .unwrap_or(false)
     {
+        if !matches!(detect_provider(base_url), Some(CodingPlanProvider::ZhipuCn)) {
+            return Ok(coding_plan_not_found(
+                "Zhipu team plan requires its official endpoint",
+            ));
+        }
         let organization_id = team_organization_id.unwrap_or("").trim();
         let project_id = team_project_id.unwrap_or("").trim();
         if api_key.trim().is_empty() || organization_id.is_empty() || project_id.is_empty() {
@@ -1778,13 +1775,24 @@ pub async fn get_coding_plan_quota(
     }
 
     match provider {
-        CodingPlanProvider::Kimi => query_kimi(api_key).await,
+        CodingPlanProvider::KimiCn => {
+            query_kimi("https://api.kimi.com/coding/v1/usages", api_key).await
+        }
+        CodingPlanProvider::KimiGlobal => {
+            query_kimi("https://api.kimi.ai/coding/v1/usages", api_key).await
+        }
         CodingPlanProvider::ZhipuCn | CodingPlanProvider::ZhipuEn => {
             query_zhipu(base_url, api_key).await
         }
         CodingPlanProvider::MiniMaxCn => query_minimax(api_key, true).await,
         CodingPlanProvider::MiniMaxEn => query_minimax(api_key, false).await,
-        CodingPlanProvider::ZenMux => query_zenmux(base_url, api_key).await,
+        CodingPlanProvider::ZenMux => {
+            query_zenmux_at(
+                "https://zenmux.ai/api/v1/management/subscription/detail",
+                api_key,
+            )
+            .await
+        }
         CodingPlanProvider::OpencodeGo => query_opencode_go(api_key).await,
         CodingPlanProvider::CommandCode => query_command_code(api_key).await,
         // 火山已在上面的 AK/SK 分支提前返回，此处不可达。
@@ -1805,6 +1813,35 @@ mod tests {
         TIER_MONTHLY, TIER_WEEKLY_LIMIT,
     };
     use serde_json::json;
+
+    #[test]
+    fn missing_measurements_and_invalid_endpoints_are_unavailable() {
+        assert!(matches!(
+            detect_provider("https://api.kimi.ai/coding/v1"),
+            Some(CodingPlanProvider::KimiGlobal)
+        ));
+        assert!(super::kimi_tier(&json!({"limit": 20}), "5h").is_none());
+        assert_eq!(
+            super::kimi_tier(&json!({"limit": 20, "remaining": 0}), "5h")
+                .unwrap()
+                .utilization,
+            100.0
+        );
+        assert!(parse_afp_tiers(&json!({"AFPFiveHour":{"Quota":10}})).is_empty());
+        assert!(parse_coding_plan_tiers(&json!({"QuotaUsage":[{"Level":"weekly"}]})).is_empty());
+        for url in [
+            "https://example.com/open.bigmodel.cn",
+            "https://api.kimi.com.example/coding",
+            "http://zenmux.ai",
+            "https://opencode.ai/zen/gope",
+        ] {
+            assert!(detect_provider(url).is_none());
+        }
+        assert_eq!(
+            zhipu_quota_base("https://api.z.ai/open.bigmodel.cn"),
+            "https://api.z.ai"
+        );
+    }
 
     #[test]
     fn minimax_cn_detects_current_and_legacy_hosts() {
@@ -2390,18 +2427,19 @@ mod tests {
     }
 
     #[test]
-    fn zhipu_invalid_percentage_falls_back_to_zero() {
-        // percentage 为字符串或 null 时不应崩溃，按 0 处理（仍展示 tier，但用量为 0）。
+    fn zhipu_unreported_percentage_is_omitted_but_reported_zero_is_retained() {
+        // 不完整的窗口不能把真实窗口挤出展示。
         let data = json!({
             "limits": [
                 { "type": "TOKENS_LIMIT", "percentage": "invalid", "nextResetTime": 1_000_000_000_000_i64 },
-                { "type": "TOKENS_LIMIT", "percentage": null,      "nextResetTime": 2_000_000_000_000_i64 }
+                { "type": "TOKENS_LIMIT", "percentage": null,      "nextResetTime": 2_000_000_000_000_i64 },
+                { "type": "TOKENS_LIMIT", "percentage": 0 }
             ]
         });
         let tiers = parse_zhipu_token_tiers(&data);
-        assert_eq!(tiers.len(), 2);
+        assert_eq!(tiers.len(), 1);
         assert_eq!(tiers[0].utilization, 0.0);
-        assert_eq!(tiers[1].utilization, 0.0);
+        assert!(tiers[0].resets_at.is_none());
     }
 
     #[test]
@@ -2915,12 +2953,12 @@ mod tests {
 
     // ── 传输层错误通道语义：瞬时 → Err（前端 reject/retry），确定性 → Ok(success:false) ──
     //
-    // 借 ZenMux 分支可指向任意 base_url 的特性，用本地 listener 驱动真实 HTTP
+    // 直接向内部 HTTP 适配器注入本地 listener，驱动真实 HTTP
     // 路径，锁定 send 失败 / 读体中断 / 4xx / 非法 JSON 各自落在哪条通道。
     // balance / subscription 服务与本文件共用同一折叠模式，这里的用例同时充当
     // 三个服务的语义回归锚。
 
-    use super::get_coding_plan_quota;
+    use super::{get_coding_plan_quota, query_zenmux_at};
     use std::io::{Read, Write};
 
     /// 测试进程内可能有其他用例临时 set_var HTTP_PROXY（http_client 的
@@ -3001,16 +3039,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
 
-        let result = get_coding_plan_quota(
-            &format!("http://127.0.0.1:{port}/zenmux"),
-            "k",
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
+        let result = query_zenmux_at(&format!("http://127.0.0.1:{port}/zenmux"), "k").await;
         let err = result.expect_err("send 失败必须走 Err 通道（瞬时，前端 reject 后重试）");
         assert!(err.contains("Network error"), "err={err}");
     }
@@ -3020,7 +3049,7 @@ mod tests {
         ensure_no_proxy_for_loopback();
         let (base_url, handle) = spawn_once_server(None);
 
-        let result = get_coding_plan_quota(&base_url, "k", None, None, None, None, None).await;
+        let result = query_zenmux_at(&base_url, "k").await;
         let err = result.expect_err("响应前连接中断必须走 Err 通道（瞬时）");
         assert!(err.contains("Network error"), "err={err}");
         handle.join().expect("server thread");
@@ -3037,7 +3066,7 @@ mod tests {
                 .to_string(),
         ));
 
-        let result = get_coding_plan_quota(&base_url, "k", None, None, None, None, None).await;
+        let result = query_zenmux_at(&base_url, "k").await;
         let err = result.expect_err("读体中断必须走 Err 通道（瞬时，前端 reject 后重试）");
         assert!(err.contains("Failed to read response"), "err={err}");
         handle.join().expect("server thread");
@@ -3048,7 +3077,7 @@ mod tests {
         ensure_no_proxy_for_loopback();
         let (base_url, handle) = spawn_once_server(Some(http_response("401 Unauthorized", "{}")));
 
-        let quota = get_coding_plan_quota(&base_url, "k", None, None, None, None, None)
+        let quota = query_zenmux_at(&base_url, "k")
             .await
             .expect("鉴权失败是确定性失败，必须保持 Ok(success:false) 展示文案");
         assert!(!quota.success);
@@ -3064,7 +3093,7 @@ mod tests {
         let (base_url, handle) =
             spawn_once_server(Some(http_response("429 Too Many Requests", "slow down")));
 
-        let quota = get_coding_plan_quota(&base_url, "k", None, None, None, None, None)
+        let quota = query_zenmux_at(&base_url, "k")
             .await
             .expect("非 2xx 保持 Ok(success:false)，状态码留在文案里交前端分类");
         assert!(!quota.success);
@@ -3081,7 +3110,7 @@ mod tests {
         // 完整读到响应体但不是 JSON → is_decode → 确定性解析失败
         let (base_url, handle) = spawn_once_server(Some(http_response("200 OK", "not-json")));
 
-        let quota = get_coding_plan_quota(&base_url, "k", None, None, None, None, None)
+        let quota = query_zenmux_at(&base_url, "k")
             .await
             .expect("完整但非法的响应体是确定性失败，必须保持 Ok(success:false)");
         assert!(!quota.success);

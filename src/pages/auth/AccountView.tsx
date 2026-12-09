@@ -105,6 +105,15 @@ function AccountConnection({
   const phase = connectionPhaseCopy(connection);
   const consumerLabel = managedAuthConsumerLabel(connection.consumer);
   const targetLabel = connection.targetLabel?.trim();
+  const inlineSwitchToOfficial =
+    connection.authStatus === "connected" &&
+    connection.consumer === "codex" &&
+    (connection.requestMode === "third_party_api" ||
+      connection.requestMode === "provider_connections") &&
+    actions.includes("switch_to_official");
+  const bottomActions = inlineSwitchToOfficial
+    ? actions.filter((action) => action !== "switch_to_official")
+    : actions;
   return (
     <article className="fy-auth-connection-card">
       <div className="fy-auth-connection-card-heading">
@@ -116,10 +125,21 @@ function AccountConnection({
         </div>
         <StatusBadge {...status} />
       </div>
-      <p className="fy-auth-phase">
-        <strong>{phase.title}</strong>
-        {phase.next}
-      </p>
+      <div className="fy-auth-phase-row">
+        <p className="fy-auth-phase">
+          <strong>{phase.title}</strong>
+          {phase.next}
+        </p>
+        {inlineSwitchToOfficial ? (
+          <Button
+            dialogOriginRef={originRef}
+            disabled={mutationBusy}
+            onClick={() => onAction(connection, "switch_to_official")}
+          >
+            {accountPageConnectionActionLabel("switch_to_official", connection)}
+          </Button>
+        ) : null}
+      </div>
       <dl className="fy-feature-definition">
         <DefinitionRow label="当前请求">
           <span className="fy-auth-source-value">
@@ -146,9 +166,9 @@ function AccountConnection({
         </DefinitionRow>
       </dl>
       <ReasonList reasons={connection.reasonCodes} />
-      {actions.length > 0 || loginConnectLabel ? (
+      {bottomActions.length > 0 || loginConnectLabel ? (
         <div className="fy-feature-actions">
-          {actions.map((action) => (
+          {bottomActions.map((action) => (
             <Button
               key={action}
               dialogOriginRef={originRef}

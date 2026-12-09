@@ -37,13 +37,7 @@ for (const choice of [
   { label: "日常办公", names: ["WorkBuddy"] },
   {
     label: "编程开发",
-    names: [
-      "Codex",
-      "Claude Code",
-      "OpenCode",
-      "Oh My Pi (omp)",
-      "Grok Build",
-    ],
+    names: ["Codex", "Claude Code", "OpenCode", "Oh My Pi (omp)", "Grok Build"],
   },
   { label: "两者都用", names: ["WorkBuddy", "Codex"] },
 ]) {
@@ -135,7 +129,7 @@ test("unfinished onboarding resumes and can be skipped", async ({ page }) => {
   await expect(
     page.getByRole("heading", { name: "你主要想用 AI 做什么？" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "跳过引导" }).click();
+  await page.getByRole("button", { name: "查看全部软件" }).click();
   await page.reload();
   await expect(
     page.getByRole("heading", { name: "我的 AI 软件" }),
@@ -171,7 +165,7 @@ for (const theme of ["light", "dark"] as const) {
     ]) {
       await page.setViewportSize(viewport);
       await expectNoHorizontalOverflow(page);
-      for (const name of ["日常办公", "编程开发", "两者都用", "跳过引导"]) {
+      for (const name of ["日常办公", "编程开发", "两者都用", "查看全部软件"]) {
         await guide
           .getByRole("button", { name, exact: true })
           .click({ trial: true });

@@ -1,14 +1,16 @@
-import { SessionEvidenceDetails } from "./SessionEvidenceDetails";
 import { useState, useEffect, useRef } from "react";
-import { WarningIcon } from "@phosphor-icons/react/dist/csr/Warning";
+import { CheckCircleIcon } from "@phosphor-icons/react/dist/csr/CheckCircle";
+import { CopyIcon } from "@phosphor-icons/react/dist/csr/Copy";
 import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimple";
 import { FolderOpenIcon } from "@phosphor-icons/react/dist/csr/FolderOpen";
+import { WarningIcon } from "@phosphor-icons/react/dist/csr/Warning";
 import { Spinner } from "../../../shared/ui/primitives";
 
 import { Dialog } from "../../../shared/ui/Dialog";
 import { Button } from "../../../shared/ui/Button";
 import type { DialogOriginRef } from "../../../shared/ui/dialogOrigin";
 import { FailureFeedback } from "./FailureFeedback";
+import { SessionEvidenceDetails } from "./SessionEvidenceDetails";
 import {
   readFailureFeedback,
   type SessionFailureFeedback,
@@ -16,6 +18,8 @@ import {
 import {
   buildPureTextPreview,
   canExportSession,
+  getParentDirectory,
+  getSessionExtractionCompatibility,
   parseMigrationError,
   PROVIDER_LABELS,
   type MigratableSession,
@@ -42,7 +46,24 @@ export interface ExportPreviewDialogProps {
     targetPath: string,
   ) => Promise<SessionPackageExportResult>;
   onPickExportPath: (defaultName: string) => Promise<string | null>;
+  defaultExportDir?: string;
   originRef: DialogOriginRef | undefined;
+}
+
+function joinExportPath(directory: string, fileName: string): string {
+  const trimmed = directory.trim();
+  if (!trimmed) return fileName;
+  if (trimmed.endsWith("/") || trimmed.endsWith("\\")) {
+    return `${trimmed}${fileName}`;
+  }
+  const sep = trimmed.includes("\\") ? "\\" : "/";
+  return `${trimmed}${sep}${fileName}`;
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function ExportPreviewDialog({
@@ -52,12 +73,13 @@ export function ExportPreviewDialog({
   onPreviewSession,
   onExport,
   onPickExportPath,
+  defaultExportDir,
   originRef,
 }: ExportPreviewDialogProps) {
   const [loadingState, setLoadingState] = useState<
     "loading" | "error" | "ready"
   >("loading");
-  const [progressText, setProgressText] = useState("正在读取与审核…");
+  const [progressText, setProgressText] = useState("正在读取与校验…");
   const [previewedSessions, setPreviewedSessions] = useState<
     MigratableSession[]
   >([]);
@@ -73,6 +95,9 @@ export function ExportPreviewDialog({
   const [exportError, setExportError] = useState<SessionFailureFeedback | null>(
     null,
   );
+  const [exportResult, setExportResult] =
+    useState<SessionPackageExportResult | null>(null);
+  const [copiedKind, setCopiedKind] = useState<"file" | "dir" | null>(null);
   const targetInputRef = useRef<HTMLInputElement>(null);
   const [validationRetry, setValidationRetry] = useState(0);
 
@@ -87,6 +112,12 @@ export function ExportPreviewDialog({
     validatedFn !== onPreviewSession || validatedTargets !== targets;
   const effectiveLoadingState = isRevalidating ? "loading" : loadingState;
 
+  useEffect(() => {
+    if (!copiedKind) return;
+    const timer = window.setTimeout(() => setCopiedKind(null), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copiedKind]);
+
   // Load and strictly validate all frozen targets upon mount/targets change
   useEffect(() => {
     if (!open || targets.length === 0) return;
@@ -94,11 +125,12 @@ export function ExportPreviewDialog({
     let cancelled = false;
 
     const runValidation = async () => {
-      setProgressText(`正在读取与审核 (1/${targets.length})…`);
+      setProgressText(`正在读取与校验 (1/${targets.length})…`);
       setLoadingState("loading");
       setBlockedItems([]);
       setLoadErrors([]);
       setPreviewedSessions([]);
+      setExportResult(null);
 
       const loaded: MigratableSession[] = [];
       const blocked: Array<{ target: ExportTargetItem; reason: string }> = [];
@@ -110,7 +142,7 @@ export function ExportPreviewDialog({
       for (let i = 0; i < targets.length; i++) {
         if (cancelled) return;
         const target = targets[i];
-        setProgressText(`正在读取与审核 (${i + 1}/${targets.length})…`);
+        setProgressText(`正在读取与校验 (${i + 1}/${targets.length})…`);
 
         try {
           const migratable = await onPreviewSession(
@@ -121,7 +153,7 @@ export function ExportPreviewDialog({
           if (!check.allowed) {
             blocked.push({
               target,
-              reason: check.reason || "包含待判定或不合规轮次",
+              reason: check.reason || "会话内容为空或格式不完整",
             });
           } else {
             loaded.push(migratable);
@@ -186,8 +218,8 @@ export function ExportPreviewDialog({
         providerId: t.providerId,
         sourcePath: t.sourcePath,
       }));
-      await onExport(exportPayload, targetPath.trim());
-      onOpenChange(false);
+      const result = await onExport(exportPayload, targetPath.trim());
+      setExportResult(result);
     } catch (err) {
       const parsed = parseMigrationError(err);
       setExportError({
@@ -199,6 +231,15 @@ export function ExportPreviewDialog({
       });
     } finally {
       setIsExporting(false);
+    }
+  };
+
+  const handleCopyText = async (value: string, kind: "file" | "dir") => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKind(kind);
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts
     }
   };
 
@@ -214,11 +255,20 @@ export function ExportPreviewDialog({
     (sum, s) => sum + s.extraction.omitted.reasoningBlocks,
     0,
   );
+  const tolerantSessions = previewedSessions.filter(
+    (session) => getSessionExtractionCompatibility(session).mode === "tolerant",
+  );
+  const singleTolerantCompat =
+    tolerantSessions.length === 1
+      ? getSessionExtractionCompatibility(tolerantSessions[0])
+      : undefined;
 
   const samplePreview =
     previewedSessions.length > 0
       ? buildPureTextPreview(previewedSessions[0])
       : "";
+
+  const exportDir = exportResult ? getParentDirectory(exportResult.path) : "";
 
   return (
     <Dialog
@@ -229,19 +279,30 @@ export function ExportPreviewDialog({
       }}
       size="wide"
       title={
-        effectiveLoadingState === "error"
-          ? "导出被安全阻断"
-          : targets.length > 1
-            ? `批量导出迁移包 (${targets.length} 个会话)`
-            : "导出迁移包 (纯文本 Q&A 问答)"
+        exportResult
+          ? "会话包导出完成"
+          : effectiveLoadingState === "error"
+            ? "导出内容未通过格式或完整性校验"
+            : targets.length > 1
+              ? `批量导出迁移包 (${targets.length} 个会话)`
+              : "导出迁移包 (纯文本 Q&A 问答)"
       }
       description={
-        effectiveLoadingState === "error"
-          ? "检测到未通过合规审查的会话，为保障还原确定性已阻止整包导出。"
-          : "仅导出用户提问与最终答复原文，严格剔除工具调用与思考过程。"
+        exportResult
+          ? "已将所选会话打包保存至下方路径，复制到目标设备后拖入「导入会话包」即可恢复。"
+          : effectiveLoadingState === "error"
+            ? "部分所选会话存在格式不完整、答复尚未结束或读取失败等问题，暂无法整包导出。"
+            : "已自动定位本机会话源文件。仅导出用户提问与最终答复原文，剔除工具日志与思考过程。"
       }
       actions={
-        effectiveLoadingState === "error" ? (
+        exportResult ? (
+          <Button
+            className="fy-control-button-primary"
+            onClick={() => onOpenChange(false)}
+          >
+            完成
+          </Button>
+        ) : effectiveLoadingState === "error" ? (
           <>
             <Button onClick={() => onOpenChange(false)}>关闭</Button>
             <Button
@@ -278,8 +339,61 @@ export function ExportPreviewDialog({
             onEdit={() => targetInputRef.current?.focus()}
           />
         )}
+
+        {/* 状态 0：导出完成提示与保存位置 */}
+        {exportResult && (
+          <div className="fy-export-success-card" role="status">
+            <div className="fy-export-success-header">
+              <CheckCircleIcon
+                size={24}
+                weight="fill"
+                color="var(--fy-brand-cyan)"
+              />
+              <div>
+                <strong>
+                  已成功导出 {exportResult.sessionCount} 个会话（
+                  {formatByteSize(exportResult.byteLen)}）
+                </strong>
+                <div className="fy-field-hint">
+                  无需手动寻找底层日志；将下方导出的文件带到新设备并拖入导入窗口即可恢复。
+                </div>
+              </div>
+            </div>
+
+            <div className="fy-export-location-rows">
+              <div className="fy-export-location-row">
+                <span className="fy-field-label">导出文件：</span>
+                <code className="fy-workspace-path">{exportResult.path}</code>
+                <Button
+                  type="button"
+                  onClick={() => void handleCopyText(exportResult.path, "file")}
+                >
+                  <CopyIcon size={14} />
+                  <span>
+                    {copiedKind === "file" ? "已复制路径" : "复制文件路径"}
+                  </span>
+                </Button>
+              </div>
+
+              <div className="fy-export-location-row">
+                <span className="fy-field-label">所在目录：</span>
+                <code className="fy-workspace-path">{exportDir}</code>
+                <Button
+                  type="button"
+                  onClick={() => void handleCopyText(exportDir, "dir")}
+                >
+                  <FolderOpenIcon size={14} />
+                  <span>
+                    {copiedKind === "dir" ? "已复制目录" : "复制所在目录"}
+                  </span>
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 状态 1：加载全量预览 */}
-        {effectiveLoadingState === "loading" && (
+        {!exportResult && effectiveLoadingState === "loading" && (
           <div
             style={{
               padding: "36px 0",
@@ -296,23 +410,22 @@ export function ExportPreviewDialog({
             <span
               style={{ fontSize: "12px", color: "var(--fy-text-secondary)" }}
             >
-              正在对冻结的 {targets.length} 个会话逐项执行 Q&A
-              问答提取与合规性审查…
+              正在对选中的 {targets.length} 个会话逐项提取问答并校验格式完整性…
             </span>
           </div>
         )}
 
-        {/* 状态 2：存在未决或解析失败内容，阻断整包导出 */}
-        {effectiveLoadingState === "error" && (
+        {/* 状态 2：存在格式不完整、未决答复或读取失败内容 */}
+        {!exportResult && effectiveLoadingState === "error" && (
           <div className="fy-export-blocked-alert" role="alert">
             <div className="fy-alert-header">
               <WarningIcon size={24} weight="fill" />
               <div className="fy-alert-title">
-                整包导出已阻断：包含未通过审查的会话
+                导出内容未通过格式或完整性校验
               </div>
             </div>
             <div className="fy-alert-detail">
-              依据跨设备恢复安全契约，迁移包严禁包含未判定终态内容或损坏会话。请排除以下会话后重试：
+              以下会话存在答复未结束、格式不完整或源文件读取失败等问题，暂无法打包导出。请检查具体原因或排除后重试：
             </div>
 
             {blockedItems.length > 0 && (
@@ -324,16 +437,11 @@ export function ExportPreviewDialog({
                   marginTop: "8px",
                 }}
               >
-                <strong>合规未通过会话：</strong>
+                <strong>内容校验未通过的会话：</strong>
                 {blockedItems.map((b) => (
                   <div
                     key={b.target.sessionId}
-                    style={{
-                      fontSize: "12px",
-                      padding: "6px 10px",
-                      background: "rgba(0,0,0,0.2)",
-                      borderRadius: "4px",
-                    }}
+                    className="fy-export-error-item"
                   >
                     • [
                     {PROVIDER_LABELS[b.target.providerId] ??
@@ -357,12 +465,7 @@ export function ExportPreviewDialog({
                 {loadErrors.map((e) => (
                   <div
                     key={e.target.sessionId}
-                    style={{
-                      fontSize: "12px",
-                      padding: "6px 10px",
-                      background: "rgba(0,0,0,0.2)",
-                      borderRadius: "4px",
-                    }}
+                    className="fy-export-error-item"
                   >
                     • [
                     {PROVIDER_LABELS[e.target.providerId] ??
@@ -379,8 +482,8 @@ export function ExportPreviewDialog({
           </div>
         )}
 
-        {/* 状态 3：全组预览与合规审查完全通过 */}
-        {effectiveLoadingState === "ready" && (
+        {/* 状态 3：全组预览与校验完全通过 */}
+        {!exportResult && effectiveLoadingState === "ready" && (
           <>
             <div className="fy-export-stats-grid">
               <div className="fy-stat-card">
@@ -405,6 +508,37 @@ export function ExportPreviewDialog({
               </div>
             </div>
 
+            {tolerantSessions.length > 0 && (
+              <div
+                className="fy-field-hint"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: "8px",
+                  padding: "8px 10px",
+                  borderRadius: "var(--fy-radius-compact)",
+                  background: "var(--fy-surface-inset)",
+                  border: "1px solid var(--fy-border)",
+                }}
+              >
+                <span
+                  className="fy-session-item-provider-tag"
+                  style={{
+                    color: "var(--fy-text-secondary)",
+                    textTransform: "none",
+                  }}
+                >
+                  {singleTolerantCompat?.badgeText ??
+                    `兼容模式提取（${tolerantSessions.length} 个新版 CLI 会话）`}
+                </span>
+                <span>
+                  {singleTolerantCompat?.detailHint ??
+                    "部分所选 Codex 会话来自尚未全量回归的 CLI 版本，当前已按兼容规则提取问答原文；建议导出前确认预览内容。"}
+                </span>
+              </div>
+            )}
+
             <div className="fy-export-field-group">
               <label htmlFor="export-path-input" className="fy-field-label">
                 保存文件路径 (.json)：
@@ -415,7 +549,7 @@ export function ExportPreviewDialog({
                   ref={targetInputRef}
                   type="text"
                   className="fy-input-text"
-                  placeholder="/path/to/exported-package.json"
+                  placeholder={`点击右侧「选择保存位置」，默认文件名：${defaultFileName}`}
                   value={targetPath}
                   disabled={isExporting}
                   onChange={(e) => setTargetPath(e.target.value)}
@@ -429,9 +563,28 @@ export function ExportPreviewDialog({
                   <span>选择保存位置</span>
                 </Button>
               </div>
-              <span className="fy-field-hint">
-                点击“选择保存位置”打开原生保存文件窗口，或直接粘贴目标绝对路径。
-              </span>
+              <div className="fy-field-hint">
+                已预设默认文件名 <code>{defaultFileName}</code>
+                ；无需查找原软件数据目录，点击「选择保存位置」挑选桌面或下载目录即可保存。
+                {defaultExportDir && !targetPath.trim() && (
+                  <>
+                    {" "}
+                    <Button
+                      type="button"
+                      className="fy-control-button-subtle"
+                      disabled={isExporting}
+                      onClick={() => {
+                        setTargetPath(
+                          joinExportPath(defaultExportDir, defaultFileName),
+                        );
+                        setExportError(null);
+                      }}
+                    >
+                      沿用上次导出目录（{defaultExportDir}）
+                    </Button>
+                  </>
+                )}
+              </div>
             </div>
 
             <div className="fy-export-field-group">

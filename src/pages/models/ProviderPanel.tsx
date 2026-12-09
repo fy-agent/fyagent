@@ -1,8 +1,5 @@
 import type { AppMode } from "../../domain/configuration/types/proxy";
-import type {
-  ClaudeQuickSetupPreview,
-  ClaudeQuickSetupOutcome,
-} from "../../shared/features/claude-quick-setup";
+import type { ClaudeQuickSetupOutcome } from "../../shared/features/claude-quick-setup";
 import {
   lazy,
   Suspense,
@@ -10,6 +7,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
@@ -33,8 +31,19 @@ import type {
   ChangePlan,
   ChangePlanErrorCode,
 } from "../../shared/features/change-plans";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { formatSnapshotAppLabel } from "../../shared/features/change-snapshots-ui/formatters";
+import {
+  getUndoEpochSnapshot,
+  subscribeUndoEpoch,
+} from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { useFeatures } from "../../shared/features/provider";
-import { featureKeys, useProviderSummary } from "../../shared/features/queries";
+import {
+  featureKeys,
+  markFirstUseGuideCompleted,
+  useProviderSummary,
+} from "../../shared/features/queries";
 import type {
   CodexProviderMutationWarning,
   ModelWriteTarget,
@@ -56,6 +65,7 @@ import {
   buildQuickSetupRequest,
   CLAUDE_EXPLICIT_V1_WARNING,
   claudeBaseUrlHasExplicitV1Path,
+  invalidBaseUrlMessage,
   isHttpUrl,
   QUICK_SETUP_PROVIDER_IDS,
   validateQuickSetup,
@@ -65,14 +75,16 @@ import { GroupedModelChips, ModelVendorIcon } from "./modelChips";
 import { ModelConnectivityTest } from "./ModelConnectivityTest";
 import {
   ModelsPanelHeader,
-  ModelsWriteConfirmDialog,
   NoticeView,
   useModelsDraftCommit,
-  useModelsWriteConfirm,
 } from "./modelsShared";
 import { XaiSubscriptionSection } from "./XaiSubscriptionSection";
 import { CodexSavePlanWorkspace, hasUnconfirmedAuthority } from "./apply";
-import { changePlanErrorCode } from "../../shared/features/change-plans-ui/changePlanErrors";
+import { hasElevatedPlanRisk } from "./apply/planRisk";
+import {
+  changePlanErrorCode,
+  isActiveJobStatus,
+} from "../../shared/features/change-plans-ui/changePlanErrors";
 import { addUniqueModelIds } from "./workBuddyModels";
 
 const ProviderModesPanel = lazy(() =>
@@ -158,6 +170,44 @@ export function ProviderPanel({
   const [requiresFreshKey, setRequiresFreshKey] = useState(
     Boolean(initialForm),
   );
+  const [committedState, setCommittedState] = useState<{
+    snapshot: {
+      name: string;
+      baseUrl: string;
+      modelId: string;
+      protocol: ApiProtocol;
+      imageExtension: boolean;
+      websockets: boolean;
+    } | null;
+    undoEpoch: number;
+  }>(() => ({
+    snapshot: initialForm
+      ? null
+      : {
+          name: PROVIDER_DEFAULT_NAMES[app],
+          baseUrl: "",
+          modelId: "",
+          protocol: defaultApiProtocol(app),
+          imageExtension: false,
+          websockets: false,
+        },
+    undoEpoch: getUndoEpochSnapshot(),
+  }));
+  const setCommittedSnapshot = useCallback(
+    (
+      snapshot: {
+        name: string;
+        baseUrl: string;
+        modelId: string;
+        protocol: ApiProtocol;
+        imageExtension: boolean;
+        websockets: boolean;
+      } | null,
+    ) => {
+      setCommittedState({ snapshot, undoEpoch: getUndoEpochSnapshot() });
+    },
+    [],
+  );
   const [fetchedModelIds, setFetchedModelIds] = useState<string[]>([]);
   const [ownedByById, setOwnedByById] = useState<Record<string, string>>({});
   const [fetchBusy, setFetchBusy] = useState(false);
@@ -177,35 +227,78 @@ export function ProviderPanel({
     readonly ModelWriteTarget[]
   >([]);
   const [codexSavePlan, setCodexSavePlan] = useState<ChangePlan | null>(null);
+  const [codexAutoJob, setCodexAutoJob] = useState<ChangeJobSnapshot | null>(
+    null,
+  );
   const [codexSavePreviewError, setCodexSavePreviewError] = useState<{
     code: ChangePlanErrorCode;
     message?: string;
   } | null>(null);
   const writeLock = useRef(false);
-  const writeConfirm = useModelsWriteConfirm<
-    | { kind: "claude"; preview: ClaudeQuickSetupPreview; revision: number }
-    | {
-        kind: "grokbuild";
-        request: ProviderQuickSetupRequest;
-        revision: number;
-        targets: readonly ModelWriteTarget[];
-      }
-  >();
   const [claudeOutcome, setClaudeOutcome] =
     useState<ClaudeQuickSetupOutcome | null>(null);
   const previewGeneration = useRef(0);
   const activeRef = useRef(active);
   const submittedRevisionRef = useRef(0);
+  const submittedSnapshotRef = useRef<{
+    name: string;
+    baseUrl: string;
+    modelId: string;
+    protocol: ApiProtocol;
+    imageExtension: boolean;
+    websockets: boolean;
+  } | null>(null);
   const mountedRef = useRef(true);
+  const undoEpoch = useSyncExternalStore(
+    subscribeUndoEpoch,
+    getUndoEpochSnapshot,
+    getUndoEpochSnapshot,
+  );
   const nameInputRef = useRef<HTMLInputElement>(null);
   const baseUrlInputRef = useRef<HTMLInputElement>(null);
   const apiKeyInputRef = useRef<HTMLInputElement>(null);
   const modelIdInputRef = useRef<HTMLInputElement>(null);
   const draftCommit = useModelsDraftCommit(Boolean(initialForm));
+  const providerId = QUICK_SETUP_PROVIDER_IDS[app];
+  const restoredAfterUndo =
+    undoEpoch > committedState.undoEpoch &&
+    !summaryQuery.isFetching &&
+    summaryQuery.data !== undefined;
+  const committedSnapshot = restoredAfterUndo
+    ? summaryQuery.data.providers[providerId]?.connection
+      ? {
+          name: summaryQuery.data.providers[providerId].name,
+          baseUrl: summaryQuery.data.providers[providerId].connection.baseUrl,
+          modelId: summaryQuery.data.providers[providerId].connection.modelId,
+          protocol: summaryQuery.data.providers[providerId].connection.protocol,
+          imageExtension: false,
+          websockets: false,
+        }
+      : {
+          name: PROVIDER_DEFAULT_NAMES[app],
+          baseUrl: "",
+          modelId: "",
+          protocol: defaultApiProtocol(app),
+          imageExtension: false,
+          websockets: false,
+        }
+    : committedState.snapshot;
+  const hasUnsavedDraft =
+    committedSnapshot === null ||
+    apiKey !== "" ||
+    name !== committedSnapshot.name ||
+    baseUrl !== committedSnapshot.baseUrl ||
+    modelId !== committedSnapshot.modelId ||
+    protocol !== committedSnapshot.protocol ||
+    imageExtension !== committedSnapshot.imageExtension ||
+    websockets !== committedSnapshot.websockets;
 
   const setApiKey = (value: string) => {
     apiKeyRef.current = value;
     setApiKeyState(value);
+    setErrors((current) =>
+      current.apiKey ? { ...current, apiKey: undefined } : current,
+    );
     draftCommit.markDirty();
   };
   const clearApiKey = () => {
@@ -221,30 +314,12 @@ export function ProviderPanel({
     };
   }, []);
 
-  const { pending: pendingWrite, takePending: discardPendingWrite } =
-    writeConfirm;
-  const { resetVersion: draftVersion, isCurrentRevision } = draftCommit;
+  const { resetVersion: draftVersion } = draftCommit;
   useEffect(() => {
     activeRef.current = active;
     previewGeneration.current += 1;
   }, [active, draftVersion]);
-  useEffect(() => {
-    if (
-      !active ||
-      (pendingWrite?.kind === "claude" &&
-        !isCurrentRevision(pendingWrite.revision))
-    ) {
-      discardPendingWrite();
-    }
-  }, [
-    active,
-    pendingWrite,
-    discardPendingWrite,
-    isCurrentRevision,
-    draftVersion,
-  ]);
 
-  const providerId = QUICK_SETUP_PROVIDER_IDS[app];
   const providerExists = Boolean(summaryQuery.data?.providers[providerId]);
   const currentId = summaryQuery.data?.currentId ?? "";
   const savedConnection = summaryQuery.data?.providers[providerId]?.connection;
@@ -277,7 +352,7 @@ export function ProviderPanel({
     if (!isHttpUrl(baseUrl.trim())) {
       setErrors((current) => ({
         ...current,
-        baseUrl: "请输入有效的服务地址",
+        baseUrl: invalidBaseUrlMessage(app),
       }));
       baseUrlInputRef.current?.focus();
       return;
@@ -347,8 +422,7 @@ export function ProviderPanel({
     if (!isHttpUrl(baseUrl.trim())) {
       setErrors((current) => ({
         ...current,
-        baseUrl:
-          "请输入以 https:// 开头的接口地址（例如 https://api.deepseek.com/v1）",
+        baseUrl: invalidBaseUrlMessage(app),
       }));
       baseUrlInputRef.current?.focus();
       return false;
@@ -371,7 +445,7 @@ export function ProviderPanel({
       writeLock.current ||
       subscriptionBusy ||
       writesBlocked ||
-      writeConfirm.open
+      !hasUnsavedDraft
     )
       return;
     const validated = validateQuickSetup(
@@ -399,6 +473,7 @@ export function ProviderPanel({
       if (firstInvalidField) fieldRefs[firstInvalidField].current?.focus();
       return;
     }
+    setErrors({});
     const targets = summaryQuery.data?.writeTargets ?? [];
     if (app !== "claude" && targets.length === 0) return;
     const request = buildQuickSetupRequest(
@@ -407,44 +482,42 @@ export function ProviderPanel({
       app === "codex" ? { imageExtension, websockets } : undefined,
     );
     const revision = draftCommit.captureRevision();
+    submittedSnapshotRef.current = {
+      name,
+      baseUrl,
+      modelId,
+      protocol,
+      imageExtension,
+      websockets,
+    };
     if (app === "codex") {
-      // Plan creation is read-only. Its shared preview owns the one save
-      // confirmation, including the native-owned file impact disclosure.
       setCodexWriteTargets(targets);
       void submit(request, revision);
     } else if (app === "claude") {
-      void previewClaude(request, revision);
+      void saveClaude(request, revision);
     } else {
-      writeConfirm.requestConfirm({
-        kind: "grokbuild",
-        request,
-        revision,
-        targets,
-      });
+      void submit(request, revision);
     }
   };
 
-  const previewClaude = async (
+  const saveClaude = async (
     request: ProviderQuickSetupRequest,
     revision: number,
   ) => {
-    if (writeLock.current) return;
+    if (writeLock.current || writesBlocked) return;
     writeLock.current = true;
     setBusy(true);
     setNotice(null);
     setClaudeOutcome(null);
     const generation = previewGeneration.current;
+    let preview: Awaited<
+      ReturnType<typeof ports.providers.previewClaudeQuickSetup>
+    >;
     try {
-      const preview = await ports.providers.previewClaudeQuickSetup(request);
-      if (
-        !mountedRef.current ||
-        !activeRef.current ||
-        generation !== previewGeneration.current ||
-        !draftCommit.isCurrentRevision(revision)
-      )
-        return;
-      writeConfirm.requestConfirm({ kind: "claude", preview, revision });
+      preview = await ports.providers.previewClaudeQuickSetup(request);
     } catch {
+      writeLock.current = false;
+      if (mountedRef.current) setBusy(false);
       if (
         mountedRef.current &&
         activeRef.current &&
@@ -454,46 +527,55 @@ export function ProviderPanel({
         setNotice({
           tone: "error",
           title: "无法读取保存范围",
-          description: "草稿和凭据已保留，请重新预览。",
+          description: "草稿和凭据已保留，请重试。",
         });
       }
-    } finally {
+      return;
+    }
+    if (
+      !mountedRef.current ||
+      !activeRef.current ||
+      generation !== previewGeneration.current ||
+      !draftCommit.isCurrentRevision(revision)
+    ) {
       writeLock.current = false;
       if (mountedRef.current) setBusy(false);
-    }
-  };
-
-  const applyClaude = async (pending: {
-    preview: ClaudeQuickSetupPreview;
-    revision: number;
-  }) => {
-    if (
-      writeLock.current ||
-      writesBlocked ||
-      !activeRef.current ||
-      !draftCommit.isCurrentRevision(pending.revision)
-    )
       return;
-    writeLock.current = true;
-    setBusy(true);
-    setNotice(null);
+    }
     try {
       const outcome = await ports.providers.applyClaudeQuickSetupPreview({
-        previewId: pending.preview.previewId,
+        previewId: preview.previewId,
       });
       // The keyed panel may unmount on target switch while ModelsPage lives.
       // Preserve uncertain write authority in that parent before UI admission.
       if (outcome.overall === "unknown" || outcome.overall === "partial")
         onBlockWrites(app);
+      if (outcome.providerState === "applied") {
+        markFirstUseGuideCompleted(queryClient, ports);
+      }
+      if (
+        (outcome.overall === "applied" || outcome.overall === "partial") &&
+        isChangeSnapshotId(outcome.snapshotId)
+      ) {
+        notifyUndoableChange({
+          snapshotId: outcome.snapshotId,
+          summary: "保存 Claude Code 模型配置",
+          apps: ["claude"],
+        });
+      }
       if (!mountedRef.current) return;
       setClaudeOutcome(outcome);
       if (outcome.providerState === "applied") {
-        draftCommit.commitRevision(pending.revision);
-        if (draftCommit.isCurrentRevision(pending.revision)) clearApiKey();
+        draftCommit.commitRevision(revision);
+        if (submittedSnapshotRef.current) {
+          setCommittedSnapshot(submittedSnapshotRef.current);
+        }
+        setErrors({});
+        if (draftCommit.isCurrentRevision(revision)) clearApiKey();
       }
       if (
         outcome.overall === "unknown" &&
-        draftCommit.isCurrentRevision(pending.revision)
+        draftCommit.isCurrentRevision(revision)
       )
         clearApiKey();
       const notices: Record<ClaudeQuickSetupOutcome["overall"], Notice> = {
@@ -511,12 +593,12 @@ export function ProviderPanel({
         stale: {
           tone: "warning",
           title: "保存范围已变化，未写入",
-          description: "草稿和凭据已保留，请重新预览后确认。",
+          description: "草稿和凭据已保留，请重试。",
         },
         rolledBack: {
           tone: "error",
           title: "未能保存设置，已还原之前的状态",
-          description: "草稿和凭据已保留，请重新预览后重试。",
+          description: "草稿和凭据已保留，请重试。",
         },
         unknown: {
           tone: "error",
@@ -528,7 +610,7 @@ export function ProviderPanel({
     } catch {
       onBlockWrites(app);
       if (mountedRef.current) {
-        if (draftCommit.isCurrentRevision(pending.revision)) clearApiKey();
+        if (draftCommit.isCurrentRevision(revision)) clearApiKey();
         setClaudeOutcome({
           contractVersion: 1,
           overall: "unknown",
@@ -557,14 +639,6 @@ export function ProviderPanel({
     }
   };
 
-  const confirmWrite = () => {
-    if (writeLock.current) return;
-    const pending = writeConfirm.takePending();
-    if (!pending) return;
-    if (pending.kind === "claude") void applyClaude(pending);
-    else void submit(pending.request, pending.revision);
-  };
-
   const submit = async (
     request: ProviderQuickSetupRequest,
     submittedRevision: number,
@@ -578,22 +652,122 @@ export function ProviderPanel({
     if (app === "codex") {
       submittedRevisionRef.current = submittedRevision;
       setCodexSavePreviewError(null);
+      setCodexAutoJob(null);
+      let nextPlan: ChangePlan;
       try {
-        const nextPlan =
+        nextPlan =
           await ports.changePlans.createCodexProviderUpsertPlan(request);
-        if (!mountedRef.current) return;
-        setCodexSaveRequest(request);
-        setCodexSavePlan(nextPlan);
-        setWarningCodes(
-          sanitizeWarningCodes(nextPlan.risks.map((risk) => risk.code)),
-        );
       } catch (cause) {
-        if (!mountedRef.current) return;
-        setCodexSaveRequest(request);
-        setCodexSavePlan(null);
-        setCodexSavePreviewError({ code: changePlanErrorCode(cause) });
+        if (mountedRef.current) {
+          setCodexSaveRequest(request);
+          setCodexSavePlan(null);
+          setCodexSavePreviewError({ code: changePlanErrorCode(cause) });
+          setBusy(false);
+        }
+        writeLock.current = false;
+        return;
       }
-      if (mountedRef.current) setBusy(false);
+      if (!mountedRef.current) {
+        writeLock.current = false;
+        return;
+      }
+      setWarningCodes(
+        sanitizeWarningCodes(nextPlan.risks.map((risk) => risk.code)),
+      );
+      if (nextPlan.status === "ready" && !hasElevatedPlanRisk(nextPlan)) {
+        let outcome: Awaited<
+          ReturnType<typeof ports.changePlans.applyChangePlan>
+        >;
+        try {
+          outcome = await ports.changePlans.applyChangePlan({
+            planId: nextPlan.planId,
+            planDigest: nextPlan.planDigest,
+          });
+        } catch (applyCause) {
+          // Admission is unknown after applyChangePlan throws; always preserve
+          // write blocking in parent ModelsPage even if the panel unmounted.
+          onBlockWrites(app);
+          if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
+          if (mountedRef.current) {
+            setCodexSaveRequest(request);
+            setCodexSavePlan(nextPlan);
+            setCodexSavePreviewError({
+              code: changePlanErrorCode(applyCause),
+            });
+            setNotice({
+              tone: "error",
+              title: "无法确认当前设置",
+              description:
+                "为避免覆盖现有设置，已暂停继续保存。请重新打开页面并检查当前配置。",
+            });
+            setBusy(false);
+          }
+          return;
+        }
+        if (outcome.kind === "rejected") {
+          writeLock.current = false;
+          if (mountedRef.current) {
+            setCodexSaveRequest(request);
+            setCodexSavePlan(nextPlan);
+            setCodexSavePreviewError({ code: outcome.errorCode });
+            setBusy(false);
+          }
+          return;
+        }
+        let finalJob = outcome.job;
+        try {
+          finalJob = await ports.changePlans.getChangeJob(outcome.job.jobId);
+        } catch {
+          // Retain the admitted job snapshot when status readback fails.
+        }
+        const unconfirmed = hasUnconfirmedAuthority(finalJob);
+        if (unconfirmed) {
+          onBlockWrites(app);
+        }
+        if (!mountedRef.current) {
+          if (isActiveJobStatus(finalJob.status)) {
+            onBlockWrites(app);
+          } else if (
+            !unconfirmed &&
+            (finalJob.status === "succeeded" || finalJob.status === "warning")
+          ) {
+            markFirstUseGuideCompleted(queryClient, ports);
+            if (isChangeSnapshotId(finalJob.snapshotId)) {
+              notifyUndoableChange({
+                snapshotId: finalJob.snapshotId,
+                summary: "保存 Codex 模型配置",
+                apps: ["codex"],
+              });
+            }
+          }
+          void queryClient.invalidateQueries({
+            queryKey: featureKeys.providerSummary(app),
+          });
+          void refreshProviderModes();
+          return;
+        }
+        const consumedPlan: ChangePlan = { ...nextPlan, status: "consumed" };
+        if (!isActiveJobStatus(finalJob.status)) {
+          if (finalJob.status === "succeeded" && !unconfirmed) {
+            setBusy(false);
+            handleCodexSaveTerminal(finalJob);
+            return;
+          }
+          setCodexSaveRequest(request);
+          setCodexSavePlan(consumedPlan);
+          setCodexAutoJob(finalJob);
+          setBusy(false);
+          return;
+        }
+        setCodexSaveRequest(request);
+        setCodexSavePlan(consumedPlan);
+        setCodexAutoJob(finalJob);
+        setBusy(false);
+        return;
+      }
+      setCodexSaveRequest(request);
+      setCodexSavePlan(nextPlan);
+      setBusy(false);
       return;
     }
 
@@ -604,8 +778,20 @@ export function ProviderPanel({
         request,
         app,
       );
+      markFirstUseGuideCompleted(queryClient, ports);
+      if (isChangeSnapshotId(applyResult.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: applyResult.snapshotId,
+          summary: `保存 ${formatSnapshotAppLabel(app)} 模型配置`,
+          apps: [app],
+        });
+      }
       if (!mountedRef.current) return;
       draftCommit.commitRevision(submittedRevision);
+      if (submittedSnapshotRef.current) {
+        setCommittedSnapshot(submittedSnapshotRef.current);
+      }
+      setErrors({});
       const warnings = sanitizeWarningCodes(applyResult.warningCodes);
       setWarningCodes(warnings);
       const hasPartialWarning = applyResult.value.warnings.length > 0;
@@ -640,17 +826,17 @@ export function ProviderPanel({
         });
       }
     } catch (error) {
+      const rollbackConfirmed =
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "APPLY_FAILED_ROLLED_BACK";
+      const stateUnknown = !rollbackConfirmed;
+      if (stateUnknown) {
+        keepWriteLock = true;
+        onBlockWrites(app);
+      }
       if (mountedRef.current) {
-        const rollbackConfirmed =
-          typeof error === "object" &&
-          error !== null &&
-          "code" in error &&
-          error.code === "APPLY_FAILED_ROLLED_BACK";
-        const stateUnknown = !rollbackConfirmed;
-        if (stateUnknown) {
-          keepWriteLock = true;
-          onBlockWrites(app);
-        }
         setNotice({
           tone: "error",
           title: stateUnknown
@@ -673,6 +859,7 @@ export function ProviderPanel({
     setCodexSaveRequest(null);
     setCodexWriteTargets([]);
     setCodexSavePlan(null);
+    setCodexAutoJob(null);
     setCodexSavePreviewError(null);
     writeLock.current = false;
     if (mountedRef.current) setBusy(false);
@@ -692,10 +879,22 @@ export function ProviderPanel({
     (job: ChangeJobSnapshot) => {
       const submittedRevision = submittedRevisionRef.current;
       const unconfirmed = hasUnconfirmedAuthority(job);
+      if (unconfirmed) {
+        writeLock.current = true;
+        onBlockWrites(app);
+      }
       const applied =
         !unconfirmed &&
         (job.status === "succeeded" || job.status === "warning");
-      if (applied) draftCommit.commitRevision(submittedRevision);
+      if (applied) {
+        draftCommit.commitRevision(submittedRevision);
+        if (submittedSnapshotRef.current) {
+          setCommittedSnapshot(submittedSnapshotRef.current);
+        }
+        markFirstUseGuideCompleted(queryClient, ports);
+        setErrors({});
+        setRequiresFreshKey(false);
+      }
       if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
       void (async () => {
         let refreshed: Awaited<ReturnType<typeof summaryQuery.refetch>> | null;
@@ -714,8 +913,6 @@ export function ProviderPanel({
           ? "重启或新建会话后即可使用新的设置。"
           : "请在应用中刷新或新建会话后查看更改。";
         if (unconfirmed) {
-          writeLock.current = true;
-          onBlockWrites(app);
           setNotice({
             tone: "error",
             title: "无法确认当前设置",
@@ -737,6 +934,13 @@ export function ProviderPanel({
           return;
         }
         if (!applied) return;
+        if (isChangeSnapshotId(job.snapshotId)) {
+          notifyUndoableChange({
+            snapshotId: job.snapshotId,
+            summary: "保存 Codex 模型配置",
+            apps: ["codex"],
+          });
+        }
         if (!activeIdConfirmed) {
           setNotice({
             tone: "warning",
@@ -759,7 +963,10 @@ export function ProviderPanel({
       app,
       draftCommit,
       onBlockWrites,
+      ports,
       providerId,
+      queryClient,
+      setCommittedSnapshot,
       summaryQuery,
       refreshProviderModes,
     ],
@@ -791,7 +998,6 @@ export function ProviderPanel({
               busy ||
               subscriptionBusy ||
               writesBlocked ||
-              writeConfirm.open ||
               Boolean(codexSaveRequest || codexSavePlan)
             }
             view={modeView}
@@ -849,7 +1055,10 @@ export function ProviderPanel({
                   </div>
                 ) : null}
                 {app === "codex" && summaryQuery.data ? (
-                  <div className="fy-models-status-item fy-models-source-entry">
+                  <div
+                    className="fy-models-status-item fy-models-source-entry"
+                    style={{ margin: 0 }}
+                  >
                     <span>官方账号</span>
                     <Button
                       onClick={() => {
@@ -875,6 +1084,7 @@ export function ProviderPanel({
           <CodexSavePlanWorkspace
             key={codexSavePlan?.planId ?? "codex-save-preview"}
             active={active}
+            initialJob={codexAutoJob}
             writeTargets={codexWriteTargets}
             request={codexSaveRequest}
             plan={codexSavePlan}
@@ -889,7 +1099,7 @@ export function ProviderPanel({
           className="fy-models-section"
           aria-label={`${label} 快速直连配置`}
         >
-          <div className="fy-models-collapsible-header">
+          <div className="fy-models-collapsible-header fy-models-config-heading">
             <div>
               <h3 className="fy-models-section-title">快速直连配置</h3>
               <p className="fy-models-muted">
@@ -897,9 +1107,7 @@ export function ProviderPanel({
               </p>
             </div>
             <div className="fy-models-commit" data-testid="models-commit">
-              {draftCommit.pending ? (
-                <Badge tone="warning">待保存</Badge>
-              ) : null}
+              {hasUnsavedDraft ? <Badge tone="warning">待保存</Badge> : null}
               <Button
                 className="fy-control-button-primary fy-models-commit-button"
                 disabled={
@@ -909,12 +1117,12 @@ export function ProviderPanel({
                   writesBlocked ||
                   queryPending ||
                   queryUnavailable ||
+                  !hasUnsavedDraft ||
                   Boolean(codexSaveRequest || codexSavePlan) ||
                   (app !== "claude" &&
                     (summaryQuery.data?.writeTargets.length ?? 0) === 0)
                 }
                 onClick={requestSave}
-                dialogOriginRef={writeConfirm.originRef}
               >
                 {busy
                   ? "配置中…"
@@ -936,7 +1144,6 @@ export function ProviderPanel({
                 fetchBusy ||
                 probeBusy ||
                 writesBlocked ||
-                writeConfirm.open ||
                 Boolean(codexSaveRequest || codexSavePlan)
               }
               error={errors.protocol}
@@ -960,6 +1167,9 @@ export function ProviderPanel({
                 value={name}
                 onChange={(event) => {
                   setName(event.target.value);
+                  setErrors((current) =>
+                    current.name ? { ...current, name: undefined } : current,
+                  );
                   draftCommit.markDirty();
                 }}
                 aria-invalid={Boolean(errors.name)}
@@ -988,6 +1198,11 @@ export function ProviderPanel({
                 value={baseUrl}
                 onChange={(event) => {
                   setBaseUrl(event.target.value);
+                  setErrors((current) =>
+                    current.baseUrl
+                      ? { ...current, baseUrl: undefined }
+                      : current,
+                  );
                   draftCommit.markDirty();
                 }}
                 placeholder={
@@ -1051,6 +1266,11 @@ export function ProviderPanel({
                 revealLabel="显示 API Key"
                 hideLabel="隐藏 API Key"
               />
+              {app === "codex" ? (
+                <p className="fy-models-secret-warning">
+                  本地配置文件与备份包内含明文密钥，请勿分享这些文件。
+                </p>
+              ) : null}
               {errors.apiKey && (
                 <span
                   id={`${app}-quick-setup-api-key-error`}
@@ -1073,6 +1293,11 @@ export function ProviderPanel({
                   value={modelId}
                   onChange={(event) => {
                     setModelId(event.target.value);
+                    setErrors((current) =>
+                      current.modelId
+                        ? { ...current, modelId: undefined }
+                        : current,
+                    );
                     draftCommit.markDirty();
                   }}
                   autoComplete="off"
@@ -1205,62 +1430,6 @@ export function ProviderPanel({
           </div>
         </section>
 
-        {app === "claude" || app === "codex" || app === "grokbuild" ? (
-          <XaiSubscriptionSection
-            key={app}
-            app={app}
-            active={active}
-            collapsible
-            defaultExpanded={false}
-            disabled={
-              busy ||
-              fetchBusy ||
-              probeBusy ||
-              subscriptionBusy ||
-              writesBlocked ||
-              writeConfirm.open ||
-              Boolean(codexSaveRequest || codexSavePlan)
-            }
-            writeTargets={summaryQuery.data?.writeTargets ?? []}
-            recoveryDisabled={
-              busy ||
-              fetchBusy ||
-              probeBusy ||
-              subscriptionBusy ||
-              writeConfirm.open ||
-              Boolean(codexSaveRequest || codexSavePlan)
-            }
-            onBeginRecovery={() => {
-              if (
-                writeLock.current ||
-                busy ||
-                fetchBusy ||
-                probeBusy ||
-                writeConfirm.open ||
-                codexSaveRequest ||
-                codexSavePlan
-              )
-                return false;
-              writeLock.current = true;
-              setSubscriptionBusy(true);
-              return true;
-            }}
-            onRecoveryConfirmed={() => onRecoverWrites(app)}
-            onBeginWrite={() => {
-              if (writeLock.current || writesBlocked) return false;
-              writeLock.current = true;
-              setSubscriptionBusy(true);
-              return true;
-            }}
-            onEndWrite={() => {
-              writeLock.current = false;
-              void refreshProviderModes();
-              if (mountedRef.current) setSubscriptionBusy(false);
-            }}
-            onUnconfirmed={() => onBlockWrites(app)}
-          />
-        ) : null}
-
         <NoticeView notice={notice} />
         {claudeOutcome && (
           <ul aria-label="Claude 文件保存结果">
@@ -1294,24 +1463,58 @@ export function ProviderPanel({
             </ul>
           </InlineNotice>
         )}
-        <ModelsWriteConfirmDialog
-          originRef={writeConfirm.originRef}
-          open={writeConfirm.open}
-          targets={
-            writeConfirm.pending?.kind === "claude"
-              ? writeConfirm.pending.preview.writeTargets
-              : (writeConfirm.pending?.targets ?? [])
-          }
-          preservedPaths={
-            writeConfirm.pending?.kind === "claude"
-              ? writeConfirm.pending.preview.preservedPaths
-              : undefined
-          }
-          onConfirm={confirmWrite}
-          onCancel={() => {
-            writeConfirm.takePending();
-          }}
-        />
+        {app === "claude" || app === "codex" || app === "grokbuild" ? (
+          <XaiSubscriptionSection
+            key={app}
+            app={app}
+            active={active}
+            collapsible
+            defaultExpanded={false}
+            disabled={
+              busy ||
+              fetchBusy ||
+              probeBusy ||
+              subscriptionBusy ||
+              writesBlocked ||
+              Boolean(codexSaveRequest || codexSavePlan)
+            }
+            writeTargets={summaryQuery.data?.writeTargets ?? []}
+            recoveryDisabled={
+              busy ||
+              fetchBusy ||
+              probeBusy ||
+              subscriptionBusy ||
+              Boolean(codexSaveRequest || codexSavePlan)
+            }
+            onBeginRecovery={() => {
+              if (
+                writeLock.current ||
+                busy ||
+                fetchBusy ||
+                probeBusy ||
+                codexSaveRequest ||
+                codexSavePlan
+              )
+                return false;
+              writeLock.current = true;
+              setSubscriptionBusy(true);
+              return true;
+            }}
+            onRecoveryConfirmed={() => onRecoverWrites(app)}
+            onBeginWrite={() => {
+              if (writeLock.current || writesBlocked) return false;
+              writeLock.current = true;
+              setSubscriptionBusy(true);
+              return true;
+            }}
+            onEndWrite={() => {
+              writeLock.current = false;
+              void refreshProviderModes();
+              if (mountedRef.current) setSubscriptionBusy(false);
+            }}
+            onUnconfirmed={() => onBlockWrites(app)}
+          />
+        ) : null}
       </div>
     </CatalogDetail>
   );

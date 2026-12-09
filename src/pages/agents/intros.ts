@@ -36,9 +36,7 @@ const INTROS: Partial<Record<AgentCatalogId, AgentIntro>> = {
     ],
   },
   omp: {
-    paragraphs: [
-      "Oh My Pi (omp) 轻量级终端编码 Agent，支持多服务商模型配置与自定义默认模型。",
-    ],
+    paragraphs: ["轻量命令行编程助手，可接入多家大模型服务并自定义默认模型。"],
   },
 };
 

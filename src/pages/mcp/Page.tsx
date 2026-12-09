@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 
+import { classNames } from "../../shared/design-system/classNames";
 import {
   buildMcpSearchText,
   convergeSelection,
@@ -14,19 +15,21 @@ import {
   type McpImportSourceId,
 } from "../../shared/features/mcp";
 import { useFeatures } from "../../shared/features/provider";
-import { featureKeys, useMcpServers } from "../../shared/features/queries";
+import {
+  featureKeys,
+  useAssignmentTargetInstallStates,
+  useMcpServers,
+} from "../../shared/features/queries";
 import { useWideFeatureLayout } from "../../shared/features/responsive";
 import {
+  MCP_TARGET_IDS,
   MCP_TARGETS,
+  PRODUCT_DIRECTORY,
   type McpServer,
   type McpTargetId,
 } from "../../shared/features/types";
 import { Button } from "../../shared/ui/Button";
 import { AnimatePresence } from "../../shared/ui/motion";
-import {
-  captureDialogOrigin,
-  type DialogOriginRef,
-} from "../../shared/ui/dialogOrigin";
 import { useDialogState } from "../../shared/ui/useDialogState";
 import { ConfirmDialog, Dialog } from "../../shared/ui/Dialog";
 import {
@@ -34,15 +37,28 @@ import {
   EmptyState,
   InlineNotice,
   Spinner,
+  TooltipProvider,
 } from "../../shared/ui/primitives";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
 import {
-  executeBulkAssignment,
+  resolvePendingMatrixChanges,
+  ResourceAssignmentMatrix,
+  type ResourceMatrixApplyOutcome,
+  type ResourceMatrixChange,
+  type ResourceMatrixDraft,
+  type ResourceMatrixFailedChange,
+  type ResourceMatrixItem,
+  type ResourceMatrixTarget,
+} from "../../shared/features/controls/ResourceAssignmentMatrix";
+import {
+  executeBatchAssignmentWithSnapshot,
   type BulkAssignmentItem,
   type BulkAssignmentPlan,
   type BulkAssignmentResult,
 } from "../../shared/features/bulk-assignment";
+import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureList, FeatureListItem } from "../../shared/ui/FeatureList";
 import { FeatureSearch } from "../../shared/ui/FeatureSearch";
 import { FeatureTabPanel, FeatureTabs } from "../../shared/ui/FeatureTabs";
@@ -57,6 +73,11 @@ import "./page.css";
 
 const INSTALLED_SPLIT_LABELS = ["调整列表与详情的宽度", "调整详情与分配的宽度"];
 
+function mcpMatrixIdentity(server: McpServer): string {
+  // Kept in memory for drift comparison; never rendered, logged or exported.
+  return JSON.stringify({ ...server, apps: undefined });
+}
+
 export function McpPage({
   creationTarget,
 }: { creationTarget?: McpTargetId } = {}) {
@@ -67,7 +88,43 @@ export function McpPage({
   const query = useMcpServers();
   const servers = useMemo(() => Object.values(query.data ?? {}), [query.data]);
   const [tab, setTab] = useState<"installed" | "discovery">("installed");
+  const [layoutMode, setLayoutMode] = useState<"detail" | "matrix">("detail");
+  const [matrixDraft, setMatrixDraft] = useState<ResourceMatrixDraft>({});
   const [search, setSearch] = useState("");
+  const targetInstallStates = useAssignmentTargetInstallStates(
+    tab === "installed" && layoutMode === "matrix",
+  );
+  const matrixTargets = useMemo<ResourceMatrixTarget[]>(
+    () =>
+      MCP_TARGETS.map((target) => ({
+        id: target.id,
+        label: target.label,
+        installed: targetInstallStates[target.id],
+      })),
+    [targetInstallStates],
+  );
+  const matrixItems = useMemo<ResourceMatrixItem[]>(
+    () =>
+      servers.map((server) => ({
+        id: server.id,
+        name: server.name,
+        subtitle: [
+          server.id !== server.name ? server.id : null,
+          transportOf(server),
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        identity: mcpMatrixIdentity(server),
+        apps: server.apps,
+      })),
+    [servers],
+  );
+  const matrixPendingCount = useMemo(
+    () =>
+      resolvePendingMatrixChanges(matrixDraft, matrixItems, matrixTargets)
+        .length,
+    [matrixDraft, matrixItems, matrixTargets],
+  );
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editing, setEditing, editingKey] = useDialogState<McpServer | "new">();
   const [inspecting, setInspecting, inspectingKey] =
@@ -76,13 +133,21 @@ export function McpPage({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
-  const [bulkTrustNeeded, setBulkTrustNeeded] = useState(false);
+  const [bulkTrustServerIds, setBulkTrustServerIds] = useState<string[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [importSources, setImportSources] = useState<McpImportSourceId[]>([]);
   const [importReport, setImportReport] = useState<McpImportReport | null>(
     null,
   );
-  const [workbuddyTrustNotice, setWorkbuddyTrustNotice] = useState(false);
+  const [workbuddyTrustServerIds, setWorkbuddyTrustServerIds] = useState<
+    string[]
+  >([]);
+  const showWorkbuddyTrustNotice =
+    workbuddyTrustServerIds.length > 0 &&
+    (query.data === undefined ||
+      workbuddyTrustServerIds.some((id) =>
+        Boolean(query.data?.[id]?.apps.workbuddy),
+      ));
   const [progress, setProgress] = useState<{
     done: number;
     total: number;
@@ -145,8 +210,11 @@ export function McpPage({
       writeLock.current = false;
     }
   };
-  const noteWorkBuddyTrust = () => {
-    setWorkbuddyTrustNotice(true);
+  const noteWorkBuddyTrust = (serverIds: readonly string[]) => {
+    if (serverIds.length === 0) return;
+    setWorkbuddyTrustServerIds((current) => [
+      ...new Set([...current, ...serverIds]),
+    ]);
   };
   const toggle = (server: McpServer, app: McpTargetId, enabled: boolean) =>
     write(
@@ -160,15 +228,14 @@ export function McpPage({
           );
       },
       () => {
-        if (app === "workbuddy" && enabled) noteWorkBuddyTrust();
+        if (app === "workbuddy" && enabled) noteWorkBuddyTrust([server.id]);
       },
     );
   const bulkItem = (server: McpServer): BulkAssignmentItem => ({
     id: server.id,
     name: server.name,
     apps: server.apps,
-    // Kept in memory for drift comparison; never rendered, logged or exported.
-    identity: JSON.stringify({ ...server, apps: undefined }),
+    identity: mcpMatrixIdentity(server),
   });
   const executeAssignment = async (
     plan: BulkAssignmentPlan,
@@ -179,30 +246,219 @@ export function McpPage({
     writeLock.current = true;
     setBusy(true);
     try {
-      const results = await executeBulkAssignment(
-        plan,
-        async () => Object.values(await ports.mcp.getAll()).map(bulkItem),
-        (id, target, enabled) => ports.mcp.toggleApp(id, target, enabled),
-        onResult,
-      );
-      if (
-        plan.target === "workbuddy" &&
-        plan.enabled &&
-        results.some(
-          (result) =>
-            result.status === "confirmed" &&
-            plan.items.find((item) => item.id === result.id)?.apps[
-              plan.target
-            ] !== plan.enabled,
-        )
-      )
-        setBulkTrustNeeded(true);
+      const { results, snapshotId, changedCount } =
+        await executeBatchAssignmentWithSnapshot(
+          plan,
+          async () => Object.values(await ports.mcp.getAll()).map(bulkItem),
+          (args) => ports.changeSnapshots.batchToggleMcpApp(args),
+          onResult,
+        );
+      if (isChangeSnapshotId(snapshotId)) {
+        const count = changedCount > 0 ? changedCount : plan.items.length;
+        notifyUndoableChange({
+          snapshotId,
+          summary: `${plan.enabled ? "批量分配" : "取消分配"} ${count} 个 MCP`,
+          apps: [plan.target],
+        });
+      }
+      if (plan.target === "workbuddy" && plan.enabled) {
+        const enabledIds = results
+          .filter(
+            (result) =>
+              result.status === "confirmed" &&
+              plan.items.find((item) => item.id === result.id)?.apps[
+                plan.target
+              ] !== plan.enabled,
+          )
+          .map((result) => result.id);
+        if (enabledIds.length > 0) {
+          setBulkTrustServerIds((current) => [
+            ...new Set([...current, ...enabledIds]),
+          ]);
+        }
+      }
     } finally {
       try {
         await refresh();
       } finally {
         setBusy(false);
         writeLock.current = false;
+      }
+    }
+  };
+  const applyMatrixChanges = async (
+    changes: readonly ResourceMatrixChange[],
+  ): Promise<ResourceMatrixApplyOutcome> => {
+    if (writeLock.current) {
+      throw new UserFacingError("另一项操作仍在执行，请稍后重试。");
+    }
+    writeLock.current = true;
+    setBusy(true);
+    let applied = 0;
+    const workbuddyEnabledIds: string[] = [];
+    const failed: ResourceMatrixFailedChange[] = [];
+    try {
+      let latest = await ports.mcp.getAll();
+      const pendingOps: Array<{
+        change: ResourceMatrixChange;
+        target: McpTargetId;
+        currentIdentity: string;
+        parsedIdentity: Record<string, unknown> | undefined;
+      }> = [];
+
+      for (const change of changes) {
+        const target = MCP_TARGET_IDS.find((id) => id === change.targetId);
+        if (!target) {
+          failed.push({
+            itemId: change.itemId,
+            itemName: change.itemName,
+            targetId: change.targetId,
+            targetLabel: change.targetLabel,
+            reason: "目标软件不受支持",
+          });
+          continue;
+        }
+        const current = latest[change.itemId];
+        if (!current) {
+          failed.push({
+            itemId: change.itemId,
+            itemName: change.itemName,
+            targetId: change.targetId,
+            targetLabel: change.targetLabel,
+            reason: "资源已不存在，未应用更改",
+            drifted: true,
+          });
+          continue;
+        }
+        const currentIdentity = mcpMatrixIdentity(current);
+        if (
+          change.identity !== undefined &&
+          currentIdentity !== change.identity
+        ) {
+          failed.push({
+            itemId: change.itemId,
+            itemName: change.itemName,
+            targetId: change.targetId,
+            targetLabel: change.targetLabel,
+            reason: "资源配置已变化，未应用更改，请核对后重新选择",
+            drifted: true,
+          });
+          continue;
+        }
+        if (Boolean(current.apps[target]) === change.enabled) {
+          applied += 1;
+          continue;
+        }
+        let parsedIdentity: Record<string, unknown> | undefined;
+        try {
+          const parsed = JSON.parse(currentIdentity);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            parsedIdentity = parsed as Record<string, unknown>;
+          }
+        } catch {
+          parsedIdentity = undefined;
+        }
+        pendingOps.push({ change, target, currentIdentity, parsedIdentity });
+      }
+
+      if (pendingOps.length > 0) {
+        let writeErrorMessage: string | null = null;
+        let snapshotId: string | null = null;
+        try {
+          const response = await ports.changeSnapshots.batchToggleMcpApp({
+            operations: pendingOps.map(
+              ({ change, target, parsedIdentity }) => ({
+                id: change.itemId,
+                target,
+                enabled: change.enabled,
+                ...(parsedIdentity ? { expectedIdentity: parsedIdentity } : {}),
+              }),
+            ),
+          });
+          snapshotId = response.snapshotId ?? null;
+        } catch (error) {
+          writeErrorMessage = sanitizeMcpConfigurationError(error);
+        }
+
+        let readbackOk = false;
+        try {
+          latest = await ports.mcp.getAll();
+          readbackOk = true;
+        } catch {
+          try {
+            latest = await ports.mcp.getAll();
+            readbackOk = true;
+          } catch {
+            readbackOk = false;
+          }
+        }
+
+        const confirmedApps = new Set<McpTargetId>();
+        let batchConfirmed = 0;
+
+        for (const { change, target, currentIdentity } of pendingOps) {
+          const observed = readbackOk ? latest[change.itemId] : undefined;
+          const identityValid =
+            observed !== undefined &&
+            mcpMatrixIdentity(observed) === currentIdentity;
+
+          if (
+            writeErrorMessage === null &&
+            readbackOk &&
+            observed &&
+            identityValid &&
+            Boolean(observed.apps[target]) === change.enabled
+          ) {
+            applied += 1;
+            batchConfirmed += 1;
+            confirmedApps.add(target);
+            if (target === "workbuddy" && change.enabled) {
+              workbuddyEnabledIds.push(change.itemId);
+            }
+          } else {
+            const driftedAfterWrite =
+              writeErrorMessage === null &&
+              readbackOk &&
+              observed !== undefined &&
+              !identityValid;
+            failed.push({
+              itemId: change.itemId,
+              itemName: change.itemName,
+              targetId: change.targetId,
+              targetLabel: change.targetLabel,
+              reason:
+                writeErrorMessage !== null
+                  ? writeErrorMessage || "写入失败，请刷新状态后重试"
+                  : !readbackOk
+                    ? "写入后读取最新状态失败，请刷新确认"
+                    : driftedAfterWrite
+                      ? "写入后资源配置发生变化，请刷新核对"
+                      : "分配状态未生效，请刷新后重试",
+              ...(driftedAfterWrite ? { drifted: true } : {}),
+            });
+          }
+        }
+
+        if (isChangeSnapshotId(snapshotId) && batchConfirmed > 0) {
+          notifyUndoableChange({
+            snapshotId,
+            summary: `批量更新 ${batchConfirmed} 项 MCP 分配`,
+            apps: [...confirmedApps],
+          });
+        }
+      }
+      return { applied, failed };
+    } finally {
+      try {
+        await refresh();
+      } catch {
+        /* Release lock even if refresh fails. */
+      } finally {
+        setBusy(false);
+        writeLock.current = false;
+        if (workbuddyEnabledIds.length > 0) {
+          noteWorkBuddyTrust(workbuddyEnabledIds);
+        }
       }
     }
   };
@@ -278,18 +534,28 @@ export function McpPage({
           </Button>
         </div>
       </header>
-      {workbuddyTrustNotice && (
-        <InlineNotice tone="info">
-          <div className="fy-feature-notice-row">
-            <span>
-              已同步到 WorkBuddy：首次使用请到「连接器 → 自定义连接器」中信任该
-              MCP 后即可生效。
-            </span>
-            <Button onClick={() => setWorkbuddyTrustNotice(false)}>
-              知道了
-            </Button>
-          </div>
-        </InlineNotice>
+      {showWorkbuddyTrustNotice && (
+        <div
+          className="fy-mcp-trust-banner"
+          role="status"
+          aria-label="WorkBuddy 信任提示"
+        >
+          <InlineNotice tone="info">
+            <div className="fy-mcp-trust-banner-row">
+              <span>
+                已在 WorkBuddy 中配置 MCP，请到「连接器 → 自定义连接器」中信任该
+                MCP 后使用。
+              </span>
+              <Button
+                className="fy-control-button-ghost fy-mcp-trust-dismiss"
+                type="button"
+                onClick={() => setWorkbuddyTrustServerIds([])}
+              >
+                知道了
+              </Button>
+            </div>
+          </InlineNotice>
+        </div>
       )}
       {importReport && (
         <section
@@ -341,9 +607,6 @@ export function McpPage({
               ))}
             </>
           )}
-          <p className="fy-feature-description">
-            来源收录与工具配置写入分别报告；分配状态不代表连接或实际运行已经验证。
-          </p>
         </section>
       )}
       {progress && (
@@ -375,9 +638,10 @@ export function McpPage({
             items={servers.map(bulkItem)}
             onClose={() => {
               setBulkOpen(false);
-              if (bulkTrustNeeded) {
-                setBulkTrustNeeded(false);
-                noteWorkBuddyTrust();
+              if (bulkTrustServerIds.length > 0) {
+                const pendingIds = bulkTrustServerIds;
+                setBulkTrustServerIds([]);
+                noteWorkBuddyTrust(pendingIds);
               }
             }}
             onExecute={executeAssignment}
@@ -402,20 +666,84 @@ export function McpPage({
               busy={busy}
               defaultTarget={installTarget}
               onPickTarget={setInstallTarget}
-              onInstall={async (server) =>
-                write(
-                  "MCP 已安装",
+              onInstall={async (server) => {
+                let resolvedTitle = "MCP 已保存";
+                let resolvedDescription: string | undefined;
+                let workbuddyEnabled = false;
+                return write(
+                  "MCP 安装",
                   async () => {
                     await ports.mcp.upsert(server);
                     setSelectedId(server.id);
+                    const all = await ports.mcp.getAll();
+                    const observed = all[server.id];
+                    const activeApps = observed?.apps ?? server.apps;
+                    const enabledTargets = MCP_TARGETS.filter(
+                      (target) => activeApps[target.id],
+                    );
+                    workbuddyEnabled = Boolean(activeApps.workbuddy);
+
+                    const readinessResults = await Promise.allSettled(
+                      enabledTargets.map(async (target) => {
+                        const entry = PRODUCT_DIRECTORY.find(
+                          (item) => item.assignmentId === target.id,
+                        );
+                        if (!entry) return { target, skippedMissingDir: false };
+                        const readiness = await ports.agentInstallReadiness.get(
+                          entry.agentId,
+                        );
+                        const skippedMissingDir =
+                          readiness.installState === "not_installed" &&
+                          readiness.configurationEligibility?.state !==
+                            "eligible";
+                        return { target, skippedMissingDir };
+                      }),
+                    );
+
+                    const confirmedLabels: string[] = [];
+                    const skippedLabels: string[] = [];
+                    readinessResults.forEach((result, index) => {
+                      const target = enabledTargets[index];
+                      if (
+                        result.status === "fulfilled" &&
+                        result.value.skippedMissingDir
+                      ) {
+                        skippedLabels.push(target.label);
+                      } else {
+                        confirmedLabels.push(target.label);
+                      }
+                    });
+
+                    if (skippedLabels.length > 0) {
+                      resolvedTitle =
+                        confirmedLabels.length > 0
+                          ? `MCP 已保存到 ${confirmedLabels.join("、")}`
+                          : "MCP 已保存到管理库";
+                      resolvedDescription = `${skippedLabels.join("、")} 未检测到本地安装或配置目录，已保留分配记录但尚未写入外部配置。`;
+                    } else if (confirmedLabels.length > 1) {
+                      resolvedTitle = `MCP 已保存并分配到 ${confirmedLabels.join("、")}`;
+                    } else if (confirmedLabels.length === 1) {
+                      resolvedTitle = "MCP 已安装";
+                    } else {
+                      resolvedTitle = "MCP 已保存到管理库";
+                    }
                   },
                   () => {
-                    if (server.apps.workbuddy) noteWorkBuddyTrust();
+                    notify({
+                      tone: "success",
+                      title: resolvedTitle,
+                      ...(resolvedDescription
+                        ? { description: resolvedDescription }
+                        : {}),
+                    });
+                    if (workbuddyEnabled) noteWorkBuddyTrust([server.id]);
                   },
-                )
-              }
+                  false,
+                );
+              }}
               onViewInstalled={(id) => {
                 setSelectedId(id);
+                setLayoutMode("detail");
                 setTab("installed");
               }}
             />
@@ -449,15 +777,66 @@ export function McpPage({
           />
         ) : (
           <div className="fy-feature-workspace">
-            <div className="fy-feature-toolbar">
-              <FeatureSearch
-                ariaLabel="搜索 MCP"
-                placeholder="搜索名称、命令、标签或来源"
-                value={search}
-                onValueChange={setSearch}
-              />
+            <div className="fy-feature-toolbar fy-installed-toolbar">
+              {layoutMode === "detail" ? (
+                <FeatureSearch
+                  ariaLabel="搜索 MCP"
+                  placeholder="搜索名称、命令、标签或来源"
+                  value={search}
+                  onValueChange={setSearch}
+                />
+              ) : null}
+              <div
+                className="fy-view-mode-switch"
+                role="group"
+                aria-label="MCP 已安装视图切换"
+              >
+                <Button
+                  className={classNames(
+                    "fy-view-mode-button",
+                    layoutMode === "detail" && "fy-view-mode-button-active",
+                  )}
+                  aria-pressed={layoutMode === "detail"}
+                  onClick={() => setLayoutMode("detail")}
+                >
+                  列表详情
+                </Button>
+                <Button
+                  className={classNames(
+                    "fy-view-mode-button",
+                    layoutMode === "matrix" && "fy-view-mode-button-active",
+                  )}
+                  aria-pressed={layoutMode === "matrix"}
+                  onClick={() => setLayoutMode("matrix")}
+                >
+                  分配矩阵
+                </Button>
+              </div>
             </div>
-            {filtered.length === 0 ? (
+            {layoutMode === "detail" && matrixPendingCount > 0 ? (
+              <InlineNotice tone="info">
+                分配矩阵中保留了 {matrixPendingCount}{" "}
+                项未提交草稿，切回「分配矩阵」可继续核对或应用。
+              </InlineNotice>
+            ) : null}
+            {layoutMode === "matrix" ? (
+              <TooltipProvider delayDuration={250} skipDelayDuration={100}>
+                <ResourceAssignmentMatrix
+                  kind="MCP"
+                  items={matrixItems}
+                  targets={matrixTargets}
+                  busy={busy}
+                  draft={matrixDraft}
+                  onDraftChange={setMatrixDraft}
+                  onSelectItem={(itemId) => {
+                    setSearch("");
+                    setSelectedId(itemId);
+                    setLayoutMode("detail");
+                  }}
+                  onApplyChanges={applyMatrixChanges}
+                />
+              </TooltipProvider>
+            ) : filtered.length === 0 ? (
               <EmptyState
                 title="没有匹配的 MCP"
                 description="请尝试名称、命令、标签或来源。"
@@ -542,7 +921,7 @@ export function McpPage({
         originRef={dialogOriginRef}
         onOpenChange={setImportOpen}
         title="选择 MCP 导入来源"
-        description="只读取所选来源并收录到 FyAgent；保留来源停用状态。此步骤不会写入 Agent 配置或测试连接。"
+        description="从所选来源读取 MCP 配置并收录到 FyAgent。"
         actions={
           <>
             <Button onClick={() => setImportOpen(false)}>取消</Button>
@@ -585,17 +964,9 @@ export function McpPage({
             existingIds={new Set(servers.map((server) => server.id))}
             busy={busy}
             onClose={() => setEditing(null)}
-            onSave={async (server, event) => {
+            onSave={async (server) => {
               const wasAssigned =
                 editing !== "new" && Boolean(editing.apps.workbuddy);
-              if (server.apps.workbuddy && !wasAssigned) {
-                const source: DialogOriginRef = dialogOriginRef;
-                captureDialogOrigin(
-                  source,
-                  event.currentTarget,
-                  source.returnTarget ?? source.current,
-                );
-              }
               let failure =
                 "MCP 操作未确认完成，请核对管理列表和目标配置后再继续。";
               const saved = await write(
@@ -606,7 +977,7 @@ export function McpPage({
                 () => {
                   setEditing(null);
                   if (server.apps.workbuddy && !wasAssigned)
-                    noteWorkBuddyTrust();
+                    noteWorkBuddyTrust([server.id]);
                 },
                 true,
                 (message) => {

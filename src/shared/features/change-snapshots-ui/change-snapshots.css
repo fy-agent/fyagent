@@ -1,0 +1,398 @@
+.fy-undo-toast-region {
+  position: fixed;
+  z-index: 320;
+  right: 24px;
+  bottom: 84px;
+  display: grid;
+  gap: 10px;
+  width: min(408px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+body:has([role="dialog"]:not([aria-label="变更历史与备份恢复"]))
+  .fy-undo-toast-region {
+  z-index: 190;
+}
+
+.fy-undo-toast {
+  pointer-events: auto;
+  display: grid;
+  gap: 10px;
+  padding: 13px 14px 12px 16px;
+  border: 1px solid var(--fy-glass-rim);
+  border-left: 3px solid var(--fy-accent);
+  border-radius: var(--fy-radius-panel);
+  color: var(--fy-text);
+  background-color: var(--fy-surface-popup);
+  background-image: var(--fy-glass-sheen);
+  box-shadow:
+    inset 0 1px 0 var(--fy-highlight),
+    var(--fy-glass-shadow);
+  backdrop-filter: blur(18px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    transform var(--fy-motion-toast) var(--fy-motion-ease),
+    opacity var(--fy-motion-toast) var(--fy-motion-ease),
+    border-color var(--fy-motion-control) ease;
+}
+
+@starting-style {
+  .fy-undo-toast {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.96);
+  }
+}
+
+.fy-undo-toast[data-state="leaving"] {
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.97);
+  transition:
+    transform var(--fy-motion-control) var(--fy-motion-ease),
+    opacity var(--fy-motion-control) var(--fy-motion-ease);
+  pointer-events: none;
+}
+
+.fy-undo-toast-undone {
+  border-left-color: var(--fy-success);
+}
+
+.fy-undo-toast-already_undone {
+  border-left-color: var(--fy-warning-border);
+}
+
+.fy-undo-toast-error {
+  border-left-color: var(--fy-danger-border);
+}
+
+.fy-undo-toast-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.fy-undo-toast-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.fy-undo-toast-title {
+  margin: 0;
+  color: var(--fy-text);
+  font-size: var(--fy-font-control);
+  font-weight: var(--fy-weight-semibold);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.fy-undo-toast-subtitle {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.fy-undo-toast-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--fy-radius-circle);
+  color: var(--fy-text-secondary);
+  font-size: 16px;
+  line-height: 1;
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color var(--fy-motion-control) ease,
+    border-color var(--fy-motion-control) ease,
+    color var(--fy-motion-control) ease;
+}
+
+.fy-undo-toast-close:hover:not(:disabled),
+.fy-undo-toast-close:focus-visible {
+  color: var(--fy-text);
+  border-color: var(--fy-border);
+  background: var(--fy-surface-hover);
+}
+
+.fy-undo-toast-close:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.fy-undo-toast-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fy-undo-toast-apps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fy-undo-toast-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 7px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-pill);
+  color: var(--fy-text-secondary);
+  font-size: 11px;
+  background: var(--fy-surface-soft);
+}
+
+.fy-undo-toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.fy-control-button.fy-undo-toast-btn {
+  min-height: 30px;
+  padding: 4px 11px;
+  font-size: var(--fy-font-caption);
+  border-radius: var(--fy-radius-compact);
+}
+
+/* Change history dialog */
+.fy-change-history {
+  display: grid;
+  gap: 14px;
+  color: var(--fy-text);
+  font-size: var(--fy-font-body);
+  line-height: 1.55;
+}
+
+.fy-change-history-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-soft);
+}
+
+.fy-change-history-toolbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.fy-snapshot-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fy-text);
+  font-size: var(--fy-font-control);
+  font-weight: var(--fy-weight-medium);
+  cursor: pointer;
+  user-select: none;
+}
+
+.fy-change-history-count {
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+}
+
+.fy-change-history-list {
+  display: grid;
+  gap: 10px;
+  max-height: min(52vh, 460px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.fy-snapshot-entry {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-raised);
+  transition: border-color var(--fy-motion-control) ease;
+}
+
+.fy-snapshot-entry-undone {
+  background: var(--fy-surface-soft);
+  border-color: var(--fy-divider);
+}
+
+.fy-snapshot-entry-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.fy-snapshot-entry-info {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.fy-snapshot-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.fy-snapshot-time {
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+}
+
+.fy-snapshot-summary {
+  margin: 0;
+  color: var(--fy-text);
+  font-size: var(--fy-font-body);
+  font-weight: var(--fy-weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.fy-snapshot-entry-undone .fy-snapshot-summary {
+  color: var(--fy-text-secondary);
+  font-weight: var(--fy-weight-medium);
+}
+
+.fy-snapshot-entry-action {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.fy-snapshot-undone-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid var(--fy-divider);
+  border-radius: var(--fy-radius-pill);
+  color: var(--fy-text-tertiary);
+  font-size: var(--fy-font-caption);
+  background: var(--fy-surface-inset);
+}
+
+.fy-snapshot-paths-block {
+  display: grid;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--fy-divider);
+}
+
+.fy-snapshot-paths-toggle {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--fy-radius-compact);
+  color: var(--fy-accent-text);
+  font-size: var(--fy-font-caption);
+  font-weight: var(--fy-weight-medium);
+  background: transparent;
+  cursor: pointer;
+}
+
+.fy-snapshot-paths-toggle:hover,
+.fy-snapshot-paths-toggle:focus-visible {
+  background: var(--fy-surface-hover);
+}
+
+.fy-snapshot-path-list {
+  margin: 0;
+  padding: 8px 10px 8px 24px;
+  border: 1px solid var(--fy-divider);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-inset);
+  display: grid;
+  gap: 4px;
+}
+
+.fy-snapshot-path-list code {
+  color: var(--fy-text);
+  font-size: var(--fy-font-caption);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.fy-change-history-conflict-body {
+  display: grid;
+  gap: 12px;
+  color: var(--fy-text);
+  font-size: var(--fy-font-body);
+  line-height: 1.55;
+}
+
+.fy-change-history-conflict-body p {
+  margin: 0;
+}
+
+.fy-change-history-recovery-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--fy-divider);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-soft);
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fy-undo-toast,
+  .fy-undo-toast[data-state="leaving"] {
+    transform: none;
+    transition: opacity var(--fy-motion-press) ease;
+  }
+
+  @starting-style {
+    .fy-undo-toast {
+      opacity: 0;
+      transform: none;
+    }
+  }
+
+  .fy-undo-toast-close,
+  .fy-snapshot-entry {
+    transition: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .fy-snapshot-entry-main {
+    flex-direction: column;
+  }
+
+  .fy-snapshot-entry-action {
+    align-items: flex-start;
+  }
+}

@@ -157,7 +157,7 @@ describe("ModelHealthDialog", () => {
         message:
           req.target === "omp"
             ? "API Key 无效或已过期"
-            : "接口连通 · 180ms",
+            : "端点有效响应 · 180ms",
         verifiedAtMs: 1764000000000,
         verificationStage:
           req.target === "omp"
@@ -193,7 +193,7 @@ describe("ModelHealthDialog", () => {
       "尚未在目标工具内验证",
     );
     expect(screen.getByTestId("health-row-claude")).toHaveTextContent(
-      "测速于",
+      "上次核验",
     );
     expect(
       await within(screen.getByTestId("health-row-omp")).findByText(
@@ -389,7 +389,7 @@ describe("ModelHealthDialog", () => {
       ok: true,
       latencyMs: 145,
       httpStatus: 200,
-      message: "接口连通 · 145ms",
+      message: "端点有效响应 · 145ms",
       verifiedAtMs: 1764000003000,
       verificationStage: "endpoint_verified",
     });
@@ -412,7 +412,7 @@ describe("ModelHealthDialog", () => {
       ok: true,
       latencyMs: 88,
       httpStatus: 200,
-      message: "接口连通 · 88ms",
+      message: "端点有效响应 · 88ms",
       verifiedAtMs: 1764000001000,
       verificationStage: "endpoint_verified",
     });

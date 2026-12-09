@@ -11,6 +11,7 @@ import {
   type ManagedAuthConnectionAction,
   type ManagedAuthConnectionSummary,
   type ManagedAuthConsumer,
+  type ManagedAuthLoginSessionSnapshot,
   type ManagedAuthMutationResult,
   type ManagedAuthProvider,
 } from "../../shared/features/managed-auth";
@@ -30,7 +31,7 @@ import { AccountView } from "./AccountView";
 import { ConnectionsView } from "./ConnectionsView";
 import { ConnectionResults, type ConnectionResult } from "./ConnectionResults";
 import { CodexRequestSource } from "./CodexRequestSource";
-import { LoginDialog } from "./LoginDialog";
+import { LoginDialog, type LoginAutoApplyState } from "./LoginDialog";
 import { ConnectionActionDialog, RemoveAccountDialog } from "./MutationDialogs";
 import { ReasonList } from "./common";
 import {
@@ -60,6 +61,48 @@ function authConsumer(value: string | null): ManagedAuthConsumer | null {
     MANAGED_AUTH_CONSUMERS.includes(value as ManagedAuthConsumer)
     ? (value as ManagedAuthConsumer)
     : null;
+}
+
+interface AutoApplyIntent {
+  enabled: boolean;
+  provider: ManagedAuthProvider | null;
+  consumer: ManagedAuthConsumer | null;
+  initialRevision: string | null;
+}
+
+const EMPTY_AUTO_APPLY_INTENT: AutoApplyIntent = {
+  enabled: false,
+  provider: null,
+  consumer: null,
+  initialRevision: null,
+};
+
+function findMatchingConnection(
+  connections: readonly ManagedAuthConnectionSummary[],
+  consumer: ManagedAuthConsumer | null,
+  provider: ManagedAuthProvider | null,
+  connectionId?: string | null,
+): ManagedAuthConnectionSummary | undefined {
+  if (connectionId) {
+    const byId = connections.find((item) => item.connectionId === connectionId);
+    if (byId) return byId;
+  }
+  if (!consumer) return undefined;
+  return connections.find(
+    (item) =>
+      item.consumer === consumer &&
+      (provider === null ||
+        item.provider === null ||
+        item.provider === provider),
+  );
+}
+
+function previewOverwritesConfigFile(
+  writeTargets: readonly { path: string }[],
+): boolean {
+  return writeTargets.some((target) =>
+    /(?:^|[/\\])config\.toml$/i.test(target.path),
+  );
 }
 
 function consumerForAgent(value: string | null): ManagedAuthConsumer | null {
@@ -112,6 +155,28 @@ export function AuthPage() {
     useState<ManagedAuthAccountSummary | null>(null);
   const [loginConsumer, setLoginConsumer] =
     useState<ManagedAuthConsumer | null>(null);
+  const autoApplyIntentRef = useRef<AutoApplyIntent>(EMPTY_AUTO_APPLY_INTENT);
+  const [autoApplyState, setAutoApplyState] = useState<LoginAutoApplyState>({
+    status: "idle",
+  });
+  const lastMutationErrorRef = useRef<string | null>(null);
+  const resetLoginSessionRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const applyConnectionActionRef = useRef<
+    | ((
+        connection: ManagedAuthConnectionSummary,
+        action: ManagedAuthConnectionAction,
+        accountId: string | null,
+        previewId?: string,
+      ) => Promise<ManagedAuthMutationResult | null>)
+    | null
+  >(null);
   const [mutationBusy, setMutationBusy] = useState(false);
   const mutationBusyRef = useRef(false);
   const sourceBusyRef = useRef(false);
@@ -161,15 +226,210 @@ export function AuthPage() {
     () => refetchOverview({ throwOnError: true }),
     [refetchOverview],
   );
-  const handleLoginTerminal = useCallback(() => {
-    void refetchOverview();
-    invalidateRequestSources();
-  }, [refetchOverview, invalidateRequestSources]);
+  const handleLoginTerminal = useCallback(
+    (snapshot: ManagedAuthLoginSessionSnapshot) => {
+      invalidateRequestSources();
+      if (snapshot.stage !== "completed") {
+        // Keep autoApplyIntentRef intact so clicking "重新登录" preserves the
+        // user's immediate-apply choice across retries.
+        void refetchOverview();
+        return;
+      }
+      const intent = autoApplyIntentRef.current;
+      autoApplyIntentRef.current = EMPTY_AUTO_APPLY_INTENT;
+      const shouldAutoApply =
+        intent.enabled &&
+        snapshot.consumer !== null &&
+        snapshot.accountId !== null;
+      if (!shouldAutoApply) {
+        void refetchOverview();
+        return;
+      }
+      const targetConsumer = snapshot.consumer!;
+      const targetAccountId = snapshot.accountId!;
+      setAutoApplyState({ status: "applying" });
+      void (async () => {
+        const handOffToConfirmation = (
+          connection: ManagedAuthConnectionSummary,
+          action: ManagedAuthConnectionAction,
+        ) => {
+          setLoginOpen(false);
+          resetLoginSessionRef.current?.();
+          setAutoApplyState({ status: "idle" });
+          setLoginAccount(null);
+          setLoginConsumer(null);
+          setConnectionAction({
+            connection,
+            action,
+            preferredAccountId: targetAccountId,
+          });
+        };
+        try {
+          const refreshed = await refetchOverview();
+          if (!mountedRef.current) return;
+          const connections = refreshed.data?.connections ?? [];
+          const targetConnection = findMatchingConnection(
+            connections,
+            targetConsumer,
+            snapshot.provider,
+            snapshot.connectionId,
+          );
+          if (!targetConnection) {
+            setAutoApplyState({
+              status: "failed",
+              message: "未找到对应的软件连接，请前往软件连接手动绑定。",
+            });
+            return;
+          }
+          const action: ManagedAuthConnectionAction | null =
+            targetConnection.allowedActions.includes("connect_account")
+              ? "connect_account"
+              : targetConnection.allowedActions.includes("switch_account")
+                ? "switch_account"
+                : null;
+          if (!action) {
+            if (
+              targetConnection.consumer === "codex" &&
+              targetConnection.authStatus === "connected" &&
+              targetConnection.accountId === targetAccountId &&
+              targetConnection.requestMode === "official_subscription" &&
+              !targetConnection.reasonCodes.includes("external_change_detected")
+            ) {
+              setAutoApplyState({
+                status: "applied",
+                pendingRestart: targetConnection.pendingRestart,
+              });
+              return;
+            }
+            const reasonText = targetConnection.reasonCodes
+              .map((reason) => managedAuthReasonCopy(reason))
+              .filter(Boolean)
+              .join("；");
+            setAutoApplyState({
+              status: "failed",
+              message:
+                reasonText ||
+                "当前软件连接暂不支持直接绑定，请前往软件连接检查状态。",
+            });
+            return;
+          }
+          const revisionChangedDuringLogin =
+            intent.initialRevision !== null &&
+            targetConnection.revision !== intent.initialRevision;
+          const codexHasNonOfficialRoute =
+            targetConnection.consumer === "codex" &&
+            targetConnection.requestMode !== "official_subscription";
+          const overwritesExistingCredential =
+            action !== "connect_account" ||
+            targetConnection.authStatus !== "disconnected" ||
+            targetConnection.reasonCodes.length > 0;
+          if (
+            revisionChangedDuringLogin ||
+            codexHasNonOfficialRoute ||
+            overwritesExistingCredential
+          ) {
+            handOffToConfirmation(targetConnection, action);
+            return;
+          }
+          const preview = await ports.managedAuth.previewConnectionAction({
+            connectionId: targetConnection.connectionId,
+            expectedRevision: targetConnection.revision,
+            action,
+            accountId: targetAccountId,
+          });
+          if (!mountedRef.current) return;
+          if (!preview.canApply) {
+            const reasonText = preview.reasonCodes
+              .map((reason) => managedAuthReasonCopy(reason))
+              .filter(Boolean)
+              .join("；");
+            setAutoApplyState({
+              status: "failed",
+              message:
+                reasonText ||
+                "当前连接状态不允许自动应用，请前往软件连接查看原因。",
+            });
+            return;
+          }
+          if (
+            previewOverwritesConfigFile(preview.writeTargets) ||
+            preview.reasonCodes.length > 0
+          ) {
+            handOffToConfirmation(targetConnection, action);
+            return;
+          }
+          if (!applyConnectionActionRef.current) {
+            setAutoApplyState({
+              status: "failed",
+              message: "暂时无法执行自动应用，请前往软件连接手动绑定。",
+            });
+            return;
+          }
+          const result = await applyConnectionActionRef.current(
+            targetConnection,
+            action,
+            targetAccountId,
+            preview.previewId,
+          );
+          if (!mountedRef.current) return;
+          if (!result) {
+            setAutoApplyState({
+              status: "failed",
+              message:
+                lastMutationErrorRef.current ??
+                "自动应用未完成，请前往软件连接重试。",
+            });
+            return;
+          }
+          if (result.outcome === "partial") {
+            setAutoApplyState({
+              status: "partial",
+              message:
+                managedAuthReasonCopy(result.reasonCode) ??
+                "凭据已写入，但部分状态尚未完全交接，请前往软件连接确认。",
+            });
+            return;
+          }
+          if (result.outcome !== "completed") {
+            setAutoApplyState({
+              status: "failed",
+              message:
+                managedAuthReasonCopy(result.reasonCode) ??
+                "自动应用未完成，请前往软件连接确认。",
+            });
+            return;
+          }
+          setAutoApplyState({
+            status: "applied",
+            pendingRestart:
+              result.pendingRestartConsumers.length > 0 ||
+              result.reasonCode === "pending_restart",
+          });
+        } catch (cause) {
+          if (mountedRef.current) {
+            setAutoApplyState({
+              status: "failed",
+              message: managedAuthCommandErrorCopy(cause),
+            });
+          }
+        }
+      })();
+    },
+    [
+      invalidateRequestSources,
+      ports.managedAuth,
+      refetchOverview,
+      setConnectionAction,
+    ],
+  );
   const loginController = useManagedAuthLoginSession({
     port: ports.managedAuth,
     active: visible,
     onTerminal: handleLoginTerminal,
   });
+  useEffect(() => {
+    resetLoginSessionRef.current = loginController.reset;
+  }, [loginController.reset]);
   const resumableSession = overviewQuery.data?.activeSessions[0] ?? null;
   const resumeLoginSession = loginController.resume;
   const currentLoginSessionId = loginController.snapshot?.sessionId;
@@ -242,6 +502,7 @@ export function AuthPage() {
     mutationBusyRef.current = true;
     setMutationBusy(true);
     setMutationError(null);
+    lastMutationErrorRef.current = null;
     const record = (
       state: ConnectionResult["state"],
       message: string,
@@ -272,14 +533,15 @@ export function AuthPage() {
             ? "配置已写入，等待重启。下一步：完全退出并重新打开该软件。重启完成前尚未生效。"
             : target?.action === "refresh"
               ? "已重新读取此连接的状态。"
-              : "此连接操作已完成并回读。"
+              : "此连接操作已完成并校验生效。"
           : (managedAuthReasonCopy(result.reasonCode) ??
-              "此连接尚未确认完成，请检查当前状态后重试。"),
+              "此连接结果待核对，请检查当前状态后重试。"),
         connection?.revision ?? target?.connection.revision,
       );
       return result;
     } catch (cause) {
       const message = managedAuthCommandErrorCopy(cause);
+      lastMutationErrorRef.current = message;
       setMutationError(message);
       record("failed", message, target?.connection.revision);
       notify({ tone: "error", title: "账号操作未完成", description: message });
@@ -301,6 +563,8 @@ export function AuthPage() {
       return;
     }
     loginController.reset();
+    autoApplyIntentRef.current = EMPTY_AUTO_APPLY_INTENT;
+    setAutoApplyState({ status: "idle" });
     setLoginAccount(account);
     setLoginConsumer(consumer);
     setLoginOpen(true);
@@ -310,6 +574,8 @@ export function AuthPage() {
     setLoginOpen(nextOpen);
     if (!nextOpen && loginController.snapshot?.terminal) {
       loginController.reset();
+      autoApplyIntentRef.current = EMPTY_AUTO_APPLY_INTENT;
+      setAutoApplyState({ status: "idle" });
       setLoginAccount(null);
       setLoginConsumer(null);
     }
@@ -317,6 +583,8 @@ export function AuthPage() {
 
   const finishLogin = () => {
     setLoginOpen(false);
+    autoApplyIntentRef.current = EMPTY_AUTO_APPLY_INTENT;
+    setAutoApplyState({ status: "idle" });
     setLoginAccount(null);
     setLoginConsumer(null);
     void overviewQuery.refetch();
@@ -397,7 +665,11 @@ export function AuthPage() {
     // The native preview is single-use even when apply failed. Retain this
     // target's result, close the consumed preview and obtain a new one on retry.
     if (result || previewId) setConnectionAction(null);
+    return result;
   };
+  useEffect(() => {
+    applyConnectionActionRef.current = applyConnectionAction;
+  });
 
   const requestConnectionAction = (
     connection: ManagedAuthConnectionSummary,
@@ -565,7 +837,7 @@ export function AuthPage() {
       ) : null}
       {sourceBusy ? (
         <InlineNotice tone="info">
-          Codex 配置切换尚未确认完成，请先在软件连接中检查结果。
+          Codex 配置切换结果待核对，请先在软件连接中检查结果。
         </InlineNotice>
       ) : null}
       <ConnectionResults
@@ -723,9 +995,39 @@ export function AuthPage() {
         originRef={dialogOriginRef}
         open={loginOpen}
         providers={overview.providers}
+        connections={overview.connections}
         initialConsumer={loginConsumer}
         reauthenticateAccount={loginAccount}
         controller={loginController}
+        autoApplyState={autoApplyState}
+        onWillStartLogin={({ provider, consumer, autoApply }) => {
+          const currentConnection = findMatchingConnection(
+            overviewQuery.data?.connections ?? [],
+            consumer,
+            provider,
+          );
+          autoApplyIntentRef.current = {
+            enabled: autoApply,
+            provider,
+            consumer,
+            initialRevision: currentConnection?.revision ?? null,
+          };
+          setAutoApplyState({ status: "idle" });
+        }}
+        onWillRetryLogin={() => {
+          const current = autoApplyIntentRef.current;
+          const refreshedConnection = findMatchingConnection(
+            overviewQuery.data?.connections ?? [],
+            current.consumer,
+            current.provider,
+          );
+          autoApplyIntentRef.current = {
+            ...current,
+            initialRevision:
+              refreshedConnection?.revision ?? current.initialRevision,
+          };
+          setAutoApplyState({ status: "idle" });
+        }}
         onOpenChange={closeLogin}
         onFinished={finishLogin}
       />

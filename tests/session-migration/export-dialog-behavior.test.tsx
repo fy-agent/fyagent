@@ -7,6 +7,7 @@ import {
   type ExportTargetItem,
 } from "@/pages/sessions/components/ExportPreviewDialog";
 import {
+  getParentDirectory,
   migratableSessionSchema,
   type MigratableSession,
 } from "@/shared/features/session-migration";
@@ -87,8 +88,10 @@ describe("session export preview behavior", () => {
     const props = dialogProps(preview);
     render(<ExportPreviewDialog {...props} />);
     const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("导出内容未通过格式或完整性校验");
     expect(alert).toHaveTextContent("会话提取");
     expect(alert).toHaveTextContent("未调用目标恢复，未写入目标会话");
+    expect(screen.queryByText(/导出被安全阻断|合规审查/u)).toBeNull();
     expect(alert).not.toHaveTextContent("SECRET");
     expect(props.onExport).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "重新读取与提取" }));
@@ -98,6 +101,39 @@ describe("session export preview behavior", () => {
       ["codex", "/isolated/session.jsonl"],
     ]);
     expect(props.onExport).not.toHaveBeenCalled();
+  });
+
+  it("displays saved file location and copy controls after export completes", async () => {
+    const user = userEvent.setup();
+    const props = dialogProps(async () => previewSession());
+    render(<ExportPreviewDialog {...props} />);
+
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("button", { name: "选择保存位置" }),
+      ).toBeEnabled(),
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "选择保存位置" }),
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "确认导出迁移包" }),
+    );
+
+    expect(
+      await within(dialog).findByText("会话包导出完成", { exact: true }),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByText("/tmp/export.json", { exact: true }),
+    ).toBeVisible();
+    expect(within(dialog).getByText("/tmp", { exact: true })).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", { name: "复制文件路径" }),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", { name: "复制所在目录" }),
+    ).toBeVisible();
   });
 
   it("leaves ready state immediately when preview validation re-enters", async () => {
@@ -204,5 +240,135 @@ describe("session export preview behavior", () => {
       expect(text.split(body)).toHaveLength(2);
     }
     expect(text.match(/未完成/gu)?.length ?? 0).toBeGreaterThanOrEqual(2);
+  });
+
+  it("computes root parent directories accurately and renders them on completion", async () => {
+    expect(getParentDirectory("D:\\package.json")).toBe("D:\\");
+    expect(getParentDirectory("D:/package.json")).toBe("D:/");
+    expect(getParentDirectory("/package.json")).toBe("/");
+    expect(getParentDirectory("/tmp/export.json")).toBe("/tmp");
+    expect(getParentDirectory("D:\\exports\\package.json")).toBe("D:\\exports");
+
+    const user = userEvent.setup();
+    const props = {
+      ...dialogProps(async () => previewSession()),
+      onPickExportPath: vi.fn(async () => "D:\\package.json"),
+    };
+    render(<ExportPreviewDialog {...props} />);
+
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("button", { name: "选择保存位置" }),
+      ).toBeEnabled(),
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "选择保存位置" }),
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "确认导出迁移包" }),
+    );
+
+    expect(
+      await within(dialog).findByText("D:\\package.json", { exact: true }),
+    ).toBeVisible();
+    expect(within(dialog).getByText("D:\\", { exact: true })).toBeVisible();
+  });
+
+  it("offers default filename hint and last-directory shortcut button", async () => {
+    const user = userEvent.setup();
+    const props = {
+      ...dialogProps(async () => previewSession()),
+      defaultExportDir: "/Users/alice/Exports",
+    };
+    render(<ExportPreviewDialog {...props} />);
+
+    const dialog = await screen.findByRole("dialog");
+    const shortcutBtn = await within(dialog).findByRole("button", {
+      name: /沿用上次导出目录（\/Users\/alice\/Exports）/u,
+    });
+    await user.click(shortcutBtn);
+
+    const input = within(dialog).getByLabelText(
+      "保存文件路径 (.json)：",
+    ) as HTMLInputElement;
+    expect(input.value).toMatch(
+      /^\/Users\/alice\/Exports\/fyagent-session-codex-\d{4}-\d{2}-\d{2}\.json$/u,
+    );
+    expect(
+      within(dialog).getByRole("button", { name: "确认导出迁移包" }),
+    ).toBeEnabled();
+  });
+
+  it.each([
+    [
+      "会话中没有可提取的完整问答，需要一条用户提问和随后的最终回复。",
+      /会话中没有可提取的完整问答/u,
+    ],
+    [
+      "JSONL 第 12 行格式错误，请检查 JSON 语法或重复字段。",
+      /第 12 行格式错误/u,
+    ],
+    [
+      "无法读取 JSONL 第 7 行：/private/secret/raw-os-error",
+      /第 7 行，请检查文件编码与完整性/u,
+    ],
+  ])(
+    "surfaces safe specific extraction failure details for %s without leaking raw secrets",
+    async (backendReason, expectedPattern) => {
+      const preview = vi.fn(async () => {
+        throw {
+          code: "sourceUnreadable",
+          detail: { provider_id: "codex", reason: backendReason },
+        };
+      });
+      render(<ExportPreviewDialog {...dialogProps(preview)} />);
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(expectedPattern);
+      expect(alert).not.toHaveTextContent("raw-os-error");
+      expect(alert).not.toHaveTextContent("/private/secret");
+    },
+  );
+
+  it("shows a lightweight non-blocking compatibility badge only for unverified Codex CLI versions", async () => {
+    const user = userEvent.setup();
+    const buildCodexPreview = (cliVersion: string) => {
+      const session = previewSession();
+      session.origin.cliVersion = cliVersion;
+      session.extraction.ruleVerifiedVersions = ["=0.154.0", "=0.166.0"];
+      return session;
+    };
+
+    const verifiedView = render(
+      <ExportPreviewDialog
+        {...dialogProps(async () => buildCodexPreview("0.166.0"))}
+      />,
+    );
+    const verifiedDialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(
+        within(verifiedDialog).getByRole("button", { name: "选择保存位置" }),
+      ).toBeEnabled(),
+    );
+    expect(
+      within(verifiedDialog).queryByText(/兼容模式提取|已按兼容规则提取/u),
+    ).toBeNull();
+    verifiedView.unmount();
+
+    const tolerantProps = dialogProps(async () => buildCodexPreview("0.180.0"));
+    render(<ExportPreviewDialog {...tolerantProps} />);
+    const tolerantDialog = await screen.findByRole("dialog");
+    expect(
+      await within(tolerantDialog).findByText("兼容模式提取（CLI v0.180.0）", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await user.click(
+      within(tolerantDialog).getByRole("button", { name: "选择保存位置" }),
+    );
+    expect(
+      within(tolerantDialog).getByRole("button", { name: "确认导出迁移包" }),
+    ).toBeEnabled();
   });
 });

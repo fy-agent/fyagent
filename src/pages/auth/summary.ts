@@ -76,12 +76,10 @@ export function summarizeConnections(
   const remainingLabels = remaining
     .map((state) => statePresentation(state).label)
     .filter((item) => item !== label);
-  const primarySummary =
-    label === "账号已保存" ? "账号已保存，尚未确认软件连接" : label;
   const summary =
     remainingLabels.length > 0
-      ? `${primarySummary} · ${remainingLabels.join("、")}`
-      : primarySummary;
+      ? `${label} · ${remainingLabels.join("、")}`
+      : label;
   return {
     total,
     connected,

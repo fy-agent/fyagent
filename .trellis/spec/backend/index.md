@@ -84,6 +84,7 @@ and reuse of Grok's npm mirrors and ordinary-user execution boundary.
 | [One-click Executable Software Installer](./codex-desktop-installer.md)   | Codex desktop discovery/install/update, PackageBridge/helper, signing, and transaction safety.                                   |
 | [Session Migration](./session-migration.md)                               | Final-only packages, semantic identity, native restore receipts and honest capability evidence.                                  |
 | [Codex Session Usage Sync](./codex-session-usage.md)                      | Codex JSONL usage import, typed deferred reasons, retry/fingerprint separation, and bounded logging.                             |
+| [Usage and Quota Dashboard](./usage-quota-dashboard.md) | Dashboard IPC, per-field availability, daily and session drilldown, independent quota reads and source freshness. |
 | [WorkBuddy Configuration](./workbuddy-configuration.md)                   | Revisioned WorkBuddy model/config writes, overwrite capabilities, backup, and reread.                                            |
 | [External Agent Catalog and Runtime](./external-agent-catalog-runtime.md) | Static Agent catalog, capability/evidence projection, runtime observation, trusted launch, and ACL.                              |
 | [External Agent Lifecycle](./external-agent-lifecycle.md)                 | Readiness, inventory, opaque targets, install/update/launch jobs, deployment orchestration, and recovery.                        |

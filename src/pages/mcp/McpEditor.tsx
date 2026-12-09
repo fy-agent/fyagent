@@ -22,8 +22,40 @@ import { InlineNotice, Input } from "../../shared/ui/primitives";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { FeatureTabPanel, FeatureTabs } from "../../shared/ui/FeatureTabs";
 import { DEFAULT_NEW_APPS } from "./constants";
+import {
+  assertHttpOrHttpsUrl,
+  parseMcpJsonSnippet,
+} from "./parseMcpJsonSnippet";
 
 type Mode = "quick" | "advanced";
+
+function hasUnsafeKeyOrValue(
+  key: string,
+  value: string,
+  forbiddenKeyChars: RegExp,
+): boolean {
+  return (
+    key.trim() === "" ||
+    key !== key.trim() ||
+    value === "" ||
+    value !== value.trim() ||
+    forbiddenKeyChars.test(key) ||
+    /[\r\n]/.test(value)
+  );
+}
+
+function requiresAdvancedJsonMode(spec: McpServerSpec): boolean {
+  const hasSpecialArg = (spec.args ?? []).some(
+    (arg) => arg.trim() === "" || /[\r\n]/.test(arg),
+  );
+  const hasSpecialEnv = Object.entries(spec.env ?? {}).some(([key, value]) =>
+    hasUnsafeKeyOrValue(key, value, /[\r\n=]/),
+  );
+  const hasSpecialHeader = Object.entries(spec.headers ?? {}).some(
+    ([key, value]) => hasUnsafeKeyOrValue(key, value, /[\r\n:=]/),
+  );
+  return hasSpecialArg || hasSpecialEnv || hasSpecialHeader;
+}
 
 export function McpEditor({
   creationTarget,
@@ -76,8 +108,15 @@ export function McpEditor({
           creationTarget ? [creationTarget] : DEFAULT_NEW_APPS,
         ),
   );
-  const [mode, setMode] = useState<Mode>("quick");
+  const [mode, setMode] = useState<Mode>(() =>
+    initial && requiresAdvancedJsonMode(spec) ? "advanced" : "quick",
+  );
   const [advanced, setAdvanced] = useState(JSON.stringify(spec, null, 2));
+  const [pasteJson, setPasteJson] = useState("");
+  const [pasteFeedback, setPasteFeedback] = useState<{
+    tone: "info" | "error";
+    text: string;
+  } | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
   const formRef = useRef<HTMLDivElement>(null);
   const errorField = useRef("name");
@@ -90,6 +129,8 @@ export function McpEditor({
     field?.scrollIntoView?.({ block: "nearest" });
   }, [errors]);
   const [preset, setPreset] = useState("custom");
+  const manualIdRef = useRef(false);
+  const manualNameRef = useRef(false);
   const original = useRef<McpServer | null>(
     initial ? structuredClone(initial) : null,
   );
@@ -99,8 +140,11 @@ export function McpEditor({
     if (presetId === "custom") return;
     const value = mcpPresets.find((item) => item.id === presetId);
     if (!value) return;
+    manualIdRef.current = false;
+    manualNameRef.current = false;
     setId(value.id);
     setName(value.name);
+    setDescription("");
     setTags((value.tags ?? []).join(", "));
     setHomepage(value.homepage ?? "");
     setDocs(value.docs ?? "");
@@ -137,6 +181,59 @@ export function McpEditor({
         .join("\n"),
     );
   };
+  const applyPastedJson = () => {
+    try {
+      const parsed = parseMcpJsonSnippet(pasteJson);
+      setPreset("custom");
+      setDescription("");
+      setTags("");
+      setHomepage("");
+      setDocs("");
+      if (!initial) {
+        if (parsed.id) {
+          setId(parsed.id);
+          manualIdRef.current = false;
+        } else if (!manualIdRef.current) {
+          setId("");
+        }
+      }
+      if (parsed.name) {
+        if (!initial || !name.trim()) {
+          setName(parsed.name);
+          manualNameRef.current = false;
+        }
+      } else if (!initial && !manualNameRef.current) {
+        setName("");
+      }
+      draft.current = structuredClone(parsed.spec);
+      setAdvanced(JSON.stringify(parsed.spec, null, 2));
+      setErrors([]);
+      const label = parsed.name ? `「${parsed.name}」` : "服务配置";
+      const extra =
+        parsed.totalServers > 1
+          ? `（检测到 ${parsed.totalServers} 个服务，已填入第 1 个）`
+          : "";
+      if (requiresAdvancedJsonMode(parsed.spec)) {
+        setMode("advanced");
+        setPasteFeedback({
+          tone: "info",
+          text: `已解析 ${label}，因包含特殊空白、空值或换行内容已保持在 JSON 编辑模式以原样保存${extra}。`,
+        });
+      } else {
+        applySpecToQuickForm(parsed.spec);
+        setMode("quick");
+        setPasteFeedback({
+          tone: "info",
+          text: `已解析 ${label} 并自动填入表单${extra}。`,
+        });
+      }
+    } catch (error) {
+      setPasteFeedback({
+        tone: "error",
+        text: errorMessage(error),
+      });
+    }
+  };
   const quickSpec = (): McpServerSpec => {
     const envResult = parseKeyValueLines(env, "env");
     const headersResult = parseKeyValueLines(headers, "headers");
@@ -160,11 +257,7 @@ export function McpEditor({
       };
     }
     if (!url.trim()) throw new UserFacingError("请填写连接地址。");
-    try {
-      new URL(url.trim());
-    } catch {
-      throw new UserFacingError("连接地址格式无效。");
-    }
+    assertHttpOrHttpsUrl(url.trim(), "连接地址");
     return {
       type: transport,
       url: url.trim(),
@@ -206,6 +299,13 @@ export function McpEditor({
         mode === "advanced"
           ? parseAdvancedServerJson(advanced)
           : overlayKnownMcpFields(draft.current, quickSpec());
+      if (
+        (spec.type === "http" || spec.type === "sse") &&
+        typeof spec.url === "string" &&
+        spec.url.trim()
+      ) {
+        assertHttpOrHttpsUrl(spec.url.trim(), "连接地址");
+      }
     } catch (error) {
       nextErrors.push(errorMessage(error));
     }
@@ -278,6 +378,47 @@ export function McpEditor({
     >
       <div ref={formRef} className="fy-feature-form-grid">
         {!initial && (
+          <section
+            className="fy-mcp-quick-paste fy-feature-form-span"
+            aria-label="粘贴 JSON 配置自动解析"
+          >
+            <div className="fy-mcp-quick-paste-head">
+              <label
+                className="fy-control-field fy-mcp-quick-paste-label"
+                htmlFor="fy-mcp-quick-paste-input"
+              >
+                粘贴 JSON 配置自动解析
+              </label>
+              <Button
+                type="button"
+                disabled={busy || !pasteJson.trim()}
+                onClick={applyPastedJson}
+              >
+                解析并填入
+              </Button>
+            </div>
+            <textarea
+              id="fy-mcp-quick-paste-input"
+              className="fy-control-textarea fy-mcp-quick-paste-input"
+              aria-label="粘贴 MCP JSON 配置"
+              placeholder='粘贴标准 {"mcpServers": { ... }} 或单个服务 JSON 片段，自动填入名称、命令、参数或远程 URL / 请求头'
+              rows={3}
+              spellCheck={false}
+              disabled={busy}
+              value={pasteJson}
+              onChange={(event) => {
+                setPasteJson(event.target.value);
+                setPasteFeedback(null);
+              }}
+            />
+            {pasteFeedback && (
+              <InlineNotice tone={pasteFeedback.tone}>
+                {pasteFeedback.text}
+              </InlineNotice>
+            )}
+          </section>
+        )}
+        {!initial && (
           <label className="fy-control-field">
             模板
             <select
@@ -299,7 +440,10 @@ export function McpEditor({
           <Input
             data-mcp-field="id"
             value={id}
-            onChange={(event) => setId(event.target.value)}
+            onChange={(event) => {
+              manualIdRef.current = event.target.value.trim().length > 0;
+              setId(event.target.value);
+            }}
             disabled={Boolean(initial)}
           />
         </label>
@@ -308,7 +452,10 @@ export function McpEditor({
           <Input
             data-mcp-field="name"
             value={name}
-            onChange={(event) => setName(event.target.value)}
+            onChange={(event) => {
+              manualNameRef.current = event.target.value.trim().length > 0;
+              setName(event.target.value);
+            }}
           />
         </label>
         <label className="fy-control-field">

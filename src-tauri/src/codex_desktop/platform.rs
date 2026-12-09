@@ -31,6 +31,10 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+#[cfg(any(target_os = "windows", test))]
+#[path = "platform/windows/helper/transport.rs"]
+mod helper_transport;
+
 /// Exact stable package identity for the Windows Codex application.
 ///
 /// This is a product allowlist, not metadata: the release source must never

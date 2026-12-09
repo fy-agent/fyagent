@@ -224,7 +224,7 @@ describe("ModelConnectivityTest native cancellation", () => {
     await user.click(screen.getByRole("button", { name: "gpt-test" }));
     await user.click(screen.getByRole("button", { name: "开始测试" }));
     await user.click(screen.getByRole("button", { name: "取消测试" }));
-    expect(await screen.findByText("取消尚未确认")).toBeVisible();
+    expect(await screen.findByText("取消结果待核对")).toBeVisible();
     expect(screen.getByRole("button", { name: "取消测试" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "关闭" })).toBeDisabled();
     await act(async () =>

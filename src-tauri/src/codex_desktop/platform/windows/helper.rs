@@ -31,8 +31,10 @@ use windows::{
     core::{HRESULT, PCWSTR, PWSTR},
     Win32::{
         Foundation::{
-            GetLastError, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
-            ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, HLOCAL,
+            GetLastError, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_CANNOT_IMPERSONATE,
+            ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NO_DATA,
+            ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+            ERROR_SEM_TIMEOUT, GENERIC_READ, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             Authorization::{
@@ -53,12 +55,12 @@ use windows::{
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
                 GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
-                ImpersonateNamedPipeClient, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_TYPE_MESSAGE, PIPE_WAIT,
+                ImpersonateNamedPipeClient, PeekNamedPipe, PIPE_READMODE_MESSAGE,
+                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
             },
             Threading::{
                 CreateEventW, GetCurrentThread, OpenProcess, OpenThreadToken,
-                QueryFullProcessImageNameW, SetEvent, PROCESS_NAME_WIN32,
+                QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
             },
             IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
@@ -84,10 +86,18 @@ use crate::{
     windows_runtime::InteractiveUserContext,
 };
 
+use super::super::helper_transport::{
+    enter_helper_gate, leave_helper_gate, quarantine_helper_gate, read_only_failure_disposition,
+    read_only_request, HelperGateState, PipePhase, PipeRead, ReadOnlyFailureDisposition,
+};
+
 const PIPE_DEFAULT_TIMEOUT_MS: u32 = 30_000;
 /// Longest time a helper request waits for an active helper lifetime to
 /// finish. Parallel readiness reads queue here instead of failing at once.
 const HELPER_GATE_WAIT: Duration = Duration::from_secs(30);
+/// Grace period for a cancelled or disconnected read-only helper child to exit
+/// cleanly before failing closed into quarantine.
+const READ_ONLY_CANCEL_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) struct SystemWindowsContextRevalidator;
 
@@ -263,30 +273,21 @@ fn run_unpinned_tool_helper(
                 .map(|_| unreachable!());
         }
     }
-    if lifetime.server().connect(deadlines.connect).is_err() {
-        return fail_before_admission(
-            gate,
-            lifetime,
-            helper_pipe_error("the user-helper did not connect before its deadline"),
-        )
-        .map(|_| unreachable!());
+    if let Err(error) = lifetime.server().connect(deadlines.connect) {
+        return fail_before_admission(gate, lifetime, error).map(|_| unreachable!());
     }
     let operation_deadline = Instant::now() + deadlines.operation;
-    let first_frame_timeout = match remaining_until(operation_deadline) {
+    let first_frame_timeout = match remaining_until(operation_deadline, PipePhase::Handshake) {
         Ok(remaining) => remaining.min(deadlines.connect),
         Err(error) => return fail_before_admission(gate, lifetime, error).map(|_| unreachable!()),
     };
-    let first_frame = match lifetime.server().read_frame(first_frame_timeout) {
+    let first_frame = match lifetime
+        .server()
+        .read_frame(first_frame_timeout)
+        .and_then(|frame| frame.required(PipePhase::Handshake))
+    {
+        Ok(frame) => frame,
         Err(error) => return fail_before_admission(gate, lifetime, error).map(|_| unreachable!()),
-        Ok(PipeFrameRead::Frame(frame)) => frame,
-        Ok(PipeFrameRead::Closed) => {
-            return fail_before_admission(
-                gate,
-                lifetime,
-                helper_pipe_error("the user-helper pipe closed before its identity was admitted"),
-            )
-            .map(|_| unreachable!())
-        }
     };
     let process = match lifetime.server().validate_client(
         context,
@@ -327,38 +328,28 @@ fn run_unpinned_tool_helper(
         )
         .map(|_| unreachable!());
     }
-    let grok_plan_timeout = match remaining_until(operation_deadline) {
+    let grok_plan_timeout = match remaining_until(operation_deadline, PipePhase::Handshake) {
         Ok(remaining) => remaining.min(deadlines.connect),
         Err(error) => return fail_before_admission(gate, lifetime, error).map(|_| unreachable!()),
     };
     let control = encode_plan_control(npm_plan.as_ref());
-    if lifetime
+    if let Err(error) = lifetime
         .server()
         .write_control_bytes(&control, grok_plan_timeout)
-        .is_err()
     {
-        return fail_before_admission(
-            gate,
-            lifetime,
-            helper_pipe_error("the grok npm plan could not be sent to the helper"),
-        )
-        .map(|_| unreachable!());
+        return fail_before_admission(gate, lifetime, error).map(|_| unreachable!());
     }
 
-    let started_timeout = match remaining_until(operation_deadline) {
+    let started_timeout = match remaining_until(operation_deadline, PipePhase::Handshake) {
         Ok(remaining) => remaining.min(deadlines.connect),
         Err(error) => return fail_before_admission(gate, lifetime, error).map(|_| unreachable!()),
     };
-    let started_message = match lifetime.server().read_message(started_timeout) {
-        Ok(PipeMessageRead::Message(message)) => message,
-        Ok(PipeMessageRead::Closed) => {
-            return fail_before_admission(
-                gate,
-                lifetime,
-                helper_pipe_error("the user-helper pipe closed before tool admission"),
-            )
-            .map(|_| unreachable!())
-        }
+    let started_message = match lifetime
+        .server()
+        .read_message(started_timeout, PipePhase::Handshake)
+        .and_then(|frame| frame.required(PipePhase::Handshake))
+    {
+        Ok(message) => message,
         Err(error) => return fail_before_admission(gate, lifetime, error).map(|_| unreachable!()),
     };
     let helper_identity = match sequence.accept(started_message) {
@@ -415,6 +406,9 @@ fn run_unpinned_tool_helper(
         deadlines.terminal_close,
     ) {
         Ok(terminal) => finish_settled_tool(gate, lifetime, terminal),
+        Err(error) if read_only_request(action) => {
+            finish_or_retain_read_only_failure(action, gate, lifetime, error)
+        }
         Err(error) => cancel_and_quarantine(gate, lifetime, error),
     }
 }
@@ -517,31 +511,24 @@ fn run_pinned_user_helper(
             return fail_before_admission(gate, lifetime, helper_not_invoked_error(reason));
         }
     }
-    if lifetime.server().connect(deadlines.connect).is_err() {
-        return fail_before_admission(
-            gate,
-            lifetime,
-            helper_pipe_error("the user-helper did not connect before its deadline"),
-        );
+    if let Err(error) = lifetime.server().connect(deadlines.connect) {
+        return fail_before_admission(gate, lifetime, error);
     }
     let operation_deadline = Instant::now() + deadlines.operation;
     // ImpersonateNamedPipeClient binds to the last message read. Read one
     // bounded frame without decoding or accepting it, authenticate that
     // connection, and only then admit the frame into the protocol state.
-    let first_frame_timeout = match remaining_until(operation_deadline) {
+    let first_frame_timeout = match remaining_until(operation_deadline, PipePhase::Handshake) {
         Ok(remaining) => remaining.min(deadlines.connect),
         Err(error) => return fail_before_admission(gate, lifetime, error),
     };
-    let first_frame = match lifetime.server().read_frame(first_frame_timeout) {
+    let first_frame = match lifetime
+        .server()
+        .read_frame(first_frame_timeout)
+        .and_then(|frame| frame.required(PipePhase::Handshake))
+    {
+        Ok(frame) => frame,
         Err(error) => return fail_before_admission(gate, lifetime, error),
-        Ok(PipeFrameRead::Frame(frame)) => frame,
-        Ok(PipeFrameRead::Closed) => {
-            return fail_before_admission(
-                gate,
-                lifetime,
-                helper_pipe_error("the user-helper pipe closed before its identity was admitted"),
-            )
-        }
     };
     let process = match lifetime.server().validate_client(
         context,
@@ -575,21 +562,16 @@ fn run_pinned_user_helper(
     if let Err(error) = lifetime.bridge().recheck() {
         return fail_before_admission(gate, lifetime, error);
     }
-    let bridge_control_timeout = match remaining_until(operation_deadline) {
+    let bridge_control_timeout = match remaining_until(operation_deadline, PipePhase::Handshake) {
         Ok(remaining) => remaining.min(deadlines.connect),
         Err(error) => return fail_before_admission(gate, lifetime, error),
     };
     let bridge_control = lifetime.bridge().control();
-    if lifetime
+    if let Err(error) = lifetime
         .server()
         .send_bridge_control(bridge_control, bridge_control_timeout)
-        .is_err()
     {
-        return fail_before_admission(
-            gate,
-            lifetime,
-            helper_pipe_error("the protected package bridge could not be sent to the helper"),
-        );
+        return fail_before_admission(gate, lifetime, error);
     }
     if sequence.mark_control_sent().is_err() {
         return fail_before_admission(
@@ -599,19 +581,16 @@ fn run_pinned_user_helper(
         );
     }
 
-    let started_timeout = match remaining_until(operation_deadline) {
+    let started_timeout = match remaining_until(operation_deadline, PipePhase::Handshake) {
         Ok(remaining) => remaining.min(deadlines.connect),
         Err(error) => return fail_before_admission(gate, lifetime, error),
     };
-    let started_message = match lifetime.server().read_message(started_timeout) {
-        Ok(PipeMessageRead::Message(message)) => message,
-        Ok(PipeMessageRead::Closed) => {
-            return fail_before_admission(
-                gate,
-                lifetime,
-                helper_pipe_error("the user-helper pipe closed before bridge admission"),
-            )
-        }
+    let started_message = match lifetime
+        .server()
+        .read_message(started_timeout, PipePhase::Handshake)
+        .and_then(|frame| frame.required(PipePhase::Handshake))
+    {
+        Ok(message) => message,
         Err(error) => return fail_before_admission(gate, lifetime, error),
     };
     let helper_package_identity = match sequence.accept(started_message) {
@@ -776,6 +755,12 @@ struct AdmittedHelperProcess {
     _image: PinnedHelperImage,
 }
 
+impl AdmittedHelperProcess {
+    fn wait_for_exit(&self, cancel_wait: Duration) -> bool {
+        wait_for_process_exit(self._process_handle.raw(), cancel_wait)
+    }
+}
+
 struct HelperLifetime {
     pin: Option<Box<dyn WindowsVerifiedFilePin>>,
     bridge: Option<ProtectedPackageBridge>,
@@ -854,6 +839,16 @@ impl HelperLifetime {
         self.settled = true;
     }
 
+    fn has_no_package_resources(&self) -> bool {
+        self.pin.is_none() && self.bridge.is_none()
+    }
+
+    fn wait_for_read_only_exit(&self, cancel_wait: Duration) -> bool {
+        self.process
+            .as_ref()
+            .is_some_and(|process| process.wait_for_exit(cancel_wait))
+    }
+
     fn cleanup_bridge(mut self) {
         debug_assert!(!self.admitted || self.settled);
         // Close every helper capability before asking the bridge to delete its
@@ -903,74 +898,15 @@ impl Drop for HelperLifetime {
     }
 }
 
-static HELPER_GATE: OnceLock<Mutex<HelperGateState>> = OnceLock::new();
+static HELPER_GATE: OnceLock<Mutex<HelperGateState<HelperLifetime>>> = OnceLock::new();
 static HELPER_GATE_RELEASED: Condvar = Condvar::new();
 
-enum HelperGateState<R = HelperLifetime> {
-    Idle,
-    Active,
-    Quarantined { _lifetime: Box<R> },
-}
-
-/// Enters the single helper gate. An active lifetime is waited for up to
-/// `wait`; a quarantined lifetime still fails at once because it has no
-/// terminal proof and must never be released by a later request.
-fn enter_helper_gate<R>(
-    gate: &Mutex<HelperGateState<R>>,
-    released: &Condvar,
-    wait: Duration,
-) -> Result<(), InstallerError> {
-    let deadline = Instant::now() + wait;
-    let mut state = gate.lock().map_err(|_| helper_quarantine_error())?;
-    loop {
-        match &*state {
-            HelperGateState::Idle => {
-                *state = HelperGateState::Active;
-                return Ok(());
-            }
-            HelperGateState::Quarantined { .. } => return Err(helper_quarantine_error()),
-            HelperGateState::Active => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(helper_busy_error());
-                }
-                state = released
-                    .wait_timeout(state, remaining)
-                    .map_err(|_| helper_quarantine_error())?
-                    .0;
-            }
-        }
-    }
-}
-
-fn leave_helper_gate<R>(gate: &Mutex<HelperGateState<R>>, released: &Condvar) {
-    if let Ok(mut state) = gate.lock() {
-        if matches!(*state, HelperGateState::Active) {
-            *state = HelperGateState::Idle;
-        }
-    }
-    released.notify_all();
-}
-
 fn retain_quarantined_lifetime(lifetime: HelperLifetime) {
-    match HELPER_GATE
-        .get_or_init(|| Mutex::new(HelperGateState::Idle))
-        .lock()
-    {
-        Ok(mut state) if matches!(*state, HelperGateState::Active) => {
-            *state = HelperGateState::Quarantined {
-                _lifetime: Box::new(lifetime),
-            };
-        }
-        _ => {
-            // A poisoned or inconsistent gate must fail closed. Leaking is
-            // intentional: releasing this pin without terminal proof would
-            // reopen the package-replacement race.
-            Box::leak(Box::new(lifetime));
-        }
-    }
-    // Waiters must observe the quarantine now instead of timing out later.
-    HELPER_GATE_RELEASED.notify_all();
+    quarantine_helper_gate(
+        HELPER_GATE.get_or_init(|| Mutex::new(HelperGateState::Idle)),
+        &HELPER_GATE_RELEASED,
+        lifetime,
+    );
 }
 
 struct HelperGateLease {
@@ -996,9 +932,13 @@ impl HelperGateLease {
         self.active = false;
     }
 
-    fn quarantine(mut self, lifetime: HelperLifetime, _error: InstallerError) -> ! {
+    fn retain(mut self, lifetime: HelperLifetime) {
         retain_quarantined_lifetime(lifetime);
         self.active = false;
+    }
+
+    fn quarantine(self, lifetime: HelperLifetime, _error: InstallerError) -> ! {
+        self.retain(lifetime);
         // The caller is the blocking installer worker. Never returning keeps
         // its job in Installing, so the application exit/restart lifecycle
         // gate cannot release the quarantined handles through normal UI flows.
@@ -1071,9 +1011,7 @@ impl OneShotPipeServer {
             Err(error) if error.code() == hresult_from_win32(ERROR_IO_PENDING.0) => {
                 wait_for_overlapped(self.raw(), &overlapped, timeout).map(|_| ())
             }
-            Err(_) => Err(helper_pipe_error(
-                "the user-helper did not connect to its one-shot pipe",
-            )),
+            Err(error) => Err(pipe_io_error(&PipePhase::Handshake, &error)),
         }
     }
 
@@ -1085,9 +1023,9 @@ impl OneShotPipeServer {
         let mut process_id = 0_u32;
         let mut pipe_session_id = 0_u32;
         unsafe { GetNamedPipeClientProcessId(self.raw(), &mut process_id) }
-            .map_err(|_| helper_identity_error())?;
+            .map_err(|error| peer_binding_error(self.raw(), &error))?;
         unsafe { GetNamedPipeClientSessionId(self.raw(), &mut pipe_session_id) }
-            .map_err(|_| helper_identity_error())?;
+            .map_err(|error| peer_binding_error(self.raw(), &error))?;
         if process_id == 0 || pipe_session_id != context.shell_session_id() {
             return Err(helper_identity_error());
         }
@@ -1099,7 +1037,7 @@ impl OneShotPipeServer {
                 process_id,
             )
         }
-        .map_err(|_| helper_identity_error())?;
+        .map_err(|error| peer_binding_error(self.raw(), &error))?;
         let process = OwnedWin32Handle::new(process)?;
         let image = process_image_path(process.raw())?;
         let connected_image = PinnedHelperImage::open(&image)?;
@@ -1123,7 +1061,15 @@ impl OneShotPipeServer {
         })
     }
 
-    fn read_frame(&self, remaining: Duration) -> Result<PipeFrameRead, InstallerError> {
+    fn read_frame(&self, remaining: Duration) -> Result<PipeRead<Vec<u8>>, InstallerError> {
+        self.read_frame_during(remaining, PipePhase::Handshake)
+    }
+
+    fn read_frame_during(
+        &self,
+        remaining: Duration,
+        phase: PipePhase,
+    ) -> Result<PipeRead<Vec<u8>>, InstallerError> {
         let event = OwnedEvent::new()?;
         let mut overlapped = OVERLAPPED {
             hEvent: event.raw(),
@@ -1140,34 +1086,38 @@ impl OneShotPipeServer {
             )
         } {
             Ok(()) => {
-                unsafe { GetOverlappedResult(self.raw(), &overlapped, &mut transferred, true) }
-                    .map_err(|_| helper_pipe_error("the user-helper message could not be read"))?
-            }
-            Err(error) if error.code() == hresult_from_win32(ERROR_IO_PENDING.0) => {
-                match wait_for_pipe_read(self.raw(), &overlapped, remaining)? {
-                    PipeReadCompletion::Bytes(bytes) => transferred = bytes,
-                    PipeReadCompletion::Closed => return Ok(PipeFrameRead::Closed),
+                if let Err(error) =
+                    unsafe { GetOverlappedResult(self.raw(), &overlapped, &mut transferred, true) }
+                {
+                    if is_clean_pipe_disconnect(&error) {
+                        return Ok(PipeRead::Closed);
+                    }
+                    return Err(pipe_io_error(&phase, &error));
                 }
             }
-            Err(error) if is_clean_pipe_disconnect(&error) => return Ok(PipeFrameRead::Closed),
-            Err(_) => {
-                return Err(helper_pipe_error(
-                    "the user-helper pipe closed before a terminal message",
-                ))
+            Err(error) if error.code() == hresult_from_win32(ERROR_IO_PENDING.0) => {
+                match wait_for_pipe_read(self.raw(), &overlapped, remaining, &phase)? {
+                    PipeRead::Message(bytes) => transferred = bytes,
+                    PipeRead::Closed => return Ok(PipeRead::Closed),
+                }
             }
+            Err(error) if is_clean_pipe_disconnect(&error) => return Ok(PipeRead::Closed),
+            Err(error) => return Err(pipe_io_error(&phase, &error)),
         }
 
         let transferred = usize::try_from(transferred)
             .map_err(|_| helper_pipe_error("the user-helper message length was invalid"))?;
-        Ok(PipeFrameRead::Frame(frame[..transferred].to_vec()))
+        Ok(PipeRead::Message(frame[..transferred].to_vec()))
     }
 
-    fn read_message(&self, remaining: Duration) -> Result<PipeMessageRead, InstallerError> {
-        match self.read_frame(remaining)? {
-            PipeFrameRead::Frame(frame) => {
-                decode_protocol_frame(&frame).map(PipeMessageRead::Message)
-            }
-            PipeFrameRead::Closed => Ok(PipeMessageRead::Closed),
+    fn read_message(
+        &self,
+        remaining: Duration,
+        phase: PipePhase,
+    ) -> Result<PipeMessageRead, InstallerError> {
+        match self.read_frame_during(remaining, phase)? {
+            PipeRead::Message(frame) => decode_protocol_frame(&frame).map(PipeMessageRead::Message),
+            PipeRead::Closed => Ok(PipeMessageRead::Closed),
         }
     }
 
@@ -1196,18 +1146,12 @@ impl OneShotPipeServer {
         } {
             Ok(()) => {
                 unsafe { GetOverlappedResult(self.raw(), &overlapped, &mut transferred, true) }
-                    .map_err(|_| {
-                        helper_pipe_error("the protected package bridge write was incomplete")
-                    })?
+                    .map_err(|error| pipe_io_error(&PipePhase::Handshake, &error))?
             }
             Err(error) if error.code() == hresult_from_win32(ERROR_IO_PENDING.0) => {
                 transferred = wait_for_overlapped(self.raw(), &overlapped, timeout)?;
             }
-            Err(_) => {
-                return Err(helper_pipe_error(
-                    "the protected package bridge could not be written",
-                ))
-            }
+            Err(error) => return Err(pipe_io_error(&PipePhase::Handshake, &error)),
         }
         if transferred as usize != bytes.len() {
             return Err(helper_pipe_error(
@@ -1240,15 +1184,7 @@ fn connected_client_token_identity(pipe: HANDLE) -> Result<(String, u32), Instal
         .map_err(|_| helper_identity_error())?
 }
 
-enum PipeFrameRead {
-    Frame(Vec<u8>),
-    Closed,
-}
-
-enum PipeMessageRead {
-    Message(HelperMessage),
-    Closed,
-}
+type PipeMessageRead = PipeRead<HelperMessage>;
 
 impl Drop for OneShotPipeServer {
     fn drop(&mut self) {
@@ -1266,15 +1202,10 @@ fn consume_protocol(
     terminal_close_timeout: Duration,
 ) -> Result<HelperProtocolTerminal, InstallerError> {
     let terminal = loop {
-        let remaining = remaining_until(deadline)?;
-        let message = match server.read_message(remaining)? {
-            PipeMessageRead::Message(message) => message,
-            PipeMessageRead::Closed => {
-                return Err(helper_pipe_error(
-                    "the user-helper pipe closed before a terminal message",
-                ))
-            }
-        };
+        let remaining = remaining_until(deadline, PipePhase::Operation)?;
+        let message = server
+            .read_message(remaining, PipePhase::Operation)?
+            .required(PipePhase::Operation)?;
         match accept_protocol_message(sequence, message)? {
             HelperProtocolAction::Hello(_) | HelperProtocolAction::Started(_) => {
                 return Err(helper_pipe_error(
@@ -1306,8 +1237,8 @@ fn wait_for_clean_terminal_close(
     deadline: Instant,
     terminal_close_timeout: Duration,
 ) -> Result<(), InstallerError> {
-    let remaining = remaining_until(deadline)?.min(terminal_close_timeout);
-    match server.read_message(remaining)? {
+    let remaining = remaining_until(deadline, PipePhase::Operation)?.min(terminal_close_timeout);
+    match server.read_message(remaining, PipePhase::Operation)? {
         PipeMessageRead::Closed => Ok(()),
         PipeMessageRead::Message(message) => {
             let _ = sequence.accept(message);
@@ -1373,16 +1304,54 @@ fn fail_before_admission(
     Err(error)
 }
 
-/// Writes one redacted line for a helper request that ended before
-/// admission. The DTO details are already redacted diagnostic fields.
+/// Writes one redacted line for a failed helper request. The DTO details are
+/// already redacted diagnostic fields.
 fn log_helper_failure(error: &InstallerError) {
     let dto = error.to_dto();
     log::warn!(
-        "current-user helper request failed before admission: code={:?} platform_error_code={} message={}",
+        "current-user helper request failed: code={:?} platform_error_code={} message={}",
         dto.code,
         dto.details.platform_error_code.as_deref().unwrap_or("none"),
         dto.details.redacted_message.as_deref().unwrap_or("none"),
     );
+}
+
+fn finish_or_retain_read_only_failure(
+    action: UserHelperAction,
+    gate: HelperGateLease,
+    mut lifetime: HelperLifetime,
+    error: InstallerError,
+) -> Result<ToolOperationResult, InstallerError> {
+    // A read-only observation/preflight owns no package pin or installer job.
+    // Log the failure, signal cancel, disconnect the pipe so any blocked write
+    // wakes up, and wait briefly for the child to exit before releasing the
+    // single gate back to Idle. If child exit cannot be confirmed, fail closed
+    // into quarantine.
+    log_helper_failure(&error);
+    let _ = lifetime.controls().cancel();
+    drop(lifetime.server.take());
+    let has_package_resources = !lifetime.has_no_package_resources();
+    let process_reaped =
+        !has_package_resources && lifetime.wait_for_read_only_exit(READ_ONLY_CANCEL_WAIT);
+    match read_only_failure_disposition(action, has_package_resources, process_reaped) {
+        ReadOnlyFailureDisposition::ReleaseGate => {
+            lifetime.mark_settled();
+            lifetime.cleanup_bridge();
+            gate.finish();
+        }
+        ReadOnlyFailureDisposition::Quarantine => {
+            log::warn!(
+                "read-only current-user helper did not exit within bounded wait window; retaining quarantined lifetime"
+            );
+            gate.retain(lifetime);
+        }
+    }
+    Err(error)
+}
+
+fn wait_for_process_exit(handle: HANDLE, timeout: Duration) -> bool {
+    let millis = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+    unsafe { WaitForSingleObject(handle, millis) == WAIT_OBJECT_0 }
 }
 
 fn cancel_and_quarantine(
@@ -1395,10 +1364,10 @@ fn cancel_and_quarantine(
     gate.quarantine(lifetime, original_error)
 }
 
-fn remaining_until(deadline: Instant) -> Result<Duration, InstallerError> {
+fn remaining_until(deadline: Instant, phase: PipePhase) -> Result<Duration, InstallerError> {
     deadline
         .checked_duration_since(Instant::now())
-        .ok_or_else(|| helper_pipe_error("the user-helper operation timed out"))
+        .ok_or_else(|| phase.interrupted())
 }
 
 fn decode_protocol_frame(frame: &[u8]) -> Result<HelperMessage, InstallerError> {
@@ -1536,47 +1505,79 @@ fn wait_for_overlapped(
         GetOverlappedResultEx(handle, overlapped, &mut transferred, milliseconds, false)
     } {
         Ok(()) => Ok(transferred),
-        Err(_) => {
+        Err(error) => {
             unsafe {
                 let _ = CancelIoEx(handle, Some(overlapped));
                 let _ = GetOverlappedResult(handle, overlapped, &mut transferred, true);
             }
-            Err(helper_pipe_error(
-                "the user-helper operation timed out or disconnected",
-            ))
+            Err(pipe_io_error(&PipePhase::Handshake, &error))
         }
     }
-}
-
-enum PipeReadCompletion {
-    Bytes(u32),
-    Closed,
 }
 
 fn wait_for_pipe_read(
     handle: HANDLE,
     overlapped: &OVERLAPPED,
     timeout: Duration,
-) -> Result<PipeReadCompletion, InstallerError> {
+    phase: &PipePhase,
+) -> Result<PipeRead<u32>, InstallerError> {
     let milliseconds = timeout.as_millis().min(u32::MAX as u128) as u32;
     let mut transferred = 0_u32;
     match unsafe {
         GetOverlappedResultEx(handle, overlapped, &mut transferred, milliseconds, false)
     } {
-        Ok(()) => Ok(PipeReadCompletion::Bytes(transferred)),
-        Err(error) if is_clean_pipe_disconnect(&error) => Ok(PipeReadCompletion::Closed),
-        Err(_) => {
+        Ok(()) => Ok(PipeRead::Message(transferred)),
+        Err(error) if is_clean_pipe_disconnect(&error) => Ok(PipeRead::Closed),
+        Err(error) => {
             unsafe {
                 let _ = CancelIoEx(handle, Some(overlapped));
                 // The OVERLAPPED and buffer are stack-owned, so cancellation
                 // must complete before either can be dropped.
                 let _ = GetOverlappedResult(handle, overlapped, &mut transferred, true);
             }
-            Err(helper_pipe_error(
-                "the user-helper operation timed out or disconnected",
-            ))
+            Err(pipe_io_error(phase, &error))
         }
     }
+}
+
+fn peer_disconnected(error: &windows::core::Error) -> bool {
+    is_clean_pipe_disconnect(error)
+        || error.code() == hresult_from_win32(ERROR_HANDLE_EOF.0)
+        || error.code() == hresult_from_win32(ERROR_PIPE_NOT_CONNECTED.0)
+}
+
+fn peer_binding_error(pipe: HANDLE, error: &windows::core::Error) -> InstallerError {
+    // A stale nonzero PID can fail OpenProcess with INVALID_PARAMETER, and
+    // impersonation can fail when a client exits after buffering Hello.
+    // Neither status alone proves the peer left. Peek without consuming any
+    // bytes and only reclassify if the pipe independently reports disconnect.
+    if peer_disconnected(error)
+        || ([ERROR_INVALID_PARAMETER, ERROR_CANNOT_IMPERSONATE]
+            .iter()
+            .any(|code| error.code() == hresult_from_win32(code.0))
+            && unsafe { PeekNamedPipe(pipe, None, 0, None, None, None) }
+                .is_err_and(|error| peer_disconnected(&error)))
+    {
+        PipePhase::Handshake.interrupted()
+    } else {
+        helper_identity_error()
+    }
+}
+
+fn pipe_io_error(phase: &PipePhase, error: &windows::core::Error) -> InstallerError {
+    let status = error.code();
+    if peer_disconnected(error)
+        || [
+            ERROR_OPERATION_ABORTED.0,
+            ERROR_SEM_TIMEOUT.0,
+            WAIT_TIMEOUT.0,
+        ]
+        .into_iter()
+        .any(|code| status == hresult_from_win32(code))
+    {
+        return phase.interrupted();
+    }
+    helper_pipe_error("the user-helper pipe operation failed")
 }
 
 fn is_clean_pipe_disconnect(error: &windows::core::Error) -> bool {
@@ -1766,7 +1767,8 @@ struct PipeClientImpersonation {
 
 impl PipeClientImpersonation {
     fn begin(pipe: HANDLE) -> Result<Self, InstallerError> {
-        unsafe { ImpersonateNamedPipeClient(pipe) }.map_err(|_| helper_identity_error())?;
+        unsafe { ImpersonateNamedPipeClient(pipe) }
+            .map_err(|error| peer_binding_error(pipe, &error))?;
         Ok(Self { active: true })
     }
 
@@ -1914,7 +1916,6 @@ fn helper_launch_error() -> InstallerError {
 
 /// Platform codes callers use to report an unconfirmed observation instead of
 /// an unavailable product. The helper was not started, so nothing ran.
-const HELPER_BUSY_PLATFORM_CODE: &str = "helper_busy";
 const SHELL_DESKTOP_UNAVAILABLE_PLATFORM_CODE: &str = "shell_desktop_unavailable";
 const HELPER_LAUNCH_NOT_INVOKED_PLATFORM_CODE: &str = "helper_launch_not_invoked";
 
@@ -1931,18 +1932,12 @@ fn helper_not_invoked_error(reason: ProcessLaunchError) -> InstallerError {
     }
 }
 
-fn helper_busy_error() -> InstallerError {
-    InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
-        .with_platform_error_code(HELPER_BUSY_PLATFORM_CODE)
-        .with_diagnostic_message(
-            "another current-user helper operation did not finish within the bounded wait",
-        )
-}
-
 fn helper_launch_pending_error() -> InstallerError {
-    InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed).with_diagnostic_message(
-        "the current-user helper launch remains pending without a safe release proof",
-    )
+    InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed)
+        .with_platform_error_code("helper_launch_pending")
+        .with_diagnostic_message(
+            "the current-user helper launch remains pending without a safe release proof",
+        )
 }
 
 fn helper_pipe_error(message: &'static str) -> InstallerError {
@@ -1968,15 +1963,10 @@ fn helper_context_error() -> InstallerError {
         .with_diagnostic_message("the frozen interactive-user context changed before deployment")
 }
 
-fn helper_quarantine_error() -> InstallerError {
-    InstallerError::new(InstallerErrorCode::WindowsDeploymentFailed).with_diagnostic_message(
-        "a prior current-user helper lifetime remains retained without terminal proof",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::ERROR_MORE_DATA;
 
     const BRIDGE_IDENTITY: PinnedPackageIdentity = PinnedPackageIdentity::new(7, 11, 13);
 
@@ -1999,6 +1989,200 @@ mod tests {
 
     fn started(identity: PinnedPackageIdentity) -> HelperMessage {
         HelperMessage::Started { package: identity }
+    }
+
+    fn connected_test_pipe() -> (OneShotPipeServer, File) {
+        let name = format!(r"\\.\pipe\fyagent-test-{}", uuid::Uuid::new_v4());
+        let wide_name = wide_null(&name);
+        // Default ACLs allow the test process to connect without elevation.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide_name.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                BRIDGE_CONTROL_BYTES as u32,
+                MAX_FRAME_BYTES as u32,
+                PIPE_DEFAULT_TIMEOUT_MS,
+                None,
+            )
+        };
+        assert!(!handle.is_invalid());
+        let server = OneShotPipeServer {
+            handle: unsafe { OwnedHandle::from_raw_handle(handle.0) },
+        };
+        let client = File::options().read(true).write(true).open(name).unwrap();
+        server.connect(Duration::from_secs(2)).unwrap();
+        (server, client)
+    }
+
+    #[test]
+    fn real_pipe_close_before_hello_rejects_the_handshake() {
+        let (server, client) = connected_test_pipe();
+        drop(client);
+        let error = server
+            .read_frame(Duration::from_secs(2))
+            .unwrap()
+            .required(PipePhase::Handshake)
+            .unwrap_err();
+        assert_eq!(
+            platform_code(&error).as_deref(),
+            Some("helper_handshake_interrupted")
+        );
+    }
+
+    #[test]
+    fn real_pipe_close_after_hello_rejects_control() {
+        use std::io::Write;
+        let (server, mut client) = connected_test_pipe();
+        let timeout = Duration::from_secs(2);
+        let hello = HelperMessage::Hello {
+            action: UserHelperAction::CodexMsixInstall,
+        };
+        client
+            .write_all(&fyagent_user_helper::encode_frame(&hello).unwrap())
+            .unwrap();
+        let frame = server
+            .read_frame(timeout)
+            .unwrap()
+            .required(PipePhase::Handshake)
+            .unwrap();
+        assert_eq!(decode_protocol_frame(&frame).unwrap(), hello);
+        drop(client);
+        let error = server
+            .write_control_bytes(&encode_plan_control(None), timeout)
+            .unwrap_err();
+        assert_eq!(
+            platform_code(&error).as_deref(),
+            Some("helper_handshake_interrupted")
+        );
+    }
+
+    #[test]
+    fn real_pipe_close_with_or_without_terminal_reports_distinct_outcomes() {
+        use std::io::Write;
+        for send_terminal in [false, true] {
+            let (server, mut client) = connected_test_pipe();
+            let mut sequence = HelperProtocolSequence::default();
+            sequence
+                .accept(HelperMessage::Hello {
+                    action: UserHelperAction::CodexMsixInstall,
+                })
+                .unwrap();
+            sequence.mark_control_sent().unwrap();
+            sequence.accept(started(BRIDGE_IDENTITY)).unwrap();
+            sequence.mark_admitted().unwrap();
+            if send_terminal {
+                client
+                    .write_all(&fyagent_user_helper::encode_frame(&HelperMessage::Success).unwrap())
+                    .unwrap();
+            }
+            drop(client);
+            let result = consume_protocol(
+                &server,
+                &mut sequence,
+                Arc::new(|_: JobProgress| {}),
+                Instant::now() + Duration::from_secs(2),
+                Duration::from_secs(2),
+            );
+            if send_terminal {
+                assert!(matches!(result, Ok(HelperProtocolTerminal::Success)));
+            } else {
+                assert_eq!(
+                    platform_code(&result.unwrap_err()).as_deref(),
+                    Some("helper_pipe_interrupted")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_message_after_terminal_is_a_protocol_failure() {
+        let (server, client) = connected_test_pipe();
+        let mut sequence = HelperProtocolSequence::default();
+        sequence
+            .accept(HelperMessage::Hello {
+                action: UserHelperAction::CodexMsixInstall,
+            })
+            .unwrap();
+        sequence.mark_control_sent().unwrap();
+        sequence.accept(started(BRIDGE_IDENTITY)).unwrap();
+        sequence.mark_admitted().unwrap();
+        sequence.accept(HelperMessage::Success).unwrap();
+        let mut written = 0;
+        unsafe {
+            WriteFile(
+                HANDLE(client.as_raw_handle()),
+                Some(&[]),
+                Some(&mut written),
+                None,
+            )
+        }
+        .unwrap();
+        drop(client);
+        let timeout = Duration::from_secs(2);
+        let err = wait_for_clean_terminal_close(
+            &server,
+            &mut sequence,
+            Instant::now() + timeout,
+            timeout,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_dto().details.redacted_message.as_deref(),
+            Some("the user-helper message was invalid")
+        );
+        assert_eq!(platform_code(&err), None);
+    }
+
+    #[test]
+    fn peer_binding_errors_require_disconnect_evidence() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        let (server, client) = connected_test_pipe();
+        let invalid_pid =
+            windows::core::Error::from_hresult(hresult_from_win32(ERROR_INVALID_PARAMETER.0));
+        let denied = windows::core::Error::from_hresult(hresult_from_win32(ERROR_ACCESS_DENIED.0));
+        assert_eq!(
+            platform_code(&peer_binding_error(server.raw(), &invalid_pid)).as_deref(),
+            Some("install_component_unconfirmed")
+        );
+        drop(client);
+        assert_eq!(
+            platform_code(&peer_binding_error(server.raw(), &invalid_pid)).as_deref(),
+            Some("helper_handshake_interrupted")
+        );
+        assert_eq!(
+            platform_code(&peer_binding_error(server.raw(), &denied)).as_deref(),
+            Some("install_component_unconfirmed")
+        );
+    }
+
+    #[test]
+    fn disconnect_statuses_exclude_incomplete_frames_and_pending_reads() {
+        for status in [ERROR_BROKEN_PIPE, ERROR_NO_DATA] {
+            assert!(is_clean_pipe_disconnect(
+                &windows::core::Error::from_hresult(hresult_from_win32(status.0))
+            ));
+        }
+        for status in [ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_IO_PENDING] {
+            assert!(!is_clean_pipe_disconnect(
+                &windows::core::Error::from_hresult(hresult_from_win32(status.0))
+            ));
+        }
+        let eof = windows::core::Error::from_hresult(hresult_from_win32(ERROR_HANDLE_EOF.0));
+        assert_eq!(
+            platform_code(&pipe_io_error(&PipePhase::Handshake, &eof)).as_deref(),
+            Some("helper_handshake_interrupted")
+        );
+        assert_eq!(
+            platform_code(&pipe_io_error(&PipePhase::Operation, &eof)).as_deref(),
+            Some("helper_pipe_interrupted")
+        );
+        let oversized = windows::core::Error::from_hresult(hresult_from_win32(ERROR_MORE_DATA.0));
+        assert_eq!(
+            platform_code(&pipe_io_error(&PipePhase::Operation, &oversized)),
+            None
+        );
     }
 
     #[test]
@@ -2112,65 +2296,6 @@ mod tests {
     }
 
     #[test]
-    fn helper_gate_waits_for_an_active_lifetime_to_finish() {
-        let gate = Mutex::new(HelperGateState::<()>::Idle);
-        let released = Condvar::new();
-        enter_helper_gate(&gate, &released, Duration::ZERO).unwrap();
-        std::thread::scope(|scope| {
-            let waiter =
-                scope.spawn(|| enter_helper_gate(&gate, &released, Duration::from_secs(10)));
-            std::thread::sleep(Duration::from_millis(100));
-            leave_helper_gate(&gate, &released);
-            waiter
-                .join()
-                .unwrap()
-                .expect("the queued request must enter after finish");
-        });
-        assert!(matches!(*gate.lock().unwrap(), HelperGateState::Active));
-        leave_helper_gate(&gate, &released);
-        assert!(matches!(*gate.lock().unwrap(), HelperGateState::Idle));
-    }
-
-    #[test]
-    fn helper_gate_wait_is_bounded_and_reports_busy() {
-        let gate = Mutex::new(HelperGateState::<()>::Idle);
-        let released = Condvar::new();
-        enter_helper_gate(&gate, &released, Duration::ZERO).unwrap();
-        let started = Instant::now();
-        let error = enter_helper_gate(&gate, &released, Duration::from_millis(50)).unwrap_err();
-        assert!(started.elapsed() >= Duration::from_millis(50));
-        assert_eq!(
-            platform_code(&error).as_deref(),
-            Some(HELPER_BUSY_PLATFORM_CODE)
-        );
-        assert!(matches!(*gate.lock().unwrap(), HelperGateState::Active));
-    }
-
-    #[test]
-    fn quarantined_helper_gate_still_fails_immediately() {
-        let gate = Mutex::new(HelperGateState::Quarantined {
-            _lifetime: Box::new(()),
-        });
-        let released = Condvar::new();
-        let started = Instant::now();
-        let error = enter_helper_gate(&gate, &released, Duration::from_secs(10)).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert_ne!(
-            platform_code(&error).as_deref(),
-            Some(HELPER_BUSY_PLATFORM_CODE)
-        );
-        assert_eq!(
-            error.to_dto().code,
-            InstallerErrorCode::WindowsDeploymentFailed
-        );
-        leave_helper_gate(&gate, &released);
-        assert!(matches!(
-            *gate.lock().unwrap(),
-            HelperGateState::Quarantined { .. }
-        ));
-    }
-
-    #[test]
     fn helper_launch_failures_carry_distinct_platform_codes() {
         assert_eq!(
             platform_code(&helper_not_invoked_error(
@@ -2186,7 +2311,10 @@ mod tests {
             .as_deref(),
             Some(HELPER_LAUNCH_NOT_INVOKED_PLATFORM_CODE)
         );
-        assert_eq!(platform_code(&helper_launch_pending_error()), None);
+        assert_eq!(
+            platform_code(&helper_launch_pending_error()).as_deref(),
+            Some("helper_launch_pending")
+        );
         let source = production_source();
         assert!(source.contains("log_helper_failure(&error);"));
         assert!(source.contains(".inspect_err(log_helper_failure)"));
@@ -2207,5 +2335,53 @@ mod tests {
         assert!(source.contains("OpenThreadToken"));
         assert!(!source.contains("OpenProcessToken"));
         assert!(source.contains("QueryFullProcessImageNameW"));
+    }
+
+    #[test]
+    fn read_only_failure_wait_confirms_exited_and_quarantines_stalled_child() {
+        use std::process::{Command, Stdio};
+
+        let mut exited = Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn exited child");
+        let _ = exited.wait();
+        let exited_handle = HANDLE(exited.as_raw_handle());
+        assert!(wait_for_process_exit(exited_handle, Duration::from_secs(1)));
+
+        let mut stalled = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stalled child");
+        let stalled_handle = HANDLE(stalled.as_raw_handle());
+        let exited_in_window = wait_for_process_exit(stalled_handle, Duration::from_millis(50));
+        let _ = stalled.kill();
+        let _ = stalled.wait();
+        assert!(
+            !exited_in_window,
+            "stalled child must fail closed into quarantine without forced kill"
+        );
+    }
+
+    #[test]
+    fn read_only_failure_path_logs_reaps_and_only_quarantines_unconfirmed_exit() {
+        let source = production_source();
+        let read_only_fn = source
+            .split_once("fn finish_or_retain_read_only_failure(")
+            .expect("read-only failure recovery helper must exist")
+            .1
+            .split_once("\nfn wait_for_process_exit(")
+            .expect("read-only failure recovery helper must precede wait helper")
+            .0;
+        assert!(read_only_fn.contains("log_helper_failure(&error);"));
+        assert!(read_only_fn.contains("lifetime.controls().cancel()"));
+        assert!(read_only_fn.contains("read_only_failure_disposition("));
+        assert!(read_only_fn.contains("lifetime.mark_settled();"));
+        assert!(read_only_fn.contains("gate.finish();"));
+        assert!(read_only_fn.contains("gate.retain(lifetime);"));
     }
 }

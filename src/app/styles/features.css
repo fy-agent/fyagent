@@ -94,6 +94,40 @@
 .fy-feature-toolbar > .fy-feature-tabs-root > .fy-feature-tabs {
   margin-bottom: 0;
 }
+.fy-feature-toolbar.fy-installed-toolbar {
+  align-items: center;
+}
+.fy-feature-toolbar > .fy-view-mode-switch {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+.fy-view-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-soft);
+}
+.fy-view-mode-button {
+  min-height: 30px;
+  padding: 4px 12px;
+  border-color: transparent;
+  border-radius: var(--fy-radius-control);
+  background: transparent;
+  color: var(--fy-text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.fy-view-mode-button-active,
+.fy-view-mode-button-active:hover:not(:disabled) {
+  border-color: var(--fy-selected-border);
+  background: var(--fy-selected-bg);
+  color: var(--fy-accent-text);
+  font-weight: var(--fy-weight-semibold);
+  box-shadow: var(--fy-selected-shadow);
+}
 .fy-feature-tabs-root {
   width: max-content;
   max-width: 100%;
@@ -347,53 +381,9 @@
   height: 20px;
   object-fit: contain;
 }
-.fy-feature-target-picker-wrap {
-  display: grid;
-  gap: 8px;
-}
-.fy-feature-target-picker-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.fy-feature-target-picker-count {
-  color: var(--fy-text-secondary);
-  font-size: 12px;
-}
 .fy-feature-target-picker {
   display: grid;
   gap: 4px;
-}
-.fy-feature-target-picker-multi {
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 6px;
-}
-.fy-feature-target-check {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 16px;
-  width: 16px;
-  height: 16px;
-  border: 1px solid var(--fy-border);
-  border-radius: var(--fy-radius-compact);
-  font-size: 11px;
-  font-weight: 700;
-  color: transparent;
-  background: var(--fy-surface-inset);
-}
-.fy-feature-target-check[data-checked="true"] {
-  border-color: var(--fy-accent);
-  background: var(--fy-accent);
-  color: var(--fy-accent-contrast);
-}
-.fy-feature-notice-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
 }
 .fy-feature-target-option {
   display: flex;

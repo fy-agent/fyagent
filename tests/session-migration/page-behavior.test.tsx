@@ -19,6 +19,7 @@ import {
   type MigratableSession,
   type RestoreAttempt,
   type RestoreRequest,
+  type RestoreStage,
   type SessionMeta,
 } from "@/shared/features/session-migration";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
@@ -294,9 +295,7 @@ describe("session migration page batch export behavior", () => {
     expect(first.getByRole("button", restore)).toBeDisabled();
     expect(first.getByText(/正在重新核验/u)).toBeVisible();
     finishToolbar(codex(false));
-    expect(
-      await first.findByText(/启动 Codex，完成首次初始化/u),
-    ).toBeVisible();
+    expect(await first.findByText(/启动 Codex，完成首次初始化/u)).toBeVisible();
     expect(first.getByRole("button", restore)).toBeDisabled();
 
     await user.keyboard("{Escape}");
@@ -306,7 +305,9 @@ describe("session migration page batch export behavior", () => {
     expect(reopened.getByRole("button", restore)).toBeDisabled();
     expect(nextCodexProbe).toHaveBeenCalledTimes(3);
     finishShortcut(codex(true));
-    await waitFor(() => expect(reopened.getByRole("button", restore)).toBeEnabled());
+    await waitFor(() =>
+      expect(reopened.getByRole("button", restore)).toBeEnabled(),
+    );
     expect(ports.sessions.restoreSessionPackage).not.toHaveBeenCalled();
   });
 
@@ -327,20 +328,24 @@ describe("session migration page batch export behavior", () => {
 
     const dialog = await executePageImport(user);
     expect(
-      await within(dialog).findByText(/目标存储身份尚未确认/u),
+      await within(dialog).findByText(/无法识别目标存储身份/u),
     ).toBeVisible();
-    expect(within(dialog).queryByText(/完成首次初始化/u)).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/完成首次初始化/u),
+    ).not.toBeInTheDocument();
     const [request] = restore.mock.calls[0];
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await user.click(screen.getByRole("button", { name: /导入会话包/u }));
     const reopened = within(await screen.findByRole("dialog"));
-    const confirm = reopened.getByRole("button", { name: "确认恢复至目标软件" });
+    const confirm = reopened.getByRole("button", {
+      name: "确认恢复至目标软件",
+    });
     expect(confirm).toBeDisabled();
     expect(reopened.getByLabelText("绑定目标机器工作区目录：")).toBeDisabled();
     expect(restore).toHaveBeenCalledTimes(1);
 
-    const review = reopened.getByRole("button", { name: "核对恢复回执" });
+    const review = reopened.getByRole("button", { name: "重新核对导入结果" });
     await user.click(review);
     await waitFor(() => expect(review).toBeEnabled());
     expect(
@@ -401,11 +406,417 @@ describe("session migration page batch export behavior", () => {
 
     const dialog = await executePageImport(user);
     expect(
-      await within(dialog).findByText(/未收到.*回执|没有.*恢复记录/u),
+      await within(dialog).findByText("暂无导入记录", { exact: true }),
     ).toBeVisible();
     expect(
       screen.queryByText("会话恢复写入完成", { exact: true }),
     ).not.toBeInTheDocument();
+  });
+
+  it.each(["nativeReadbackVerified", "nativeWritten"] as const)(
+    "does not emit a global success toast when only a subset of selected snapshots returns (%s)",
+    async (initialStage) => {
+      const user = userEvent.setup();
+      const ports = pagePorts({
+        preview: async () => migrationPreview("codex", "session-a", 1),
+      });
+      const basePkg = sessionPackageSchema.parse(sessionPackageSample());
+      const secondSnapshotId = `fys1:${"2".repeat(64)}`;
+      const twoSessionPackage = sessionPackageSchema.parse({
+        ...basePkg,
+        sessions: [
+          basePkg.sessions[0],
+          {
+            ...basePkg.sessions[0],
+            snapshotId: secondSnapshotId,
+            origin: {
+              ...basePkg.sessions[0].origin,
+              originId: "22222222-2222-4222-8222-222222222222",
+              sessionId: "session-b",
+            },
+          },
+        ],
+      });
+      const returnedAttempt = restoreAttemptSchema.parse(
+        restoreAttemptSample({
+          snapshotId: basePkg.sessions[0].snapshotId,
+          stage: initialStage,
+        }),
+      );
+      configureSupportedImport(ports, [returnedAttempt]);
+      ports.sessions.readSessionPackage = vi.fn(async () => ({
+        package: twoSessionPackage,
+        attempts: [],
+      }));
+      ports.sessions.verifyNativeReadback = vi.fn(async () =>
+        restoreAttemptSchema.parse({
+          ...returnedAttempt,
+          stage: "nativeReadbackVerified",
+        }),
+      );
+
+      renderPage(ports);
+      await screen.findByText("来源 A", { exact: true });
+
+      const dialog = await executePageImport(user);
+      expect(
+        await within(dialog).findByText("尚未收到完整导入结果", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      expect(screen.queryByText(/已确认保存/u)).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("已恢复到 Codex", {
+          exact: true,
+          selector: ":not(.fy-attempt-stage-pill)",
+        }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it("aligns page failure toast retry guidance with retryable batch state and isolates previous package requests across packages", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    const basePkg = sessionPackageSchema.parse(sessionPackageSample());
+    const pkgA = sessionPackageSchema.parse({
+      ...basePkg,
+      sessions: [
+        basePkg.sessions[0],
+        {
+          ...basePkg.sessions[0],
+          snapshotId: `fys1:${"2".repeat(64)}`,
+          origin: {
+            ...basePkg.sessions[0].origin,
+            originId: "22222222-2222-4222-8222-222222222222",
+            sessionId: "session-b",
+          },
+        },
+      ],
+    });
+    const pkgBSnapshot1 = `fys1:${"3".repeat(64)}`;
+    const pkgBSnapshot2 = `fys1:${"4".repeat(64)}`;
+    const pkgBAttempt = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1",
+        requestId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2",
+        snapshotId: pkgBSnapshot1,
+        stage: "nativeWritten",
+      }),
+    );
+    const pkgB = sessionPackageSchema.parse({
+      ...basePkg,
+      sessions: [
+        {
+          ...basePkg.sessions[0],
+          snapshotId: pkgBSnapshot1,
+          origin: {
+            ...basePkg.sessions[0].origin,
+            originId: "33333333-3333-4333-8333-333333333333",
+            sessionId: "session-c",
+          },
+        },
+        {
+          ...basePkg.sessions[0],
+          snapshotId: pkgBSnapshot2,
+          origin: {
+            ...basePkg.sessions[0].origin,
+            originId: "44444444-4444-4444-8444-444444444444",
+            sessionId: "session-d",
+          },
+        },
+      ],
+    });
+
+    configureSupportedImport(ports, []);
+    let currentPkg: "A" | "B" = "A";
+    ports.sessions.readSessionPackage = vi.fn(async () =>
+      currentPkg === "A"
+        ? { package: pkgA, attempts: [] }
+        : { package: pkgB, attempts: [pkgBAttempt] },
+    );
+    let restoreCall = 0;
+    ports.sessions.restoreSessionPackage = vi.fn(
+      async (request: {
+        snapshotIds: string[];
+        requestId: string;
+        targetWorkspace: string;
+      }) => {
+        restoreCall += 1;
+        return request.snapshotIds.map((snapshotId: string, idx: number) =>
+          restoreAttemptSchema.parse(
+            restoreAttemptSample({
+              attemptId: `11111111-1111-4111-8111-0000000000${restoreCall}${idx}`,
+              requestId: request.requestId,
+              snapshotId,
+              targetWorkspace: request.targetWorkspace,
+              stage: restoreCall === 1 ? "failed" : "nativeReadbackVerified",
+            }),
+          ),
+        );
+      },
+    );
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => [pkgBAttempt]);
+    ports.sessions.listRestoreAttempts = vi.fn(async () => [pkgBAttempt]);
+    ports.sessions.verifyNativeReadback = vi.fn(async () =>
+      restoreAttemptSchema.parse({
+        ...pkgBAttempt,
+        stage: "nativeReadbackVerified",
+      }),
+    );
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // 1) Package A first fails cleanly on all selected items -> both dialog & page toast show retryable copy
+    const dialogA = await executePageImport(user);
+    const matches = await screen.findAllByText(
+      "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+      { exact: true },
+    );
+    expect(matches.length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/不要重新提交整个批次/u)).not.toBeInTheDocument();
+
+    // Retry Package A to clean completion, then close dialog
+    await user.click(
+      within(dialogA).getByRole("button", { name: "重试同一恢复" }),
+    );
+    await screen.findByText(/已确认保存 2 个会话/u);
+    await user.click(within(dialogA).getByRole("button", { name: "完成" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 2) Switch to Package B (which already has 1 pending nativeWritten attempt) and reconcile/verify it
+    currentPkg = "B";
+    await user.click(screen.getByRole("button", { name: /导入会话包/u }));
+    const dialogB = await screen.findByRole("dialog");
+    await user.click(within(dialogB).getByRole("button", { name: "选择文件" }));
+    await user.click(
+      within(dialogB).getByRole("button", { name: "解析会话包" }),
+    );
+    await within(dialogB).findByText("已写入，待读回验证", { exact: true });
+    await user.click(
+      within(dialogB).getByRole("button", { name: "重新核对导入结果" }),
+    );
+    expect(await screen.findByText(/已确认保存 1 个会话/u)).toBeVisible();
+  });
+
+  it("clears stale retryable page toasts immediately on retry start/loss and resets frozenRequest when switching packages inside the same open dialog with direct-verified reconciliation", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    const basePkg = sessionPackageSchema.parse(sessionPackageSample());
+    const pkgA = sessionPackageSchema.parse({
+      ...basePkg,
+      sessions: [
+        basePkg.sessions[0],
+        {
+          ...basePkg.sessions[0],
+          snapshotId: `fys1:${"5".repeat(64)}`,
+          origin: {
+            ...basePkg.sessions[0].origin,
+            originId: "55555555-5555-4555-8555-555555555555",
+            sessionId: "session-e",
+          },
+        },
+      ],
+    });
+    const pkgBSnapshot = `fys1:${"6".repeat(64)}`;
+    const pkgBAttemptPending = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "cccccccc-cccc-4ccc-8ccc-ccccccccccc1",
+        requestId: "cccccccc-cccc-4ccc-8ccc-ccccccccccc2",
+        snapshotId: pkgBSnapshot,
+        stage: "needsReconciliation",
+      }),
+    );
+    const pkgBAttemptVerified = restoreAttemptSchema.parse({
+      ...pkgBAttemptPending,
+      stage: "nativeReadbackVerified",
+    });
+    const pkgB = sessionPackageSchema.parse({
+      ...basePkg,
+      sessions: [
+        {
+          ...basePkg.sessions[0],
+          snapshotId: pkgBSnapshot,
+          origin: {
+            ...basePkg.sessions[0].origin,
+            originId: "66666666-6666-4666-8666-666666666666",
+            sessionId: "session-f",
+          },
+        },
+      ],
+    });
+
+    configureSupportedImport(ports, []);
+    let currentPkg: "A" | "B" = "A";
+    ports.sessions.pickPackageFile = vi.fn(async () =>
+      currentPkg === "A" ? "/tmp/pkg-a.json" : "/tmp/pkg-b.json",
+    );
+    ports.sessions.readSessionPackage = vi.fn(async () =>
+      currentPkg === "A"
+        ? { package: pkgA, attempts: [] }
+        : { package: pkgB, attempts: [pkgBAttemptPending] },
+    );
+
+    let callCount = 0;
+    let rejectRetry!: (err: Error) => void;
+    ports.sessions.restoreSessionPackage = vi.fn(
+      async (request: {
+        snapshotIds: string[];
+        requestId: string;
+        targetWorkspace: string;
+      }) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return request.snapshotIds.map((snapshotId: string, idx: number) =>
+            restoreAttemptSchema.parse(
+              restoreAttemptSample({
+                attemptId: `77777777-7777-4777-8777-00000000000${idx}`,
+                requestId: request.requestId,
+                snapshotId,
+                targetWorkspace: request.targetWorkspace,
+                stage: "failed",
+              }),
+            ),
+          );
+        }
+        if (callCount === 2) {
+          return new Promise<RestoreAttempt[]>((_resolve, reject) => {
+            rejectRetry = reject;
+          });
+        }
+        return request.snapshotIds.map((snapshotId: string, idx: number) =>
+          restoreAttemptSchema.parse(
+            restoreAttemptSample({
+              attemptId: `88888888-8888-4888-8888-00000000000${idx}`,
+              requestId: request.requestId,
+              snapshotId,
+              targetWorkspace: request.targetWorkspace,
+              stage: "nativeReadbackVerified",
+            }),
+          ),
+        );
+      },
+    );
+
+    let reconcileMode: "recoverA" | "verifyB" = "recoverA";
+    let lastPkgARequestId = "";
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => {
+      if (reconcileMode === "recoverA") {
+        return pkgA.sessions.map((s, idx) =>
+          restoreAttemptSchema.parse(
+            restoreAttemptSample({
+              attemptId: `99999999-9999-4999-8999-00000000000${idx}`,
+              requestId: lastPkgARequestId,
+              snapshotId: s.snapshotId,
+              targetWorkspace: "/tmp/fyagent-session-migration",
+              stage: "nativeReadbackVerified",
+            }),
+          ),
+        );
+      }
+      return [pkgBAttemptVerified];
+    });
+    ports.sessions.listRestoreAttempts = vi.fn(async () =>
+      reconcileMode === "recoverA"
+        ? pkgA.sessions.map((s, idx) =>
+            restoreAttemptSchema.parse(
+              restoreAttemptSample({
+                attemptId: `99999999-9999-4999-8999-00000000000${idx}`,
+                requestId: lastPkgARequestId,
+                snapshotId: s.snapshotId,
+                targetWorkspace: "/tmp/fyagent-session-migration",
+                stage: "nativeReadbackVerified",
+              }),
+            ),
+          )
+        : [pkgBAttemptVerified],
+    );
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // 1) Package A fails cleanly -> retryable page toast + dialog banner visible
+    const dialog = await executePageImport(user);
+    lastPkgARequestId = vi.mocked(ports.sessions.restoreSessionPackage).mock
+      .calls[0][0].requestId;
+    expect(
+      (
+        await screen.findAllByText(
+          "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+          { exact: true },
+        )
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+
+    // 2) Click retry -> while in-flight ("正在写入…"), stale retryable toast/banner must disappear immediately
+    await user.click(
+      within(dialog).getByRole("button", { name: "重试同一恢复" }),
+    );
+    await within(dialog).findByRole("button", { name: "正在写入…" });
+    expect(
+      screen.queryByText(
+        "所选会话均未写入目标位置，可直接点击「重试同一恢复」重新执行。",
+        { exact: true },
+      ),
+    ).not.toBeInTheDocument();
+
+    // Retry loses response -> previous "未写入" card is cleared, confirm stays disabled, and unresolved toast appears
+    rejectRetry(new Error("timeout"));
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("目标恢复调用 · 未收到完整结果").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+    expect(
+      within(dialog).queryByText("本次未向目标位置写入会话记录。", {
+        exact: true,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "重试同一恢复" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "确认恢复至目标软件" }),
+    ).toBeDisabled();
+
+    // Reconcile Package A to verified completion (reconcile returns nativeReadbackVerified directly!)
+    await user.click(
+      within(dialog).getAllByRole("button", { name: "重新核对导入结果" })[0],
+    );
+    expect(await screen.findByText(/已确认保存 2 个会话/u)).toBeVisible();
+
+    // 3) Stay inside the SAME dialog: click "重新配置" -> "上一步" -> select & parse Package B
+    await user.click(within(dialog).getByRole("button", { name: "重新配置" }));
+    await user.click(within(dialog).getByRole("button", { name: "上一步" }));
+    currentPkg = "B";
+    reconcileMode = "verifyB";
+    await user.click(within(dialog).getByRole("button", { name: "选择文件" }));
+    await user.click(
+      within(dialog).getByRole("button", { name: "解析会话包" }),
+    );
+    await within(dialog).findByText("写入结果待核对", {
+      exact: true,
+      selector: "strong",
+    });
+    expect(
+      within(dialog).queryByText("尚未收到完整导入结果", { exact: true }),
+    ).not.toBeInTheDocument();
+
+    // 4) Reconcile Package B where reconcile returns nativeReadbackVerified directly (no ranAutoVerify)
+    await user.click(
+      within(dialog).getByRole("button", { name: "重新核对导入结果" }),
+    );
+    expect(
+      await within(dialog).findByText("已恢复到 Codex", {
+        exact: true,
+        selector: "strong",
+      }),
+    ).toBeVisible();
+    expect(await screen.findByText(/已确认保存 1 个会话/u)).toBeVisible();
   });
 
   it("shows a probe failure as unknown instead of claiming not installed", async () => {
@@ -431,7 +842,7 @@ describe("session migration page batch export behavior", () => {
     expect(screen.queryByText(/探测服务暂时不可用/u)).toBeNull();
     expect(screen.queryByText(/本地未安装/u)).toBeNull();
     expect(
-      screen.getByRole("button", { name: "查看启动说明" }),
+      screen.getByRole("button", { name: "查看目标启动说明" }),
     ).toBeDisabled();
   });
 
@@ -472,7 +883,925 @@ describe("session migration page batch export behavior", () => {
       }),
     ).toBeVisible();
     expect(
-      screen.queryByText("已写入，待校验", { exact: true }),
+      screen.queryByText("已写入目标存储 · 待读回验证", { exact: true }),
     ).not.toBeInTheDocument();
+  });
+
+  it("keeps ordinary local session view clean with collapsed advanced diagnostics and no manual attestation form", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => {
+        throw { code: "extractionRuleVersionMismatch" };
+      },
+    });
+    ports.sessions.getSessionMessages = vi.fn(async () => [
+      { role: "user", content: "普通本地会话提问" },
+      { role: "assistant", content: "普通本地会话回复" },
+    ]);
+    renderPage(ports);
+
+    await screen.findByText("来源 A", { exact: true });
+    await user.click(screen.getByText("来源 A", { exact: true }));
+
+    expect(await screen.findByText("普通本地会话提问")).toBeVisible();
+    expect(screen.getByText("普通本地会话回复")).toBeVisible();
+
+    // No noisy red writeSummary alert or default-expanded 8-row audit table above dialogue
+    expect(screen.queryByText(/未调用目标恢复，未写入目标会话/u)).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "标记：我已手动续聊" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "返回列表", hidden: true }),
+    ).not.toBeInTheDocument();
+
+    const diagnosticsSummary = screen.getByText("高级诊断");
+    const details = diagnosticsSummary.closest("details");
+    expect(details).not.toBeNull();
+    expect(details).not.toHaveAttribute("open");
+  });
+
+  it("automatically verifies readback during page import and displays restored target guidance", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    const written = restoreAttemptSchema.parse(
+      restoreAttemptSample({ stage: "nativeWritten" }),
+    );
+    const verified = restoreAttemptSchema.parse(
+      restoreAttemptSample({ stage: "nativeReadbackVerified" }),
+    );
+    configureSupportedImport(ports, [written]);
+    ports.sessions.verifyNativeReadback = vi.fn(async () => verified);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    await waitFor(() =>
+      expect(ports.sessions.verifyNativeReadback).toHaveBeenCalledWith(
+        written.attemptId,
+      ),
+    );
+    expect(
+      await within(dialog).findByText("已恢复到 Codex", {
+        exact: true,
+        selector: "strong",
+      }),
+    ).toBeVisible();
+    expect(
+      within(dialog).queryByRole("button", { name: "系统读回核验" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("treats resolved nativeWritten+lastError as readback failure and keeps per-attempt retry across session switches", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const previewB = migrationPreview("codex", "session-b", 2);
+    const ports = pagePorts({
+      preview: async (_providerId, sourcePath) =>
+        sourcePath === sourceA ? previewA : previewB,
+    });
+
+    const attemptA = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-a",
+        origin: previewA.origin,
+        snapshotId: previewA.snapshotId,
+        targetProviderId: "codex",
+        targetNativeId: "session-a",
+        stage: "nativeWritten",
+      }),
+    );
+    const attemptAFailedReadback = restoreAttemptSchema.parse({
+      ...attemptA,
+      lastError: { code: "nativeProtocolFailed", detail: { reason: "SECRET" } },
+    });
+    const attemptAVerified = restoreAttemptSchema.parse({
+      ...attemptA,
+      stage: "nativeReadbackVerified",
+      lastError: undefined,
+    });
+    const attemptB = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-b",
+        origin: previewB.origin,
+        snapshotId: previewB.snapshotId,
+        targetProviderId: "codex",
+        targetNativeId: "session-b",
+        stage: "nativeWritten",
+      }),
+    );
+    const attemptBVerified = restoreAttemptSchema.parse({
+      ...attemptB,
+      stage: "nativeReadbackVerified",
+    });
+
+    let currentAttempts = [attemptA, attemptB];
+    ports.sessions.listRestoreAttempts = vi.fn(async () => currentAttempts);
+    let aCalls = 0;
+    ports.sessions.verifyNativeReadback = vi.fn(async (attemptId: string) => {
+      if (attemptId === "attempt-a") {
+        aCalls += 1;
+        if (aCalls === 1) {
+          currentAttempts = [attemptAFailedReadback, currentAttempts[1]];
+          return attemptAFailedReadback;
+        }
+        currentAttempts = [attemptAVerified, currentAttempts[1]];
+        return attemptAVerified;
+      }
+      currentAttempts = [currentAttempts[0], attemptBVerified];
+      return attemptBVerified;
+    });
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // Select A: auto-verify resolves with nativeWritten + lastError (no throw)
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    await screen.findByText("目标读回校验失败");
+    expect(screen.getByRole("button", { name: "重新校验" })).toBeVisible();
+    expect(screen.queryByText(/SECRET/u)).toBeNull();
+
+    // Switch to B: B auto-verifies and succeeds, must NOT clear A's retry button
+    await user.click(screen.getByText("来源 B", { exact: true }));
+    await screen.findByText("已恢复到 Codex", {
+      exact: true,
+      selector: ".fy-status-banner-title",
+    });
+
+    // Switch back to A: A still retains its failure feedback and retry button
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    expect(await screen.findByText("目标读回校验失败")).toBeVisible();
+    const retryBtn = screen.getByRole("button", { name: "重新校验" });
+    expect(retryBtn).toBeVisible();
+
+    await user.click(retryBtn);
+    await screen.findByText("已恢复到 Codex", {
+      exact: true,
+      selector: ".fy-status-banner-title",
+    });
+    expect(aCalls).toBe(2);
+  });
+
+  it("binds startup guide to the newly restored attempt instead of the main list selection on launch failure", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+
+    const rawPkg = structuredClone(sessionPackageSample());
+    const opencodeSession = (
+      rawPkg.sessions as Array<Record<string, unknown>>
+    )[0];
+    opencodeSession.origin = {
+      ...(opencodeSession.origin as Record<string, unknown>),
+      providerId: "opencode",
+      originId: "origin-opencode-restored",
+      sessionId: "src-opencode-1",
+    };
+
+    const restoredOpencode = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-opencode-restored",
+        origin: opencodeSession.origin,
+        targetProviderId: "opencode",
+        targetNativeId: "opencode-native-777",
+        stage: "nativeReadbackVerified",
+      }),
+    );
+
+    ports.sessions.probeLocalProvider = vi.fn(async (providerId) => ({
+      providerId,
+      installed: true,
+      detectedVersion: "1.0.0",
+      extractionSupported: true,
+      writeSupported: true,
+    }));
+    ports.sessions.pickPackageFile = vi.fn(
+      async () => "/tmp/opencode-pkg.json",
+    );
+    ports.sessions.readSessionPackage = vi.fn(async () => ({
+      package: sessionPackageSchema.parse(rawPkg),
+      attempts: [],
+    }));
+    ports.sessions.restoreSessionPackage = vi.fn(async () => [
+      restoredOpencode,
+    ]);
+    ports.sessions.openRestoredSession = vi.fn(async () => false);
+
+    renderPage(ports);
+    // Deliberately select Codex session A on the main list before importing OpenCode B
+    await screen.findByText("来源 A", { exact: true });
+    await user.click(screen.getByText("来源 A", { exact: true }));
+
+    const importDialog = await executePageImport(user);
+    const openTargetBtn = await within(importDialog).findByRole("button", {
+      name: "打开目标软件",
+    });
+    await user.click(openTargetBtn);
+
+    const guideDialog = await screen.findByRole("dialog", {
+      name: "目标软件启动说明",
+    });
+    expect(within(guideDialog).getByText("OpenCode")).toBeVisible();
+    expect(within(guideDialog).getByText("opencode-native-777")).toBeVisible();
+    expect(within(guideDialog).queryByText("session-a")).toBeNull();
+  });
+
+  it("folds historical failed restore details inside collapsed diagnostics on local session view and clears stale extraction alerts on attempt view", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    previewA.messages[0].text = "正文正常问题";
+    previewA.messages[1].text = "正文正常回复";
+    const ports = pagePorts({
+      preview: async (_providerId, sourcePath) => {
+        if (sourcePath === sourceB) {
+          throw { code: "extractionRuleVersionMismatch" };
+        }
+        return previewA;
+      },
+    });
+    ports.sessions.probeLocalProvider = vi.fn(async (providerId) => ({
+      providerId,
+      installed: true,
+      detectedVersion: "0.154.0",
+      extractionSupported: true,
+      writeSupported: true,
+    }));
+    ports.sessions.getSessionMessages = vi.fn(async () => [
+      { role: "user", content: "正文正常问题" },
+      { role: "assistant", content: "正文正常回复" },
+    ]);
+
+    const failedAttempt = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-failed-history",
+        origin: previewA.origin,
+        snapshotId: previewA.snapshotId,
+        targetProviderId: "codex",
+        targetNativeId: "session-a",
+        stage: "failed",
+        lastError: { code: "database_locked" },
+      }),
+    );
+    const cleanVerifiedAttempt = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "attempt-clean-verified",
+        targetProviderId: "codex",
+        targetNativeId: "restored-clean-1",
+        stage: "nativeReadbackVerified",
+      }),
+    );
+    ports.sessions.listRestoreAttempts = vi.fn(async () => [
+      failedAttempt,
+      cleanVerifiedAttempt,
+    ]);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // 1. Ordinary local session with historical failed attempt:
+    //    must NOT expand the 4-line failure banner above the transcript
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    await screen.findByText("正文正常问题");
+    expect(
+      screen.queryByText("会话恢复未完成", { exact: true }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "会话状态与验证提示" }),
+    ).toBeNull();
+
+    const diagnosticsSummary = screen.getByText("高级诊断").closest("summary");
+    expect(diagnosticsSummary).not.toBeNull();
+    expect(
+      within(diagnosticsSummary as HTMLElement).getByText("存在异常"),
+    ).toBeVisible();
+    const details = diagnosticsSummary?.closest("details");
+    expect(details).not.toHaveAttribute("open");
+    // The 4-line failure details live inside the collapsed <details> element
+    expect(
+      within(details as HTMLElement).getByText(/失败阶段未记录/u),
+    ).toBeInTheDocument();
+
+    // 2. Open source B (extraction error), then switch to clean verified attempt:
+    //    source B's extraction error must NOT leak an anomaly badge onto the verified attempt
+    await user.click(screen.getByText("来源 B", { exact: true }));
+    await waitFor(() => {
+      const summary = screen.getByText("高级诊断").closest("summary");
+      expect(summary).toHaveTextContent("存在异常");
+    });
+
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(screen.getByText("目标存储读回核验通过", { exact: true }));
+    await screen.findByText("已恢复到 Codex", {
+      exact: true,
+      selector: ".fy-status-banner-title",
+    });
+
+    const attemptSummary = screen.getByText("高级诊断").closest("summary");
+    expect(attemptSummary).not.toBeNull();
+    expect(attemptSummary).not.toHaveTextContent("存在异常");
+  });
+
+  it("renders a lightweight compatibility tag on detail pane only for unverified Codex CLI versions without raising diagnostic anomalies", async () => {
+    const user = userEvent.setup();
+    const verifiedA = migrationPreview("codex", "session-a", 1);
+    verifiedA.origin.cliVersion = "0.166.0";
+    verifiedA.extraction.ruleVerifiedVersions = ["=0.154.0", "=0.166.0"];
+
+    const tolerantB = migrationPreview("codex", "session-b", 2);
+    tolerantB.origin.cliVersion = "0.180.0";
+    tolerantB.extraction.ruleVerifiedVersions = ["=0.154.0", "=0.166.0"];
+
+    const ports = pagePorts({
+      preview: async (_providerId, sourcePath) =>
+        sourcePath === sourceA ? verifiedA : tolerantB,
+    });
+    renderPage(ports);
+
+    await screen.findByText("来源 A", { exact: true });
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    await waitFor(() =>
+      expect(ports.sessions.previewSessionMigration).toHaveBeenCalledWith(
+        "codex",
+        sourceA,
+      ),
+    );
+    expect(screen.queryByText(/兼容模式提取|已按兼容规则提取/u)).toBeNull();
+
+    await user.click(screen.getByText("来源 B", { exact: true }));
+    expect(
+      await screen.findByText("兼容模式提取（CLI v0.180.0）", { exact: true }),
+    ).toBeVisible();
+    const summary = screen.getByText("高级诊断").closest("summary");
+    expect(summary).not.toBeNull();
+    expect(summary).not.toHaveTextContent("存在异常");
+  });
+
+  it("uses records returned directly by reconcileRestoreAttempts when listRestoreAttempts refresh fails", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("ipc timeout");
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => {
+      const req = vi.mocked(ports.sessions.restoreSessionPackage).mock
+        .calls[0][0];
+      return [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "aaaaaaaa-1111-4111-8111-111111111111",
+            requestId: req.requestId,
+            snapshotId: req.snapshotIds[0],
+            targetWorkspace: req.targetWorkspace,
+            stage: "nativeReadbackVerified",
+          }),
+        ),
+      ];
+    });
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("目标恢复调用 · 未收到完整结果").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+
+    // Subsequent listRestoreAttempts refresh throws during reconciliation
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      throw new Error("transient list refresh failure");
+    });
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "重新核对导入结果" }),
+    );
+
+    expect(
+      await within(dialog).findByText("已恢复到 Codex", {
+        exact: true,
+        selector: "strong",
+      }),
+    ).toBeVisible();
+    expect(await screen.findByText(/已确认保存 1 个会话/u)).toBeVisible();
+    expect(
+      screen.queryByText("目标恢复调用 · 未收到完整结果"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("immediately dismisses the unresolved page toast when reconciliation confirms no writes occurred", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("ipc timeout");
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => {
+      const req = vi.mocked(ports.sessions.restoreSessionPackage).mock
+        .calls[0][0];
+      return [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "bbbbbbbb-2222-4222-8222-222222222222",
+            requestId: req.requestId,
+            snapshotId: req.snapshotIds[0],
+            targetWorkspace: req.targetWorkspace,
+            stage: "failed",
+          }),
+        ),
+      ];
+    });
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      const req = vi.mocked(ports.sessions.restoreSessionPackage).mock
+        .calls[0]?.[0];
+      if (!req) return [];
+      return [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "bbbbbbbb-2222-4222-8222-222222222222",
+            requestId: req.requestId,
+            snapshotId: req.snapshotIds[0],
+            targetWorkspace: req.targetWorkspace,
+            stage: "failed",
+          }),
+        ),
+      ];
+    });
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("目标恢复调用 · 未收到完整结果").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "重新核对导入结果" }),
+    );
+    const retryBtn = await within(dialog).findByRole("button", {
+      name: "重试同一恢复",
+    });
+    expect(retryBtn).toBeEnabled();
+    expect(
+      screen.queryByText("目标恢复调用 · 未收到完整结果"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not return stale cached failed attempts when refresh fails and reconcileRestoreAttempts returns empty after a lost retry", async () => {
+    const user = userEvent.setup();
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    let restoreCalls = 0;
+    let firstFailedAttempt: RestoreAttempt | null = null;
+    ports.sessions.restoreSessionPackage = vi.fn(
+      async (request: RestoreRequest) => {
+        restoreCalls += 1;
+        if (restoreCalls === 1) {
+          firstFailedAttempt = restoreAttemptSchema.parse(
+            restoreAttemptSample({
+              attemptId: "cccccccc-3333-4333-8333-333333333333",
+              requestId: request.requestId,
+              snapshotId: request.snapshotIds[0],
+              targetWorkspace: request.targetWorkspace,
+              stage: "failed",
+            }),
+          );
+          return [firstFailedAttempt];
+        }
+        throw new Error("retry ipc timeout");
+      },
+    );
+    let listShouldFail = false;
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      if (listShouldFail) {
+        throw new Error("db list failed");
+      }
+      return firstFailedAttempt ? [firstFailedAttempt] : [];
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    const retryBtn = await within(dialog).findByRole("button", {
+      name: "重试同一恢复",
+    });
+    expect(retryBtn).toBeEnabled();
+
+    // Retry loses response, and subsequent list refresh begins failing while reconcile returns []
+    listShouldFail = true;
+    await user.click(retryBtn);
+    await within(dialog).findByText("目标恢复调用 · 未收到完整结果");
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "重新核对导入结果" }),
+    );
+    await waitFor(() =>
+      expect(ports.sessions.reconcileRestoreAttempts).toHaveBeenCalledTimes(1),
+    );
+    expect(
+      within(dialog).queryByText("本次未向目标位置写入会话记录。", {
+        exact: true,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "重试同一恢复" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "确认恢复至目标软件" }),
+    ).toBeDisabled();
+  });
+
+  it("does not dismiss the unresolved page toast for a new copy request when reviewing an older failed attempt on the detail pane", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const pkgSample = sessionPackageSchema.parse(sessionPackageSample());
+    const sharedSnapshotId = pkgSample.sessions[0].snapshotId;
+    const oldFailedAttempt = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "dddddddd-4444-4444-8444-444444444444",
+        requestId: "00000000-0000-4000-8000-000000000099",
+        origin: pkgSample.sessions[0].origin,
+        snapshotId: sharedSnapshotId,
+        targetProviderId: "codex",
+        targetWorkspace: "/tmp/fyagent-session-migration",
+        stage: "failed",
+      }),
+    );
+    const ports = pagePorts({
+      preview: async () => previewA,
+    });
+    configureSupportedImport(ports, [oldFailedAttempt]);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("saveAsNewCopy timeout");
+    });
+    let newCopyResolved: RestoreAttempt | null = null;
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () =>
+      newCopyResolved ? [newCopyResolved] : [],
+    );
+    ports.sessions.listRestoreAttempts = vi.fn(async () =>
+      newCopyResolved
+        ? [oldFailedAttempt, newCopyResolved]
+        : [oldFailedAttempt],
+    );
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // Open import dialog, choose "另存为新副本", submit -> loses response and posts page toast
+    await user.click(screen.getByRole("button", { name: /导入会话包/u }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "选择文件" }));
+    await user.click(
+      within(dialog).getByRole("button", { name: "解析会话包" }),
+    );
+    await user.click(
+      await within(dialog).findByRole("radio", { name: /另存为新副本/u }),
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "确认恢复至目标软件" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("目标恢复调用 · 未收到完整结果").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+    const newCopyReq = vi.mocked(ports.sessions.restoreSessionPackage).mock
+      .calls[0][0];
+    expect(newCopyReq.snapshotIds).toEqual([sharedSnapshotId]);
+
+    // Close dialog, switch to "恢复记录", select historical failed attempt, and click review on detail pane
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(await screen.findByText("恢复失败", { exact: true }));
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(ports.sessions.reconcileRestoreAttempts).toHaveBeenCalledTimes(1),
+    );
+
+    // Because only oldFailedAttempt (same snapshotId + targetProviderId, different requestId) exists, the new copy's unresolved toast MUST stay visible
+    expect(
+      screen.getByText("目标恢复调用 · 未收到完整结果", { exact: true }),
+    ).toBeVisible();
+
+    // Once newCopyReq itself resolves, reviewing from the detail pane dismisses the unresolved toast immediately
+    newCopyResolved = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        attemptId: "eeeeeeee-5555-4555-8555-555555555555",
+        requestId: newCopyReq.requestId,
+        origin: pkgSample.sessions[0].origin,
+        snapshotId: sharedSnapshotId,
+        targetProviderId: "codex",
+        targetWorkspace: newCopyReq.targetWorkspace,
+        stage: "failed",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText("目标恢复调用 · 未收到完整结果"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("does not claim no writes occurred when detail-pane review fails after a retry lost its response", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const pkgSample = sessionPackageSchema.parse(sessionPackageSample());
+    const ports = pagePorts({
+      preview: async () => previewA,
+    });
+    configureSupportedImport(ports, []);
+
+    let restoreCalls = 0;
+    let firstFailedAttempt: RestoreAttempt | null = null;
+    ports.sessions.restoreSessionPackage = vi.fn(
+      async (request: RestoreRequest) => {
+        restoreCalls += 1;
+        if (restoreCalls === 1) {
+          firstFailedAttempt = restoreAttemptSchema.parse(
+            restoreAttemptSample({
+              attemptId: "12121212-1212-4212-8212-121212121212",
+              requestId: request.requestId,
+              origin: pkgSample.sessions[0].origin,
+              snapshotId: request.snapshotIds[0],
+              targetWorkspace: request.targetWorkspace,
+              stage: "failed",
+            }),
+          );
+          return [firstFailedAttempt];
+        }
+        throw new Error("retry ipc timeout");
+      },
+    );
+    let listShouldFail = false;
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      if (listShouldFail) {
+        throw new Error("db list failed");
+      }
+      return firstFailedAttempt ? [firstFailedAttempt] : [];
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    const retryBtn = await within(dialog).findByRole("button", {
+      name: "重试同一恢复",
+    });
+    expect(retryBtn).toBeEnabled();
+
+    // Retry loses response; select the cached attempt in "恢复记录", then fail list refresh while reconcile returns []
+    await user.click(retryBtn);
+    await within(dialog).findByText("目标恢复调用 · 未收到完整结果");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(
+      await screen.findByText("写入结果待核对", {
+        exact: true,
+        selector: ".fy-attempt-stage-badge",
+      }),
+    );
+    listShouldFail = true;
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+
+    expect(
+      await screen.findByText("导入结果核对失败", { exact: true }),
+    ).toBeVisible();
+    expect(
+      screen.getByText("本次选择的目标会话写入结果待核对，可能存在部分写入。", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("本次未向目标位置写入会话记录。", { exact: true }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the unresolved page toast and lock when reconciliation returns needsReconciliation in dialog or detail pane", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const pkgSample = sessionPackageSchema.parse(sessionPackageSample());
+    const ports = pagePorts({
+      preview: async () => previewA,
+    });
+    configureSupportedImport(ports, []);
+
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("ipc timeout");
+    });
+    let currentStage: RestoreStage = "needsReconciliation";
+    const buildAttempt = () => {
+      const req = vi.mocked(ports.sessions.restoreSessionPackage).mock
+        .calls[0]?.[0];
+      if (!req) return [];
+      return [
+        restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "34343434-3434-4434-8434-343434343434",
+            requestId: req.requestId,
+            origin: pkgSample.sessions[0].origin,
+            snapshotId: req.snapshotIds[0],
+            targetProviderId: "codex",
+            targetWorkspace: req.targetWorkspace,
+            stage: currentStage,
+          }),
+        ),
+      ];
+    };
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => buildAttempt());
+    ports.sessions.listRestoreAttempts = vi.fn(async () => buildAttempt());
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    const dialog = await executePageImport(user);
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("目标恢复调用 · 未收到完整结果").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+
+    // 1) Reconcile inside dialog -> returns needsReconciliation -> page toast MUST remain
+    await user.click(
+      within(dialog).getByRole("button", { name: "重新核对导入结果" }),
+    );
+    await within(dialog).findByText("写入结果待核对", {
+      exact: true,
+      selector: "strong",
+    });
+    expect(
+      screen.getByText("目标恢复调用 · 未收到完整结果", { exact: true }),
+    ).toBeVisible();
+
+    // 2) Close dialog, switch to "恢复记录", click "重新核对导入结果" on detail pane while still needsReconciliation -> page toast MUST remain
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    await user.click(
+      await screen.findByText("写入结果待核对", {
+        exact: true,
+        selector: ".fy-attempt-stage-badge",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(ports.sessions.reconcileRestoreAttempts).toHaveBeenCalledTimes(2),
+    );
+    expect(
+      screen.getByText("目标恢复调用 · 未收到完整结果", { exact: true }),
+    ).toBeVisible();
+
+    // 3) Once reconciliation resolves out of needsReconciliation (e.g. failed), detail-pane review clears the page toast
+    currentStage = "failed";
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText("目标恢复调用 · 未收到完整结果"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("keeps deterministic no-write feedback on detail-pane review failure when first restore failed cleanly without an unresolved retry", async () => {
+    const user = userEvent.setup();
+    const previewA = migrationPreview("codex", "session-a", 1);
+    const ports = pagePorts({
+      preview: async () => previewA,
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.readSessionPackage = vi.fn(async () => ({
+      package: sessionPackageSchema.parse({
+        ...sessionPackageSample(),
+        sessions: [previewA],
+      }),
+      attempts: [],
+    }));
+
+    let firstFailedAttempt: RestoreAttempt | null = null;
+    ports.sessions.restoreSessionPackage = vi.fn(
+      async (request: RestoreRequest) => {
+        firstFailedAttempt = restoreAttemptSchema.parse(
+          restoreAttemptSample({
+            attemptId: "56565656-5656-4656-8656-565656565656",
+            requestId: request.requestId,
+            origin: previewA.origin,
+            snapshotId: request.snapshotIds[0],
+            targetProviderId: "codex",
+            targetWorkspace: request.targetWorkspace,
+            stage: "failed",
+          }),
+        );
+        return [firstFailedAttempt];
+      },
+    );
+    let listShouldFail = false;
+    ports.sessions.listRestoreAttempts = vi.fn(async () => {
+      if (listShouldFail) {
+        throw new Error("db list failed");
+      }
+      return firstFailedAttempt ? [firstFailedAttempt] : [];
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => []);
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+
+    // First restore fails deterministically; user closes dialog WITHOUT clicking retry
+    const dialog = await executePageImport(user);
+    await within(dialog).findByRole("button", { name: "重试同一恢复" });
+    await user.click(within(dialog).getByRole("button", { name: "完成" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Open session detail -> advanced diagnostics -> click "重新核对导入结果" while reconcile returns [] and refresh throws
+    await user.click(screen.getByText("来源 A", { exact: true }));
+    const summary = await screen.findByText("高级诊断", { exact: true });
+    await user.click(summary);
+    listShouldFail = true;
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+
+    expect(
+      await screen.findByText("导入结果核对失败", { exact: true }),
+    ).toBeVisible();
+    expect(
+      screen.getAllByText("本次未向目标位置写入会话记录。", { exact: true })
+        .length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/可能存在部分写入/u)).not.toBeInTheDocument();
+  });
+
+  it("does not alter a settled saveAsNewCopy failed attempt when an unrelated defaultImport loses its response", async () => {
+    const user = userEvent.setup();
+    const session = sessionPackageSchema.parse(sessionPackageSample())
+      .sessions[0];
+    const settledCopy = restoreAttemptSchema.parse(
+      restoreAttemptSample({
+        origin: session.origin,
+        snapshotId: session.snapshotId,
+        targetProviderId: "codex",
+        requestKind: "saveAsNewCopy",
+        idempotencySlot: undefined,
+        stage: "failed",
+      }),
+    );
+    const ports = pagePorts({
+      preview: async () => migrationPreview("codex", "session-a", 1),
+    });
+    configureSupportedImport(ports, []);
+    ports.sessions.listRestoreAttempts = vi.fn(async () => [settledCopy]);
+    ports.sessions.restoreSessionPackage = vi.fn(async () => {
+      throw new Error("IPC timeout");
+    });
+    ports.sessions.reconcileRestoreAttempts = vi.fn(async () => {
+      throw new Error("review unavailable");
+    });
+
+    renderPage(ports);
+    await screen.findByText("来源 A", { exact: true });
+    const dialog = await executePageImport(user);
+    await within(dialog).findByText("目标恢复调用 · 未收到完整结果", {
+      exact: true,
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await user.click(screen.getByRole("button", { name: /恢复记录/u }));
+    expect(
+      screen.queryByText("写入结果待核对", {
+        selector: ".fy-attempt-stage-badge",
+        exact: true,
+      }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      await screen.findByText("恢复失败", {
+        selector: ".fy-attempt-stage-badge",
+        exact: true,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "重新核对导入结果" }));
+    expect(
+      await screen.findByText("导入结果核对失败", { exact: true }),
+    ).toBeVisible();
+    expect(
+      screen.getAllByText("本次未向目标位置写入会话记录。", { exact: true })
+        .length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/可能存在部分写入/u)).not.toBeInTheDocument();
   });
 });

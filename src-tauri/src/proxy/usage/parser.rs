@@ -8,8 +8,66 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
 
-fn openai_cache_read_tokens(usage: &Value) -> u32 {
+/// Converters fill in mandatory wire counters. Remember which counters the
+/// upstream actually supplied before those defaults reach the usage logger.
+#[derive(Clone, Default)]
+pub(crate) struct ReportedTokenObserver(Option<Arc<AtomicU8>>);
+
+impl ReportedTokenObserver {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self(enabled.then(|| Arc::new(AtomicU8::default())))
+    }
+
+    pub(crate) fn observe(&self, input: bool, output: bool) {
+        if let Some(flags) = &self.0 {
+            flags.fetch_or(u8::from(input) | (u8::from(output) << 1), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn observe_openai(&self, usage: &Value) {
+        let has = |key: &str| usage.get(key).and_then(Value::as_u64).is_some();
+        self.observe(
+            has("input_tokens") || has("prompt_tokens"),
+            has("output_tokens") || has("completion_tokens"),
+        );
+    }
+
+    pub(crate) fn observe_gemini(&self, usage: &Value) {
+        let prompt = usage
+            .get("promptTokenCount")
+            .and_then(Value::as_u64)
+            .is_some();
+        // Gemini output is derived from total minus prompt.
+        self.observe(
+            prompt,
+            prompt
+                && usage
+                    .get("totalTokenCount")
+                    .and_then(Value::as_u64)
+                    .is_some(),
+        );
+    }
+
+    pub(crate) fn observe_anthropic(&self, usage: &Value) {
+        self.observe(
+            usage.get("input_tokens").and_then(Value::as_u64).is_some(),
+            usage.get("output_tokens").and_then(Value::as_u64).is_some(),
+        );
+    }
+
+    pub(crate) fn apply(&self, usage: &mut TokenUsage) {
+        let flags = self.0.as_ref().map_or(0, |f| f.load(Ordering::Relaxed));
+        usage.input_reported = flags & 1 != 0;
+        usage.output_reported = flags & 2 != 0;
+    }
+}
+
+fn openai_cache_read_tokens(usage: &Value) -> Option<u32> {
     usage
         .get("cache_read_input_tokens")
         .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
@@ -22,16 +80,16 @@ fn openai_cache_read_tokens(usage: &Value) -> u32 {
         // 故命中数直接作 cache_read 即可。
         .or_else(|| usage.get("prompt_cache_hit_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(0) as u32
+        .map(|v| v as u32)
 }
 
-fn openai_cache_write_tokens(usage: &Value) -> u32 {
+fn openai_cache_write_tokens(usage: &Value) -> Option<u32> {
     usage
         .get("cache_creation_input_tokens")
         .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
         .or_else(|| usage.pointer("/prompt_tokens_details/cache_write_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(0) as u32
+        .map(|v| v as u32)
 }
 
 /// Session 日志 request_id 前缀，与 `session_usage.rs` 中的格式保持一致
@@ -59,6 +117,14 @@ fn response_id(body: &Value, field: &str) -> Option<String> {
 pub struct TokenUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+    #[serde(skip)]
+    pub input_reported: bool,
+    #[serde(skip)]
+    pub output_reported: bool,
+    #[serde(skip)]
+    pub cache_read_reported: bool,
+    #[serde(skip)]
+    pub cache_creation_reported: bool,
     pub cache_read_tokens: u32,
     pub cache_creation_tokens: u32,
     /// 从响应中提取的实际模型名称（如果可用）
@@ -71,6 +137,28 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// Converters may synthesize mandatory wire counters. Only the original
+    /// upstream usage establishes whether its zeroes were explicitly supplied.
+    pub(crate) fn copy_reported_fields(&mut self, original: Option<&Self>) {
+        self.input_reported = original.is_some_and(|u| u.input_reported);
+        self.output_reported = original.is_some_and(|u| u.output_reported);
+        self.cache_read_reported = original.is_some_and(|u| u.cache_read_reported);
+        self.cache_creation_reported = original.is_some_and(|u| u.cache_creation_reported);
+    }
+
+    /// Merge per-field reported presence from a Codex/OpenAI usage object
+    /// without clearing flags previously observed on earlier chunks.
+    pub(crate) fn merge_codex_reported_from_body(&mut self, body: &Value) {
+        let Some(usage) = body.get("usage").filter(|u| u.is_object()) else {
+            return;
+        };
+        let has = |key: &str| usage.get(key).and_then(Value::as_u64).is_some();
+        self.input_reported |= has("prompt_tokens") || has("input_tokens");
+        self.output_reported |= has("completion_tokens") || has("output_tokens");
+        self.cache_read_reported |= openai_cache_read_tokens(usage).is_some();
+        self.cache_creation_reported |= openai_cache_write_tokens(usage).is_some();
+    }
+
     /// 生成稳定 request_id。Claude 不加作用域，以便继续与 session JSONL 的
     /// `session:{message_id}` 主键收敛；其他协议加入 app/provider 作用域，避免
     /// 不同上游复用 envelope id 时互相覆盖。
@@ -113,6 +201,16 @@ impl TokenUsage {
         Some(Self {
             input_tokens: usage.get("input_tokens")?.as_u64()? as u32,
             output_tokens: usage.get("output_tokens")?.as_u64()? as u32,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: usage
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .is_some(),
+            cache_creation_reported: usage
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .is_some(),
             cache_read_tokens: usage
                 .get("cache_read_input_tokens")
                 .and_then(|v| v.as_u64())
@@ -155,8 +253,17 @@ impl TokenUsage {
                             if let Some(input) =
                                 msg_usage.get("input_tokens").and_then(|v| v.as_u64())
                             {
+                                usage.input_reported = true;
                                 usage.input_tokens = input as u32;
                             }
+                            usage.cache_read_reported = msg_usage
+                                .get("cache_read_input_tokens")
+                                .and_then(Value::as_u64)
+                                .is_some();
+                            usage.cache_creation_reported = msg_usage
+                                .get("cache_creation_input_tokens")
+                                .and_then(Value::as_u64)
+                                .is_some();
                             usage.cache_read_tokens = msg_usage
                                 .get("cache_read_input_tokens")
                                 .and_then(|v| v.as_u64())
@@ -175,6 +282,7 @@ impl TokenUsage {
                             if let Some(output) =
                                 delta_usage.get("output_tokens").and_then(|v| v.as_u64())
                             {
+                                usage.output_reported = true;
                                 usage.output_tokens = output as u32;
                             }
 
@@ -190,6 +298,10 @@ impl TokenUsage {
                                 .get("cache_creation_input_tokens")
                                 .and_then(|v| v.as_u64())
                                 .map(|v| v as u32);
+
+                            usage.input_reported |= delta_input.is_some();
+                            usage.cache_read_reported |= delta_cache_read.is_some();
+                            usage.cache_creation_reported |= delta_cache_creation.is_some();
 
                             // 部分 Anthropic-compatible SSE provider 会在 message_start 上报完整上下文，
                             // 但在 message_delta 上报修正后的 fresh input。遇到更小的正数 delta input
@@ -274,8 +386,12 @@ impl TokenUsage {
         Some(Self {
             input_tokens: input_tokens? as u32,
             output_tokens: output_tokens? as u32,
-            cache_read_tokens: cached_tokens,
-            cache_creation_tokens: cache_write_tokens,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: cached_tokens.is_some(),
+            cache_creation_reported: cache_write_tokens.is_some(),
+            cache_read_tokens: cached_tokens.unwrap_or(0),
+            cache_creation_tokens: cache_write_tokens.unwrap_or(0),
             model,
             message_id: response_id(body, "id"),
         })
@@ -361,8 +477,12 @@ impl TokenUsage {
         Some(Self {
             input_tokens: prompt_tokens as u32,
             output_tokens: completion_tokens as u32,
-            cache_read_tokens: cached_tokens,
-            cache_creation_tokens: cache_write_tokens,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: cached_tokens.is_some(),
+            cache_creation_reported: cache_write_tokens.is_some(),
+            cache_read_tokens: cached_tokens.unwrap_or(0),
+            cache_creation_tokens: cache_write_tokens.unwrap_or(0),
             model,
             message_id: response_id(body, "id"),
         })
@@ -408,6 +528,13 @@ impl TokenUsage {
         Some(Self {
             input_tokens: prompt_tokens,
             output_tokens,
+            input_reported: true,
+            output_reported: true,
+            cache_read_reported: usage
+                .get("cachedContentTokenCount")
+                .and_then(Value::as_u64)
+                .is_some(),
+            cache_creation_reported: false,
             cache_read_tokens: usage
                 .get("cachedContentTokenCount")
                 .and_then(|v| v.as_u64())
@@ -423,29 +550,30 @@ impl TokenUsage {
     pub fn from_gemini_stream_chunks(chunks: &[Value]) -> Option<Self> {
         let mut total_input = 0u32;
         let mut total_tokens = 0u32;
-        let mut total_cache_read = 0u32;
+        let mut total_cache_read: Option<u32> = None;
+        let mut input_reported = false;
+        let mut total_reported = false;
         let mut model: Option<String> = None;
         let mut message_id: Option<String> = None;
 
         for chunk in chunks {
             if let Some(usage) = chunk.get("usageMetadata") {
-                // 输入 tokens (通常在所有 chunk 中保持不变)
-                total_input = usage
-                    .get("promptTokenCount")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
+                // 输入 tokens (通常在所有 chunk 中保持不变；后续 chunk 省略时保留已观测值)
+                if let Some(prompt) = usage.get("promptTokenCount").and_then(Value::as_u64) {
+                    input_reported = true;
+                    total_input = prompt as u32;
+                }
 
                 // 总 tokens (包含输入 + 输出 + 思考)
-                total_tokens = usage
-                    .get("totalTokenCount")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
+                if let Some(total) = usage.get("totalTokenCount").and_then(Value::as_u64) {
+                    total_reported = true;
+                    total_tokens = total as u32;
+                }
 
-                // 缓存读取 tokens
-                total_cache_read = usage
-                    .get("cachedContentTokenCount")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
+                // 缓存读取 tokens（后续 chunk 省略该字段时保留已观测值）
+                if let Some(cached) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
+                    total_cache_read = Some(cached as u32);
+                }
             }
 
             // 提取实际使用的模型名称（modelVersion 字段）
@@ -459,6 +587,7 @@ impl TokenUsage {
             }
         }
 
+        let output_reported = input_reported && total_reported;
         // 输出 tokens = 总 tokens - 输入 tokens
         let total_output = total_tokens.saturating_sub(total_input);
 
@@ -466,7 +595,11 @@ impl TokenUsage {
             Some(Self {
                 input_tokens: total_input,
                 output_tokens: total_output,
-                cache_read_tokens: total_cache_read,
+                input_reported,
+                output_reported,
+                cache_read_reported: total_cache_read.is_some(),
+                cache_creation_reported: false,
+                cache_read_tokens: total_cache_read.unwrap_or(0),
                 cache_creation_tokens: 0,
                 model,
                 message_id,
@@ -480,6 +613,44 @@ impl TokenUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transformed_usage_requires_original_field_evidence() {
+        let raw = serde_json::json!({"usage":{"prompt_tokens":5,"completion_tokens":1}});
+        let synthesized = serde_json::json!({"usage":{"input_tokens":5,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}});
+        let mut converted = TokenUsage::from_codex_response(&synthesized).unwrap();
+        assert!(converted.cache_read_reported);
+        converted.copy_reported_fields(TokenUsage::from_openai_response(&raw).as_ref());
+        assert!(converted.input_reported && converted.output_reported);
+        assert!(!converted.cache_read_reported);
+    }
+
+    #[test]
+    fn cache_field_presence_distinguishes_measured_zero_from_omission() {
+        for (expected, details) in [
+            (false, serde_json::json!({})),
+            (
+                false,
+                serde_json::json!({"cached_tokens":null,"cache_write_tokens":"unknown"}),
+            ),
+            (
+                true,
+                serde_json::json!({"cached_tokens":0,"cache_write_tokens":0}),
+            ),
+        ] {
+            let response = serde_json::json!({"usage":{"prompt_tokens":8,"completion_tokens":1,"prompt_tokens_details": details}});
+            let parsed = TokenUsage::from_openai_response(&response).unwrap();
+            assert_eq!(
+                (parsed.cache_read_reported, parsed.cache_creation_reported),
+                (expected, expected)
+            );
+            assert_eq!(
+                (parsed.cache_read_tokens, parsed.cache_creation_tokens),
+                (0, 0)
+            );
+        }
+    }
+
     use serde_json::json;
 
     #[test]
@@ -1226,5 +1397,54 @@ mod tests {
         assert_eq!(usage.cache_read_tokens, 0);
         assert_eq!(usage.cache_creation_tokens, 0);
         assert_eq!(usage.model, None);
+    }
+
+    #[test]
+    fn test_gemini_stream_chunks_preserve_cached_tokens_when_later_chunk_omits_it() {
+        let chunks = vec![
+            json!({
+                "responseId": "gem-1",
+                "modelVersion": "gemini-2.5-pro",
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "cachedContentTokenCount": 600,
+                    "totalTokenCount": 1050
+                }
+            }),
+            json!({
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "totalTokenCount": 1200
+                }
+            }),
+        ];
+        let usage = TokenUsage::from_gemini_stream_chunks(&chunks).unwrap();
+        assert_eq!(usage.input_tokens, 1000);
+        assert_eq!(usage.output_tokens, 200);
+        assert_eq!(usage.cache_read_tokens, 600);
+        assert!(usage.input_reported);
+        assert!(usage.output_reported);
+        assert!(usage.cache_read_reported);
+    }
+
+    #[test]
+    fn test_merge_codex_reported_from_body_accumulates_partial_and_ignores_empty_usage() {
+        let mut observed = TokenUsage::default();
+        observed.merge_codex_reported_from_body(&json!({
+            "usage": {
+                "prompt_tokens": 500,
+                "prompt_tokens_details": { "cached_tokens": 200 }
+            }
+        }));
+        observed.merge_codex_reported_from_body(&json!({
+            "usage": { "completion_tokens": 40 }
+        }));
+        observed.merge_codex_reported_from_body(&json!({
+            "usage": {}
+        }));
+        assert!(observed.input_reported);
+        assert!(observed.output_reported);
+        assert!(observed.cache_read_reported);
+        assert!(!observed.cache_creation_reported);
     }
 }

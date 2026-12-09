@@ -306,15 +306,7 @@ fn build_pack_payload(state: &AppState, options: &WorkspacePackExportOptions) ->
         warnings.extend(collected.warnings);
     }
 
-    let counts = PackSectionCounts {
-        models: payload.models.len(),
-        custom_templates: payload.custom_templates.len(),
-        mcp_servers: payload.mcp_servers.len(),
-        prompts: payload.prompts.len(),
-        skills: payload.skills.len(),
-        sessions_included: payload.sessions.len(),
-        sessions_excluded,
-    };
+    let counts = payload.section_counts(sessions_excluded);
 
     BuiltPack {
         payload,

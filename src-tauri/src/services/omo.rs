@@ -406,6 +406,19 @@ impl OmoService {
 
     // ── Public API (variant-parameterized) ─────────────────
 
+    pub(crate) fn managed_config_paths() -> Vec<PathBuf> {
+        let base = get_opencode_dir();
+        let mut paths = Self::config_candidates(&STANDARD, &base);
+        paths.extend(Self::config_candidates(&SLIM, &base));
+        let unified = get_home_dir().join(".omo");
+        paths.extend(
+            UNIFIED_CONFIG_FILENAMES
+                .iter()
+                .map(|name| unified.join(name)),
+        );
+        paths
+    }
+
     pub fn delete_config_file(v: &OmoVariant) -> Result<(), AppError> {
         let _operation_guard = omo_operation_lock().lock()?;
         let plugin_config_path = crate::opencode_config::try_get_opencode_config_path()?;
@@ -440,7 +453,7 @@ impl OmoService {
                 if snapshot.is_none() {
                     continue;
                 }
-                std::fs::remove_file(path).map_err(|e| AppError::io(path, e))?;
+                crate::config::delete_file(path)?;
                 applied_changes.push((path.clone(), snapshot, None));
             }
             crate::opencode_config::remove_plugins_by_prefixes(v.plugin_prefixes)?;

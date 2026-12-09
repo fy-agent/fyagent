@@ -39,6 +39,50 @@ pub(crate) fn file_write_target(path: &Path) -> Result<FileWriteTarget, AppError
     })
 }
 
+#[cfg(test)]
+pub(crate) struct TestHomeGuard(Option<std::ffi::OsString>);
+
+#[cfg(test)]
+impl TestHomeGuard {
+    /// Callers hold the shared serial test lock while the override is active.
+    pub(crate) fn set(home: &Path) -> Self {
+        let guard = Self(std::env::var_os("FYAGENT_TEST_HOME"));
+        std::env::set_var("FYAGENT_TEST_HOME", home);
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHomeGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(home) => std::env::set_var("FYAGENT_TEST_HOME", home),
+            None => std::env::remove_var("FYAGENT_TEST_HOME"),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+fn test_home_dir() -> Option<PathBuf> {
+    let home = std::env::var("FYAGENT_TEST_HOME")
+        .ok()
+        .map(|home| PathBuf::from(home.trim()))
+        .filter(|home| !home.as_os_str().is_empty());
+    #[cfg(all(test, windows))]
+    let home = home.or_else(|| {
+        // Path-only unit tests can ask for display paths or AppData without an
+        // explicit home. Keep those paths stable across worker threads, even
+        // if another test has already initialized the Explorer user.
+        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        Some(
+            HOME.get_or_init(|| tempfile::tempdir().expect("temporary unit-test home"))
+                .path()
+                .to_path_buf(),
+        )
+    });
+    home
+}
+
 /// 获取用户主目录。
 ///
 /// ## Windows 注意事项
@@ -53,11 +97,8 @@ pub(crate) fn file_write_target(path: &Path) -> Result<FileWriteTarget, AppError
 /// 禁止环境变量覆盖冻结的 Shell 用户；仅测试或 `test-hooks` 构建允许覆盖。
 pub fn get_home_dir() -> PathBuf {
     #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
-    if let Ok(home) = std::env::var("FYAGENT_TEST_HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    if let Some(home) = test_home_dir() {
+        return home;
     }
 
     #[cfg(target_os = "windows")]
@@ -134,11 +175,8 @@ pub(crate) fn backup_user_file_to_sibling(path: &Path, backup: &Path) -> Result<
 #[cfg(target_os = "windows")]
 pub(crate) fn get_user_local_app_data_dir() -> PathBuf {
     #[cfg(any(test, feature = "test-hooks"))]
-    if let Ok(home) = std::env::var("FYAGENT_TEST_HOME") {
-        let home = home.trim();
-        if !home.is_empty() {
-            return PathBuf::from(home).join("AppData").join("Local");
-        }
+    if let Some(home) = test_home_dir() {
+        return home.join("AppData").join("Local");
     }
     crate::windows_runtime::user_local_app_data_dir()
 }
@@ -146,11 +184,8 @@ pub(crate) fn get_user_local_app_data_dir() -> PathBuf {
 #[cfg(target_os = "windows")]
 pub(crate) fn get_user_roaming_app_data_dir() -> PathBuf {
     #[cfg(any(test, feature = "test-hooks"))]
-    if let Ok(home) = std::env::var("FYAGENT_TEST_HOME") {
-        let home = home.trim();
-        if !home.is_empty() {
-            return PathBuf::from(home).join("AppData").join("Roaming");
-        }
+    if let Some(home) = test_home_dir() {
+        return home.join("AppData").join("Roaming");
     }
     crate::windows_runtime::user_roaming_app_data_dir()
 }

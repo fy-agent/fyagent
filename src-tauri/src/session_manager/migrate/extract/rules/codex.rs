@@ -1,24 +1,11 @@
 //! `codex.rollout.phase-v1`.
 //!
-//! Evidence: the isolated probe recorded in
-//! `.trellis/tasks/09-22-session-cross-device-recovery/evidence/codex-probe/findings.md`
-//! and the field table in `deliverables/technical-design.md` §6.4, taken from
-//! a codex-cli 0.154.0 rollout. Two structured facts drive the rule:
-//!
-//! * `payload.phase` classifies an assistant message as `commentary` or
-//!   `final_answer`. The generated app-server schema states that providers do
-//!   not emit it consistently and that callers must treat a missing value as
-//!   "phase unknown", so a missing phase blocks the export rather than falling
-//!   back to "the last assistant message wins".
-//! * `content_item_kinds` separates a real user message (`user.text`) from a
-//!   runtime injection that also carries `role: "user"`, such as
-//!   `agents_md.instructions` or `environments.environment_context`.
-//!
-//! `RUNTIME_KINDS` is the observed set, not an official enumeration. An
-//! unlisted kind is indeterminate on purpose.
-//!
-//! Unknown provenance remains blocked; the native legacy writer explicitly
-//! records user.text and final_answer, so its verified output is re-exportable.
+//! Response items provide the lossless text. User messages require structured
+//! provenance. Assistant finality comes from a phase or a corroborated
+//! same-turn completion (see `turn_events`). Runtime
+//! metadata, event mirrors and tool payloads never supply transcript text.
+
+mod turn_events;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,14 +16,13 @@ use crate::session_manager::migrate::extract::strict_text::extract_text_strict;
 use crate::session_manager::migrate::extract::{
     parse_timestamp_ms, read_jsonl_records, Classification, ExtractionRule, RawRecord, RawSource,
 };
-use crate::session_manager::migrate::model::MigrationResult;
+use crate::session_manager::migrate::model::{MigrationResult, OmittedCounts};
 
 const PROVIDER_ID: &str = "codex";
 pub const RULE_ID: &str = "codex.rollout.phase-v1";
 
-/// Only this build has fixture evidence. Widening the range requires a new
-/// artifact, not an assumption that later versions behave the same.
-pub const VERIFIED_VERSIONS: &[&str] = &["=0.154.0"];
+/// Exact producer versions covered by rollout fixtures.
+pub const VERIFIED_VERSIONS: &[&str] = &["=0.154.0", "=0.166.0"];
 
 const RUNTIME_KINDS: &[&str] = &[
     "agents_md.instructions",
@@ -48,9 +34,11 @@ const RUNTIME_KINDS: &[&str] = &[
     "multi_agent.mode_instructions",
 ];
 
-const USER_TEXT_KINDS: &[&str] = &["user.text"];
+const USER_CONTENT_KINDS: &[&str] = &["user.text", "user.image"];
 
 const TOOL_PAYLOAD_TYPES: &[&str] = &[
+    "tool_call",
+    "tool_output",
     "function_call",
     "function_call_output",
     "local_shell_call",
@@ -79,20 +67,43 @@ impl ExtractionRule for CodexRolloutPhaseV1 {
         let path = Path::new(source_path)
             .canonicalize()
             .map_err(|e| super::super::storage::unreadable(PROVIDER_ID, e))?;
-        let records = read_jsonl_records(PROVIDER_ID, &path)?;
-        if records
-            .iter()
-            .filter(|record| {
-                record.value.get("type").and_then(Value::as_str) == Some("session_meta")
-            })
-            .count()
-            != 1
+        let mut records = read_jsonl_records(PROVIDER_ID, &path)?;
+        let Some((header, remaining)) = records.split_first() else {
+            return Err(super::super::storage::unreadable(
+                PROVIDER_ID,
+                "会话文件为空",
+            ));
+        };
+        if header.value["type"] != "session_meta"
+            || remaining
+                .iter()
+                .any(|record| record.value["type"] == "session_meta")
         {
             return Err(super::super::storage::unreadable(
                 PROVIDER_ID,
-                "expected exactly one native session header",
+                "会话文件应以唯一的 session_meta 会话头开头",
             ));
         }
+        let payload = &header.value["payload"];
+        if !payload.is_object() {
+            return Err(super::super::storage::unreadable(
+                PROVIDER_ID,
+                "会话头缺少有效的 payload 对象",
+            ));
+        }
+        for field in ["id", "cli_version"] {
+            if !payload[field].is_null()
+                && !payload[field]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err(super::super::storage::unreadable(
+                    PROVIDER_ID,
+                    format!("会话头的 {field} 必须为非空字符串"),
+                ));
+            }
+        }
+        turn_events::resolve_completed_turns(&mut records)?;
         validate_final_events(&records)?;
         let home = crate::codex_config::get_codex_config_dir()
             .canonicalize()
@@ -129,6 +140,82 @@ impl ExtractionRule for CodexRolloutPhaseV1 {
 
     fn classify(&self, record: &RawRecord) -> Classification {
         classify_record(&record.value)
+    }
+}
+
+/// Package v1 keeps message order but carries no turn IDs. Before flattening,
+/// ensure every final following a user belongs to that user's native turn.
+#[derive(Default)]
+pub(in crate::session_manager::migrate::extract) struct TurnOwnership<'a> {
+    context: Option<&'a str>,
+    boundary: usize,
+    last_user: Option<(usize, Option<&'a str>)>,
+}
+
+impl<'a> TurnOwnership<'a> {
+    pub(in crate::session_manager::migrate::extract) fn observe(
+        &mut self,
+        record: &'a RawRecord,
+        classification: &Classification,
+    ) -> MigrationResult<()> {
+        let value = &record.value;
+        let payload = &value["payload"];
+        let error = || {
+            super::super::storage::unreadable(
+                PROVIDER_ID,
+                "无法确认提问和最终回复属于同一轮，不能将不同轮次导出为一组问答。",
+            )
+        };
+        let turn_id = |field: &'a Value| match field {
+            Value::Null => Ok(None),
+            Value::String(id) if !id.trim().is_empty() => Ok(Some(id.as_str())),
+            _ => Err(error()),
+        };
+        match (value["type"].as_str(), payload["type"].as_str()) {
+            (Some("event_msg"), Some("task_started" | "task_complete" | "turn_aborted")) => {
+                self.boundary += 1;
+                self.context = if payload["type"] == "task_started" {
+                    turn_id(&payload["turn_id"])?
+                } else {
+                    None
+                };
+            }
+            (Some("turn_context"), _) => {
+                if let Some(id) = turn_id(&payload["turn_id"])? {
+                    if self.context.is_some_and(|previous| previous != id) {
+                        self.boundary += 1;
+                    }
+                    self.context = Some(id);
+                }
+            }
+            _ => {}
+        }
+        if !matches!(
+            classification,
+            Classification::RealUser { .. } | Classification::FinalAnswer { .. }
+        ) {
+            return Ok(());
+        }
+        let passthrough =
+            turn_id(&payload["internal_chat_message_metadata_passthrough"]["turn_id"])?;
+        let retained = turn_id(&value["metadata"]["retained_source"]["id"]["turn_id"])?;
+        let mut owner_id = self.context;
+        for id in [passthrough, retained].into_iter().flatten() {
+            if owner_id.is_some_and(|previous| previous != id) {
+                return Err(error());
+            }
+            owner_id = Some(id);
+        }
+        // Both IDs may be absent in legacy rollouts. Only the uninterrupted
+        // ordered stream can then bind the pair. A partially identified pair
+        // needs a native context that supplies the missing ID.
+        let owner = (self.boundary, owner_id);
+        if matches!(classification, Classification::RealUser { .. }) {
+            self.last_user = Some(owner);
+        } else if self.last_user.is_some_and(|last| last != owner) {
+            return Err(error());
+        }
+        Ok(())
     }
 }
 
@@ -238,7 +325,7 @@ fn validate_final_events(records: &[RawRecord]) -> MigrationResult<()> {
             _ => return Err(
                 crate::session_manager::migrate::model::MigrationError::FinalAnswerIndeterminate {
                     seq: index as u32,
-                    reason: "known final event has no matching lossless response item".into(),
+                    reason: "记录了最终回复事件，但找不到与之匹配的完整回复正文".into(),
                 },
             ),
         }
@@ -247,24 +334,49 @@ fn validate_final_events(records: &[RawRecord]) -> MigrationResult<()> {
 }
 
 fn classify_record(value: &Value) -> Classification {
-    if value.get("type").and_then(Value::as_str) != Some("response_item") {
-        return Classification::Skip;
-    }
-    let Some(payload) = value.get("payload") else {
+    let Some(payload) = value.get("payload").filter(|value| value.is_object()) else {
         return Classification::Indeterminate {
-            reason: "response item payload missing".into(),
+            reason: "记录缺少有效的 payload 对象".into(),
         };
     };
+    match value.get("type").and_then(Value::as_str) {
+        Some("response_item") => {}
+        Some("event_msg") if payload.get("type").and_then(Value::as_str).is_some() => {
+            return Classification::Skip;
+        }
+        Some(
+            "session_meta"
+            | "turn_context"
+            | "compacted"
+            | "world_state"
+            | "token_usage_record"
+            | "inter_agent_communication_metadata",
+        ) => {
+            return Classification::Skip;
+        }
+        _ => {
+            return Classification::Indeterminate {
+                reason: "无法识别记录类型，或事件缺少 type 字段".into(),
+            }
+        }
+    }
     let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
     if TOOL_PAYLOAD_TYPES.contains(&payload_type) {
         return Classification::ToolEvent;
+    }
+    if matches!(
+        payload_type,
+        "additional_tools" | "configuration_update" | "agent_message"
+    ) {
+        // Tool definitions, live settings and inter-agent traffic are not user turns.
+        return Classification::RuntimeInjection;
     }
     if payload_type == "reasoning" {
         return Classification::Reasoning;
     }
     if payload_type != "message" {
         return Classification::Indeterminate {
-            reason: format!("unclassified response item `{payload_type}`"),
+            reason: format!("无法识别的回复记录类型 `{payload_type}`"),
         };
     }
 
@@ -273,60 +385,201 @@ fn classify_record(value: &Value) -> Classification {
         return Classification::RuntimeInjection;
     }
 
-    let kinds = payload
-        .get("internal_chat_message_metadata_passthrough")
-        .and_then(|meta| meta.get("content_item_kinds"))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|v| v.as_str().unwrap_or("<invalid>").to_string())
-                .collect::<Vec<_>>()
-        });
-
     match role {
-        "user" => classify_user(payload, kinds.as_deref()),
+        "user" => classify_user(payload),
         "assistant" => classify_assistant(payload),
         other => Classification::Indeterminate {
-            reason: format!("unrecognized message role `{other}`"),
+            reason: format!("无法识别的消息角色 `{other}`"),
         },
     }
 }
 
-fn classify_user(payload: &Value, kinds: Option<&[String]>) -> Classification {
-    let Some(kinds) = kinds else {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UserOrigin {
+    User,
+    Runtime,
+}
+
+fn user_origin(payload: &Value) -> Result<UserOrigin, Classification> {
+    let metadata = &payload["internal_chat_message_metadata_passthrough"];
+    let kinds = metadata.get("content_item_kinds");
+    let blocks = payload["content"].as_array();
+    let origin_from_kinds = match kinds {
+        None => None,
+        Some(Value::Array(items)) if !items.is_empty() => {
+            if items.iter().all(|v| {
+                v.as_str()
+                    .is_some_and(|kind| USER_CONTENT_KINDS.contains(&kind))
+            }) {
+                Some(UserOrigin::User)
+            } else if items
+                .iter()
+                .all(|v| v.as_str().is_some_and(|kind| RUNTIME_KINDS.contains(&kind)))
+            {
+                Some(UserOrigin::Runtime)
+            } else {
+                return Err(Classification::Indeterminate {
+                    reason: "用户消息的来源标记无法识别或相互冲突".into(),
+                });
+            }
+        }
+        Some(_) => {
+            return Err(Classification::Indeterminate {
+                reason: "用户消息的 content_item_kinds 必须为非空列表".into(),
+            })
+        }
+    };
+    let origin_from_blocks = match metadata.get("content_item_metadata") {
+        None => None,
+        Some(Value::Array(items))
+            if !items.is_empty() && Some(items.len()) == blocks.map(Vec::len) =>
+        {
+            if items.iter().all(|v| v["provenance"]["type"] == "user") {
+                Some(UserOrigin::User)
+            } else if items.iter().all(|v| {
+                matches!(
+                    v["provenance"]["type"].as_str(),
+                    Some("agents_md" | "harness" | "skills")
+                )
+            }) {
+                Some(UserOrigin::Runtime)
+            } else {
+                return Err(Classification::Indeterminate {
+                    reason: "用户消息的逐块 provenance 无法识别或相互冲突".into(),
+                });
+            }
+        }
+        Some(_) => {
+            return Err(Classification::Indeterminate {
+                reason: "用户消息的逐块 provenance 数量不匹配或格式损坏".into(),
+            })
+        }
+    };
+    if origin_from_kinds.is_some()
+        && origin_from_blocks.is_some()
+        && origin_from_kinds != origin_from_blocks
+    {
+        return Err(Classification::Indeterminate {
+            reason: "用户消息的 content_item_kinds 与逐块 provenance 冲突".into(),
+        });
+    }
+    match origin_from_kinds.or(origin_from_blocks) {
+        Some(origin) => Ok(origin),
+        None => Err(Classification::Indeterminate {
+            reason: "用户消息缺少可验证的来源标记 content_item_kinds".into(),
+        }),
+    }
+}
+
+struct ExtractedUserContent {
+    text: String,
+    has_real_text_block: bool,
+    omitted: OmittedCounts,
+}
+
+fn is_image_open_tag(block: &Value) -> bool {
+    if block["type"] != "input_text" {
+        return false;
+    }
+    let Some((number, suffix)) = block["text"]
+        .as_str()
+        .and_then(|text| text.strip_prefix("<image name=[Image #"))
+        .and_then(|text| text.split_once(']'))
+    else {
+        return false;
+    };
+    let valid_path = suffix
+        .strip_prefix(" path=\"")
+        .and_then(|s| s.strip_suffix("\">"))
+        .is_some_and(|path| !path.is_empty() && !path.contains('"'));
+    !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && (suffix == ">" || valid_path)
+}
+
+/// Codex 0.166+ surrounds an `input_image` with synthetic `input_text` blocks
+/// (`<image name=[Image #N] path="...">` and `</image>`). Strip only complete
+/// 3-block wrappers around a real `input_image` so host paths never leak into
+/// exported `UserText`, while keeping literal user text intact.
+fn extract_user_content(blocks: &[Value]) -> Option<ExtractedUserContent> {
+    let mut text = String::new();
+    let mut has_real_text_block = false;
+    let mut omitted = OmittedCounts::default();
+    let mut remaining = blocks;
+    while let [first, rest @ ..] = remaining {
+        if let [image, close, tail @ ..] = rest {
+            if is_image_open_tag(first)
+                && image.get("type").and_then(Value::as_str) == Some("input_image")
+                && close.get("type").and_then(Value::as_str) == Some("input_text")
+                && close.get("text").and_then(Value::as_str) == Some("</image>")
+            {
+                omitted.attachments += 1;
+                omitted.runtime_injections += 2;
+                remaining = tail;
+                continue;
+            }
+        }
+        match first.get("type").and_then(Value::as_str) {
+            Some("input_text") => {
+                let fragment = first.get("text").and_then(Value::as_str)?;
+                has_real_text_block = true;
+                text.push_str(fragment);
+            }
+            Some("input_image" | "input_file") => {
+                omitted.attachments += 1;
+            }
+            _ => return None,
+        }
+        remaining = rest;
+    }
+    Some(ExtractedUserContent {
+        text,
+        has_real_text_block,
+        omitted,
+    })
+}
+
+fn user_mirror_key(payload: &Value) -> Option<(String, u32)> {
+    if !matches!(user_origin(payload), Ok(UserOrigin::User)) {
+        return None;
+    }
+    let blocks = payload.get("content")?.as_array()?;
+    let extracted = extract_user_content(blocks)?;
+    if !extracted.has_real_text_block && extracted.omitted.attachments == 0 {
+        return None;
+    }
+    Some((extracted.text, extracted.omitted.attachments))
+}
+
+fn classify_user(payload: &Value) -> Classification {
+    match user_origin(payload) {
+        Ok(UserOrigin::Runtime) => return Classification::RuntimeInjection,
+        Ok(UserOrigin::User) => {}
+        Err(indeterminate) => return indeterminate,
+    }
+    let kinds = payload["internal_chat_message_metadata_passthrough"].get("content_item_kinds");
+    let Some(extracted) = payload
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .and_then(extract_user_content)
+    else {
         return Classification::Indeterminate {
-            reason: "user kinds missing".to_string(),
+            reason: "用户消息缺少有效的 input_text 正文块".to_string(),
         };
     };
-    if kinds.is_empty() {
+    if !extracted.has_real_text_block
+        || kinds
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.iter().any(|kind| kind == "user.text"))
+    {
         return Classification::Indeterminate {
-            reason: "user kinds empty".to_string(),
+            reason: "用户消息缺少有效的 input_text 正文块".to_string(),
         };
     }
-    if kinds
-        .iter()
-        .all(|kind| USER_TEXT_KINDS.contains(&kind.as_str()))
-    {
-        let strict = extract_text_strict(payload.get("content").unwrap_or(&Value::Null));
-        if !strict.unknown_types.is_empty() || !strict.has_text_block {
-            return Classification::Indeterminate {
-                reason: "unknown or missing user text block".to_string(),
-            };
-        }
-        return Classification::RealUser {
-            text: strict.text,
-            omitted: strict.omitted,
-        };
-    }
-    if kinds
-        .iter()
-        .all(|kind| RUNTIME_KINDS.contains(&kind.as_str()))
-    {
-        return Classification::RuntimeInjection;
-    }
-    Classification::Indeterminate {
-        reason: format!("unrecognized user kinds: {}", kinds.join(",")),
+    Classification::RealUser {
+        text: extracted.text,
+        omitted: extracted.omitted,
     }
 }
 
@@ -336,7 +589,7 @@ fn classify_assistant(payload: &Value) -> Classification {
         Some("final_answer") => {
             if !all_blocks_are_output_text(payload.get("content")) {
                 return Classification::Indeterminate {
-                    reason: "non-text final block".to_string(),
+                    reason: "最终回复缺少有效的 output_text 正文块".to_string(),
                 };
             }
             let strict = extract_text_strict(payload.get("content").unwrap_or(&Value::Null));
@@ -346,10 +599,10 @@ fn classify_assistant(payload: &Value) -> Classification {
             }
         }
         Some(other) => Classification::Indeterminate {
-            reason: format!("unrecognized phase `{other}`"),
+            reason: format!("无法识别的回复阶段 `{other}`"),
         },
         None => Classification::Indeterminate {
-            reason: "phase unknown".to_string(),
+            reason: "缺少回复阶段 phase，无法确认最终回复".to_string(),
         },
     }
 }
@@ -445,6 +698,47 @@ mod tests {
     }
 
     #[test]
+    fn optional_header_fields_accept_absence_but_reject_corrupt_types() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let path = path.to_str().unwrap();
+        for payload in [json!({}), json!({"id":null,"cli_version":null})] {
+            let record = json!({"type":"session_meta","payload":payload});
+            std::fs::write(path, record.to_string()).unwrap();
+            assert!(CodexRolloutPhaseV1.load_source(path).is_ok());
+        }
+        for payload in [json!({"cli_version":166}), json!({"id":[]}), json!([])] {
+            let record = json!({"type":"session_meta","payload":payload});
+            std::fs::write(path, record.to_string()).unwrap();
+            assert!(matches!(
+                CodexRolloutPhaseV1.load_source(path),
+                Err(MigrationError::SourceUnreadable { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_envelopes_and_untyped_user_blocks() {
+        let unknown = json!({"type":"new_record_type","payload":{}});
+        assert!(matches!(
+            classify_record(&unknown),
+            Classification::Indeterminate { .. }
+        ));
+        let mut user = user_text("question");
+        user["content"] = json!([{"text":"untyped"}]);
+        assert!(matches!(
+            classify_record(&line(user).value),
+            Classification::Indeterminate { .. }
+        ));
+        for kind in ["tool_call", "tool_output"] {
+            assert_eq!(
+                classify_record(&line(json!({"type":kind,"text":"not a final answer"})).value),
+                Classification::ToolEvent
+            );
+        }
+    }
+
+    #[test]
     fn keeps_user_text_and_final_answers_in_order() {
         let session = extract(vec![
             session_meta(),
@@ -470,7 +764,10 @@ mod tests {
             ]
         );
         assert_eq!(session.extraction.rule_id, RULE_ID);
-        assert_eq!(session.extraction.rule_verified_versions, vec!["=0.154.0"]);
+        assert_eq!(
+            session.extraction.rule_verified_versions,
+            vec!["=0.154.0", "=0.166.0"]
+        );
         assert!(session.extraction.open_user_messages.is_empty());
         assert_eq!(
             session.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
@@ -558,7 +855,7 @@ mod tests {
         .expect_err("missing phase must block");
         assert!(matches!(
             error,
-            MigrationError::FinalAnswerIndeterminate { ref reason, .. } if reason == "phase unknown"
+            MigrationError::FinalAnswerIndeterminate { ref reason, .. } if reason == "缺少回复阶段 phase，无法确认最终回复"
         ));
 
         // Last turn: no exemption.
@@ -582,7 +879,7 @@ mod tests {
         assert!(matches!(
             error,
             MigrationError::FinalAnswerIndeterminate { ref reason, .. }
-                if reason.contains("unrecognized user kinds")
+                if reason.contains("来源标记无法识别")
         ));
     }
 
@@ -600,6 +897,35 @@ mod tests {
             json!(["user.text", null]);
         assert!(matches!(
             classify_record(&line(user).value),
+            Classification::Indeterminate { .. }
+        ));
+    }
+
+    #[test]
+    fn item_provenance_must_cover_each_block_and_agree_with_kinds() {
+        let mut user = user_text("question");
+        let meta = "internal_chat_message_metadata_passthrough";
+        user[meta]["content_item_metadata"] = json!([{"provenance":{"type":"harness"}}]);
+        assert!(matches!(
+            classify_user(&user),
+            Classification::Indeterminate { .. }
+        ));
+        user[meta]
+            .as_object_mut()
+            .unwrap()
+            .remove("content_item_kinds");
+        assert_eq!(classify_user(&user), Classification::RuntimeInjection);
+        user[meta]["content_item_metadata"][0]["provenance"]["type"] = json!("user");
+        assert!(matches!(
+            classify_user(&user),
+            Classification::RealUser { .. }
+        ));
+        user["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"input_text","text":"extra"}));
+        assert!(matches!(
+            classify_user(&user),
             Classification::Indeterminate { .. }
         ));
     }
@@ -633,7 +959,7 @@ mod tests {
         assert!(matches!(
             error,
             MigrationError::FinalAnswerIndeterminate { ref reason, .. }
-                if reason == "user kinds missing"
+                if reason == "用户消息缺少可验证的来源标记 content_item_kinds"
         ));
     }
 
@@ -653,7 +979,7 @@ mod tests {
         assert!(matches!(
             error,
             MigrationError::FinalAnswerIndeterminate { ref reason, .. }
-                if reason == "non-text final block"
+                if reason == "最终回复缺少有效的 output_text 正文块"
         ));
     }
 
@@ -783,5 +1109,53 @@ mod tests {
         assert_eq!(first.content_digest, second.content_digest);
         assert_ne!(first.origin.origin_id, second.origin.origin_id);
         assert_ne!(first.snapshot_id, second.snapshot_id);
+    }
+
+    #[test]
+    fn classify_user_strips_synthetic_image_wrappers_and_rejects_image_only_wrappers() {
+        let with_prompt = json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "<image name=[Image #1] path=\"/Users/alice/secret.png\">"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                {"type": "input_text", "text": "</image>"},
+                {"type": "input_text", "text": "解释这张图"}
+            ],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "turn-1",
+                "content_item_kinds": ["user.text", "user.image", "user.text", "user.text"]
+            }
+        });
+        assert_eq!(
+            classify_user(&with_prompt),
+            Classification::RealUser {
+                text: "解释这张图".to_string(),
+                omitted: OmittedCounts {
+                    attachments: 1,
+                    runtime_injections: 2,
+                    ..OmittedCounts::default()
+                },
+            }
+        );
+
+        let image_only = json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "<image name=[Image #1] path=\"/Users/alice/secret.png\">"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                {"type": "input_text", "text": "</image>"}
+            ],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "turn-1",
+                "content_item_kinds": ["user.text", "user.image", "user.text"]
+            }
+        });
+        assert!(matches!(
+            classify_user(&image_only),
+            Classification::Indeterminate { ref reason }
+                if reason == "用户消息缺少有效的 input_text 正文块"
+        ));
     }
 }

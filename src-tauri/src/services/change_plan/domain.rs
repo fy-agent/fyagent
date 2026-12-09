@@ -257,6 +257,8 @@ pub struct ChangePlan {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeJobSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
     pub job_id: String,
     pub execution_id: String,
     pub plan_id: String,
@@ -300,6 +302,7 @@ impl ChangeJobSnapshot {
             created_at: now,
         };
         Self {
+            snapshot_id: None,
             execution_id: job_id.clone(),
             job_id,
             idempotency_key: plan_id.clone(),
@@ -477,6 +480,7 @@ mod tests {
         assert_eq!(serde_json::to_value(plan).unwrap(), fixture["plan"]);
 
         let job = ChangeJobSnapshot {
+            snapshot_id: None,
             job_id: "job-1".into(),
             execution_id: "job-1".into(),
             plan_id: "plan-1".into(),

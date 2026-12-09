@@ -1,4 +1,5 @@
 import type { SkillAssignments } from "./assignments";
+import type { NativeSkillTargetId } from "./skill-discovery";
 import { PROMPT_APP_IDS, SKILL_TARGET_IDS, SKILL_TARGETS } from "./directory";
 
 /** Interpret the existing native structured-error contract without displaying
@@ -89,7 +90,7 @@ export interface DiscoverableSkill {
   name: string;
   description: string;
   directory: string;
-  readmeUrl?: string;
+  readmeUrl?: string | null;
   repoOwner: string;
   repoName: string;
   repoBranch: string;
@@ -153,6 +154,8 @@ export interface DiscoverSkillsPageRequest {
 }
 
 export interface SkillHubSkill {
+  source?: "skillhub";
+  compatibleApps?: NativeSkillTargetId[];
   key: string;
   slug: string;
   name: string;

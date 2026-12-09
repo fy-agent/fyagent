@@ -628,6 +628,16 @@ impl ProviderCredentials {
         Err(invalid())
     }
 
+    /// Discover the active Codex endpoint without materializing a stored SecretRef.
+    pub(crate) fn codex_usage_endpoint(
+        provider: &Provider,
+        snippet: Option<&str>,
+    ) -> Option<String> {
+        let effective = super::live::build_codex_credential_projection(provider, snippet).ok()?;
+        let config = effective.settings_config.get("config")?.as_str()?;
+        crate::codex_config::extract_codex_base_url(config)
+    }
+
     /// Native-only materialization. A bound provider must never fall back to an
     /// inline key, environment value, live file or another provider's reference.
     pub(crate) fn resolve(
@@ -916,6 +926,9 @@ impl ProviderCredentials {
             // must be re-proven with its captured input before deletion.
             if bound.contains(&record.id) || matches!(record.status.as_str(), "deleted" | "pending")
             {
+                continue;
+            }
+            if crate::services::change_snapshot::provider_credential_is_pinned(&record.id)? {
                 continue;
             }
             db.set_provider_credential_status(&record.id, "revoked")?;

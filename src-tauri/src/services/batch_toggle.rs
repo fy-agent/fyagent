@@ -1,0 +1,137 @@
+use std::collections::BTreeMap;
+
+use indexmap::{map::Entry, IndexMap};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::error::AppError;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchToggleOperation {
+    pub id: String,
+    pub target: String,
+    pub enabled: bool,
+    /// Optional MCP library identity observed by the caller before confirmation.
+    #[serde(default)]
+    pub expected_identity: Option<Value>,
+}
+
+pub(crate) fn check_limit(count: usize) -> Result<(), AppError> {
+    if count > 512 {
+        return Err(AppError::InvalidInput("单次最多分配 512 项".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize(
+    operations: Option<Vec<BatchToggleOperation>>,
+    ids: Option<Vec<String>>,
+    target: Option<String>,
+    enabled: Option<bool>,
+    expected_identities: Option<BTreeMap<String, Value>>,
+    parse_target: impl Fn(&str) -> Result<&'static str, AppError>,
+) -> Result<Vec<BatchToggleOperation>, AppError> {
+    let operations = match operations {
+        Some(operations) if !operations.is_empty() => {
+            check_limit(operations.len())?;
+            operations
+        }
+        Some(operations) if ids.is_none() && target.is_none() && enabled.is_none() => operations,
+        _ => {
+            let (Some(ids), Some(target), Some(enabled)) = (ids, target, enabled) else {
+                return Err(AppError::InvalidInput(
+                    "批量分配缺少条目、目标或启停状态".into(),
+                ));
+            };
+            check_limit(ids.len())?;
+            let target = parse_target(&target)?;
+            ids.into_iter()
+                .map(|id| BatchToggleOperation {
+                    id,
+                    target: target.to_owned(),
+                    enabled,
+                    expected_identity: None,
+                })
+                .collect()
+        }
+    };
+
+    let mut cells = IndexMap::new();
+    for mut op in operations {
+        let target = parse_target(&op.target)?;
+        op.target = target.to_owned();
+        if op.expected_identity.is_none() {
+            op.expected_identity = expected_identities
+                .as_ref()
+                .and_then(|map| map.get(&op.id))
+                .cloned();
+        }
+        match cells.entry((op.id.clone(), target)) {
+            Entry::Vacant(cell) => {
+                cell.insert(op);
+            }
+            Entry::Occupied(cell) => {
+                let previous = cell.get();
+                if op.enabled != previous.enabled
+                    || op.expected_identity != previous.expected_identity
+                {
+                    return Err(AppError::InvalidInput(
+                        "同一条目和目标存在冲突的批量操作".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(cells.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_config::McpTargetId;
+    use serde_json::json;
+
+    fn target_name(target: &str) -> Result<&'static str, AppError> {
+        target.parse::<McpTargetId>().map(McpTargetId::as_str)
+    }
+
+    #[test]
+    fn bulk_assignment_accepts_legacy_arguments_and_per_id_identities() {
+        let identity = json!({"name":"first"});
+        let operations = normalize(
+            None,
+            Some(vec!["a".into(), "b".into(), "a".into()]),
+            Some("Codex".into()),
+            Some(false),
+            Some(BTreeMap::from([("a".into(), identity.clone())])),
+            target_name,
+        )
+        .unwrap();
+        assert_eq!(operations.len(), 2);
+        assert_eq!(operations[0].expected_identity.as_ref(), Some(&identity));
+        assert_eq!(operations[1].expected_identity, None);
+        assert!(operations
+            .iter()
+            .all(|op| op.target == "codex" && !op.enabled));
+        assert!(normalize(None, None, None, None, None, target_name).is_err());
+    }
+
+    #[test]
+    fn bulk_assignment_checks_matrix_duplicates_and_limit_before_writing() {
+        let operation: BatchToggleOperation = serde_json::from_value(json!({
+            "id":"a", "target":"Codex", "enabled":true, "expectedIdentity":{"name":"a"}
+        }))
+        .unwrap();
+        let mut duplicate = operation.clone();
+        duplicate.target = "codex".into();
+        let parse = |operations| normalize(Some(operations), None, None, None, None, target_name);
+        let normalized = parse(vec![operation.clone(), duplicate.clone()]).unwrap();
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].expected_identity, Some(json!({"name":"a"})));
+        duplicate.enabled = false;
+        assert!(parse(vec![operation.clone(), duplicate]).is_err());
+        assert!(parse(vec![operation.clone(); 512]).is_ok());
+        assert!(parse(vec![operation; 513]).is_err());
+    }
+}

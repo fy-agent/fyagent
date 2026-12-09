@@ -41,7 +41,7 @@ export function FailureFeedback({
           )}
           {onReview && (
             <Button type="button" disabled={reviewing} onClick={onReview}>
-              {reviewing ? "正在核对…" : "核对恢复回执"}
+              {reviewing ? "正在核对…" : "重新核对导入结果"}
             </Button>
           )}
         </div>

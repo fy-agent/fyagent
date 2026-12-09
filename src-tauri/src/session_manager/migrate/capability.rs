@@ -4,14 +4,12 @@
 //!
 //! * The matrix is engineering acceptance — what this build has fixture
 //!   evidence for. The user never has to run anything to see it.
-//! * The probe is what is installed on this machine right now.
+//! * The probe reports local CLI availability and native write readiness.
 //!
-//! Exporting and restoring are independent gates. Passing the extraction gate
-//! says a transcript can be read safely; it says nothing about whether the
-//! target can be written. Probing is mandatory rather than reading a
-//! documentation table: the local Grok 1.0.34 help has no `import` even though
-//! the vendor's web reference lists one, so trusting docs would manufacture
-//! support that does not exist.
+//! For Codex, `extraction_supported` advertises the file reader. Export checks
+//! the selected rollout's source metadata and record structure, independently
+//! of which CLI is installed. Native restoration needs local version and
+//! store evidence from the target installation.
 
 use std::time::Duration;
 
@@ -137,6 +135,32 @@ pub fn release_capability_matrix() -> Vec<ReleaseCapability> {
 /// up reporting the version of one installation while a write goes to
 /// another.
 pub fn probe_local_provider(provider_id: &str) -> MigrationResult<LocalProviderProbe> {
+    let executable = provider_cli_path(provider_id);
+    probe_local_at(provider_id, executable.as_deref())
+}
+
+fn probe_local_at(
+    provider_id: &str,
+    executable: Option<&std::path::Path>,
+) -> MigrationResult<LocalProviderProbe> {
+    match probe_native_provider(provider_id, executable) {
+        Err(error) if provider_id == "codex" => {
+            // A blocked or failed native probe supplies no write evidence.
+            // The file reader can still check a selected rollout independently.
+            log::debug!("Codex native probe unavailable: {error}");
+            let mut probe = build_probe(provider_id, None);
+            probe.installed = executable.is_some();
+            probe.reason_code = Some(error.code().into());
+            Ok(probe)
+        }
+        other => other,
+    }
+}
+
+fn probe_native_provider(
+    provider_id: &str,
+    executable: Option<&std::path::Path>,
+) -> MigrationResult<LocalProviderProbe> {
     if provider_binary(provider_id).is_none() {
         return Err(MigrationError::CapabilityProbeFailed {
             provider_id: provider_id.to_string(),
@@ -152,10 +176,16 @@ pub fn probe_local_provider(provider_id: &str) -> MigrationResult<LocalProviderP
             reason: reason.to_string(),
         });
     }
-    let Some(executable) = provider_cli_path(provider_id) else {
+    let Some(executable) = executable else {
         return Ok(build_probe(provider_id, None));
     };
-    let detected = detect_version(&executable)?;
+    let detected = detect_version(executable)?;
+    if provider_id == "codex" && detected.is_none() {
+        return Err(MigrationError::CapabilityProbeFailed {
+            provider_id: provider_id.into(),
+            reason: "Codex executable did not report a usable version".into(),
+        });
+    }
     let mut probe = build_probe(provider_id, detected);
     if provider_id == "codex" && probe.write_supported {
         apply_codex_store_gate(&mut probe, &crate::codex_config::get_codex_config_dir());
@@ -174,8 +204,8 @@ fn apply_codex_store_gate(probe: &mut LocalProviderProbe, home: &std::path::Path
 }
 
 /// Run `<cli> --version` with a deadline. `Ok(None)` means the executable
-/// answered without a parseable version, which is different from a probe that
-/// failed to run.
+/// did not start or supplied no parseable version. Timeouts and incomplete
+/// output are reported as probe failures.
 pub fn detect_version(executable: &std::path::Path) -> MigrationResult<Option<String>> {
     let shown = executable.display().to_string();
     let mut command = std::process::Command::new(executable);
@@ -209,6 +239,11 @@ pub fn build_probe(provider_id: &str, detected: Option<String>) -> LocalProvider
         .extraction_rule
         .as_ref()
         .map(|rule| {
+            // Codex export validates the selected rollout's version and
+            // records. The installed CLI may have never created that file.
+            if provider_id == "codex" {
+                return true;
+            }
             let verified: Vec<&str> = rule.verified_versions.iter().map(String::as_str).collect();
             version_satisfies(detected.as_deref(), &verified)
         })
@@ -242,10 +277,11 @@ pub fn build_probe(provider_id: &str, detected: Option<String>) -> LocalProvider
     }
 }
 
-/// The export gate, used before reading a source session.
+/// Check a provider whose extraction needs local CLI evidence (currently Hermes).
+/// Codex previews go straight to the source reader without starting a CLI.
 pub fn require_extraction_gate(provider_id: &str) -> MigrationResult<LocalProviderProbe> {
     let probe = probe_local_provider(provider_id)?;
-    if !probe.installed {
+    if !probe.installed && !probe.extraction_supported {
         return Err(MigrationError::ProviderNotInstalled {
             provider_id: provider_id.to_string(),
         });
@@ -281,8 +317,8 @@ pub fn require_extraction_gate(provider_id: &str) -> MigrationResult<LocalProvid
 
 /// The restore gate. Passing the export gate does not imply this one.
 pub fn require_write_gate(provider_id: &str) -> MigrationResult<LocalProviderProbe> {
-    let probe = probe_local_provider(provider_id)?;
-    validate_write_probe(probe)
+    let executable = provider_cli_path(provider_id);
+    validate_write_probe(probe_native_provider(provider_id, executable.as_deref())?)
 }
 
 fn validate_write_probe(probe: LocalProviderProbe) -> MigrationResult<LocalProviderProbe> {
@@ -502,9 +538,10 @@ mod tests {
         assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
 
         let unsupported = probe_at("0.155.0");
+        assert!(unsupported.extraction_supported);
         assert_eq!(
             unsupported.reason_code.as_deref(),
-            Some("extractionRuleVersionMismatch")
+            Some("providerVersionUnsupported")
         );
         assert!(matches!(
             validate_write_probe(unsupported),
@@ -513,16 +550,57 @@ mod tests {
     }
 
     #[test]
-    fn an_unverified_version_closes_both_gates() {
-        let codex = build_probe("codex", Some("0.155.0".to_string()));
-        assert!(!codex.extraction_supported);
+    fn codex_release_matrix_keeps_source_fixture_versions_separate_from_restore_evidence() {
+        let row = release_capability("codex");
         assert_eq!(
-            codex.reason_code.as_deref(),
-            Some("extractionRuleVersionMismatch")
+            row.extraction_rule.unwrap().verified_versions,
+            ["=0.154.0", "=0.166.0"]
         );
+        for (_, versions) in row.verified_stages {
+            assert_eq!(versions, ["=0.154.0"]);
+        }
+    }
 
+    #[test]
+    fn codex_file_reader_is_available_independently_of_the_native_writer() {
+        for version in ["0.155.0", "0.166.0", "0.170.0", "1.0.0"] {
+            let codex = build_probe("codex", Some(version.into()));
+            assert!(codex.extraction_supported);
+            assert!(!codex.write_supported);
+            assert_eq!(
+                codex.reason_code.as_deref(),
+                Some("providerVersionUnsupported")
+            );
+        }
+        let missing = build_probe("codex", None);
+        assert!(missing.extraction_supported);
+        assert!(!missing.installed && !missing.write_supported);
+        assert_eq!(missing.reason_code.as_deref(), Some("providerNotInstalled"));
+    }
+
+    #[test]
+    fn unusable_codex_executable_reports_only_file_reader_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex");
+        std::fs::write(&path, "unusable executable").unwrap();
+
+        let probe = probe_local_at("codex", Some(&path)).unwrap();
+        assert!(probe.installed && probe.extraction_supported);
+        assert!(!probe.write_supported);
+        assert_eq!(probe.detected_version, None);
+        assert_eq!(probe.reason_code.as_deref(), Some("capabilityProbeFailed"));
+        assert_eq!(
+            probe_native_provider("codex", Some(&path))
+                .unwrap_err()
+                .code(),
+            "capabilityProbeFailed"
+        );
+    }
+
+    #[test]
+    fn unverified_opencode_version_keeps_both_local_gates_closed() {
         let opencode = build_probe("opencode", Some("1.19.0".to_string()));
-        assert!(!opencode.write_supported);
+        assert!(!opencode.extraction_supported && !opencode.write_supported);
     }
 
     #[test]

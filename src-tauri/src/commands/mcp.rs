@@ -1,16 +1,17 @@
 #![allow(non_snake_case)]
 
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use std::str::FromStr;
 
 use crate::app_config::{AppType, McpTargetId};
 use crate::claude_mcp;
 use crate::mcp::{McpImportReport, McpServerView};
+use crate::services::batch_toggle::{self, BatchToggleOperation};
 use crate::services::mcp_remote_probe::{self, RemoteMcpProbeResult};
 use crate::services::McpService;
 use crate::store::AppState;
@@ -200,6 +201,34 @@ pub async fn toggle_mcp_app(
 ) -> Result<(), String> {
     let target = McpTargetId::from_str(&app).map_err(|e| e.to_string())?;
     McpService::toggle_target(&state, &server_id, target, enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn batch_toggle_mcp_app(
+    app_handle: AppHandle,
+    ids: Option<Vec<String>>,
+    target: Option<String>,
+    enabled: Option<bool>,
+    operations: Option<Vec<BatchToggleOperation>>,
+    expected_identities: Option<BTreeMap<String, serde_json::Value>>,
+) -> Result<serde_json::Value, String> {
+    let operations = batch_toggle::normalize(
+        operations,
+        ids,
+        target,
+        enabled,
+        expected_identities,
+        |target| McpTargetId::from_str(target).map(McpTargetId::as_str),
+    )
+    .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        crate::services::mcp::bulk_assignment::apply_operations(&state, &operations)
+            .map(|snapshot_id| serde_json::json!({"snapshotId":snapshot_id}))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "无法完成 MCP 批量分配".to_owned())?
 }
 
 /// 从所有应用导入 MCP 服务器（复用已有的导入逻辑）

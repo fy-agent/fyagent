@@ -700,7 +700,9 @@ pub(crate) async fn query_grok_quota(
 
 /// grokbuild 的订阅额度入口（由 `subscription::get_subscription_quota` 分发）
 pub(crate) async fn get_grok_subscription_quota() -> Result<SubscriptionQuota, String> {
-    let (token, status, message) = read_grok_credentials();
+    let (token, status, message) = tokio::task::spawn_blocking(read_grok_credentials)
+        .await
+        .map_err(|_| "Credential read interrupted".to_owned())?;
 
     match status {
         CredentialStatus::NotFound => Ok(SubscriptionQuota::not_found("grokbuild")),

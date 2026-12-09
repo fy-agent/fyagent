@@ -276,7 +276,9 @@ impl PromptService {
         // Read the latest ID first, then verify the scope captured that
         // operation; reversing the order would reopen the receipt race window.
         let recovery_after = Self::prompt_file_recovery_id(target_path).map_err(|error| {
-            AppError::Message(format!("live 文件已写入，但读取恢复回执失败：{error}"))
+            AppError::Message(format!(
+                "live 文件已写入，但读取提示词保存记录失败：{error}"
+            ))
         })?;
         let expected_postimage =
             crate::config::file_mutation_expected_hash(target_path).map_err(|error| {
@@ -305,14 +307,12 @@ impl PromptService {
             return Ok(());
         }
         let Some(receipt_id) = recovery_after else {
-            return Err(AppError::Message(
-                "找不到本次提示词文件写入的恢复回执".to_string(),
-            ));
+            return Err(AppError::Message("未找到本次提示词的保存记录".to_string()));
         };
         let recovery = crate::config::file_recovery(target_path)?;
         if recovery.as_ref().map(|entry| entry.receipt_id.as_str()) != Some(receipt_id.as_str()) {
             return Err(AppError::Message(
-                "提示词文件恢复回执已变化，保留当前文件并停止补偿".to_string(),
+                "提示词保存记录已变化，已保留当前文件".to_string(),
             ));
         }
         match recovery.filter(|entry| entry.can_restore) {
@@ -590,8 +590,6 @@ mod tests {
 
     impl TestHome {
         fn set(path: &Path) -> Self {
-            #[cfg(target_os = "windows")]
-            crate::initialize_windows_user_context().expect("Windows test user context");
             let previous_home = std::env::var_os("FYAGENT_TEST_HOME");
             let mut guard = Self {
                 previous_home,

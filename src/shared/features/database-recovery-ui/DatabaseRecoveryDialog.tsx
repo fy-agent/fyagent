@@ -13,34 +13,29 @@ import { useDatabaseRecoverySession } from "./useDatabaseRecoverySession";
 
 import "./database-recovery.css";
 
-const failureCopy: Record<DatabaseRestoreOutcome["resultCode"], string> = {
-  restored:
-    "数据库已恢复并完成读取检查。请重新打开相关页面，检查账号、模型和历史记录。",
-  precheckFailed:
-    "备份检查未通过，当前数据库未被替换。请确认所选备份仍可读取。",
-  candidateFailed:
-    "备份未能完成恢复准备，当前数据库未被替换。请保留原备份，检查版本兼容性和磁盘空间。",
-  archiveFailed:
-    "旧历史记录未能完成归档，当前数据库未被替换。请检查磁盘空间和写入权限。",
-  safetyBackupFailed:
-    "未能建立可读取的恢复前备份，当前数据库未被替换。请检查磁盘空间和备份目录权限。",
-  publishFailed: "数据库替换未完成。",
-  readbackFailed:
-    "数据库已替换，但读取检查未完成。请保留恢复前备份，刷新检查，勿重复恢复。",
-  workerLost: "恢复操作中断，未能取得完整结果。",
-};
-
 function resultCopy(outcome: DatabaseRestoreOutcome): string {
   if (outcome.publication === "unknown") {
-    return "无法确认数据库是否已替换。请保留现有数据库和备份，刷新检查，勿重复恢复。";
+    return "无法确认数据库是否已替换。请保留现有数据库和备份，可检查当前数据库，勿重复恢复。";
   }
-  if (outcome.resultCode === "workerLost") {
-    return "数据库已替换，但恢复操作中断，读取检查未完成。请保留恢复前备份，刷新检查，勿重复恢复。";
+  if (outcome.resultCode === "restored") {
+    return "数据库已恢复并完成读取检查。请重新打开相关页面核对配置与记录。";
   }
-  if (outcome.resultCode === "publishFailed") {
-    return "数据库替换未完成，已确认当前数据库未被替换。处理故障后可重试一次。";
+  if (
+    outcome.resultCode === "readbackFailed" ||
+    outcome.resultCode === "workerLost"
+  ) {
+    return "数据库已替换，但读取检查未完成。请保留恢复前备份并检查当前数据库，勿重复恢复。";
   }
-  return failureCopy[outcome.resultCode];
+  if (outcome.resultCode === "precheckFailed") {
+    return "备份文件未通过安全预检，已阻止恢复，当前数据库未被替换。请换选其他备份或刷新后重试。";
+  }
+  if (
+    outcome.resultCode === "safetyBackupFailed" ||
+    outcome.resultCode === "archiveFailed"
+  ) {
+    return "恢复前备份或目录写入失败，当前数据库未被替换。请检查磁盘空间和权限后重试。";
+  }
+  return "恢复未完成，当前数据库未被替换。检查磁盘空间与版本兼容性后可重试一次。";
 }
 
 /** The composition owner must retain this controlled component across closes. */
@@ -73,7 +68,7 @@ export function DatabaseRecoveryDialog({
         if (!next) close();
       }}
       title="本机备份与恢复"
-      description="恢复会用所选 .db 副本替换本机数据库。替换前会保存当前数据库副本；最新本机恢复记录会保留。"
+      description="用所选 .db 备份替换当前本机数据库；替换前会自动备份现有数据库。"
       size="comfortable"
       presentationKey={
         session.restoring
@@ -165,7 +160,8 @@ export function DatabaseRecoveryDialog({
         {session.selected && !session.writesBlocked && !session.restoring && (
           <p>
             确认后将恢复 <code>{session.selected}</code>
-            。原副本会保留，本机凭据仍受当前设备绑定限制。
+            ；原副本会保留。若包含本机加密凭据，迁移到其他设备后需重新登录；旧版明文密钥仍需妥善保管，请勿分享
+            .db 备份。
           </p>
         )}
         {session.restoring && (
@@ -197,54 +193,50 @@ export function DatabaseRecoveryDialog({
             )}
             {session.outcome.warnings.includes("retentionFailed") && (
               <p>
-                备份清理未完成，恢复前备份仍已保留。请保留这些文件，检查备份目录。
+                旧备份清理未完成，恢复前备份已保留。请保留这些文件并检查备份目录。
               </p>
             )}
           </InlineNotice>
         )}
         {session.unconfirmed && !session.restoring && (
           <InlineNotice tone="warning">
-            无法确认数据库是否已替换。请保留现有数据库和备份，刷新检查，勿重复恢复。
+            无法确认数据库是否已替换。请保留现有数据库和备份，可检查当前数据库，勿重复恢复。
           </InlineNotice>
         )}
         {session.retryExhausted &&
           session.outcome?.publication === "notCommitted" && (
             <p>
-              本次重试已用完。请保留现有数据库和备份，处理故障后重新启动应用再检查。
+              本次重试已用完。请保留现有数据库和备份，处理问题后重启应用再检查。
             </p>
           )}
-        {session.writesBlocked && !session.restoring && (
-          <p>
-            本次恢复操作已结束，可点「刷新备份」查看最新备份列表或重启应用核对状态。
-          </p>
-        )}
+        {session.writesBlocked &&
+          !session.restoring &&
+          session.outcome?.resultCode !== "restored" && (
+            <p>
+              刷新仅重新读取备份列表，不会再次替换数据库；列表可读不能确认数据库内容已恢复。
+            </p>
+          )}
         {session.readability && (
           <InlineNotice
             tone={session.readability.state === "readable" ? "info" : "warning"}
           >
             {session.readability.state === "readable"
-              ? "当前数据库读取正常。"
-              : "暂时无法读取当前数据库，请保留现有备份并检查磁盘权限后重试。"}
+              ? "当前数据库可读取。此检查不能确认它已恢复为所选副本，原恢复结果仍保留。"
+              : "无法确认当前数据库可读取。请保留数据库和备份，检查磁盘与权限后再试。"}
           </InlineNotice>
         )}
         <details className="fy-database-recovery-types">
-          <summary>文件用途与限制</summary>
-          <dl>
-            <dt>配置迁移包</dt>
-            <dd>
-              迁移可移植的连接配置，不包含 API Key、账户绑定和本机专属设置。
-            </dd>
-            <dt>私有 .db 副本</dt>
-            <dd>
-              无损保存本机数据库，可能含登录凭据，请勿分享；恢复时会保留最新本机恢复记录。
-            </dd>
-            <dt>脱敏 SQL</dt>
-            <dd>用于导出可迁移数据，不包含完整凭据，不能代替私有 .db 副本。</dd>
-            <dt>云快照</dt>
-            <dd>
-              用于跨设备同步；本机绑定的凭据和恢复记录不能直接在其他设备复用。
-            </dd>
-          </dl>
+          <summary>恢复前说明与限制</summary>
+          <ul className="fy-database-recovery-notes">
+            <li>
+              <strong>私有 .db 备份</strong>
+              ：完整保存本机数据库，可能含登录凭据，请勿分享；若包含本机加密凭据，迁移到其他设备后需重新登录，旧版明文密钥仍需妥善保管。
+            </li>
+            <li>
+              <strong>换机迁移</strong>
+              ：如需将配置带到新电脑，请使用顶部「环境迁移与远程推送」导出换机迁移包。
+            </li>
+          </ul>
         </details>
       </div>
     </Dialog>

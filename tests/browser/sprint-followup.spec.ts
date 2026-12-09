@@ -165,8 +165,10 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
           "scan_unmanaged_skills",
           "import_skills_from_apps",
           "toggle_skill_app",
+          "batch_toggle_skill_app",
           "get_mcp_servers",
           "toggle_mcp_app",
+          "batch_toggle_mcp_app",
         ];
         if (scenario === "sessions")
           handled.push(
@@ -237,6 +239,44 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
             row.apps[target] = Boolean(payload.enabled);
             return true;
           }
+          case "batch_toggle_skill_app": {
+            const operations = Array.isArray(payload.operations)
+              ? (payload.operations as Array<{
+                  id: string;
+                  target: string;
+                  enabled: boolean;
+                }>)
+              : (Array.isArray(payload.ids)
+                  ? (payload.ids as string[])
+                  : []
+                ).map((id) => ({
+                  id,
+                  target: String(payload.target),
+                  enabled: Boolean(payload.enabled),
+                }));
+            let changed = false;
+            for (const op of operations) {
+              const row = skills.find((skill) => skill.id === op.id);
+              const target = String(op.target);
+              const enabled = Boolean(op.enabled);
+              if (
+                !row ||
+                !targets.includes(target) ||
+                row.readOnlyTargets.includes(target)
+              ) {
+                throw new Error("Synthetic target guard refused mutation");
+              }
+              if (row.apps[target] !== enabled) {
+                row.apps[target] = enabled;
+                changed = true;
+              }
+            }
+            return observed(event, {
+              snapshotId: changed
+                ? "11111111-1111-4111-8111-111111111111"
+                : null,
+            });
+          }
           case "get_mcp_servers":
             return observed(event, servers);
           case "toggle_mcp_app": {
@@ -250,6 +290,36 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
             if (id === "mismatch" && mcpWriteCounts[id] === 1) return undefined;
             row.apps[String(payload.app)] = Boolean(payload.enabled);
             return undefined;
+          }
+          case "batch_toggle_mcp_app": {
+            const ids = Array.isArray(payload.ids)
+              ? (payload.ids as string[])
+              : [];
+            const target = String(payload.target);
+            const enabled = Boolean(payload.enabled);
+            if (!targets.includes(target))
+              throw new Error("Unknown synthetic MCP target");
+            let changed = false;
+            for (const id of ids) {
+              const row = servers[id];
+              if (!row) throw new Error("Unknown synthetic MCP server");
+              mcpWriteCounts[id] = (mcpWriteCounts[id] ?? 0) + 1;
+              if (
+                (id === "throw" || id === "mismatch") &&
+                mcpWriteCounts[id] === 1
+              ) {
+                continue;
+              }
+              if (row.apps[target] !== enabled) {
+                row.apps[target] = enabled;
+                changed = true;
+              }
+            }
+            return observed(event, {
+              snapshotId: changed
+                ? "22222222-2222-4222-8222-222222222222"
+                : null,
+            });
           }
           case "list_restore_attempts":
             return observed(event, [attempt]);
@@ -387,15 +457,27 @@ test("Skills imports one of seventy only after preview confirmation, then verifi
     .selectOption("codex");
   await bulk.getByRole("button", { name: "选择筛选结果", exact: true }).click();
   await bulk.getByRole("button", { name: "预览所选 · 1", exact: true }).click();
-  expect(writes(await snapshot(page), "toggle_skill_app")).toHaveLength(0);
+  expect(writes(await snapshot(page), "batch_toggle_skill_app")).toHaveLength(
+    0,
+  );
   await bulk.getByRole("button", { name: "确认执行 · 1", exact: true }).click();
   await expect(
     bulk.getByText("完成：分配状态已读回", { exact: true }),
   ).toBeVisible();
   const finished = await snapshot(page);
   expect(
-    writes(finished, "toggle_skill_app").map((event) => event.payload),
-  ).toEqual([{ id: "local:sprint-directory-69", app: "codex", enabled: true }]);
+    writes(finished, "batch_toggle_skill_app").map((event) => event.payload),
+  ).toEqual([
+    expect.objectContaining({
+      operations: [
+        expect.objectContaining({
+          id: "local:sprint-directory-69",
+          target: "codex",
+          enabled: true,
+        }),
+      ],
+    }),
+  ]);
   expect(finished.skillApps["local:sprint-directory-69"]).toEqual({
     ...imported.skillApps["local:sprint-directory-69"],
     codex: true,
@@ -405,7 +487,7 @@ test("Skills imports one of seventy only after preview confirmation, then verifi
   );
   const finalSkillWrite = finished.events
     .map((event) => event.command)
-    .lastIndexOf("toggle_skill_app");
+    .lastIndexOf("batch_toggle_skill_app");
   expect(
     finished.events
       .slice(finalSkillWrite + 1)
@@ -438,7 +520,7 @@ test("MCP preserves partial results and retries only failures, including a misma
   await dialog
     .getByRole("button", { name: "预览所选 · 3", exact: true })
     .click();
-  expect(writes(await snapshot(page), "toggle_mcp_app")).toHaveLength(0);
+  expect(writes(await snapshot(page), "batch_toggle_mcp_app")).toHaveLength(0);
   await dialog
     .getByRole("button", { name: "确认执行 · 3", exact: true })
     .click();
@@ -456,8 +538,8 @@ test("MCP preserves partial results and retries only failures, including a misma
   ).toHaveCount(0);
   const first = await snapshot(page);
   expect(
-    writes(first, "toggle_mcp_app").map((event) => event.payload.serverId),
-  ).toEqual(["success", "throw", "mismatch"]);
+    writes(first, "batch_toggle_mcp_app").map((event) => event.payload.ids),
+  ).toEqual([["success", "throw", "mismatch"]]);
   expect(first.mcpApps.success.codex).toBe(true);
   expect(first.mcpApps.throw.codex).toBe(false);
   expect(first.mcpApps.mismatch.codex).toBe(false);
@@ -478,10 +560,10 @@ test("MCP preserves partial results and retries only failures, including a misma
   ).toHaveCount(2);
   const last = await snapshot(page);
   expect(
-    writes(last, "toggle_mcp_app")
-      .slice(3)
-      .map((event) => event.payload.serverId),
-  ).toEqual(["throw", "mismatch"]);
+    writes(last, "batch_toggle_mcp_app")
+      .slice(1)
+      .map((event) => event.payload.ids),
+  ).toEqual([["throw", "mismatch"]]);
   expect(last.mcpApps).toEqual(
     Object.fromEntries(
       Object.entries(first.mcpApps).map(([id, state]) => [
@@ -492,7 +574,7 @@ test("MCP preserves partial results and retries only failures, including a misma
   );
   const lastWrite = last.events
     .map((event) => event.command)
-    .lastIndexOf("toggle_mcp_app");
+    .lastIndexOf("batch_toggle_mcp_app");
   expect(
     last.events
       .slice(lastWrite + 1)
@@ -545,7 +627,7 @@ test("linked observation explains protection and keeps the ordinary target writa
   await expectHealthyPage(page, health);
 });
 
-test("Sessions keeps attempt stage facts inside collapsible diagnostics without retired self-attestation", async ({
+test("Sessions collapses technical stage facts inside advanced diagnostics and omits manual attestation form", async ({
   page,
 }) => {
   await installSprintFixture(page, "sessions");
@@ -557,9 +639,11 @@ test("Sessions keeps attempt stage facts inside collapsible diagnostics without 
     .getByRole("listitem")
     .click();
   await expect(
-    page.getByRole("button", { name: "标记：我已手动续聊" }),
+    page.getByRole("button", { name: "标记：我已手动续聊", exact: true }),
   ).toHaveCount(0);
-  await page.getByText("诊断与验证详情", { exact: true }).click();
+  const diagnostics = page.locator("details.fy-advanced-diagnostics");
+  await expect(diagnostics).not.toHaveAttribute("open", "");
+  await diagnostics.locator("summary").click();
   const stages = page.getByRole("region", {
     name: "会话能力与恢复阶段",
     exact: true,
@@ -575,5 +659,34 @@ test("Sessions keeps attempt stage facts inside collapsible diagnostics without 
   const state = await snapshot(page);
   expect(state.attemptStage).toBe("nextTurnRequestVerified");
   expect(writes(state, "record_user_attestation")).toHaveLength(0);
+  for (const [index, label] of [
+    "包导入",
+    "目标写入",
+    "目标读回",
+    "实机闭环",
+  ].entries()) {
+    const fact = stages.getByText(label, { exact: true });
+    const value = fact.locator("xpath=following-sibling::dd[1]");
+    await value.scrollIntoViewIfNeeded();
+    await value.evaluate((element) =>
+      element.scrollIntoView({ block: "center", inline: "nearest" }),
+    );
+    await expect(fact).toBeInViewport();
+    await expect(value).toBeInViewport({ ratio: 1 });
+    await captureSprintEvidence(
+      page,
+      `sprint-session-fact-${index + 1}-900x600.png`,
+    );
+  }
+  const requestFact = stages.getByText(
+    "系统已验证下一轮请求；真实回复尚未核验",
+    { exact: true },
+  );
+  await requestFact.scrollIntoViewIfNeeded();
+  await expect(requestFact).toBeInViewport();
+  await captureSprintEvidence(
+    page,
+    "sprint-session-facts-loop-view-900x600.png",
+  );
   await expectHealthyPage(page, health);
 });

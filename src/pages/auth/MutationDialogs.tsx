@@ -144,7 +144,7 @@ function connectionActionCopy(
             : `断开 ${consumer} 的账号连接？`,
         description:
           connection.authStatus === "disconnected"
-            ? "将恢复原有的第三方模型配置，账号仍会保存在“账号”中。"
+            ? "将恢复 Codex 原来的第三方模型来源，不会删除已保存的账号。"
             : "账号仍会保存在“账号”中，其他软件连接不受影响。",
       };
     case "switch_to_official":
@@ -357,13 +357,14 @@ function ConnectionActionDialogContent({
                 ) ? (
                   <p>
                     {action === "disconnect"
-                      ? "断开后会恢复原有的第三方模型配置，已保存的服务商配置保持不变。"
-                      : "连接后 Codex 将使用官方账号登录，已保存的第三方模型配置保持不变。"}
+                      ? "断开后会恢复 Codex 原来的第三方模型来源，已保存的第三方服务商配置保持不变。"
+                      : "连接后 Codex 将默认使用官方账号，已保存的第三方服务商配置会完整保留。"}
                   </p>
                 ) : action === "connect_account" ||
                   action === "switch_account" ? (
                   <p>
-                    Codex 将使用官方账号登录，已保存的第三方模型配置保持不变。
+                    Codex
+                    当前已默认使用官方登录，已保存的第三方服务商配置及其他设置保持不变。
                   </p>
                 ) : null
               ) : null}
