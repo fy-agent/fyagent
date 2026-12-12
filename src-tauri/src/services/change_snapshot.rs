@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
+pub(crate) mod receipts;
 mod recovery;
 mod storage;
 mod undo;

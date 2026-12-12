@@ -7,14 +7,15 @@
 
 use crate::config::{atomic_write_private, get_home_dir};
 use crate::error::AppError;
+use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
 use crate::services::change_snapshot::{transaction_lock, SnapshotDraft};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValueSerde;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
@@ -633,10 +634,63 @@ pub fn preview_omp_save(plan: &OmpSavePlan) -> Result<OmpSavePreview, AppError> 
     Ok(preview)
 }
 
+#[cfg(test)]
 pub fn apply_omp_save(request: &OmpApplyConfirmation) -> Result<OmpSaveResult, AppError> {
+    apply_omp_tracked(request, None).0.map(|(saved, _)| saved)
+}
+
+pub(crate) fn apply_omp_tracked(
+    request: &OmpApplyConfirmation,
+    expected_revision: Option<&str>,
+) -> (
+    Result<(OmpSaveResult, OmpRollbackCheckpoint), AppError>,
+    TargetReceipt,
+) {
+    let mut receipt =
+        TargetReceipt::failure("omp", Stage::Lock, "lock_unavailable", Outcome::NotWritten);
+    let result = apply_omp_inner(request, expected_revision, &mut receipt);
+    match &result {
+        Ok((saved, _)) => {
+            receipt = TargetReceipt::confirmed("omp", saved.snapshot_id.clone()).revisions(
+                receipt.before_revision,
+                Some(format!(
+                    "{}|{}",
+                    saved.models_revision, saved.config_revision
+                )),
+            );
+        }
+        Err(error) => {
+            let mut failed =
+                TargetReceipt::from_error("omp", receipt.stage, error, receipt.outcome);
+            failed.before_revision = receipt.before_revision;
+            failed.snapshot_id = receipt.snapshot_id;
+            if failed.outcome == Outcome::RollbackVerified {
+                failed.after_revision = Some(failed.before_revision.clone());
+            }
+            receipt = failed;
+        }
+    }
+    (result, receipt)
+}
+
+fn apply_omp_inner(
+    request: &OmpApplyConfirmation,
+    expected_revision: Option<&str>,
+    receipt: &mut TargetReceipt,
+) -> Result<(OmpSaveResult, OmpRollbackCheckpoint), AppError> {
     let _transaction = transaction_lock()?;
     let _guard = lock_omp_file()?;
+    receipt.stage = Stage::PathPolicy;
     let prepared = take_pending_plan(request)?;
+    receipt.before_revision = format!(
+        "{}|{}",
+        prepared.models_before.revision, prepared.config_before.revision
+    );
+    if expected_revision.is_some_and(|revision| revision != receipt.before_revision) {
+        return Err(AppError::Conflict("omp preview revision changed".into()));
+    }
+    verify_prepared_preimage(&prepared)?;
+    receipt.stage = Stage::Snapshot;
     let mut expected = Vec::new();
     if prepared.models_changed {
         expected.push((
@@ -662,9 +716,32 @@ pub fn apply_omp_save(request: &OmpApplyConfirmation) -> Result<OmpSaveResult, A
     )?;
     verify_prepared_preimage(&prepared)?;
     draft.stage_recovery(&serde_json::Value::Null)?;
-    apply_prepared_save(&prepared, &mut draft)?;
+    apply_prepared_save(&prepared, &mut draft, receipt)?;
+    receipt.stage = Stage::Snapshot;
+    receipt.outcome = Outcome::Unknown;
     let snapshot = draft.commit_expected(serde_json::Value::Null, &expected)?;
-    result_success(prepared, snapshot.map(|entry| entry.snapshot_id))
+    receipt.snapshot_id = snapshot.map(|entry| entry.snapshot_id);
+    receipt.stage = Stage::Readback;
+    let saved = result_success(&prepared, receipt.snapshot_id.clone())?;
+    // Build compensation exclusively from the admitted preimages and the
+    // exact bytes this writer published, never from a later external edit.
+    let checkpoint = OmpRollbackCheckpoint {
+        models_path: prepared.models_before.path,
+        models_existed: prepared.models_before.existed,
+        models_preimage: prepared.models_before.bytes,
+        written_models_hash: prepared
+            .models_changed
+            .then(|| content_hash(&prepared.patched_models)),
+        config_path: prepared.config_before.path,
+        config_existed: prepared.config_before.existed,
+        config_preimage: prepared.config_before.bytes,
+        written_config_hash: prepared
+            .patched_config
+            .as_deref()
+            .filter(|_| prepared.config_changed)
+            .map(content_hash),
+    };
+    Ok((saved, checkpoint))
 }
 
 fn prepare_omp_save(plan: &OmpSavePlan) -> Result<PreparedOmpSave, AppError> {
@@ -778,7 +855,9 @@ fn prepare_omp_save(plan: &OmpSavePlan) -> Result<PreparedOmpSave, AppError> {
 fn apply_prepared_save(
     prepared: &PreparedOmpSave,
     draft: &mut SnapshotDraft,
+    receipt: &mut TargetReceipt,
 ) -> Result<(), AppError> {
+    receipt.stage = Stage::PathPolicy;
     if prepared.models_changed {
         ensure_omp_parent_dir(&prepared.paths.models_path)?;
     }
@@ -786,6 +865,7 @@ fn apply_prepared_save(
         ensure_omp_parent_dir(&prepared.config_before.path)?;
     }
 
+    receipt.stage = Stage::Backup;
     if prepared.models_changed {
         write_backup_if_existing(&prepared.models_before)?;
     }
@@ -793,6 +873,7 @@ fn apply_prepared_save(
         write_backup_if_existing(&prepared.config_before)?;
     }
 
+    receipt.stage = Stage::Write;
     if prepared.models_changed {
         if let Err(write_error) = write_private_maybe_fault(
             &prepared.paths.models_path,
@@ -806,10 +887,12 @@ fn apply_prepared_save(
             .is_err()
             {
                 draft.preserve_staged();
+                receipt.outcome = Outcome::Unknown;
             }
             return Err(write_error);
         }
         let expected_models_hash = content_hash(&prepared.patched_models);
+        receipt.stage = Stage::Snapshot;
         if let Err(error) =
             draft.checkpoint_file(&prepared.paths.models_path, Some(&expected_models_hash))
         {
@@ -821,12 +904,17 @@ fn apply_prepared_save(
                 .is_err()
             {
                 draft.preserve_staged();
+                receipt.stage = Stage::Rollback;
+                receipt.outcome = Outcome::RollbackFailed;
+            } else {
+                receipt.outcome = Outcome::RollbackVerified;
             }
             return Err(error);
         }
     }
 
     if prepared.config_changed {
+        receipt.stage = Stage::Write;
         let patched_config = prepared
             .patched_config
             .as_ref()
@@ -854,6 +942,14 @@ fn apply_prepared_save(
             .is_ok();
             if !restored || !config_unchanged {
                 draft.preserve_staged();
+                receipt.stage = Stage::Rollback;
+                receipt.outcome = if !restored {
+                    Outcome::RollbackFailed
+                } else {
+                    Outcome::Unknown
+                };
+            } else if prepared.models_changed {
+                receipt.outcome = Outcome::RollbackVerified;
             }
             if restored {
                 return Err(AppError::Config(format!(
@@ -870,7 +966,7 @@ fn apply_prepared_save(
 }
 
 fn result_success(
-    prepared: PreparedOmpSave,
+    prepared: &PreparedOmpSave,
     snapshot_id: Option<String>,
 ) -> Result<OmpSaveResult, AppError> {
     let models = read_models_snapshot(
@@ -878,6 +974,15 @@ fn result_success(
         &prepared.paths.legacy_json_path,
     )?;
     let config = read_yaml_snapshot(&prepared.paths.config_path, "omp config")?;
+    if models.bytes != prepared.patched_models
+        || config.bytes.as_slice()
+            != prepared
+                .patched_config
+                .as_deref()
+                .unwrap_or(&prepared.config_before.bytes)
+    {
+        return Err(AppError::Conflict("omp readback changed".into()));
+    }
     let provider = parse_providers_from_yaml(&models.bytes)?
         .into_iter()
         .find(|provider| provider.id == prepared.preview.provider.id)
@@ -1379,46 +1484,20 @@ pub(crate) fn apply_omp_provider_direct(
                 current.config_revision.clone(),
             )
         });
-    let models_before = {
-        let paths = resolve_omp_paths()?;
-        read_models_snapshot(&paths.models_path, &paths.legacy_json_path)?
-    };
-    let config_before = {
-        let paths = resolve_omp_paths()?;
-        read_yaml_snapshot(&paths.config_path, "omp config")?
-    };
     let preview = preview_omp_save(&OmpSavePlan {
         provider: patch,
         default_model,
         expected_models_revision,
         expected_config_revision,
     })?;
-    let saved = apply_omp_save(&OmpApplyConfirmation {
-        plan_id: preview.plan_id,
-        plan_digest: preview.plan_digest,
-    })?;
-    let paths = resolve_omp_paths()?;
-    let written_models_hash = saved
-        .models_written
-        .then(|| fs::read(&paths.models_path).ok().map(|b| content_hash(&b)))
-        .flatten();
-    let written_config_hash = saved
-        .config_written
-        .then(|| fs::read(&paths.config_path).ok().map(|b| content_hash(&b)))
-        .flatten();
-    Ok((
-        saved,
-        OmpRollbackCheckpoint {
-            models_path: models_before.path,
-            models_existed: models_before.existed,
-            models_preimage: models_before.bytes,
-            written_models_hash,
-            config_path: config_before.path,
-            config_existed: config_before.existed,
-            config_preimage: config_before.bytes,
-            written_config_hash,
+    apply_omp_tracked(
+        &OmpApplyConfirmation {
+            plan_id: preview.plan_id,
+            plan_digest: preview.plan_digest,
         },
-    ))
+        None,
+    )
+    .0
 }
 
 // ── File utilities ──────────────────────────────────────────────────────────
@@ -1438,9 +1517,8 @@ fn read_models_snapshot(path: &Path, legacy_json_path: &Path) -> Result<FileSnap
 }
 
 fn read_yaml_snapshot(path: &Path, label: &str) -> Result<FileSnapshot, AppError> {
-    match fs::File::open(path) {
-        Ok(_) => {
-            let bytes = read_file_limited(path, label)?;
+    match read_file_limited(path, label)? {
+        Some(bytes) => {
             let content = utf8(&bytes, label)?;
             parse_yaml_strict(content, label)?;
             Ok(FileSnapshot {
@@ -1452,7 +1530,7 @@ fn read_yaml_snapshot(path: &Path, label: &str) -> Result<FileSnapshot, AppError
                 status: OmpFileStatus::Ok,
             })
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileSnapshot {
+        None => Ok(FileSnapshot {
             path: path.to_path_buf(),
             existed: false,
             bytes: Vec::new(),
@@ -1460,30 +1538,16 @@ fn read_yaml_snapshot(path: &Path, label: &str) -> Result<FileSnapshot, AppError
             content_hash: MISSING_REVISION.to_string(),
             status: OmpFileStatus::NotFound,
         }),
-        Err(e) => Err(AppError::io(path, e)),
     }
 }
 
-fn read_file_limited(path: &Path, label: &str) -> Result<Vec<u8>, AppError> {
-    let file = fs::File::open(path).map_err(|e| AppError::io(path, e))?;
-    let metadata = file.metadata().map_err(|e| AppError::io(path, e))?;
-    if metadata.len() > MAX_OMP_FILE_BYTES {
-        return Err(AppError::InvalidInput(format!(
-            "{label} file exceeds the 1 MiB limit: {}",
-            path.display()
-        )));
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_OMP_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| AppError::io(path, e))?;
-    if bytes.len() as u64 > MAX_OMP_FILE_BYTES {
-        return Err(AppError::InvalidInput(format!(
-            "{label} file exceeds the 1 MiB limit: {}",
-            path.display()
-        )));
-    }
-    Ok(bytes)
+fn read_file_limited(path: &Path, label: &str) -> Result<Option<Vec<u8>>, AppError> {
+    crate::config::read_user_file_limited(path, MAX_OMP_FILE_BYTES).map_err(|error| match error {
+        AppError::Config(code) if code == "config_file_size_or_type_invalid" => {
+            AppError::InvalidInput(format!("{label} file exceeds the 1 MiB limit"))
+        }
+        other => other,
+    })
 }
 
 fn utf8<'a>(bytes: &'a [u8], label: &str) -> Result<&'a str, AppError> {
@@ -1518,11 +1582,10 @@ fn random_mac_key() -> [u8; 32] {
 }
 
 fn ensure_content_hash(path: &Path, expected: &str) -> Result<(), AppError> {
-    let actual = match fs::File::open(path) {
-        Ok(_) => content_hash(&read_file_limited(path, "omp file")?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MISSING_REVISION.to_string(),
-        Err(e) => return Err(AppError::io(path, e)),
-    };
+    let actual = read_file_limited(path, "omp file")?
+        .as_deref()
+        .map(content_hash)
+        .unwrap_or_else(|| MISSING_REVISION.to_owned());
     if actual == expected {
         Ok(())
     } else {
@@ -1588,9 +1651,7 @@ fn ensure_omp_parent_dir(path: &Path) -> Result<(), AppError> {
             path.display()
         ))
     })?;
-    if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-    }
+    crate::config::Parent::open(parent, true)?;
     Ok(())
 }
 

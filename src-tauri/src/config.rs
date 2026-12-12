@@ -14,8 +14,8 @@ pub(crate) use trusted_path::{resolved_parent, Identity, Parent};
 
 pub(crate) use recovery::{
     file_mutation_expected_hash, file_mutation_scope, file_recovery, file_restore_scope,
-    read_user_file, restore_file_preimage_if_owned, restore_file_recovery, validate_user_file_path,
-    verified_file_recovery, FileRestoreScope,
+    read_file as read_user_file_limited, read_user_file, restore_file_preimage_if_owned,
+    restore_file_recovery, validate_user_file_path, verified_file_recovery, FileRestoreScope,
 };
 
 /// Native-resolved display metadata. It is deliberately Serialize-only: a
