@@ -253,6 +253,33 @@ fn safety_create_and_verify_failures_leave_no_published_snapshot() -> Result<(),
 
 #[test]
 #[serial]
+fn review501_safety_backup_lost_after_creation_blocks_publication() -> Result<(), AppError> {
+    for replace_with_valid_foreign_db in [false, true] {
+        let home = IsolatedDatabaseHome::new();
+        let db = live_database()?;
+        let selected = selected_backup(&home)?;
+        let tracker = RestoreTracker::new();
+        let result = db.restore_from_backup_tracked_with_hook("selected.db", &tracker, |safety| {
+            let path = safety.unwrap();
+            if replace_with_valid_foreign_db {
+                std::fs::copy(&selected, path).unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(live_value(&db), "live");
+        assert!(result.is_err());
+        assert_eq!(
+            tracker.finish(false).result_code,
+            RestoreResultCode::SafetyBackupFailed
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn missing_disk_recovery_point_blocks_public_restore() -> Result<(), AppError> {
     let home = IsolatedDatabaseHome::new();
     let db = Database::memory()?;
