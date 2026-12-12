@@ -10,7 +10,7 @@ fn rejected() -> AppError {
 }
 
 #[cfg(target_os = "macos")]
-fn trusted_alias(path: &Path, link: &fs::Metadata) -> Result<PathBuf, AppError> {
+fn trusted_alias(path: &Path, lexical: &Path, link: &fs::Metadata) -> Result<PathBuf, AppError> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -26,10 +26,10 @@ fn trusted_alias(path: &Path, link: &fs::Metadata) -> Result<PathBuf, AppError> 
     let designated = [Some(home.as_path()), xdg.as_deref()]
         .into_iter()
         .flatten()
-        .filter(|root| root.is_absolute() && path.starts_with(root))
+        .filter(|root| root.is_absolute() && lexical.starts_with(root))
         .max_by_key(|root| root.components().count());
     let parent = path.parent().ok_or_else(rejected)?;
-    if !system_alias && designated != Some(path) {
+    if !system_alias && designated != Some(lexical) {
         // An explicit override outside HOME may only use a sibling within
         // its own private tree. A dotfiles alias within HOME stays in HOME.
         let boundary = fs::canonicalize(designated.unwrap_or(parent)).map_err(|_| rejected())?;
@@ -57,7 +57,9 @@ pub(crate) fn resolved_parent(parent: &Path) -> Result<PathBuf, AppError> {
         return Err(rejected());
     }
     let mut resolved = PathBuf::new();
+    let mut lexical = PathBuf::new();
     for component in parent.components() {
+        lexical.push(component);
         match component {
             Component::RootDir | Component::Prefix(_) => {
                 resolved.push(component);
@@ -72,7 +74,7 @@ pub(crate) fn resolved_parent(parent: &Path) -> Result<PathBuf, AppError> {
                 return Err(rejected());
                 #[cfg(target_os = "macos")]
                 {
-                    resolved = trusted_alias(&resolved, &meta)?;
+                    resolved = trusted_alias(&resolved, &lexical, &meta)?;
                 }
             }
             Ok(meta) if !meta.is_dir() => return Err(rejected()),
@@ -267,4 +269,23 @@ impl Parent {
     pub(crate) fn remove_if_matches(&self, path: &Path, expected: Identity) {
         let _ = self.remove_checked(path, expected);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[serial_test::serial]
+fn review_home_alias_under_system_alias() {
+    use std::os::unix::fs::symlink;
+    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let links = base.path().join("links");
+    let real = base.path().join("real");
+    fs::create_dir(&links).unwrap();
+    fs::create_dir(&real).unwrap();
+    let home = links.join("home");
+    symlink(&real, &home).unwrap();
+    let _home = super::TestHomeGuard::set(&home);
+    assert_eq!(
+        resolved_parent(&home).unwrap(),
+        real.canonicalize().unwrap()
+    );
 }

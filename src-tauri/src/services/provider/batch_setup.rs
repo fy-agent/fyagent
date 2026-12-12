@@ -829,7 +829,9 @@ pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTarg
         Ok((saved, checkpoint)) => {
             let verified = omp_config::read_omp_config()
                 .map(|after| {
-                    after.default_model.as_deref() == Some(default_selector.as_str())
+                    after.models_revision == saved.models_revision
+                        && after.config_revision == saved.config_revision
+                        && after.default_model.as_deref() == Some(default_selector.as_str())
                         && after.providers.iter().any(|p| p.id == patch.id)
                 })
                 .unwrap_or(false);
@@ -871,10 +873,10 @@ pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTarg
                 }
             }
         }
-        Err(error) => BatchTargetOutcome {
+        Err(receipt) => BatchTargetOutcome {
             target: BatchSetupTargetId::Omp,
             status: BatchTargetStatus::Failed,
-            receipt: TargetReceipt::from_error("omp", Stage::Write, &error, Outcome::Unknown),
+            receipt: *receipt,
             message: "omp 配置未确认，请重新检查".to_string(),
             paths,
         },
@@ -884,6 +886,32 @@ pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTarg
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn review_spec() -> BatchSetupTargetSpec {
+        BatchSetupTargetSpec {
+            target: BatchSetupTargetId::Omp,
+            provider_id: "example".into(),
+            provider_name: "example".into(),
+            base_url: "https://gateway.example.test/v1".into(),
+            model_id: "test-model".into(),
+            extra_model_ids: Vec::new(),
+            protocol: Some(ApiProtocol::Chat),
+        }
+    }
+    #[test]
+    #[serial_test::serial]
+    fn review_batch_omp_rollback_receipt() {
+        let _env = crate::omp_config::test_support::TestOmpEnv::new();
+        crate::omp_config::test_support::arm_config_write_fault();
+        let failed = apply_omp(&review_spec(), "synthetic-test");
+        assert_eq!(failed.receipt.outcome, Outcome::RollbackVerified);
+        assert_eq!(failed.receipt.reason, "permission_denied");
+        crate::omp_config::test_support::arm_config_write_fault_with_external_models(
+            b"providers: {}\n".to_vec(),
+        );
+        let failed = apply_omp(&review_spec(), "synthetic-test");
+        assert_eq!(failed.receipt.outcome, Outcome::RollbackFailed);
+    }
 
     #[test]
     fn normalizes_and_trims_pasted_api_key_with_zeroizing() {
