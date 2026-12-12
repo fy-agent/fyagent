@@ -9,7 +9,9 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::AppError;
 
 mod recovery;
+mod trusted_path;
 pub(crate) use recovery::try_replace_rotating_auth;
+pub(crate) use trusted_path::{resolved_parent, Identity, Parent};
 
 pub(crate) use recovery::{
     file_mutation_expected_hash, file_mutation_scope, file_recovery, file_restore_scope,
@@ -148,11 +150,8 @@ pub fn backup_existing_file_to(
     path: &Path,
     backup_path: &Path,
 ) -> Result<Option<PathBuf>, AppError> {
-    recovery::validate_file_leaf(path)?;
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(AppError::io(path, error)),
+    let Some(bytes) = read_user_file(path)? else {
+        return Ok(None);
     };
     atomic_write_unbacked(backup_path, &bytes, true)?;
 
@@ -483,9 +482,30 @@ pub(crate) fn write_backup_file(path: &Path, data: &[u8]) -> Result<(), AppError
 
 fn atomic_write_unbacked(path: &Path, data: &[u8], private: bool) -> Result<(), AppError> {
     let staged = stage_write(path, data, private.then_some(0o600), true)?;
-    commit_staged_unbacked(&staged.tmp, &staged.path).inspect_err(|_| {
-        let _ = fs::remove_file(&staged.tmp);
-    })
+    staged.publish().inspect_err(|_| staged.cleanup())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExportFailure {
+    ConfirmationRequired,
+    BeforeReplace,
+    Unknown,
+}
+
+/// User-selected exports carry no managed recovery sidecars. If the dialog
+/// selected a bare stem it cannot have authorized replacing the suffixed file.
+pub(crate) fn atomic_write_export(
+    path: &Path,
+    data: &[u8],
+    replace_confirmed: bool,
+) -> Result<PathBuf, ExportFailure> {
+    let staged =
+        stage_write(path, data, Some(0o600), true).map_err(|_| ExportFailure::BeforeReplace)?;
+    if staged.original.is_some() && !replace_confirmed {
+        staged.cleanup();
+        return Err(ExportFailure::ConfirmationRequired);
+    }
+    staged.commit_export(data, StagedWrite::sync_directory)
 }
 
 /// Prepared bytes remain on disk until the engine records and completes its intent.
@@ -493,29 +513,109 @@ fn atomic_write_unbacked(path: &Path, data: &[u8], private: bool) -> Result<(), 
 pub struct StagedWrite {
     tmp: PathBuf,
     path: PathBuf,
+    parent: Parent,
+    original: Option<Identity>,
+    temporary: Identity,
 }
 impl StagedWrite {
     pub fn tmp_path(&self) -> &Path {
         &self.tmp
     }
+
+    fn verify(&self) -> Result<(), AppError> {
+        self.parent
+            .verify(self.path.parent().ok_or_else(invalid_path)?)?;
+        if self.parent.identity(&self.path)? != self.original
+            || self.parent.identity(&self.tmp)? != Some(self.temporary)
+        {
+            return Err(AppError::Config("config_external_change".into()));
+        }
+        Ok(())
+    }
+
+    fn cleanup(&self) {
+        self.parent.remove_if_matches(&self.tmp, self.temporary);
+    }
+
+    fn rename(&self) -> Result<(), AppError> {
+        self.verify()?;
+        rename_staged(&self.tmp, &self.path, &self.parent)
+    }
+
+    fn sync_directory(&self) -> Result<(), AppError> {
+        #[cfg(target_os = "macos")]
+        self.parent
+            .handle
+            .sync_all()
+            .map_err(|e| AppError::io(&self.parent.resolved, e))?;
+        self.parent
+            .verify(self.path.parent().ok_or_else(invalid_path)?)?;
+        if self.parent.identity(&self.path)? != Some(self.temporary) {
+            return Err(AppError::Config("config_external_change".into()));
+        }
+        Ok(())
+    }
+
+    fn publish(&self) -> Result<(), AppError> {
+        self.rename()?;
+        self.sync_directory()
+    }
+
+    fn commit_export(
+        &self,
+        data: &[u8],
+        sync_directory: impl FnOnce(&Self) -> Result<(), AppError>,
+    ) -> Result<PathBuf, ExportFailure> {
+        let matches = |path: &Path| {
+            recovery::read_file(path, data.len() as u64)
+                .is_ok_and(|value| value.as_deref() == Some(data))
+        };
+        if !matches(&self.tmp) || self.rename().is_err() {
+            self.cleanup();
+            return Err(ExportFailure::BeforeReplace);
+        }
+        if sync_directory(self).is_err() || !matches(&self.path) {
+            return Err(ExportFailure::Unknown);
+        }
+        Ok(self
+            .parent
+            .resolved
+            .join(self.path.file_name().ok_or(ExportFailure::Unknown)?))
+    }
+
+    fn commit_managed(&self) -> Result<(), AppError> {
+        self.verify()?;
+        let bytes = zeroize::Zeroizing::new(read_user_file(&self.tmp)?.ok_or_else(invalid_path)?);
+        recovery::write_with(&self.path, Some(&bytes), |_, _| self.publish())?;
+        // A no-op recovery write intentionally leaves its preimage unchanged.
+        self.cleanup();
+        Ok(())
+    }
+
     pub fn commit(self) -> Result<(), AppError> {
-        commit_staged(&self.tmp, &self.path).inspect_err(|_| {
-            let _ = fs::remove_file(&self.tmp);
-        })
+        self.commit_managed().inspect_err(|_| self.cleanup())
     }
 }
 
-/// Keep FyAgent's rolling preimage/undo receipt when committing engine writes.
+fn invalid_path() -> AppError {
+    AppError::Config("config_file_path_invalid".into())
+}
+
 /// On failure the engine's staged file remains available for startup recovery.
 pub(crate) fn commit_staged(tmp: &Path, path: &Path) -> Result<(), AppError> {
-    recovery::validate_file_leaf(tmp)?;
-    let bytes = fs::read(tmp).map_err(|error| AppError::io(tmp, error))?;
-    recovery::write_with(path, Some(&bytes), |_, _| commit_staged_unbacked(tmp, path))?;
-    // A no-op recovery write intentionally leaves its preimage unchanged.
-    if tmp.exists() {
-        fs::remove_file(tmp).map_err(|error| AppError::io(tmp, error))?;
+    let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, false)?;
+    parent.verify(tmp.parent().ok_or_else(invalid_path)?)?;
+    if tmp.file_name() == path.file_name() {
+        return Err(invalid_path());
     }
-    Ok(())
+    StagedWrite {
+        tmp: tmp.to_path_buf(),
+        path: path.to_path_buf(),
+        original: parent.identity(path)?,
+        temporary: parent.identity(tmp)?.ok_or_else(invalid_path)?,
+        parent,
+    }
+    .commit_managed()
 }
 
 pub(crate) fn sorted_json_bytes<T: Serialize>(data: &T) -> Result<Vec<u8>, AppError> {
@@ -529,14 +629,9 @@ pub(crate) fn stage_write(
     _durable: bool,
 ) -> Result<StagedWrite, AppError> {
     let private = unix_mode.is_some();
-    recovery::validate_file_leaf(path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-    }
-
-    let parent = path
-        .parent()
-        .ok_or_else(|| AppError::Config("无效的路径".to_string()))?;
+    validate_user_file_path(path)?;
+    let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, true)?;
+    let original = parent.identity(path)?;
     let file_name = path
         .file_name()
         .ok_or_else(|| AppError::Config("无效的文件名".to_string()))?
@@ -551,18 +646,32 @@ pub(crate) fn stage_write(
         let mut last_collision = None;
         for _ in 0..16 {
             let counter = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = parent.join(format!(
+            let candidate = parent.resolved.join(format!(
                 "{file_name}.tmp.{}.{ts}.{counter}",
                 std::process::id()
             ));
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
             #[cfg(target_os = "macos")]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&candidate) {
+            let opened = {
+                use rustix::fs::{openat, Mode, OFlags};
+                openat(
+                    &parent.handle,
+                    candidate.file_name().ok_or_else(invalid_path)?,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )
+                .map(fs::File::from)
+                .map_err(std::io::Error::from)
+            };
+            #[cfg(target_os = "windows")]
+            let opened = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate);
+            match opened {
                 Ok(file) => return Ok((candidate, file)),
                 Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
                     last_collision = Some((candidate, source));
@@ -575,44 +684,39 @@ pub(crate) fn stage_write(
         Err(AppError::io(&candidate, source))
     })()?;
 
-    if let Err(source) = file.write_all(data).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(AppError::io(&tmp, source));
-    }
-    drop(file);
-
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if private {
-            0o600
-        } else {
-            match fs::metadata(path) {
-                Ok(meta) => meta.permissions().mode(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
-                Err(error) => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(AppError::io(path, error));
-                }
-            }
-        };
-        if let Err(error) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::io(&tmp, error));
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    let _ = private; // Windows replacement retains the destination's ACL.
-
-    Ok(StagedWrite {
+    let temporary = Identity::of(&file).map_err(|e| AppError::io(&tmp, e))?;
+    let staged = StagedWrite {
         tmp,
         path: path.to_path_buf(),
-    })
+        original,
+        temporary,
+        parent,
+    };
+    let write = || -> Result<(), AppError> {
+        file.write_all(data)
+            .map_err(|e| AppError::io(&staged.tmp, e))?;
+        #[cfg(target_os = "macos")]
+        if !private && original.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(path).map_err(|e| AppError::io(path, e))?;
+            file.set_permissions(fs::Permissions::from_mode(
+                meta.permissions().mode() & 0o777,
+            ))
+            .map_err(|e| AppError::io(&staged.tmp, e))?;
+        }
+        #[cfg(target_os = "windows")]
+        let _ = private;
+        file.sync_all().map_err(|e| AppError::io(&staged.tmp, e))?;
+        drop(file);
+        staged.verify()
+    };
+    write().inspect_err(|_| staged.cleanup())?;
+    Ok(staged)
 }
 
-fn commit_staged_unbacked(tmp: &Path, path: &Path) -> Result<(), AppError> {
+fn rename_staged(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    let _ = parent;
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -692,18 +796,13 @@ fn commit_staged_unbacked(tmp: &Path, path: &Path) -> Result<(), AppError> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Err(source) = fs::rename(tmp, path) {
-            return Err(AppError::IoContext {
-                context: format!("原子替换失败: {} -> {}", tmp.display(), path.display()),
-                source,
-            });
-        }
-        let parent = path
-            .parent()
-            .ok_or_else(|| AppError::Config("无效的路径".into()))?;
-        fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| AppError::io(parent, error))?;
+        rustix::fs::renameat(
+            &parent.handle,
+            tmp.file_name().ok_or_else(invalid_path)?,
+            &parent.handle,
+            path.file_name().ok_or_else(invalid_path)?,
+        )
+        .map_err(|e| AppError::io(path, e.into()))?;
     }
     Ok(())
 }
@@ -711,6 +810,47 @@ fn commit_staged_unbacked(tmp: &Path, path: &Path) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_corrupt_stage_preserves_previous_archive_and_removes_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("saved.fyagent-pack");
+        fs::write(&path, b"old archive").unwrap();
+        let stage = stage_write(&path, b"next", Some(0o600), true).unwrap();
+        fs::write(stage.tmp_path(), b"corrupt").unwrap();
+        assert_eq!(
+            stage.commit_export(b"next", StagedWrite::sync_directory),
+            Err(ExportFailure::BeforeReplace)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old archive");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(
+            atomic_write_export(&path, b"next", false),
+            Err(ExportFailure::ConfirmationRequired)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old archive");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn export_failed_directory_sync_returns_unknown_and_never_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("saved.fyagent-pack");
+        fs::write(&path, b"old archive").unwrap();
+        let stage = stage_write(&path, b"next", Some(0o600), true).unwrap();
+        assert_eq!(
+            stage.commit_export(b"next", |_| Err(AppError::Config("injected".into()))),
+            Err(ExportFailure::Unknown)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(
+            atomic_write_export(&path, b"third", true).unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn staged_commit_keeps_fyagent_recovery_preimage() {
@@ -951,4 +1091,23 @@ pub fn get_claude_config_status() -> ConfigStatus {
         exists: path.exists(),
         path: path.to_string_lossy().to_string(),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_parent_swap_does_not_replace_external_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("managed");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.json");
+    let staged = stage_write(&path, b"mine", Some(0o600), true).unwrap();
+    fs::rename(&dir, root.join("held")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let foreign = dir.join(staged.tmp.file_name().unwrap());
+    fs::write(&foreign, b"other").unwrap();
+    fs::write(&path, b"third party").unwrap();
+    assert!(staged.commit().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"third party");
+    assert_eq!(fs::read(foreign).unwrap(), b"other");
 }

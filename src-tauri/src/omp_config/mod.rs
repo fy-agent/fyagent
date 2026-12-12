@@ -1343,23 +1343,26 @@ pub(crate) struct OmpRollbackCheckpoint {
 impl OmpRollbackCheckpoint {
     pub(crate) fn rollback(&self) -> Result<(), AppError> {
         let _guard = lock_omp_file()?;
-        if let Some(expected_hash) = &self.written_models_hash {
-            crate::config::restore_file_preimage_if_owned(
-                &self.models_path,
-                self.models_existed
-                    .then_some(self.models_preimage.as_slice()),
-                Some(expected_hash),
-            )?;
-        }
+        // Reverse the actual write order. If the user changed either file,
+        // leave that edit in place and still compensate the other owned file.
+        let mut result = Ok(());
         if let Some(expected_hash) = &self.written_config_hash {
-            crate::config::restore_file_preimage_if_owned(
+            result = result.and(crate::config::restore_file_preimage_if_owned(
                 &self.config_path,
                 self.config_existed
                     .then_some(self.config_preimage.as_slice()),
                 Some(expected_hash),
-            )?;
+            ));
         }
-        Ok(())
+        if let Some(expected_hash) = &self.written_models_hash {
+            result = result.and(crate::config::restore_file_preimage_if_owned(
+                &self.models_path,
+                self.models_existed
+                    .then_some(self.models_preimage.as_slice()),
+                Some(expected_hash),
+            ));
+        }
+        result
     }
 }
 

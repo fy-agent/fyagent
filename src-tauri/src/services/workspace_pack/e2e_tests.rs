@@ -1789,3 +1789,39 @@ fn e2e_seven_app_prompts_and_hermes_soul_round_trip_with_second_machine_conflict
         );
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn export_without_extension_creates_exactly_one_archive() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-clean-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let dir = home.path().join("out");
+    fs::create_dir(&dir).unwrap();
+    let outcome = export_workspace_pack(
+        &source,
+        WorkspacePackExportRequest {
+            target_path: dir.join("portable").to_string_lossy().into_owned(),
+            options: mcp_export_options(false),
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(Path::new(&outcome.path), dir.join("portable.fyagent-pack"));
+    let bytes = fs::read(&outcome.path).unwrap();
+    decode_pack_container(&bytes).unwrap();
+    assert_eq!(
+        export_workspace_pack(
+            &source,
+            WorkspacePackExportRequest {
+                target_path: dir.join("portable").to_string_lossy().into_owned(),
+                options: mcp_export_options(false),
+                passphrase: None,
+            },
+        )
+        .unwrap_err(),
+        "workspace_pack_overwrite_confirmation_required"
+    );
+    assert_eq!(fs::read(&outcome.path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}

@@ -40,7 +40,7 @@ use self::{
 };
 use crate::{
     app_config::{AppType, McpApps},
-    config::{atomic_write, get_app_config_dir},
+    config::{atomic_write, atomic_write_export, get_app_config_dir, ExportFailure},
     services::{
         mcp::McpService,
         prompt::PromptService,
@@ -442,6 +442,22 @@ pub fn export_workspace_pack(
         return Err("请先选择迁移包保存路径".to_string());
     }
 
+    let suffix_selected = Path::new(target_path)
+        .extension()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("fyagent-pack"));
+    let target_path = if suffix_selected {
+        PathBuf::from(target_path)
+    } else {
+        let final_path = PathBuf::from(format!("{target_path}.fyagent-pack"));
+        if final_path
+            .try_exists()
+            .map_err(|_| "workspace_pack_export_failed")?
+        {
+            return Err("workspace_pack_overwrite_confirmation_required".to_string());
+        }
+        final_path
+    };
+
     let mut built = build_pack_payload(state, &request.options);
     enforce_hard_budget_by_pruning_oldest_sessions(
         &mut built.payload,
@@ -497,10 +513,19 @@ pub fn export_workspace_pack(
         encrypted_secrets.as_ref(),
     )?;
     let file_sha256 = sha256_hex(&bytes);
-    atomic_write(Path::new(target_path), &bytes).map_err(|e| format!("写入迁移包文件失败: {e}"))?;
+    let saved =
+        atomic_write_export(&target_path, &bytes, suffix_selected).map_err(
+            |error| match error {
+                ExportFailure::ConfirmationRequired => {
+                    "workspace_pack_overwrite_confirmation_required"
+                }
+                ExportFailure::BeforeReplace => "workspace_pack_export_failed",
+                ExportFailure::Unknown => "workspace_pack_export_unknown",
+            },
+        )?;
 
     Ok(WorkspacePackExportOutcome {
-        path: target_path.to_string(),
+        path: saved.to_string_lossy().into_owned(),
         pack_id,
         compressed_bytes: bytes.len() as u64,
         uncompressed_bytes: manifest.uncompressed_bytes,

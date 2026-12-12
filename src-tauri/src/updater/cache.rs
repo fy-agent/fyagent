@@ -100,7 +100,9 @@ impl Cache {
     fn directory(&self) -> Result<Directory, String> {
         #[cfg(target_os = "macos")]
         {
-            let base = Directory::at(&self.app_cache_dir).map_err(describe)?;
+            let root = crate::config::resolved_parent(&self.app_cache_dir)
+                .map_err(|_| describe("invalid cache directory"))?;
+            let base = Directory::at(&root).map_err(describe)?;
             base.ensure_child("updater".as_ref()).map_err(describe)
         }
         #[cfg(target_os = "windows")]
@@ -484,3 +486,21 @@ fn collect_stats(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cache_info_allows_private_directory_alias_and_rejects_linked_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    use std::fs;
+    let target = dir.join("managed");
+    fs::create_dir(&target).unwrap();
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let cache = Cache::new(alias);
+    cache.info().unwrap();
+    let updater = target.join("updater");
+    fs::rename(&updater, target.join("previous")).unwrap();
+    std::os::unix::fs::symlink(target.join("previous"), &updater).unwrap();
+    assert!(cache.info().is_err());
+}

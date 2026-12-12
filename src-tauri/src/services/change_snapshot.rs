@@ -394,7 +394,7 @@ impl SnapshotDraft {
                         written.insert(path, hash);
                     }
                 }
-                self.restore_owned(&written)?;
+                self.restore_owned(&written, expected)?;
             }
             result
         })
@@ -411,15 +411,32 @@ impl SnapshotDraft {
         &mut self,
         expected: &[(PathBuf, Option<String>)],
     ) -> Result<(), AppError> {
-        as_user(|| self.restore_owned(&expected.iter().cloned().collect()))
+        let written: BTreeMap<_, _> = expected.iter().cloned().collect();
+        if written.len() != expected.len()
+            || written.keys().any(|path| !self.before.contains_key(path))
+        {
+            return Err(error("snapshot_unplanned_target"));
+        }
+        as_user(|| self.restore_owned(&written, expected))
     }
 
     fn restore_owned(
         &mut self,
         written: &BTreeMap<PathBuf, Option<String>>,
+        expected: &[(PathBuf, Option<String>)],
     ) -> Result<(), AppError> {
         let mut failed = false;
-        for (path, hash) in written.iter().rev() {
+        // A BTreeMap's lexical order is unrelated to the caller's write order.
+        let declared: BTreeSet<_> = expected.iter().map(|(path, _)| path).collect();
+        let reverse = expected
+            .iter()
+            .rev()
+            .filter_map(|(path, _)| written.get(path).map(|hash| (path, hash)));
+        let implicit = written
+            .iter()
+            .rev()
+            .filter(|(path, _)| !declared.contains(path));
+        for (path, hash) in reverse.chain(implicit) {
             let before = self
                 .before
                 .get(path)

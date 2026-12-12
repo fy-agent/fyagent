@@ -276,7 +276,7 @@ impl Database {
         if let Err(e) = db.ensure_incremental_auto_vacuum() {
             log::warn!("Failed to ensure incremental auto-vacuum: {e}");
         }
-        db.ensure_model_pricing_seeded()?;
+        db.initialize_model_pricing()?;
         if let Err(e) = crate::services::model_pricing::sync_local_model_pricing(&db) {
             log::warn!("Failed to sync local model pricing file: {e}");
         }
@@ -317,6 +317,30 @@ impl Database {
         Ok((version > SCHEMA_VERSION).then_some(version))
     }
 
+    /// Advance this data version when adding default prices or price repairs.
+    /// The marker and rows commit together; an interrupted startup is retryable.
+    fn initialize_model_pricing(&self) -> Result<(), AppError> {
+        const PRICE_VERSION: &str = "2026-12-12.1";
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ready: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key='model_pricing_data_version' AND value=?1)
+             AND EXISTS(SELECT 1 FROM model_pricing)",
+            [PRICE_VERSION],
+            |row| row.get(0),
+        )?;
+        if !ready {
+            Self::ensure_model_pricing_seeded_on_conn(&tx)?;
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES('model_pricing_data_version',?1)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [PRICE_VERSION],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 创建内存数据库（用于测试）
     pub fn memory() -> Result<Self, AppError> {
         let conn = Connection::open_in_memory().map_err(|e| AppError::Database(e.to_string()))?;
@@ -335,7 +359,7 @@ impl Database {
             log_count_cache: Mutex::new(None),
         };
         db.create_tables()?;
-        db.ensure_model_pricing_seeded()?;
+        db.initialize_model_pricing()?;
 
         Ok(db)
     }
@@ -447,4 +471,24 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(count == 0)
     }
+}
+
+#[test]
+fn pricing_version_skips_second_seed_and_preserves_custom_values() {
+    let db = Database::memory().unwrap();
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch("UPDATE model_pricing SET input_cost_per_million='99.99' WHERE model_id='o3-mini';
+            CREATE TEMP TRIGGER count_seed_attempt BEFORE INSERT ON model_pricing BEGIN SELECT RAISE(ABORT,'seed repeated'); END;").unwrap();
+    }
+    db.initialize_model_pricing().unwrap();
+    let conn = db.conn.lock().unwrap();
+    let value: String = conn
+        .query_row(
+            "SELECT input_cost_per_million FROM model_pricing WHERE model_id='o3-mini'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(value, "99.99");
 }

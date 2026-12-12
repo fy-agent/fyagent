@@ -430,11 +430,7 @@ struct QuickSetupFileSnapshot {
 
 impl QuickSetupFileSnapshot {
     fn capture(path: PathBuf) -> Result<Self, AppError> {
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(AppError::io(&path, error)),
-        };
+        let bytes = crate::config::read_user_file(&path)?;
         Ok(Self { path, bytes })
     }
 
@@ -449,7 +445,11 @@ impl QuickSetupFileSnapshot {
     }
 
     fn restore(&self) -> Result<(), AppError> {
-        crate::config::restore_file_preimage(&self.path, self.bytes.as_deref())
+        self.restore_owned()?;
+        if !self.matches_current()? {
+            return Err(AppError::Config("config_recovery_required".into()));
+        }
+        Ok(())
     }
 
     fn matches_current(&self) -> Result<bool, AppError> {
@@ -1040,6 +1040,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quick_setup_rollback_preserves_edit_after_owned_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"original").unwrap();
+        let snapshot = QuickSetupFileSnapshot::capture(path.clone()).unwrap();
+        let _scope = crate::config::file_mutation_scope();
+        crate::config::atomic_write(&path, b"managed").unwrap();
+        fs::write(&path, b"external").unwrap();
+        let result = snapshot.restore();
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert!(result.is_err());
     }
 
     #[test]
@@ -6985,17 +6999,12 @@ impl ProviderService {
                 }
                 if owns_live {
                     let mut files_restored = true;
-                    for snapshot in live_snapshots.iter().filter(|snapshot| {
+                    for snapshot in live_snapshots.iter().rev().filter(|snapshot| {
                         !(managed_subscription
                             && app_type == AppType::Codex
                             && snapshot.path == crate::codex_config::get_codex_auth_path())
                     }) {
-                        let restored = if managed_subscription || app_type == AppType::Claude {
-                            snapshot.restore_owned()
-                        } else {
-                            snapshot.restore()
-                        };
-                        if let Err(error) = restored {
+                        if let Err(error) = snapshot.restore() {
                             files_restored = false;
                             rollback_errors.push(format!("restore live file: {error}"));
                         }
