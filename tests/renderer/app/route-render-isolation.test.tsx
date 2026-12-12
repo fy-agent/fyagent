@@ -27,14 +27,18 @@ it("does not rerender an already hidden page just because another route changes"
     const navigate = useNavigate();
     return (
       <>
-        <button onClick={() => void navigate("/agents")}>Agents route</button>
-        <button onClick={() => void navigate("/auth")}>Auth route</button>
+        <button onClick={() => void navigate("/connections/software")}>
+          Agents route
+        </button>
+        <button onClick={() => void navigate("/connections/sources/auth")}>
+          Auth route
+        </button>
         <PersistentPrimaryOutlet />
       </>
     );
   }
   const router = createMemoryRouter([{ path: "*", element: <Shell /> }], {
-    initialEntries: ["/skills"],
+    initialEntries: ["/connections/capabilities/skills"],
   });
   render(<RouterProvider router={router} />);
   fireEvent.click(screen.getByText("Agents route"));

@@ -1,9 +1,13 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import { TooltipProvider } from "@/shared/ui/primitives";
+import { ShellProvider } from "@/widgets/app-shell/ShellProvider";
+import { SideNavigation } from "@/widgets/app-shell/SideNavigation";
 import { TopBar } from "@/widgets/app-shell/TopBar";
 
 function fixture(readVersion = vi.fn(async () => "9.8.7")) {
@@ -12,21 +16,32 @@ function fixture(readVersion = vi.fn(async () => "9.8.7")) {
   const openExternal = vi.fn(async () => {});
   ports.settings.openExternal = openExternal;
   render(
-    <FeatureProvider ports={ports}>
-      <TopBar />
-    </FeatureProvider>,
+    <MemoryRouter initialEntries={["/workbench"]}>
+      <FeatureProvider ports={ports}>
+        <TooltipProvider delayDuration={0}>
+          <ShellProvider>
+            <TopBar />
+            <SideNavigation />
+          </ShellProvider>
+        </TooltipProvider>
+      </FeatureProvider>
+    </MemoryRouter>,
   );
   return { readVersion, openExternal, user: userEvent.setup() };
 }
 
-describe("About dialog", () => {
+describe("About dialog via System & Safety drawer", () => {
   it("loads the actual version on opening, opens only the selected link, and restores keyboard focus", async () => {
     const { readVersion, openExternal, user } = fixture();
     expect(readVersion).not.toHaveBeenCalled();
-    const trigger = screen.getByRole("button", { name: "关于 FyAgent" });
-    await user.click(trigger);
-    // Await the real lazy chunk before asserting the dialog. A cold import
-    // can outlast the DOM polling window when the full suite compiles in parallel.
+
+    const safetyTrigger = screen.getByRole("button", { name: "系统与安全" });
+    await user.click(safetyTrigger);
+    const drawer = await screen.findByRole("dialog", { name: "系统与安全" });
+    await user.click(
+      within(drawer).getByRole("button", { name: "关于 FyAgent" }),
+    );
+
     await act(async () => {
       await vi.dynamicImportSettled();
     });
@@ -64,7 +79,7 @@ describe("About dialog", () => {
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
-    await waitFor(() => expect(trigger).toHaveFocus());
+    await waitFor(() => expect(safetyTrigger).toHaveFocus());
   });
 
   it("shows a bounded unavailable state and retries without exposing diagnostics", async () => {
@@ -73,7 +88,11 @@ describe("About dialog", () => {
       .mockRejectedValueOnce(new Error("private diagnostic"))
       .mockResolvedValue("8.7.6");
     const { user, openExternal } = fixture(readVersion);
-    await user.click(screen.getByRole("button", { name: "关于 FyAgent" }));
+    await user.click(screen.getByRole("button", { name: "系统与安全" }));
+    const drawer = await screen.findByRole("dialog", { name: "系统与安全" });
+    await user.click(
+      within(drawer).getByRole("button", { name: "关于 FyAgent" }),
+    );
     expect(await screen.findByText("版本信息暂不可用")).toBeVisible();
     expect(screen.queryByText("private diagnostic")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "重新读取" }));

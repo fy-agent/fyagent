@@ -40,6 +40,7 @@ export interface DialogProps {
   children?: ReactNode;
   actions?: ReactNode;
   size?: "standard" | "comfortable" | "wide";
+  presentation?: "modal" | "drawer";
   initialFocusRef?: RefObject<HTMLElement>;
   originRef: DialogOriginRef | undefined;
   /** Closed presentation stage, not a new editor/session identity. */
@@ -88,6 +89,7 @@ function DialogLayer({
   children,
   actions,
   size = "standard",
+  presentation = "modal",
   initialFocusRef,
   originRef,
   presentationKey,
@@ -232,6 +234,7 @@ function DialogLayer({
       });
     };
     if (
+      presentation === "drawer" ||
       reduce ||
       document.hidden ||
       !box.width ||
@@ -291,6 +294,7 @@ function DialogLayer({
     };
   }, [
     present,
+    presentation,
     reduce,
     mountVersion,
     nativeAnimation,
@@ -345,6 +349,7 @@ function DialogLayer({
         />
         <DialogPrimitive.Content
           ref={setContent}
+          data-presentation={presentation}
           data-motion-phase={present ? "open" : "exit"}
           data-motion-settled={
             present && settled && !resizing ? "true" : undefined
@@ -352,6 +357,7 @@ function DialogLayer({
           data-content-motion={present && resizing ? "resizing" : undefined}
           className={classNames(
             "fy-control-dialog",
+            presentation === "drawer" && "fy-control-dialog-drawer",
             size !== "standard" && `fy-control-dialog-${size}`,
           )}
           {...(!description ? { "aria-describedby": undefined } : {})}
@@ -386,7 +392,7 @@ function DialogLayer({
               document.activeElement;
             if (focused instanceof HTMLElement && focused !== document.body)
               restoreFocusRef.current = focused;
-            if (nativeAnimation && !reduce) {
+            if (nativeAnimation && !reduce && presentation !== "drawer") {
               event.preventDefault();
               contentRef.current?.focus({ preventScroll: true });
             } else {

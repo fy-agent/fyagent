@@ -1,7 +1,6 @@
-import { MoonIcon } from "@phosphor-icons/react/dist/csr/Moon";
-import { SunIcon } from "@phosphor-icons/react/dist/csr/Sun";
 import { useAppearance } from "../../shared/features/useAppearance";
 import { Button } from "../../shared/ui/Button";
+import { MoonGlyph, SunGlyph } from "./ShellIcons";
 
 export function ThemeToggle() {
   const { theme, toggle } = useAppearance();
@@ -19,11 +18,7 @@ export function ThemeToggle() {
         )
       }
     >
-      {theme === "light" ? (
-        <MoonIcon size={20} aria-hidden="true" />
-      ) : (
-        <SunIcon size={20} aria-hidden="true" />
-      )}
+      {theme === "light" ? <MoonGlyph size={20} /> : <SunGlyph size={20} />}
     </Button>
   );
 }

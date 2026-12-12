@@ -1,0 +1,242 @@
+import { useEffect, useRef, useState } from "react";
+import { useInRouterContext, useNavigate } from "react-router-dom";
+
+import {
+  applyTheme,
+  parseThemePreference,
+  persistTheme,
+  readThemePreference,
+  THEME_STORAGE_KEY,
+  type ThemePreference,
+} from "../../shared/design-system/appearance";
+import { useAppUpdaterBadge } from "../../shared/features/app-updater";
+import { synchronizeWindowTheme } from "../../shared/platform/theme";
+import { Button } from "../../shared/ui/Button";
+import { Dialog } from "../../shared/ui/Dialog";
+import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
+import { Badge } from "../../shared/ui/primitives";
+import type { ShellDialogKind } from "./shellState";
+
+const THEME_OPTIONS: ReadonlyArray<{
+  id: ThemePreference;
+  label: string;
+}> = [
+  { id: "light", label: "暖纸白（浅色）" },
+  { id: "dark", label: "深石墨（深色）" },
+  { id: "system", label: "跟随系统" },
+];
+
+function SystemSafetyInner({
+  open,
+  onOpenChange,
+  originRef,
+  onOpenChildDialog,
+  navigate,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  originRef: DialogOriginRef;
+  onOpenChildDialog: (
+    kind: ShellDialogKind,
+    origin?: HTMLElement | null,
+  ) => void;
+  navigate: ReturnType<typeof useNavigate> | null;
+}) {
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const { hasUpdateBadge, latestVersion } = useAppUpdaterBadge();
+  const [preference, setPreference] = useState<ThemePreference>(() =>
+    readThemePreference(),
+  );
+
+  useEffect(() => {
+    const syncFromStorage = (event: StorageEvent) => {
+      if (event.key === THEME_STORAGE_KEY || event.key === null) {
+        setPreference(parseThemePreference(event.newValue));
+      }
+    };
+    window.addEventListener("storage", syncFromStorage);
+    return () => window.removeEventListener("storage", syncFromStorage);
+  }, []);
+
+  const selectTheme = (next: ThemePreference) => {
+    applyTheme(next);
+    persistTheme(next);
+    void synchronizeWindowTheme(next);
+    setPreference(next);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: THEME_STORAGE_KEY,
+          newValue: next,
+        }),
+      );
+    }
+  };
+
+  const jumpTo = (path: string) => {
+    onOpenChange(false);
+    if (navigate) {
+      void navigate(path);
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={onOpenChange}
+      originRef={originRef}
+      initialFocusRef={closeRef}
+      presentation="drawer"
+      title="系统与安全"
+      description="统一管理外观与无障碍、凭据安全入口、变更历史、本机备份、换机迁移与应用信息。"
+      actions={
+        <Button ref={closeRef} onClick={() => onOpenChange(false)}>
+          关闭
+        </Button>
+      }
+    >
+      <div className="fy-system-safety-body" data-testid="system-safety-drawer">
+        <section className="fy-system-safety-section">
+          <h3>外观与无障碍</h3>
+          <p>
+            采用高对比实底表面，支持系统高对比、减弱透明、200%
+            缩放与完整键盘操作。
+          </p>
+          <div
+            className="fy-system-safety-row"
+            role="group"
+            aria-label="选择主题外观"
+          >
+            {THEME_OPTIONS.map((opt) => (
+              <Button
+                key={opt.id}
+                aria-pressed={preference === opt.id}
+                className={
+                  preference === opt.id
+                    ? "fy-control-button-primary"
+                    : undefined
+                }
+                onClick={() => selectTheme(opt.id)}
+              >
+                {opt.label}
+              </Button>
+            ))}
+          </div>
+        </section>
+
+        <section className="fy-system-safety-section">
+          <h3>凭据与安全</h3>
+          <p>
+            密钥仅可在专用密钥框中填写，快捷导航与普通输入框会自动阻止粘贴或泄漏。
+          </p>
+          <div className="fy-system-safety-row">
+            <Button onClick={() => jumpTo("/connections/sources/auth")}>
+              账号与认证
+            </Button>
+            <Button onClick={() => jumpTo("/connections/capabilities/mcp")}>
+              能力与权限审计
+            </Button>
+          </div>
+        </section>
+
+        <section className="fy-system-safety-section">
+          <h3>变更历史、备份与换机迁移</h3>
+          <div className="fy-system-safety-row">
+            <Button
+              data-testid="usage-quota-trigger"
+              aria-haspopup="dialog"
+              onClick={() =>
+                onOpenChildDialog("usage-quota", originRef.current)
+              }
+            >
+              用量与额度
+            </Button>
+            <Button
+              data-testid="change-history-trigger"
+              aria-haspopup="dialog"
+              onClick={() =>
+                onOpenChildDialog("change-history", originRef.current)
+              }
+            >
+              变更历史
+            </Button>
+            <Button
+              data-testid="database-recovery-trigger"
+              aria-haspopup="dialog"
+              onClick={() =>
+                onOpenChildDialog("database-recovery", originRef.current)
+              }
+            >
+              本机备份与恢复
+            </Button>
+            <Button
+              data-testid="workspace-transfer"
+              aria-haspopup="dialog"
+              onClick={() =>
+                onOpenChildDialog("workspace-transfer", originRef.current)
+              }
+            >
+              迁移与同步
+            </Button>
+          </div>
+        </section>
+
+        <section className="fy-system-safety-section">
+          <div className="fy-system-safety-head">
+            <h3>系统体检与关于</h3>
+            {hasUpdateBadge && latestVersion ? (
+              <Badge tone="accent">新版本 v{latestVersion}</Badge>
+            ) : null}
+          </div>
+          <p>
+            系统体检与诊断功能将在后续版本提供，可先通过「关于
+            FyAgent」查看版本与更新状态。
+          </p>
+          <div className="fy-system-safety-row">
+            <Button
+              aria-haspopup="dialog"
+              aria-label={
+                hasUpdateBadge && latestVersion
+                  ? `关于 FyAgent（发现新版本 v${latestVersion}）`
+                  : "关于 FyAgent"
+              }
+              onClick={() => onOpenChildDialog("about", originRef.current)}
+            >
+              关于 FyAgent
+            </Button>
+          </div>
+        </section>
+      </div>
+    </Dialog>
+  );
+}
+
+function SystemSafetyWithRouter(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  originRef: DialogOriginRef;
+  onOpenChildDialog: (
+    kind: ShellDialogKind,
+    origin?: HTMLElement | null,
+  ) => void;
+}) {
+  const navigate = useNavigate();
+  return <SystemSafetyInner {...props} navigate={navigate} />;
+}
+
+export function SystemSafetyDialog(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  originRef: DialogOriginRef;
+  onOpenChildDialog: (
+    kind: ShellDialogKind,
+    origin?: HTMLElement | null,
+  ) => void;
+}) {
+  const inRouter = useInRouterContext();
+  return inRouter ? (
+    <SystemSafetyWithRouter {...props} />
+  ) : (
+    <SystemSafetyInner {...props} navigate={null} />
+  );
+}

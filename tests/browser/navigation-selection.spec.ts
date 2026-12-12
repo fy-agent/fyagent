@@ -7,26 +7,21 @@ import {
 } from "./support";
 import { installRichTauriFeatureFixture } from "./support/features";
 
-test("keeps the selection frame on the current link after real navigation clicks", async ({
+test("keeps the selection frame on the current primary link after real navigation clicks", async ({
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   const health = monitorPageHealth(page);
   await installRichTauriFeatureFixture(page);
-  await openRendererPage(page, "/agents");
+  await openRendererPage(page, "/workbench");
 
   const navigation = page.getByRole("navigation", { name: "主导航" });
   const track = navigation.locator(".fy-side-navigation-track");
   const destinations = [
-    ["/agents", "Agent目录"],
-    ["/auth", "账号与认证"],
-    ["/models", "模型管理"],
-    ["/skills", "Skills 管理"],
-    ["/mcp", "MCP 管理"],
-    ["/prompts", "提示词管理"],
-    ["/sessions", "会话中心"],
-    ["/memory", "记忆模块"],
-    ["/agents", "Agent目录"],
+    ["/workbench", "工作台"],
+    ["/knowledge/instructions", "资料与记忆"],
+    ["/connections/software", "连接与能力"],
+    ["/workbench", "工作台"],
   ] as const;
 
   for (const [path, label] of destinations) {
@@ -38,7 +33,6 @@ test("keeps the selection frame on the current link after real navigation clicks
       await expect(currentLink).toHaveText(label);
       await expect(navigation.getByTestId("selection-lens")).toHaveCount(1);
 
-      // Keep one document alive: fresh route loads only test initial placement.
       await expect
         .poll(
           () =>
@@ -61,6 +55,18 @@ test("keeps the selection frame on the current link after real navigation clicks
         .toBeLessThan(1.5);
     });
   }
+
+  // Navigating between sub-routes inside 连接与能力 keeps the primary SelectionLens aligned.
+  await navigation
+    .getByRole("link", { name: "连接与能力", exact: true })
+    .click();
+  await expect(page).toHaveURL(/#\/connections\/software$/);
+  const subnav = page.getByTestId("workspace-subnav");
+  await subnav.getByRole("link", { name: "来源与账号", exact: true }).click();
+  await expect(page).toHaveURL(/#\/connections\/sources\/auth$/);
+  await expect(navigation.locator('a[aria-current="page"]')).toHaveText(
+    "连接与能力",
+  );
 
   await expectHealthyPage(page, health);
 });
