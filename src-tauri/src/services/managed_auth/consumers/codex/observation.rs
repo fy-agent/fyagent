@@ -54,7 +54,12 @@ impl CodexManagedAuthObservation {
         crate::services::managed_auth::stable_revision(&[
             "codex-connection-files",
             &self.config_revision,
-            self.auth_revision.as_deref().unwrap_or("missing-auth"),
+            match &self.auth_state {
+                CodexNativeAuthState::Missing => "missing-auth",
+                CodexNativeAuthState::Oversized => "oversized-auth",
+                CodexNativeAuthState::Unreadable => "unreadable-auth",
+                _ => self.auth_revision.as_deref().unwrap_or("unknown-auth"),
+            },
             self.effective_store.as_str(),
         ])
     }

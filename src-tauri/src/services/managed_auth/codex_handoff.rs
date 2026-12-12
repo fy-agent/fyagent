@@ -159,6 +159,9 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             expires_at: None,
         })
         .map_err(|e| e.reason_code())?;
+        bundle
+            .require_lossless_encoding()
+            .map_err(|e| e.reason_code())?;
         Ok(Some(bundle))
     }
 
@@ -189,7 +192,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             || grant.generation() != next.generation
             || grant.refresh_token() != Some(live.refresh_token())
             || grant.access_token() != Some(live.access_token())
-            || grant.id_token().is_some_and(|id| id != live.id_token())
+            || grant.id_token() != Some(live.id_token())
         {
             return Err(STALE);
         }
@@ -286,9 +289,8 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             );
             let document = CodexChatGptAuthDocument::try_from_live_bytes(&bytes).ok_or(STALE)?;
             let mut outcome = codex::project_under_guard(&home, subject, &document, expected)?;
-            outcome.pending_restart = (outcome.pending_restart
-                || binding.is_some_and(|c| c.pending_restart))
-                && needs_restart();
+            outcome.pending_restart = needs_restart();
+            outcome.outcome = ManagedAuthMutationOutcome::Partial;
             outcome.reason = outcome.pending_restart.then_some(Reason::PendingRestart);
             self.repository
                 .upsert_connection(&Self::codex_binding(target, outcome.pending_restart))
@@ -391,6 +393,16 @@ impl<B: SecretBackend> ManagedAuthService<B> {
     }
 
     pub(in crate::services::managed_auth) fn recover_codex_handoff(&self) -> Result<(), Reason> {
+        self.recover_codex_handoff_with(|| {
+            self.with_app_state(codex::live_codex_requires_restart_for_app)
+                .unwrap_or(!cfg!(test))
+        })
+    }
+
+    pub(super) fn recover_codex_handoff_with(
+        &self,
+        needs_restart: impl Fn() -> bool,
+    ) -> Result<(), Reason> {
         let path = self.codex_intent_path();
         if path.is_symlink() {
             return Err(STALE);
@@ -405,11 +417,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         }
         let intent: Intent = serde_json::from_reader(file.take(4096)).map_err(|_| UNKNOWN)?;
         let home = self.codex_home();
-        if intent.outgoing.is_some()
-            && self
-                .with_app_state(codex::live_codex_requires_restart_for_app)
-                .unwrap_or(!cfg!(test))
-        {
+        if needs_restart() {
             return Err(Reason::PendingRestart);
         }
         self.settle_codex_handoff(&intent, &home, true, true)
@@ -426,7 +434,14 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             return Err(STALE);
         }
         let mut live = codex::observe_codex_home(home);
-        if !live.effective_store.allows_native_file_projection() {
+        if !live.effective_store.allows_native_file_projection()
+            || !matches!(
+                live.auth_state,
+                codex::CodexNativeAuthState::Missing
+                    | codex::CodexNativeAuthState::ThirdPartyApiKeyOnly { .. }
+                    | codex::CodexNativeAuthState::ChatGptKnown { .. }
+            )
+        {
             return Err(STALE);
         }
         let mut rows = self
@@ -492,6 +507,9 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             && live.provider_route.is_official()
             && codex::auth_matches_account(&live.auth_state, &incoming.identity.provider_subject);
         let unchanged = recovery
+            && live.auth_revision == intent.before_auth
+            && (intent.before_auth.is_some()
+                || matches!(live.auth_state, codex::CodexNativeAuthState::Missing))
             && live.connection_revision() == intent.before
             && codex::live_chatgpt_account_id(&live.auth_state)
                 == outgoing.map(|s| s.identity.provider_subject.as_str());

@@ -229,7 +229,10 @@ where
                 } else {
                     false
                 };
-                let pending_restart = restored
+                let was_pending = rows
+                    .iter()
+                    .any(|row| row.connection_id == request.connection_id && row.pending_restart);
+                let pending_restart = (restored || was_pending)
                     && self
                         .with_app_state(live_codex_requires_restart_for_app)
                         .unwrap_or(true);
@@ -247,7 +250,11 @@ where
                         .map_err(ManagedAuthErrorDto::from_core)?;
                 }
                 Ok(self.mutation_result(
-                    ManagedAuthMutationOutcome::Completed,
+                    if pending_restart {
+                        ManagedAuthMutationOutcome::Partial
+                    } else {
+                        ManagedAuthMutationOutcome::Completed
+                    },
                     pending_restart.then_some(ManagedAuthReasonCode::PendingRestart),
                 ))
             }

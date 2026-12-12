@@ -49,6 +49,11 @@ impl From<CodexAuthSwapError> for ManagedAuthCoreError {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_AFTER_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn swap_codex_chatgpt_auth(
     auth_path: &Path,
     expected_auth_revision: Option<&str>,
@@ -117,6 +122,10 @@ fn swap_codex_chatgpt_auth_locked(
     } else {
         crate::config::try_replace_rotating_auth(auth_path, before, &serialized)
             .map_err(|_| CodexAuthSwapError::Io)?;
+    }
+    #[cfg(test)]
+    if FAIL_AFTER_REPLACE.take() {
+        return Err(CodexAuthSwapError::Io);
     }
     // Once a new grant may be visible we must reconcile from disk. There
     // is no safe point at which to put back a single-use refresh token.

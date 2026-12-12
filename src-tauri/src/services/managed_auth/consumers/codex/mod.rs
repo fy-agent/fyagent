@@ -16,6 +16,8 @@ pub(crate) use project::{
     live_codex_requires_restart_for_app, materialize_from_bundle, project_under_guard,
     restore_unofficial_codex_selector, CodexProjectionOutcome,
 };
+#[cfg(test)]
+pub(crate) use swap::FAIL_AFTER_REPLACE;
 pub(crate) use swap::{auth_path_in, capture_auth_preimage};
 
 use crate::services::managed_auth::{

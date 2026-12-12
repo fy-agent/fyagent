@@ -451,3 +451,140 @@ fn codex_handoff_restart_without_runtime_evidence_stays_pending() {
     assert!(result.is_err() || result.unwrap().outcome != ManagedAuthMutationOutcome::Completed);
     assert!(f.service.repository.list_connections().unwrap()[0].pending_restart);
 }
+
+#[test]
+fn codex_handoff_unknown_rename_result_preserves_projected_selector() {
+    let f = Switch::new();
+    let home = f.service.codex_home();
+    let config = home.join("config.toml");
+    std::fs::write(&config, b"model_provider = 'third-party'\n").unwrap();
+    crate::services::managed_auth::consumers::codex::FAIL_AFTER_REPLACE.set(true);
+    assert!(f.switch().is_err());
+    let auth = auth_path_in(&home);
+    let after = std::fs::read(&auth).unwrap();
+    f.service.recover_codex_handoff_with(|| false).unwrap();
+    assert!(std::fs::read(auth).unwrap() == after);
+    assert!(observe_codex_home(&home).provider_route.is_official());
+    assert_eq!(
+        f.service
+            .repository
+            .get_credential(&f.target.credential.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::CodexNative
+    );
+}
+
+#[test]
+fn codex_handoff_initial_projection_cannot_release_while_process_running() {
+    let f = Switch::new();
+    let auth = auth_path_in(&f.service.codex_home());
+    std::fs::remove_file(&auth).unwrap();
+    f.inject(
+        "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = 'codex_native'",
+        "IGNORE",
+    );
+    assert!(f.switch().is_err());
+    f.db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER handoff_fault;")
+        .unwrap();
+    std::fs::remove_file(&auth).unwrap();
+    assert_eq!(
+        f.service.recover_codex_handoff_with(|| true),
+        Err(ManagedAuthReasonCode::PendingRestart)
+    );
+    assert_eq!(
+        f.service
+            .repository
+            .get_credential(&f.target.credential.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::Unavailable
+    );
+    f.service.recover_codex_handoff_with(|| false).unwrap();
+}
+
+#[test]
+fn codex_handoff_oversized_or_unreadable_never_proves_absence() {
+    for oversized in [true, false] {
+        let f = Switch::new();
+        let home = f.service.codex_home();
+        let auth = auth_path_in(&home);
+        std::fs::remove_file(&auth).unwrap();
+        f.inject(
+            "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = 'codex_native'",
+            "IGNORE",
+        );
+        assert!(f.switch().is_err());
+        f.db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER handoff_fault;")
+            .unwrap();
+        if oversized {
+            let mut live = std::fs::read(&auth).unwrap();
+            live.resize(256 * 1024 + 1, b' ');
+            std::fs::write(&auth, live).unwrap();
+        } else {
+            std::fs::remove_file(&auth).unwrap();
+            std::fs::create_dir(&auth).unwrap();
+        }
+        assert!(f.service.recover_codex_handoff_with(|| false).is_err());
+        assert!(f.service.config_dir.join("codex-handoff-v1.json").exists());
+        assert_eq!(
+            f.service
+                .repository
+                .get_credential(&f.target.credential.credential_id)
+                .unwrap()
+                .unwrap()
+                .refresh_owner,
+            RefreshOwner::Unavailable
+        );
+    }
+}
+
+#[test]
+fn codex_handoff_reapplying_same_grant_cannot_confirm_runtime_pickup() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let revision = observe_codex_home(&f.service.codex_home()).connection_revision();
+    let result = f
+        .service
+        .apply_codex_handoff(&f.target, &revision, || true)
+        .unwrap();
+    assert!(result.pending_restart);
+    assert_eq!(result.outcome, ManagedAuthMutationOutcome::Partial);
+    assert_eq!(result.reason, Some(ManagedAuthReasonCode::PendingRestart));
+}
+
+#[test]
+fn codex_handoff_does_not_overwrite_a_grant_that_cannot_be_saved_losslessly() {
+    let f = Switch::new();
+    let payload = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "chatgpt_account_id":"first", "email":"test@example.com",
+            "padding":"x".repeat(1260)
+        })
+        .to_string(),
+    );
+    let token = format!("e30.{payload}.sig");
+    let original = CodexChatGptAuthDocument::from_tokens(
+        &token,
+        &token,
+        &"r".repeat(196),
+        Some("first"),
+        Some(1_700_000_000),
+    )
+    .unwrap()
+    .serialize_bytes()
+    .unwrap();
+    let auth = auth_path_in(&f.service.codex_home());
+    std::fs::write(&auth, &original).unwrap();
+    assert_eq!(f.switch(), Err(ManagedAuthReasonCode::CredentialTooLarge));
+    assert!(std::fs::read(&auth).unwrap() == original);
+    assert!(!f.service.config_dir.join("codex-handoff-v1.json").exists());
+}

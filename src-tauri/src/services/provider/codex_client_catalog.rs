@@ -366,6 +366,14 @@ pub(crate) fn auth_server_may_be_running() -> bool {
 fn auth_server_present(table: Option<&str>) -> bool {
     let Some(table) = table else { return true };
     table.lines().any(|line| {
+        // Windows CIM preserves quoting of both executable and subcommand.
+        let normalized;
+        let line = if line.contains('"') {
+            normalized = line.replace('"', "");
+            normalized.as_str()
+        } else {
+            line
+        };
         if !line.contains("app-server") {
             return false;
         }
@@ -920,4 +928,11 @@ mod tests {
         );
         assert_eq!(lifecycle_status("not json"), None);
     }
+}
+
+#[test]
+fn auth_server_quoted_windows_command() {
+    assert!(auth_server_present(Some(
+        r#"23 00:03 "C:\Program Files\Codex\codex.exe" "app-server" --stdio"#
+    )));
 }

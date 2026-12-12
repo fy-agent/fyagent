@@ -108,6 +108,15 @@ pub(crate) fn project_under_guard(
             Ok(receipt) => receipt,
             Err(error) => {
                 if let Some(original) = original_config.as_deref() {
+                    // A rename may already have committed despite a sync or
+                    // readback failure. Never undo only half the new pair.
+                    let observed = observe_managed_auth(codex_home);
+                    if observed.auth_revision != live.auth_revision
+                        || (live.auth_revision.is_none()
+                            && !matches!(observed.auth_state, super::CodexNativeAuthState::Missing))
+                    {
+                        return Err(ManagedAuthReasonCode::PartialCompletion);
+                    }
                     let expected = crate::config::file_mutation_expected_hash(&config_path)
                         .map_err(|_| ManagedAuthReasonCode::PartialCompletion)?
                         .ok_or(ManagedAuthReasonCode::PartialCompletion)?;

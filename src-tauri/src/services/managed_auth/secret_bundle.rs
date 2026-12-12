@@ -164,6 +164,15 @@ impl ManagedAuthSecretBundle {
             .map_err(|_| ManagedAuthCoreError::InvalidData)
     }
 
+    /// Native Codex must be able to project all three tokens on switch-back.
+    /// Check the exact encoded size before reserving or replacing either grant.
+    pub(super) fn require_lossless_encoding(&self) -> Result<(), ManagedAuthCoreError> {
+        if self.encoded_bytes()?.len() > MAX_SECRET_BYTES {
+            return Err(ManagedAuthCoreError::CredentialTooLarge);
+        }
+        Ok(())
+    }
+
     pub(crate) fn encode(self) -> Result<SecretMaterial, ManagedAuthCoreError> {
         let mut bundle = self;
         let mut encoded = bundle.encoded_bytes()?;
