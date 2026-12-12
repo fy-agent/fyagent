@@ -932,10 +932,13 @@ describe("AuthPage", () => {
     const summary = await screen.findByTestId("managed-auth-overview-summary");
     expect(summary).toHaveTextContent(/^尚未保存账号$/);
     expect(summary).not.toHaveTextContent("状态正常");
-    expect(screen.getByRole("tab", { name: "软件连接 0/4" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "软件连接 0/3" })).toBeVisible();
     expect(
       screen.getByRole("region", { name: "软件连接列表" }),
-    ).toHaveTextContent("4 个连接位置 · 0 个已连接");
+    ).toHaveTextContent("3 个软件 · 0 个已连接");
+    expect(
+      screen.queryByTestId("managed-auth-consumer-fyagent_proxy"),
+    ).not.toBeInTheDocument();
   });
 
   it.each([
@@ -1026,8 +1029,8 @@ describe("AuthPage", () => {
     expect(within(detail).getByText("未连接")).toBeVisible();
     expect(
       screen.getByTestId("managed-auth-overview-summary"),
-    ).toHaveTextContent("部分连接 4/5");
-    expect(screen.getByRole("tab", { name: "软件连接 4/5" })).toBeVisible();
+    ).toHaveTextContent("已连接 4/4");
+    expect(screen.getByRole("tab", { name: "软件连接 4/4" })).toBeVisible();
   });
 
   it("preserves native login and third-party source without claiming a managed binding", async () => {
@@ -1049,7 +1052,7 @@ describe("AuthPage", () => {
     const detail = await screen.findByRole("region", {
       name: "Codex 连接详情",
     });
-    expect(within(detail).getByText("尚未绑定受管账号")).toBeVisible();
+    expect(within(detail).getByText("未关联账号")).toBeVisible();
     expect(within(detail).getByText("已保留")).toBeVisible();
     expect(within(detail).getByText("DeepSeek API")).toBeVisible();
     expect(within(detail).queryByText("已连接")).not.toBeInTheDocument();
@@ -1124,7 +1127,9 @@ describe("AuthPage", () => {
         ).toBeVisible();
       }
       if (state === "saved") {
-        expect(within(detail).getByText("账号已登录，尚未连接")).toBeVisible();
+        expect(
+          within(detail).getByText("已保存账号，暂不支持自动同步"),
+        ).toBeVisible();
         expect(
           within(detail).getByText(/当前账号仅保存在 FyAgent 中/),
         ).toBeVisible();
@@ -1346,7 +1351,7 @@ describe("AuthPage", () => {
     ).toHaveLength(1);
   });
 
-  it("checks auto-apply by default for a clean compatible software connection and applies immediately on login completion", async () => {
+  it("does not auto-project on login completion when software is selected and verifies accountId via getOverview", async () => {
     const user = userEvent.setup();
     const overview = managedAuthOverviewFixture();
     overview.accounts[0] = {
@@ -1371,6 +1376,7 @@ describe("AuthPage", () => {
       canRetry: false,
       canSwitchToDeviceCode: false,
     };
+    const getOverview = vi.fn(async () => parseManagedAuthOverview(overview));
     const startLogin = vi.fn(async () => completedSession);
     const previewConnectionAction = vi.fn(async (request) =>
       connectionPreviewFixture(request),
@@ -1378,7 +1384,7 @@ describe("AuthPage", () => {
     const applyConnectionAction = vi.fn(async () => mutationResultFixture());
     renderPage(
       managedPorts({
-        getOverview: vi.fn(async () => parseManagedAuthOverview(overview)),
+        getOverview,
         startLogin,
         previewConnectionAction,
         applyConnectionAction,
@@ -1389,29 +1395,24 @@ describe("AuthPage", () => {
     await user.click(await screen.findByRole("button", { name: "添加账号" }));
     const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
     await user.click(within(dialog).getByRole("button", { name: "下一步" }));
-    expect(
-      within(dialog).getByRole("radio", { name: "连接 Codex" }),
-    ).toBeChecked();
-    const autoApplyCheckbox = within(dialog).getByRole("checkbox", {
-      name: "授权完成后立即应用到所选软件",
+    await user.click(within(dialog).getByRole("radio", { name: "连接 Codex" }));
+    const confirmCheckbox = within(dialog).getByRole("checkbox", {
+      name: "授权完成后打开连接确认",
     });
-    expect(autoApplyCheckbox).toBeChecked();
+    expect(confirmCheckbox).not.toBeChecked();
 
     await user.click(within(dialog).getByRole("button", { name: "下一步" }));
     await user.click(within(dialog).getByRole("button", { name: "继续" }));
 
-    await waitFor(() => {
-      expect(previewConnectionAction).toHaveBeenCalledWith({
-        connectionId: overview.connections[0].connectionId,
-        expectedRevision: overview.connections[0].revision,
-        action: "connect_account",
-        accountId: OPENAI_ACCOUNT_ID,
-      });
-      expect(applyConnectionAction).toHaveBeenCalledTimes(1);
-    });
+    expect(await within(dialog).findByText("账号已保存")).toBeVisible();
+    await waitFor(() =>
+      expect(getOverview.mock.calls.length).toBeGreaterThanOrEqual(2),
+    );
+    expect(previewConnectionAction).not.toHaveBeenCalled();
+    expect(applyConnectionAction).not.toHaveBeenCalled();
   });
 
-  it("hands off to explicit confirmation instead of silently overwriting an existing Codex third-party source", async () => {
+  it("hands off to independent ConnectionActionDialog confirmation when opted in and overview confirms accountId", async () => {
     const user = userEvent.setup();
     const overview = managedAuthOverviewFixture();
     overview.accounts[0] = {
@@ -1448,6 +1449,11 @@ describe("AuthPage", () => {
 
     await user.click(await screen.findByRole("button", { name: "添加账号" }));
     const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    await user.click(
+      within(dialog).getByRole("checkbox", {
+        name: "授权完成后打开连接确认",
+      }),
+    );
     await user.click(within(dialog).getByRole("button", { name: "下一步" }));
     await user.click(within(dialog).getByRole("button", { name: "继续" }));
 
@@ -1458,7 +1464,7 @@ describe("AuthPage", () => {
     expect(applyConnectionAction).not.toHaveBeenCalled();
   });
 
-  it("does not falsely report applied on OpenCode when an external credential requires switching", async () => {
+  it("hands off to switch confirmation on OpenCode when opted in and never writes automatically", async () => {
     const user = userEvent.setup();
     const overview = managedAuthOverviewFixture();
     overview.accounts[0] = {
@@ -1501,6 +1507,11 @@ describe("AuthPage", () => {
 
     await user.click(await screen.findByRole("button", { name: "添加账号" }));
     const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    await user.click(
+      within(dialog).getByRole("checkbox", {
+        name: "授权完成后打开连接确认",
+      }),
+    );
     await user.click(within(dialog).getByRole("button", { name: "下一步" }));
     await user.click(within(dialog).getByRole("button", { name: "继续" }));
 
@@ -1510,7 +1521,7 @@ describe("AuthPage", () => {
     expect(applyConnectionAction).not.toHaveBeenCalled();
   });
 
-  it("surfaces partial auto-apply outcomes honestly and preserves auto-apply across retries while hiding it for FyAgent Local Proxy", async () => {
+  it("preserves opted-in confirmation handoff across retries while hiding it for FyAgent Local Proxy", async () => {
     const user = userEvent.setup();
     const overview = managedAuthOverviewFixture();
     overview.accounts[0] = {
@@ -1532,7 +1543,7 @@ describe("AuthPage", () => {
       canCancel: false,
       canRetry: true,
       canSwitchToDeviceCode: false,
-      reasonCode: "expired" as const,
+      reasonCode: "device_code_expired" as const,
     };
     const completedSession = {
       ...deviceLoginSessionFixture(),
@@ -1548,11 +1559,7 @@ describe("AuthPage", () => {
       .fn()
       .mockResolvedValueOnce(expiredSession)
       .mockResolvedValueOnce(completedSession);
-    const applyConnectionAction = vi.fn(async () => ({
-      ...mutationResultFixture(overview),
-      outcome: "partial" as const,
-      reasonCode: "partial_completion" as const,
-    }));
+    const applyConnectionAction = vi.fn(async () => mutationResultFixture());
     renderPage(
       managedPorts({
         getOverview: vi.fn(async () => parseManagedAuthOverview(overview)),
@@ -1566,22 +1573,23 @@ describe("AuthPage", () => {
     const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
     await user.click(within(dialog).getByRole("button", { name: "下一步" }));
 
-    // FyAgent Local Proxy has no direct bind action and must not offer auto-apply.
+    // FyAgent Local Proxy has no direct bind action and must not offer confirmation handoff.
     await user.click(
       within(dialog).getByRole("radio", { name: "连接 FyAgent Local Proxy" }),
     );
     expect(
       within(dialog).queryByRole("checkbox", {
-        name: "授权完成后立即应用到所选软件",
+        name: "授权完成后打开连接确认",
       }),
     ).not.toBeInTheDocument();
 
     await user.click(within(dialog).getByRole("radio", { name: "连接 Codex" }));
-    expect(
-      within(dialog).getByRole("checkbox", {
-        name: "授权完成后立即应用到所选软件",
-      }),
-    ).toBeChecked();
+    const confirmCheckbox = within(dialog).getByRole("checkbox", {
+      name: "授权完成后打开连接确认",
+    });
+    expect(confirmCheckbox).not.toBeChecked();
+    await user.click(confirmCheckbox);
+    expect(confirmCheckbox).toBeChecked();
 
     await user.click(within(dialog).getByRole("button", { name: "下一步" }));
     await user.click(within(dialog).getByRole("button", { name: "继续" }));
@@ -1590,11 +1598,10 @@ describe("AuthPage", () => {
       await within(dialog).findByRole("button", { name: "重新登录" }),
     );
 
-    await waitFor(() => {
-      expect(applyConnectionAction).toHaveBeenCalledTimes(1);
-    });
-    expect(await within(dialog).findByText(/自动应用仅部分完成/)).toBeVisible();
-    expect(within(dialog).queryByText(/^已自动应用到/)).not.toBeInTheDocument();
+    expect(
+      await screen.findByRole("dialog", { name: "连接 Codex 账号" }),
+    ).toBeVisible();
+    expect(applyConnectionAction).not.toHaveBeenCalled();
   });
 
   it("shows the inline 切回官方 button on ConnectionsView when native Codex only advertises connect_account", async () => {
@@ -1630,15 +1637,28 @@ describe("AuthPage", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("allows unchecking auto-apply so login only saves without immediately applying", async () => {
+  it("shows pending verification without auto-projecting when getOverview omits the completed accountId", async () => {
     const user = userEvent.setup();
-    const overview = managedAuthOverviewFixture();
-    overview.accounts[0] = {
-      ...overview.accounts[0],
+    const beforeOverview = managedAuthOverviewFixture();
+    beforeOverview.accounts = [];
+    beforeOverview.connections = beforeOverview.connections.map((item) => ({
+      ...item,
+      accountId: null,
+      authStatus: "disconnected",
+      requestMode: "none",
+      requestProviderLabel: null,
+      allowedActions:
+        item.consumer === "codex"
+          ? ["connect_account", "refresh"]
+          : ["refresh"],
+    }));
+    const confirmedOverview = managedAuthOverviewFixture();
+    confirmedOverview.accounts[0] = {
+      ...confirmedOverview.accounts[0],
       connectedConsumerCount: 1,
     };
-    overview.connections[0] = {
-      ...overview.connections[0],
+    confirmedOverview.connections[0] = {
+      ...confirmedOverview.connections[0],
       accountId: null,
       authStatus: "disconnected",
       allowedActions: ["connect_account", "refresh"],
@@ -1648,15 +1668,20 @@ describe("AuthPage", () => {
       stage: "completed" as const,
       terminal: true,
       accountId: OPENAI_ACCOUNT_ID,
-      connectionId: overview.connections[0].connectionId,
+      connectionId: beforeOverview.connections[0].connectionId,
       canCancel: false,
       canRetry: false,
       canSwitchToDeviceCode: false,
     };
+    const getOverview = vi
+      .fn()
+      .mockResolvedValueOnce(parseManagedAuthOverview(beforeOverview))
+      .mockResolvedValueOnce(parseManagedAuthOverview(beforeOverview))
+      .mockResolvedValueOnce(parseManagedAuthOverview(confirmedOverview));
     const applyConnectionAction = vi.fn(async () => mutationResultFixture());
     renderPage(
       managedPorts({
-        getOverview: vi.fn(async () => parseManagedAuthOverview(overview)),
+        getOverview,
         startLogin: vi.fn(async () => completedSession),
         applyConnectionAction,
       }),
@@ -1665,23 +1690,180 @@ describe("AuthPage", () => {
 
     await user.click(await screen.findByRole("button", { name: "添加账号" }));
     const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
-    const autoApplyCheckbox = within(dialog).getByRole("checkbox", {
-      name: "授权完成后立即应用到所选软件",
-    });
-    expect(autoApplyCheckbox).toBeChecked();
-    await user.click(autoApplyCheckbox);
-    expect(autoApplyCheckbox).not.toBeChecked();
-
+    await user.click(
+      within(dialog).getByRole("checkbox", {
+        name: "授权完成后打开连接确认",
+      }),
+    );
     await user.click(within(dialog).getByRole("button", { name: "下一步" }));
     await user.click(within(dialog).getByRole("button", { name: "继续" }));
 
-    expect(await within(dialog).findByText("账号已保存")).toBeVisible();
     expect(
-      within(dialog).getByText("账号已保存，可在软件连接中使用。"),
+      await within(dialog).findByRole("heading", { name: "账号状态待核验" }),
     ).toBeVisible();
-    expect(
-      within(dialog).queryByText(/请在软件连接中检查文件更改/),
-    ).not.toBeInTheDocument();
     expect(applyConnectionAction).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("dialog", { name: "连接 Codex 账号" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "重新核验" }));
+    expect(
+      await screen.findByRole("dialog", { name: "连接 Codex 账号" }),
+    ).toBeVisible();
+    expect(applyConnectionAction).not.toHaveBeenCalled();
+  });
+
+  it("AC-3: queries getLoginSession by the same sessionId when collapsing and reopening an active login without calling startLogin again", async () => {
+    const user = userEvent.setup();
+    const activeSession = deviceLoginSessionFixture();
+    const startLogin = vi.fn(async () => activeSession);
+    const getLoginSession = vi.fn(async () => activeSession);
+    renderPage(
+      managedPorts({ startLogin, getLoginSession }),
+      "/auth?view=connections&consumer=codex",
+    );
+
+    await user.click(await screen.findByRole("button", { name: "添加账号" }));
+    const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    await user.click(within(dialog).getByRole("radio", { name: "设备码登录" }));
+    await user.click(within(dialog).getByRole("button", { name: "下一步" }));
+    await user.click(within(dialog).getByRole("button", { name: "继续" }));
+    expect(await within(dialog).findByText("ABCD-EFGH")).toBeVisible();
+    expect(startLogin).toHaveBeenCalledTimes(1);
+
+    await user.click(within(dialog).getByRole("button", { name: "后台继续" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByRole("button", { name: "继续登录" }));
+    await waitFor(() =>
+      expect(getLoginSession).toHaveBeenCalledWith(activeSession.sessionId),
+    );
+    expect(startLogin).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog", { name: "添加官方账号" })).toBeVisible();
+  });
+
+  it("AC-1/AC-4/AC-5: renders single empty CTA, removable filter chip, BrandIconFrame, honest Grok Build status, OpenAI normalization, and direct login CTA", async () => {
+    const user = userEvent.setup();
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = [];
+    overview.connections = [
+      {
+        ...overview.connections[0],
+        accountId: null,
+        authStatus: "disconnected",
+        requestMode: "official_subscription",
+        requestProviderLabel: "openai",
+        officialSessionPreserved: false,
+        allowedActions: ["refresh"],
+        reasonCodes: [],
+      },
+      {
+        ...overview.connections[1],
+        accountId: null,
+        authStatus: "disconnected",
+        requestMode: "none",
+        requestProviderLabel: null,
+        allowedActions: ["refresh"],
+        reasonCodes: [],
+      },
+      {
+        ...overview.connections[2],
+        accountId: null,
+        authStatus: "disconnected",
+        requestMode: "unknown",
+        requestProviderLabel: null,
+        allowedActions: ["refresh", "open_consumer"],
+        reasonCodes: ["native_projection_unavailable"],
+      },
+      {
+        ...overview.connections[3],
+        accountId: null,
+        authStatus: "disconnected",
+        requestMode: "unknown",
+        requestProviderLabel: null,
+        allowedActions: ["refresh"],
+        reasonCodes: [],
+      },
+    ];
+    renderPage(
+      managedPorts({
+        getOverview: vi.fn(async () => parseManagedAuthOverview(overview)),
+      }),
+      "/auth?view=accounts&consumer=codex",
+    );
+
+    // Single primary Add Account CTA on zero-account Accounts tab + removable filter chip
+    const addButtons = await screen.findAllByRole("button", {
+      name: "添加账号",
+    });
+    expect(addButtons).toHaveLength(1);
+    const chip = screen.getByRole("button", { name: "清除筛选：Codex" });
+    expect(chip).toBeVisible();
+    await user.click(chip);
+    expect(
+      screen.queryByRole("button", { name: "清除筛选：Codex" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("还没有官方账号")).toBeVisible();
+
+    // Switch to Connections tab: idle Proxy hidden, 0/3 count, BrandIconFrame images
+    await user.click(screen.getByRole("tab", { name: "软件连接 0/3" }));
+    const listRegion = await screen.findByRole("region", {
+      name: "软件连接列表",
+    });
+    expect(
+      within(listRegion).queryByTestId("managed-auth-consumer-fyagent_proxy"),
+    ).not.toBeInTheDocument();
+    expect(listRegion.querySelectorAll(".fy-catalog-brand-frame").length).toBe(
+      3,
+    );
+    expect(listRegion.querySelectorAll(".fy-auth-consumer-mark").length).toBe(
+      0,
+    );
+
+    // Codex detail: normalized "OpenAI", "未保留", direct "登录 OpenAI 账号" CTA
+    const codexDetail = screen.getByRole("region", { name: "Codex 连接详情" });
+    expect(
+      within(codexDetail).getAllByText("OpenAI", { exact: true }),
+    ).toHaveLength(2);
+    expect(
+      codexDetail.querySelector(".fy-auth-source-value"),
+    ).toHaveTextContent(/^OpenAI$/);
+    expect(within(codexDetail).queryByText("openai")).not.toBeInTheDocument();
+    expect(within(codexDetail).getByText("未保留")).toBeVisible();
+    const directLoginBtn = within(codexDetail).getByRole("button", {
+      name: "登录 OpenAI 账号",
+    });
+    expect(directLoginBtn).toBeVisible();
+    await user.click(directLoginBtn);
+    const codexDialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    expect(
+      within(codexDialog).getByRole("radio", { name: "连接 Codex" }),
+    ).toBeChecked();
+    await user.click(within(codexDialog).getByRole("button", { name: "取消" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    // Grok Build detail: honest "未连接", in-app guidance, "打开 Grok Build", no "账号已登录", neutral unconfigured badge
+    await user.click(screen.getByTestId("managed-auth-consumer-grokbuild"));
+    const grokDetail = await screen.findByRole("region", {
+      name: "Grok Build 连接详情",
+    });
+    expect(grokDetail).not.toHaveTextContent("账号已登录");
+    expect(grokDetail).toHaveTextContent("请在 Grok Build 应用内完成官方登录");
+    expect(
+      within(grokDetail).getByRole("button", { name: "打开 Grok Build" }),
+    ).toBeVisible();
+    expect(within(grokDetail).queryByText("来源未知")).not.toBeInTheDocument();
+
+    // Clicking top Add Account on Grok Build renders valid in-app guidance + Cancel
+    await user.click(screen.getByRole("button", { name: "添加账号" }));
+    const grokDialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    expect(grokDialog).toHaveTextContent("请在 Grok Build 应用内完成官方登录");
+    expect(
+      within(grokDialog).getByRole("button", { name: "取消" }),
+    ).toBeVisible();
   });
 });

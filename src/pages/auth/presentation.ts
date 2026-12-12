@@ -133,12 +133,27 @@ export function accountHealthPresentation(health: ManagedAuthHealth): {
 export function connectionStatusPresentation(
   state: ManagedAuthConnectionState,
   reasonCodes: readonly ManagedAuthReasonCode[] = [],
+  accountId?: string | null,
 ): { label: string; tone: AuthTone } {
-  if (
-    state === "connected" &&
-    reasonCodes.includes("native_projection_unavailable")
-  ) {
-    return { label: "账号已保存", tone: "warning" };
+  if (reasonCodes.includes("native_projection_unavailable")) {
+    if (state === "requires_reauth") {
+      return { label: "需要重新登录", tone: "warning" };
+    }
+    if (state === "pending_restart") {
+      return { label: "等待重启", tone: "warning" };
+    }
+    if (state === "unavailable") {
+      return { label: "状态不可用", tone: "warning" };
+    }
+    if (state === "checking") {
+      return { label: "正在确认", tone: "neutral" };
+    }
+    if (accountId === null) {
+      return { label: "未连接", tone: "neutral" };
+    }
+    if (state === "connected") {
+      return { label: "账号已保存", tone: "warning" };
+    }
   }
   switch (state) {
     case "connected":
@@ -156,12 +171,30 @@ export function connectionStatusPresentation(
   }
 }
 
+export function normalizeManagedAuthProviderDisplayName(label: string): string {
+  const normalized = label.trim().toLowerCase();
+  switch (normalized) {
+    case "openai":
+      return providerLabels.openai;
+    case "xai":
+      return providerLabels.xai;
+    case "github_copilot":
+    case "github-copilot":
+    case "github copilot":
+      return providerLabels.github_copilot;
+    default:
+      return label;
+  }
+}
+
 export function requestModeLabel(
   mode: ManagedAuthRequestMode,
   providerLabel: string | null,
 ): string {
   if (mode === "unknown") return "暂时无法确认";
-  if (providerLabel) return providerLabel;
+  if (providerLabel) {
+    return normalizeManagedAuthProviderDisplayName(providerLabel);
+  }
   switch (mode) {
     case "official_subscription":
       return "官方订阅";
@@ -371,7 +404,10 @@ export function loginStagePresentation(stage: ManagedAuthLoginStage): {
   }
 }
 
-export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
+export function connectionPhaseCopy(
+  connection: ManagedAuthConnectionSummary,
+  account?: ManagedAuthAccountSummary | null,
+): {
   title: string;
   next: string;
 } {
@@ -380,11 +416,21 @@ export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
   const forwarded =
     connection.requestMode === "third_party_api" ||
     connection.requestMode === "provider_connections";
-  const source = connection.requestProviderLabel ?? "第三方 API";
-  if (connection.reasonCodes.includes("native_projection_unavailable")) {
+  const source = connection.requestProviderLabel
+    ? normalizeManagedAuthProviderDisplayName(connection.requestProviderLabel)
+    : "第三方 API";
+  const nativeProjectionUnavailable = connection.reasonCodes.includes(
+    "native_projection_unavailable",
+  );
+
+  // Five-dimensional independent evaluation:
+  // 1) connection/account credential health, 2) pending restart,
+  // 3) checking/unavailable, 4) account presence + native projection capability,
+  // 5) live connection.
+  if (connection.authStatus === "requires_reauth") {
     return {
-      title: "账号已登录，尚未连接",
-      next: `请在 ${name} 应用内完成官方登录；当前账号仅保存在 FyAgent 中。`,
+      title: "需要重新登录",
+      next: "请重新登录此账号后刷新连接。",
     };
   }
   if (
@@ -406,6 +452,54 @@ export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
     return {
       title: "配置已写入，等待重启",
       next: `请完全退出并重新打开 ${name} 使配置生效。`,
+    };
+  }
+  if (connection.authStatus === "checking") {
+    return {
+      title: "正在读取连接",
+      next: "正在读取连接状态…",
+    };
+  }
+  if (connection.authStatus === "unavailable") {
+    return {
+      title: "状态不可用",
+      next: "点击「刷新状态」重新核验连接。",
+    };
+  }
+  if (nativeProjectionUnavailable) {
+    if (connection.accountId === null) {
+      return {
+        title: "未连接",
+        next: `请在 ${name} 应用内完成官方登录。`,
+      };
+    }
+    if (account?.health === "requires_reauth") {
+      return {
+        title: "需要重新登录",
+        next: "此账号的登录凭据已失效，请重新登录。",
+      };
+    }
+    if (account?.health === "migration_blocked") {
+      return {
+        title: "需要完成迁移",
+        next: "旧账号数据尚未完成安全迁移，请先完成迁移。",
+      };
+    }
+    if (account?.health === "checking") {
+      return {
+        title: "正在确认",
+        next: "正在读取账号状态…",
+      };
+    }
+    if (account?.health === "unavailable") {
+      return {
+        title: "状态待核对",
+        next: "点击「刷新状态」重新检查账号与连接状态。",
+      };
+    }
+    return {
+      title: "已保存账号，暂不支持自动同步",
+      next: `请在 ${name} 应用内完成官方登录；当前账号仅保存在 FyAgent 中。`,
     };
   }
   if (connection.authStatus === "connected") {
@@ -435,34 +529,36 @@ export function connectionPhaseCopy(connection: ManagedAuthConnectionSummary): {
     };
   }
   if (connection.authStatus === "disconnected") {
+    if (
+      connection.accountId !== null &&
+      account?.health === "requires_reauth"
+    ) {
+      return {
+        title: "需要重新登录",
+        next: "此账号的登录凭据已失效，请重新登录。",
+      };
+    }
     return {
-      title: connection.accountId ? "账号已登录，尚未连接" : "尚未连接",
+      title: connection.accountId ? "账号已保存，尚未连接" : "尚未连接",
       next: connection.accountId
         ? `点击「连接账号」即可绑定到 ${name}。`
         : `请先登录官方账号，再连接到 ${name}。`,
     };
   }
-  if (connection.authStatus === "requires_reauth") {
-    return {
-      title: "需要重新登录",
-      next: "请重新登录此账号后刷新连接。",
-    };
-  }
-  if (connection.authStatus === "checking") {
-    return {
-      title: "正在读取连接",
-      next: "正在读取连接状态…",
-    };
-  }
   return {
-    title: "状态不可用",
+    title: "状态待核对",
     next: "点击「刷新状态」重新核验连接。",
   };
 }
 
 export function connectionActionLabel(
   action: ManagedAuthConnectionAction,
-  connection?: Pick<ManagedAuthConnectionSummary, "authStatus">,
+  connection?: Partial<
+    Pick<
+      ManagedAuthConnectionSummary,
+      "authStatus" | "consumer" | "accountId" | "reasonCodes"
+    >
+  >,
 ): string {
   switch (action) {
     case "connect_account":
@@ -478,7 +574,11 @@ export function connectionActionLabel(
     case "restart":
       return "立即重启";
     case "open_consumer":
-      return "打开软件";
+      return connection?.consumer === "grokbuild" &&
+        connection.accountId === null &&
+        connection.reasonCodes?.includes("native_projection_unavailable")
+        ? "打开 Grok Build"
+        : "打开软件";
     case "switch_to_official":
       return "切回官方";
   }

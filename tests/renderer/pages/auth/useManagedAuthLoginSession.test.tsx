@@ -225,4 +225,191 @@ describe("useManagedAuthLoginSession", () => {
     });
     expect(getLoginSession).toHaveBeenCalledTimes(1);
   });
+
+  it("AC-3: discards a late reopen/switchMethod response that settles after cancel returned a terminal snapshot", async () => {
+    let resolveLateSwitch!: (
+      value: ReturnType<typeof deviceLoginSessionFixture>,
+    ) => void;
+    const lateSwitch = new Promise<
+      ReturnType<typeof deviceLoginSessionFixture>
+    >((resolve) => {
+      resolveLateSwitch = resolve;
+    });
+    const browserSession = deviceLoginSessionFixture({
+      method: "browser_loopback",
+      canSwitchToDeviceCode: true,
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+    });
+    const deviceSession = deviceLoginSessionFixture({
+      method: "device_code",
+      canSwitchToDeviceCode: false,
+    });
+    const cancelledSession = deviceLoginSessionFixture({
+      method: "browser_loopback",
+      stage: "cancelled",
+      terminal: true,
+      canCancel: false,
+      canSwitchToDeviceCode: false,
+      reasonCode: "cancelled",
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+    });
+    const port = loginPort({
+      startLogin: vi.fn(async () => browserSession),
+      switchLoginMethod: vi.fn(() => lateSwitch),
+      cancelLogin: vi.fn(async () => cancelledSession),
+    });
+    const { result } = renderHook(() =>
+      useManagedAuthLoginSession({ port, active: true }),
+    );
+
+    await act(async () => {
+      await result.current.start({
+        ...deviceLoginRequest,
+        method: "browser_loopback",
+      });
+    });
+
+    let switchPromise!: Promise<unknown>;
+    act(() => {
+      switchPromise = result.current.switchMethod("device_code");
+    });
+    await act(async () => {
+      await result.current.cancel();
+    });
+    expect(result.current.snapshot?.stage).toBe("cancelled");
+    expect(result.current.snapshot?.terminal).toBe(true);
+
+    await act(async () => {
+      resolveLateSwitch(deviceSession);
+      await switchPromise;
+    });
+    expect(result.current.snapshot?.stage).toBe("cancelled");
+    expect(result.current.snapshot?.terminal).toBe(true);
+  });
+
+  it("AC-3: discards an older in-flight reopen response that settles after switchMethod returned device_code", async () => {
+    let resolveLateReopen!: (
+      value: ReturnType<typeof deviceLoginSessionFixture>,
+    ) => void;
+    const lateReopen = new Promise<
+      ReturnType<typeof deviceLoginSessionFixture>
+    >((resolve) => {
+      resolveLateReopen = resolve;
+    });
+    const browserSession = deviceLoginSessionFixture({
+      method: "browser_loopback",
+      canSwitchToDeviceCode: true,
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+    });
+    const deviceSession = deviceLoginSessionFixture({
+      method: "device_code",
+      canSwitchToDeviceCode: false,
+    });
+    const port = loginPort({
+      startLogin: vi.fn(async () => browserSession),
+      reopenLogin: vi.fn(() => lateReopen),
+      switchLoginMethod: vi.fn(async () => deviceSession),
+    });
+    const { result } = renderHook(() =>
+      useManagedAuthLoginSession({ port, active: true }),
+    );
+
+    await act(async () => {
+      await result.current.start({
+        ...deviceLoginRequest,
+        method: "browser_loopback",
+      });
+    });
+
+    let reopenPromise!: Promise<unknown>;
+    act(() => {
+      reopenPromise = result.current.reopen();
+    });
+    await act(async () => {
+      await result.current.switchMethod("device_code");
+    });
+    expect(result.current.snapshot?.method).toBe("device_code");
+
+    await act(async () => {
+      resolveLateReopen(browserSession);
+      await reopenPromise;
+    });
+    expect(result.current.snapshot?.method).toBe("device_code");
+    expect(result.current.snapshot?.userCode).toBe("ABCD-EFGH");
+  });
+
+  it("AC-3: refreshSession reads getLoginSession by the same sessionId and blocks duplicate start while active", async () => {
+    const initial = deviceLoginSessionFixture({
+      stage: "preparing",
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+    });
+    const refreshed = deviceLoginSessionFixture({ stage: "awaiting_user" });
+    const startLogin = vi.fn(async () => initial);
+    const getLoginSession = vi.fn(async () => refreshed);
+    const port = loginPort({ startLogin, getLoginSession });
+    const { result } = renderHook(() =>
+      useManagedAuthLoginSession({ port, active: true }),
+    );
+
+    await act(async () => {
+      await result.current.start(deviceLoginRequest);
+    });
+    expect(startLogin).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.refreshSession();
+    });
+    expect(getLoginSession).toHaveBeenCalledWith(initial.sessionId);
+    expect(result.current.snapshot?.stage).toBe("awaiting_user");
+
+    // Calling start() while non-terminal must NOT invoke startLogin again.
+    await act(async () => {
+      await result.current.start(deviceLoginRequest);
+    });
+    expect(startLogin).toHaveBeenCalledTimes(1);
+    expect(getLoginSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("AC-2: ignores stale start rejection from draftGeneration g1 after moving to g2", async () => {
+    let rejectG1!: (reason: unknown) => void;
+    const g1Promise = new Promise<ReturnType<typeof deviceLoginSessionFixture>>(
+      (_, reject) => {
+        rejectG1 = reject;
+      },
+    );
+    const port = loginPort({
+      startLogin: vi.fn(() => g1Promise),
+    });
+    const { result } = renderHook(() =>
+      useManagedAuthLoginSession({ port, active: true }),
+    );
+
+    let startPromise!: Promise<unknown>;
+    act(() => {
+      startPromise = result.current.start(deviceLoginRequest, {
+        draftGeneration: 1,
+      });
+    });
+
+    // User switches provider / closes dialog -> draft moves to g2
+    act(() => {
+      result.current.invalidateDraft(2);
+    });
+
+    await act(async () => {
+      rejectG1({ contractVersion: 1, reasonCode: "secret_unavailable" });
+      await startPromise;
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.snapshot).toBeNull();
+  });
 });

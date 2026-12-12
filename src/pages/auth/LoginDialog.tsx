@@ -1,21 +1,36 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   ManagedAuthAccountSummary,
   ManagedAuthConnectionSummary,
   ManagedAuthConsumer,
-  ManagedAuthLoginMethod,
   ManagedAuthProvider,
   ManagedAuthProviderSummary,
 } from "../../shared/features/managed-auth";
 import { useFeatures, useOpenExternal } from "../../shared/features/provider";
 import { Button, PressableButton } from "../../shared/ui/Button";
+import { Checkbox } from "../../shared/ui/Checkbox";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import { InlineNotice, Spinner } from "../../shared/ui/primitives";
-import { ProviderMark, StatusBadge } from "./common";
+import { ProviderMark, ReasonList, StatusBadge } from "./common";
+import {
+  applyProvidersForGeneration,
+  chooseSaveOnlyFromUnsupported,
+  consumerSupportsConnectionHandoff,
+  createLoginDraft,
+  resetLoginDraft,
+  resolveSafeDraftPhase,
+  selectDraftConsumer,
+  selectDraftMethod,
+  setDraftConfirmConnection,
+  setDraftPhase,
+  switchDraftProvider,
+  type LoginDraftEntry,
+} from "./loginDraft";
 import {
   loginStagePresentation,
+  managedAuthCommandErrorCopy,
   managedAuthConsumerLabel,
   managedAuthProviderLabel,
   managedAuthReasonCopy,
@@ -28,78 +43,53 @@ const providerDescriptions: Record<ManagedAuthProvider, string> = {
   github_copilot: "用于支持 GitHub Copilot 的 Provider",
 };
 
-function preferredMethod(
-  provider: ManagedAuthProvider,
-  summary: ManagedAuthProviderSummary | undefined,
-): ManagedAuthLoginMethod {
-  return provider === "openai" &&
-    summary?.loginMethods.includes("browser_loopback")
-    ? "browser_loopback"
-    : "device_code";
-}
-
-export type LoginAutoApplyState =
+export type LoginOverviewVerificationState =
   | { status: "idle" }
-  | { status: "applying" }
-  | { status: "applied"; pendingRestart?: boolean }
-  | { status: "partial"; message: string }
-  | { status: "failed"; message: string };
-
-function consumerSupportsImmediateApply(
-  consumer: ManagedAuthConsumer | null,
-  provider: ManagedAuthProvider | null,
-  connections: readonly ManagedAuthConnectionSummary[],
-): boolean {
-  if (!consumer || !provider) return false;
-  if (consumer === "fyagent_proxy" || consumer === "grokbuild") return false;
-  const match = connections.find(
-    (item) =>
-      item.consumer === consumer &&
-      (item.provider === null || item.provider === provider),
-  );
-  if (
-    match &&
-    (match.reasonCodes.includes("native_projection_unavailable") ||
-      match.reasonCodes.includes("connection_unavailable"))
-  ) {
-    return false;
-  }
-  return true;
-}
+  | { status: "checking" }
+  | { status: "confirmed"; accountId: string }
+  | { status: "pending_verification"; accountId: string; message?: string };
 
 interface LoginDialogProps {
   originRef?: DialogOriginRef;
   open: boolean;
   providers: ManagedAuthProviderSummary[];
+  providersLoading?: boolean;
+  providersError?: string | null;
+  onRetryProviders?: () => void | Promise<
+    ManagedAuthProviderSummary[] | void | unknown
+  >;
   connections?: readonly ManagedAuthConnectionSummary[];
   initialConsumer: ManagedAuthConsumer | null;
+  initialProvider?: ManagedAuthProvider | null;
   reauthenticateAccount: ManagedAuthAccountSummary | null;
   controller: ManagedAuthLoginController;
-  autoApplyState?: LoginAutoApplyState;
+  verificationState?: LoginOverviewVerificationState;
+  onRetryVerification?: () => void | Promise<unknown>;
   onWillStartLogin?: (options: {
     provider: ManagedAuthProvider;
     consumer: ManagedAuthConsumer | null;
-    autoApply: boolean;
+    confirmConnectionOnComplete: boolean;
+    draftGeneration: number;
   }) => void;
   onWillRetryLogin?: () => void;
   onOpenChange: (open: boolean) => void;
   onFinished: () => void;
 }
 
-export function LoginDialog(props: LoginDialogProps) {
-  const key = `${props.reauthenticateAccount?.accountId ?? "new"}:${props.initialConsumer ?? "none"}`;
-  return <LoginDialogContent key={key} {...props} />;
-}
-
-function LoginDialogContent({
+export function LoginDialog({
   originRef,
   open,
   providers,
+  providersLoading = false,
+  providersError = null,
+  onRetryProviders,
   connections = [],
   initialConsumer,
+  initialProvider = null,
   reauthenticateAccount,
   controller,
-  autoApplyState = { status: "idle" },
+  verificationState = { status: "idle" },
+  onRetryVerification,
   onWillStartLogin,
   onWillRetryLogin,
   onOpenChange,
@@ -107,46 +97,97 @@ function LoginDialogContent({
 }: LoginDialogProps) {
   const { notify } = useFeatures();
   const { openExternal, openingUrl } = useOpenExternal();
-  const initialProvider =
-    reauthenticateAccount?.provider ??
-    providers.find(
-      (item) =>
-        item.available &&
-        (initialConsumer === null || item.consumers.includes(initialConsumer)),
-    )?.provider ??
-    null;
-  const initialProviderSummary = providers.find(
-    (item) => item.provider === initialProvider,
+
+  const entry: LoginDraftEntry = useMemo(
+    () => ({
+      initialConsumer,
+      initialProvider,
+      reauthenticateAccount,
+    }),
+    [initialConsumer, initialProvider, reauthenticateAccount],
   );
-  const defaultConsumer = reauthenticateAccount
-    ? null
-    : (initialConsumer ??
-      initialProviderSummary?.consumers.find((candidate) =>
-        consumerSupportsImmediateApply(candidate, initialProvider, connections),
-      ) ??
-      initialProviderSummary?.consumers[0] ??
-      null);
-  const [step, setStep] = useState<1 | 2 | 3>(
-    reauthenticateAccount || initialConsumer ? 2 : 1,
+  const entryKey = `${reauthenticateAccount?.accountId ?? "new"}:${initialConsumer ?? "none"}:${initialProvider ?? "auto"}`;
+  const context = useMemo(
+    () => ({
+      providers,
+      connections,
+      providersLoading,
+      providersError,
+    }),
+    [providers, connections, providersLoading, providersError],
   );
-  const [provider, setProvider] = useState<ManagedAuthProvider | null>(
-    initialProvider,
-  );
-  const [consumer, setConsumer] = useState<ManagedAuthConsumer | null>(
-    defaultConsumer,
-  );
-  const [saveOnly, setSaveOnly] = useState(
-    reauthenticateAccount ? false : defaultConsumer === null,
-  );
-  const [autoApplyOnComplete, setAutoApplyOnComplete] = useState(true);
-  const [method, setMethod] = useState<ManagedAuthLoginMethod>(() =>
-    initialProvider
-      ? preferredMethod(initialProvider, initialProviderSummary)
-      : "device_code",
-  );
+
+  const [draft, setDraft] = useState(() => createLoginDraft(entry, context, 1));
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [prevEntryKey, setPrevEntryKey] = useState(entryKey);
   const [copied, setCopied] = useState(false);
-  const wasOpen = useRef(open);
+  const [retryingProviders, setRetryingProviders] = useState(false);
+  const [retryProvidersError, setRetryProvidersError] = useState<string | null>(
+    null,
+  );
+  const draftGenerationRef = useRef(draft.draftGeneration);
   const finishRef = useRef<HTMLButtonElement>(null);
+  const prevOpenEffectRef = useRef(open);
+
+  // Reset draft synchronously before paint on open/close/entry-change when no
+  // backend session exists so reopened dialogs never flash stale choices.
+  if (prevOpen !== open || (open && prevEntryKey !== entryKey)) {
+    setPrevOpen(open);
+    setPrevEntryKey(entryKey);
+    if (!controller.snapshot) {
+      const nextDraft = resetLoginDraft(draft, entry, context);
+      setDraft(nextDraft);
+      setCopied(false);
+      setRetryProvidersError(null);
+    }
+  }
+
+  useEffect(() => {
+    draftGenerationRef.current = draft.draftGeneration;
+  }, [draft.draftGeneration]);
+
+  // Reconcile async provider updates only for the current draftGeneration.
+  const pendingProviderGenRef = useRef(draft.draftGeneration);
+  useEffect(() => {
+    pendingProviderGenRef.current = draft.draftGeneration;
+  }, [draft.draftGeneration]);
+
+  useEffect(() => {
+    if (!open || controller.snapshot) return;
+    const expectedGeneration = pendingProviderGenRef.current;
+    setDraft((current) =>
+      applyProvidersForGeneration(current, expectedGeneration, entry, context),
+    );
+  }, [open, controller.snapshot, entry, context]);
+
+  // Synchronize controller lifecycle on open/close transitions:
+  // - Closing without a session invalidates draft errors (g1 -> g2 isolation).
+  // - Reopening with an active non-terminal session queries getLoginSession
+  //   by the same sessionId without calling startLogin again.
+  const invalidateDraft = controller.invalidateDraft;
+  const refreshSession = controller.refreshSession;
+  const activeSessionId =
+    controller.snapshot && !controller.snapshot.terminal
+      ? controller.snapshot.sessionId
+      : null;
+
+  useEffect(() => {
+    const wasOpen = prevOpenEffectRef.current;
+    prevOpenEffectRef.current = open;
+    if (!open && wasOpen && !controller.snapshot) {
+      invalidateDraft?.(draftGenerationRef.current);
+      return;
+    }
+    if (open && !wasOpen && activeSessionId) {
+      void refreshSession?.(activeSessionId);
+    }
+  }, [
+    open,
+    controller.snapshot,
+    activeSessionId,
+    invalidateDraft,
+    refreshSession,
+  ]);
 
   useEffect(() => {
     if (!open || !controller.snapshot?.terminal) return;
@@ -157,72 +198,95 @@ function LoginDialogContent({
   }, [open, controller.snapshot?.terminal]);
 
   useEffect(() => {
-    const justOpened = open && !wasOpen.current;
-    wasOpen.current = open;
-    if (!justOpened || controller.snapshot) return;
-    setStep(reauthenticateAccount || initialConsumer ? 2 : 1);
-    setCopied(false);
-  }, [controller.snapshot, initialConsumer, open, reauthenticateAccount]);
-
-  useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 1_600);
     return () => window.clearTimeout(timer);
   }, [copied]);
 
-  const selectedProvider = providers.find((item) => item.provider === provider);
+  const safePhase = resolveSafeDraftPhase(draft, providers, providersLoading);
+  const selectedProvider = providers.find(
+    (item) => item.provider === draft.provider,
+  );
   const availableConsumers = selectedProvider?.consumers ?? [];
   const purpose = reauthenticateAccount
     ? "reauthenticate"
-    : saveOnly
+    : draft.saveOnly
       ? "save_only"
       : "connect_consumer";
   const canContinueFromUse =
-    provider !== null &&
+    draft.provider !== null &&
     selectedProvider?.available === true &&
-    selectedProvider.loginMethods.includes(method) &&
+    selectedProvider.loginMethods.includes(draft.method) &&
     (purpose !== "connect_consumer" ||
-      (consumer !== null && availableConsumers.includes(consumer)));
+      (draft.consumer !== null && availableConsumers.includes(draft.consumer)));
 
-  const supportsImmediateApply =
+  const supportsConnectionHandoff =
     !reauthenticateAccount &&
-    !saveOnly &&
-    consumerSupportsImmediateApply(consumer, provider, connections);
+    !draft.saveOnly &&
+    consumerSupportsConnectionHandoff(
+      draft.consumer,
+      draft.provider,
+      connections,
+    );
 
-  const selectProvider = (next: ManagedAuthProvider) => {
-    const summary = providers.find((item) => item.provider === next);
-    setProvider(next);
-    setMethod(preferredMethod(next, summary));
-    if (reauthenticateAccount) return;
-    const consumers = summary?.consumers ?? [];
-    if (consumers.length === 0) {
-      setConsumer(null);
-      setSaveOnly(true);
-    } else if (consumer === null || !consumers.includes(consumer)) {
-      setConsumer(
-        consumers.find((candidate) =>
-          consumerSupportsImmediateApply(candidate, next, connections),
-        ) ?? consumers[0],
-      );
-      setSaveOnly(false);
+  const handleSelectProvider = (next: ManagedAuthProvider) => {
+    const updated = switchDraftProvider(draft, next, providers);
+    draftGenerationRef.current = updated.draftGeneration;
+    setDraft(updated);
+    setRetryProvidersError(null);
+    invalidateDraft?.(updated.draftGeneration);
+  };
+
+  const handleRetryProviders = async () => {
+    if (!onRetryProviders || retryingProviders) return;
+    const capturedGeneration = draftGenerationRef.current;
+    setRetryingProviders(true);
+    setRetryProvidersError(null);
+    try {
+      const result = await onRetryProviders();
+      if (capturedGeneration !== draftGenerationRef.current) return;
+      if (Array.isArray(result)) {
+        setDraft((current) =>
+          applyProvidersForGeneration(current, capturedGeneration, entry, {
+            ...context,
+            providers: result as ManagedAuthProviderSummary[],
+            providersLoading: false,
+            providersError: null,
+          }),
+        );
+      }
+    } catch (cause) {
+      if (capturedGeneration !== draftGenerationRef.current) return;
+      setRetryProvidersError(managedAuthCommandErrorCopy(cause));
+    } finally {
+      if (capturedGeneration === draftGenerationRef.current) {
+        setRetryingProviders(false);
+      }
     }
   };
 
   const startLogin = async () => {
-    if (!provider || !canContinueFromUse) return;
-    const selectedConsumer = purpose === "connect_consumer" ? consumer : null;
+    if (!draft.provider || !canContinueFromUse || controller.submitting) return;
+    const selectedConsumer =
+      purpose === "connect_consumer" ? draft.consumer : null;
+    const generation = draft.draftGeneration;
     onWillStartLogin?.({
-      provider,
+      provider: draft.provider,
       consumer: selectedConsumer,
-      autoApply: supportsImmediateApply && autoApplyOnComplete,
+      confirmConnectionOnComplete:
+        supportsConnectionHandoff && draft.confirmConnectionOnComplete,
+      draftGeneration: generation,
     });
-    await controller.start({
-      provider,
-      purpose,
-      consumer: selectedConsumer,
-      method,
-      accountId: reauthenticateAccount?.accountId ?? null,
-    });
+    await controller.start(
+      {
+        provider: draft.provider,
+        purpose,
+        consumer: selectedConsumer,
+        method: draft.method,
+        accountId: reauthenticateAccount?.accountId ?? null,
+      },
+      { draftGeneration: generation },
+    );
   };
 
   const copyUserCode = async () => {
@@ -238,19 +302,39 @@ function LoginDialogContent({
 
   const finish = () => {
     onFinished();
-    controller.reset();
+    controller.reset(draft.draftGeneration + 1);
   };
 
   const session = controller.snapshot;
   const sessionPresentation = session
     ? loginStagePresentation(session.stage)
     : null;
+  const unavailableProviderReasons = providers.flatMap(
+    (item) => item.reasonCodes,
+  );
+  const reauthProviderSummary = reauthenticateAccount
+    ? providers.find((item) => item.provider === reauthenticateAccount.provider)
+    : undefined;
 
   const actions = (() => {
     if (session) {
       if (session.terminal) {
+        const isPendingVerification =
+          session.stage === "completed" &&
+          verificationState.status === "pending_verification";
+        const isCheckingVerification =
+          session.stage === "completed" &&
+          verificationState.status === "checking";
         return (
           <>
+            {isPendingVerification && onRetryVerification ? (
+              <Button
+                disabled={controller.submitting}
+                onClick={() => void onRetryVerification()}
+              >
+                重新核验
+              </Button>
+            ) : null}
             {session.canRetry ? (
               <Button
                 disabled={controller.submitting}
@@ -265,10 +349,10 @@ function LoginDialogContent({
             <Button
               className="fy-control-button-primary"
               ref={finishRef}
-              disabled={autoApplyState.status === "applying"}
+              disabled={isCheckingVerification}
               onClick={finish}
             >
-              {autoApplyState.status === "applying" ? "正在应用…" : "完成"}
+              {isCheckingVerification ? "正在核验…" : "完成"}
             </Button>
           </>
         );
@@ -289,6 +373,7 @@ function LoginDialogContent({
           >
             重新打开官方页面
           </Button>
+          <Button onClick={() => onOpenChange(false)}>后台继续</Button>
           {session.canCancel ? (
             <Button
               className="fy-control-button-danger-subtle"
@@ -301,44 +386,124 @@ function LoginDialogContent({
         </>
       );
     }
-    if (step === 1) {
+
+    if (safePhase === "loading_providers") {
+      return <Button onClick={() => onOpenChange(false)}>取消</Button>;
+    }
+
+    if (safePhase === "providers_error") {
+      return (
+        <>
+          <Button onClick={() => onOpenChange(false)}>取消</Button>
+          {onRetryProviders ? (
+            <Button
+              className="fy-control-button-primary"
+              disabled={retryingProviders}
+              onClick={() => void handleRetryProviders()}
+            >
+              {retryingProviders ? "正在重试…" : "重试"}
+            </Button>
+          ) : null}
+        </>
+      );
+    }
+
+    if (safePhase === "reauth_unavailable") {
+      return (
+        <>
+          <Button onClick={() => onOpenChange(false)}>取消</Button>
+          {onRetryProviders ? (
+            <Button
+              disabled={retryingProviders}
+              onClick={() => void handleRetryProviders()}
+            >
+              {retryingProviders ? "正在刷新…" : "刷新状态"}
+            </Button>
+          ) : null}
+        </>
+      );
+    }
+
+    if (safePhase === "unsupported_consumer") {
       return (
         <>
           <Button onClick={() => onOpenChange(false)}>取消</Button>
           <Button
             className="fy-control-button-primary"
-            disabled={provider === null}
-            onClick={() => setStep(2)}
+            onClick={() => {
+              const updated = chooseSaveOnlyFromUnsupported(draft, providers);
+              draftGenerationRef.current = updated.draftGeneration;
+              setDraft(updated);
+            }}
+          >
+            选择服务商，仅保存账号
+          </Button>
+        </>
+      );
+    }
+
+    if (safePhase === "select_provider") {
+      return (
+        <>
+          <Button onClick={() => onOpenChange(false)}>取消</Button>
+          <Button
+            className="fy-control-button-primary"
+            disabled={draft.provider === null || !selectedProvider?.available}
+            onClick={() =>
+              setDraft((current) => setDraftPhase(current, "configure_use"))
+            }
           >
             下一步
           </Button>
         </>
       );
     }
-    if (step === 2) {
+
+    if (safePhase === "configure_use") {
       return (
         <>
+          <Button onClick={() => onOpenChange(false)}>取消</Button>
           {!reauthenticateAccount ? (
-            <Button onClick={() => setStep(1)}>上一步</Button>
-          ) : (
-            <Button onClick={() => onOpenChange(false)}>取消</Button>
-          )}
+            <Button
+              onClick={() =>
+                setDraft((current) => setDraftPhase(current, "select_provider"))
+              }
+            >
+              上一步
+            </Button>
+          ) : null}
           <Button
             className="fy-control-button-primary"
             disabled={!canContinueFromUse}
-            onClick={() => setStep(3)}
+            onClick={() =>
+              setDraft((current) => setDraftPhase(current, "confirm_launch"))
+            }
           >
             下一步
           </Button>
         </>
       );
     }
+
     return (
       <>
-        <Button onClick={() => setStep(2)}>上一步</Button>
+        <Button
+          disabled={controller.submitting}
+          onClick={() => onOpenChange(false)}
+        >
+          取消
+        </Button>
+        <Button
+          disabled={controller.submitting}
+          onClick={() =>
+            setDraft((current) => setDraftPhase(current, "configure_use"))
+          }
+        >
+          上一步
+        </Button>
         <Button
           className="fy-control-button-primary"
-          disabled={controller.submitting}
+          disabled={controller.submitting || !canContinueFromUse}
           onClick={() => void startLogin()}
         >
           {controller.submitting ? "正在启动…" : "继续"}
@@ -347,10 +512,16 @@ function LoginDialogContent({
     );
   })();
 
+  const unsupportedConsumerName = draft.entryConsumer
+    ? managedAuthConsumerLabel(draft.entryConsumer)
+    : "此软件";
+
   return (
     <Dialog
       originRef={originRef}
-      presentationKey={session ? `session:${session.stage}` : `step:${step}`}
+      presentationKey={
+        session ? `session:${session.stage}` : `phase:${safePhase}`
+      }
       exitContent={session ? "clear" : "fade"}
       open={open}
       initialFocusRef={session?.terminal ? finishRef : undefined}
@@ -366,12 +537,35 @@ function LoginDialogContent({
       {session && sessionPresentation ? (
         <div className="fy-auth-login-session" data-stage={session.stage}>
           <div className="fy-auth-login-stage-heading">
-            {!session.terminal ? (
-              <Spinner label={sessionPresentation.title} />
+            {!session.terminal ||
+            (session.stage === "completed" &&
+              verificationState.status === "checking") ? (
+              <Spinner
+                label={
+                  session.stage === "completed" &&
+                  verificationState.status === "checking"
+                    ? "正在核验账号保存结果"
+                    : sessionPresentation.title
+                }
+              />
             ) : null}
             <div>
-              <h3>{sessionPresentation.title}</h3>
-              {sessionPresentation.description ? (
+              <h3>
+                {session.stage === "completed" &&
+                verificationState.status === "pending_verification"
+                  ? "账号状态待核验"
+                  : sessionPresentation.title}
+              </h3>
+              {session.stage === "completed" &&
+              verificationState.status === "checking" ? (
+                <p>正在检查账号列表，确认本次保存结果…</p>
+              ) : session.stage === "completed" &&
+                verificationState.status === "pending_verification" ? (
+                <p>
+                  {verificationState.message ??
+                    "登录流程已结束，但暂未在账号列表中确认此账号。请点击「重新核验」刷新状态。"}
+                </p>
+              ) : sessionPresentation.description ? (
                 <p>{sessionPresentation.description}</p>
               ) : null}
             </div>
@@ -383,29 +577,26 @@ function LoginDialogContent({
             />
             {session.consumer ? (
               <span>
-                {autoApplyState.status === "applying"
-                  ? `正在将账号应用到 ${managedAuthConsumerLabel(session.consumer)}…`
-                  : autoApplyState.status === "applied"
-                    ? autoApplyState.pendingRestart
-                      ? `已自动应用到 ${managedAuthConsumerLabel(session.consumer)}（重启后生效）`
-                      : `已自动应用到 ${managedAuthConsumerLabel(session.consumer)}`
-                    : autoApplyState.status === "partial"
-                      ? `账号已保存；自动应用仅部分完成，请到软件连接核对 ${managedAuthConsumerLabel(session.consumer)}`
-                      : autoApplyState.status === "failed"
-                        ? `账号已保存；未能自动应用到 ${managedAuthConsumerLabel(session.consumer)}`
-                        : supportsImmediateApply &&
-                            autoApplyOnComplete &&
-                            !session.terminal
-                          ? `授权完成后将立即应用到 ${managedAuthConsumerLabel(session.consumer)}`
-                          : `保存用于 ${managedAuthConsumerLabel(session.consumer)} 的账号；连接前仍需确认文件更改`}
+                {session.terminal
+                  ? verificationState.status === "pending_verification"
+                    ? `账号待核验，不会自动应用到 ${managedAuthConsumerLabel(session.consumer)}`
+                    : `已保存用于 ${managedAuthConsumerLabel(session.consumer)} 的账号；连接前需在确认窗口检查更改`
+                  : `将用于 ${managedAuthConsumerLabel(session.consumer)}；授权完成后需单独确认文件更改`}
               </span>
             ) : (
               <span>仅保存账号</span>
             )}
           </div>
-          {autoApplyState.status === "partial" ||
-          autoApplyState.status === "failed" ? (
-            <InlineNotice tone="warning">{autoApplyState.message}</InlineNotice>
+          {!session.terminal ? (
+            <InlineNotice tone="info">
+              授权会在后台继续；收起窗口不会中断本次登录，取消也不保证撤销已在浏览器中完成的授权。
+            </InlineNotice>
+          ) : null}
+          {session.stage === "completed" &&
+          verificationState.status === "pending_verification" ? (
+            <InlineNotice tone="warning">
+              暂未在账号列表中确认此账号，不会自动写入软件配置。请先刷新并核验账号状态。
+            </InlineNotice>
           ) : null}
           {session.method === "device_code" && session.userCode ? (
             <section className="fy-auth-device-code" aria-label="设备码登录">
@@ -444,37 +635,88 @@ function LoginDialogContent({
             </InlineNotice>
           ) : null}
         </div>
-      ) : step === 1 ? (
-        <div
-          className="fy-auth-login-options"
-          role="group"
-          aria-label="账号类型"
-        >
-          {providers.map((item) => (
-            <PressableButton
-              key={item.provider}
-              type="button"
-              aria-pressed={provider === item.provider}
-              disabled={!item.available}
-              onClick={() => selectProvider(item.provider)}
-            >
-              <ProviderMark provider={item.provider} size="detail" />
-              <span>
-                <strong>{managedAuthProviderLabel(item.provider)}</strong>
-                <small>{providerDescriptions[item.provider]}</small>
-                {!item.available ? <small>当前不可用</small> : null}
-              </span>
-            </PressableButton>
-          ))}
+      ) : safePhase === "loading_providers" ? (
+        <div className="fy-auth-dialog-loading" role="status">
+          <Spinner label="正在加载服务商" />
+          <span>正在加载可用的官方登录服务商…</span>
         </div>
-      ) : step === 2 && provider ? (
+      ) : safePhase === "providers_error" ? (
+        <div className="fy-auth-login-use">
+          <InlineNotice tone="warning">
+            {retryProvidersError ??
+              providersError ??
+              "当前没有可用的官方登录服务商。请检查桌面环境或刷新状态后重试。"}
+          </InlineNotice>
+          {unavailableProviderReasons.length > 0 ? (
+            <ReasonList reasons={unavailableProviderReasons} />
+          ) : null}
+        </div>
+      ) : safePhase === "reauth_unavailable" && reauthenticateAccount ? (
         <div className="fy-auth-login-use">
           <div className="fy-auth-login-provider-summary">
-            <ProviderMark provider={provider} />
+            <ProviderMark provider={reauthenticateAccount.provider} />
             <div>
-              <strong>{managedAuthProviderLabel(provider)}</strong>
-              <span>{providerDescriptions[provider]}</span>
-              {provider === "xai" ? (
+              <strong>
+                {managedAuthProviderLabel(reauthenticateAccount.provider)}
+              </strong>
+              <span>{reauthenticateAccount.login}</span>
+            </div>
+          </div>
+          <InlineNotice tone="warning">
+            原服务商 {managedAuthProviderLabel(reauthenticateAccount.provider)}{" "}
+            当前不可用，暂时无法重新登录此账号。不会自动切换为其他服务商。
+          </InlineNotice>
+          {reauthProviderSummary &&
+          reauthProviderSummary.reasonCodes.length > 0 ? (
+            <ReasonList reasons={reauthProviderSummary.reasonCodes} />
+          ) : null}
+        </div>
+      ) : safePhase === "unsupported_consumer" ? (
+        <div className="fy-auth-login-use">
+          <p>
+            <strong>当前目标：{unsupportedConsumerName}</strong>
+          </p>
+          <p>请在 {unsupportedConsumerName} 应用内完成官方登录。</p>
+          <p>你也可以先将其他服务商账号保存在 FyAgent 中，稍后再绑定。</p>
+        </div>
+      ) : safePhase === "select_provider" ? (
+        <div className="fy-auth-login-use">
+          <div
+            className="fy-auth-login-options"
+            role="group"
+            aria-label="账号类型"
+          >
+            {providers.map((item) => (
+              <PressableButton
+                key={item.provider}
+                type="button"
+                aria-pressed={draft.provider === item.provider}
+                disabled={!item.available}
+                onClick={() => handleSelectProvider(item.provider)}
+              >
+                <ProviderMark provider={item.provider} size="detail" />
+                <span>
+                  <strong>{managedAuthProviderLabel(item.provider)}</strong>
+                  <small>{providerDescriptions[item.provider]}</small>
+                  {!item.available ? <small>当前不可用</small> : null}
+                </span>
+              </PressableButton>
+            ))}
+          </div>
+          {draft.incompatibilityNotice ? (
+            <InlineNotice tone="info">
+              {draft.incompatibilityNotice}
+            </InlineNotice>
+          ) : null}
+        </div>
+      ) : safePhase === "configure_use" && draft.provider ? (
+        <div className="fy-auth-login-use">
+          <div className="fy-auth-login-provider-summary">
+            <ProviderMark provider={draft.provider} />
+            <div>
+              <strong>{managedAuthProviderLabel(draft.provider)}</strong>
+              <span>{providerDescriptions[draft.provider]}</span>
+              {draft.provider === "xai" ? (
                 <span>
                   当前可用于：
                   {availableConsumers
@@ -485,6 +727,11 @@ function LoginDialogContent({
               ) : null}
             </div>
           </div>
+          {draft.incompatibilityNotice ? (
+            <InlineNotice tone="info">
+              {draft.incompatibilityNotice}
+            </InlineNotice>
+          ) : null}
           {reauthenticateAccount ? (
             <InlineNotice>
               将更新此账号的登录凭据。使用独立登录的其他软件不受影响。
@@ -496,11 +743,10 @@ function LoginDialogContent({
                 <input
                   type="radio"
                   name="managed-auth-purpose"
-                  checked={saveOnly}
-                  onChange={() => {
-                    setSaveOnly(true);
-                    setConsumer(null);
-                  }}
+                  checked={draft.saveOnly}
+                  onChange={() =>
+                    setDraft((current) => selectDraftConsumer(current, null))
+                  }
                 />
                 仅保存账号
               </label>
@@ -509,75 +755,96 @@ function LoginDialogContent({
                   <input
                     type="radio"
                     name="managed-auth-purpose"
-                    checked={!saveOnly && consumer === candidate}
-                    onChange={() => {
-                      setSaveOnly(false);
-                      setConsumer(candidate);
-                    }}
+                    checked={!draft.saveOnly && draft.consumer === candidate}
+                    onChange={() =>
+                      setDraft((current) =>
+                        selectDraftConsumer(current, candidate),
+                      )
+                    }
                   />
                   连接 {managedAuthConsumerLabel(candidate)}
                 </label>
               ))}
-              {supportsImmediateApply ? (
+              {supportsConnectionHandoff ? (
                 <label className="fy-auth-auto-apply-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={autoApplyOnComplete}
-                    onChange={(event) =>
-                      setAutoApplyOnComplete(event.currentTarget.checked)
+                  <Checkbox
+                    checked={draft.confirmConnectionOnComplete}
+                    onCheckedChange={(checked) =>
+                      setDraft((current) =>
+                        setDraftConfirmConnection(current, checked),
+                      )
                     }
                   />
-                  授权完成后立即应用到所选软件
+                  <span>授权完成后打开连接确认</span>
                 </label>
               ) : null}
             </fieldset>
           )}
-          {provider === "openai" &&
-          selectedProvider?.loginMethods.length === 2 ? (
+          {selectedProvider && selectedProvider.loginMethods.length > 1 ? (
             <fieldset>
               <legend>登录方式</legend>
-              <label>
-                <input
-                  type="radio"
-                  name="managed-auth-method"
-                  checked={method === "browser_loopback"}
-                  onChange={() => setMethod("browser_loopback")}
-                />
-                浏览器登录（推荐）
-              </label>
-              <label>
-                <input
-                  type="radio"
-                  name="managed-auth-method"
-                  checked={method === "device_code"}
-                  onChange={() => setMethod("device_code")}
-                />
-                设备码登录
-              </label>
+              {selectedProvider.loginMethods.includes("browser_loopback") ? (
+                <label>
+                  <input
+                    type="radio"
+                    name="managed-auth-method"
+                    checked={draft.method === "browser_loopback"}
+                    onChange={() =>
+                      setDraft((current) =>
+                        selectDraftMethod(current, "browser_loopback"),
+                      )
+                    }
+                  />
+                  浏览器登录（推荐）
+                </label>
+              ) : null}
+              {selectedProvider.loginMethods.includes("device_code") ? (
+                <label>
+                  <input
+                    type="radio"
+                    name="managed-auth-method"
+                    checked={draft.method === "device_code"}
+                    onChange={() =>
+                      setDraft((current) =>
+                        selectDraftMethod(current, "device_code"),
+                      )
+                    }
+                  />
+                  设备码登录
+                </label>
+              ) : null}
             </fieldset>
           ) : null}
         </div>
-      ) : provider ? (
+      ) : draft.provider ? (
         <div className="fy-auth-login-confirmation">
-          <ProviderMark provider={provider} size="detail" />
+          <ProviderMark provider={draft.provider} size="detail" />
           <div>
-            <h3>即将打开 {managedAuthProviderLabel(provider)} 官方登录页</h3>
+            <h3>
+              即将打开 {managedAuthProviderLabel(draft.provider)} 官方登录页
+            </h3>
             <p>
               域名：
-              {provider === "openai"
+              {draft.provider === "openai"
                 ? "auth.openai.com / chatgpt.com"
-                : provider === "xai"
+                : draft.provider === "xai"
                   ? "auth.x.ai"
                   : "github.com"}
             </p>
             <p>
-              {method === "browser_loopback"
+              {draft.method === "browser_loopback"
                 ? "完成后浏览器会返回此设备。"
                 : "浏览器会要求确认由 FyAgent 生成的设备码。"}
             </p>
           </div>
         </div>
-      ) : null}
+      ) : (
+        <div className="fy-auth-login-use">
+          <InlineNotice tone="warning">
+            暂时无法确定可用的官方登录服务商，请关闭后重试。
+          </InlineNotice>
+        </div>
+      )}
       {controller.error ? (
         <InlineNotice tone="warning">{controller.error}</InlineNotice>
       ) : null}

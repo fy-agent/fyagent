@@ -31,7 +31,10 @@ import { AccountView } from "./AccountView";
 import { ConnectionsView } from "./ConnectionsView";
 import { ConnectionResults, type ConnectionResult } from "./ConnectionResults";
 import { CodexRequestSource } from "./CodexRequestSource";
-import { LoginDialog, type LoginAutoApplyState } from "./LoginDialog";
+import {
+  LoginDialog,
+  type LoginOverviewVerificationState,
+} from "./LoginDialog";
 import { ConnectionActionDialog, RemoveAccountDialog } from "./MutationDialogs";
 import { ReasonList } from "./common";
 import {
@@ -63,18 +66,16 @@ function authConsumer(value: string | null): ManagedAuthConsumer | null {
     : null;
 }
 
-interface AutoApplyIntent {
-  enabled: boolean;
+interface PostLoginConfirmationIntent {
+  confirmConnectionOnComplete: boolean;
   provider: ManagedAuthProvider | null;
   consumer: ManagedAuthConsumer | null;
-  initialRevision: string | null;
 }
 
-const EMPTY_AUTO_APPLY_INTENT: AutoApplyIntent = {
-  enabled: false,
+const EMPTY_POST_LOGIN_INTENT: PostLoginConfirmationIntent = {
+  confirmConnectionOnComplete: false,
   provider: null,
   consumer: null,
-  initialRevision: null,
 };
 
 function findMatchingConnection(
@@ -94,14 +95,6 @@ function findMatchingConnection(
       (provider === null ||
         item.provider === null ||
         item.provider === provider),
-  );
-}
-
-function previewOverwritesConfigFile(
-  writeTargets: readonly { path: string }[],
-): boolean {
-  return writeTargets.some((target) =>
-    /(?:^|[/\\])config\.toml$/i.test(target.path),
   );
 }
 
@@ -126,9 +119,25 @@ export function AuthPage() {
     usePersistentSearchParams();
   const overviewQuery = useManagedAuthOverview(visible);
   useFrontendReady(!overviewQuery.isPending);
-  const requestedConsumer =
-    authConsumer(searchParams.get("consumer")) ??
-    consumerForAgent(searchParams.get("agentReturn"));
+  const urlConsumer = authConsumer(searchParams.get("consumer"));
+  const agentReturnConsumer = consumerForAgent(searchParams.get("agentReturn"));
+  const requestedConsumer = urlConsumer ?? agentReturnConsumer;
+  const [dismissedPreferredConsumer, setDismissedPreferredConsumer] =
+    useState<ManagedAuthConsumer | null>(null);
+  const [prevRequestedConsumer, setPrevRequestedConsumer] =
+    useState<ManagedAuthConsumer | null>(requestedConsumer);
+  if (prevRequestedConsumer !== requestedConsumer) {
+    setPrevRequestedConsumer(requestedConsumer);
+    if (requestedConsumer !== dismissedPreferredConsumer) {
+      setDismissedPreferredConsumer(null);
+    }
+  }
+  const effectivePreferredConsumer =
+    requestedConsumer !== null &&
+    requestedConsumer !== dismissedPreferredConsumer
+      ? requestedConsumer
+      : null;
+
   const requestedView = authView(searchParams.get("view"));
   const view: AuthView =
     requestedView ?? (requestedConsumer ? "connections" : "accounts");
@@ -155,28 +164,27 @@ export function AuthPage() {
     useState<ManagedAuthAccountSummary | null>(null);
   const [loginConsumer, setLoginConsumer] =
     useState<ManagedAuthConsumer | null>(null);
-  const autoApplyIntentRef = useRef<AutoApplyIntent>(EMPTY_AUTO_APPLY_INTENT);
-  const [autoApplyState, setAutoApplyState] = useState<LoginAutoApplyState>({
-    status: "idle",
-  });
-  const lastMutationErrorRef = useRef<string | null>(null);
+  const [loginProvider, setLoginProvider] =
+    useState<ManagedAuthProvider | null>(null);
+  const postLoginIntentRef = useRef<PostLoginConfirmationIntent>(
+    EMPTY_POST_LOGIN_INTENT,
+  );
+  const [verificationState, setVerificationState] =
+    useState<LoginOverviewVerificationState>({ status: "idle" });
+  const verificationGenerationRef = useRef(0);
+  const pendingVerificationRef = useRef<{
+    snapshot: ManagedAuthLoginSessionSnapshot;
+    intent: PostLoginConfirmationIntent;
+  } | null>(null);
   const resetLoginSessionRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      verificationGenerationRef.current += 1;
     };
   }, []);
-  const applyConnectionActionRef = useRef<
-    | ((
-        connection: ManagedAuthConnectionSummary,
-        action: ManagedAuthConnectionAction,
-        accountId: string | null,
-        previewId?: string,
-      ) => Promise<ManagedAuthMutationResult | null>)
-    | null
-  >(null);
   const [mutationBusy, setMutationBusy] = useState(false);
   const mutationBusyRef = useRef(false);
   const sourceBusyRef = useRef(false);
@@ -226,202 +234,113 @@ export function AuthPage() {
     () => refetchOverview({ throwOnError: true }),
     [refetchOverview],
   );
-  const handleLoginTerminal = useCallback(
-    (snapshot: ManagedAuthLoginSessionSnapshot) => {
-      invalidateRequestSources();
-      if (snapshot.stage !== "completed") {
-        // Keep autoApplyIntentRef intact so clicking "重新登录" preserves the
-        // user's immediate-apply choice across retries.
-        void refetchOverview();
+
+  const verifyCompletedLogin = useCallback(
+    async (
+      snapshot: ManagedAuthLoginSessionSnapshot,
+      intent: PostLoginConfirmationIntent,
+    ) => {
+      if (snapshot.stage !== "completed" || snapshot.accountId === null) {
         return;
       }
-      const intent = autoApplyIntentRef.current;
-      autoApplyIntentRef.current = EMPTY_AUTO_APPLY_INTENT;
-      const shouldAutoApply =
-        intent.enabled &&
-        snapshot.consumer !== null &&
-        snapshot.accountId !== null;
-      if (!shouldAutoApply) {
-        void refetchOverview();
-        return;
-      }
-      const targetConsumer = snapshot.consumer!;
-      const targetAccountId = snapshot.accountId!;
-      setAutoApplyState({ status: "applying" });
-      void (async () => {
-        const handOffToConfirmation = (
-          connection: ManagedAuthConnectionSummary,
-          action: ManagedAuthConnectionAction,
-        ) => {
-          setLoginOpen(false);
-          resetLoginSessionRef.current?.();
-          setAutoApplyState({ status: "idle" });
-          setLoginAccount(null);
-          setLoginConsumer(null);
-          setConnectionAction({
-            connection,
-            action,
-            preferredAccountId: targetAccountId,
+      const targetAccountId = snapshot.accountId;
+      const gen = ++verificationGenerationRef.current;
+      pendingVerificationRef.current = { snapshot, intent };
+      setVerificationState({ status: "checking" });
+      try {
+        const refreshed = await refetchOverview();
+        if (!mountedRef.current || gen !== verificationGenerationRef.current) {
+          return;
+        }
+        const confirmed =
+          !refreshed.isError &&
+          refreshed.data !== undefined &&
+          refreshed.data.accounts.some(
+            (account) => account.accountId === targetAccountId,
+          );
+        if (!confirmed) {
+          setVerificationState({
+            status: "pending_verification",
+            accountId: targetAccountId,
+            message: refreshed.isError
+              ? "暂时无法刷新账号列表，账号状态待核验。请点击「重新核验」重试。"
+              : "暂未在账号列表中确认此账号，状态待核验。请点击「重新核验」刷新状态。",
           });
-        };
-        try {
-          const refreshed = await refetchOverview();
-          if (!mountedRef.current) return;
-          const connections = refreshed.data?.connections ?? [];
+          return;
+        }
+        pendingVerificationRef.current = null;
+        setVerificationState({
+          status: "confirmed",
+          accountId: targetAccountId,
+        });
+        // Completion only confirms the saved account. Never trigger automatic
+        // projection or file writes; when the user opted in to confirm a
+        // connection, hand off to the existing independent ConnectionActionDialog.
+        if (
+          intent.confirmConnectionOnComplete &&
+          snapshot.consumer !== null &&
+          refreshed.data
+        ) {
           const targetConnection = findMatchingConnection(
-            connections,
-            targetConsumer,
+            refreshed.data.connections,
+            snapshot.consumer,
             snapshot.provider,
             snapshot.connectionId,
           );
-          if (!targetConnection) {
-            setAutoApplyState({
-              status: "failed",
-              message: "未找到对应的软件连接，请前往软件连接手动绑定。",
-            });
-            return;
-          }
-          const action: ManagedAuthConnectionAction | null =
-            targetConnection.allowedActions.includes("connect_account")
-              ? "connect_account"
-              : targetConnection.allowedActions.includes("switch_account")
-                ? "switch_account"
-                : null;
-          if (!action) {
-            if (
-              targetConnection.consumer === "codex" &&
-              targetConnection.authStatus === "connected" &&
-              targetConnection.accountId === targetAccountId &&
-              targetConnection.requestMode === "official_subscription" &&
-              !targetConnection.reasonCodes.includes("external_change_detected")
-            ) {
-              setAutoApplyState({
-                status: "applied",
-                pendingRestart: targetConnection.pendingRestart,
+          if (targetConnection) {
+            const action: ManagedAuthConnectionAction | null =
+              targetConnection.allowedActions.includes("connect_account")
+                ? "connect_account"
+                : targetConnection.allowedActions.includes("switch_account")
+                  ? "switch_account"
+                  : null;
+            if (action) {
+              setLoginOpen(false);
+              resetLoginSessionRef.current?.();
+              setVerificationState({ status: "idle" });
+              setLoginAccount(null);
+              setLoginConsumer(null);
+              setLoginProvider(null);
+              setConnectionAction({
+                connection: targetConnection,
+                action,
+                preferredAccountId: targetAccountId,
               });
-              return;
             }
-            const reasonText = targetConnection.reasonCodes
-              .map((reason) => managedAuthReasonCopy(reason))
-              .filter(Boolean)
-              .join("；");
-            setAutoApplyState({
-              status: "failed",
-              message:
-                reasonText ||
-                "当前软件连接暂不支持直接绑定，请前往软件连接检查状态。",
-            });
-            return;
-          }
-          const revisionChangedDuringLogin =
-            intent.initialRevision !== null &&
-            targetConnection.revision !== intent.initialRevision;
-          const codexHasNonOfficialRoute =
-            targetConnection.consumer === "codex" &&
-            targetConnection.requestMode !== "official_subscription";
-          const overwritesExistingCredential =
-            action !== "connect_account" ||
-            targetConnection.authStatus !== "disconnected" ||
-            targetConnection.reasonCodes.length > 0;
-          if (
-            revisionChangedDuringLogin ||
-            codexHasNonOfficialRoute ||
-            overwritesExistingCredential
-          ) {
-            handOffToConfirmation(targetConnection, action);
-            return;
-          }
-          const preview = await ports.managedAuth.previewConnectionAction({
-            connectionId: targetConnection.connectionId,
-            expectedRevision: targetConnection.revision,
-            action,
-            accountId: targetAccountId,
-          });
-          if (!mountedRef.current) return;
-          if (!preview.canApply) {
-            const reasonText = preview.reasonCodes
-              .map((reason) => managedAuthReasonCopy(reason))
-              .filter(Boolean)
-              .join("；");
-            setAutoApplyState({
-              status: "failed",
-              message:
-                reasonText ||
-                "当前连接状态不允许自动应用，请前往软件连接查看原因。",
-            });
-            return;
-          }
-          if (
-            previewOverwritesConfigFile(preview.writeTargets) ||
-            preview.reasonCodes.length > 0
-          ) {
-            handOffToConfirmation(targetConnection, action);
-            return;
-          }
-          if (!applyConnectionActionRef.current) {
-            setAutoApplyState({
-              status: "failed",
-              message: "暂时无法执行自动应用，请前往软件连接手动绑定。",
-            });
-            return;
-          }
-          const result = await applyConnectionActionRef.current(
-            targetConnection,
-            action,
-            targetAccountId,
-            preview.previewId,
-          );
-          if (!mountedRef.current) return;
-          if (!result) {
-            setAutoApplyState({
-              status: "failed",
-              message:
-                lastMutationErrorRef.current ??
-                "自动应用未完成，请前往软件连接重试。",
-            });
-            return;
-          }
-          if (result.outcome === "partial") {
-            setAutoApplyState({
-              status: "partial",
-              message:
-                managedAuthReasonCopy(result.reasonCode) ??
-                "凭据已写入，但部分状态尚未完全交接，请前往软件连接确认。",
-            });
-            return;
-          }
-          if (result.outcome !== "completed") {
-            setAutoApplyState({
-              status: "failed",
-              message:
-                managedAuthReasonCopy(result.reasonCode) ??
-                "自动应用未完成，请前往软件连接确认。",
-            });
-            return;
-          }
-          setAutoApplyState({
-            status: "applied",
-            pendingRestart:
-              result.pendingRestartConsumers.length > 0 ||
-              result.reasonCode === "pending_restart",
-          });
-        } catch (cause) {
-          if (mountedRef.current) {
-            setAutoApplyState({
-              status: "failed",
-              message: managedAuthCommandErrorCopy(cause),
-            });
           }
         }
-      })();
+      } catch {
+        if (!mountedRef.current || gen !== verificationGenerationRef.current) {
+          return;
+        }
+        setVerificationState({
+          status: "pending_verification",
+          accountId: targetAccountId,
+          message:
+            "暂时无法刷新账号列表，账号状态待核验。请点击「重新核验」重试。",
+        });
+      }
     },
-    [
-      invalidateRequestSources,
-      ports.managedAuth,
-      refetchOverview,
-      setConnectionAction,
-    ],
+    [refetchOverview, setConnectionAction],
   );
+
+  const handleLoginTerminal = useCallback(
+    (snapshot: ManagedAuthLoginSessionSnapshot) => {
+      invalidateRequestSources();
+      if (snapshot.stage !== "completed" || snapshot.accountId === null) {
+        // Keep postLoginIntentRef intact so clicking "重新登录" preserves
+        // the user's explicit confirmation-handoff choice across retries.
+        setVerificationState({ status: "idle" });
+        void refetchOverview();
+        return;
+      }
+      const intent = postLoginIntentRef.current;
+      postLoginIntentRef.current = EMPTY_POST_LOGIN_INTENT;
+      void verifyCompletedLogin(snapshot, intent);
+    },
+    [invalidateRequestSources, refetchOverview, verifyCompletedLogin],
+  );
+
   const loginController = useManagedAuthLoginSession({
     port: ports.managedAuth,
     active: visible,
@@ -430,7 +349,10 @@ export function AuthPage() {
   useEffect(() => {
     resetLoginSessionRef.current = loginController.reset;
   }, [loginController.reset]);
-  const resumableSession = overviewQuery.data?.activeSessions[0] ?? null;
+  const resumableSession =
+    overviewQuery.data?.activeSessions.find((session) => !session.terminal) ??
+    overviewQuery.data?.activeSessions[0] ??
+    null;
   const resumeLoginSession = loginController.resume;
   const currentLoginSessionId = loginController.snapshot?.sessionId;
   const currentLoginStage = loginController.snapshot?.stage;
@@ -464,6 +386,11 @@ export function AuthPage() {
     },
     [setSearchParams],
   );
+
+  const clearPreferredConsumer = useCallback(() => {
+    setDismissedPreferredConsumer(requestedConsumer);
+    updateRoute({ consumer: null });
+  }, [requestedConsumer, updateRoute]);
 
   const commitMutationResult = useCallback(
     (result: ManagedAuthMutationResult, successTitle: string) => {
@@ -502,7 +429,6 @@ export function AuthPage() {
     mutationBusyRef.current = true;
     setMutationBusy(true);
     setMutationError(null);
-    lastMutationErrorRef.current = null;
     const record = (
       state: ConnectionResult["state"],
       message: string,
@@ -541,7 +467,6 @@ export function AuthPage() {
       return result;
     } catch (cause) {
       const message = managedAuthCommandErrorCopy(cause);
-      lastMutationErrorRef.current = message;
       setMutationError(message);
       record("failed", message, target?.connection.revision);
       notify({ tone: "error", title: "账号操作未完成", description: message });
@@ -556,37 +481,64 @@ export function AuthPage() {
   const openLogin = (
     account: ManagedAuthAccountSummary | null,
     consumer: ManagedAuthConsumer | null,
+    provider: ManagedAuthProvider | null = null,
   ) => {
     if (mutationBusyRef.current || sourceBusyRef.current) return;
-    if (loginController.snapshot && !loginController.snapshot.terminal) {
+    const activeSession =
+      (loginController.snapshot && !loginController.snapshot.terminal
+        ? loginController.snapshot
+        : null) ??
+      overviewQuery.data?.activeSessions.find((session) => !session.terminal) ??
+      null;
+    if (activeSession) {
+      loginController.resume(activeSession);
+      void loginController.refreshSession(activeSession.sessionId);
       setLoginOpen(true);
       return;
     }
     loginController.reset();
-    autoApplyIntentRef.current = EMPTY_AUTO_APPLY_INTENT;
-    setAutoApplyState({ status: "idle" });
+    verificationGenerationRef.current += 1;
+    pendingVerificationRef.current = null;
+    postLoginIntentRef.current = EMPTY_POST_LOGIN_INTENT;
+    setVerificationState({ status: "idle" });
     setLoginAccount(account);
     setLoginConsumer(consumer);
+    setLoginProvider(provider);
+    setLoginOpen(true);
+  };
+
+  const reopenActiveLoginDialog = () => {
+    if (loginController.snapshot && !loginController.snapshot.terminal) {
+      void loginController.refreshSession(loginController.snapshot.sessionId);
+    }
     setLoginOpen(true);
   };
 
   const closeLogin = (nextOpen: boolean) => {
     setLoginOpen(nextOpen);
-    if (!nextOpen && loginController.snapshot?.terminal) {
-      loginController.reset();
-      autoApplyIntentRef.current = EMPTY_AUTO_APPLY_INTENT;
-      setAutoApplyState({ status: "idle" });
-      setLoginAccount(null);
-      setLoginConsumer(null);
+    if (!nextOpen) {
+      verificationGenerationRef.current += 1;
+      pendingVerificationRef.current = null;
+      if (!loginController.snapshot || loginController.snapshot.terminal) {
+        loginController.reset();
+        postLoginIntentRef.current = EMPTY_POST_LOGIN_INTENT;
+        setVerificationState({ status: "idle" });
+        setLoginAccount(null);
+        setLoginConsumer(null);
+        setLoginProvider(null);
+      }
     }
   };
 
   const finishLogin = () => {
     setLoginOpen(false);
-    autoApplyIntentRef.current = EMPTY_AUTO_APPLY_INTENT;
-    setAutoApplyState({ status: "idle" });
+    verificationGenerationRef.current += 1;
+    pendingVerificationRef.current = null;
+    postLoginIntentRef.current = EMPTY_POST_LOGIN_INTENT;
+    setVerificationState({ status: "idle" });
     setLoginAccount(null);
     setLoginConsumer(null);
+    setLoginProvider(null);
     void overviewQuery.refetch();
   };
 
@@ -667,9 +619,6 @@ export function AuthPage() {
     if (result || previewId) setConnectionAction(null);
     return result;
   };
-  useEffect(() => {
-    applyConnectionActionRef.current = applyConnectionAction;
-  });
 
   const requestConnectionAction = (
     connection: ManagedAuthConnectionSummary,
@@ -757,13 +706,20 @@ export function AuthPage() {
     )?.accountId ??
     overview.accounts[0]?.accountId ??
     null;
-  const selectedConsumer =
-    requestedConsumer ?? MANAGED_AUTH_CONSUMERS[0] ?? null;
   const summary = summarizeAuthOverview(overview);
+  const visibleConsumers = summary.connections.visibleConsumers;
+  const selectedConsumer =
+    requestedConsumer !== null && visibleConsumers.includes(requestedConsumer)
+      ? requestedConsumer
+      : (visibleConsumers[0] ?? null);
   const mobileDetailSelected =
     view === "accounts"
       ? requestedAccountId !== null && selectedAccountId !== null
       : searchParams.get("consumer") !== null && selectedConsumer !== null;
+  const hideHeaderAddAccount =
+    view === "accounts" && overview.accounts.length === 0;
+  const headerAddConsumer =
+    view === "connections" ? selectedConsumer : effectivePreferredConsumer;
 
   return (
     <div
@@ -777,16 +733,18 @@ export function AuthPage() {
         <div>
           <h1>账号与认证</h1>
         </div>
-        <div className="fy-feature-actions">
-          <Button
-            className="fy-control-button-primary"
-            disabled={mutationBusy || loginController.busy || sourceBusy}
-            dialogOriginRef={dialogOriginRef}
-            onClick={() => openLogin(null, requestedConsumer)}
-          >
-            添加账号
-          </Button>
-        </div>
+        {!hideHeaderAddAccount ? (
+          <div className="fy-feature-actions">
+            <Button
+              className="fy-control-button-primary"
+              disabled={mutationBusy || loginController.busy || sourceBusy}
+              dialogOriginRef={dialogOriginRef}
+              onClick={() => openLogin(null, headerAddConsumer)}
+            >
+              添加账号
+            </Button>
+          </div>
+        ) : null}
       </header>
 
       <div className="fy-auth-overview-strip">
@@ -806,7 +764,9 @@ export function AuthPage() {
               view: next,
               account: next === "accounts" ? requestedAccountId : null,
               consumer:
-                next === "connections" ? (requestedConsumer ?? "codex") : null,
+                next === "connections"
+                  ? (selectedConsumer ?? visibleConsumers[0] ?? "codex")
+                  : null,
             })
           }
         />
@@ -882,7 +842,7 @@ export function AuthPage() {
             <span>{sessionSummary(loginController.snapshot)}</span>
             <Button
               dialogOriginRef={dialogOriginRef}
-              onClick={() => setLoginOpen(true)}
+              onClick={reopenActiveLoginDialog}
             >
               {loginController.snapshot.terminal ? "查看结果" : "继续登录"}
             </Button>
@@ -903,7 +863,7 @@ export function AuthPage() {
           lastVerifiedAt={lastVerifiedAt}
           quotaVerifiedAt={quotaVerifiedAt}
           selectedAccountId={selectedAccountId}
-          preferredConsumer={requestedConsumer}
+          preferredConsumer={effectivePreferredConsumer}
           search={accountSearch}
           providerFilter={providerFilter}
           mutationBusy={
@@ -928,7 +888,8 @@ export function AuthPage() {
           }}
           onSelectAccount={(accountId) => updateRoute({ account: accountId })}
           onClearSelection={() => updateRoute({ account: null })}
-          onAddAccount={() => openLogin(null, requestedConsumer)}
+          onClearPreferredConsumer={clearPreferredConsumer}
+          onAddAccount={() => openLogin(null, effectivePreferredConsumer)}
           onReauthenticate={(account) => openLogin(account, null)}
           onSetDefault={(account) => void setDefaultAccount(account)}
           onRemove={(account) => void beginRemoveAccount(account)}
@@ -939,7 +900,7 @@ export function AuthPage() {
             requestConnectionAction(connection, action, selectedAccountId)
           }
           onConnectViaLogin={(connection) => {
-            openLogin(null, connection.consumer);
+            openLogin(null, connection.consumer, connection.provider);
           }}
         />
       </FeatureTabPanel>
@@ -983,11 +944,15 @@ export function AuthPage() {
               onRefreshOverview={refreshSourceOverview}
             />
           }
-          onSelectConsumer={(consumer) =>
-            updateRoute({ consumer, view: "connections" })
-          }
+          onSelectConsumer={(consumer) => {
+            setDismissedPreferredConsumer(null);
+            updateRoute({ consumer, view: "connections" });
+          }}
           onClearSelection={() => updateRoute({ consumer: null })}
           onAction={requestConnectionAction}
+          onStartLogin={(connection) =>
+            openLogin(null, connection.consumer, connection.provider)
+          }
         />
       </FeatureTabPanel>
 
@@ -995,38 +960,45 @@ export function AuthPage() {
         originRef={dialogOriginRef}
         open={loginOpen}
         providers={overview.providers}
+        providersLoading={
+          overviewQuery.isFetching && overview.providers.length === 0
+        }
+        providersError={
+          overviewQuery.isError && overview.providers.length === 0
+            ? errorMessage(overviewQuery.error)
+            : null
+        }
+        onRetryProviders={async () => {
+          const refreshed = await refetchOverview();
+          return refreshed.data?.providers;
+        }}
         connections={overview.connections}
         initialConsumer={loginConsumer}
+        initialProvider={loginProvider}
         reauthenticateAccount={loginAccount}
         controller={loginController}
-        autoApplyState={autoApplyState}
-        onWillStartLogin={({ provider, consumer, autoApply }) => {
-          const currentConnection = findMatchingConnection(
-            overviewQuery.data?.connections ?? [],
-            consumer,
+        verificationState={verificationState}
+        onRetryVerification={() => {
+          const pending = pendingVerificationRef.current;
+          if (pending) {
+            return verifyCompletedLogin(pending.snapshot, pending.intent);
+          }
+          return refetchOverview();
+        }}
+        onWillStartLogin={({
+          provider,
+          consumer,
+          confirmConnectionOnComplete,
+        }) => {
+          postLoginIntentRef.current = {
+            confirmConnectionOnComplete,
             provider,
-          );
-          autoApplyIntentRef.current = {
-            enabled: autoApply,
-            provider,
             consumer,
-            initialRevision: currentConnection?.revision ?? null,
           };
-          setAutoApplyState({ status: "idle" });
+          setVerificationState({ status: "idle" });
         }}
         onWillRetryLogin={() => {
-          const current = autoApplyIntentRef.current;
-          const refreshedConnection = findMatchingConnection(
-            overviewQuery.data?.connections ?? [],
-            current.consumer,
-            current.provider,
-          );
-          autoApplyIntentRef.current = {
-            ...current,
-            initialRevision:
-              refreshedConnection?.revision ?? current.initialRevision,
-          };
-          setAutoApplyState({ status: "idle" });
+          setVerificationState({ status: "idle" });
         }}
         onOpenChange={closeLogin}
         onFinished={finishLogin}
