@@ -313,6 +313,11 @@ impl Drop for NewPrimary<'_> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_INIT_ERROR: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
 fn open_inner(directory: &Path, writer: Option<&Lease>) -> Result<Option<Connection>, OpenError> {
     if let Some(lease) = writer {
         lease.parent.verify(directory)?;
@@ -404,6 +409,10 @@ fn open_inner(directory: &Path, writer: Option<&Lease>) -> Result<Option<Connect
     conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")
         .map_err(|err| map_sqlite_open_error(directory, create, err))?;
     if fresh {
+        #[cfg(test)]
+        if let Some(kind) = NEXT_INIT_ERROR.take() {
+            return Err(AppError::io(&path, std::io::Error::from(kind)).into());
+        }
         conn.execute_batch("BEGIN IMMEDIATE; PRAGMA application_id=0x4659534E; PRAGMA user_version=1;
             CREATE TABLE history(
                 seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, created TEXT NOT NULL,
@@ -615,5 +624,24 @@ fn existing_empty_primary_with_any_sidecar_is_preserved() {
         assert!(writer(&guard).is_err());
         assert_eq!(fs::metadata(path).unwrap().len(), 0);
         assert_eq!(fs::read(journal).unwrap(), b"preserve");
+    }
+}
+
+#[test]
+fn interrupted_initialization_cleans_only_its_own_empty_file_and_retries() {
+    for kind in [
+        std::io::ErrorKind::StorageFull,
+        std::io::ErrorKind::PermissionDenied,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("history");
+        let path = root.join("history.sqlite3");
+        let guard = lease(&root).unwrap();
+        NEXT_INIT_ERROR.set(Some(kind));
+        assert!(matches!(writer(&guard),Err(AppError::Io{source,..}) if source.kind()==kind));
+        assert!(!path.exists());
+        let conn = writer(&guard).unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        assert!(reader(&root).unwrap().is_some());
     }
 }
