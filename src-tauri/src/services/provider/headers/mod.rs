@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use zeroize::Zeroizing;
 
 const MAX_ROWS: usize = 64;
-const MAX_BYTES: usize = 2560;
+const MAX_BYTES: usize = 2480;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -460,3 +460,19 @@ impl HeaderDraft {
 
 #[cfg(test)]
 mod tests;
+
+mod codex;
+
+mod material;
+impl From<rusqlite::Error> for HeaderError {
+    fn from(_: rusqlite::Error) -> Self {
+        HeaderCode::Storage.into()
+    }
+}
+mod store;
+pub(crate) use store::{
+    resolve_draft, resolve_saved, strip_inbound_managed, summary, HeaderContext, HeaderSummary,
+};
+mod plan;
+pub(crate) use plan::{guard_direct, HeaderApply, HeaderCommit};
+pub use plan::{HeaderPlan, HeaderPreview, Projection};

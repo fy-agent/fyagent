@@ -503,6 +503,13 @@ pub struct ProviderMeta {
     #[doc(hidden)]
     #[serde(skip)]
     pub native_credential_draft: Option<NativeCredentialDraft>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub native_header_plan: Option<std::sync::Arc<crate::services::provider::headers::HeaderPlan>>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub native_header_projection:
+        Option<std::sync::Arc<crate::services::provider::headers::Projection>>,
     /// 自定义端点列表（按 URL 去重存储）
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub custom_endpoints: HashMap<String, crate::settings::CustomEndpoint>,

@@ -310,6 +310,10 @@ impl Drop for ActiveConnectionGuard {
 }
 
 pub struct RequestForwarder {
+    header_context: Option<(
+        Arc<crate::database::Database>,
+        crate::services::provider::headers::HeaderContext,
+    )>,
     /// 共享的 ProviderRouter（持有熔断器状态）
     router: Arc<ProviderRouter>,
     status: Arc<RwLock<ProxyStatus>>,
@@ -442,6 +446,7 @@ impl RequestForwarder {
         // saturating_add 防止 u32::MAX + 1 溢出。
         let max_attempts = (max_retries as usize).saturating_add(1);
         Self {
+            header_context: None,
             router,
             status,
             current_providers,
@@ -462,6 +467,15 @@ impl RequestForwarder {
             max_attempts,
             stack_request: false,
         }
+    }
+
+    pub(crate) fn with_header_context(
+        mut self,
+        db: Arc<crate::database::Database>,
+        context: crate::services::provider::headers::HeaderContext,
+    ) -> Self {
+        self.header_context = Some((db, context));
+        self
     }
 
     /// 标记为 Stack 模型的请求。
@@ -2695,6 +2709,25 @@ impl RequestForwarder {
             is_copilot,
         );
 
+        if matches!(app_type, AppType::Codex) {
+            use crate::services::provider::headers as managed_headers;
+            let denied = |_: managed_headers::HeaderError| {
+                ProxyError::InvalidRequest("request_headers_unavailable".into())
+            };
+            managed_headers::strip_inbound_managed(&mut ordered_headers).map_err(denied)?;
+            if !provider.uses_subscription_proxy() {
+                if let Some((db, context)) = &self.header_context {
+                    if let Some(headers) =
+                        managed_headers::resolve_saved(db, context, provider, &url)
+                            .map_err(denied)?
+                    {
+                        headers.attach(&url, &mut ordered_headers).map_err(denied)?;
+                    }
+                } else {
+                    managed_headers::guard_direct(provider).map_err(denied)?;
+                }
+            }
+        }
         if provider.uses_subscription_proxy() {
             // Managed credentials and routing identity belong to the admitted
             // account. Replace every inbound copy after editable overrides;
@@ -2793,7 +2826,8 @@ impl RequestForwarder {
             log::debug!(
                 "[Forwarder] Using pooled reqwest client (preserve_exact_header_case={preserve_exact_header_case}, socks_proxy={is_socks_proxy})"
             );
-            let client = super::http_client::get();
+            let client = super::http_client::forwarding_client()
+                .map_err(|_| ProxyError::InvalidRequest("proxy_client_unavailable".into()))?;
             let mut request = client.request(method.clone(), &url);
             if request_is_streaming {
                 // reqwest 的 timeout 是整请求超时；流式请求交给 response_processor
@@ -4671,6 +4705,7 @@ mod tests {
         let db = Arc::new(Database::memory().expect("memory db"));
 
         RequestForwarder {
+            header_context: None,
             router: Arc::new(ProviderRouter::new(db.clone())),
             status: Arc::new(RwLock::new(ProxyStatus::default())),
             current_providers: Arc::new(RwLock::new(HashMap::new())),

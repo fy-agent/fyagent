@@ -256,6 +256,8 @@ pub struct ChangePartialResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangePlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_header_preview: Option<crate::services::provider::headers::HeaderPreview>,
     pub plan_id: String,
     pub operation: ChangeOperation,
     pub target_provider_id: String,
@@ -477,6 +479,7 @@ mod tests {
         assert_eq!(fixture["contractVersion"], CHANGE_PLAN_CONTRACT_VERSION);
 
         let plan = ChangePlan {
+            request_header_preview: None,
             plan_id: "plan-1".into(),
             operation: ChangeOperation::CodexProviderSwitch,
             target_provider_id: "provider-1".into(),

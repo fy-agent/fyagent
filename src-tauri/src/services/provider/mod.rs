@@ -6880,6 +6880,34 @@ impl ProviderService {
             );
         }
 
+        let mut header_commit = if app_type == AppType::Codex {
+            if let Some(plan) = provider
+                .meta
+                .as_ref()
+                .and_then(|m| m.native_header_plan.as_ref())
+            {
+                if managed_subscription || should_prepare_takeover {
+                    return Err(QuickSetupApplyError::invalid_input());
+                }
+                let commit = headers::HeaderCommit::begin(state, &provider, plan).map_err(|e| {
+                    QuickSetupApplyError::before_write(AppError::Message(e.safe_code()))
+                })?;
+                provider
+                    .meta
+                    .get_or_insert_with(Default::default)
+                    .native_header_projection = Some(commit.projection.clone());
+                Some(commit)
+            } else {
+                if is_quick_setup_provider_id(&app_type, &provider.id) {
+                    headers::guard_direct(&provider).map_err(|e| {
+                        QuickSetupApplyError::before_write(AppError::Message(e.safe_code()))
+                    })?;
+                }
+                None
+            }
+        } else {
+            None
+        };
         let mut stage = Stage::Write;
         let mutation = (|| -> Result<(SwitchResult, Option<Vec<u8>>), AppError> {
             if managed_subscription {
@@ -6988,6 +7016,22 @@ impl ProviderService {
             // mutation result must compare the caller's preimage with the
             // final bytes after that projection, not the intermediate file.
             let live_after = read_quick_setup_live_after(&app_type)?;
+            if let Some(commit) = &mut header_commit {
+                commit
+                    .finish(
+                        state,
+                        &persisted,
+                        live_after.as_deref().ok_or_else(|| {
+                            AppError::Message("header_readback_unavailable".into())
+                        })?,
+                    )
+                    .map_err(|e| AppError::Message(e.safe_code()))?;
+                // Never retain an approved draft or its decrypted values in runtime state.
+                if let Some(meta) = provider.meta.as_mut() {
+                    meta.native_header_projection = None;
+                    meta.native_header_plan = None;
+                }
+            }
             // Runtime target update is intentionally the final, non-fallible
             // projection; no rollback-capable operation follows it.
             futures::executor::block_on(
@@ -7143,6 +7187,11 @@ impl ProviderService {
                             .push("live file rollback verification failed".to_string()),
                         Err(error) => rollback_errors
                             .push(format!("live file rollback verification failed: {error}")),
+                    }
+                }
+                if let Some(commit) = &mut header_commit {
+                    if commit.abort(state, !rollback_errors.is_empty()).is_err() {
+                        rollback_errors.push("header_cleanup_pending".to_owned());
                     }
                 }
                 return if rollback_errors.is_empty() {

@@ -57,6 +57,7 @@ impl Database {
                 let operation: ChangeOperation = parse_enum(row.get(0)?)?;
                 Ok(StoredChangePlan {
                     public: ChangePlan {
+                        request_header_preview: None,
                         plan_id: plan_id.to_string(),
                         operation,
                         target_provider_id: row.get(1)?,
@@ -556,6 +557,7 @@ mod tests {
     fn record(now: i64) -> StoredChangePlan {
         StoredChangePlan {
             public: ChangePlan {
+                request_header_preview: None,
                 plan_id: "plan-1".into(),
                 operation: ChangeOperation::CodexProviderSwitch,
                 target_provider_id: "target".into(),
