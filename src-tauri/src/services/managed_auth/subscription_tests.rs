@@ -852,7 +852,7 @@ fn verify_subscription_cli_roundtrip(upstream_provider: ManagedAuthProvider) {
     .unwrap();
     assert_eq!(
         rejected.error_code,
-        Some(crate::services::change_plan::ChangePlanErrorCode::SecretDependencyUnavailable)
+        Some(crate::services::change_plan::ChangePlanErrorCode::ManagedBindingUnavailable)
     );
     assert_eq!(
         state.db.get_current_provider("codex").unwrap().as_deref(),

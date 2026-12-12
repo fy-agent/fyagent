@@ -839,9 +839,9 @@ where
             }
             bundle.encode()
         };
-        let preflight = (input.purpose == CredentialPurpose::CodexNative)
-            .then(|| encode_for(&new_credential.credential))
-            .transpose()?;
+        // Validate size and representation before even reading a rotation
+        // claim. A rejected grant must not create a row or prompt the OS.
+        let preflight = encode_for(&new_credential.credential)?;
         let _authority = self.authority_lock()?;
         if input.provider != ManagedAuthProvider::GithubCopilot
             && self
@@ -870,15 +870,13 @@ where
             return self.replace_fresh_fyagent_grant_locked(stored, input);
         }
         let handle = stored.secret_handle.clone();
-        let encoded = match preflight {
-            Some(encoded)
-                if stored.credential_id == new_credential.credential.credential_id
-                    && stored.provider == new_credential.credential.provider
-                    && stored.generation == new_credential.credential.generation =>
-            {
-                encoded
-            }
-            _ => encode_for(&stored)?,
+        let encoded = if stored.credential_id == new_credential.credential.credential_id
+            && stored.provider == new_credential.credential.provider
+            && stored.generation == new_credential.credential.generation
+        {
+            preflight
+        } else {
+            encode_for(&stored)?
         };
         let create_res =
             self.secrets
@@ -3750,8 +3748,7 @@ mod tests {
             "a".repeat(crate::services::secret::MAX_SECRET_BYTES + 1),
         ));
 
-        // Login admission must reject oversized credentials before vault writes
-        // or Ready status; begin_provisioning may leave a non-Ready metadata row.
+        // Size validation precedes both the OS claim lookup and SQLite admission.
         assert!(matches!(
             service.provision_legacy_credential(input),
             Err(ManagedAuthCoreError::CredentialTooLarge)
@@ -3760,11 +3757,10 @@ mod tests {
             .repository
             .list_all_credentials()
             .expect("credentials after rejected save");
-        assert!(!rows.is_empty(), "provisioning metadata must exist");
-        for row in &rows {
-            assert_ne!(row.credential.status, CredentialStatus::Ready);
-            assert!(!backend.contains(row.credential.secret_handle.secret_ref()));
-        }
+        assert!(
+            rows.is_empty(),
+            "invalid grants must not leave a provisioning row"
+        );
         assert_eq!(backend.operation_count(), 0, "no secret backend operations");
         assert!(!service.opencode_auth_path().exists());
     }
