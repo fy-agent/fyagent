@@ -695,10 +695,116 @@ export function loginRequiredConnectionsForAccount(
   });
 }
 
+export type LoginOverviewVerificationState =
+  | { status: "idle" }
+  | { status: "checking" }
+  | { status: "confirmed"; accountId: string }
+  | { status: "pending_verification"; accountId: string; message?: string };
+
+export function loginSessionHeading(
+  session: ManagedAuthLoginSessionSnapshot,
+  verificationState: LoginOverviewVerificationState = { status: "idle" },
+): {
+  title: string;
+  description?: string;
+} {
+  if (session.stage === "completed" || session.stage === "partial") {
+    if (verificationState.status === "checking") {
+      return {
+        title: "正在核验账号状态",
+        description: "正在检查账号列表，确认本次登录结果…",
+      };
+    }
+    if (verificationState.status === "confirmed") {
+      return loginStagePresentation(session.stage);
+    }
+    return {
+      title: "账号状态待核验",
+      description:
+        verificationState.status === "pending_verification" &&
+        verificationState.message
+          ? verificationState.message
+          : "登录流程已结束，但暂未在账号列表中确认此账号。请点击「重新核验」刷新状态。",
+    };
+  }
+  return loginStagePresentation(session.stage);
+}
+
+export function loginSessionTargetCopy(
+  session: ManagedAuthLoginSessionSnapshot,
+  verificationState: LoginOverviewVerificationState = { status: "idle" },
+): string {
+  const consumerName = session.consumer
+    ? managedAuthConsumerLabel(session.consumer)
+    : null;
+
+  if (session.purpose === "reauthenticate") {
+    if (!session.terminal) {
+      return "正在更新原账号的登录凭据";
+    }
+    if (session.stage === "cancelled") {
+      return "已取消重新登录，原账号未更改";
+    }
+    if (session.stage === "failed" || session.stage === "expired") {
+      return "重新登录未完成，原账号状态未更改";
+    }
+    if (verificationState.status === "checking") {
+      return "正在核验原账号更新结果";
+    }
+    if (verificationState.status === "confirmed") {
+      return "原账号凭据已更新";
+    }
+    return "原账号状态待核验，不会自动更改软件连接";
+  }
+
+  if (consumerName) {
+    if (!session.terminal) {
+      return `将用于 ${consumerName}；授权完成后需单独确认文件更改`;
+    }
+    if (session.stage === "cancelled") {
+      return `已取消登录，未保存用于 ${consumerName} 的账号`;
+    }
+    if (session.stage === "failed") {
+      return `登录未完成，未保存用于 ${consumerName} 的账号`;
+    }
+    if (session.stage === "expired") {
+      return `登录已过期，未保存用于 ${consumerName} 的账号`;
+    }
+    if (verificationState.status === "checking") {
+      return `正在核验用于 ${consumerName} 的账号保存结果`;
+    }
+    if (verificationState.status === "confirmed") {
+      return `已保存用于 ${consumerName} 的账号；连接前需在确认窗口检查更改`;
+    }
+    return `账号待核验，不会自动应用到 ${consumerName}`;
+  }
+
+  if (!session.terminal) {
+    return "仅保存账号";
+  }
+  if (session.stage === "cancelled") {
+    return "已取消登录，未保存账号";
+  }
+  if (session.stage === "failed") {
+    return "登录未完成，未保存账号";
+  }
+  if (session.stage === "expired") {
+    return "登录已过期，未保存账号";
+  }
+  if (verificationState.status === "checking") {
+    return "正在核验账号保存结果";
+  }
+  if (verificationState.status === "confirmed") {
+    return "仅保存账号";
+  }
+  return "账号状态待核验";
+}
+
 export function sessionSummary(
   session: ManagedAuthLoginSessionSnapshot,
+  verificationState?: LoginOverviewVerificationState,
 ): string {
-  const stage = loginStagePresentation(session.stage);
+  const stage = loginSessionHeading(session, verificationState);
   const reason = managedAuthReasonCopy(session.reasonCode);
   return reason ? `${stage.title}：${reason}` : stage.title;
 }

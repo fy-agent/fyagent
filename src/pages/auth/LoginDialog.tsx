@@ -4,6 +4,7 @@ import type {
   ManagedAuthAccountSummary,
   ManagedAuthConnectionSummary,
   ManagedAuthConsumer,
+  ManagedAuthLoginPurpose,
   ManagedAuthProvider,
   ManagedAuthProviderSummary,
 } from "../../shared/features/managed-auth";
@@ -29,13 +30,17 @@ import {
   type LoginDraftEntry,
 } from "./loginDraft";
 import {
-  loginStagePresentation,
+  loginSessionHeading,
+  loginSessionTargetCopy,
   managedAuthCommandErrorCopy,
   managedAuthConsumerLabel,
   managedAuthProviderLabel,
   managedAuthReasonCopy,
+  type LoginOverviewVerificationState,
 } from "./presentation";
 import type { ManagedAuthLoginController } from "./useManagedAuthLoginSession";
+
+export type { LoginOverviewVerificationState };
 
 const providerDescriptions: Record<ManagedAuthProvider, string> = {
   openai: "用于 Codex、FyAgent Local Proxy 或 OpenCode Desktop",
@@ -43,21 +48,16 @@ const providerDescriptions: Record<ManagedAuthProvider, string> = {
   github_copilot: "用于支持 GitHub Copilot 的 Provider",
 };
 
-export type LoginOverviewVerificationState =
-  | { status: "idle" }
-  | { status: "checking" }
-  | { status: "confirmed"; accountId: string }
-  | { status: "pending_verification"; accountId: string; message?: string };
-
 interface LoginDialogProps {
   originRef?: DialogOriginRef;
   open: boolean;
   providers: ManagedAuthProviderSummary[];
   providersLoading?: boolean;
   providersError?: string | null;
-  onRetryProviders?: () => void | Promise<
-    ManagedAuthProviderSummary[] | void | unknown
-  >;
+  onRetryProviders?: (
+    draftGeneration: number,
+  ) => void | Promise<ManagedAuthProviderSummary[] | void | unknown>;
+  onDraftGenerationChange?: (draftGeneration: number) => void;
   connections?: readonly ManagedAuthConnectionSummary[];
   initialConsumer: ManagedAuthConsumer | null;
   initialProvider?: ManagedAuthProvider | null;
@@ -67,7 +67,9 @@ interface LoginDialogProps {
   onRetryVerification?: () => void | Promise<unknown>;
   onWillStartLogin?: (options: {
     provider: ManagedAuthProvider;
+    purpose: ManagedAuthLoginPurpose;
     consumer: ManagedAuthConsumer | null;
+    expectedAccountId: string | null;
     confirmConnectionOnComplete: boolean;
     draftGeneration: number;
   }) => void;
@@ -83,6 +85,7 @@ export function LoginDialog({
   providersLoading = false,
   providersError = null,
   onRetryProviders,
+  onDraftGenerationChange,
   connections = [],
   initialConsumer,
   initialProvider = null,
@@ -107,7 +110,7 @@ export function LoginDialog({
     [initialConsumer, initialProvider, reauthenticateAccount],
   );
   const entryKey = `${reauthenticateAccount?.accountId ?? "new"}:${initialConsumer ?? "none"}:${initialProvider ?? "auto"}`;
-  const context = useMemo(
+  const incomingContext = useMemo(
     () => ({
       providers,
       connections,
@@ -117,85 +120,120 @@ export function LoginDialog({
     [providers, connections, providersLoading, providersError],
   );
 
-  const [draft, setDraft] = useState(() => createLoginDraft(entry, context, 1));
+  const [draft, setDraft] = useState(() =>
+    createLoginDraft(entry, incomingContext, 1),
+  );
+  const [effectiveProviders, setEffectiveProviders] = useState(providers);
+  const [propSyncGeneration, setPropSyncGeneration] = useState(
+    draft.draftGeneration,
+  );
   const [prevOpen, setPrevOpen] = useState(open);
   const [prevEntryKey, setPrevEntryKey] = useState(entryKey);
+  const [prevProvidersInput, setPrevProvidersInput] = useState({
+    providers,
+    providersLoading,
+    providersError,
+  });
   const [copied, setCopied] = useState(false);
-  const [retryingProviders, setRetryingProviders] = useState(false);
+  const [retryingGeneration, setRetryingGeneration] = useState<number | null>(
+    null,
+  );
   const [retryProvidersError, setRetryProvidersError] = useState<string | null>(
     null,
   );
   const draftGenerationRef = useRef(draft.draftGeneration);
   const finishRef = useRef<HTMLButtonElement>(null);
+  const retryVerificationRef = useRef<HTMLButtonElement>(null);
   const prevOpenEffectRef = useRef(open);
 
   // Reset draft synchronously before paint on open/close/entry-change when no
-  // backend session exists so reopened dialogs never flash stale choices.
+  // backend session exists so reopened dialogs never flash stale choices or
+  // retain a stuck retry-pending flag from an older generation. Reconcile
+  // incoming provider prop updates ONLY while propSyncGeneration still matches
+  // the current draftGeneration (never after a g1 -> g2 provider switch).
   if (prevOpen !== open || (open && prevEntryKey !== entryKey)) {
     setPrevOpen(open);
     setPrevEntryKey(entryKey);
+    setPrevProvidersInput({ providers, providersLoading, providersError });
     if (!controller.snapshot) {
-      const nextDraft = resetLoginDraft(draft, entry, context);
+      const nextDraft = resetLoginDraft(draft, entry, incomingContext);
       setDraft(nextDraft);
+      setEffectiveProviders(providers);
+      setPropSyncGeneration(nextDraft.draftGeneration);
       setCopied(false);
+      setRetryingGeneration(null);
       setRetryProvidersError(null);
+    }
+  } else if (
+    open &&
+    !controller.snapshot &&
+    (prevProvidersInput.providers !== providers ||
+      prevProvidersInput.providersLoading !== providersLoading ||
+      prevProvidersInput.providersError !== providersError)
+  ) {
+    setPrevProvidersInput({ providers, providersLoading, providersError });
+    if (propSyncGeneration === draft.draftGeneration) {
+      setEffectiveProviders(providers);
+      setDraft(
+        applyProvidersForGeneration(
+          draft,
+          propSyncGeneration,
+          entry,
+          incomingContext,
+        ),
+      );
     }
   }
 
   useEffect(() => {
     draftGenerationRef.current = draft.draftGeneration;
-  }, [draft.draftGeneration]);
+    onDraftGenerationChange?.(draft.draftGeneration);
+  }, [draft.draftGeneration, onDraftGenerationChange]);
 
-  // Reconcile async provider updates only for the current draftGeneration.
-  const pendingProviderGenRef = useRef(draft.draftGeneration);
-  useEffect(() => {
-    pendingProviderGenRef.current = draft.draftGeneration;
-  }, [draft.draftGeneration]);
-
-  useEffect(() => {
-    if (!open || controller.snapshot) return;
-    const expectedGeneration = pendingProviderGenRef.current;
-    setDraft((current) =>
-      applyProvidersForGeneration(current, expectedGeneration, entry, context),
-    );
-  }, [open, controller.snapshot, entry, context]);
-
-  // Synchronize controller lifecycle on open/close transitions:
-  // - Closing without a session invalidates draft errors (g1 -> g2 isolation).
-  // - Reopening with an active non-terminal session queries getLoginSession
-  //   by the same sessionId without calling startLogin again.
+  // Invalidate draft errors when closing without a backend session.
+  // Active-session reopen reads are owned solely by Page.tsx (openLogin /
+  // reopenActiveLoginDialog) to prevent duplicate getLoginSession calls.
   const invalidateDraft = controller.invalidateDraft;
-  const refreshSession = controller.refreshSession;
-  const activeSessionId =
-    controller.snapshot && !controller.snapshot.terminal
-      ? controller.snapshot.sessionId
-      : null;
-
   useEffect(() => {
     const wasOpen = prevOpenEffectRef.current;
     prevOpenEffectRef.current = open;
     if (!open && wasOpen && !controller.snapshot) {
       invalidateDraft?.(draftGenerationRef.current);
-      return;
     }
-    if (open && !wasOpen && activeSessionId) {
-      void refreshSession?.(activeSessionId);
-    }
+  }, [open, controller.snapshot, invalidateDraft]);
+
+  const session = controller.snapshot;
+  const isCheckingVerification =
+    (session?.stage === "completed" || session?.stage === "partial") &&
+    verificationState.status === "checking";
+  const isPendingVerification =
+    (session?.stage === "completed" || session?.stage === "partial") &&
+    (verificationState.status === "pending_verification" ||
+      verificationState.status === "idle");
+
+  // Restore focus once a terminal stage is ready for user interaction (never
+  // focus a disabled button while overview verification is still in flight).
+  useEffect(() => {
+    if (!open || !session?.terminal || isCheckingVerification) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target =
+        isPendingVerification &&
+        retryVerificationRef.current &&
+        !retryVerificationRef.current.disabled
+          ? retryVerificationRef.current
+          : finishRef.current && !finishRef.current.disabled
+            ? finishRef.current
+            : null;
+      target?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [
     open,
-    controller.snapshot,
-    activeSessionId,
-    invalidateDraft,
-    refreshSession,
+    session?.terminal,
+    session?.stage,
+    isCheckingVerification,
+    isPendingVerification,
   ]);
-
-  useEffect(() => {
-    if (!open || !controller.snapshot?.terminal) return;
-    const frame = window.requestAnimationFrame(() =>
-      finishRef.current?.focus(),
-    );
-    return () => window.cancelAnimationFrame(frame);
-  }, [open, controller.snapshot?.terminal]);
 
   useEffect(() => {
     if (!copied) return;
@@ -203,12 +241,17 @@ export function LoginDialog({
     return () => window.clearTimeout(timer);
   }, [copied]);
 
-  const safePhase = resolveSafeDraftPhase(draft, providers, providersLoading);
-  const selectedProvider = providers.find(
+  const retryingProviders = retryingGeneration === draft.draftGeneration;
+  const safePhase = resolveSafeDraftPhase(
+    draft,
+    effectiveProviders,
+    providersLoading,
+  );
+  const selectedProvider = effectiveProviders.find(
     (item) => item.provider === draft.provider,
   );
   const availableConsumers = selectedProvider?.consumers ?? [];
-  const purpose = reauthenticateAccount
+  const purpose: ManagedAuthLoginPurpose = reauthenticateAccount
     ? "reauthenticate"
     : draft.saveOnly
       ? "save_only"
@@ -230,26 +273,32 @@ export function LoginDialog({
     );
 
   const handleSelectProvider = (next: ManagedAuthProvider) => {
-    const updated = switchDraftProvider(draft, next, providers);
+    const updated = switchDraftProvider(draft, next, effectiveProviders);
     draftGenerationRef.current = updated.draftGeneration;
+    onDraftGenerationChange?.(updated.draftGeneration);
     setDraft(updated);
+    setRetryingGeneration(null);
     setRetryProvidersError(null);
     invalidateDraft?.(updated.draftGeneration);
   };
 
   const handleRetryProviders = async () => {
     if (!onRetryProviders || retryingProviders) return;
-    const capturedGeneration = draftGenerationRef.current;
-    setRetryingProviders(true);
+    const capturedGeneration = draft.draftGeneration;
+    draftGenerationRef.current = capturedGeneration;
+    setRetryingGeneration(capturedGeneration);
     setRetryProvidersError(null);
     try {
-      const result = await onRetryProviders();
+      const result = await onRetryProviders(capturedGeneration);
       if (capturedGeneration !== draftGenerationRef.current) return;
       if (Array.isArray(result)) {
+        const nextProviders = result as ManagedAuthProviderSummary[];
+        setEffectiveProviders(nextProviders);
+        setPropSyncGeneration(capturedGeneration);
         setDraft((current) =>
           applyProvidersForGeneration(current, capturedGeneration, entry, {
-            ...context,
-            providers: result as ManagedAuthProviderSummary[],
+            ...incomingContext,
+            providers: nextProviders,
             providersLoading: false,
             providersError: null,
           }),
@@ -259,9 +308,9 @@ export function LoginDialog({
       if (capturedGeneration !== draftGenerationRef.current) return;
       setRetryProvidersError(managedAuthCommandErrorCopy(cause));
     } finally {
-      if (capturedGeneration === draftGenerationRef.current) {
-        setRetryingProviders(false);
-      }
+      setRetryingGeneration((current) =>
+        current === capturedGeneration ? null : current,
+      );
     }
   };
 
@@ -269,10 +318,16 @@ export function LoginDialog({
     if (!draft.provider || !canContinueFromUse || controller.submitting) return;
     const selectedConsumer =
       purpose === "connect_consumer" ? draft.consumer : null;
+    const expectedAccountId =
+      purpose === "reauthenticate"
+        ? (reauthenticateAccount?.accountId ?? null)
+        : null;
     const generation = draft.draftGeneration;
     onWillStartLogin?.({
       provider: draft.provider,
+      purpose,
       consumer: selectedConsumer,
+      expectedAccountId,
       confirmConnectionOnComplete:
         supportsConnectionHandoff && draft.confirmConnectionOnComplete,
       draftGeneration: generation,
@@ -283,7 +338,7 @@ export function LoginDialog({
         purpose,
         consumer: selectedConsumer,
         method: draft.method,
-        accountId: reauthenticateAccount?.accountId ?? null,
+        accountId: expectedAccountId,
       },
       { draftGeneration: generation },
     );
@@ -305,30 +360,38 @@ export function LoginDialog({
     controller.reset(draft.draftGeneration + 1);
   };
 
-  const session = controller.snapshot;
-  const sessionPresentation = session
-    ? loginStagePresentation(session.stage)
+  const sessionHeading = session
+    ? loginSessionHeading(session, verificationState)
     : null;
-  const unavailableProviderReasons = providers.flatMap(
+  const sessionTargetCopy = session
+    ? loginSessionTargetCopy(session, verificationState)
+    : null;
+  const sessionBadgeTone = (() => {
+    if (!session || !session.terminal) return "neutral" as const;
+    if (session.stage === "completed" || session.stage === "partial") {
+      if (verificationState.status === "confirmed") return "accent" as const;
+      if (verificationState.status === "checking") return "neutral" as const;
+      return "warning" as const;
+    }
+    return "warning" as const;
+  })();
+  const unavailableProviderReasons = effectiveProviders.flatMap(
     (item) => item.reasonCodes,
   );
   const reauthProviderSummary = reauthenticateAccount
-    ? providers.find((item) => item.provider === reauthenticateAccount.provider)
+    ? effectiveProviders.find(
+        (item) => item.provider === reauthenticateAccount.provider,
+      )
     : undefined;
 
   const actions = (() => {
     if (session) {
       if (session.terminal) {
-        const isPendingVerification =
-          session.stage === "completed" &&
-          verificationState.status === "pending_verification";
-        const isCheckingVerification =
-          session.stage === "completed" &&
-          verificationState.status === "checking";
         return (
           <>
             {isPendingVerification && onRetryVerification ? (
               <Button
+                ref={retryVerificationRef}
                 disabled={controller.submitting}
                 onClick={() => void onRetryVerification()}
               >
@@ -431,8 +494,12 @@ export function LoginDialog({
           <Button
             className="fy-control-button-primary"
             onClick={() => {
-              const updated = chooseSaveOnlyFromUnsupported(draft, providers);
+              const updated = chooseSaveOnlyFromUnsupported(
+                draft,
+                effectiveProviders,
+              );
               draftGenerationRef.current = updated.draftGeneration;
+              onDraftGenerationChange?.(updated.draftGeneration);
               setDraft(updated);
             }}
           >
@@ -516,6 +583,13 @@ export function LoginDialog({
     ? managedAuthConsumerLabel(draft.entryConsumer)
     : "此软件";
 
+  const initialFocusRef =
+    session?.terminal && !isCheckingVerification
+      ? isPendingVerification && onRetryVerification
+        ? retryVerificationRef
+        : finishRef
+      : undefined;
+
   return (
     <Dialog
       originRef={originRef}
@@ -524,7 +598,7 @@ export function LoginDialog({
       }
       exitContent={session ? "clear" : "fade"}
       open={open}
-      initialFocusRef={session?.terminal ? finishRef : undefined}
+      initialFocusRef={initialFocusRef}
       onOpenChange={onOpenChange}
       title={
         reauthenticateAccount
@@ -534,68 +608,34 @@ export function LoginDialog({
       actions={actions}
       size="comfortable"
     >
-      {session && sessionPresentation ? (
+      {session && sessionHeading ? (
         <div className="fy-auth-login-session" data-stage={session.stage}>
           <div className="fy-auth-login-stage-heading">
-            {!session.terminal ||
-            (session.stage === "completed" &&
-              verificationState.status === "checking") ? (
-              <Spinner
-                label={
-                  session.stage === "completed" &&
-                  verificationState.status === "checking"
-                    ? "正在核验账号保存结果"
-                    : sessionPresentation.title
-                }
-              />
+            {!session.terminal || isCheckingVerification ? (
+              <Spinner label={sessionHeading.title} />
             ) : null}
             <div>
-              <h3>
-                {session.stage === "completed" &&
-                verificationState.status === "pending_verification"
-                  ? "账号状态待核验"
-                  : sessionPresentation.title}
-              </h3>
-              {session.stage === "completed" &&
-              verificationState.status === "checking" ? (
-                <p>正在检查账号列表，确认本次保存结果…</p>
-              ) : session.stage === "completed" &&
-                verificationState.status === "pending_verification" ? (
-                <p>
-                  {verificationState.message ??
-                    "登录流程已结束，但暂未在账号列表中确认此账号。请点击「重新核验」刷新状态。"}
-                </p>
-              ) : sessionPresentation.description ? (
-                <p>{sessionPresentation.description}</p>
+              <h3>{sessionHeading.title}</h3>
+              {sessionHeading.description ? (
+                <p>{sessionHeading.description}</p>
               ) : null}
             </div>
           </div>
           <div className="fy-auth-login-summary">
             <StatusBadge
               label={managedAuthProviderLabel(session.provider)}
-              tone={session.terminal ? "accent" : "neutral"}
+              tone={sessionBadgeTone}
             />
-            {session.consumer ? (
-              <span>
-                {session.terminal
-                  ? verificationState.status === "pending_verification"
-                    ? `账号待核验，不会自动应用到 ${managedAuthConsumerLabel(session.consumer)}`
-                    : `已保存用于 ${managedAuthConsumerLabel(session.consumer)} 的账号；连接前需在确认窗口检查更改`
-                  : `将用于 ${managedAuthConsumerLabel(session.consumer)}；授权完成后需单独确认文件更改`}
-              </span>
-            ) : (
-              <span>仅保存账号</span>
-            )}
+            {sessionTargetCopy ? <span>{sessionTargetCopy}</span> : null}
           </div>
           {!session.terminal ? (
             <InlineNotice tone="info">
               授权会在后台继续；收起窗口不会中断本次登录，取消也不保证撤销已在浏览器中完成的授权。
             </InlineNotice>
           ) : null}
-          {session.stage === "completed" &&
-          verificationState.status === "pending_verification" ? (
+          {isPendingVerification ? (
             <InlineNotice tone="warning">
-              暂未在账号列表中确认此账号，不会自动写入软件配置。请先刷新并核验账号状态。
+              暂未确认此账号可用，不会自动写入软件配置。请先刷新并核验账号状态。
             </InlineNotice>
           ) : null}
           {session.method === "device_code" && session.userCode ? (
@@ -629,7 +669,12 @@ export function LoginDialog({
           ) : null}
           {session.reasonCode ? (
             <InlineNotice
-              tone={session.stage === "completed" ? "info" : "warning"}
+              tone={
+                session.stage === "completed" &&
+                verificationState.status === "confirmed"
+                  ? "info"
+                  : "warning"
+              }
             >
               {managedAuthReasonCopy(session.reasonCode)}
             </InlineNotice>
@@ -686,7 +731,7 @@ export function LoginDialog({
             role="group"
             aria-label="账号类型"
           >
-            {providers.map((item) => (
+            {effectiveProviders.map((item) => (
               <PressableButton
                 key={item.provider}
                 type="button"

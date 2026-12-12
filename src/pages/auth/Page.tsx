@@ -11,6 +11,7 @@ import {
   type ManagedAuthConnectionAction,
   type ManagedAuthConnectionSummary,
   type ManagedAuthConsumer,
+  type ManagedAuthLoginPurpose,
   type ManagedAuthLoginSessionSnapshot,
   type ManagedAuthMutationResult,
   type ManagedAuthProvider,
@@ -67,15 +68,19 @@ function authConsumer(value: string | null): ManagedAuthConsumer | null {
 }
 
 interface PostLoginConfirmationIntent {
-  confirmConnectionOnComplete: boolean;
+  purpose: ManagedAuthLoginPurpose | null;
   provider: ManagedAuthProvider | null;
   consumer: ManagedAuthConsumer | null;
+  expectedAccountId: string | null;
+  confirmConnectionOnComplete: boolean;
 }
 
 const EMPTY_POST_LOGIN_INTENT: PostLoginConfirmationIntent = {
-  confirmConnectionOnComplete: false,
+  purpose: null,
   provider: null,
   consumer: null,
+  expectedAccountId: null,
+  confirmConnectionOnComplete: false,
 };
 
 function findMatchingConnection(
@@ -160,8 +165,12 @@ export function AuthPage() {
     ManagedAuthProvider | "all"
   >("all");
   const [loginOpen, setLoginOpen] = useState(false);
+  const loginOpenRef = useRef(false);
+  const loginOpenNonceRef = useRef(0);
+  const activeDraftGenerationRef = useRef(0);
   const [loginAccount, setLoginAccount] =
     useState<ManagedAuthAccountSummary | null>(null);
+  const loginAccountRef = useRef<ManagedAuthAccountSummary | null>(null);
   const [loginConsumer, setLoginConsumer] =
     useState<ManagedAuthConsumer | null>(null);
   const [loginProvider, setLoginProvider] =
@@ -178,6 +187,12 @@ export function AuthPage() {
   } | null>(null);
   const resetLoginSessionRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
+  useEffect(() => {
+    loginOpenRef.current = loginOpen;
+  }, [loginOpen]);
+  useEffect(() => {
+    loginAccountRef.current = loginAccount;
+  }, [loginAccount]);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -240,25 +255,61 @@ export function AuthPage() {
       snapshot: ManagedAuthLoginSessionSnapshot,
       intent: PostLoginConfirmationIntent,
     ) => {
-      if (snapshot.stage !== "completed" || snapshot.accountId === null) {
+      if (
+        (snapshot.stage !== "completed" && snapshot.stage !== "partial") ||
+        snapshot.accountId === null
+      ) {
         return;
       }
       const targetAccountId = snapshot.accountId;
       const gen = ++verificationGenerationRef.current;
       pendingVerificationRef.current = { snapshot, intent };
       setVerificationState({ status: "checking" });
+
+      if (intent.purpose !== null && snapshot.purpose !== intent.purpose) {
+        setVerificationState({
+          status: "pending_verification",
+          accountId: targetAccountId,
+          message:
+            "本次登录结果与发起时的用途不一致，状态待核验，不会自动应用。",
+        });
+        return;
+      }
+      if (intent.provider !== null && snapshot.provider !== intent.provider) {
+        setVerificationState({
+          status: "pending_verification",
+          accountId: targetAccountId,
+          message: "返回的服务商与预期不一致，状态待核验，不会自动应用。",
+        });
+        return;
+      }
+      const expectedAccountId =
+        intent.expectedAccountId ??
+        (snapshot.purpose === "reauthenticate"
+          ? (loginAccountRef.current?.accountId ?? null)
+          : null);
+      if (expectedAccountId !== null && targetAccountId !== expectedAccountId) {
+        setVerificationState({
+          status: "pending_verification",
+          accountId: targetAccountId,
+          message:
+            "返回的账号与原账号不一致，不会自动应用，请返回账号列表核对。",
+        });
+        return;
+      }
+
       try {
         const refreshed = await refetchOverview();
         if (!mountedRef.current || gen !== verificationGenerationRef.current) {
           return;
         }
-        const confirmed =
-          !refreshed.isError &&
-          refreshed.data !== undefined &&
-          refreshed.data.accounts.some(
-            (account) => account.accountId === targetAccountId,
-          );
-        if (!confirmed) {
+        const matchedAccount =
+          !refreshed.isError && refreshed.data !== undefined
+            ? refreshed.data.accounts.find(
+                (account) => account.accountId === targetAccountId,
+              )
+            : undefined;
+        if (!matchedAccount) {
           setVerificationState({
             status: "pending_verification",
             accountId: targetAccountId,
@@ -268,26 +319,55 @@ export function AuthPage() {
           });
           return;
         }
+        if (matchedAccount.provider !== snapshot.provider) {
+          setVerificationState({
+            status: "pending_verification",
+            accountId: targetAccountId,
+            message:
+              "账号列表中的服务商信息与登录结果不一致，状态待核验，不会自动应用。",
+          });
+          return;
+        }
+        if (matchedAccount.health !== "ready") {
+          setVerificationState({
+            status: "pending_verification",
+            accountId: targetAccountId,
+            message:
+              matchedAccount.health === "requires_reauth"
+                ? "账号仍需重新登录，暂未确认可用，不会自动打开连接确认。"
+                : "账号状态尚未就绪，待核验，不会自动打开连接确认。",
+          });
+          return;
+        }
+
         pendingVerificationRef.current = null;
         setVerificationState({
           status: "confirmed",
-          accountId: targetAccountId,
+          accountId: matchedAccount.accountId,
         });
-        // Completion only confirms the saved account. Never trigger automatic
-        // projection or file writes; when the user opted in to confirm a
-        // connection, hand off to the existing independent ConnectionActionDialog.
+        // Completion only confirms the saved, healthy, identity-matched account.
+        // Never trigger automatic projection; only hand off to the existing
+        // independent ConnectionActionDialog when the user opted in for a
+        // matching connect_consumer flow.
         if (
+          snapshot.stage === "completed" &&
+          snapshot.purpose === "connect_consumer" &&
           intent.confirmConnectionOnComplete &&
           snapshot.consumer !== null &&
+          (intent.consumer === null || snapshot.consumer === intent.consumer) &&
           refreshed.data
         ) {
           const targetConnection = findMatchingConnection(
             refreshed.data.connections,
             snapshot.consumer,
-            snapshot.provider,
+            matchedAccount.provider,
             snapshot.connectionId,
           );
-          if (targetConnection) {
+          if (
+            targetConnection &&
+            (targetConnection.provider === null ||
+              targetConnection.provider === matchedAccount.provider)
+          ) {
             const action: ManagedAuthConnectionAction | null =
               targetConnection.allowedActions.includes("connect_account")
                 ? "connect_account"
@@ -295,6 +375,8 @@ export function AuthPage() {
                   ? "switch_account"
                   : null;
             if (action) {
+              loginOpenRef.current = false;
+              loginOpenNonceRef.current += 1;
               setLoginOpen(false);
               resetLoginSessionRef.current?.();
               setVerificationState({ status: "idle" });
@@ -304,7 +386,7 @@ export function AuthPage() {
               setConnectionAction({
                 connection: targetConnection,
                 action,
-                preferredAccountId: targetAccountId,
+                preferredAccountId: matchedAccount.accountId,
               });
             }
           }
@@ -327,9 +409,12 @@ export function AuthPage() {
   const handleLoginTerminal = useCallback(
     (snapshot: ManagedAuthLoginSessionSnapshot) => {
       invalidateRequestSources();
-      if (snapshot.stage !== "completed" || snapshot.accountId === null) {
+      if (
+        (snapshot.stage !== "completed" && snapshot.stage !== "partial") ||
+        snapshot.accountId === null
+      ) {
         // Keep postLoginIntentRef intact so clicking "重新登录" preserves
-        // the user's explicit confirmation-handoff choice across retries.
+        // the original identity, purpose, and confirmation-handoff choice across retries.
         setVerificationState({ status: "idle" });
         void refetchOverview();
         return;
@@ -351,27 +436,17 @@ export function AuthPage() {
   }, [loginController.reset]);
   const resumableSession =
     overviewQuery.data?.activeSessions.find((session) => !session.terminal) ??
-    overviewQuery.data?.activeSessions[0] ??
     null;
   const resumeLoginSession = loginController.resume;
-  const currentLoginSessionId = loginController.snapshot?.sessionId;
-  const currentLoginStage = loginController.snapshot?.stage;
+  const hasTrackedSession = loginController.snapshot !== null;
 
+  // Adopt an active backend session from overview ONLY when no session is
+  // currently tracked so cached overview snapshots never regress live polling
+  // or method switches.
   useEffect(() => {
-    if (!resumableSession) return;
-    if (
-      currentLoginSessionId === resumableSession.sessionId &&
-      currentLoginStage === resumableSession.stage
-    ) {
-      return;
-    }
+    if (!resumableSession || hasTrackedSession) return;
     resumeLoginSession(resumableSession);
-  }, [
-    currentLoginSessionId,
-    currentLoginStage,
-    resumableSession,
-    resumeLoginSession,
-  ]);
+  }, [hasTrackedSession, resumableSession, resumeLoginSession]);
 
   const updateRoute = useCallback(
     (updates: Record<string, string | null>) => {
@@ -491,11 +566,15 @@ export function AuthPage() {
       overviewQuery.data?.activeSessions.find((session) => !session.terminal) ??
       null;
     if (activeSession) {
+      loginOpenNonceRef.current += 1;
+      loginOpenRef.current = true;
       loginController.resume(activeSession);
       void loginController.refreshSession(activeSession.sessionId);
       setLoginOpen(true);
       return;
     }
+    loginOpenNonceRef.current += 1;
+    loginOpenRef.current = true;
     loginController.reset();
     verificationGenerationRef.current += 1;
     pendingVerificationRef.current = null;
@@ -508,6 +587,8 @@ export function AuthPage() {
   };
 
   const reopenActiveLoginDialog = () => {
+    loginOpenNonceRef.current += 1;
+    loginOpenRef.current = true;
     if (loginController.snapshot && !loginController.snapshot.terminal) {
       void loginController.refreshSession(loginController.snapshot.sessionId);
     }
@@ -515,11 +596,13 @@ export function AuthPage() {
   };
 
   const closeLogin = (nextOpen: boolean) => {
+    loginOpenNonceRef.current += 1;
+    loginOpenRef.current = nextOpen;
     setLoginOpen(nextOpen);
     if (!nextOpen) {
-      verificationGenerationRef.current += 1;
-      pendingVerificationRef.current = null;
       if (!loginController.snapshot || loginController.snapshot.terminal) {
+        verificationGenerationRef.current += 1;
+        pendingVerificationRef.current = null;
         loginController.reset();
         postLoginIntentRef.current = EMPTY_POST_LOGIN_INTENT;
         setVerificationState({ status: "idle" });
@@ -531,6 +614,8 @@ export function AuthPage() {
   };
 
   const finishLogin = () => {
+    loginOpenNonceRef.current += 1;
+    loginOpenRef.current = false;
     setLoginOpen(false);
     verificationGenerationRef.current += 1;
     pendingVerificationRef.current = null;
@@ -836,10 +921,22 @@ export function AuthPage() {
       ) : null}
       {loginController.snapshot && !loginOpen ? (
         <InlineNotice
-          tone={loginController.snapshot.terminal ? "warning" : "info"}
+          tone={
+            loginController.snapshot.terminal &&
+            !(
+              (loginController.snapshot.stage === "completed" ||
+                loginController.snapshot.stage === "partial") &&
+              (verificationState.status === "confirmed" ||
+                verificationState.status === "checking")
+            )
+              ? "warning"
+              : "info"
+          }
         >
           <span className="fy-auth-session-banner">
-            <span>{sessionSummary(loginController.snapshot)}</span>
+            <span>
+              {sessionSummary(loginController.snapshot, verificationState)}
+            </span>
             <Button
               dialogOriginRef={dialogOriginRef}
               onClick={reopenActiveLoginDialog}
@@ -968,9 +1065,25 @@ export function AuthPage() {
             ? errorMessage(overviewQuery.error)
             : null
         }
-        onRetryProviders={async () => {
-          const refreshed = await refetchOverview();
-          return refreshed.data?.providers;
+        onDraftGenerationChange={(generation) => {
+          activeDraftGenerationRef.current = generation;
+        }}
+        onRetryProviders={async (capturedGeneration) => {
+          const capturedOpenNonce = loginOpenNonceRef.current;
+          const nextOverview = await ports.managedAuth.getOverview();
+          if (
+            !mountedRef.current ||
+            !loginOpenRef.current ||
+            capturedOpenNonce !== loginOpenNonceRef.current ||
+            capturedGeneration !== activeDraftGenerationRef.current
+          ) {
+            return undefined;
+          }
+          queryClient.setQueryData(
+            featureKeys.managedAuthOverview,
+            nextOverview,
+          );
+          return nextOverview.providers;
         }}
         connections={overview.connections}
         initialConsumer={loginConsumer}
@@ -987,17 +1100,37 @@ export function AuthPage() {
         }}
         onWillStartLogin={({
           provider,
+          purpose,
           consumer,
+          expectedAccountId,
           confirmConnectionOnComplete,
         }) => {
           postLoginIntentRef.current = {
-            confirmConnectionOnComplete,
+            purpose,
             provider,
             consumer,
+            expectedAccountId,
+            confirmConnectionOnComplete,
           };
           setVerificationState({ status: "idle" });
         }}
         onWillRetryLogin={() => {
+          const currentSnapshot = loginController.snapshot;
+          if (currentSnapshot && postLoginIntentRef.current.purpose === null) {
+            postLoginIntentRef.current = {
+              purpose: currentSnapshot.purpose,
+              provider: currentSnapshot.provider,
+              consumer:
+                currentSnapshot.purpose === "connect_consumer"
+                  ? currentSnapshot.consumer
+                  : null,
+              expectedAccountId:
+                currentSnapshot.purpose === "reauthenticate"
+                  ? currentSnapshot.accountId
+                  : null,
+              confirmConnectionOnComplete: false,
+            };
+          }
           setVerificationState({ status: "idle" });
         }}
         onOpenChange={closeLogin}

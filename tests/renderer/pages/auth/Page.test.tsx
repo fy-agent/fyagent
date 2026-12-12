@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -1865,5 +1865,341 @@ describe("AuthPage", () => {
     expect(
       within(grokDialog).getByRole("button", { name: "取消" }),
     ).toBeVisible();
+  });
+
+  it("Review-1: collapsed banner does not claim 账号已保存 when background completed login fails overview readback", async () => {
+    const user = userEvent.setup();
+    const overviewWithoutAccount = managedAuthOverviewFixture();
+    overviewWithoutAccount.accounts = [];
+    overviewWithoutAccount.connections = overviewWithoutAccount.connections.map(
+      (item) => ({
+        ...item,
+        accountId: null,
+        authStatus: "disconnected",
+        requestMode: "none",
+        requestProviderLabel: null,
+      }),
+    );
+    const awaiting = deviceLoginSessionFixture({ stage: "awaiting_user" });
+    const completed = deviceLoginSessionFixture({
+      stage: "completed",
+      terminal: true,
+      canCancel: false,
+      canRetry: false,
+      canSwitchToDeviceCode: false,
+      accountId: OPENAI_ACCOUNT_ID,
+    });
+    let pollStep = 0;
+    const getLoginSession = vi.fn(async () => {
+      pollStep += 1;
+      return pollStep >= 1 ? completed : awaiting;
+    });
+    renderPage(
+      managedPorts({
+        getOverview: vi.fn(async () =>
+          parseManagedAuthOverview(overviewWithoutAccount),
+        ),
+        startLogin: vi.fn(async () => awaiting),
+        getLoginSession,
+      }),
+      "/auth?view=connections&consumer=codex",
+    );
+
+    await user.click(await screen.findByRole("button", { name: "添加账号" }));
+    const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    await user.click(within(dialog).getByRole("radio", { name: "设备码登录" }));
+    await user.click(within(dialog).getByRole("button", { name: "下一步" }));
+    await user.click(within(dialog).getByRole("button", { name: "继续" }));
+    expect(await within(dialog).findByText("ABCD-EFGH")).toBeVisible();
+
+    // Collapse dialog while session completes in background
+    await user.click(within(dialog).getByRole("button", { name: "后台继续" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    // Wait for background poll to finish and overview readback (which omits accountId) to settle
+    expect(
+      await screen.findByText("账号状态待核验", {}, { timeout: 3_000 }),
+    ).toBeVisible();
+    expect(screen.queryByText("账号已保存")).not.toBeInTheDocument();
+  });
+
+  it("Review-3: does not let cached overview activeSessions regress a live session after stage advance or method switch", async () => {
+    const user = userEvent.setup();
+    const cachedBrowserSession = deviceLoginSessionFixture({
+      method: "browser_loopback",
+      stage: "awaiting_user",
+      canSwitchToDeviceCode: true,
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+    });
+    const switchedDeviceSession = deviceLoginSessionFixture({
+      method: "device_code",
+      stage: "awaiting_user",
+      canSwitchToDeviceCode: false,
+    });
+    const exchangingSession = deviceLoginSessionFixture({
+      method: "device_code",
+      stage: "exchanging_code",
+      canSwitchToDeviceCode: false,
+    });
+    const overview = managedAuthOverviewFixture();
+    overview.activeSessions = [cachedBrowserSession];
+
+    let pollCount = 0;
+    const getLoginSession = vi.fn(async () => {
+      pollCount += 1;
+      if (pollCount === 1) return cachedBrowserSession;
+      return exchangingSession;
+    });
+    const switchLoginMethod = vi.fn(async () => switchedDeviceSession);
+    renderPage(
+      managedPorts({
+        getOverview: vi.fn(async () => parseManagedAuthOverview(overview)),
+        getLoginSession,
+        switchLoginMethod,
+      }),
+    );
+
+    await user.click(await screen.findByRole("button", { name: "继续登录" }));
+    const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    await user.click(
+      await within(dialog).findByRole("button", { name: "改用设备码" }),
+    );
+    expect(await within(dialog).findByText("ABCD-EFGH")).toBeVisible();
+
+    // Next poll advances to exchanging_code; cached overview (awaiting_user/browser_loopback) must NOT overwrite it.
+    expect(
+      await within(dialog).findByRole(
+        "heading",
+        { name: "正在确认官方登录" },
+        { timeout: 3_000 },
+      ),
+    ).toBeVisible();
+    expect(
+      within(dialog).queryByRole("button", { name: "改用设备码" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("Review-6a: deferred getOverview from a superseded draft retry cannot overwrite a new draft's xAI selection via React Query", async () => {
+    const user = userEvent.setup();
+    const initialUnavailable = managedAuthOverviewFixture();
+    initialUnavailable.providers = initialUnavailable.providers.map((item) =>
+      item.provider === "openai"
+        ? { ...item, available: false, loginMethods: [] }
+        : item,
+    );
+    const staleOpenAiOnly = managedAuthOverviewFixture();
+    staleOpenAiOnly.providers = staleOpenAiOnly.providers.map((item) =>
+      item.provider === "openai"
+        ? item
+        : { ...item, available: false, loginMethods: [] },
+    );
+
+    let resolveDeferredOverview!: (
+      value: ReturnType<typeof managedAuthOverviewFixture>,
+    ) => void;
+    const getOverview = vi
+      .fn()
+      .mockResolvedValueOnce(parseManagedAuthOverview(initialUnavailable))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDeferredOverview = resolve;
+          }),
+      );
+    renderPage(
+      managedPorts({ getOverview }),
+      `/auth?view=accounts&account=${OPENAI_ACCOUNT_ID}`,
+    );
+
+    // 1. Open reauth for OpenAI (unavailable) -> click 刷新状态 (fires deferred getOverview #2 in g1)
+    const detail = await screen.findByRole("region", {
+      name: "person@example.com 账号详情",
+    });
+    await user.click(within(detail).getByRole("button", { name: "重新登录" }));
+    const reauthDialog = screen.getByRole("dialog", {
+      name: "重新登录 person@example.com",
+    });
+    await user.click(
+      within(reauthDialog).getByRole("button", { name: "刷新状态" }),
+    );
+    expect(getOverview).toHaveBeenCalledTimes(2);
+
+    // 2. Cancel reauth, open fresh Add Account draft (g2), select xAI
+    await user.click(
+      within(reauthDialog).getByRole("button", { name: "取消" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    await user.click(screen.getByRole("button", { name: "添加账号" }));
+    const addDialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    await user.click(within(addDialog).getByRole("button", { name: /xAI/ }));
+    expect(
+      within(addDialog).getByRole("button", { name: /xAI/ }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    // 3. Stale deferred getOverview #2 from g1 finally resolves with OpenAI-only (xAI unavailable)
+    await act(async () => {
+      resolveDeferredOverview(parseManagedAuthOverview(staleOpenAiOnly));
+      await Promise.resolve();
+    });
+
+    // xAI selection in g2 MUST remain intact!
+    await user.click(within(addDialog).getByRole("button", { name: "下一步" }));
+    expect(addDialog).toHaveTextContent("xAI 设备码账号");
+  });
+
+  it("Review-6b: reopening an active login sends only one getLoginSession call and never discards it with a duplicate call", async () => {
+    const user = userEvent.setup();
+    const activeSession = deviceLoginSessionFixture();
+    const updatedSession = deviceLoginSessionFixture({
+      stage: "exchanging_code",
+    });
+    const getLoginSession = vi
+      .fn()
+      .mockResolvedValueOnce(updatedSession)
+      .mockRejectedValueOnce({
+        contractVersion: 1,
+        reasonCode: "observer_unavailable",
+      });
+    renderPage(
+      managedPorts({
+        startLogin: vi.fn(async () => activeSession),
+        getLoginSession,
+      }),
+      "/auth?view=connections&consumer=codex",
+    );
+
+    await user.click(await screen.findByRole("button", { name: "添加账号" }));
+    const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    await user.click(within(dialog).getByRole("radio", { name: "设备码登录" }));
+    await user.click(within(dialog).getByRole("button", { name: "下一步" }));
+    await user.click(within(dialog).getByRole("button", { name: "继续" }));
+    expect(await within(dialog).findByText("ABCD-EFGH")).toBeVisible();
+
+    await user.click(within(dialog).getByRole("button", { name: "后台继续" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByRole("button", { name: "继续登录" }));
+    const reopened = screen.getByRole("dialog", { name: "添加官方账号" });
+    expect(
+      await within(reopened).findByRole("heading", {
+        name: "正在确认官方登录",
+      }),
+    ).toBeVisible();
+    expect(getLoginSession).toHaveBeenCalledTimes(1);
+    expect(reopened).not.toHaveTextContent("暂时无法读取最新状态");
+  });
+
+  it("Review-7: rejects identity mismatch on reauth and refuses confirmation handoff when target account is unhealthy so Account B is never silently preselected", async () => {
+    const user = userEvent.setup();
+    const otherOpenAiId = `ma1:${"e".repeat(32)}`;
+    const twoOpenAiOverview = managedAuthOverviewFixture();
+    twoOpenAiOverview.accounts.push({
+      ...twoOpenAiOverview.accounts[0],
+      accountId: otherOpenAiId,
+      revision: `mr1:${"9".repeat(64)}`,
+      login: "other-openai@example.com",
+      isDefault: false,
+      connectedConsumerCount: 0,
+      health: "ready",
+    });
+
+    // Part A: Reauthenticating Account A (OPENAI_ACCOUNT_ID) but backend returns Account B (otherOpenAiId)
+    const mismatchedReauth = deviceLoginSessionFixture({
+      purpose: "reauthenticate",
+      consumer: null,
+      stage: "completed",
+      terminal: true,
+      canCancel: false,
+      canRetry: false,
+      canSwitchToDeviceCode: false,
+      accountId: otherOpenAiId,
+    });
+    const partA = renderPage(
+      managedPorts({
+        getOverview: vi.fn(async () =>
+          parseManagedAuthOverview(twoOpenAiOverview),
+        ),
+        startLogin: vi.fn(async () => mismatchedReauth),
+      }),
+      `/auth?view=accounts&account=${OPENAI_ACCOUNT_ID}`,
+    );
+    const detail = await screen.findByRole("region", {
+      name: "person@example.com 账号详情",
+    });
+    await user.click(within(detail).getByRole("button", { name: "重新登录" }));
+    const reauthDialog = screen.getByRole("dialog", {
+      name: "重新登录 person@example.com",
+    });
+    await user.click(
+      within(reauthDialog).getByRole("button", { name: "下一步" }),
+    );
+    await user.click(
+      within(reauthDialog).getByRole("button", { name: "继续" }),
+    );
+    expect(
+      await within(reauthDialog).findByRole("heading", {
+        name: "账号状态待核验",
+      }),
+    ).toBeVisible();
+    expect(reauthDialog).toHaveTextContent("原账号不一致");
+    expect(reauthDialog).not.toHaveTextContent("账号已保存");
+    partA.unmount();
+
+    // Part B: connect_consumer completes with Account A, but overview shows Account A still requires_reauth while Account B is ready.
+    // Must NOT hand off to ConnectionActionDialog (which would silently preselect Account B).
+    const unhealthyAOverview = structuredClone(twoOpenAiOverview);
+    unhealthyAOverview.accounts[0].health = "requires_reauth";
+    unhealthyAOverview.accounts[0].connectedConsumerCount = 1;
+    unhealthyAOverview.connections[0] = {
+      ...unhealthyAOverview.connections[0],
+      accountId: null,
+      authStatus: "disconnected",
+      allowedActions: ["connect_account", "refresh"],
+    };
+    const completedUnhealthyA = deviceLoginSessionFixture({
+      stage: "completed",
+      terminal: true,
+      canCancel: false,
+      canRetry: false,
+      canSwitchToDeviceCode: false,
+      accountId: OPENAI_ACCOUNT_ID,
+      connectionId: unhealthyAOverview.connections[0].connectionId,
+    });
+    const applyConnectionAction = vi.fn();
+    renderPage(
+      managedPorts({
+        getOverview: vi.fn(async () =>
+          parseManagedAuthOverview(unhealthyAOverview),
+        ),
+        startLogin: vi.fn(async () => completedUnhealthyA),
+        applyConnectionAction,
+      }),
+      "/auth?view=connections&consumer=codex",
+    );
+    await user.click(await screen.findByRole("button", { name: "添加账号" }));
+    const addDialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    await user.click(
+      within(addDialog).getByRole("checkbox", {
+        name: "授权完成后打开连接确认",
+      }),
+    );
+    await user.click(within(addDialog).getByRole("button", { name: "下一步" }));
+    await user.click(within(addDialog).getByRole("button", { name: "继续" }));
+
+    expect(
+      await within(addDialog).findByRole("heading", { name: "账号状态待核验" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("dialog", { name: "连接 Codex 账号" }),
+    ).not.toBeInTheDocument();
+    expect(applyConnectionAction).not.toHaveBeenCalled();
   });
 });

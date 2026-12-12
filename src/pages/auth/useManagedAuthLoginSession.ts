@@ -14,6 +14,37 @@ export interface StartLoginOptions {
   draftGeneration?: number;
 }
 
+function requestFromSnapshot(
+  snapshot: ManagedAuthLoginSessionSnapshot,
+): StartManagedAuthLoginRequest {
+  return {
+    provider: snapshot.provider,
+    purpose: snapshot.purpose,
+    consumer:
+      snapshot.purpose === "connect_consumer" ? snapshot.consumer : null,
+    method: snapshot.method,
+    accountId:
+      snapshot.purpose === "reauthenticate" ? snapshot.accountId : null,
+  };
+}
+
+function sameSessionSnapshot(
+  left: ManagedAuthLoginSessionSnapshot | null,
+  right: ManagedAuthLoginSessionSnapshot,
+): boolean {
+  return (
+    left !== null &&
+    left.sessionId === right.sessionId &&
+    left.stage === right.stage &&
+    left.method === right.method &&
+    left.userCode === right.userCode &&
+    left.verificationUri === right.verificationUri &&
+    left.terminal === right.terminal &&
+    left.reasonCode === right.reasonCode &&
+    left.accountId === right.accountId
+  );
+}
+
 export function useManagedAuthLoginSession({
   port,
   active,
@@ -27,17 +58,28 @@ export function useManagedAuthLoginSession({
     useState<ManagedAuthLoginSessionSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [pollGeneration, setPollGeneration] = useState(0);
   const snapshotRef = useRef<ManagedAuthLoginSessionSnapshot | null>(null);
   const terminalHandled = useRef<string | null>(null);
   const terminalSessionIds = useRef<Set<string>>(new Set());
   const lastRequest = useRef<StartManagedAuthLoginRequest | null>(null);
   const operationSeqRef = useRef(0);
   const readSeqRef = useRef(0);
+  const inFlightReadRef = useRef<{
+    sessionId: string;
+    opSeq: number;
+    readSeq: number;
+    promise: Promise<ManagedAuthLoginSessionSnapshot | null>;
+  } | null>(null);
   const pendingOpsRef = useRef(0);
   const draftGenerationRef = useRef(0);
 
   const acceptSnapshot = useCallback(
-    (next: ManagedAuthLoginSessionSnapshot, opSeq?: number) => {
+    (
+      next: ManagedAuthLoginSessionSnapshot,
+      opSeq?: number,
+      options?: { preserveError?: boolean },
+    ) => {
       if (!next.terminal && terminalSessionIds.current.has(next.sessionId)) {
         return false;
       }
@@ -55,12 +97,16 @@ export function useManagedAuthLoginSession({
       ) {
         return false;
       }
+      const changed = !sameSessionSnapshot(snapshotRef.current, next);
       if (next.terminal) {
         terminalSessionIds.current.add(next.sessionId);
       }
       snapshotRef.current = next;
+      lastRequest.current = requestFromSnapshot(next);
       setSnapshot(next);
-      setError(null);
+      if (!options?.preserveError || changed || next.terminal) {
+        setError(null);
+      }
       if (!next.terminal) return true;
       const key = `${next.sessionId}:${next.stage}`;
       if (terminalHandled.current === key) return true;
@@ -71,57 +117,11 @@ export function useManagedAuthLoginSession({
     [onTerminal],
   );
 
-  useEffect(() => {
-    if (!active || snapshot === null || snapshot.terminal) return;
-    let disposed = false;
-    let timer: number | null = null;
-    const polledSessionId = snapshot.sessionId;
-    const pollSeq = operationSeqRef.current;
-
-    const poll = async () => {
-      const readSeq = ++readSeqRef.current;
-      try {
-        const next = await port.getLoginSession(polledSessionId);
-        if (
-          !disposed &&
-          pollSeq === operationSeqRef.current &&
-          readSeq === readSeqRef.current &&
-          !terminalSessionIds.current.has(polledSessionId)
-        ) {
-          acceptSnapshot(next, pollSeq);
-        }
-      } catch (cause) {
-        if (
-          !disposed &&
-          pollSeq === operationSeqRef.current &&
-          readSeq === readSeqRef.current
-        ) {
-          setError(managedAuthCommandErrorCopy(cause));
-        }
-      } finally {
-        if (
-          !disposed &&
-          pollSeq === operationSeqRef.current &&
-          !terminalSessionIds.current.has(polledSessionId)
-        ) {
-          timer = window.setTimeout(poll, POLL_INTERVAL_MS);
-        }
-      }
-    };
-
-    timer = window.setTimeout(poll, POLL_INTERVAL_MS);
-    return () => {
-      disposed = true;
-      if (timer !== null) window.clearTimeout(timer);
-    };
-  }, [acceptSnapshot, active, port, snapshot]);
-
-  const refreshSession = useCallback(
+  const fetchSessionOnce = useCallback(
     async (
-      sessionId?: string,
+      targetId: string,
+      options?: { preserveError?: boolean; suppressError?: boolean },
     ): Promise<ManagedAuthLoginSessionSnapshot | null> => {
-      const targetId = sessionId ?? snapshotRef.current?.sessionId ?? null;
-      if (!targetId) return null;
       if (
         terminalSessionIds.current.has(targetId) ||
         (snapshotRef.current?.sessionId === targetId &&
@@ -130,28 +130,90 @@ export function useManagedAuthLoginSession({
         return snapshotRef.current;
       }
       const opSeq = operationSeqRef.current;
-      const readSeq = ++readSeqRef.current;
-      try {
-        const next = await port.getLoginSession(targetId);
-        if (
-          opSeq !== operationSeqRef.current ||
-          readSeq !== readSeqRef.current
-        ) {
-          return snapshotRef.current;
-        }
-        acceptSnapshot(next, opSeq);
-        return next;
-      } catch (cause) {
-        if (
-          opSeq === operationSeqRef.current &&
-          readSeq === readSeqRef.current
-        ) {
-          setError(managedAuthCommandErrorCopy(cause));
-        }
-        return null;
+      const existingRead = inFlightReadRef.current;
+      if (
+        existingRead &&
+        existingRead.sessionId === targetId &&
+        existingRead.opSeq === opSeq
+      ) {
+        return existingRead.promise;
       }
+      const readSeq = ++readSeqRef.current;
+      const promise = (async () => {
+        try {
+          const next = await port.getLoginSession(targetId);
+          if (
+            opSeq !== operationSeqRef.current ||
+            readSeq !== readSeqRef.current
+          ) {
+            return snapshotRef.current;
+          }
+          acceptSnapshot(next, opSeq, {
+            preserveError: options?.preserveError,
+          });
+          return next;
+        } catch (cause) {
+          if (
+            !options?.suppressError &&
+            opSeq === operationSeqRef.current &&
+            readSeq === readSeqRef.current
+          ) {
+            setError(managedAuthCommandErrorCopy(cause));
+          }
+          return null;
+        } finally {
+          if (inFlightReadRef.current?.readSeq === readSeq) {
+            inFlightReadRef.current = null;
+          }
+        }
+      })();
+      inFlightReadRef.current = {
+        sessionId: targetId,
+        opSeq,
+        readSeq,
+        promise,
+      };
+      return promise;
     },
     [acceptSnapshot, port],
+  );
+
+  useEffect(() => {
+    if (!active || snapshot === null || snapshot.terminal) return;
+    let disposed = false;
+    let timer: number | null = null;
+    const polledSessionId = snapshot.sessionId;
+    const pollSeq = operationSeqRef.current;
+
+    const poll = async () => {
+      await fetchSessionOnce(polledSessionId);
+      if (
+        !disposed &&
+        pollSeq === operationSeqRef.current &&
+        !terminalSessionIds.current.has(polledSessionId) &&
+        snapshotRef.current?.sessionId === polledSessionId &&
+        !snapshotRef.current.terminal
+      ) {
+        timer = window.setTimeout(poll, POLL_INTERVAL_MS);
+      }
+    };
+
+    timer = window.setTimeout(poll, POLL_INTERVAL_MS);
+    return () => {
+      disposed = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [active, fetchSessionOnce, pollGeneration, snapshot]);
+
+  const refreshSession = useCallback(
+    async (
+      sessionId?: string,
+    ): Promise<ManagedAuthLoginSessionSnapshot | null> => {
+      const targetId = sessionId ?? snapshotRef.current?.sessionId ?? null;
+      if (!targetId) return null;
+      return fetchSessionOnce(targetId);
+    },
+    [fetchSessionOnce],
   );
 
   const start = useCallback(
@@ -216,12 +278,16 @@ export function useManagedAuthLoginSession({
         return;
       }
       const current = snapshotRef.current;
+      // Never let a stale cached overview snapshot overwrite an already-tracked
+      // live session; active sessions advance via polling or targeted refreshSession.
       if (
-        current?.sessionId === next.sessionId &&
-        current.stage === next.stage &&
-        current.method === next.method &&
-        current.userCode === next.userCode
+        current !== null &&
+        !current.terminal &&
+        current.sessionId === next.sessionId
       ) {
+        return;
+      }
+      if (sameSessionSnapshot(current, next)) {
         return;
       }
       const opSeq = ++operationSeqRef.current;
@@ -232,6 +298,7 @@ export function useManagedAuthLoginSession({
 
   const invokeSessionAction = useCallback(
     async (
+      sessionId: string,
       action: () => Promise<ManagedAuthLoginSessionSnapshot>,
     ): Promise<ManagedAuthLoginSessionSnapshot | null> => {
       const opSeq = ++operationSeqRef.current;
@@ -248,6 +315,19 @@ export function useManagedAuthLoginSession({
       } catch (cause) {
         if (opSeq === operationSeqRef.current) {
           setError(managedAuthCommandErrorCopy(cause));
+          // Targeted reread + poll restart so a rejected action IPC never
+          // strands background polling on an outdated stage.
+          const reread = await fetchSessionOnce(sessionId, {
+            preserveError: true,
+            suppressError: true,
+          });
+          if (
+            opSeq === operationSeqRef.current &&
+            !terminalSessionIds.current.has(sessionId) &&
+            (!reread || !reread.terminal)
+          ) {
+            setPollGeneration((current) => current + 1);
+          }
         }
         return null;
       } finally {
@@ -257,26 +337,30 @@ export function useManagedAuthLoginSession({
         }
       }
     },
-    [acceptSnapshot],
+    [acceptSnapshot, fetchSessionOnce],
   );
 
   const cancel = useCallback(async () => {
     const current = snapshotRef.current;
     if (!current?.canCancel || current.terminal) return null;
-    return invokeSessionAction(() => port.cancelLogin(current.sessionId));
+    return invokeSessionAction(current.sessionId, () =>
+      port.cancelLogin(current.sessionId),
+    );
   }, [invokeSessionAction, port]);
 
   const reopen = useCallback(async () => {
     const current = snapshotRef.current;
     if (!current || current.terminal) return null;
-    return invokeSessionAction(() => port.reopenLogin(current.sessionId));
+    return invokeSessionAction(current.sessionId, () =>
+      port.reopenLogin(current.sessionId),
+    );
   }, [invokeSessionAction, port]);
 
   const switchMethod = useCallback(
     async (method: ManagedAuthLoginMethod) => {
       const current = snapshotRef.current;
       if (!current || current.terminal) return null;
-      return invokeSessionAction(() =>
+      return invokeSessionAction(current.sessionId, () =>
         port.switchLoginMethod(current.sessionId, method),
       );
     },
@@ -285,17 +369,9 @@ export function useManagedAuthLoginSession({
 
   const retry = useCallback(async () => {
     const current = snapshotRef.current;
-    const request =
-      lastRequest.current ??
-      (current
-        ? {
-            provider: current.provider,
-            purpose: current.purpose,
-            consumer: current.consumer,
-            method: current.method,
-            accountId: current.accountId,
-          }
-        : null);
+    const request = current
+      ? requestFromSnapshot(current)
+      : lastRequest.current;
     if (!request) return null;
     return start(request);
   }, [start]);
@@ -311,6 +387,7 @@ export function useManagedAuthLoginSession({
     }
     if (!snapshotRef.current) {
       operationSeqRef.current += 1;
+      lastRequest.current = null;
       setError(null);
     }
   }, []);
@@ -319,6 +396,7 @@ export function useManagedAuthLoginSession({
     const current = snapshotRef.current;
     if (current && !current.terminal) return;
     operationSeqRef.current += 1;
+    inFlightReadRef.current = null;
     if (nextGeneration !== undefined) {
       draftGenerationRef.current = Math.max(
         draftGenerationRef.current,
@@ -328,6 +406,7 @@ export function useManagedAuthLoginSession({
       draftGenerationRef.current += 1;
     }
     snapshotRef.current = null;
+    lastRequest.current = null;
     setSnapshot(null);
     setError(null);
     terminalHandled.current = null;

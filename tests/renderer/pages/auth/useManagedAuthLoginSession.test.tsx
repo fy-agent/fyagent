@@ -412,4 +412,171 @@ describe("useManagedAuthLoginSession", () => {
     expect(result.current.error).toBeNull();
     expect(result.current.snapshot).toBeNull();
   });
+
+  it("Review-4: rereads session and resumes polling after a cancel/switchMethod/reopen IPC rejection", async () => {
+    vi.useFakeTimers();
+    const awaiting = deviceLoginSessionFixture({ stage: "awaiting_user" });
+    const completed = deviceLoginSessionFixture({
+      stage: "completed",
+      terminal: true,
+      canCancel: false,
+      canRetry: false,
+      canSwitchToDeviceCode: false,
+      accountId: `ma1:${"1".repeat(32)}`,
+    });
+    const getLoginSession = vi
+      .fn<ManagedAuthPort["getLoginSession"]>()
+      .mockResolvedValueOnce(awaiting)
+      .mockResolvedValueOnce(completed);
+    const cancelLogin = vi
+      .fn<ManagedAuthPort["cancelLogin"]>()
+      .mockRejectedValueOnce({
+        contractVersion: 1,
+        reasonCode: "observer_unavailable",
+      });
+    const onTerminal = vi.fn();
+    const port = loginPort({
+      startLogin: vi.fn(async () => awaiting),
+      getLoginSession,
+      cancelLogin,
+    });
+    const { result } = renderHook(() =>
+      useManagedAuthLoginSession({ port, active: true, onTerminal }),
+    );
+
+    await act(async () => {
+      await result.current.start(deviceLoginRequest);
+    });
+
+    await act(async () => {
+      await result.current.cancel();
+    });
+    expect(result.current.error).toBe("暂时无法读取最新状态，请稍后重试。");
+    // Immediate targeted reread ran on action failure.
+    expect(getLoginSession).toHaveBeenCalledTimes(1);
+    expect(getLoginSession).toHaveBeenCalledWith(awaiting.sessionId);
+
+    // Polling MUST remain alive and pick up the next backend stage transition.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(getLoginSession).toHaveBeenCalledTimes(2);
+    expect(result.current.snapshot?.stage).toBe("completed");
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("Review-5: constructs retry request from current session after switchMethod and clears stale lastRequest across reset/resume", async () => {
+    const browserSession = deviceLoginSessionFixture({
+      method: "browser_loopback",
+      canSwitchToDeviceCode: true,
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+    });
+    const deviceSession = deviceLoginSessionFixture({
+      method: "device_code",
+      canSwitchToDeviceCode: false,
+    });
+    const expiredDeviceSession = deviceLoginSessionFixture({
+      method: "device_code",
+      stage: "expired",
+      terminal: true,
+      canCancel: false,
+      canRetry: true,
+      canSwitchToDeviceCode: false,
+      reasonCode: "device_code_expired",
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+    });
+    const startLogin = vi
+      .fn<ManagedAuthPort["startLogin"]>()
+      .mockResolvedValueOnce(browserSession)
+      .mockResolvedValueOnce(deviceSession)
+      .mockResolvedValueOnce(
+        deviceLoginSessionFixture({
+          provider: "xai",
+          purpose: "save_only",
+          consumer: null,
+          method: "device_code",
+          officialHost: "auth.x.ai",
+          verificationUri: "https://auth.x.ai/device",
+        }),
+      );
+    const port = loginPort({
+      startLogin,
+      switchLoginMethod: vi.fn(async () => deviceSession),
+      getLoginSession: vi.fn(async () => expiredDeviceSession),
+    });
+    const { result } = renderHook(() =>
+      useManagedAuthLoginSession({ port, active: true }),
+    );
+
+    // 1. Browser login -> switch to device_code -> expire -> retry must request device_code with accountId=null.
+    await act(async () => {
+      await result.current.start({
+        provider: "openai",
+        purpose: "connect_consumer",
+        consumer: "codex",
+        method: "browser_loopback",
+        accountId: null,
+      });
+    });
+    await act(async () => {
+      await result.current.switchMethod("device_code");
+    });
+    await act(async () => {
+      await result.current.refreshSession();
+    });
+    expect(result.current.snapshot?.stage).toBe("expired");
+    await act(async () => {
+      await result.current.retry();
+    });
+    expect(startLogin).toHaveBeenNthCalledWith(2, {
+      provider: "openai",
+      purpose: "connect_consumer",
+      consumer: "codex",
+      method: "device_code",
+      accountId: null,
+    });
+
+    // 2. Finish & reset, then resume a different xAI save_only expired session -> retry must NOT reuse prior OpenAI/Codex request.
+    await act(async () => {
+      await result.current.refreshSession();
+    });
+    act(() => {
+      result.current.reset();
+    });
+    const otherExpired = deviceLoginSessionFixture({
+      sessionId: "999e4567-e89b-42d3-a456-426614174000",
+      provider: "xai",
+      purpose: "save_only",
+      consumer: null,
+      method: "device_code",
+      stage: "expired",
+      terminal: true,
+      canCancel: false,
+      canRetry: true,
+      canSwitchToDeviceCode: false,
+      officialHost: "auth.x.ai",
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+      accountId: null,
+      reasonCode: "device_code_expired",
+    });
+    act(() => {
+      result.current.resume(otherExpired);
+    });
+    await act(async () => {
+      await result.current.retry();
+    });
+    expect(startLogin).toHaveBeenNthCalledWith(3, {
+      provider: "xai",
+      purpose: "save_only",
+      consumer: null,
+      method: "device_code",
+      accountId: null,
+    });
+  });
 });

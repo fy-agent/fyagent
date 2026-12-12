@@ -495,4 +495,250 @@ describe("LoginDialog (#497 regressions)", () => {
     await user.click(within(dialog).getByRole("button", { name: "重新核验" }));
     expect(onRetryVerification).toHaveBeenCalledTimes(1);
   });
+
+  it("Review-1: does not claim account saved for cancelled, failed, expired, or still-checking sessions", () => {
+    const ports = createBrowserFeaturePorts();
+    const overview = managedAuthOverviewFixture();
+
+    for (const stage of ["cancelled", "failed", "expired"] as const) {
+      const terminalSession = deviceLoginSessionFixture({
+        stage,
+        terminal: true,
+        canCancel: false,
+        canRetry: stage !== "cancelled",
+        canSwitchToDeviceCode: false,
+        reasonCode:
+          stage === "cancelled"
+            ? "cancelled"
+            : stage === "expired"
+              ? "device_code_expired"
+              : "login_failed",
+        userCode: null,
+        verificationUri: null,
+        expiresAt: null,
+      });
+      const { unmount } = render(
+        <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+          <FeatureProvider ports={ports}>
+            <LoginDialog
+              open
+              providers={overview.providers}
+              connections={overview.connections}
+              initialConsumer="codex"
+              reauthenticateAccount={null}
+              controller={mockController({ snapshot: terminalSession })}
+              verificationState={{ status: "idle" }}
+              onOpenChange={vi.fn()}
+              onFinished={vi.fn()}
+            />
+          </FeatureProvider>
+        </TooltipProvider>,
+      );
+      const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+      expect(dialog).not.toHaveTextContent("已保存用于");
+      expect(dialog).not.toHaveTextContent("账号已保存");
+      unmount();
+    }
+
+    const completedChecking = deviceLoginSessionFixture({
+      stage: "completed",
+      terminal: true,
+      canCancel: false,
+      canRetry: false,
+      canSwitchToDeviceCode: false,
+      accountId: `ma1:${"1".repeat(32)}`,
+    });
+    render(
+      <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+        <FeatureProvider ports={ports}>
+          <LoginDialog
+            open
+            providers={overview.providers}
+            connections={overview.connections}
+            initialConsumer="codex"
+            reauthenticateAccount={null}
+            controller={mockController({ snapshot: completedChecking })}
+            verificationState={{ status: "checking" }}
+            onOpenChange={vi.fn()}
+            onFinished={vi.fn()}
+          />
+        </FeatureProvider>
+      </TooltipProvider>,
+    );
+    const checkingDialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    expect(checkingDialog).not.toHaveTextContent("账号已保存");
+    expect(checkingDialog).not.toHaveTextContent("已保存用于");
+    expect(
+      within(checkingDialog).getByRole("heading", { name: "正在核验账号状态" }),
+    ).toBeVisible();
+  });
+
+  it("Review-2: re-enables provider retry after cancelling and reopening while a previous retry is still pending", async () => {
+    const user = userEvent.setup();
+    const overview = managedAuthOverviewFixture();
+    const ports = createBrowserFeaturePorts();
+    let resolveFirstRetry!: (value: ManagedAuthProviderSummary[]) => void;
+    const onRetryProviders = vi
+      .fn<() => Promise<ManagedAuthProviderSummary[]>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstRetry = resolve;
+          }),
+      )
+      .mockImplementationOnce(async () => overview.providers);
+
+    function ControlledRetryDialog() {
+      const [open, setOpen] = useState(true);
+      return (
+        <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+          <FeatureProvider ports={ports}>
+            <button type="button" onClick={() => setOpen(true)}>
+              再次打开
+            </button>
+            <LoginDialog
+              open={open}
+              providers={[]}
+              providersError="服务商暂时不可用"
+              onRetryProviders={onRetryProviders}
+              connections={overview.connections}
+              initialConsumer="codex"
+              reauthenticateAccount={null}
+              controller={mockController()}
+              onOpenChange={setOpen}
+              onFinished={vi.fn()}
+            />
+          </FeatureProvider>
+        </TooltipProvider>
+      );
+    }
+
+    render(<ControlledRetryDialog />);
+    let dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    await user.click(within(dialog).getByRole("button", { name: "重试" }));
+    expect(
+      within(dialog).getByRole("button", { name: "正在重试…" }),
+    ).toBeDisabled();
+
+    await user.click(within(dialog).getByRole("button", { name: "取消" }));
+    await user.click(screen.getByRole("button", { name: "再次打开" }));
+
+    dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    const retryBtn = within(dialog).getByRole("button", { name: "重试" });
+    expect(retryBtn).toBeEnabled();
+
+    // Settling the superseded first retry must not disable or alter the reopened dialog.
+    resolveFirstRetry([]);
+    await user.click(retryBtn);
+    expect(onRetryProviders).toHaveBeenCalledTimes(2);
+  });
+
+  it("Review-8: restores focus to Finish or Retry Verification after checking completes", async () => {
+    const ports = createBrowserFeaturePorts();
+    const overview = managedAuthOverviewFixture();
+    const completed = deviceLoginSessionFixture({
+      stage: "completed",
+      terminal: true,
+      canCancel: false,
+      canRetry: false,
+      canSwitchToDeviceCode: false,
+      accountId: `ma1:${"1".repeat(32)}`,
+    });
+    const controller = mockController({ snapshot: completed });
+
+    const { rerender } = render(
+      <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+        <FeatureProvider ports={ports}>
+          <LoginDialog
+            open
+            providers={overview.providers}
+            connections={overview.connections}
+            initialConsumer="codex"
+            reauthenticateAccount={null}
+            controller={controller}
+            verificationState={{ status: "checking" }}
+            onRetryVerification={vi.fn()}
+            onOpenChange={vi.fn()}
+            onFinished={vi.fn()}
+          />
+        </FeatureProvider>
+      </TooltipProvider>,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    expect(
+      within(dialog).getByRole("button", { name: "正在核验…" }),
+    ).toBeDisabled();
+
+    rerender(
+      <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+        <FeatureProvider ports={ports}>
+          <LoginDialog
+            open
+            providers={overview.providers}
+            connections={overview.connections}
+            initialConsumer="codex"
+            reauthenticateAccount={null}
+            controller={controller}
+            verificationState={{
+              status: "confirmed",
+              accountId: completed.accountId!,
+            }}
+            onRetryVerification={vi.fn()}
+            onOpenChange={vi.fn()}
+            onFinished={vi.fn()}
+          />
+        </FeatureProvider>
+      </TooltipProvider>,
+    );
+
+    const finishButton = within(dialog).getByRole("button", { name: "完成" });
+    await vi.waitFor(() => expect(finishButton).toHaveFocus());
+
+    // Checking -> pending_verification restores focus to the recovery button.
+    rerender(
+      <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+        <FeatureProvider ports={ports}>
+          <LoginDialog
+            open
+            providers={overview.providers}
+            connections={overview.connections}
+            initialConsumer="codex"
+            reauthenticateAccount={null}
+            controller={controller}
+            verificationState={{ status: "checking" }}
+            onRetryVerification={vi.fn()}
+            onOpenChange={vi.fn()}
+            onFinished={vi.fn()}
+          />
+        </FeatureProvider>
+      </TooltipProvider>,
+    );
+    rerender(
+      <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+        <FeatureProvider ports={ports}>
+          <LoginDialog
+            open
+            providers={overview.providers}
+            connections={overview.connections}
+            initialConsumer="codex"
+            reauthenticateAccount={null}
+            controller={controller}
+            verificationState={{
+              status: "pending_verification",
+              accountId: completed.accountId!,
+            }}
+            onRetryVerification={vi.fn()}
+            onOpenChange={vi.fn()}
+            onFinished={vi.fn()}
+          />
+        </FeatureProvider>
+      </TooltipProvider>,
+    );
+
+    const retryVerifyButton = within(dialog).getByRole("button", {
+      name: "重新核验",
+    });
+    await vi.waitFor(() => expect(retryVerifyButton).toHaveFocus());
+  });
 });
