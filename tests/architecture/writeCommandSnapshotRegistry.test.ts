@@ -1157,8 +1157,8 @@ describe("Write command recovery snapshot registry guard (#508 AC-5)", () => {
   it("fails closed when any of the 10 WriteDomains or 5 UndoTiers loses coverage", () => {
     const registrySource = readRepoFile(registryPath);
 
-    const missingPromptsDomain = registrySource.replaceAll(
-      "WriteDomain::Prompts",
+    const missingPromptsDomain = registrySource.replace(
+      /WriteDomain::Prompts/gu,
       "WriteDomain::ProjectAndClientRules",
     );
     expect(missingPromptsDomain).not.toBe(registrySource);
