@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::services::provider::headers::{self, HeaderContext, HeaderDraft, ResolvedHeaders};
 use reqwest::{header, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -115,18 +116,82 @@ pub async fn probe_saved_model(
     state: &AppState,
     request: SavedModelProbeRequest,
 ) -> Result<SavedModelProbeResult, String> {
-    let model_id = request.model_id.trim().to_string();
-    if model_id.is_empty() || model_id.len() > 256 {
-        return Err("无效的模型 ID".to_string());
-    }
+    probe_saved_model_with_headers(state, request, None, None).await
+}
 
+pub(crate) async fn probe_saved_model_with_headers(
+    state: &AppState,
+    request: SavedModelProbeRequest,
+    context: Option<&HeaderContext>,
+    draft: Option<&HeaderDraft>,
+) -> Result<SavedModelProbeResult, String> {
+    let model_id = request.model_id.trim();
+    if model_id.is_empty() || model_id.len() > 256 {
+        return Err("无效的模型 ID".to_owned());
+    }
     let spec = resolve_saved_probe_spec(
         state,
         &request.target,
         request.provider_id.as_deref(),
-        &model_id,
+        model_id,
     )?;
-    execute_lightweight_probe(spec).await
+    let resolved = if matches!(request.target, BatchSetupTargetId::Codex) {
+        let id = match &request.provider_id {
+            Some(id) if !id.trim().is_empty() => id.trim().to_owned(),
+            _ => state
+                .db
+                .get_current_provider("codex")
+                .map_err(|_| "storage")?
+                .ok_or("stale")?,
+        };
+        let stored = state
+            .db
+            .get_provider_by_id(&id, "codex")
+            .map_err(|_| "storage")?
+            .ok_or("stale")?;
+        match (context, draft) {
+            (Some(context), Some(draft)) if draft.provider_id == id => Some(
+                headers::resolve_draft(state, context, draft, &spec.url, spec.api_key.is_some())
+                    .map_err(|e| e.safe_code())?,
+            ),
+            (Some(context), None) => headers::resolve_saved(&state.db, context, &stored, &spec.url)
+                .map_err(|e| e.safe_code())?,
+            (None, None) => {
+                headers::guard_direct(&stored).map_err(|e| e.safe_code())?;
+                None
+            }
+            _ => return Err("invalid_input".into()),
+        }
+    } else if draft.is_some() {
+        return Err("unsupported_client".into());
+    } else {
+        None
+    };
+    execute_lightweight_probe(spec, resolved.as_ref()).await
+}
+
+pub(crate) async fn probe_codex_draft(
+    base_url: &str,
+    api_key: String,
+    model_id: String,
+    protocol: ApiProtocol,
+    resolved: &ResolvedHeaders,
+) -> Result<SavedModelProbeResult, String> {
+    if model_id.trim().is_empty()
+        || model_id.len() > 256
+        || matches!(protocol, ApiProtocol::Anthropic)
+    {
+        return Err("invalid_input".into());
+    }
+    let spec = build_validated_spec(
+        BatchSetupTargetId::Codex,
+        base_url,
+        Some(api_key),
+        protocol,
+        AnthropicAuthMode::ApiKeyHeader,
+        model_id,
+    )?;
+    execute_lightweight_probe(spec, Some(resolved)).await
 }
 
 fn build_validated_spec(
@@ -820,6 +885,7 @@ fn finish_probe(
 
 async fn execute_lightweight_probe(
     spec: ResolvedProbeSpec,
+    resolved: Option<&ResolvedHeaders>,
 ) -> Result<SavedModelProbeResult, String> {
     let mut builder = Client::builder()
         .timeout(QUICK_PROBE_TIMEOUT)
@@ -830,9 +896,16 @@ async fn execute_lightweight_probe(
     let client = builder
         .build()
         .map_err(|_| "无法初始化网络探测客户端".to_string())?;
-    let request = build_probe_request(&client, &spec)?;
+    let mut request = build_probe_request(&client, &spec)?
+        .build()
+        .map_err(|_| "invalid_input")?;
+    if let Some(headers) = resolved {
+        headers
+            .attach(&spec.url, request.headers_mut())
+            .map_err(|e| e.safe_code())?;
+    }
     let start = Instant::now();
-    let (verdict, status) = match request.send().await {
+    let (verdict, status) = match client.execute(request).await {
         Ok(resp) => {
             let status = resp.status().as_u16();
             (classify_response(spec.protocol, resp).await, Some(status))

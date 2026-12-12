@@ -262,6 +262,15 @@ impl ChangeAdapter for CodexProviderUpsertAdapter<'_> {
     }
 
     fn precheck(&self) -> Result<Self::Inspection, ChangePlanErrorCode> {
+        if let Some(plan) = self
+            .provider
+            .meta
+            .as_ref()
+            .and_then(|m| m.native_header_plan.as_ref())
+        {
+            plan.precheck(self.state, &self.provider)
+                .map_err(|_| ChangePlanErrorCode::Stale)?;
+        }
         if self.existing_reserved_row {
             let current = self
                 .state

@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 
 use crate::app_config::AppType;
 use crate::provider::Provider;
+use crate::services::provider::headers::{
+    HeaderApply, HeaderCode, HeaderContext, HeaderDraft, HeaderError, HeaderPlan,
+};
 use crate::services::provider::{
     build_codex_switch_target_live_projection, inspect_codex_switch_environment,
     QUICK_SETUP_CODEX_PROVIDER_ID,
@@ -282,6 +285,7 @@ impl ChangePlanService {
         }
         let plan_fields = adapter.plan(&inspection);
         let public = ChangePlan {
+            request_header_preview: None,
             plan_id: uuid::Uuid::new_v4().to_string(),
             operation: ChangeOperation::CodexProviderSwitch,
             target_provider_id: target_provider_id.to_string(),
@@ -330,6 +334,68 @@ impl ChangePlanService {
         Self::plan_codex_upsert_at(state, provider, chrono::Utc::now().timestamp())
     }
 
+    pub(crate) fn plan_codex_upsert_with_headers(
+        state: &AppState,
+        mut provider: Provider,
+        draft: HeaderDraft,
+        context: HeaderContext,
+    ) -> Result<ChangePlan, HeaderError> {
+        if provider.id != QUICK_SETUP_CODEX_PROVIDER_ID
+            || state
+                .proxy_service
+                .detect_takeover_in_live_config_for_app(&AppType::Codex)
+            || futures::executor::block_on(state.db.get_live_backup("codex"))
+                .map_err(|_| HeaderCode::Storage)?
+                .is_some()
+        {
+            return Err(HeaderCode::UnsupportedClient.into());
+        }
+        let plan = HeaderPlan::preview(state, &provider, draft, context)?;
+        provider
+            .meta
+            .get_or_insert_with(Default::default)
+            .native_header_plan = Some(plan.clone());
+        let mut public = Self::plan_codex_upsert(state, provider).map_err(|code| match code {
+            ChangePlanErrorCode::CredentialReadFailed | ChangePlanErrorCode::MissingApiKey => {
+                HeaderCode::CredentialMissing
+            }
+            ChangePlanErrorCode::Stale => HeaderCode::Stale,
+            _ => HeaderCode::InvalidInput,
+        })?;
+        public.request_header_preview = Some(plan.preview.clone());
+        Ok(public)
+    }
+
+    pub(crate) fn with_header_approval(
+        state: &AppState,
+        plan_id: &str,
+        plan_digest: &str,
+        approval: HeaderApply,
+        context: HeaderContext,
+        run: impl FnOnce() -> Result<ApplyChangePlanOutcome, ChangePlanErrorCode>,
+    ) -> Result<ApplyChangePlanOutcome, HeaderError> {
+        let stored = state
+            .db
+            .get_stored_change_plan(plan_id)
+            .map_err(|_| HeaderCode::Storage)?
+            .ok_or(HeaderCode::PreviewExpired)?;
+        if stored.public.plan_digest != plan_digest
+            || stored.public.operation != ChangeOperation::CodexProviderUpsertAndSwitch
+        {
+            return Err(HeaderCode::Stale.into());
+        }
+        let provider = clone_upsert_draft(plan_id)
+            .map_err(|_| HeaderCode::Storage)?
+            .ok_or(HeaderCode::PreviewExpired)?;
+        let plan = provider
+            .meta
+            .as_ref()
+            .and_then(|m| m.native_header_plan.as_ref())
+            .ok_or(HeaderCode::Stale)?;
+        let _approval = plan.authorize(state, &provider, approval, context)?;
+        run().map_err(|_| HeaderCode::Unknown.into())
+    }
+
     pub(crate) fn plan_codex_upsert_at(
         state: &AppState,
         provider: Provider,
@@ -358,7 +424,12 @@ impl ChangePlanService {
             CodexProviderUpsertAdapter::for_plan(state, provider.clone(), existing_reserved_row);
         let inspection = adapter.inspect()?;
         let secret_capability = inspection.secret_capability;
-        if inspection.is_fully_target() {
+        if inspection.is_fully_target()
+            && !provider
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.native_header_plan.is_some())
+        {
             return Err(ChangePlanErrorCode::TargetAlreadyCurrent);
         }
 
@@ -368,6 +439,7 @@ impl ChangePlanService {
         }
         let plan_fields = adapter.plan(&inspection);
         let public = ChangePlan {
+            request_header_preview: None,
             plan_id: uuid::Uuid::new_v4().to_string(),
             operation: ChangeOperation::CodexProviderUpsertAndSwitch,
             target_provider_id: provider.id.clone(),
@@ -430,6 +502,7 @@ impl ChangePlanService {
         let plan_fields = adapter.plan(&inspection);
         let secret_capability = SecretCapabilityResult::NoNewCredentialMaterial;
         let public = ChangePlan {
+            request_header_preview: None,
             plan_id: uuid::Uuid::new_v4().to_string(),
             operation: ChangeOperation::WorkbuddyModelsSave,
             target_provider_id: WORKBUDDY_MODELS_TARGET_ID.to_string(),
@@ -966,6 +1039,7 @@ impl ChangePlanService {
         let secret_capability = SecretCapabilityResult::NoNewCredentialMaterial;
         let now = chrono::Utc::now().timestamp();
         let public = ChangePlan {
+            request_header_preview: None,
             plan_id: uuid::Uuid::new_v4().to_string(),
             operation,
             target_provider_id: WORKBUDDY_MODELS_TARGET_ID.to_string(),
@@ -4299,6 +4373,111 @@ mod tests {
                 ChangeManualActionCode::ReviewConfiguration,
             ]
         );
+    }
+
+    #[test]
+    #[serial]
+    fn headers_502_change_plan_admits_only_approved_rows_and_rejects_changed_values() {
+        use crate::services::provider::headers;
+        let (home, _guard, db, state, _current, _target) = setup_switch_state();
+        std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+        let mut intended = provider(QUICK_SETUP_CODEX_PROVIDER_ID, "Gateway", "gpt-upsert");
+        intended.category = Some("custom".to_owned());
+        let context = || {
+            HeaderContext::new("isolated-v1".into(), None)
+                .with_verifier(|_| Ok("isolated-v1".into()))
+        };
+        let draft = |secret: &str| {
+            json!({
+                "target":"codex","providerId":QUICK_SETUP_CODEX_PROVIDER_ID,"expectedVersion":0,
+                "rules":[
+                    {"id":"team","name":"X-Team-Id","source":{"kind":"literal","value":"team-a"}},
+                    {"id":"gateway","name":"X-Gateway-Auth","source":{"kind":"literal","value":secret},"userMarkedSensitive":false}
+                ]
+            })
+        };
+        let canary = "synthetic-header-fixture";
+        let plan = ChangePlanService::plan_codex_upsert_with_headers(
+            &state,
+            intended.clone(),
+            serde_json::from_value(draft(canary)).unwrap(),
+            context(),
+        )
+        .unwrap();
+        let preview = plan.request_header_preview.as_ref().unwrap();
+        assert_eq!(preview.plaintext.len(), 1);
+        assert_eq!(preview.plaintext[0].id, "gateway");
+        assert!(!serde_json::to_string(&plan).unwrap().contains(canary));
+        let file = crate::config::get_app_config_dir()
+            .join("credentials-headers")
+            .join("headers.sqlite3");
+        assert!(file.starts_with(home.path()));
+        assert!(!file.exists());
+        let op = uuid::Uuid::new_v4().to_string();
+        let apply = |secret: &str, confirmed: bool| {
+            let approval=serde_json::from_value(json!({"operationId":op,"previewId":preview.preview_id,
+                "draft":draft(secret),"plaintextConfirmedIds":if confirmed{vec!["gateway"]}else{vec![]},
+                "externalRedirectRiskConfirmed":confirmed})).unwrap();
+            ChangePlanService::with_header_approval(
+                &state,
+                &plan.plan_id,
+                &plan.plan_digest,
+                approval,
+                context(),
+                || {
+                    ChangePlanService::apply_with_writers(
+                        &state,
+                        &plan.plan_id,
+                        &plan.plan_digest,
+                        |_| Err::<WriterReceipt, ()>(()),
+                        |provider| {
+                            ProviderService::apply_quick_setup_with_lock_held(
+                                &state,
+                                AppType::Codex,
+                                provider,
+                            )
+                            .map(|result| WriterReceipt {
+                                live_config_changed: result.live_config_changed,
+                            })
+                        },
+                        |_| Err::<WriterReceipt, ()>(()),
+                        |_| {},
+                    )
+                },
+            )
+        };
+        assert_eq!(
+            apply(canary, false).unwrap_err().code,
+            HeaderCode::PlaintextConfirmationRequired
+        );
+        assert_eq!(apply("changed", true).unwrap_err().code, HeaderCode::Stale);
+        assert!(!file.exists());
+        let outcome = apply(canary, true).unwrap();
+        assert_eq!(
+            outcome.job.as_ref().map(|j| j.status),
+            Some(ChangeJobStatus::Succeeded),
+            "{outcome:?}"
+        );
+        let provider = db
+            .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
+            .unwrap()
+            .unwrap();
+        assert!(!serde_json::to_string(&provider).unwrap().contains(canary));
+        assert!(!std::fs::read(&file)
+            .unwrap()
+            .windows(canary.len())
+            .any(|w| w == canary.as_bytes()));
+        let live = std::fs::read_to_string(crate::codex_config::get_codex_config_path()).unwrap();
+        assert!(live.contains(canary) && live.contains("team-a"));
+        let summary = headers::summary(&state, &context(), QUICK_SETUP_CODEX_PROVIDER_ID).unwrap();
+        let summary = serde_json::to_value(summary).unwrap();
+        assert_eq!(summary["version"], 1);
+        assert_eq!(summary["rules"][1]["source"]["kind"], "credential");
+        assert!(!summary.to_string().contains(canary));
+        let bad =
+            HeaderContext::new("restored".into(), None).with_verifier(|_| Ok("restored".into()));
+        assert!(headers::summary(&state, &bad, QUICK_SETUP_CODEX_PROVIDER_ID).is_err());
+        assert!(headers::guard_direct(&provider).is_err());
     }
 
     #[test]
