@@ -48,27 +48,33 @@ fn resolve_db(path: &Path) -> Result<(PathBuf, bool), Error> {
     Ok((parent.join("opencode.db"), false))
 }
 
-pub(super) fn require_legacy(path: &Path) -> Result<(), Error> {
+pub(super) fn database_candidate(path: &Path) -> Result<Option<PathBuf>, Error> {
     let (db, explicit) = resolve_db(path)?;
-    if explicit || regular_file(&db)? {
-        return Err(Error::Unsupported);
+    let present = regular_file(&db)?;
+    if explicit {
+        return if present && db != path {
+            Ok(Some(db))
+        } else {
+            Err(Error::Unsupported)
+        };
     }
     let dir = match fs::read_dir(path.parent().ok_or(Error::Unsupported)?) {
         Ok(dir) => dir,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !present => return Ok(None),
         Err(_) => return Err(Error::Io),
     };
     for entry in dir {
         let name = entry.map_err(|_| Error::Io)?.file_name();
         let name = name.to_string_lossy().to_ascii_lowercase();
-        if (name.starts_with("opencode-") && name.ends_with(".db"))
-            || matches!(
-                name.as_str(),
-                "opencode.db-wal" | "opencode.db-shm" | "opencode.db-journal"
-            )
+        if (name.starts_with("opencode-") && (name.ends_with(".db") || name.contains(".db-")))
+            || (!present
+                && matches!(
+                    name.as_str(),
+                    "opencode.db-wal" | "opencode.db-shm" | "opencode.db-journal"
+                ))
         {
             return Err(Error::Ambiguous);
         }
     }
-    Ok(())
+    Ok(present.then_some(db))
 }
