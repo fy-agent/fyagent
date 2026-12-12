@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
@@ -7,6 +7,7 @@ import {
   OMP_PROVIDER_APIS,
   isValidOmpModelId,
   ompErrorCode,
+  ompErrorReceipt,
   type OmpChangedFile,
   type OmpFileStatus,
   type OmpProviderApi,
@@ -14,7 +15,9 @@ import {
   type OmpSavePreview,
   type OmpSaveRequest,
 } from "../../shared/features/omp";
+import type { WriteRequest } from "../../shared/features/write-receipts";
 import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { useFeatures } from "../../shared/features/provider";
 import {
@@ -26,6 +29,7 @@ import { Button } from "../../shared/ui/Button";
 import { CatalogDetail } from "../../shared/ui/catalog";
 import { Dialog } from "../../shared/ui/Dialog";
 import {
+  Badge,
   Checkbox,
   InlineNotice,
   Input,
@@ -52,6 +56,20 @@ import {
   type OmpKeySource,
   type OmpTargetSelection,
 } from "./ompModels";
+import {
+  buildOmpWriteRequest,
+  describeReceiptOutcome,
+  type BlockedWriteRecord,
+  type WriteOutcomeView,
+} from "./writeReceipts";
+import {
+  reconcileTargetAuthority,
+  type TargetReconciliationResult,
+} from "./writeReconcile";
+
+const ChangeHistoryDialog = lazy(
+  () => import("../../shared/features/change-snapshots-ui/ChangeHistoryDialog"),
+);
 
 const FILE_STATUS_COPY: Readonly<Record<OmpFileStatus, string>> = {
   ok: "已读取",
@@ -76,6 +94,23 @@ interface PendingSave {
   request: OmpSaveRequest;
   preview: OmpSavePreview;
   revision: number;
+  write: WriteRequest;
+}
+
+function firstTimeCreationNotice(
+  modelsStatus: OmpFileStatus,
+  configStatus: OmpFileStatus,
+): string | null {
+  if (modelsStatus === "notFound" && configStatus === "notFound") {
+    return "当前尚未创建 models.yml 和 config.yml。填写下方供应商与模型信息后点击“保存并应用”，将自动为你新建配置文件。";
+  }
+  if (modelsStatus === "notFound") {
+    return "当前尚未创建 models.yml。填写下方供应商与模型信息后点击“保存并应用”，将自动为你新建该文件。";
+  }
+  if (configStatus === "notFound") {
+    return "当前尚未创建 config.yml。勾选“设为 omp 默认模型”并保存时，将自动为你新建该文件。";
+  }
+  return null;
 }
 
 function keySummary(provider: OmpProviderSummary): string {
@@ -86,13 +121,35 @@ function keySummary(provider: OmpProviderSummary): string {
   return "未配置引用";
 }
 
-export function OmpModelsPanel({ active }: { active: boolean }) {
+export function OmpModelsPanel({
+  active,
+  writesBlocked = false,
+  blockedRecord,
+  onBlockWrites,
+  onRecoverWrites,
+}: {
+  active: boolean;
+  writesBlocked?: boolean;
+  blockedRecord?: BlockedWriteRecord;
+  onBlockWrites?: (record?: Omit<BlockedWriteRecord, "target">) => void;
+  onRecoverWrites?: () => void;
+}) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
   const configQuery = useOmpConfig(active);
   const cliQuery = useOmpCliDiscovery(active);
   const commit = useModelsDraftCommit();
   const saveOriginRef = useRef<HTMLElement | null>(null);
+  const recoveryOriginRef = useRef<HTMLElement | null>(null);
+  const writeLockRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [selection, setSelection] = useState<OmpTargetSelection | null>(null);
   const [draftState, setDraftState] = useState<{
@@ -102,8 +159,19 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
   const [newModelId, setNewModelId] = useState("");
   const [errors, setErrors] = useState<OmpDraftErrors>({});
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [outcomeView, setOutcomeView] = useState<WriteOutcomeView | null>(null);
+  const [showOutcomeDetails, setShowOutcomeDetails] = useState(false);
+  const [localBlockedRecord, setLocalBlockedRecord] =
+    useState<BlockedWriteRecord | null>(null);
+  const [recheckFeedback, setRecheckFeedback] =
+    useState<TargetReconciliationResult | null>(null);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [pendingSave, setPendingSave] = useState<PendingSave | null>(null);
+
+  const effectiveBlockedRecord =
+    blockedRecord ?? localBlockedRecord ?? undefined;
+  const effectiveBlocked = Boolean(writesBlocked || effectiveBlockedRecord);
 
   const read = configQuery.data;
   const effectiveSelection = selection ?? defaultOmpSelection(read);
@@ -115,6 +183,22 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
       ? draftState.draft
       : draftFromProvider(selectedProvider, read?.defaultModel ?? null);
 
+  const markBlocked = (record: Omit<BlockedWriteRecord, "target">) => {
+    const fullRecord: BlockedWriteRecord = {
+      target: "omp",
+      ...record,
+      undoEpochAtBlock: record.undoEpochAtBlock ?? getUndoEpochSnapshot(),
+    };
+    setLocalBlockedRecord(fullRecord);
+    onBlockWrites?.(record);
+  };
+
+  const clearBlocked = () => {
+    setLocalBlockedRecord(null);
+    setRecheckFeedback(null);
+    onRecoverWrites?.();
+  };
+
   const updateDraft = (patch: Partial<OmpDraft>) => {
     commit.markDirty();
     setDraftState((prev) => {
@@ -124,14 +208,77 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
           : draftFromProvider(selectedProvider, read?.defaultModel ?? null);
       return { baseKey, draft: { ...current, ...patch } };
     });
+    setPendingSave(null);
+    if (!effectiveBlocked) {
+      setOutcomeView(null);
+      setShowOutcomeDetails(false);
+    }
     setErrors({});
   };
 
   const handleSelectTarget = (next: OmpTargetSelection) => {
     setSelection(next);
     setDraftState(null);
+    setPendingSave(null);
+    if (!effectiveBlocked) {
+      setOutcomeView(null);
+      setShowOutcomeDetails(false);
+      setNotice(null);
+    }
     setErrors({});
-    setNotice(null);
+  };
+
+  const handleRecheck = async () => {
+    if (writeLockRef.current || busy) return;
+    setPendingSave(null);
+    setBusy(true);
+    try {
+      const result = await reconcileTargetAuthority(
+        ports,
+        queryClient,
+        "omp",
+        effectiveBlockedRecord,
+      );
+      void cliQuery.refetch();
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        clearBlocked();
+        setOutcomeView(null);
+        setShowOutcomeDetails(false);
+        setNotice(null);
+      } else {
+        setRecheckFeedback(result);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleConfirmDivergentRecovery = async () => {
+    if (writeLockRef.current || busy) return;
+    setBusy(true);
+    try {
+      const reread = await configQuery.refetch();
+      if (!mountedRef.current) return;
+      if (
+        !reread.isError &&
+        reread.data &&
+        reread.data.modelsFileStatus !== "invalidYaml" &&
+        reread.data.configFileStatus !== "invalidYaml" &&
+        reread.data.modelsFileStatus !== "legacyJsonOnly"
+      ) {
+        clearBlocked();
+        setOutcomeView(null);
+        setShowOutcomeDetails(false);
+        setNotice({
+          tone: "info",
+          title: "已载入当前磁盘配置",
+          description: "请检查下方配置内容后再决定是否保存。",
+        });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
   };
 
   const addModelId = () => {
@@ -163,43 +310,154 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
     });
   };
 
-  const applyOmpPreview = async (preview: OmpSavePreview, revision: number) => {
-    const result = await ports.ompModels.applySave({
-      planId: preview.planId,
-      planDigest: preview.planDigest,
-    });
-    markFirstUseGuideCompleted(queryClient, ports);
-    if (isChangeSnapshotId(result.snapshotId)) {
-      notifyUndoableChange({
-        snapshotId: result.snapshotId,
-        summary: "保存 Oh My Pi (omp) 模型配置",
-        apps: ["omp"],
+  const applyOmpPreview = async (
+    preview: OmpSavePreview,
+    write: WriteRequest,
+    revision: number,
+  ) => {
+    try {
+      const result = await ports.ompModels.applySave(
+        {
+          planId: preview.planId,
+          planDigest: preview.planDigest,
+        },
+        write,
+      );
+      if (result.receipt && result.receipt.outcome !== "confirmed") {
+        const view = describeReceiptOutcome(result.receipt, {
+          targetLabel: "omp",
+        });
+        if (view.blocksWrites) {
+          markBlocked({
+            outcome:
+              view.outcome === "rollback_failed"
+                ? "rollback_failed"
+                : "unknown",
+            stage: result.receipt.stage,
+            reason: result.receipt.reason,
+            beforeRevision: result.receipt.beforeRevision,
+            paths: [preview.modelsPath, preview.configPath],
+          });
+        }
+        if (mountedRef.current) {
+          setOutcomeView(view);
+          setShowOutcomeDetails(false);
+          setNotice(view.notice);
+        }
+        return;
+      }
+
+      // Verify post-write disk state BEFORE emitting undo toast or clearing draft
+      const reread = await configQuery.refetch();
+      const rereadData = !reread.isError ? reread.data : undefined;
+      const rereadConsistent =
+        rereadData !== undefined &&
+        rereadData.modelsFileStatus !== "invalidYaml" &&
+        rereadData.configFileStatus !== "invalidYaml" &&
+        rereadData.modelsFileStatus !== "legacyJsonOnly" &&
+        rereadData.modelsRevision === result.modelsRevision &&
+        rereadData.configRevision === result.configRevision &&
+        rereadData.providers.some((item) => item.id === result.provider.id);
+
+      if (!rereadConsistent) {
+        const mismatchReason = rereadData
+          ? "external_change"
+          : "readback_failed";
+        const mismatchReceipt = {
+          targetId: "omp",
+          stage: "Readback" as const,
+          reason: mismatchReason,
+          outcome: "unknown" as const,
+          beforeRevision: write.expectedRevision,
+        };
+        const unknownView = describeReceiptOutcome(mismatchReceipt, {
+          targetLabel: "omp",
+        });
+        markBlocked({
+          outcome: "unknown",
+          stage: "Readback",
+          reason: mismatchReason,
+          beforeRevision: write.expectedRevision,
+          paths: [result.modelsPath, result.configPath],
+        });
+        if (mountedRef.current) {
+          setOutcomeView(unknownView);
+          setShowOutcomeDetails(false);
+          setNotice(unknownView.notice);
+        }
+        return;
+      }
+
+      markFirstUseGuideCompleted(queryClient, ports);
+      if (isChangeSnapshotId(result.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: result.snapshotId,
+          summary: "保存 Oh My Pi (omp) 模型配置",
+          apps: ["omp"],
+        });
+      }
+      if (!mountedRef.current) return;
+      clearBlocked();
+      setOutcomeView(null);
+      setShowOutcomeDetails(false);
+      commit.commitRevision(revision);
+      if (commit.isCurrentRevision(revision)) {
+        setDraftState(null);
+        setSelection(`existing:${result.provider.id}`);
+      }
+      setNotice({
+        tone: "info",
+        title: "已写入 omp 配置文件",
+        description:
+          "请退出正在运行的 omp 会话后重新启动，新会话将读取最新模型设置。",
       });
+    } catch (err) {
+      const receipt = ompErrorReceipt(err);
+      const code = ompErrorCode(err);
+      const view = describeReceiptOutcome(receipt, {
+        targetLabel: "omp",
+        ...(receipt === null && code === "stale"
+          ? {
+              legacyOutcome: "not_written" as const,
+              legacyReason: "external_change",
+            }
+          : {}),
+      });
+      if (view.blocksWrites) {
+        markBlocked({
+          outcome:
+            view.outcome === "rollback_failed" ? "rollback_failed" : "unknown",
+          ...(receipt?.stage ? { stage: receipt.stage } : {}),
+          ...(receipt?.reason ? { reason: receipt.reason } : {}),
+          beforeRevision: receipt?.beforeRevision ?? write.expectedRevision,
+          paths: [preview.modelsPath, preview.configPath],
+        });
+      }
+      if (mountedRef.current) {
+        setOutcomeView(view);
+        setShowOutcomeDetails(false);
+        setRecheckFeedback(null);
+        setNotice(view.notice);
+      }
     }
-    await configQuery.refetch();
-    commit.commitRevision(revision);
-    if (commit.isCurrentRevision(revision)) {
-      setDraftState(null);
-      setSelection(`existing:${result.provider.id}`);
-    }
-    setNotice({
-      tone: "info",
-      title: "已写入 omp 配置文件",
-      description:
-        "请退出正在运行的 omp 会话后重新启动，新会话将读取最新模型设置。",
-    });
   };
 
   const handleSave = async () => {
-    if (!read || busy || !editable) return;
+    if (!read || writeLockRef.current || busy || !editable || effectiveBlocked)
+      return;
     const nextErrors = validateOmpDraft(draft, selectedProvider, read);
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       return;
     }
+    writeLockRef.current = true;
     setBusy(true);
     setNotice(null);
+    setOutcomeView(null);
+    setShowOutcomeDetails(false);
+    setRecheckFeedback(null);
     const rev = commit.captureRevision();
+    const expectedRevision = `${read.modelsRevision}|${read.configRevision}`;
     let preview: OmpSavePreview;
     let request: OmpSaveRequest;
     try {
@@ -207,65 +465,68 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
       preview = await ports.ompModels.previewSave(request);
     } catch (err) {
       const code = ompErrorCode(err);
-      setNotice({
-        tone: "error",
-        title:
-          code === "stale"
-            ? "配置文件已在外部修改，请先点击“重新读取”"
-            : code === "invalid_input"
-              ? "输入参数不符合 omp YAML 规范，请检查字段"
-              : "保存 omp 配置前校验失败",
-      });
-      setBusy(false);
+      if (mountedRef.current) {
+        setNotice({
+          tone: "error",
+          title:
+            code === "stale"
+              ? "配置文件已在外部修改，请先点击“重新读取”"
+              : code === "invalid_input"
+                ? "输入参数不符合 omp YAML 规范，请检查字段"
+                : "保存 omp 配置前校验失败",
+        });
+      }
+      writeLockRef.current = false;
+      if (mountedRef.current) setBusy(false);
       return;
     }
+    const write = buildOmpWriteRequest(preview, expectedRevision);
     if (preview.warnings.length > 0) {
-      setPendingSave({ request, preview, revision: rev });
-      setBusy(false);
+      if (mountedRef.current) {
+        setPendingSave({ request, preview, revision: rev, write });
+      }
+      writeLockRef.current = false;
+      if (mountedRef.current) setBusy(false);
       return;
     }
     if (preview.changedFiles.length === 0) {
-      setNotice({
-        tone: "info",
-        title: "配置未变化，无需修改文件。",
-      });
-      setBusy(false);
+      if (mountedRef.current) {
+        setNotice({
+          tone: "info",
+          title: "配置未变化，无需修改文件。",
+        });
+      }
+      writeLockRef.current = false;
+      if (mountedRef.current) setBusy(false);
       return;
     }
     try {
-      await applyOmpPreview(preview, rev);
-    } catch (err) {
-      const code = ompErrorCode(err);
-      setNotice({
-        tone: "error",
-        title:
-          code === "stale"
-            ? "保存前检测到外部并发修改，未覆盖文件"
-            : "写入 omp 配置失败，原文件已保持不变",
-      });
+      await applyOmpPreview(preview, write, rev);
     } finally {
-      setBusy(false);
+      writeLockRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleConfirmApply = async () => {
-    if (!pendingSave || busy) return;
+    if (!pendingSave || writeLockRef.current || busy || effectiveBlocked)
+      return;
     const currentPending = pendingSave;
     setPendingSave(null);
+    writeLockRef.current = true;
     setBusy(true);
+    setNotice(null);
+    setOutcomeView(null);
+    setShowOutcomeDetails(false);
     try {
-      await applyOmpPreview(currentPending.preview, currentPending.revision);
-    } catch (err) {
-      const code = ompErrorCode(err);
-      setNotice({
-        tone: "error",
-        title:
-          code === "stale"
-            ? "保存前检测到外部并发修改，未覆盖文件"
-            : "写入 omp 配置失败，原文件已保持不变",
-      });
+      await applyOmpPreview(
+        currentPending.preview,
+        currentPending.write,
+        currentPending.revision,
+      );
     } finally {
-      setBusy(false);
+      writeLockRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -288,6 +549,29 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
           }
         : null;
 
+  const effectiveOutcomeView: WriteOutcomeView | null =
+    outcomeView ??
+    (effectiveBlockedRecord
+      ? describeReceiptOutcome(
+          {
+            targetId: "omp",
+            stage: effectiveBlockedRecord.stage ?? "Readback",
+            reason: effectiveBlockedRecord.reason ?? "readback_failed",
+            outcome: effectiveBlockedRecord.outcome,
+            beforeRevision:
+              effectiveBlockedRecord.beforeRevision ?? "unversioned",
+          },
+          { targetLabel: "omp" },
+        )
+      : effectiveBlocked
+        ? describeReceiptOutcome(null, { targetLabel: "omp" })
+        : null);
+
+  const firstCreateGuide =
+    !blockedReason && read
+      ? firstTimeCreationNotice(read.modelsFileStatus, read.configFileStatus)
+      : null;
+
   return (
     <CatalogDetail
       className="fy-models-config-panel"
@@ -300,10 +584,7 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
       >
         <Button
           disabled={configQuery.isFetching || busy}
-          onClick={() => {
-            void configQuery.refetch();
-            void cliQuery.refetch();
-          }}
+          onClick={() => void handleRecheck()}
         >
           重新读取
         </Button>
@@ -314,6 +595,7 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
             configQuery.isPending ||
             !read ||
             Boolean(blockedReason) ||
+            effectiveBlocked ||
             !editable
           }
           onClick={(e) => {
@@ -321,11 +603,128 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
             void handleSave();
           }}
         >
-          {busy ? "保存中…" : "保存并应用"}
+          {busy ? "保存中…" : effectiveBlocked ? "请先重新检查" : "保存并应用"}
         </Button>
       </ModelsPanelHeader>
 
-      <NoticeView notice={blockedReason ?? notice} />
+      {blockedReason ? (
+        <NoticeView notice={blockedReason} />
+      ) : effectiveOutcomeView ? (
+        <div data-testid="omp-write-outcome">
+          <NoticeView notice={effectiveOutcomeView.notice} />
+          <div className="fy-models-actions">
+            <Badge tone={effectiveOutcomeView.badgeTone}>
+              {effectiveOutcomeView.badgeLabel}
+            </Badge>
+            {effectiveOutcomeView.outcome === "not_written" ? (
+              <>
+                <Button
+                  disabled={busy}
+                  onClick={() => setShowOutcomeDetails((prev) => !prev)}
+                >
+                  {showOutcomeDetails ? "收起设置信息" : "检查设置"}
+                </Button>
+                {effectiveOutcomeView.canRetryFresh && !effectiveBlocked ? (
+                  <Button
+                    className="fy-control-button-primary"
+                    disabled={busy}
+                    onClick={() => void handleSave()}
+                  >
+                    重试
+                  </Button>
+                ) : (
+                  <Button
+                    disabled={busy || configQuery.isFetching}
+                    onClick={() => void handleRecheck()}
+                  >
+                    重新检查
+                  </Button>
+                )}
+              </>
+            ) : effectiveOutcomeView.outcome === "rollback_verified" ? (
+              <>
+                <Button
+                  disabled={busy}
+                  onClick={() => setShowOutcomeDetails((prev) => !prev)}
+                >
+                  {showOutcomeDetails ? "收起详情" : "查看详情"}
+                </Button>
+                {!effectiveBlocked ? (
+                  <Button
+                    className="fy-control-button-primary"
+                    disabled={busy}
+                    onClick={() => void handleSave()}
+                  >
+                    重试
+                  </Button>
+                ) : null}
+              </>
+            ) : effectiveOutcomeView.outcome === "rollback_failed" ? (
+              <>
+                <Button
+                  disabled={busy}
+                  onClick={() => setShowOutcomeDetails((prev) => !prev)}
+                >
+                  {showOutcomeDetails ? "收起受影响文件" : "查看受影响文件"}
+                </Button>
+                <Button
+                  disabled={busy}
+                  onClick={(e) => {
+                    recoveryOriginRef.current = e.currentTarget;
+                    setRecoveryOpen(true);
+                  }}
+                >
+                  进入恢复
+                </Button>
+                <Button
+                  className="fy-control-button-primary"
+                  disabled={busy || configQuery.isFetching}
+                  onClick={() => void handleRecheck()}
+                >
+                  重新检查
+                </Button>
+              </>
+            ) : (
+              <Button
+                className="fy-control-button-primary"
+                disabled={busy || configQuery.isFetching}
+                onClick={() => void handleRecheck()}
+              >
+                重新检查
+              </Button>
+            )}
+          </div>
+          {recheckFeedback && !recheckFeedback.ok ? (
+            <InlineNotice tone="warning">
+              <p>{recheckFeedback.message}</p>
+              {recheckFeedback.requiresExplicitConfirm ? (
+                <div className="fy-models-actions">
+                  <Button
+                    disabled={busy}
+                    onClick={() => void handleConfirmDivergentRecovery()}
+                  >
+                    我已核对文件，解除限制
+                  </Button>
+                </div>
+              ) : null}
+            </InlineNotice>
+          ) : null}
+          {showOutcomeDetails && read ? (
+            <InlineNotice tone="info">
+              {effectiveOutcomeView.stageLabel
+                ? `中断阶段：${effectiveOutcomeView.stageLabel}。`
+                : null}
+              涉及文件：<code>{read.modelsPath}</code>、
+              <code>{read.configPath}</code>。
+              {effectiveOutcomeView.outcome === "rollback_failed"
+                ? "请检查上述文件内容，或点击“进入恢复”撤销快照后再重新检查。"
+                : null}
+            </InlineNotice>
+          ) : null}
+        </div>
+      ) : (
+        <NoticeView notice={notice} />
+      )}
 
       {configQuery.isPending ? (
         <div className="fy-models-loading">
@@ -347,6 +746,9 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
                 ? `已检测${cliQuery.data.version ? ` (v${cliQuery.data.version})` : ""}`
                 : "未安装 omp（仍可先写好配置）"}
             </p>
+            {firstCreateGuide ? (
+              <InlineNotice tone="info">{firstCreateGuide}</InlineNotice>
+            ) : null}
             <div className="fy-models-paths">
               <div>
                 <span>
@@ -693,6 +1095,19 @@ export function OmpModelsPanel({ active }: { active: boolean }) {
           </div>
         ) : null}
       </Dialog>
+
+      {recoveryOpen ? (
+        <Suspense fallback={null}>
+          <ChangeHistoryDialog
+            open={recoveryOpen}
+            originRef={recoveryOriginRef}
+            onClose={() => {
+              setRecoveryOpen(false);
+              void handleRecheck();
+            }}
+          />
+        </Suspense>
+      ) : null}
     </CatalogDetail>
   );
 }

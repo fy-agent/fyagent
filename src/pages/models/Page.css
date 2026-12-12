@@ -1165,7 +1165,133 @@
 .fy-models-secret-warning {
   margin: 0;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 400;
   line-height: 1.5;
-  color: var(--fy-danger-text);
+  color: var(--fy-text-secondary);
+}
+
+.fy-models-chips-toggle {
+  margin-top: 8px;
+}
+
+.fy-models-probe-preflight {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-subtle);
+  font-size: 12px;
+}
+
+.fy-models-probe-preflight p {
+  margin: 0;
+}
+
+.fy-health-mode-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.fy-health-probe-confirm {
+  display: grid;
+  gap: 4px;
+}
+
+.fy-health-probe-confirm p {
+  margin: 0;
+}
+
+.fy-clone-plan-list {
+  display: grid;
+  gap: 10px;
+  margin: 8px 0 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.fy-clone-plan-card {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-control);
+  background: var(--fy-surface-subtle);
+}
+
+.fy-clone-plan-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fy-clone-field-grid {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.fy-clone-field-grid > div {
+  display: grid;
+  grid-template-columns: 104px 1fr;
+  gap: 8px;
+}
+
+.fy-clone-field-grid dt {
+  color: var(--fy-text-secondary);
+  font-weight: 500;
+}
+
+.fy-clone-field-grid dd {
+  margin: 0;
+}
+
+.fy-opencode-state-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.fy-opencode-section-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fy-opencode-section-heading h3 {
+  margin: 0;
+}
+
+.fy-models-save-feedback {
+  display: grid;
+  gap: 8px;
+  border-radius: var(--fy-radius-control);
+}
+
+.fy-models-save-feedback:focus-visible {
+  outline: 2px solid var(--fy-accent-text);
+  outline-offset: 2px;
+}
+
+.fy-models-save-feedback-body {
+  display: grid;
+  gap: 6px;
+}
+
+.fy-models-save-feedback-body p {
+  margin: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fy-models-save-feedback {
+    animation: none;
+    transition: none;
+  }
 }

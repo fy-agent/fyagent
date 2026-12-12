@@ -13,7 +13,7 @@ struct Switch {
 }
 
 fn native_input(subject: &str, owner: RefreshOwner) -> LegacyCredentialInput {
-    let mut input = sample_input(subject, "synthetic-old", false);
+    let mut input = sample_input(subject, &format!("synthetic-old-{subject}"), false);
     input.migration_id = None;
     input.purpose = CredentialPurpose::CodexNative;
     input.consumer = Some(ManagedAuthConsumer::Codex);
@@ -263,7 +263,17 @@ fn codex_handoff_does_not_absorb_tokens_from_inactive_file_store() {
 #[test]
 fn codex_handoff_vault_ahead_retries_after_restart() {
     for failure in ["ABORT, 'fixture'", "IGNORE"] {
-        let f = Switch::new();
+        let mut f = Switch::new();
+        // Deterministically cross a revision boundary without sleeping.
+        f.db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE managed_auth_credentials SET updated_at = 1 WHERE credential_id = ?1",
+                [&f.target.credential.credential_id],
+            )
+            .unwrap();
+        f.target.credential.updated_at = 1;
         f.inject("generation ON managed_auth_credentials", failure);
         assert!(f.switch().is_err());
         f.db.conn
@@ -272,7 +282,22 @@ fn codex_handoff_vault_ahead_retries_after_restart() {
             .execute_batch("DROP TRIGGER handoff_fault;")
             .unwrap();
         f.service.startup().unwrap();
-        f.switch().expect("same verified live lineage must recover");
+        assert_eq!(
+            f.switch(),
+            Err(ManagedAuthReasonCode::ExternalChangeDetected),
+            "an approval from before the handoff cannot be replayed"
+        );
+        f.target = f
+            .service
+            .repository
+            .list_all_credentials()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.credential.credential_id == f.target.credential.credential_id)
+            .unwrap();
+        assert_eq!(f.target.credential.refresh_owner, RefreshOwner::Fyagent);
+        f.switch()
+            .expect("fresh approval of the verified live lineage must recover");
     }
 }
 
@@ -447,7 +472,7 @@ fn codex_handoff_restart_without_runtime_evidence_stays_pending() {
         action: ManagedAuthConnectionAction::Restart,
         account_id: None,
     };
-    let result = f.service.apply_prepared_connection_action(&request);
+    let result = f.service.apply_prepared_connection_action(&request, None);
     assert!(result.is_err() || result.unwrap().outcome != ManagedAuthMutationOutcome::Completed);
     assert!(f.service.repository.list_connections().unwrap()[0].pending_restart);
 }
@@ -552,9 +577,24 @@ fn codex_handoff_reapplying_same_grant_cannot_confirm_runtime_pickup() {
     let f = Switch::new();
     f.switch().unwrap();
     let revision = observe_codex_home(&f.service.codex_home()).connection_revision();
-    let result = f
+    // A previous preview still refers to FyAgent ownership. It must be
+    // rejected even when the file is unchanged. A new observation can
+    // confirm the selection, but cannot prove that the process picked it up.
+    assert!(f
         .service
         .apply_codex_handoff(&f.target, &revision, || true)
+        .is_err());
+    let selected = f
+        .service
+        .repository
+        .list_all_credentials()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.credential.credential_id == f.target.credential.credential_id)
+        .unwrap();
+    let result = f
+        .service
+        .apply_codex_handoff(&selected, &revision, || true)
         .unwrap();
     assert!(result.pending_restart);
     assert_eq!(result.outcome, ManagedAuthMutationOutcome::Partial);
@@ -567,7 +607,7 @@ fn codex_handoff_does_not_overwrite_a_grant_that_cannot_be_saved_losslessly() {
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::json!({
             "chatgpt_account_id":"first", "email":"test@example.com",
-            "padding":"x".repeat(1260)
+            "padding":"x".repeat(7000)
         })
         .to_string(),
     );
@@ -595,7 +635,7 @@ fn codex_handoff_first_login_must_not_drop_id_token_or_leave_a_provisioning_row(
     let mut input = native_input("third", RefreshOwner::Fyagent);
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::json!({
-            "chatgpt_account_id": "third", "email": "test@example.com", "padding":"x".repeat(1260)
+            "chatgpt_account_id": "third", "email": "test@example.com", "padding":"x".repeat(7000)
         })
         .to_string(),
     );
@@ -715,5 +755,81 @@ fn codex_handoff_failed_credential_commit_preserves_previous_secret() {
         .readback_bundle(&latest.secret_handle)
         .unwrap();
     assert_eq!(grant.generation(), before.generation);
-    assert_eq!(grant.refresh_token(), Some("synthetic-old"));
+    assert_eq!(grant.refresh_token(), Some("synthetic-old-second"));
+}
+
+#[test]
+fn codex_handoff_rejects_previous_session_of_same_member_after_reauth() {
+    let dir = tempdir().unwrap();
+    let service = ManagedAuthService::new(
+        Arc::new(Database::memory().unwrap()),
+        SecretService::new(MemorySecretBackend::new()),
+        dir.path().into(),
+    );
+    let home = service.codex_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let a = team_grant("alice", RefreshOwner::Fyagent);
+    let old = CodexChatGptAuthDocument::from_tokens(
+        a.id_token.as_ref().unwrap(),
+        a.access_token.as_ref().unwrap(),
+        "synthetic-alice",
+        Some("team"),
+        Some(1_700_000_000),
+    )
+    .unwrap()
+    .serialize_bytes()
+    .unwrap();
+    let first = service.provision_legacy_credential(a).unwrap();
+    let mut renewed = team_grant("alice", RefreshOwner::Fyagent);
+    renewed.refresh_token = Some(Zeroizing::new("renewed-synthetic".into()));
+    service
+        .provision_confirmed_grant(Some(&first), renewed)
+        .unwrap();
+    let b = service
+        .provision_legacy_credential(team_grant("bob", RefreshOwner::Fyagent))
+        .unwrap();
+    let switch = |id: &str| {
+        let rows = service.repository.list_all_credentials().unwrap();
+        let target = rows
+            .iter()
+            .find(|r| r.credential.credential_id == id)
+            .unwrap();
+        service.apply_codex_handoff(
+            target,
+            &observe_codex_home(&home).connection_revision(),
+            || false,
+        )
+    };
+    switch(&first.credential_id).unwrap();
+    std::fs::write(auth_path_in(&home), &old).unwrap();
+    assert!(switch(&b.credential_id).is_err());
+    assert!(std::fs::read(auth_path_in(&home)).unwrap().as_slice() == old.as_slice());
+}
+
+#[test]
+fn codex_large_jwt_round_trip_preserves_all_native_grant_fields() {
+    let f = Switch::new();
+    let mut input = native_input("third", RefreshOwner::Fyagent);
+    let jwt = |typ: &str| {
+        format!(
+            "e30.{}.sig",
+            URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"chatgpt_account_id":"third","email":"test@example.com",
+            "scope":typ,"padding":"x".repeat(1850)})
+                .to_string()
+            )
+        )
+    };
+    let (access, id) = (jwt("access"), jwt("identity"));
+    input.access_token = Some(Zeroizing::new(access.clone()));
+    input.id_token = Some(Zeroizing::new(id.clone()));
+    let c = f
+        .service
+        .provision_legacy_credential(input)
+        .expect("native login");
+    f.service.startup().unwrap();
+    let grant = f.service.readback_bundle(&c.secret_handle).unwrap();
+    assert!(grant.access_token() == Some(access.as_str()));
+    assert!(grant.id_token() == Some(id.as_str()));
+    assert!(grant.refresh_token() == Some("synthetic-old-third"));
 }

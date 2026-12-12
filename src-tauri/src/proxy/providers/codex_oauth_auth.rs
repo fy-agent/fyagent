@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
@@ -138,7 +138,9 @@ impl From<OpenAiOAuthError> for CodexOAuthError {
                 Self::TokenFetchFailed("token exchange failed".into())
             }
             OpenAiOAuthError::RefreshTokenInvalid => Self::RefreshTokenInvalid,
-            OpenAiOAuthError::NetworkError => Self::NetworkError("oauth network failed".into()),
+            OpenAiOAuthError::RefreshNotSent
+            | OpenAiOAuthError::RefreshRateLimited(_)
+            | OpenAiOAuthError::NetworkError => Self::NetworkError("oauth network failed".into()),
             OpenAiOAuthError::ParseError => Self::ParseError("oauth parse failed".into()),
             OpenAiOAuthError::IoError => Self::IoError("oauth io failed".into()),
             OpenAiOAuthError::Cancelled => Self::Cancelled,
@@ -403,11 +405,22 @@ pub struct CodexOAuthManager {
     storage_lock: Arc<Mutex<()>>,
     storage_path: PathBuf,
     store_loaded: bool,
-    json_store_sealed: AtomicBool,
+    json_store_sealed: bool,
 }
 
 impl CodexOAuthManager {
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::with_store_policy(data_dir, false)
+    }
+
+    // Decide before loading any account, cache or binding. A sealed source
+    // must never become a fallback after a restore, even for one request.
+    pub(crate) fn with_store_policy(data_dir: PathBuf, sealed: bool) -> Self {
+        let backup = data_dir.join("codex_oauth_auth.json.managed-auth-v1.bak");
+        let json_store_sealed = sealed
+            || backup
+                .try_exists()
+                .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotADirectory);
         let storage_path = data_dir.join("codex_oauth_auth.json");
 
         let mut manager = Self {
@@ -424,8 +437,11 @@ impl CodexOAuthManager {
             storage_lock: Arc::new(Mutex::new(())),
             storage_path,
             store_loaded: false,
-            json_store_sealed: AtomicBool::new(false),
+            json_store_sealed,
         };
+        if json_store_sealed {
+            return manager;
+        }
 
         match manager.load_from_disk_sync() {
             Ok(()) => manager.store_loaded = true,
@@ -437,10 +453,6 @@ impl CodexOAuthManager {
 
     pub fn store_loaded(&self) -> bool {
         self.store_loaded
-    }
-
-    pub fn seal_json_store(&self) {
-        self.json_store_sealed.store(true, Ordering::SeqCst);
     }
 
     // ==================== 设备码流程 ====================
@@ -1897,7 +1909,7 @@ impl CodexOAuthManager {
     }
 
     async fn save_to_disk(&self) -> Result<(), CodexOAuthError> {
-        if self.json_store_sealed.load(Ordering::SeqCst) {
+        if self.json_store_sealed {
             log::info!("[CodexOAuth] vault owns credentials; skipping plaintext store write");
             return Ok(());
         }
@@ -2132,6 +2144,27 @@ fn extract_account_metadata_from_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sealed_legacy_source_cannot_serve_reintroduced_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = CodexOAuthManager::new(dir.path().into());
+        writer
+            .add_account_internal(
+                "account".into(),
+                "fixture".into(),
+                Some("member@example.test".into()),
+                "access".into(),
+                Some(3600),
+            )
+            .await
+            .unwrap();
+        let live = CodexOAuthManager::new(dir.path().into());
+        assert_eq!(live.list_accounts().await.len(), 1);
+        let restored = CodexOAuthManager::with_store_policy(dir.path().into(), true);
+        assert!(restored.list_accounts().await.is_empty());
+        assert!(restored.default_account_id().await.is_none());
+    }
     use std::collections::HashMap;
     use std::fs;
 

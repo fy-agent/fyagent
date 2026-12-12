@@ -17,6 +17,7 @@ mod login_review;
 mod login_sessions;
 mod migration;
 pub(crate) mod providers;
+pub(crate) mod refresh_transport;
 mod repository;
 mod secret_bundle;
 mod service;
@@ -147,6 +148,9 @@ pub enum ManagedAuthReasonCode {
     OpencodeStoreCorrupt,
     OpencodeStoreAmbiguous,
     OperationConflict,
+    RefreshOutcomeUnknown,
+    RefreshPaused,
+    RefreshRateLimited,
     RequiresReauth,
     MigrationBlocked,
     SecretUnavailable,
@@ -406,6 +410,8 @@ pub struct ManagedAuthConnectionActionPreview {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAuthMutationResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) removal: Option<service::removal::RemovalReceipt>,
     pub contract_version: u8,
     pub operation_id: String,
     pub outcome: ManagedAuthMutationOutcome,

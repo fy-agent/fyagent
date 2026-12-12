@@ -208,6 +208,8 @@ export function AuthPage() {
     sourceBusyRef.current = busy;
     setSourceBusy(busy);
   }, []);
+  const [removalReceipt, setRemovalReceipt] =
+    useState<ManagedAuthMutationResult["removal"]>();
   const [mutationError, setMutationError] = useState<string | null>(null);
   type TrackedConnectionResult = ConnectionResult & {
     observedRevision?: string;
@@ -508,7 +510,10 @@ export function AuthPage() {
       setMutationError(null);
       notify({
         tone: result.outcome === "completed" ? "success" : "info",
-        title: successTitle,
+        title:
+          result.outcome === "completed"
+            ? successTitle
+            : "操作尚未完成，请核对当前状态",
         description:
           result.pendingRestartConsumers.length > 0
             ? `${result.pendingRestartConsumers
@@ -534,6 +539,7 @@ export function AuthPage() {
       return null;
     mutationBusyRef.current = true;
     setMutationBusy(true);
+    setRemovalReceipt(undefined);
     setMutationError(null);
     const record = (
       state: ConnectionResult["state"],
@@ -706,8 +712,10 @@ export function AuthPage() {
       `${removalAccount.login} 已移除`,
     );
     if (!result) return;
+    setRemovalReceipt(result.removal);
     setRemovalAccount(null);
     setRemovalPreview(null);
+    if (result.outcome !== "completed") return;
     if (requestedAccountId === removalAccount.accountId) {
       updateRoute({ account: null });
     }
@@ -905,6 +913,33 @@ export function AuthPage() {
         </div>
       </div>
 
+      {removalReceipt ? (
+        <InlineNotice
+          tone={removalReceipt.local === "completed" ? "info" : "warning"}
+        >
+          <div>
+            {removalReceipt.refresh === "completed"
+              ? "已停止刷新。"
+              : "无法确认是否已停止刷新，请解锁系统凭据库后重试。"}
+          </div>
+          <div>
+            {removalReceipt.connections === "completed"
+              ? "已断开 FyAgent 中的连接。"
+              : removalReceipt.connections === "unknown"
+                ? "部分连接可能仍在，请刷新后核对。"
+                : "尚未断开连接。"}
+            其他软件仍可能保持登录，请分别退出。
+          </div>
+          <div>
+            {removalReceipt.local === "completed"
+              ? "已清除本地凭据和账号记录。"
+              : removalReceipt.local === "unknown"
+                ? "本地记录可能未清除，请解锁系统凭据库后重新移除。"
+                : "尚未清除本地记录。"}
+          </div>
+          <div>FyAgent 无法代为撤权。请到服务商的账号设置中撤销授权。</div>
+        </InlineNotice>
+      ) : null}
       {mutationError ? (
         <InlineNotice tone="warning">{mutationError}</InlineNotice>
       ) : null}

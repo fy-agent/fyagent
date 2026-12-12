@@ -1,0 +1,385 @@
+//! Explicit credential management. Native handles and reset evidence stay here.
+use crate::{
+    database::{CredentialStorage, Database, ProviderCredentialRecord},
+    services::{
+        change_plan::{is_safe_opaque_id, sanitize_display_name},
+        provider::ProviderCredentials,
+        secret::{
+            local_vault::{VaultError as E, VaultState, VaultStatus},
+            session::{NativeState, SecretRouter, StorageChoice},
+            SecretPurpose,
+        },
+    },
+    store::AppState,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tauri::State;
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind",
+    deny_unknown_fields
+)]
+pub(crate) enum VaultAction {
+    Create {
+        operation_id: String,
+        revision: u64,
+        passphrase: String,
+        risk_acknowledged: bool,
+    },
+    ChangePassphrase {
+        operation_id: String,
+        revision: u64,
+        passphrase: String,
+        risk_acknowledged: bool,
+    },
+    Unlock {
+        passphrase: String,
+    },
+    Lock,
+    ClearSession,
+    SetIdle {
+        seconds: u64,
+    },
+    PrepareReset,
+    Reset {
+        operation_id: String,
+        revision: u64,
+        confirmation_id: String,
+        acknowledged: bool,
+    },
+    Migrate {
+        operation_id: String,
+        revision: u64,
+        provider_id: String,
+    },
+    SessionOnly {
+        base_url: String,
+        api_key: String,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Connection {
+    provider_id: String,
+    name: String,
+    storage: &'static str,
+    can_migrate: bool,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Reset {
+    confirmation_id: String,
+    expected_revision: u64,
+    provider_ids: Vec<String>,
+    headers: usize,
+    unmatched: usize,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Pending {
+    provider_id: String,
+    revision: u64,
+    operation_id: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VaultOverview {
+    native: NativeState,
+    vault: VaultStatus,
+    wrapping_revision: Option<u64>,
+    has_session: bool,
+    connections: Vec<Connection>,
+    reset: Option<Reset>,
+    pending_migration: Option<Pending>,
+}
+
+fn native(db: &Database) -> Result<NativeState, E> {
+    SecretRouter::probe(
+        db.provider_secrets.native_backend(),
+        None,
+        SecretPurpose::CodexApiKey,
+    )
+}
+fn connections(db: &Database) -> Result<Vec<(Connection, ProviderCredentialRecord)>, E> {
+    let mut rows = vec![];
+    for (id, p) in db.get_all_providers("codex").map_err(|_| E::Storage)? {
+        let Some(key) = p
+            .settings_config
+            .get("credentialRef")
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        if !is_safe_opaque_id(&id) {
+            return Err(E::Integrity);
+        }
+        let record = db
+            .provider_credential(key, &id)
+            .map_err(|_| E::Integrity)?
+            .ok_or(E::Missing)?;
+        let storage = match &record.storage {
+            None => "native",
+            Some(CredentialStorage::Local(_)) => "localVault",
+            #[cfg(any(test, target_os = "macos"))]
+            Some(CredentialStorage::Wrapped(_)) => "wrapped",
+        };
+        rows.push((
+            Connection {
+                provider_id: id,
+                name: sanitize_display_name(&p.name),
+                storage,
+                can_migrate: false,
+            },
+            record,
+        ));
+    }
+    Ok(rows)
+}
+
+fn local_references(rows: &[(Connection, ProviderCredentialRecord)]) -> Vec<(String, String)> {
+    let mut ids: Vec<_> = rows
+        .iter()
+        .filter(|(c, _)| c.storage == "localVault")
+        .map(|(c, r)| (c.provider_id.clone(), r.id.clone()))
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn overview(db: &Database, reset: Option<Reset>) -> Result<VaultOverview, E> {
+    let stores = &db.credential_stores;
+    let vault = stores.local.status()?;
+    let native = native(db)?;
+    let mut rows = connections(db)?;
+    let mut pending_migration = None;
+    if vault.state == VaultState::Unlocked {
+        if let Some(pending) = stores.local.pending_migration()? {
+            let (c,_)=rows.iter().find(|(_,r)|{
+                r.handle==pending.target && r.storage.is_none() ||
+                matches!(&r.storage,Some(CredentialStorage::Local(b)) if b==&pending.binding)
+            }).ok_or(E::MigrationPending)?;
+            pending_migration = Some(Pending {
+                provider_id: c.provider_id.clone(),
+                revision: pending.expected_revision,
+                operation_id: pending.operation_id,
+            });
+        }
+        for (c, r) in &mut rows {
+            c.can_migrate = pending_migration.is_none()
+                && r.status == "ready"
+                && c.storage == "localVault"
+                && native == NativeState::Ready;
+        }
+    }
+    #[cfg(any(test, target_os = "macos"))]
+    let wrapping_revision = stores.wrapped.revision().ok();
+    #[cfg(not(any(test, target_os = "macos")))]
+    let wrapping_revision = None;
+    Ok(VaultOverview {
+        native,
+        vault,
+        wrapping_revision,
+        has_session: stores.has_session(),
+        connections: rows.into_iter().map(|(c, _)| c).collect(),
+        reset,
+        pending_migration,
+    })
+}
+
+fn act(db: &Database, request: VaultAction) -> Result<VaultOverview, E> {
+    let stores = &db.credential_stores;
+    let local = &stores.local;
+    let mut reset = None;
+    match request {
+        VaultAction::Create {
+            operation_id,
+            revision,
+            passphrase,
+            risk_acknowledged,
+        } => {
+            let pass = Zeroizing::new(passphrase);
+            SecretRouter::choose(native(db)?, StorageChoice::LocalVault, false)?;
+            local.create(&operation_id, revision, pass, risk_acknowledged)?;
+        }
+        VaultAction::Unlock { passphrase } => {
+            local.unlock(Zeroizing::new(passphrase))?;
+        }
+        VaultAction::ChangePassphrase {
+            operation_id,
+            revision,
+            passphrase,
+            risk_acknowledged,
+        } => {
+            local.change_passphrase(
+                &operation_id,
+                revision,
+                Zeroizing::new(passphrase),
+                risk_acknowledged,
+            )?;
+        }
+        VaultAction::SessionOnly { base_url, api_key } => {
+            let key = Zeroizing::new(api_key);
+            let rows = connections(db)?;
+            SecretRouter::choose(
+                native(db)?,
+                StorageChoice::SessionOnly,
+                rows.iter()
+                    .any(|(c, _)| c.provider_id == "fyagent-v2-quick-setup-codex"),
+            )?;
+            crate::services::provider_api::ensure_generic_api_allowed(&base_url, &key)
+                .map_err(|_| E::InvalidInput)?;
+            stores.start_session(&base_url, key)?;
+        }
+        VaultAction::Lock => stores.lock_all(),
+        VaultAction::ClearSession => stores.clear_session(),
+        VaultAction::SetIdle { seconds } => {
+            if !(60..=3600).contains(&seconds) {
+                return Err(E::InvalidInput);
+            }
+            local.set_idle_seconds(seconds)?;
+            local.user_activity();
+        }
+        VaultAction::Migrate {
+            operation_id,
+            revision,
+            provider_id,
+        } => {
+            if !is_safe_opaque_id(&provider_id) {
+                return Err(E::InvalidInput);
+            }
+            ProviderCredentials::migrate_to_native(db, &provider_id, &operation_id, revision)?;
+        }
+        VaultAction::PrepareReset => {
+            let _guard = db.provider_secret_guard.lock().map_err(|_| E::Busy)?;
+            let rows = connections(db)?;
+            let preview = local.prepare_reset()?;
+            let mut provider_ids = vec![];
+            let mut headers = 0;
+            let mut unmatched = 0;
+            for binding in preview.bindings {
+                if binding.purpose() == SecretPurpose::CustomHeaderSecret {
+                    headers += 1;
+                    continue;
+                }
+                if let Some((c, _)) = rows.iter().find(
+                    |(_, r)| matches!(&r.storage,Some(CredentialStorage::Local(b)) if b==&binding),
+                ) {
+                    provider_ids.push(c.provider_id.clone());
+                } else {
+                    unmatched += 1
+                }
+            }
+            *stores.reset_scope.lock().map_err(|_| E::Busy)? = Some(local_references(&rows));
+            reset = Some(Reset {
+                confirmation_id: preview.confirmation_id,
+                expected_revision: preview.expected_revision,
+                provider_ids,
+                headers,
+                unmatched,
+            });
+        }
+        VaultAction::Reset {
+            operation_id,
+            revision,
+            confirmation_id,
+            acknowledged,
+        } => {
+            let _guard = db.provider_secret_guard.lock().map_err(|_| E::Busy)?;
+            let rows = connections(db)?;
+            if stores.reset_scope.lock().map_err(|_| E::Busy)?.take()
+                != Some(local_references(&rows))
+            {
+                return Err(E::Stale);
+            }
+            local.reset(&operation_id, revision, &confirmation_id, acknowledged)?;
+            stores.clear_session();
+        }
+    }
+    overview(db, reset)
+}
+
+async fn dispatch(db: Arc<Database>, action: Option<VaultAction>) -> Result<VaultOverview, E> {
+    tauri::async_runtime::spawn_blocking(move || match action {
+        None => overview(&db, None),
+        Some(request) => act(&db, request),
+    })
+    .await
+    .map_err(|_| E::Storage)?
+}
+#[tauri::command]
+pub(crate) async fn get_credential_vault_status(
+    state: State<'_, AppState>,
+) -> Result<VaultOverview, E> {
+    dispatch(state.db.clone(), None).await
+}
+#[tauri::command]
+pub(crate) async fn manage_credential_vault(
+    state: State<'_, AppState>,
+    request: VaultAction,
+) -> Result<VaultOverview, E> {
+    dispatch(state.db.clone(), Some(request)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::secret::{MemoryFailureMode, MemorySecretBackend, SecretService};
+    #[test]
+    fn unavailable_only_session_is_exactly_scoped_and_forgets_on_lock() {
+        let mut db = Database::memory().unwrap();
+        let native = MemorySecretBackend::new();
+        db.provider_secrets = SecretService::new(Box::new(native.clone()));
+        let url = "https://example.invalid/v1";
+        let action = || VaultAction::SessionOnly {
+            base_url: url.into(),
+            api_key: "fixture-volatile".into(),
+        };
+        let writes = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        assert!(act(&db, action()).is_err());
+        native.set_mode(MemoryFailureMode::Unavailable);
+        assert!(act(&db, action()).unwrap().has_session);
+        assert!(db
+            .credential_stores
+            .session_key("https://example.invalid/other")
+            .is_err());
+        assert!(db
+            .credential_stores
+            .session_key("https://elsewhere.invalid/v1")
+            .is_err());
+        assert!(db.credential_stores.session_key(url).unwrap().as_str() == "fixture-volatile");
+        let serialized = serde_json::to_string(&overview(&db, None).unwrap()).unwrap();
+        assert!(!serialized.contains("fixture-volatile"));
+        assert!(!act(&db, VaultAction::Lock).unwrap().has_session);
+        assert!(db.credential_stores.session_key(url).is_err());
+        assert_eq!(
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            writes
+        );
+    }
+
+    #[test]
+    fn manager_rejects_untyped_or_ambiguous_destinations() {
+        for bad in [
+            r#"{"kind":"sessionOnly","apiKey":"fixture","baseUrl":"https://example.invalid","requiresDisk":true}"#,
+            r#"{"kind":"unlock","passphrase":"fixture","binding":"not-a-handle"}"#,
+            r#"{"kind":"reset","revision":4}"#,
+        ] {
+            assert!(serde_json::from_str::<VaultAction>(bad).is_err())
+        }
+    }
+}

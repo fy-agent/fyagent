@@ -118,6 +118,7 @@ import type { ChangeSnapshotsPort } from "./change-snapshots";
 import type { GrokToolingPort } from "./grok-tooling";
 import type { OmpModelsPort } from "./omp";
 import type { UsageQuotaPort } from "./usage-quota";
+import type { WriteRequest } from "./write-receipts";
 
 export interface AgentCatalogPort {
   get(): Promise<AgentCatalogResult>;
@@ -217,6 +218,7 @@ export interface ProvidersPort {
   ): Promise<BatchProviderPreviewResult>;
   applyBatchSetup(
     request: BatchProviderApplyRequest,
+    write?: WriteRequest,
   ): Promise<BatchProviderApplyResult>;
   getModelHealthOverview(): Promise<ModelHealthOverview>;
   previewCloneModelConfig(
@@ -247,6 +249,7 @@ export interface ProvidersPort {
   applyQuickSetupWithResult(
     request: ProviderQuickSetupRequest,
     app: ProviderAppId,
+    write?: WriteRequest,
   ): Promise<ProviderMutationResult<ProviderSwitchResult>>;
   fetchModels(baseUrl: string, apiKey: string): Promise<FetchedModelRef[]>;
   checkReachability(baseUrl: string): Promise<ReachabilityResult>;
@@ -289,6 +292,7 @@ export interface OpenCodeModelsPort {
   ): Promise<FetchedModelList>;
   saveModels(
     request: OpenCodeSaveModelsRequest,
+    write?: WriteRequest,
   ): Promise<OpenCodeSaveModelsResult>;
   checkReachability(baseUrl: string): Promise<ReachabilityResult>;
   checkModel(request: ModelProbeRequest): Promise<ModelProbeResult>;

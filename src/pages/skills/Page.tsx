@@ -50,12 +50,7 @@ import {
   type ResourceMatrixSkippedChange,
   type ResourceMatrixTarget,
 } from "../../shared/features/controls/ResourceAssignmentMatrix";
-import {
-  executeBatchAssignmentWithSnapshot,
-  type BulkAssignmentItem,
-  type BulkAssignmentPlan,
-  type BulkAssignmentResult,
-} from "../../shared/features/bulk-assignment";
+import { type BulkAssignmentItem } from "../../shared/features/bulk-assignment";
 import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import {
@@ -167,7 +162,7 @@ export function SkillsPage() {
   const installedQuery = useInstalledSkills();
   const updatesQuery = useSkillUpdates(false);
   const targetInstallStates = useAssignmentTargetInstallStates(
-    tab === "installed" && layoutMode === "matrix",
+    bulkOpen || (tab === "installed" && layoutMode === "matrix"),
   );
   const installed = useMemo(
     () => installedQuery.data ?? [],
@@ -333,53 +328,6 @@ export function SkillsPage() {
     readOnlyTargets: (skill as InstalledSkill & { readOnlyTargets?: string[] })
       .readOnlyTargets,
   });
-  const executeAssignment = async (
-    plan: BulkAssignmentPlan,
-    onResult: (result: BulkAssignmentResult) => void,
-  ) => {
-    if (writeLock.current)
-      throw new UserFacingError("另一项操作仍在执行，请稍后重新预览。");
-    writeLock.current = true;
-    setBusy(true);
-    try {
-      const outcome = await executeBatchAssignmentWithSnapshot(
-        plan,
-        async () => (await ports.skills.getInstalled()).map(bulkItem),
-        (args) =>
-          ports.changeSnapshots.batchToggleSkillApp(
-            args.expectedIdentities
-              ? {
-                  operations: args.ids.map((id) => ({
-                    id,
-                    target: args.target,
-                    enabled: args.enabled,
-                    ...(args.expectedIdentities?.[id]
-                      ? { expectedIdentity: args.expectedIdentities[id] }
-                      : {}),
-                  })),
-                }
-              : args,
-          ),
-        onResult,
-      );
-      if (isChangeSnapshotId(outcome.snapshotId)) {
-        const count =
-          outcome.changedCount > 0 ? outcome.changedCount : plan.items.length;
-        notifyUndoableChange({
-          snapshotId: outcome.snapshotId,
-          summary: `${plan.enabled ? "批量分配" : "取消分配"} ${count} 个 Skill`,
-          apps: [plan.target],
-        });
-      }
-    } finally {
-      try {
-        await refreshAll();
-      } finally {
-        setBusy(false);
-        writeLock.current = false;
-      }
-    }
-  };
   const applyMatrixChanges = async (
     changes: readonly ResourceMatrixChange[],
   ): Promise<ResourceMatrixApplyOutcome> => {
@@ -880,8 +828,8 @@ export function SkillsPage() {
             originRef={dialogOriginRef}
             busy={busy}
             items={installed.map(bulkItem)}
+            targetInstallStates={targetInstallStates}
             onClose={() => setBulkOpen(false)}
-            onExecute={executeAssignment}
           />
         )}
       </AnimatePresence>

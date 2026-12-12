@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 
 use crate::app_config::AppType;
 use crate::provider::Provider;
+use crate::services::provider::headers::{
+    HeaderApply, HeaderCode, HeaderContext, HeaderDraft, HeaderError, HeaderPlan,
+};
 use crate::services::provider::{
     build_codex_switch_target_live_projection, inspect_codex_switch_environment,
     QUICK_SETUP_CODEX_PROVIDER_ID,
@@ -60,7 +63,7 @@ pub(crate) struct CodexSwitchInspection {
     pub live_projection_available: bool,
     pub target_projection_digest: String,
     pub baseline_digest: String,
-    pub preserved_strict_login: bool,
+    pub secret_capability: SecretCapabilityResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,10 +274,7 @@ impl ChangePlanService {
         let _provider_guard = ProviderService::lock_provider_mutation(state, &AppType::Codex);
         let adapter = CodexProviderSwitchAdapter::for_plan(state, target_provider_id);
         let inspection = adapter.inspect()?;
-        let secret_capability = prove_codex_target_credential_capability(state, &inspection);
-        if secret_capability != SecretCapabilityResult::NoNewCredentialMaterial {
-            return Err(ChangePlanErrorCode::SecretDependencyUnavailable);
-        }
+        let secret_capability = inspection.secret_capability;
         if inspection.is_fully_target() {
             return Err(ChangePlanErrorCode::TargetAlreadyCurrent);
         }
@@ -285,6 +285,7 @@ impl ChangePlanService {
         }
         let plan_fields = adapter.plan(&inspection);
         let public = ChangePlan {
+            request_header_preview: None,
             plan_id: uuid::Uuid::new_v4().to_string(),
             operation: ChangeOperation::CodexProviderSwitch,
             target_provider_id: target_provider_id.to_string(),
@@ -333,6 +334,74 @@ impl ChangePlanService {
         Self::plan_codex_upsert_at(state, provider, chrono::Utc::now().timestamp())
     }
 
+    pub(crate) fn plan_codex_upsert_with_headers(
+        state: &AppState,
+        mut provider: Provider,
+        draft: HeaderDraft,
+        context: HeaderContext,
+    ) -> Result<ChangePlan, HeaderError> {
+        if provider.id != QUICK_SETUP_CODEX_PROVIDER_ID
+            || state
+                .proxy_service
+                .detect_takeover_in_live_config_for_app(&AppType::Codex)
+            || futures::executor::block_on(state.db.get_live_backup("codex"))
+                .map_err(|_| HeaderCode::Storage)?
+                .is_some()
+        {
+            return Err(HeaderCode::UnsupportedClient.into());
+        }
+        let plan = HeaderPlan::preview(state, &provider, draft, context)?;
+        provider
+            .meta
+            .get_or_insert_with(Default::default)
+            .native_header_plan = Some(plan.clone());
+        let mut public = Self::plan_codex_upsert(state, provider).map_err(|code| match code {
+            ChangePlanErrorCode::CredentialReadFailed | ChangePlanErrorCode::MissingApiKey => {
+                HeaderCode::CredentialMissing
+            }
+            ChangePlanErrorCode::Stale => HeaderCode::Stale,
+            _ => HeaderCode::InvalidInput,
+        })?;
+        public.request_header_preview = Some(plan.preview.clone());
+        Ok(public)
+    }
+
+    pub(crate) fn with_header_approval(
+        state: &AppState,
+        plan_id: &str,
+        plan_digest: &str,
+        approval: HeaderApply,
+        context: HeaderContext,
+        run: impl FnOnce() -> Result<ApplyChangePlanOutcome, ChangePlanErrorCode>,
+    ) -> Result<ApplyChangePlanOutcome, HeaderError> {
+        let stored = state
+            .db
+            .get_stored_change_plan(plan_id)
+            .map_err(|_| HeaderCode::Storage)?
+            .ok_or(HeaderCode::PreviewExpired)?;
+        if stored.public.plan_digest != plan_digest
+            || stored.public.operation != ChangeOperation::CodexProviderUpsertAndSwitch
+        {
+            return Err(HeaderCode::Stale.into());
+        }
+        if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)
+            .map_err(|_| HeaderCode::Unknown)?
+        {
+            approval.check_replay(state, &context, plan_id)?;
+            return Ok(existing);
+        }
+        let provider = clone_upsert_draft(plan_id)
+            .map_err(|_| HeaderCode::Storage)?
+            .ok_or(HeaderCode::PreviewExpired)?;
+        let plan = provider
+            .meta
+            .as_ref()
+            .and_then(|m| m.native_header_plan.as_ref())
+            .ok_or(HeaderCode::Stale)?;
+        let _approval = plan.authorize(plan_id, state, &provider, approval, context)?;
+        run().map_err(|_| HeaderCode::Unknown.into())
+    }
+
     pub(crate) fn plan_codex_upsert_at(
         state: &AppState,
         provider: Provider,
@@ -351,20 +420,22 @@ impl ChangePlanService {
         let mut provider = crate::services::provider::ProviderCredentials::merge_edit(
             &state.db, "codex", &provider,
         )
-        .map_err(|_| ChangePlanErrorCode::SecretDependencyUnavailable)?;
+        .map_err(credential_failure)?;
         crate::codex_config::prepare_codex_provider_features_for_save(
             &mut provider,
             !existing_reserved_row,
         )
-        .map_err(|_| ChangePlanErrorCode::InvalidTarget)?;
+        .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
         let adapter =
             CodexProviderUpsertAdapter::for_plan(state, provider.clone(), existing_reserved_row);
         let inspection = adapter.inspect()?;
-        let secret_capability = prove_codex_target_credential_capability(state, &inspection);
-        if secret_capability != SecretCapabilityResult::NoNewCredentialMaterial {
-            return Err(ChangePlanErrorCode::SecretDependencyUnavailable);
-        }
-        if inspection.is_fully_target() {
+        let secret_capability = inspection.secret_capability;
+        if inspection.is_fully_target()
+            && !provider
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.native_header_plan.is_some())
+        {
             return Err(ChangePlanErrorCode::TargetAlreadyCurrent);
         }
 
@@ -374,6 +445,7 @@ impl ChangePlanService {
         }
         let plan_fields = adapter.plan(&inspection);
         let public = ChangePlan {
+            request_header_preview: None,
             plan_id: uuid::Uuid::new_v4().to_string(),
             operation: ChangeOperation::CodexProviderUpsertAndSwitch,
             target_provider_id: provider.id.clone(),
@@ -436,6 +508,7 @@ impl ChangePlanService {
         let plan_fields = adapter.plan(&inspection);
         let secret_capability = SecretCapabilityResult::NoNewCredentialMaterial;
         let public = ChangePlan {
+            request_header_preview: None,
             plan_id: uuid::Uuid::new_v4().to_string(),
             operation: ChangeOperation::WorkbuddyModelsSave,
             target_provider_id: WORKBUDDY_MODELS_TARGET_ID.to_string(),
@@ -741,13 +814,6 @@ impl ChangePlanService {
             Ok(observed) => observed,
             Err(error) => return Ok(ApplyChangePlanOutcome::rejected(error)),
         };
-        if prove_codex_target_credential_capability(state, &observed)
-            != SecretCapabilityResult::NoNewCredentialMaterial
-        {
-            return Ok(ApplyChangePlanOutcome::rejected(
-                ChangePlanErrorCode::SecretDependencyUnavailable,
-            ));
-        }
         let captured = adapter.snapshot(&observed);
         let expected = CodexSwitchSnapshot {
             baseline_digest: stored.public.baseline_digest.clone(),
@@ -979,6 +1045,7 @@ impl ChangePlanService {
         let secret_capability = SecretCapabilityResult::NoNewCredentialMaterial;
         let now = chrono::Utc::now().timestamp();
         let public = ChangePlan {
+            request_header_preview: None,
             plan_id: uuid::Uuid::new_v4().to_string(),
             operation,
             target_provider_id: WORKBUDDY_MODELS_TARGET_ID.to_string(),
@@ -1837,14 +1904,14 @@ pub(crate) fn inspect_codex_intended_provider(
         return Err(ChangePlanErrorCode::InvalidTarget);
     }
     let Some(target_settings) = target.settings_config.as_object() else {
-        return Err(ChangePlanErrorCode::InvalidTarget);
+        return Err(ChangePlanErrorCode::InvalidConfiguration);
     };
     if let Some(config_value) = target_settings.get("config") {
         let Some(config_text) = config_value.as_str() else {
-            return Err(ChangePlanErrorCode::InvalidTarget);
+            return Err(ChangePlanErrorCode::InvalidConfiguration);
         };
         if config_text.parse::<toml::Table>().is_err() {
-            return Err(ChangePlanErrorCode::InvalidTarget);
+            return Err(ChangePlanErrorCode::InvalidConfiguration);
         }
     }
     let db_current_provider_id = validate_optional_provider_id(
@@ -1878,17 +1945,26 @@ pub(crate) fn inspect_codex_intended_provider(
                 .and_then(|provider| provider_definition_digest(&provider))
         })
         .transpose()?;
-    let target_definition_digest = provider_definition_digest(&target)?;
-    let environment = inspect_codex_switch_environment(state)
-        .map_err(|_| ChangePlanErrorCode::SecretDependencyUnavailable)?;
-    let live_projection = credential_neutral_codex_projection(&environment.live_settings)?;
+    let target_definition_digest = provider_definition_digest(&target)
+        .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
+    let environment = inspect_codex_switch_environment(state).map_err(credential_failure)?;
+    // Inspect before building the live projection, which also requires a key.
+    // Both preview and apply must return the same cause without starting a writer.
+    let secret_capability = prove_codex_target_credential_capability(
+        state,
+        &target,
+        environment.preserved_strict_login,
+    )?;
+    let live_projection = credential_neutral_codex_projection(&environment.live_settings)
+        .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
     let codex_home = crate::codex_config::get_codex_config_dir();
     let live_projection_digest = codex_live_projection_digest(&codex_home, &live_projection);
     let live_projection_available = true;
     let target_live_projection =
         build_codex_switch_target_live_projection(state, &target, &environment)
-            .map_err(|_| ChangePlanErrorCode::SecretDependencyUnavailable)?;
-    let target_projection = credential_neutral_codex_projection(&target_live_projection)?;
+            .map_err(credential_failure)?;
+    let target_projection = credential_neutral_codex_projection(&target_live_projection)
+        .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
     let target_projection_digest = codex_live_projection_digest(&codex_home, &target_projection);
     let baseline_digest = digest_serializable(
         "fyagent.change-plan.baseline.v2",
@@ -1903,6 +1979,15 @@ pub(crate) fn inspect_codex_intended_provider(
             switch_mode_code: environment.mode_code(),
         },
     )?;
+    let baseline_digest = if let Some(storage) = target.meta.as_ref().and_then(|m| m.native_storage)
+    {
+        digest_serializable(
+            "fyagent.change-plan.credential-placement.v1",
+            &(&baseline_digest, storage),
+        )?
+    } else {
+        baseline_digest
+    };
     Ok(CodexSwitchInspection {
         db_current_provider_id,
         device_current_provider_id,
@@ -1912,7 +1997,7 @@ pub(crate) fn inspect_codex_intended_provider(
         live_projection_available,
         target_projection_digest,
         baseline_digest,
-        preserved_strict_login: environment.preserved_strict_login,
+        secret_capability,
     })
 }
 
@@ -2018,28 +2103,60 @@ pub(crate) fn write_workbuddy_save_locked(
     }
 }
 
+fn credential_failure(error: crate::error::AppError) -> SecretDependencyReason {
+    use crate::error::AppError;
+    // Only native, closed error codes are evidence of an inaccessible credential.
+    // Never parse upstream text, surface a binding ID or guess that the store is locked.
+    match error {
+        AppError::Message(code)
+            if matches!(
+                code.as_str(),
+                "provider_secret_locked"
+                    | "provider_secret_denied"
+                    | "provider_secret_missing"
+                    | "provider_secret_unavailable"
+                    | "provider_secret_operation_failed"
+                    | "provider_secret_revoked"
+            ) =>
+        {
+            SecretDependencyReason::CredentialReadFailed
+        }
+        AppError::Io { .. }
+        | AppError::IoContext { .. }
+        | AppError::Database(_)
+        | AppError::Lock(_) => SecretDependencyReason::CredentialReadFailed,
+        _ => SecretDependencyReason::InvalidConfiguration,
+    }
+}
+
 fn prove_codex_target_credential_capability(
     state: &AppState,
-    inspection: &CodexSwitchInspection,
-) -> SecretCapabilityResult {
-    let Ok(resolved) = crate::services::provider::ProviderCredentials::resolve(
-        &state.db,
-        "codex",
-        &inspection.target,
-    ) else {
-        return SecretCapabilityResult::SecretDependencyUnavailable;
-    };
+    target: &Provider,
+    preserved_strict_login: bool,
+) -> Result<SecretCapabilityResult, SecretDependencyReason> {
+    use SecretDependencyReason::{InvalidConfiguration, ManagedBindingUnavailable, MissingApiKey};
+    let resolved =
+        crate::services::provider::ProviderCredentials::resolve(&state.db, "codex", target)
+            .map_err(credential_failure)?;
     let provider = &resolved;
+    let available = SecretCapabilityResult::NoNewCredentialMaterial;
     if ProviderService::managed_proxy_account_is_ready(state, provider) {
-        return prove_managed_proxy_switch_shape(provider);
+        return ProviderService::managed_proxy_codex_shape_is_valid(provider)
+            .then_some(available)
+            .ok_or(InvalidConfiguration);
     }
-    if provider
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.auth_binding.as_ref())
-        .is_some_and(|binding| binding.source == crate::provider::AuthBindingSource::ManagedAccount)
+    if provider.uses_managed_account_auth()
+        || provider.is_xai_oauth()
+        || provider.is_codex_oauth()
+        || provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.auth_binding.as_ref())
+            .is_some_and(|binding| {
+                binding.source == crate::provider::AuthBindingSource::ManagedAccount
+            })
     {
-        return SecretCapabilityResult::SecretDependencyUnavailable;
+        return Err(ManagedBindingUnavailable);
     }
     if provider
         .meta
@@ -2047,52 +2164,40 @@ fn prove_codex_target_credential_capability(
         .and_then(|meta| meta.provider_type.as_deref())
         .is_some()
     {
-        return SecretCapabilityResult::SecretDependencyUnavailable;
+        return Err(InvalidConfiguration);
     }
-
-    let Some(settings) = provider.settings_config.as_object() else {
-        return SecretCapabilityResult::SecretDependencyUnavailable;
-    };
-    let Some(auth) = settings.get("auth").filter(|value| value.is_object()) else {
-        return SecretCapabilityResult::SecretDependencyUnavailable;
-    };
-    let Some(config_text) = settings.get("config").and_then(Value::as_str) else {
-        return SecretCapabilityResult::SecretDependencyUnavailable;
-    };
-    if config_text.parse::<toml::Table>().is_err() {
-        return SecretCapabilityResult::SecretDependencyUnavailable;
+    let settings = provider
+        .settings_config
+        .as_object()
+        .ok_or(InvalidConfiguration)?;
+    let auth = settings
+        .get("auth")
+        .filter(|v| v.is_object())
+        .ok_or(InvalidConfiguration)?;
+    let config = settings
+        .get("config")
+        .and_then(Value::as_str)
+        .ok_or(InvalidConfiguration)?;
+    if auth
+        .get("OPENAI_API_KEY")
+        .is_some_and(|k| !k.is_null() && !k.is_string())
+        || config.parse::<toml::Table>().is_err()
+    {
+        return Err(InvalidConfiguration);
     }
-
-    let target_has_key =
-        crate::codex_config::extract_codex_api_key(Some(auth), Some(config_text)).is_some();
     if crate::proxy::providers::is_codex_official_provider(provider) {
-        // Request-source selection never projects a Provider's saved login.
-        // Official credentials must already exist in the consumer; selecting a
-        // different account goes through the separately confirmed Auth action.
-        return if inspection.preserved_strict_login {
-            SecretCapabilityResult::NoNewCredentialMaterial
-        } else {
-            SecretCapabilityResult::SecretDependencyUnavailable
-        };
+        // A saved login is never a substitute for the consumer's verified session.
+        return preserved_strict_login
+            .then_some(available)
+            .ok_or(ManagedBindingUnavailable);
     }
-
-    if provider.category.as_deref() == Some("official") || provider.uses_managed_account_auth() {
-        return SecretCapabilityResult::SecretDependencyUnavailable;
+    if provider.category.as_deref() == Some("official") {
+        return Err(ManagedBindingUnavailable);
     }
-
-    if target_has_key {
-        SecretCapabilityResult::NoNewCredentialMaterial
-    } else {
-        SecretCapabilityResult::SecretDependencyUnavailable
-    }
-}
-
-fn prove_managed_proxy_switch_shape(provider: &Provider) -> SecretCapabilityResult {
-    if ProviderService::managed_proxy_codex_shape_is_valid(provider) {
-        SecretCapabilityResult::NoNewCredentialMaterial
-    } else {
-        SecretCapabilityResult::SecretDependencyUnavailable
-    }
+    crate::codex_config::extract_codex_api_key(Some(auth), Some(config))
+        .filter(|key| !key.trim().is_empty())
+        .map(|_| available)
+        .ok_or(MissingApiKey)
 }
 
 fn validate_optional_provider_id(
@@ -3078,6 +3183,67 @@ mod tests {
 
     #[test]
     #[serial]
+    fn review501_local_precheck_exposes_four_distinct_reasons_without_a_job() {
+        let (_home, _guard, db, state, _current, target) = setup_switch_state();
+        let mut missing = target.clone();
+        missing.id = "missing-key".into();
+        missing.settings_config["auth"] = json!({});
+        let mut malformed = target.clone();
+        malformed.id = "bad-shape".into();
+        malformed.settings_config["config"] = json!("invalid = [toml");
+        let mut managed = target.clone();
+        managed.id = "managed-no-account".into();
+        managed.meta = Some(crate::provider::ProviderMeta {
+            provider_type: Some("codex_oauth".into()),
+            ..Default::default()
+        });
+        for fixture in [&missing, &malformed, &managed] {
+            db.save_provider_record("codex", fixture).unwrap();
+        }
+        let bound = db.get_provider_by_id(&target.id, "codex").unwrap().unwrap();
+        let id = bound.settings_config["credentialRef"].as_str().unwrap();
+        let credential = db.provider_credential(id, &target.id).unwrap().unwrap();
+        db.provider_secrets.delete(&credential.handle).unwrap();
+        let observed = [&target, &managed, &malformed, &missing].map(|source| {
+            let failure =
+                ChangePlanService::plan_codex_switch_at(&state, &source.id, 101).unwrap_err();
+            serde_json::to_value(failure).unwrap()
+        });
+        assert_eq!(
+            json!(observed),
+            json!([
+                "credential_read_failed",
+                "managed_binding_unavailable",
+                "invalid_configuration",
+                "missing_api_key"
+            ])
+        );
+        assert!(db.list_recoverable_change_jobs().unwrap().is_empty());
+        let count: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM change_plans", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn review501_legacy_unavailable_stays_neutral_and_unknown_codes_are_rejected() {
+        let old: ChangePlanErrorCode =
+            serde_json::from_value(json!("secret_dependency_unavailable")).unwrap();
+        assert_eq!(
+            serde_json::to_value(ApplyChangePlanOutcome::rejected(old)).unwrap(),
+            json!({"kind":"rejected","errorCode":"secret_dependency_unavailable"})
+        );
+        assert!(
+            serde_json::from_value::<ChangePlanErrorCode>(json!("arbitrary_provider_reply"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[serial]
     fn credential_capability_accepts_only_extractable_unmanaged_target_material() {
         let (_home, _guard, db, state, _current, target) = setup_switch_state();
 
@@ -3101,7 +3267,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &inactive_token.id, 101),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::MissingApiKey)
         );
 
         let mut managed = target.clone();
@@ -3113,7 +3279,7 @@ mod tests {
         db.save_provider(AppType::Codex.as_str(), &managed).unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &managed.id, 102),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::ManagedBindingUnavailable)
         );
 
         let mut unknown = target.clone();
@@ -3125,7 +3291,7 @@ mod tests {
         db.save_provider(AppType::Codex.as_str(), &unknown).unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &unknown.id, 103),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::InvalidConfiguration)
         );
     }
 
@@ -3155,7 +3321,7 @@ mod tests {
         db.save_provider(AppType::Codex.as_str(), &xai).unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &xai.id, 300),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::ManagedBindingUnavailable)
         );
 
         xai.meta
@@ -3168,7 +3334,7 @@ mod tests {
         db.save_provider(AppType::Codex.as_str(), &xai).unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &xai.id, 301),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::ManagedBindingUnavailable)
         );
     }
 
@@ -3182,7 +3348,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &target.id, 100),
-            Err(ChangePlanErrorCode::InvalidTarget)
+            Err(ChangePlanErrorCode::InvalidConfiguration)
         );
 
         target.settings_config = provider("fixture", "Fixture", "gpt-target").settings_config;
@@ -3191,7 +3357,7 @@ mod tests {
             .expect("corrupt test-only live auth");
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &target.id, 101),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::InvalidConfiguration)
         );
 
         let plans: i64 = db
@@ -3233,7 +3399,7 @@ mod tests {
 
         assert_eq!(
             outcome.error_code,
-            Some(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Some(ChangePlanErrorCode::CredentialReadFailed)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -3264,7 +3430,7 @@ mod tests {
 
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &official.id, 100),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::ManagedBindingUnavailable)
         );
 
         let live = read_live_settings(AppType::Codex).unwrap();
@@ -3305,7 +3471,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             outcome.error_code,
-            Some(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Some(ChangePlanErrorCode::ManagedBindingUnavailable)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -3322,7 +3488,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &official.id, 200),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::ManagedBindingUnavailable)
         );
 
         official.settings_config["auth"] = json!({"OPENAI_API_KEY": "target-key"});
@@ -3330,7 +3496,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &official.id, 201),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::ManagedBindingUnavailable)
         );
 
         official.settings_config["auth"] = json!({});
@@ -3351,7 +3517,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &official.id, 202),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::ManagedBindingUnavailable)
         );
     }
 
@@ -3494,7 +3660,7 @@ mod tests {
         db.save_provider(AppType::Codex.as_str(), &blocked).unwrap();
         assert_eq!(
             ChangePlanService::plan_codex_switch_at(&state, &blocked.id, 100),
-            Err(ChangePlanErrorCode::SecretDependencyUnavailable)
+            Err(ChangePlanErrorCode::MissingApiKey)
         );
         let count: i64 = db
             .conn
@@ -4222,6 +4388,119 @@ mod tests {
                 ChangeManualActionCode::ReviewConfiguration,
             ]
         );
+    }
+
+    #[test]
+    #[serial]
+    fn headers_502_change_plan_admits_only_approved_rows_and_rejects_changed_values() {
+        use crate::services::provider::headers;
+        let (home, _guard, db, state, _current, _target) = setup_switch_state();
+        std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+        let mut intended = provider(QUICK_SETUP_CODEX_PROVIDER_ID, "Gateway", "gpt-upsert");
+        intended.category = Some("custom".to_owned());
+        let context = || {
+            HeaderContext::new("isolated-v1".into(), None)
+                .with_verifier(|_| Ok("isolated-v1".into()))
+        };
+        let draft = |secret: &str| {
+            json!({
+                "target":"codex","providerId":QUICK_SETUP_CODEX_PROVIDER_ID,"expectedVersion":0,
+                "rules":[
+                    {"id":"team","name":"X-Team-Id","source":{"kind":"literal","value":"team-a"}},
+                    {"id":"gateway","name":"X-Gateway-Auth","source":{"kind":"literal","value":secret},"userMarkedSensitive":false}
+                ]
+            })
+        };
+        let canary = "synthetic-header-fixture";
+        let plan = ChangePlanService::plan_codex_upsert_with_headers(
+            &state,
+            intended.clone(),
+            serde_json::from_value(draft(canary)).unwrap(),
+            context(),
+        )
+        .unwrap();
+        let preview = plan.request_header_preview.as_ref().unwrap();
+        assert_eq!(preview.plaintext.len(), 1);
+        assert_eq!(preview.plaintext[0].id, "gateway");
+        assert!(!serde_json::to_string(&plan).unwrap().contains(canary));
+        let file = crate::config::get_app_config_dir()
+            .join("credentials-headers")
+            .join("headers.sqlite3");
+        assert!(file.starts_with(home.path()));
+        assert!(!file.exists());
+        let op = uuid::Uuid::new_v4().to_string();
+        let apply = |secret: &str, confirmed: bool| {
+            let approval=serde_json::from_value(json!({"operationId":op,"previewId":preview.preview_id,
+                "draft":draft(secret),"plaintextConfirmedIds":if confirmed{vec!["gateway"]}else{vec![]},
+                "externalRedirectRiskConfirmed":confirmed})).unwrap();
+            ChangePlanService::with_header_approval(
+                &state,
+                &plan.plan_id,
+                &plan.plan_digest,
+                approval,
+                context(),
+                || {
+                    ChangePlanService::apply_with_writers(
+                        &state,
+                        &plan.plan_id,
+                        &plan.plan_digest,
+                        |_| Err::<WriterReceipt, ()>(()),
+                        |provider| {
+                            ProviderService::apply_quick_setup_with_lock_held(
+                                &state,
+                                AppType::Codex,
+                                provider,
+                            )
+                            .map(|result| WriterReceipt {
+                                live_config_changed: result.live_config_changed,
+                            })
+                        },
+                        |_| Err::<WriterReceipt, ()>(()),
+                        |_| {},
+                    )
+                },
+            )
+        };
+        assert_eq!(
+            apply(canary, false).unwrap_err().code,
+            HeaderCode::PlaintextConfirmationRequired
+        );
+        assert_eq!(apply("changed", true).unwrap_err().code, HeaderCode::Stale);
+        assert!(!file.exists());
+        let outcome = apply(canary, true).unwrap();
+        assert_eq!(
+            outcome.job.as_ref().map(|j| j.status),
+            Some(ChangeJobStatus::Succeeded),
+            "{outcome:?}"
+        );
+        let provider = db
+            .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
+            .unwrap()
+            .unwrap();
+        assert!(!serde_json::to_string(&provider).unwrap().contains(canary));
+        assert!(!std::fs::read(&file)
+            .unwrap()
+            .windows(canary.len())
+            .any(|w| w == canary.as_bytes()));
+        let live = std::fs::read_to_string(crate::codex_config::get_codex_config_path()).unwrap();
+        assert!(live.contains(canary) && live.contains("team-a"));
+        let summary = headers::summary(&state, &context(), QUICK_SETUP_CODEX_PROVIDER_ID).unwrap();
+        let summary = serde_json::to_value(summary).unwrap();
+        assert_eq!(summary["version"], 1);
+        assert_eq!(summary["rules"][1]["source"]["kind"], "credential");
+        assert!(!summary.to_string().contains(canary));
+        assert_eq!(
+            apply(canary, true).unwrap().kind,
+            ChangeApplyOutcomeKind::IdempotentReplay
+        );
+        assert_eq!(
+            apply("different", true).unwrap_err().code,
+            HeaderCode::Stale
+        );
+        let bad =
+            HeaderContext::new("restored".into(), None).with_verifier(|_| Ok("restored".into()));
+        assert!(headers::summary(&state, &bad, QUICK_SETUP_CODEX_PROVIDER_ID).is_err());
+        assert!(headers::guard_direct(&provider).is_err());
     }
 
     #[test]

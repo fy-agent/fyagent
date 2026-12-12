@@ -117,16 +117,22 @@ accessToken?, refreshToken?, idToken?, tokenType?,
 grantedScopes, issuedAt?, expiresAt?
 ```
 
-At least one of access/refresh/id is required. Encoded UTF-8 JSON must fit
-`MAX_SECRET_BYTES` (2560), the Windows generic-credential blob cap. Tokens
-are never truncated and never spilled to a second file. When the encoded
-bundle would exceed 2560, omit `idToken` only for grants where it is optional.
-Codex native login and switch-away require a lossless bundle. Fail before
-provisioning or overwriting the current session if it cannot fit. Never discard
-`accessToken`: the shared encoder has no consumer context and OpenCode cannot use refresh-only
-projections. Fail before native write with `credential_too_large` if the
-remaining fields exceed 2560; reject NUL. Existing refresh-only proxy bundles
-can still use the FyAgent refresh path.
+At least one of access/refresh/id is required. Preserve all grant fields including
+the Codex ID token. Reject NUL or a logical grant over 16 KiB before admission.
+Every physical OS record still respects the Windows 2,560 byte ceiling. Legacy
+single-item grants remain readable. Larger grants use two bounded sets of
+OS-only ciphertext fragments and an atomic OS head holding a fresh XChaCha20-
+Poly1305 key and nonce. Authenticate against the parent reference, verify the
+inactive set before switching the head and verify the head after writing. A
+partial write cannot release mixed generations. Revoke the head first on
+deletion and retry both fragment sets. No app database, local vault, session
+fallback or exported archive may contain any of these records.
+
+A new login retires its predecessor through a durable OS intent before
+publication. Recovery may activate only a matching, verified successor. A
+prior generation observed after restart stays suspended. Legacy OpenAI
+workspace identifiers alone cannot identify a member. Keep unidentified
+rows separate, require reauthentication and do not make them default.
 
 Proxy resolution:
 
@@ -372,8 +378,16 @@ mutation IPC or create another account authority.
 
 `managed_auth_*` tables are local-only in the WebDAV skip/preserve sets.
 Opaque SecretRef values are device-bound; syncing them to another machine
-must not be treated as a portable login. Full SQL export may include
-metadata and must never include token columns.
+must not be treated as a portable login. SQL exports exclude login rows, including
+identity, migration, connection and default rows. For both SQL and binary
+restore, discard the candidate's authority rows and stage the live rows
+under the database lock. Before publication verify the OS installation
+and revision on both sides of staging, each grant's exact version and
+owner binding, and the credential ID, provider and generation in its native
+payload. Missing or stale evidence requires a new login. Clear affected
+defaults, stop dependent connections, and return a reauthentication warning.
+Never resolve an OS handle from an imported row. Route bindings use a
+separate native-only generation renewed at every database replacement.
 
 ## 4. Validation & Error Matrix
 
@@ -382,7 +396,7 @@ metadata and must never include token columns.
 | unsupported host / locked / denied vault                                                                                                         | fail-closed overview; old JSON not renamed                                   |
 | reserved SecretRef not yet in SQLite                                                                                                             | reject; do not call native create                                            |
 | create/replace readback or typed decode fails                                                                                                    | keep provisioning/secret_missing; no plaintext fallback                      |
-| encoded bundle still exceeds 2560 after omitting optional id token, or contains NUL                                                      | reject before native write                                                   |
+| lossless encoded grant exceeds 16 KiB, or contains NUL                                                      | reject before native write                                                   |
 | refresh_owner is not `fyagent`                                                                                                                   | resolver conflict; no refresh                                                |
 | CAS generation/owner mismatch                                                                                                                    | discard late result; store unchanged                                         |
 | Copilot v1 JSON without identity                                                                                                                 | that source `blocked`; other sources continue                                |

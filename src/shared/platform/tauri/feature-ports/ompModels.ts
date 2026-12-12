@@ -6,6 +6,7 @@ import {
   OMP_FILE_STATUSES,
   OmpPortError,
   classifyOmpNativeError,
+  ompErrorCodeFromReceipt,
   type OmpApplyConfirmation,
   type OmpCliDiscovery,
   type OmpConfigRead,
@@ -16,6 +17,7 @@ import {
   type OmpSaveRequest,
   type OmpSaveResult,
 } from "../../../features/omp";
+import type { WriteRequest } from "../../../features/write-receipts";
 import {
   hasRequiredAndOptionalKeys,
   hasExactKeys,
@@ -23,6 +25,11 @@ import {
   isRecord,
   isStringArray,
 } from "./validation";
+import {
+  assertWriteRequest,
+  parseRejectionReceipt,
+  parseTargetReceipt,
+} from "./writeReceipts";
 
 function parseModelSummary(value: unknown): OmpModelSummary {
   if (
@@ -180,7 +187,7 @@ function parseOmpSaveResult(value: unknown): OmpSaveResult {
         "modelsWritten",
         "configWritten",
       ],
-      ["snapshotId"],
+      ["snapshotId", "receipt"],
     ) ||
     (value.snapshotId != null && !isChangeSnapshotId(value.snapshotId)) ||
     typeof value.modelsPath !== "string" ||
@@ -193,8 +200,27 @@ function parseOmpSaveResult(value: unknown): OmpSaveResult {
   ) {
     throw new OmpPortError("unknown");
   }
+  let receipt: OmpSaveResult["receipt"];
+  if (value.receipt !== undefined) {
+    try {
+      receipt = parseTargetReceipt(value.receipt, "omp");
+    } catch {
+      throw new OmpPortError("unknown");
+    }
+    if (receipt.outcome !== "confirmed") {
+      throw new OmpPortError("unknown", receipt);
+    }
+    if (
+      typeof value.snapshotId === "string" &&
+      receipt.snapshotId !== undefined &&
+      receipt.snapshotId !== value.snapshotId
+    ) {
+      throw new OmpPortError("unknown");
+    }
+  }
   return {
     ...(value.snapshotId !== undefined ? { snapshotId: value.snapshotId } : {}),
+    ...(receipt !== undefined ? { receipt } : {}),
     modelsPath: value.modelsPath,
     configPath: value.configPath,
     modelsRevision: value.modelsRevision,
@@ -206,6 +232,25 @@ function parseOmpSaveResult(value: unknown): OmpSaveResult {
   };
 }
 
+function assertOmpWriteRequest(
+  confirmation: OmpApplyConfirmation,
+  write: WriteRequest,
+): WriteRequest {
+  let checked: WriteRequest;
+  try {
+    checked = assertWriteRequest(write, "omp");
+  } catch {
+    throw new OmpPortError("invalid_input");
+  }
+  if (
+    checked.previewId !== confirmation.planId ||
+    checked.requestDigest !== confirmation.planDigest
+  ) {
+    throw new OmpPortError("invalid_input");
+  }
+  return checked;
+}
+
 async function runOmpInvoke<T>(
   call: () => Promise<unknown>,
   parse: (raw: unknown) => T,
@@ -215,6 +260,28 @@ async function runOmpInvoke<T>(
     return parse(raw);
   } catch (error) {
     if (error instanceof OmpPortError) throw error;
+    throw new OmpPortError(classifyOmpNativeError(error));
+  }
+}
+
+async function runOmpApplyInvoke(
+  call: () => Promise<unknown>,
+): Promise<OmpSaveResult> {
+  try {
+    const raw = await call();
+    return parseOmpSaveResult(raw);
+  } catch (error) {
+    if (error instanceof OmpPortError) throw error;
+    const parsedReceipt = parseRejectionReceipt(error, "omp");
+    if (parsedReceipt.status === "valid") {
+      throw new OmpPortError(
+        ompErrorCodeFromReceipt(parsedReceipt.receipt),
+        parsedReceipt.receipt,
+      );
+    }
+    if (parsedReceipt.status === "invalid") {
+      throw new OmpPortError("unknown");
+    }
     throw new OmpPortError(classifyOmpNativeError(error));
   }
 }
@@ -236,10 +303,18 @@ export function createOmpModelsPort(): OmpModelsPort {
         () => invoke<unknown>("preview_omp_save", { plan: request }),
         parseOmpSavePreview,
       ),
-    applySave: (confirmation: OmpApplyConfirmation) =>
-      runOmpInvoke(
-        () => invoke<unknown>("apply_omp_save", { plan: confirmation }),
-        parseOmpSaveResult,
-      ),
+    applySave: (confirmation: OmpApplyConfirmation, write?: WriteRequest) =>
+      runOmpApplyInvoke(() => {
+        const checkedWrite =
+          write !== undefined
+            ? assertOmpWriteRequest(confirmation, write)
+            : undefined;
+        return invoke<unknown>(
+          "apply_omp_save",
+          checkedWrite
+            ? { plan: confirmation, write: checkedWrite }
+            : { plan: confirmation },
+        );
+      }),
   };
 }

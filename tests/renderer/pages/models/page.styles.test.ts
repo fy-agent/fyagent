@@ -14,9 +14,22 @@ const pageSource = readFileSync(
 
 describe("Models management layout", () => {
   it("keeps the management title above the application catalog", () => {
+    const header = pageSource.match(
+      /<header className="fy-models-page-heading">\s*<h1>模型管理<\/h1>([\s\S]*?)<\/header>/,
+    )?.[1];
+    expect(header).toMatch(/compactLayout\s*\?\s*\([\s\S]*?role="menu"/);
+    expect(header).toContain('className="fy-models-heading-actions"');
+    for (const label of [
+      "一键配置主流大模型",
+      "全端体检与克隆",
+      "导入 / 导出连接",
+    ]) {
+      expect(header?.split(label)).toHaveLength(3);
+    }
     expect(pageSource).toMatch(
-      /<header className="fy-models-page-heading">\s*<h1>模型管理<\/h1>\s*<div className="fy-models-heading-actions">[\s\S]*?<ConfigPackButton\b[^>]*\/>\s*<\/div>\s*<\/header>[\s\S]*?<CatalogMasterDetail>/,
+      /<\/header>\s*<ConfigPackButton\s+hideTrigger\s+open=\{configPackOpen\}[\s\S]*?originRef=\{configPackOriginRef\}[\s\S]*?<CatalogMasterDetail>/,
     );
+    expect(pageSource.match(/<ConfigPackButton\b/g)).toHaveLength(1);
     expect(pageCss).toMatch(
       /\.fy-models-page-heading\s*\{[^}]*flex:\s*0\s+0\s+auto;[^}]*margin-bottom:\s*14px;/s,
     );

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// Every production resolver must stay inside this fixture, including scratch.
 pub(super) struct IsolatedDatabaseHome {
     root: tempfile::TempDir,
-    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _home: crate::config::TestHomeGuard,
 }
 
 impl IsolatedDatabaseHome {
@@ -22,17 +22,10 @@ impl IsolatedDatabaseHome {
         let root = tempfile::tempdir().expect("exclusive database recovery root");
         let scratch = root.path().join("scratch");
         std::fs::create_dir(&scratch).unwrap();
-        let mut previous = Vec::new();
-        for (name, value) in [
-            ("FYAGENT_TEST_HOME", root.path()),
-            ("TMPDIR", scratch.as_path()),
-            ("TEMP", scratch.as_path()),
-            ("TMP", scratch.as_path()),
-        ] {
-            previous.push((name, std::env::var_os(name)));
-            std::env::set_var(name, value);
-        }
-        let fixture = Self { root, previous };
+        // Never redirect process-wide tempfile roots. Other test threads may
+        // still own directories there when this fixture is dropped.
+        let _home = crate::config::TestHomeGuard::set(root.path());
+        let fixture = Self { root, _home };
         assert!(
             crate::app_store::get_app_config_dir_override().is_none(),
             "app-store override must be absent"
@@ -68,12 +61,6 @@ impl IsolatedDatabaseHome {
 impl Drop for IsolatedDatabaseHome {
     fn drop(&mut self) {
         RECOVERY_TEST_FAULT.with(|fault| fault.set(None));
-        for (name, previous) in self.previous.drain(..).rev() {
-            match previous {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
     }
 }
 
@@ -248,6 +235,33 @@ fn safety_create_and_verify_failures_leave_no_published_snapshot() -> Result<(),
     }
     assert_eq!(restore(&db).result_code, RestoreResultCode::Restored);
     assert_eq!(live_value(&db), "target");
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn review501_safety_backup_lost_after_creation_blocks_publication() -> Result<(), AppError> {
+    for replace_with_valid_foreign_db in [false, true] {
+        let home = IsolatedDatabaseHome::new();
+        let db = live_database()?;
+        let selected = selected_backup(&home)?;
+        let tracker = RestoreTracker::new();
+        let result = db.restore_from_backup_tracked_with_hook("selected.db", &tracker, |safety| {
+            let path = safety.unwrap();
+            if replace_with_valid_foreign_db {
+                std::fs::copy(&selected, path).unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(live_value(&db), "live");
+        assert!(result.is_err());
+        assert_eq!(
+            tracker.finish(false).result_code,
+            RestoreResultCode::SafetyBackupFailed
+        );
+    }
     Ok(())
 }
 
@@ -761,5 +775,162 @@ fn list_and_restore_reject_directories_and_non_owned_links() -> Result<(), AppEr
         }
     }
     assert_eq!(live_value(&db), "live");
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn old_backup_restores_configuration_without_rewinding_accounts_or_defaults() -> Result<(), AppError>
+{
+    let _home = IsolatedDatabaseHome::new();
+    let db = live_database()?;
+    {
+        let conn = crate::database::lock_conn!(db.conn);
+        for name in ["removed", "rotated"] {
+            conn.execute(
+                "INSERT INTO managed_auth_identities
+                    (identity_id,provider,provider_subject,login,created_at,updated_at)
+                    VALUES(?1,'openai',?1,'fixture@example.test',1,1)",
+                [name],
+            )?;
+            conn.execute(
+                "INSERT INTO managed_auth_credentials
+                    (credential_id,identity_id,provider,purpose,consumer,legacy_account_id,
+                     secret_ref,secret_version,refresh_owner,generation,status,authenticated_at,created_at,updated_at)
+                    VALUES(?1,?1,'openai','proxy_upstream','fyagent_proxy',?1,
+                     ?1,'old-version','fyagent',1,'ready',1,1,1)", [name],
+            )?;
+        }
+        conn.execute_batch("INSERT INTO managed_auth_defaults VALUES('openai','proxy_upstream','fyagent_proxy','removed',1);
+            INSERT INTO managed_auth_connections(connection_id,consumer,provider_slot,credential_id,desired_revision,status,request_mode,created_at,updated_at)
+            VALUES('prior-route','fyagent_proxy','openai','removed','v1','connected','official_subscription',1,1);")?;
+    }
+    let prior = db.backup_database_file()?.unwrap();
+    {
+        let conn = crate::database::lock_conn!(db.conn);
+        conn.execute_batch("UPDATE settings SET value='after' WHERE key='recovery_fixture';
+            DELETE FROM managed_auth_connections;
+            DELETE FROM managed_auth_defaults;
+            DELETE FROM managed_auth_credentials WHERE credential_id='removed';
+            DELETE FROM managed_auth_identities WHERE identity_id='removed';
+            UPDATE managed_auth_credentials SET generation=2,secret_version='next-version';
+            INSERT INTO managed_auth_migrations(migration_id,source_kind,source_hash,status,created_at,updated_at)
+            VALUES('finished-later','codex_oauth_v2','fixture','completed',1,2);")?;
+    }
+    let restored = db.restore_from_backup_outcome(
+        prior.file_name().unwrap().to_str().unwrap(),
+        &RestoreTracker::new(),
+    );
+    assert!(restored.safety_backup_filename.is_some());
+    assert_eq!(restored.publication, RestorePublication::Committed);
+    assert!(restored
+        .warnings
+        .iter()
+        .any(|v| v == "reauthenticationRequired"));
+    assert_eq!(live_value(&db), "live");
+    let conn = crate::database::lock_conn!(db.conn);
+    let state: String = conn.query_row(
+        "SELECT status FROM managed_auth_credentials WHERE credential_id='rotated'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(state, "requires_reauth");
+    let observed = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM managed_auth_identities),
+            (SELECT COUNT(*) FROM managed_auth_credentials),
+            (SELECT generation FROM managed_auth_credentials WHERE credential_id='rotated'),
+            (SELECT COUNT(*) FROM managed_auth_connections),
+            (SELECT COUNT(*) FROM managed_auth_defaults),
+            (SELECT COUNT(*) FROM managed_auth_migrations WHERE migration_id='finished-later')",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        },
+    )?;
+    assert_eq!(observed, (1, 1, 2, 0, 0, 1));
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn route_generation_must_not_travel_in_sql_or_return_from_database_restore() -> Result<(), AppError>
+{
+    let _home = IsolatedDatabaseHome::new();
+    let db = live_database()?;
+    let key = Database::ROUTE_INCARNATION;
+    assert!(db.route_incarnation().is_err());
+    assert!(db.get_setting(key)?.is_none());
+    let old = db.ensure_route_incarnation()?;
+    assert_eq!(old, db.ensure_route_incarnation()?);
+    assert_eq!(old, db.route_incarnation()?);
+    assert!(db.set_setting(key, "forged").is_err());
+    let prior = db.backup_database_file()?.unwrap();
+    let sql = db.export_sql_string()?;
+    let newer = uuid::Uuid::new_v4().to_string();
+    let replace = |value: &str| -> Result<(), AppError> {
+        db.conn.lock().unwrap().execute(
+            "UPDATE settings SET value = ?1 WHERE key = ?2",
+            [value, key],
+        )?;
+        Ok(())
+    };
+    replace("invalid")?;
+    assert!(db.route_incarnation().is_err());
+    assert!(db.ensure_route_incarnation().is_err());
+    assert_eq!(db.get_setting(key)?.as_deref(), Some("invalid"));
+    replace(&newer)?;
+    db.restore_from_backup(prior.file_name().unwrap().to_str().unwrap())?;
+    let restored = db.get_setting(key)?.unwrap();
+    assert_ne!(restored, old);
+    assert_ne!(restored, newer);
+    assert!(!sql.contains(&old));
+    db.import_sql_string(&sql)?;
+    let imported = db.route_incarnation()?;
+    assert_ne!(imported, restored);
+    assert_ne!(imported, old);
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn binary_restore_cannot_rebind_deleted_provider_or_replay_a_proxy_preimage() -> Result<(), AppError>
+{
+    let _home = IsolatedDatabaseHome::new();
+    let db = live_database()?;
+    {
+        let conn = crate::database::lock_conn!(db.conn);
+        conn.execute_batch(r#"
+            INSERT INTO providers (id,app_type,name,settings_config,meta,is_current)
+            VALUES('old','codex','Old','{"model":"kept","credentialRef":"pc_archive"}','{}',1);
+            INSERT INTO provider_credentials (credential_id,provider_id,secret_ref,secret_version,status) VALUES('pc_archive','old','old-ref','old-version','ready');
+            INSERT INTO proxy_live_backup VALUES('codex','old-authorization','t1');
+        "#)?;
+    }
+    let prior = db.backup_database_file()?.unwrap();
+    {
+        let conn = crate::database::lock_conn!(db.conn);
+        conn.execute_batch(
+            "DELETE FROM providers WHERE id='old'; DELETE FROM proxy_live_backup;
+            UPDATE provider_credentials SET status='deleted' WHERE credential_id='pc_archive';",
+        )?;
+    }
+    db.restore_from_backup(prior.file_name().unwrap().to_str().unwrap())?;
+    let conn = crate::database::lock_conn!(db.conn);
+    let state=conn.query_row("SELECT (SELECT status FROM provider_credentials WHERE credential_id='pc_archive'),
+        (SELECT COUNT(*) FROM proxy_live_backup),settings_config,is_current FROM providers WHERE id='old'",[],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?)))?;
+    assert_eq!(state.0, "deleted");
+    assert_eq!(state.1, 0);
+    let route: serde_json::Value = serde_json::from_str(&state.2).unwrap();
+    assert_eq!(route["model"], "kept");
+    assert!(route.get("credentialRef").is_none());
+    assert!(!state.3);
     Ok(())
 }

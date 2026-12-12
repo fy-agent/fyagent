@@ -189,10 +189,11 @@ where
     pub(super) fn apply_prepared_connection_action(
         &self,
         request: &super::ManagedAuthConnectionActionRequest,
+        target_revision: Option<&str>,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         let grok_slot = stable_connection_id(ManagedAuthConsumer::Grokbuild, "", "xai");
         if super::consumers::opencode::slot_for_connection_id(&request.connection_id).is_some() {
-            return self.apply_opencode_connection_action(request);
+            return self.apply_opencode_connection_action(request, target_revision);
         }
         if request.connection_id == grok_slot
             || self
@@ -206,7 +207,7 @@ where
                         && row.consumer == ManagedAuthConsumer::Grokbuild
                 })
         {
-            return self.apply_grok_connection_action(request);
+            return self.apply_grok_connection_action(request, target_revision);
         }
         let _guard = matches!(
             request.action,
@@ -271,7 +272,7 @@ where
             }
             super::ManagedAuthConnectionAction::ConnectAccount
             | super::ManagedAuthConnectionAction::SwitchAccount => {
-                self.apply_codex_official_projection(request)
+                self.apply_codex_official_projection(request, target_revision)
             }
             super::ManagedAuthConnectionAction::Restart => {
                 let mut connection = self
@@ -332,10 +333,16 @@ where
     fn apply_codex_official_projection(
         &self,
         request: &super::ManagedAuthConnectionActionRequest,
+        target_revision: Option<&str>,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         let selected = self.resolve_codex_target_account(request)?.ok_or_else(|| {
             ManagedAuthErrorDto::from_reason(ManagedAuthReasonCode::TargetSelectionRequired)
         })?;
+        if target_revision != Some(super::service::account_revision(&selected).as_str()) {
+            return Err(ManagedAuthErrorDto::with_reason(
+                ManagedAuthReasonCode::TargetChanged,
+            ));
+        }
         if !file_projection_enabled() {
             return Err(ManagedAuthErrorDto::from_reason(
                 ManagedAuthReasonCode::NativeProjectionUnavailable,

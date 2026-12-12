@@ -12,6 +12,7 @@ import {
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  API_PROTOCOL_LABELS,
   defaultApiProtocol,
   isToolOnlyApi,
   providerApiCredentialError,
@@ -60,7 +61,7 @@ import {
   Spinner,
 } from "../../shared/ui/primitives";
 import { CatalogDetail } from "../../shared/ui/catalog";
-import { FieldFeedback, type Notice } from "./feedback";
+import { FieldFeedback, focusControl, type Notice } from "./feedback";
 import {
   buildQuickSetupRequest,
   CLAUDE_EXPLICIT_V1_WARNING,
@@ -84,8 +85,25 @@ import { hasElevatedPlanRisk } from "./apply/planRisk";
 import {
   changePlanErrorCode,
   isActiveJobStatus,
+  isCredentialChangePlanErrorCode,
+  type CredentialChangePlanErrorCode,
 } from "../../shared/features/change-plans-ui/changePlanErrors";
+import {
+  describeChangePlanCredentialError,
+  type CredentialErrorActionKind,
+} from "../../shared/features/change-plans-ui/view-model";
+import { extractTargetReceipt } from "../../shared/features/write-receipts";
 import { addUniqueModelIds } from "./workBuddyModels";
+import {
+  buildProviderQuickSetupWriteRequest,
+  describeReceiptOutcome,
+  type BlockedWriteRecord,
+  type WriteOutcomeView,
+} from "./writeReceipts";
+import {
+  reconcileTargetAuthority,
+  type TargetReconciliationResult,
+} from "./writeReconcile";
 
 const ProviderModesPanel = lazy(() =>
   import("./ProviderModesPanel").then((module) => ({
@@ -130,6 +148,7 @@ export function ProviderPanel({
   app,
   active,
   writesBlocked,
+  blockedRecord,
   onBlockWrites,
   onRecoverWrites,
   initialForm,
@@ -137,7 +156,11 @@ export function ProviderPanel({
   app: ProviderAppId;
   active: boolean;
   writesBlocked: boolean;
-  onBlockWrites: (app: ProviderAppId) => void;
+  blockedRecord?: BlockedWriteRecord;
+  onBlockWrites: (
+    app: ProviderAppId,
+    record?: Omit<BlockedWriteRecord, "target">,
+  ) => void;
   onRecoverWrites: (app: ProviderAppId) => void;
   initialForm?: ProviderApiFormFill;
 }) {
@@ -234,10 +257,20 @@ export function ProviderPanel({
     code: ChangePlanErrorCode;
     message?: string;
   } | null>(null);
+  const [saveCredentialError, setSaveCredentialError] =
+    useState<CredentialChangePlanErrorCode | null>(null);
+  const [saveFeedbackFocusTick, setSaveFeedbackFocusTick] = useState(0);
   const writeLock = useRef(false);
+  const [directOutcomeView, setDirectOutcomeView] =
+    useState<WriteOutcomeView | null>(null);
+  const [showDirectDetails, setShowDirectDetails] = useState(false);
+  const [recheckFeedback, setRecheckFeedback] =
+    useState<TargetReconciliationResult | null>(null);
   const [claudeOutcome, setClaudeOutcome] =
     useState<ClaudeQuickSetupOutcome | null>(null);
   const previewGeneration = useRef(0);
+  const draftScopeEpochRef = useRef(0);
+  const submittedScopeKeyRef = useRef("");
   const activeRef = useRef(active);
   const submittedRevisionRef = useRef(0);
   const submittedSnapshotRef = useRef<{
@@ -254,12 +287,43 @@ export function ProviderPanel({
     getUndoEpochSnapshot,
     getUndoEpochSnapshot,
   );
+  const saveFeedbackRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const baseUrlInputRef = useRef<HTMLInputElement>(null);
   const apiKeyInputRef = useRef<HTMLInputElement>(null);
   const modelIdInputRef = useRef<HTMLInputElement>(null);
   const draftCommit = useModelsDraftCommit(Boolean(initialForm));
   const providerId = QUICK_SETUP_PROVIDER_IDS[app];
+  const currentScopeKey = useCallback(
+    () => `${app}:${providerId}:${draftScopeEpochRef.current}`,
+    [app, providerId],
+  );
+  const openAuthConnections = useCallback(() => {
+    const descriptor = agentReturnDescriptorFromManagementSearch(search);
+    const path =
+      app === "codex" ? "/auth?consumer=codex&view=connections" : "/auth";
+    navigate(descriptor ? appendAgentReturnToPath(path, descriptor) : path);
+  }, [app, navigate, search]);
+  const presentCredentialError = useCallback(
+    (code: CredentialChangePlanErrorCode) => {
+      setSaveCredentialError(code);
+      setNotice(null);
+      if (code === "missing_api_key") {
+        setErrors((current) => ({
+          ...current,
+          apiKey: "尚未填写 API Key，请补充后再保存。",
+        }));
+        focusControl(apiKeyInputRef.current);
+        return;
+      }
+      setSaveFeedbackFocusTick((tick) => tick + 1);
+    },
+    [],
+  );
+  useEffect(() => {
+    if (saveFeedbackFocusTick === 0 || saveCredentialError === null) return;
+    focusControl(saveFeedbackRef.current);
+  }, [saveFeedbackFocusTick, saveCredentialError]);
   const restoredAfterUndo =
     undoEpoch > committedState.undoEpoch &&
     !summaryQuery.isFetching &&
@@ -293,12 +357,28 @@ export function ProviderPanel({
     imageExtension !== committedSnapshot.imageExtension ||
     websockets !== committedSnapshot.websockets;
 
+  const clearPendingDirectWrite = () => {
+    setSaveCredentialError(null);
+    if (!codexAutoJob && (codexSaveRequest || codexSavePlan || codexSavePreviewError)) {
+      setCodexSaveRequest(null);
+      setCodexWriteTargets([]);
+      setCodexSavePlan(null);
+      setCodexSavePreviewError(null);
+      writeLock.current = false;
+    }
+    if (!writesBlocked) {
+      setDirectOutcomeView(null);
+      setShowDirectDetails(false);
+    }
+  };
+
   const setApiKey = (value: string) => {
     apiKeyRef.current = value;
     setApiKeyState(value);
     setErrors((current) =>
       current.apiKey ? { ...current, apiKey: undefined } : current,
     );
+    clearPendingDirectWrite();
     draftCommit.markDirty();
   };
   const clearApiKey = () => {
@@ -332,6 +412,7 @@ export function ProviderPanel({
 
   const restrictedPlan = isToolOnlyApi(baseUrl, apiKey);
   const fillApiForm = (value: ProviderApiFormFill) => {
+    draftScopeEpochRef.current += 1;
     setRequiresFreshKey(true);
     setName(value.name);
     setBaseUrl(value.connection.baseUrl);
@@ -344,6 +425,15 @@ export function ProviderPanel({
     setWebsockets(false);
     setErrors({});
     setNotice(null);
+    setSaveCredentialError(null);
+    setClaudeOutcome(null);
+    setWarningCodes([]);
+    setCodexSaveRequest(null);
+    setCodexWriteTargets([]);
+    setCodexSavePlan(null);
+    setCodexAutoJob(null);
+    setCodexSavePreviewError(null);
+    clearPendingDirectWrite();
     draftCommit.markDirty();
   };
 
@@ -474,6 +564,7 @@ export function ProviderPanel({
       return;
     }
     setErrors({});
+    setSaveCredentialError(null);
     const targets = summaryQuery.data?.writeTargets ?? [];
     if (app !== "claude" && targets.length === 0) return;
     const request = buildQuickSetupRequest(
@@ -482,6 +573,8 @@ export function ProviderPanel({
       app === "codex" ? { imageExtension, websockets } : undefined,
     );
     const revision = draftCommit.captureRevision();
+    const scopeKey = currentScopeKey();
+    submittedScopeKeyRef.current = scopeKey;
     submittedSnapshotRef.current = {
       name,
       baseUrl,
@@ -492,22 +585,24 @@ export function ProviderPanel({
     };
     if (app === "codex") {
       setCodexWriteTargets(targets);
-      void submit(request, revision);
+      void submit(request, revision, scopeKey);
     } else if (app === "claude") {
-      void saveClaude(request, revision);
+      void saveClaude(request, revision, scopeKey);
     } else {
-      void submit(request, revision);
+      void submit(request, revision, scopeKey);
     }
   };
 
   const saveClaude = async (
     request: ProviderQuickSetupRequest,
     revision: number,
+    submittedScopeKey: string,
   ) => {
     if (writeLock.current || writesBlocked) return;
     writeLock.current = true;
     setBusy(true);
     setNotice(null);
+    setSaveCredentialError(null);
     setClaudeOutcome(null);
     const generation = previewGeneration.current;
     let preview: Awaited<
@@ -542,6 +637,7 @@ export function ProviderPanel({
       if (mountedRef.current) setBusy(false);
       return;
     }
+    let rereadAttempted = false;
     try {
       const outcome = await ports.providers.applyClaudeQuickSetupPreview({
         previewId: preview.previewId,
@@ -553,8 +649,25 @@ export function ProviderPanel({
       if (outcome.providerState === "applied") {
         markFirstUseGuideCompleted(queryClient, ports);
       }
+      let refreshed: Awaited<ReturnType<typeof summaryQuery.refetch>> | null =
+        null;
+      try {
+        refreshed = await summaryQuery.refetch();
+        void refreshProviderModes();
+      } catch {
+        refreshed = null;
+      } finally {
+        rereadAttempted = true;
+      }
+      const rereadData =
+        refreshed !== null && !refreshed.isError ? refreshed.data : undefined;
+      const rereadSucceeded = rereadData !== undefined;
+      const activeIdConfirmed =
+        rereadSucceeded && rereadData.currentId === providerId;
       if (
-        (outcome.overall === "applied" || outcome.overall === "partial") &&
+        ((outcome.overall === "applied" &&
+          (!rereadSucceeded || activeIdConfirmed)) ||
+          outcome.overall === "partial") &&
         isChangeSnapshotId(outcome.snapshotId)
       ) {
         notifyUndoableChange({
@@ -565,26 +678,34 @@ export function ProviderPanel({
       }
       if (!mountedRef.current) return;
       setClaudeOutcome(outcome);
-      if (outcome.providerState === "applied") {
+      if (
+        outcome.overall === "applied" &&
+        outcome.providerState === "applied" &&
+        activeIdConfirmed &&
+        currentScopeKey() === submittedScopeKey &&
+        draftCommit.isCurrentRevision(revision)
+      ) {
         draftCommit.commitRevision(revision);
         if (submittedSnapshotRef.current) {
           setCommittedSnapshot(submittedSnapshotRef.current);
         }
         setErrors({});
-        if (draftCommit.isCurrentRevision(revision)) clearApiKey();
-      }
-      if (
-        outcome.overall === "unknown" &&
-        draftCommit.isCurrentRevision(revision)
-      )
         clearApiKey();
+      }
       const notices: Record<ClaudeQuickSetupOutcome["overall"], Notice> = {
-        applied: {
-          tone: "info",
-          title: "模型设置已保存并设为当前配置",
-          description:
-            "两个文件的结果已分别确认。请在 Claude 中刷新或新建会话后查看更改。",
-        },
+        applied:
+          rereadSucceeded && !activeIdConfirmed
+            ? {
+                tone: "warning",
+                title: "模型设置已保存，待确认",
+                description: "请刷新状态后确认当前配置。",
+              }
+            : {
+                tone: "info",
+                title: "模型设置已保存并设为当前配置",
+                description:
+                  "两个文件的结果已分别确认。请在 Claude 中刷新或新建会话后查看更改。",
+              },
         partial: {
           tone: "warning",
           title: "模型条目已保存，部分文件未完成",
@@ -610,7 +731,6 @@ export function ProviderPanel({
     } catch {
       onBlockWrites(app);
       if (mountedRef.current) {
-        if (draftCommit.isCurrentRevision(revision)) clearApiKey();
         setClaudeOutcome({
           contractVersion: 1,
           overall: "unknown",
@@ -627,30 +747,86 @@ export function ProviderPanel({
         });
       }
     } finally {
-      try {
-        await summaryQuery.refetch();
-        void refreshProviderModes();
-      } catch {
-        /* The native outcome remains authoritative. */
-      } finally {
-        writeLock.current = false;
-        if (mountedRef.current) setBusy(false);
+      if (!rereadAttempted) {
+        try {
+          await summaryQuery.refetch();
+          void refreshProviderModes();
+        } catch {
+          /* The native outcome remains authoritative. */
+        }
       }
+      writeLock.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleRecheckDirect = async () => {
+    if (busy) return;
+    setBusy(true);
+    setRecheckFeedback(null);
+    try {
+      const result = await reconcileTargetAuthority(
+        ports,
+        queryClient,
+        app,
+        blockedRecord,
+      );
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        writeLock.current = false;
+        onRecoverWrites(app);
+        setDirectOutcomeView(null);
+        setShowDirectDetails(false);
+        setNotice(null);
+      } else {
+        setRecheckFeedback(result);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleConfirmDivergentDirect = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const reread = await summaryQuery.refetch();
+      if (!mountedRef.current) return;
+      if (
+        !reread.isError &&
+        reread.data &&
+        reread.data.live?.state !== "unreadable"
+      ) {
+        writeLock.current = false;
+        onRecoverWrites(app);
+        setRecheckFeedback(null);
+        setDirectOutcomeView(null);
+        setShowDirectDetails(false);
+        setNotice(null);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const submit = async (
     request: ProviderQuickSetupRequest,
     submittedRevision: number,
+    submittedScopeKey: string,
   ) => {
     if (writeLock.current || writesBlocked) return;
     writeLock.current = true;
     setBusy(true);
     setErrors({});
     setNotice(null);
+    setSaveCredentialError(null);
+    setDirectOutcomeView(null);
+    setShowDirectDetails(false);
+    setRecheckFeedback(null);
     setWarningCodes([]);
     if (app === "codex") {
       submittedRevisionRef.current = submittedRevision;
+      submittedScopeKeyRef.current = submittedScopeKey;
       setCodexSavePreviewError(null);
       setCodexAutoJob(null);
       let nextPlan: ChangePlan;
@@ -658,13 +834,21 @@ export function ProviderPanel({
         nextPlan =
           await ports.changePlans.createCodexProviderUpsertPlan(request);
       } catch (cause) {
-        if (mountedRef.current) {
-          setCodexSaveRequest(request);
-          setCodexSavePlan(null);
-          setCodexSavePreviewError({ code: changePlanErrorCode(cause) });
-          setBusy(false);
-        }
+        const code = changePlanErrorCode(cause);
         writeLock.current = false;
+        if (mountedRef.current) {
+          setBusy(false);
+          if (isCredentialChangePlanErrorCode(code)) {
+            setCodexSaveRequest(null);
+            setCodexSavePlan(null);
+            setCodexSavePreviewError(null);
+            presentCredentialError(code);
+          } else {
+            setCodexSaveRequest(request);
+            setCodexSavePlan(null);
+            setCodexSavePreviewError({ code });
+          }
+        }
         return;
       }
       if (!mountedRef.current) {
@@ -684,10 +868,8 @@ export function ProviderPanel({
             planDigest: nextPlan.planDigest,
           });
         } catch (applyCause) {
-          // Admission is unknown after applyChangePlan throws; always preserve
-          // write blocking in parent ModelsPage even if the panel unmounted.
+          // Admission is unknown after applyChangePlan throws; preserve writes block AND draft/API key.
           onBlockWrites(app);
-          if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
           if (mountedRef.current) {
             setCodexSaveRequest(request);
             setCodexSavePlan(nextPlan);
@@ -707,10 +889,17 @@ export function ProviderPanel({
         if (outcome.kind === "rejected") {
           writeLock.current = false;
           if (mountedRef.current) {
-            setCodexSaveRequest(request);
-            setCodexSavePlan(nextPlan);
-            setCodexSavePreviewError({ code: outcome.errorCode });
             setBusy(false);
+            if (isCredentialChangePlanErrorCode(outcome.errorCode)) {
+              setCodexSaveRequest(null);
+              setCodexSavePlan(null);
+              setCodexSavePreviewError(null);
+              presentCredentialError(outcome.errorCode);
+            } else {
+              setCodexSaveRequest(request);
+              setCodexSavePlan(nextPlan);
+              setCodexSavePreviewError({ code: outcome.errorCode });
+            }
           }
           return;
         }
@@ -773,28 +962,41 @@ export function ProviderPanel({
 
     let authorityRereadAttempted = false;
     let keepWriteLock = false;
+    // Always mint a fresh operationId for each new or retried user submission
+    const directWrite = buildProviderQuickSetupWriteRequest(app);
     try {
       const applyResult = await ports.providers.applyQuickSetupWithResult(
         request,
         app,
+        directWrite,
       );
-      markFirstUseGuideCompleted(queryClient, ports);
-      if (isChangeSnapshotId(applyResult.snapshotId)) {
-        notifyUndoableChange({
-          snapshotId: applyResult.snapshotId,
-          summary: `保存 ${formatSnapshotAppLabel(app)} 模型配置`,
-          apps: [app],
+      if (applyResult.receipt && applyResult.receipt.outcome !== "confirmed") {
+        const view = describeReceiptOutcome(applyResult.receipt, {
+          targetLabel: PROVIDER_LABELS[app],
         });
+        if (view.blocksWrites) {
+          keepWriteLock = true;
+          onBlockWrites(app, {
+            outcome:
+              view.outcome === "rollback_failed"
+                ? "rollback_failed"
+                : "unknown",
+            stage: applyResult.receipt.stage,
+            reason: applyResult.receipt.reason,
+            beforeRevision: applyResult.receipt.beforeRevision,
+            paths: (summaryQuery.data?.writeTargets ?? []).map(
+              (item) => item.path,
+            ),
+          });
+        }
+        if (mountedRef.current) {
+          setDirectOutcomeView(view);
+          setShowDirectDetails(false);
+          setNotice(view.notice);
+        }
+        return;
       }
-      if (!mountedRef.current) return;
-      draftCommit.commitRevision(submittedRevision);
-      if (submittedSnapshotRef.current) {
-        setCommittedSnapshot(submittedSnapshotRef.current);
-      }
-      setErrors({});
-      const warnings = sanitizeWarningCodes(applyResult.warningCodes);
-      setWarningCodes(warnings);
-      const hasPartialWarning = applyResult.value.warnings.length > 0;
+      markFirstUseGuideCompleted(queryClient, ports);
       let refreshed: Awaited<ReturnType<typeof summaryQuery.refetch>> | null =
         null;
       try {
@@ -804,12 +1006,22 @@ export function ProviderPanel({
       } finally {
         authorityRereadAttempted = true;
       }
-      if (!mountedRef.current) return;
-
       const activeIdConfirmed =
         refreshed !== null &&
         !refreshed.isError &&
         refreshed.data?.currentId === providerId;
+      if (activeIdConfirmed && isChangeSnapshotId(applyResult.snapshotId)) {
+        notifyUndoableChange({
+          snapshotId: applyResult.snapshotId,
+          summary: `保存 ${formatSnapshotAppLabel(app)} 模型配置`,
+          apps: [app],
+        });
+      }
+      if (!mountedRef.current) return;
+      setDirectOutcomeView(null);
+      const warnings = sanitizeWarningCodes(applyResult.warningCodes);
+      setWarningCodes(warnings);
+      const hasPartialWarning = applyResult.value.warnings.length > 0;
       if (!activeIdConfirmed) {
         setNotice({
           tone: "warning",
@@ -817,39 +1029,67 @@ export function ProviderPanel({
           description: "请刷新状态后确认当前配置。",
         });
       } else {
+        if (
+          currentScopeKey() === submittedScopeKey &&
+          draftCommit.isCurrentRevision(submittedRevision)
+        ) {
+          draftCommit.commitRevision(submittedRevision);
+          if (submittedSnapshotRef.current) {
+            setCommittedSnapshot(submittedSnapshotRef.current);
+          }
+          setErrors({});
+          clearApiKey();
+        }
         setNotice({
           tone: warnings.length || hasPartialWarning ? "warning" : "info",
           title: "模型设置已保存并设为当前配置",
           description: hasPartialWarning
             ? "保存完成，但部分设置仍需确认。"
-            : "请在应用中刷新或新建会话后查看更改。",
+            : app === "grokbuild"
+              ? "保存完成，请在 Grok Build 中检查是否已采用新配置。"
+              : "请在应用中刷新或新建会话后查看更改。",
         });
       }
     } catch (error) {
-      const rollbackConfirmed =
+      const receipt = extractTargetReceipt(error);
+      const legacyRollbackConfirmed =
+        receipt === null &&
         typeof error === "object" &&
         error !== null &&
         "code" in error &&
         error.code === "APPLY_FAILED_ROLLED_BACK";
-      const stateUnknown = !rollbackConfirmed;
-      if (stateUnknown) {
+      const view = describeReceiptOutcome(receipt, {
+        targetLabel: PROVIDER_LABELS[app],
+        ...(legacyRollbackConfirmed
+          ? { legacyOutcome: "rollback_verified" as const }
+          : {}),
+      });
+      if (view.blocksWrites) {
         keepWriteLock = true;
-        onBlockWrites(app);
-      }
-      if (mountedRef.current) {
-        setNotice({
-          tone: "error",
-          title: stateUnknown
-            ? "无法确认当前设置"
-            : "未能保存设置，已还原之前的状态",
-          description: stateUnknown
-            ? "为避免覆盖现有设置，已暂停继续保存。请重新打开页面并检查当前配置。"
-            : "请检查输入后重试。",
+        onBlockWrites(app, {
+          outcome:
+            view.outcome === "rollback_failed" ? "rollback_failed" : "unknown",
+          ...(receipt?.stage ? { stage: receipt.stage } : {}),
+          ...(receipt?.reason ? { reason: receipt.reason } : {}),
+          beforeRevision: receipt?.beforeRevision ?? "unversioned",
+          paths: (summaryQuery.data?.writeTargets ?? []).map(
+            (item) => item.path,
+          ),
         });
       }
+      if (mountedRef.current) {
+        setDirectOutcomeView(view);
+        setShowDirectDetails(false);
+        setNotice(view.notice);
+      }
     } finally {
-      if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
-      if (!authorityRereadAttempted) await summaryQuery.refetch();
+      if (!authorityRereadAttempted) {
+        try {
+          await summaryQuery.refetch();
+        } catch {
+          /* Preserve parsed write outcome if reread fails. */
+        }
+      }
       if (mountedRef.current) setBusy(false);
       if (!keepWriteLock) writeLock.current = false;
     }
@@ -878,6 +1118,7 @@ export function ProviderPanel({
   const handleCodexSaveTerminal = useCallback(
     (job: ChangeJobSnapshot) => {
       const submittedRevision = submittedRevisionRef.current;
+      const submittedScopeKey = submittedScopeKeyRef.current;
       const unconfirmed = hasUnconfirmedAuthority(job);
       if (unconfirmed) {
         writeLock.current = true;
@@ -886,16 +1127,6 @@ export function ProviderPanel({
       const applied =
         !unconfirmed &&
         (job.status === "succeeded" || job.status === "warning");
-      if (applied) {
-        draftCommit.commitRevision(submittedRevision);
-        if (submittedSnapshotRef.current) {
-          setCommittedSnapshot(submittedSnapshotRef.current);
-        }
-        markFirstUseGuideCompleted(queryClient, ports);
-        setErrors({});
-        setRequiresFreshKey(false);
-      }
-      if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
       void (async () => {
         let refreshed: Awaited<ReturnType<typeof summaryQuery.refetch>> | null;
         try {
@@ -934,13 +1165,7 @@ export function ProviderPanel({
           return;
         }
         if (!applied) return;
-        if (isChangeSnapshotId(job.snapshotId)) {
-          notifyUndoableChange({
-            snapshotId: job.snapshotId,
-            summary: "保存 Codex 模型配置",
-            apps: ["codex"],
-          });
-        }
+        markFirstUseGuideCompleted(queryClient, ports);
         if (!activeIdConfirmed) {
           setNotice({
             tone: "warning",
@@ -948,6 +1173,25 @@ export function ProviderPanel({
             description: `${liveDescription} 请刷新状态后确认当前配置。`,
           });
           return;
+        }
+        if (isChangeSnapshotId(job.snapshotId)) {
+          notifyUndoableChange({
+            snapshotId: job.snapshotId,
+            summary: "保存 Codex 模型配置",
+            apps: ["codex"],
+          });
+        }
+        if (
+          currentScopeKey() === submittedScopeKey &&
+          draftCommit.isCurrentRevision(submittedRevision)
+        ) {
+          draftCommit.commitRevision(submittedRevision);
+          if (submittedSnapshotRef.current) {
+            setCommittedSnapshot(submittedSnapshotRef.current);
+          }
+          setErrors({});
+          setRequiresFreshKey(false);
+          clearApiKey();
         }
         setNotice({
           tone: job.status === "warning" ? "warning" : "info",
@@ -961,6 +1205,7 @@ export function ProviderPanel({
     },
     [
       app,
+      currentScopeKey,
       draftCommit,
       onBlockWrites,
       ports,
@@ -975,6 +1220,35 @@ export function ProviderPanel({
   const label = PROVIDER_LABELS[app];
   const queryUnavailable = summaryQuery.isError;
   const queryPending = summaryQuery.isLoading;
+  const credentialErrorPresentation =
+    describeChangePlanCredentialError(saveCredentialError);
+  const handleCredentialAction = (kind: CredentialErrorActionKind) => {
+    if (codexSavePlan || codexSaveRequest) {
+      handleCodexSaveDismiss();
+    }
+    switch (kind) {
+      case "open_auth":
+      case "retry_credential":
+        openAuthConnections();
+        break;
+      case "focus_configuration":
+        focusControl(baseUrlInputRef.current);
+        break;
+      case "focus_api_key":
+        focusControl(apiKeyInputRef.current);
+        break;
+      case "recheck_credential":
+        requestSave();
+        break;
+    }
+  };
+  const hasSaveFeedback = Boolean(
+    credentialErrorPresentation ||
+      notice ||
+      directOutcomeView ||
+      claudeOutcome ||
+      warningCodes.length > 0,
+  );
 
   return (
     <CatalogDetail
@@ -986,7 +1260,7 @@ export function ProviderPanel({
         summary={
           app === "claude" || app === "codex"
             ? "管理已保存供应商或快速直连配置，切换后立即生效。"
-            : "填写服务地址、API Key 与模型 ID，保存后立即生效。"
+            : "填写服务地址、API Key 与模型 ID，保存后检查是否已采用。"
         }
       />
       {(app === "claude" || app === "codex") && (
@@ -1072,7 +1346,7 @@ export function ProviderPanel({
                         );
                       }}
                     >
-                      管理 Codex 账号与来源
+                      管理 Codex 账号与认证
                     </Button>
                   </div>
                 ) : null}
@@ -1089,6 +1363,13 @@ export function ProviderPanel({
             request={codexSaveRequest}
             plan={codexSavePlan}
             previewError={codexSavePreviewError}
+            onApplyError={(code) => {
+              if (isCredentialChangePlanErrorCode(code)) {
+                handleCodexSaveDismiss();
+                presentCredentialError(code);
+              }
+            }}
+            onCredentialAction={handleCredentialAction}
             onPlanChange={handleCodexSavePlanChange}
             onTerminal={handleCodexSaveTerminal}
             onDismiss={handleCodexSaveDismiss}
@@ -1133,6 +1414,195 @@ export function ProviderPanel({
             </div>
           </div>
 
+          {hasSaveFeedback ? (
+            <div
+              ref={saveFeedbackRef}
+              tabIndex={-1}
+              className="fy-models-save-feedback"
+              data-testid="models-save-feedback"
+              aria-live={
+                credentialErrorPresentation || notice?.tone === "error"
+                  ? "assertive"
+                  : "polite"
+              }
+              aria-atomic="true"
+            >
+              {credentialErrorPresentation ? (
+                <InlineNotice tone="error">
+                  <div className="fy-models-save-feedback-body">
+                    <strong>{credentialErrorPresentation.title}</strong>
+                    <p>{credentialErrorPresentation.description}</p>
+                    <div className="fy-models-actions">
+                      {credentialErrorPresentation.action.kind !==
+                      "recheck_credential" ? (
+                        <Button
+                          disabled={busy}
+                          onClick={() =>
+                            handleCredentialAction(
+                              credentialErrorPresentation.action.kind,
+                            )
+                          }
+                        >
+                          {credentialErrorPresentation.action.label}
+                        </Button>
+                      ) : null}
+                      <Button
+                        className="fy-control-button-primary"
+                        disabled={busy || writesBlocked}
+                        onClick={requestSave}
+                      >
+                        {credentialErrorPresentation.retryLabel}
+                      </Button>
+                    </div>
+                  </div>
+                </InlineNotice>
+              ) : null}
+              <NoticeView notice={notice} />
+              {directOutcomeView && (
+                <div data-testid="provider-write-outcome">
+                  <div className="fy-models-actions">
+                    <Badge tone={directOutcomeView.badgeTone}>
+                      {directOutcomeView.badgeLabel}
+                    </Badge>
+                    {directOutcomeView.outcome === "not_written" ? (
+                      <>
+                        <Button
+                          disabled={busy}
+                          onClick={() => setShowDirectDetails((prev) => !prev)}
+                        >
+                          {showDirectDetails ? "收起设置信息" : "检查设置"}
+                        </Button>
+                        {directOutcomeView.canRetryFresh && !writesBlocked ? (
+                          <Button
+                            className="fy-control-button-primary"
+                            disabled={busy}
+                            onClick={requestSave}
+                          >
+                            重试
+                          </Button>
+                        ) : (
+                          <Button
+                            disabled={busy}
+                            onClick={() => void handleRecheckDirect()}
+                          >
+                            重新检查
+                          </Button>
+                        )}
+                      </>
+                    ) : directOutcomeView.outcome === "rollback_verified" ? (
+                      <>
+                        <Button
+                          disabled={busy}
+                          onClick={() => setShowDirectDetails((prev) => !prev)}
+                        >
+                          {showDirectDetails ? "收起详情" : "查看详情"}
+                        </Button>
+                        {!writesBlocked ? (
+                          <Button
+                            className="fy-control-button-primary"
+                            disabled={busy}
+                            onClick={requestSave}
+                          >
+                            重试
+                          </Button>
+                        ) : null}
+                      </>
+                    ) : directOutcomeView.outcome === "rollback_failed" ? (
+                      <>
+                        <Button
+                          disabled={busy}
+                          onClick={() => setShowDirectDetails((prev) => !prev)}
+                        >
+                          {showDirectDetails
+                            ? "收起受影响文件"
+                            : "查看受影响文件"}
+                        </Button>
+                        <Button
+                          className="fy-control-button-primary"
+                          disabled={busy}
+                          onClick={() => void handleRecheckDirect()}
+                        >
+                          重新检查
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        className="fy-control-button-primary"
+                        disabled={busy}
+                        onClick={() => void handleRecheckDirect()}
+                      >
+                        重新检查
+                      </Button>
+                    )}
+                  </div>
+                  {recheckFeedback && !recheckFeedback.ok ? (
+                    <InlineNotice tone="warning">
+                      <p>{recheckFeedback.message}</p>
+                      {recheckFeedback.requiresExplicitConfirm ? (
+                        <div className="fy-models-actions">
+                          <Button
+                            disabled={busy}
+                            onClick={() => void handleConfirmDivergentDirect()}
+                          >
+                            我已核对文件，解除限制
+                          </Button>
+                        </div>
+                      ) : null}
+                    </InlineNotice>
+                  ) : null}
+                  {showDirectDetails ? (
+                    <InlineNotice tone="info">
+                      {directOutcomeView.stageLabel
+                        ? `中断阶段：${directOutcomeView.stageLabel}。`
+                        : null}
+                      {(summaryQuery.data?.writeTargets.length ?? 0) > 0 ? (
+                        <>
+                          涉及文件：
+                          {summaryQuery
+                            .data!.writeTargets.map((item) => item.path)
+                            .join("、")}
+                          。
+                        </>
+                      ) : null}
+                    </InlineNotice>
+                  ) : null}
+                </div>
+              )}
+              {claudeOutcome && (
+                <ul aria-label="Claude 文件保存结果">
+                  {claudeOutcome.files.map((file) => (
+                    <li key={file.target}>
+                      {file.target === "claude_settings"
+                        ? "settings.json"
+                        : ".claude.json"}
+                      ：
+                      {
+                        {
+                          applied: "已写入",
+                          unchanged: "保持不变",
+                          rolledBack: "未完成，已保留或还原此前内容",
+                          conflict: "存在外部改动，未覆盖",
+                          notAttempted: "未写入",
+                          unknown: "待确认",
+                        }[file.state]
+                      }
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {warningCodes.length > 0 && (
+                <InlineNotice tone="warning">
+                  <strong>Codex 使用提示</strong>
+                  <ul className="fy-models-warning-list">
+                    {warningCodes.map((code) => (
+                      <li key={code}>{WARNING_COPY[code]}</li>
+                    ))}
+                  </ul>
+                </InlineNotice>
+              )}
+            </div>
+          ) : null}
+
           <div className="fy-models-form">
             <ProviderApiFields
               app={app}
@@ -1154,6 +1624,7 @@ export function ProviderPanel({
                   setImageExtension(false);
                   setWebsockets(false);
                 }
+                clearPendingDirectWrite();
                 draftCommit.markDirty();
               }}
             />
@@ -1170,6 +1641,7 @@ export function ProviderPanel({
                   setErrors((current) =>
                     current.name ? { ...current, name: undefined } : current,
                   );
+                  clearPendingDirectWrite();
                   draftCommit.markDirty();
                 }}
                 aria-invalid={Boolean(errors.name)}
@@ -1203,6 +1675,7 @@ export function ProviderPanel({
                       ? { ...current, baseUrl: undefined }
                       : current,
                   );
+                  clearPendingDirectWrite();
                   draftCommit.markDirty();
                 }}
                 placeholder={
@@ -1267,7 +1740,7 @@ export function ProviderPanel({
                 hideLabel="隐藏 API Key"
               />
               {app === "codex" ? (
-                <p className="fy-models-secret-warning">
+                <p className="fy-models-secret-warning" data-tone="neutral">
                   本地配置文件与备份包内含明文密钥，请勿分享这些文件。
                 </p>
               ) : null}
@@ -1298,6 +1771,7 @@ export function ProviderPanel({
                         ? { ...current, modelId: undefined }
                         : current,
                     );
+                    clearPendingDirectWrite();
                     draftCommit.markDirty();
                   }}
                   autoComplete="off"
@@ -1325,6 +1799,9 @@ export function ProviderPanel({
                 <ModelConnectivityTest
                   searchId={`${app}-probe-search`}
                   modelIds={selectableModelIds}
+                  defaultModelId={modelId}
+                  targetLabel={label}
+                  protocolLabel={API_PROTOCOL_LABELS[protocol]}
                   ownedByById={ownedByById}
                   disabled={
                     busy || fetchBusy || writesBlocked || restrictedPlan
@@ -1379,6 +1856,7 @@ export function ProviderPanel({
                 selectedId={modelId}
                 onSelect={(id) => {
                   setModelId(id);
+                  clearPendingDirectWrite();
                   draftCommit.markDirty();
                 }}
                 removable
@@ -1390,6 +1868,7 @@ export function ProviderPanel({
                   );
                   if (modelId === id) {
                     setModelId("");
+                    clearPendingDirectWrite();
                     draftCommit.markDirty();
                   }
                 }}
@@ -1430,39 +1909,6 @@ export function ProviderPanel({
           </div>
         </section>
 
-        <NoticeView notice={notice} />
-        {claudeOutcome && (
-          <ul aria-label="Claude 文件保存结果">
-            {claudeOutcome.files.map((file) => (
-              <li key={file.target}>
-                {file.target === "claude_settings"
-                  ? "settings.json"
-                  : ".claude.json"}
-                ：
-                {
-                  {
-                    applied: "已写入",
-                    unchanged: "保持不变",
-                    rolledBack: "未完成，已保留或还原此前内容",
-                    conflict: "存在外部改动，未覆盖",
-                    notAttempted: "未写入",
-                    unknown: "待确认",
-                  }[file.state]
-                }
-              </li>
-            ))}
-          </ul>
-        )}
-        {warningCodes.length > 0 && (
-          <InlineNotice tone="warning">
-            <strong>Codex 使用提示</strong>
-            <ul className="fy-models-warning-list">
-              {warningCodes.map((code) => (
-                <li key={code}>{WARNING_COPY[code]}</li>
-              ))}
-            </ul>
-          </InlineNotice>
-        )}
         {app === "claude" || app === "codex" || app === "grokbuild" ? (
           <XaiSubscriptionSection
             key={app}

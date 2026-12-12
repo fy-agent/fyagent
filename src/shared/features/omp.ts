@@ -1,3 +1,9 @@
+import {
+  extractTargetReceipt,
+  type TargetReceipt,
+  type WriteRequest,
+} from "./write-receipts";
+
 export const OMP_PROVIDER_APIS = [
   "openai-completions",
   "openai-responses",
@@ -93,6 +99,7 @@ export interface OmpApplyConfirmation {
 
 export interface OmpSaveResult {
   snapshotId?: string | null;
+  receipt?: TargetReceipt;
   modelsPath: string;
   configPath: string;
   modelsRevision: string;
@@ -114,7 +121,10 @@ export interface OmpModelsPort {
   readConfig(): Promise<OmpConfigRead>;
   discoverCli(): Promise<OmpCliDiscovery>;
   previewSave(request: OmpSaveRequest): Promise<OmpSavePreview>;
-  applySave(confirmation: OmpApplyConfirmation): Promise<OmpSaveResult>;
+  applySave(
+    confirmation: OmpApplyConfirmation,
+    write?: WriteRequest,
+  ): Promise<OmpSaveResult>;
 }
 
 export const OMP_ERROR_CODES = [
@@ -126,7 +136,10 @@ export const OMP_ERROR_CODES = [
 export type OmpErrorCode = (typeof OMP_ERROR_CODES)[number];
 
 export class OmpPortError extends Error {
-  constructor(readonly code: OmpErrorCode) {
+  constructor(
+    readonly code: OmpErrorCode,
+    readonly receipt?: TargetReceipt,
+  ) {
     super(`omp:${code}`);
     this.name = "OmpPortError";
   }
@@ -136,17 +149,54 @@ export function ompErrorCode(cause: unknown): OmpErrorCode {
   return cause instanceof OmpPortError ? cause.code : "unknown";
 }
 
-/** Maps the native `AppError` variant prefix to a closed code; raw text is dropped. */
+export function ompErrorReceipt(cause: unknown): TargetReceipt | null {
+  if (cause instanceof OmpPortError && cause.receipt) {
+    return cause.receipt;
+  }
+  return extractTargetReceipt(cause);
+}
+
+export function ompErrorCodeFromReceipt(receipt: TargetReceipt): OmpErrorCode {
+  if (receipt.reason === "external_change") return "stale";
+  if (receipt.reason === "invalid_request") return "invalid_input";
+  if (receipt.reason === "path_rejected") return "config";
+  return "unknown";
+}
+
+/** Maps native `AppError` strings or safe reason codes to a closed code; raw text is dropped. */
 export function classifyOmpNativeError(cause: unknown): OmpErrorCode {
+  const receipt = extractTargetReceipt(cause);
+  if (receipt) {
+    return ompErrorCodeFromReceipt(receipt);
+  }
   const text =
     typeof cause === "string"
-      ? cause
+      ? cause.trim()
       : cause instanceof Error
-        ? cause.message
+        ? cause.message.trim()
         : "";
-  if (text.startsWith("并发冲突:")) return "stale";
-  if (text.startsWith("无效输入:")) return "invalid_input";
-  if (text.startsWith("配置错误:")) return "config";
+  if (
+    text.startsWith("并发冲突:") ||
+    text.startsWith("omp 配置已在外部变更") ||
+    text === "external_change"
+  ) {
+    return "stale";
+  }
+  if (
+    text.startsWith("无效输入:") ||
+    text.startsWith("请检查 omp 配置参数") ||
+    text === "invalid_request"
+  ) {
+    return "invalid_input";
+  }
+  if (
+    text.startsWith("配置错误:") ||
+    text.startsWith("无法安全访问 omp 配置") ||
+    text.startsWith("无法读取 omp 配置") ||
+    text === "path_rejected"
+  ) {
+    return "config";
+  }
   return "unknown";
 }
 

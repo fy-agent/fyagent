@@ -5,11 +5,12 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { FeatureProvider } from "@/shared/features/provider";
-import type {
-  RemotePushPreviewResult,
-  WorkspacePackExportOutcome,
-  WorkspacePackExportPreview,
-  WorkspacePackImportPreview,
+import {
+  WorkspacePackExportError,
+  type RemotePushPreviewResult,
+  type WorkspacePackExportOutcome,
+  type WorkspacePackExportPreview,
+  type WorkspacePackImportPreview,
 } from "@/shared/features/workspace-transfer";
 import { WorkspaceTransferDialog } from "@/shared/features/workspace-transfer-ui/WorkspaceTransferDialog";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
@@ -441,7 +442,9 @@ describe("WorkspaceTransferDialog", () => {
         },
         warnings: [],
       })
-      .mockRejectedValueOnce(new Error("目标磁盘空间不足"));
+      .mockRejectedValueOnce(
+        new WorkspacePackExportError("workspace_pack_export_failed"),
+      );
     ports.workspaceTransfer.exportPack = exportPack;
 
     renderDialog(ports);
@@ -484,9 +487,131 @@ describe("WorkspaceTransferDialog", () => {
     // 3. Third click write fails -> distinct error alert is shown and no stale success receipt exists
     await user.click(screen.getByRole("button", { name: "生成换机迁移包" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "目标磁盘空间不足",
+      "导出迁移包失败，未能写入目标文件",
     );
     expect(screen.queryByTestId("export-result-receipt")).toBeNull();
+  });
+
+  it("re-opens native save picker with final .fyagent-pack filename on workspace_pack_overwrite_confirmation_required without exposing raw paths", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    ports.workspaceTransfer.previewExport = vi.fn(async () =>
+      makeExportPreview(),
+    );
+    ports.workspaceTransfer.pickExportPath = vi
+      .fn()
+      .mockResolvedValueOnce("/tmp/my-archive")
+      .mockResolvedValueOnce("/tmp/my-archive.fyagent-pack");
+    ports.workspaceTransfer.exportPack = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new WorkspacePackExportError(
+          "workspace_pack_overwrite_confirmation_required",
+        ),
+      )
+      .mockResolvedValueOnce({
+        path: "/tmp/my-archive.fyagent-pack",
+        packId: "fypk-overwrite-1",
+        compressedBytes: 220_000,
+        uncompressedBytes: 600_000,
+        fileSha256: "e".repeat(64),
+        hasEncryptedSecrets: false,
+        counts: makeExportPreview().counts,
+        warnings: [],
+      });
+
+    renderDialog(ports);
+    await user.click(screen.getByRole("button", { name: "生成换机迁移包" }));
+
+    expect(ports.workspaceTransfer.pickExportPath).toHaveBeenCalledWith(
+      expect.stringMatching(/\.fyagent-pack$/),
+    );
+    const confirmCard = await screen.findByTestId("export-overwrite-confirm");
+    expect(within(confirmCard).getByText("需重新确认保存位置")).toBeVisible();
+    expect(
+      within(confirmCard).getAllByText("my-archive.fyagent-pack").length,
+    ).toBeGreaterThan(0);
+    expect(confirmCard.textContent).not.toContain("/tmp/");
+    expect(document.body.textContent).not.toContain(
+      "workspace_pack_overwrite_confirmation_required",
+    );
+    expect(
+      screen.getByRole("button", { name: "生成换机迁移包" }),
+    ).toBeDisabled();
+
+    // Re-opening native save picker with final .fyagent-pack filename binds user confirmation natively
+    await user.click(
+      within(confirmCard).getByRole("button", {
+        name: "重新选择并确认保存位置",
+      }),
+    );
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.pickExportPath).toHaveBeenCalledTimes(2),
+    );
+    expect(ports.workspaceTransfer.pickExportPath).toHaveBeenLastCalledWith(
+      "my-archive.fyagent-pack",
+    );
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledTimes(2),
+    );
+    expect(ports.workspaceTransfer.exportPack).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        targetPath: "/tmp/my-archive.fyagent-pack",
+      }),
+    );
+    const receipt = await screen.findByTestId("export-result-receipt");
+    expect(within(receipt).getByText("my-archive.fyagent-pack")).toBeVisible();
+  });
+
+  it("routes workspace_pack_export_unknown and unparseable rejections to unknown state without leaking raw errors or auto-retrying", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    ports.workspaceTransfer.previewExport = vi.fn(async () =>
+      makeExportPreview(),
+    );
+    ports.workspaceTransfer.pickExportPath = vi.fn(
+      async () => "/tmp/uncertain-pack",
+    );
+    ports.workspaceTransfer.exportPack = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Error("RAW-SYNC-ERROR-WITH-PASSPHRASE-SECRET-888"),
+      );
+    ports.workspaceTransfer.inspectPack = vi.fn(async (req) =>
+      makeImportPreview(req.path, makeExportPreview().counts),
+    );
+
+    renderDialog(ports);
+    await user.click(screen.getByRole("button", { name: "生成换机迁移包" }));
+
+    const unknownCard = await screen.findByTestId("export-unknown-state");
+    expect(within(unknownCard).getByText("结果待确认")).toBeVisible();
+    expect(
+      within(unknownCard).getByText("uncertain-pack.fyagent-pack"),
+    ).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "写入后的目录同步或文件核验未完成",
+    );
+    expect(document.body.textContent).not.toContain(
+      "RAW-SYNC-ERROR-WITH-PASSPHRASE-SECRET-888",
+    );
+    expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole("button", { name: "请先核对导出结果" }),
+    ).toBeDisabled();
+
+    // User can directly inspect the target file in the import tab
+    await user.click(
+      within(unknownCard).getByRole("button", { name: "检查该迁移包" }),
+    );
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.inspectPack).toHaveBeenCalledWith({
+        path: "/tmp/uncertain-pack.fyagent-pack",
+        passphrase: null,
+      }),
+    );
   });
 
   it("clears pack A immediately when reading pack B fails and blocks mouse and keyboard submit (0 applyImport calls)", async () => {

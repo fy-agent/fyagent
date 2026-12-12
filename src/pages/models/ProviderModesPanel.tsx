@@ -643,11 +643,13 @@ export function ProviderModesPanel({
               await refresh();
               onConfigChanged?.();
               setNotice({ text: "模型已保存。" });
+              return true;
             } catch {
               setNotice({
                 error: true,
                 text: "模型已保存，但无法刷新列表，请重试读取。",
               });
+              return false;
             }
           }}
         />
@@ -667,13 +669,14 @@ function ProviderModelEditor({
   provider: Provider | null;
   originRef: { current: HTMLElement | null };
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: () => Promise<boolean>;
 }) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
   const [name, setName] = useState(provider?.name ?? "");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const keyRevisionRef = useRef(0);
   const [format, setFormat] = useState(
     app === "claude" ? "anthropic" : "openai_responses",
   );
@@ -852,6 +855,7 @@ function ProviderModelEditor({
               config: `model_provider = "custom"\nmodel = ${JSON.stringify(firstModel)}\n[model_providers.custom]\nname = ${JSON.stringify(name.trim())}\nbase_url = ${JSON.stringify(baseUrl.trim())}\nwire_api = "${wireApi}"\nrequires_openai_auth = true\n`,
             },
     };
+    const submittedKeyRevision = keyRevisionRef.current;
     try {
       const saved = withPublishedModels(
         { ...seed, name: name.trim() },
@@ -862,6 +866,7 @@ function ProviderModelEditor({
       const result = provider
         ? await ports.providers.update(app, saved)
         : await ports.providers.add(app, saved);
+      const refreshed = await onSaved();
       notifyProviderSnapshot(
         app,
         result,
@@ -869,9 +874,14 @@ function ProviderModelEditor({
           ? `更新 ${formatSnapshotAppLabel(app)} 供应商 ${saved.name}`
           : `添加 ${formatSnapshotAppLabel(app)} 供应商 ${saved.name}`,
       );
-      setApiKey("");
-      await onSaved();
-      onClose();
+      if (refreshed && keyRevisionRef.current === submittedKeyRevision) {
+        setApiKey("");
+        onClose();
+      } else if (provider !== null) {
+        onClose();
+      } else {
+        setMessage("模型已保存，但无法刷新列表，请确认后再重试。");
+      }
     } catch {
       setMessage("未能保存供应商，请检查配置后重试。");
     } finally {
@@ -927,6 +937,7 @@ function ProviderModelEditor({
               <SecretInput
                 value={apiKey}
                 onChange={(event) => {
+                  keyRevisionRef.current += 1;
                   clearFetchedModels();
                   setApiKey(event.target.value);
                 }}

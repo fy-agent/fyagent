@@ -124,6 +124,59 @@ describe("upstream aggregation commands", () => {
     });
   });
 
+  it("accepts remote_unauthorized, remote_forbidden (including HTTP 200 wrapped errors), and legacy invalid_key in probeSavedModel", async () => {
+    const port = createTauriFeaturePorts().providers;
+    const samples = [
+      {
+        ok: false,
+        category: "remote_unauthorized",
+        httpStatus: 401,
+        message: "服务未接受当前凭据，请检查凭据后重试 (HTTP 401)",
+        latencyMs: 42,
+        verifiedAtMs: 1700000000000,
+        verificationStage: "configured_only",
+      },
+      {
+        ok: false,
+        category: "remote_unauthorized",
+        httpStatus: 200,
+        message: "网关返回鉴权错误",
+        latencyMs: 38,
+        verifiedAtMs: 1700000000001,
+        verificationStage: "configured_only",
+      },
+      {
+        ok: false,
+        category: "remote_forbidden",
+        httpStatus: 403,
+        message: "服务拒绝访问，请检查账号或模型权限 (HTTP 403)",
+        latencyMs: 42,
+        verifiedAtMs: 1700000000002,
+        verificationStage: "configured_only",
+      },
+      {
+        ok: false,
+        category: "invalid_key",
+        httpStatus: 401,
+        message: "API Key 无效或已过期",
+        latencyMs: 50,
+        verifiedAtMs: 1700000000003,
+        verificationStage: "configured_only",
+      },
+    ] as const;
+
+    for (const sample of samples) {
+      invoke.mockResolvedValueOnce(sample);
+      expect(
+        await port.probeSavedModel({
+          target: "codex",
+          providerId: "p",
+          modelId: "gpt-5.4",
+        }),
+      ).toEqual(sample);
+    }
+  });
+
   it("logs and retries a failed tray refresh without failing the saved mode", async () => {
     const error = new Error("托盘暂时不可用");
     invoke

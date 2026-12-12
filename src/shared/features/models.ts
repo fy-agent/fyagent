@@ -1,4 +1,5 @@
 import type { FileWriteTarget } from "./file-writes";
+import type { TargetReceipt } from "./write-receipts";
 import type {
   ApiConfigTarget,
   ApiConnection,
@@ -80,6 +81,7 @@ export type CodexProviderMutationWarning =
 
 export interface ProviderMutationResult<T> {
   snapshotId?: string;
+  receipt?: TargetReceipt;
   value: T;
   liveConfigChanged: boolean;
   app: ProviderAppId;
@@ -96,6 +98,7 @@ export type ProviderQuickSetupFailureCode =
 
 export interface ProviderQuickSetupCommandError {
   code: ProviderQuickSetupFailureCode;
+  receipt?: TargetReceipt;
 }
 
 export interface WorkBuddyStatus {
@@ -307,8 +310,13 @@ export interface OpenCodeSaveModelsRequest {
   overwriteToken?: string;
 }
 
+export interface OpenCodeSaveModelsSavedResult
+  extends WorkBuddySaveModelsSavedResult {
+  receipt?: TargetReceipt;
+}
+
 export type OpenCodeSaveModelsResult =
-  | WorkBuddySaveModelsSavedResult
+  | OpenCodeSaveModelsSavedResult
   | WorkBuddyOverwriteConfirmationRequiredResult
   | WorkBuddyConcurrentModificationResult;
 
@@ -345,6 +353,7 @@ export interface BatchProviderPreviewItem {
 }
 
 export interface BatchProviderPreviewResult {
+  previewId?: string;
   items: BatchProviderPreviewItem[];
 }
 
@@ -358,14 +367,59 @@ export interface BatchTargetOutcome {
   status: "applied" | "failed";
   message: string;
   paths: string[];
+  receipt?: TargetReceipt;
 }
 
 export interface BatchProviderApplyResult {
   outcomes: BatchTargetOutcome[];
 }
 
+export const BATCH_SETUP_COMMAND_ERROR_CODES = [
+  "invalid_request",
+  "operation_conflict",
+  "lock_unavailable",
+  "worker_failed",
+  "reconciliation_required",
+  "unknown",
+] as const;
+export type BatchSetupCommandErrorCode =
+  (typeof BATCH_SETUP_COMMAND_ERROR_CODES)[number];
+
+export class BatchSetupCommandError extends Error {
+  constructor(readonly code: BatchSetupCommandErrorCode) {
+    super(`batch_setup:${code}`);
+    this.name = "BatchSetupCommandError";
+  }
+}
+
+export function classifyBatchSetupCommandError(
+  cause: unknown,
+): BatchSetupCommandErrorCode {
+  if (cause instanceof BatchSetupCommandError) {
+    return cause.code;
+  }
+  const raw =
+    typeof cause === "string"
+      ? cause.trim()
+      : cause instanceof Error
+        ? cause.message.trim()
+        : "";
+  switch (raw) {
+    case "invalid_request":
+    case "operation_conflict":
+    case "lock_unavailable":
+    case "worker_failed":
+    case "reconciliation_required":
+      return raw;
+    default:
+      return "unknown";
+  }
+}
+
 export const SAVED_MODEL_PROBE_CATEGORIES = [
   "ok",
+  "remote_unauthorized",
+  "remote_forbidden",
   "invalid_key",
   "quota_exhausted",
   "endpoint_or_model_mismatch",

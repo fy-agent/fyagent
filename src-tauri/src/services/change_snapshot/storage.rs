@@ -17,7 +17,7 @@ pub(super) fn directory() -> PathBuf {
         .join("change-snapshots")
 }
 
-fn check_file(path: &Path) -> Result<(), AppError> {
+pub(crate) fn check_file(path: &Path) -> Result<(), AppError> {
     config::validate_user_file_path(path)?;
     #[cfg(target_os = "macos")]
     {
@@ -78,7 +78,7 @@ mod windows_private;
 
 // The OS releases this lease even after an abrupt exit. Only its exclusive
 // holder may discard a previous writer's unpublished staging rows.
-pub(super) struct Lease {
+pub(crate) struct Lease {
     directory: PathBuf,
     _file: fs::File,
     parent: config::Parent,
@@ -112,7 +112,7 @@ pub(super) fn lease_busy(source: &std::io::Error) -> bool {
     }
 }
 
-pub(super) fn lease(directory: &Path) -> Result<Lease, AppError> {
+pub(crate) fn lease(directory: &Path) -> Result<Lease, AppError> {
     let original = directory;
     let directory = &config::resolved_parent(directory)?;
     prepare_directory(directory, true)?;

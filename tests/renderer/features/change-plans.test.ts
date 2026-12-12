@@ -233,6 +233,61 @@ describe("Change Plan strict wire parsers", () => {
     ).toThrow("Change Plan is unavailable");
   });
 
+  it("accepts the four credential/config error codes and legacy code in parseApplyChangePlanOutcome", () => {
+    for (const errorCode of [
+      "credential_read_failed",
+      "managed_binding_unavailable",
+      "invalid_configuration",
+      "missing_api_key",
+      "secret_dependency_unavailable",
+    ] as const) {
+      expect(
+        parseApplyChangePlanOutcome({ kind: "rejected", errorCode }),
+      ).toEqual({ kind: "rejected", errorCode });
+    }
+  });
+
+  it("maps each credential failure reason distinctly without mislabeling read failures or legacy codes as missing API key", () => {
+    const readFailed = createApplyViewModel(null, null, {
+      busy: false,
+      error: { code: "credential_read_failed" },
+    });
+    expect(readFailed.mode).toBe("blocked");
+    expect(readFailed.description).toContain("无法读取系统凭据");
+    expect(readFailed.description).not.toContain("已锁定");
+    expect(readFailed.description).not.toContain("缺少 API Key");
+
+    const managedUnavailable = createApplyViewModel(null, null, {
+      busy: false,
+      error: { code: "managed_binding_unavailable" },
+    });
+    expect(managedUnavailable.mode).toBe("blocked");
+    expect(managedUnavailable.description).toContain("账号与认证");
+
+    const invalidConfig = createApplyViewModel(null, null, {
+      busy: false,
+      error: { code: "invalid_configuration" },
+    });
+    expect(invalidConfig.mode).toBe("blocked");
+    expect(invalidConfig.description).toContain("配置格式异常");
+
+    const missingKey = createApplyViewModel(null, null, {
+      busy: false,
+      error: { code: "missing_api_key" },
+    });
+    expect(missingKey.mode).toBe("blocked");
+    expect(missingKey.description).toContain("API Key");
+
+    const legacy = createApplyViewModel(null, null, {
+      busy: false,
+      error: { code: "secret_dependency_unavailable" },
+    });
+    expect(legacy.mode).toBe("blocked");
+    expect(legacy.description).toContain("暂时无法验证凭据");
+    expect(legacy.title).not.toContain("缺少可用凭据");
+    expect(legacy.description).not.toContain("API Key");
+  });
+
   it("uses concise preview copy in createApplyViewModel", () => {
     const view = createApplyViewModel(changePlanWire, null, {
       busy: false,

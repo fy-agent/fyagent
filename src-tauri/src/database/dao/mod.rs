@@ -10,6 +10,7 @@ pub(crate) mod managed_auth;
 pub mod mcp;
 pub mod profiles;
 pub mod prompts;
+pub(crate) mod provider_headers;
 pub(crate) mod provider_snapshot;
 pub mod providers;
 pub mod providers_seed;

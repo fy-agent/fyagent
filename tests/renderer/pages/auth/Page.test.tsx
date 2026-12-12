@@ -682,9 +682,16 @@ describe("AuthPage", () => {
   it("previews impact before removing an account and commits only the reviewed preview", async () => {
     const user = userEvent.setup();
     const previewAccountRemoval = vi.fn(async () => removalPreviewFixture());
-    const removeAccount = vi.fn(async () =>
-      mutationResultFixture(withoutOpenAiAccount()),
-    );
+    const removeAccount = vi.fn(async () => ({
+      ...mutationResultFixture(withoutOpenAiAccount()),
+      removal: {
+        refresh: "completed",
+        connections: "completed",
+        nativeSignOut: "not_requested",
+        local: "completed",
+        serverRevocation: "unsupported",
+      } as const,
+    }));
     const ports = managedPorts({ previewAccountRemoval, removeAccount });
     renderPage(ports);
 
@@ -697,6 +704,9 @@ describe("AuthPage", () => {
     expect(within(dialog).getByText("不会改变")).toBeVisible();
     await user.click(within(dialog).getByRole("button", { name: "移除账号" }));
 
+    expect(await screen.findByText(/已停止刷新/)).toBeVisible();
+    expect(screen.getByText(/其他软件仍可能保持登录/)).toBeVisible();
+    expect(screen.getByText(/请到服务商的账号设置中撤销授权/)).toBeVisible();
     expect(previewAccountRemoval).toHaveBeenCalledWith(
       OPENAI_ACCOUNT_ID,
       ACCOUNT_REVISION,

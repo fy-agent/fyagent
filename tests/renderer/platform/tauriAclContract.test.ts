@@ -143,6 +143,11 @@ describe("Native ACL contract", () => {
       "preview_ssh_config_push",
       "apply_ssh_config_push",
       "probe_saved_model",
+      "get_provider_header_summary",
+      "retry_provider_headers",
+      "get_credential_vault_status",
+      "manage_credential_vault",
+      "probe_codex_draft",
       "probe_remote_mcp_server",
     ]) {
       expect(renderer.commands.has(command)).toBe(true);
@@ -265,7 +270,7 @@ describe("Native ACL contract", () => {
     expect(permissions.get("allow-batch-assignment")).toEqual(
       new Set(["batch_toggle_skill_app", "batch_toggle_mcp_app"]),
     );
-    expect(modelLoop?.size).toBe(16);
+    expect(modelLoop?.size).toBe(21);
     expect(workspaceTransfer?.size).toBe(16);
     expect(mcpRemoteProbe?.size).toBe(1);
     expect(mcpRemoteProbe?.has("probe_remote_mcp_server")).toBe(true);

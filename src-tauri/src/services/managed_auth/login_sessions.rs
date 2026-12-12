@@ -440,7 +440,10 @@ pub(crate) fn map_openai_reason(
             ManagedAuthLoginStage::Failed,
             ManagedAuthReasonCode::LoginFailed,
         ),
-        OpenAiOAuthError::IoError | OpenAiOAuthError::NetworkError => (
+        OpenAiOAuthError::RefreshNotSent
+        | OpenAiOAuthError::RefreshRateLimited(_)
+        | OpenAiOAuthError::IoError
+        | OpenAiOAuthError::NetworkError => (
             ManagedAuthLoginStage::Failed,
             ManagedAuthReasonCode::CallbackUnavailable,
         ),
@@ -476,7 +479,9 @@ pub(crate) fn map_xai_reason(
             ManagedAuthLoginStage::Failed,
             ManagedAuthReasonCode::LoginFailed,
         ),
-        XaiOAuthError::TokenFetchFailed(_)
+        XaiOAuthError::RefreshNotSent
+        | XaiOAuthError::RefreshRateLimited(_)
+        | XaiOAuthError::TokenFetchFailed(_)
         | XaiOAuthError::NetworkError(_)
         | XaiOAuthError::IoError(_)
         | XaiOAuthError::AccountNotFound(_) => (

@@ -90,6 +90,7 @@ where
     pub(crate) fn apply_grok_connection_action(
         &self,
         request: &crate::services::managed_auth::ManagedAuthConnectionActionRequest,
+        target_revision: Option<&str>,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         match request.action {
             crate::services::managed_auth::ManagedAuthConnectionAction::Refresh => {
@@ -130,6 +131,13 @@ where
                         ManagedAuthReasonCode::NativeProjectionUnavailable,
                     ));
                 };
+                if target_revision
+                    != Some(super::super::service::account_revision(selected).as_str())
+                {
+                    return Err(ManagedAuthErrorDto::with_reason(
+                        ManagedAuthReasonCode::TargetChanged,
+                    ));
+                }
                 let _ = self.upsert_grok_connection_metadata(selected, false);
                 Ok(self.mutation_result(
                     ManagedAuthMutationOutcome::Partial,

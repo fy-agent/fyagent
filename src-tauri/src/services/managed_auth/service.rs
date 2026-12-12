@@ -1,3 +1,8 @@
+#[path = "authority.rs"]
+mod authority;
+#[path = "removal.rs"]
+pub(super) mod removal;
+use crate::services::auth_fence::{self as fence, State as GrantState};
 #[path = "codex_handoff.rs"]
 mod codex_handoff;
 use std::collections::HashMap;
@@ -119,6 +124,8 @@ struct RefreshedGrant {
 enum ProxyRefreshFailure {
     Terminal,
     Retriable,
+    RateLimited(i64),
+    Unknown,
 }
 
 impl std::fmt::Debug for AccessMaterial {
@@ -294,7 +301,8 @@ where
                 record.status,
                 MigrationStatus::Prepared | MigrationStatus::Completed
             ),
-            Ok(None) | Err(_) => false,
+            Ok(None) => false,
+            Err(_) => true,
         }
     }
 
@@ -353,6 +361,21 @@ where
     }
 
     pub(crate) fn recover_credentials(&self) -> Result<(), ManagedAuthCoreError> {
+        {
+            let _authority = self.authority_lock()?;
+            for row in self.repository.list_all_credentials()? {
+                let c = &row.credential;
+                if c.purpose == CredentialPurpose::ProxyUpstream
+                    && c.refresh_owner == RefreshOwner::Fyagent
+                    && matches!(
+                        c.status,
+                        CredentialStatus::Ready | CredentialStatus::RequiresReauth
+                    )
+                {
+                    self.finish_login_replacement(c, None)?;
+                }
+            }
+        }
         let recoverable = self.repository.list_recoverable_credentials()?;
         for credential in recoverable {
             let lock = self.refresh.lock_for(&credential.credential_id);
@@ -409,7 +432,7 @@ where
         {
             return Err(ManagedAuthCoreError::Conflict);
         }
-        let bundle = self.readback_bundle(&credential.secret_handle)?;
+        let bundle = self.admitted_bundle(credential)?;
         if !bundle_matches_credential(&bundle, credential)
             || (bundle.refresh_token().is_none()
                 && (bundle.access_token().is_none()
@@ -540,7 +563,7 @@ where
                 continue;
             }
             let bundle = self
-                .readback_bundle(&row.credential.secret_handle)
+                .admitted_bundle(&row.credential)
                 .map_err(NativeQuotaRead::Unavailable)?;
             if !bundle_matches_credential(&bundle, &row.credential) {
                 continue;
@@ -598,7 +621,14 @@ where
     ) -> Result<bool, ManagedAuthCoreError> {
         let lock = self.refresh.lock_for(credential_id);
         let _guard = lock.blocking_lock();
-        self.replace_bundle_cas_locked(credential_id, expected_generation, expected_owner, bundle)
+        let _authority = self.authority_lock()?;
+        self.publish_rotation_cas(
+            credential_id,
+            expected_generation,
+            expected_owner,
+            bundle,
+            GrantState::Active,
+        )
     }
 
     pub(crate) fn set_default_account(
@@ -606,6 +636,7 @@ where
         account_id: &str,
         expected_revision: &str,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthCoreError> {
+        let authority = self.authority_lock()?;
         let rows = self.credentials_for_account(account_id)?;
         let Some(selected) = rows
             .iter()
@@ -616,6 +647,7 @@ where
         if account_revision(selected) != expected_revision {
             return Err(ManagedAuthCoreError::Stale);
         }
+        self.admitted_bundle(&selected.credential)?;
         let now = chrono::Utc::now().timestamp();
         if !self.repository.set_default(
             selected.credential.provider,
@@ -626,6 +658,7 @@ where
         )? {
             return Err(ManagedAuthCoreError::Conflict);
         }
+        drop(authority);
         Ok(self.mutation_result(ManagedAuthMutationOutcome::Completed, None))
     }
 
@@ -664,7 +697,7 @@ where
             .collect::<Vec<_>>();
         Ok(ManagedAuthAccountRemovalPreview {
             contract_version: MANAGED_AUTH_CONTRACT_VERSION,
-            preview_id: removal_preview_id(account_id, expected_revision),
+            preview_id: removal::preview_id(account_id, expected_revision, &rows, &connections),
             account_id: account_id.to_string(),
             expected_revision: expected_revision.to_string(),
             disconnects,
@@ -674,35 +707,10 @@ where
         })
     }
 
-    pub(crate) fn remove_account(
-        &self,
-        preview_id: &str,
-        account_id: &str,
-        expected_revision: &str,
-    ) -> Result<ManagedAuthMutationResult, ManagedAuthCoreError> {
-        let _guard = self
-            .credentials_for_account(account_id)?
-            .iter()
-            .any(|r| r.credential.purpose == CredentialPurpose::CodexNative)
-            .then(|| {
-                self.guard_codex_mutation()
-                    .map_err(|_| ManagedAuthCoreError::Conflict)
-            })
-            .transpose()?;
-        let preview = self.preview_account_removal(account_id, expected_revision)?;
-        if preview.preview_id != preview_id {
-            return Err(ManagedAuthCoreError::Stale);
-        }
-        let rows = self.credentials_for_account(account_id)?;
-        for row in rows {
-            self.remove_credential_record(&row.credential)?;
-        }
-        Ok(self.mutation_result(ManagedAuthMutationOutcome::Completed, None))
-    }
-
     pub(crate) fn apply_opencode_connection_action(
         &self,
         request: &ManagedAuthConnectionActionRequest,
+        target_revision: Option<&str>,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         let provider = opencode::slot_for_connection_id(&request.connection_id)
             .ok_or_else(ManagedAuthErrorDto::unavailable)?;
@@ -715,7 +723,7 @@ where
             }
             ManagedAuthConnectionAction::ConnectAccount
             | ManagedAuthConnectionAction::SwitchAccount => {
-                self.opencode_connect(provider, request)
+                self.opencode_connect(provider, request, target_revision)
             }
             ManagedAuthConnectionAction::Restart => {
                 self.opencode_ack_restart(provider, &request.expected_revision)
@@ -846,9 +854,20 @@ where
             }
             bundle.encode()
         };
-        let preflight = (input.purpose == CredentialPurpose::CodexNative)
-            .then(|| encode_for(&new_credential.credential))
-            .transpose()?;
+        // Validate size and representation before even reading a rotation
+        // claim. A rejected grant must not create a row or prompt the OS.
+        let preflight = encode_for(&new_credential.credential)?;
+        let _authority = self.authority_lock()?;
+        if input.provider != ManagedAuthProvider::GithubCopilot
+            && self
+                .repository
+                .get_credential(&new_credential.credential.credential_id)?
+                .is_none()
+        {
+            if let Some(token) = &input.refresh_token {
+                fence::refuse_claimed(&self.secrets, token)?;
+            }
+        }
         let stored_res = self.repository.begin_provisioning(&new_credential);
         let stored = stored_res?;
         if input.migration_id.is_none()
@@ -862,25 +881,22 @@ where
             {
                 return Err(ManagedAuthCoreError::Conflict);
             }
+            drop(_authority);
             return self.replace_fresh_fyagent_grant_locked(stored, input);
         }
         let handle = stored.secret_handle.clone();
-        let encoded = match preflight {
-            Some(encoded)
-                if stored.credential_id == new_credential.credential.credential_id
-                    && stored.provider == new_credential.credential.provider
-                    && stored.generation == new_credential.credential.generation =>
-            {
-                encoded
-            }
-            _ => encode_for(&stored)?,
+        let encoded = if stored.credential_id == new_credential.credential.credential_id
+            && stored.provider == new_credential.credential.provider
+            && stored.generation == new_credential.credential.generation
+        {
+            preflight
+        } else {
+            encode_for(&stored)?
         };
-        let create_res =
-            self.secrets
-                .create_reserved(&handle, encoded, SecretPurpose::ManagedOAuthCredential);
-        match create_res {
-            Ok(_) => {}
-            Err(error) if error.code() == SecretErrorCode::AlreadyExists => {}
+        let create_res = self.secrets.create_grant(&handle, encoded);
+        let created = match create_res {
+            Ok(_) => true,
+            Err(error) if error.code() == SecretErrorCode::AlreadyExists => false,
             Err(error) if error.code() == SecretErrorCode::Missing => {
                 self.repository.set_status(
                     &stored.credential_id,
@@ -910,9 +926,32 @@ where
             Err(error) => {
                 return Err(error.into());
             }
+        };
+        let readback = self.readback_bundle(&handle)?;
+        if !bundle_matches_credential(&readback, &stored) {
+            return Err(ManagedAuthCoreError::InvalidData);
         }
-        let readback_res = self.readback_bundle(&handle);
-        readback_res?;
+        if stored.provider != ManagedAuthProvider::GithubCopilot {
+            if let Some(token) = readback.refresh_token() {
+                fence::claim_rotation(&self.secrets, token, handle.version())?;
+            }
+        }
+        if created && handle == reserved {
+            let state = if desired_status == CredentialStatus::Ready {
+                GrantState::Active
+            } else {
+                GrantState::Suspended
+            };
+            fence::advance(
+                &self.secrets,
+                &stored,
+                None,
+                state,
+                input.migration_id.is_none(),
+            )?;
+        } else if desired_status == CredentialStatus::Ready {
+            fence::require(&self.secrets, &stored, GrantState::Active)?;
+        }
         let marked_res = self.repository.mark_ready(
             &stored.credential_id,
             stored.generation,
@@ -955,7 +994,11 @@ where
                         {
                             return Err(ManagedAuthCoreError::InvalidData);
                         }
-                        let desired = if credential.status == CredentialStatus::RequiresReauth {
+                        let desired = if credential.status == CredentialStatus::RequiresReauth
+                            || !bundle_matches_credential(&bundle, credential)
+                            || fence::require(&self.secrets, credential, GrantState::Active)
+                                .is_err()
+                        {
                             CredentialStatus::RequiresReauth
                         } else {
                             CredentialStatus::Ready
@@ -1006,12 +1049,13 @@ where
             .map_err(|_| ManagedAuthCoreError::InvalidData)
     }
 
-    pub(crate) fn replace_bundle_cas_locked(
+    fn publish_rotation_cas(
         &self,
         credential_id: &str,
         expected_generation: u64,
         expected_owner: RefreshOwner,
         bundle: ManagedAuthSecretBundle,
+        admitted: GrantState,
     ) -> Result<bool, ManagedAuthCoreError> {
         let current = self
             .repository
@@ -1023,15 +1067,18 @@ where
         if bundle.generation() != expected_generation.saturating_add(1) {
             return Err(ManagedAuthCoreError::InvalidData);
         }
+        fence::require(&self.secrets, &current, admitted)?;
         let next_handle = current.secret_handle.rotate();
+        if let Some(token) = bundle.refresh_token() {
+            let previous = self.readback_bundle(&current.secret_handle)?;
+            if previous.refresh_token() != Some(token) {
+                fence::claim_rotation(&self.secrets, token, next_handle.version())?;
+            }
+        }
         let next_generation = bundle.generation();
         let access_expires_at = bundle.expires_at();
-        self.secrets.replace_reserved(
-            &current.secret_handle,
-            &next_handle,
-            bundle.encode()?,
-            SecretPurpose::ManagedOAuthCredential,
-        )?;
+        self.secrets
+            .replace_grant(&current.secret_handle, &next_handle, bundle.encode()?)?;
         let updated = self.repository.update_secret_cas(
             credential_id,
             expected_generation,
@@ -1052,7 +1099,31 @@ where
             );
             return Ok(false);
         }
+        let mut next = current.clone();
+        next.generation = next_generation;
+        next.secret_handle = next_handle;
+        fence::advance(
+            &self.secrets,
+            &next,
+            Some((&current, admitted)),
+            GrantState::Active,
+            false,
+        )?;
         Ok(true)
+    }
+
+    fn finish_login_replacement(
+        &self,
+        c: &CredentialRecord,
+        not_published: Option<GrantState>,
+    ) -> Result<(), ManagedAuthCoreError> {
+        fence::reconcile_replacement(&self.secrets, c, not_published, || {
+            if bundle_matches_credential(&self.readback_bundle(&c.secret_handle)?, c) {
+                Ok(())
+            } else {
+                Err(ManagedAuthCoreError::SecretMissing)
+            }
+        })
     }
 
     fn replace_fresh_fyagent_grant_locked(
@@ -1096,43 +1167,68 @@ where
         if input.purpose == CredentialPurpose::CodexNative {
             bundle.require_lossless_encoding()?;
         }
-        let next = self.secrets.reserve();
-        self.secrets.create_reserved(
-            &next,
-            bundle.encode()?,
-            SecretPurpose::ManagedOAuthCredential,
-        )?;
-        let staged = self.readback_bundle(&next);
-        if !staged.as_ref().is_ok_and(|value| {
-            value.credential_id() == current.credential_id
-                && value.provider() == current.provider
-                && value.generation() == next_generation
-        }) {
-            let _ = self.secrets.delete(&next);
-            return Err(ManagedAuthCoreError::SecretMissing);
+        let _authority = self.authority_lock()?;
+        let latest = self
+            .repository
+            .get_credential(&current.credential_id)?
+            .ok_or(ManagedAuthCoreError::NotFound)?;
+        if fence::binding(&latest) != fence::binding(&current) || latest.status != current.status {
+            return Err(ManagedAuthCoreError::Stale);
         }
-        // A failed acknowledgement may still have published the new handle.
-        // Never remove it until a fresh read proves it is not referenced.
+        self.finish_login_replacement(&latest, None)?;
+        let next = self.secrets.reserve();
+        if current.provider != ManagedAuthProvider::GithubCopilot {
+            if let Some(token) = bundle.refresh_token() {
+                fence::claim_rotation(&self.secrets, token, next.version())?;
+            }
+        }
+        let encoded = bundle.encode()?;
+        let mut successor = current.clone();
+        successor.generation = next_generation;
+        successor.secret_handle = next.clone();
+        successor.authenticated_at = authenticated_at;
+        // Invalidate the previous grant *before* publishing the successor.
+        // On a lost acknowledgement, the durable OS intent and a fresh DB
+        // read decide which slot can safely be retired.
+        let previous = fence::begin_replacement(&self.secrets, &current, &successor)?;
+        // Reserve both handles durably before the first write. An ambiguous
+        // write must leave enough information to find the new slot at startup.
+        let staged = self
+            .secrets
+            .create_grant(&next, encoded)
+            .map_err(ManagedAuthCoreError::from)
+            .and_then(|_| self.readback_bundle(&next))
+            .and_then(|value| {
+                if bundle_matches_credential(&value, &successor) {
+                    Ok(())
+                } else {
+                    Err(ManagedAuthCoreError::SecretMissing)
+                }
+            });
+        if let Err(error) = staged {
+            self.finish_login_replacement(&current, Some(previous))?;
+            return Err(error);
+        }
         let published = self
             .repository
             .publish_login(&current, &next, authenticated_at);
-        let committed = self.repository.get_credential(&current.credential_id)?;
-        let Some(committed) = committed.filter(|row| row.secret_handle == next) else {
-            self.secrets.delete(&next)?;
+        let committed = self
+            .repository
+            .get_credential(&current.credential_id)?
+            .ok_or(ManagedAuthCoreError::Stale)?;
+        if fence::binding(&committed) != fence::binding(&successor) {
+            let unchanged = fence::binding(&committed) == fence::binding(&current)
+                && committed.status == current.status;
+            if unchanged && !matches!(published, Ok(true)) {
+                self.finish_login_replacement(&committed, Some(previous))?;
+            }
             published?;
             return Err(ManagedAuthCoreError::Stale);
-        };
-        if committed.generation != next_generation
-            || committed.refresh_owner != RefreshOwner::Fyagent
-        {
+        }
+        if committed.status != CredentialStatus::Ready {
             return Err(ManagedAuthCoreError::Stale);
         }
-        if let Err(error) = self.secrets.delete(&current.secret_handle) {
-            if error.code() != SecretErrorCode::Missing {
-                self.set_fail_closed(true, true);
-                return Err(error.into());
-            }
-        }
+        self.finish_login_replacement(&committed, None)?;
         if input.make_default && input.desired_status == CredentialStatus::Ready {
             let _ = self.repository.set_default(
                 current.provider,
@@ -1206,7 +1302,7 @@ where
         if current.status != CredentialStatus::Ready {
             return Err(ManagedAuthCoreError::Conflict);
         }
-        let bundle = self.readback_bundle(&current.secret_handle)?;
+        let bundle = self.admitted_bundle(&current)?;
         if !bundle_matches_credential(&bundle, &current) {
             return Err(ManagedAuthCoreError::SecretMissing);
         }
@@ -1248,12 +1344,28 @@ where
             return Err(ManagedAuthCoreError::Conflict);
         };
         let refresh_token = Zeroizing::new(refresh_token.to_string());
+        let exchange = GrantState::Exchanging(uuid::Uuid::new_v4());
+        let previous_attempts = {
+            let _authority = self.authority_lock()?;
+            let state = fence::read_state(&self.secrets, &current)?;
+            let attempts = match state {
+                GrantState::Active => 0,
+                GrantState::Cooling {
+                    retry_at, attempts, ..
+                } if chrono::Utc::now().timestamp() >= retry_at => attempts,
+                _ => return Err(ManagedAuthCoreError::Conflict),
+            };
+            self.preflight_exchange()?;
+            self.publish_grant_state(&current, state, exchange)?;
+            attempts
+        };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             refresh_grant(current.provider, refresh_token.clone()),
         )
         .await
-        .unwrap_or(Err(ProxyRefreshFailure::Retriable));
+        .unwrap_or(Err(ProxyRefreshFailure::Unknown));
+        let _authority = self.authority_lock()?;
         let latest = self
             .repository
             .get_credential(&current.credential_id)?
@@ -1266,9 +1378,11 @@ where
         {
             return Err(ManagedAuthCoreError::Stale);
         }
+        fence::require(&self.secrets, &current, exchange)?;
         let mut refreshed = match result {
             Ok(grant) => grant,
             Err(ProxyRefreshFailure::Terminal) => {
+                self.publish_grant_state(&current, exchange, GrantState::Suspended)?;
                 self.repository.set_status(
                     &current.credential_id,
                     CredentialStatus::RequiresReauth,
@@ -1276,7 +1390,36 @@ where
                 )?;
                 return Err(ManagedAuthCoreError::Conflict);
             }
-            Err(ProxyRefreshFailure::Retriable) => return Err(ManagedAuthCoreError::Io),
+            Err(ProxyRefreshFailure::Retriable) => {
+                let attempts = previous_attempts.saturating_add(1).min(8);
+                let jitter = (uuid::Uuid::new_v4().as_u128() % 4) as i64;
+                let retry_at = chrono::Utc::now()
+                    .timestamp()
+                    .saturating_add((1i64 << attempts) + jitter);
+                self.publish_grant_state(
+                    &current,
+                    exchange,
+                    GrantState::Cooling {
+                        retry_at,
+                        attempts,
+                        server: false,
+                    },
+                )?;
+                return Err(ManagedAuthCoreError::Io);
+            }
+            Err(ProxyRefreshFailure::RateLimited(retry_at)) => {
+                self.publish_grant_state(
+                    &current,
+                    exchange,
+                    GrantState::Cooling {
+                        retry_at,
+                        attempts: 0,
+                        server: true,
+                    },
+                )?;
+                return Err(ManagedAuthCoreError::Io);
+            }
+            Err(ProxyRefreshFailure::Unknown) => return Err(ManagedAuthCoreError::Conflict),
         };
         let next_generation = current
             .generation
@@ -1303,11 +1446,12 @@ where
             issued_at: Some(chrono::Utc::now().timestamp()),
             expires_at,
         })?;
-        if !self.replace_bundle_cas_locked(
+        if !self.publish_rotation_cas(
             &current.credential_id,
             current.generation,
             RefreshOwner::Fyagent,
             next_bundle,
+            exchange,
         )? {
             return Err(ManagedAuthCoreError::Stale);
         }
@@ -1321,7 +1465,7 @@ where
         {
             return Err(ManagedAuthCoreError::Stale);
         }
-        let readback = self.readback_bundle(&committed.secret_handle)?;
+        let readback = self.admitted_bundle(&committed)?;
         if readback.credential_id() != committed.credential_id
             || readback.provider() != committed.provider
             || readback.generation() != committed.generation
@@ -1486,6 +1630,13 @@ where
             connections.retain(|record| record.connection_id != projected.connection_id);
             connections.push(projected);
         }
+        let advisories: HashMap<_, _> = rows
+            .iter()
+            .filter_map(|row| {
+                self.refresh_advisory(&row.credential)
+                    .map(|reason| (row.credential.credential_id.as_str(), reason))
+            })
+            .collect();
         let mut accounts = Vec::new();
         let mut seen = Vec::new();
         for row in &rows {
@@ -1493,7 +1644,37 @@ where
                 continue;
             }
             seen.push(row.identity.identity_id.clone());
-            accounts.push(account_summary(row, &rows, &connections, &fail));
+            let mut account = account_summary(row, &rows, &connections, &fail);
+            for sibling in rows
+                .iter()
+                .filter(|other| other.identity.identity_id == row.identity.identity_id)
+            {
+                let Some(&reason) = advisories.get(sibling.credential.credential_id.as_str())
+                else {
+                    continue;
+                };
+                if !account.reason_codes.contains(&reason) {
+                    account.reason_codes.push(reason);
+                }
+                if !matches!(
+                    reason,
+                    ManagedAuthReasonCode::RefreshPaused
+                        | ManagedAuthReasonCode::RefreshRateLimited
+                ) && matches!(
+                    account.health,
+                    ManagedAuthHealth::Ready | ManagedAuthHealth::Checking
+                ) {
+                    account.health = match reason {
+                        ManagedAuthReasonCode::SecretUnavailable => ManagedAuthHealth::Unavailable,
+                        ManagedAuthReasonCode::OperationConflict => ManagedAuthHealth::Checking,
+                        _ => ManagedAuthHealth::RequiresReauth,
+                    };
+                    account
+                        .allowed_actions
+                        .retain(|action| !matches!(action, ManagedAuthAccountAction::SetDefault));
+                }
+            }
+            accounts.push(account);
         }
         let mut reason_codes = Vec::new();
         if fail.migration_blocked {
@@ -1528,6 +1709,28 @@ where
             if row.credential.status != CredentialStatus::Ready
                 || row.credential.refresh_owner != RefreshOwner::Fyagent
             {
+                continue;
+            }
+            if let Some(&reason) = advisories.get(row.credential.credential_id.as_str()) {
+                connection.auth_status = match reason {
+                    ManagedAuthReasonCode::RefreshOutcomeUnknown
+                    | ManagedAuthReasonCode::RequiresReauth => {
+                        ManagedAuthConnectionState::RequiresReauth
+                    }
+                    ManagedAuthReasonCode::SecretUnavailable => {
+                        ManagedAuthConnectionState::Unavailable
+                    }
+                    _ => ManagedAuthConnectionState::Checking,
+                };
+                connection.reason_codes = vec![reason];
+                if reason == ManagedAuthReasonCode::RefreshPaused {
+                    if let Ok(state @ GrantState::Cooling { server: false, .. }) =
+                        fence::read_state(&self.secrets, &row.credential)
+                    {
+                        connection.revision = authority::pause_revision(row, state);
+                        connection.allowed_actions = vec![ManagedAuthConnectionAction::Refresh];
+                    }
+                }
                 continue;
             }
             let auth_kind = match row.credential.provider {
@@ -1581,45 +1784,6 @@ where
         }
     }
 
-    fn remove_credential_record(
-        &self,
-        credential: &CredentialRecord,
-    ) -> Result<(), ManagedAuthCoreError> {
-        // Delete OS vault material before SQLite rows. Identity ON DELETE
-        // CASCADE only removes metadata; it cannot touch SecretRef items.
-        match self.secrets.delete(&credential.secret_handle) {
-            Ok(_) => {}
-            Err(error) if error.code() == SecretErrorCode::Missing => {}
-            Err(_error)
-                if matches!(
-                    credential.status,
-                    CredentialStatus::SecretMissing
-                        | CredentialStatus::Provisioning
-                        | CredentialStatus::Revoked
-                        | CredentialStatus::MigrationBlocked
-                ) =>
-            {
-                // Vault is already unusable. errSecMissingEntitlement (-34018)
-                // must not block SQLite cleanup, and must not rewrite status
-                // (that would change revision and poison the preview).
-                // Login leftovers marked migration_blocked never stored an item.
-            }
-            Err(_error) => {
-                self.repository.set_status(
-                    &credential.credential_id,
-                    CredentialStatus::SecretMissing,
-                    chrono::Utc::now().timestamp(),
-                )?;
-                return Err(ManagedAuthCoreError::SecretUnavailable);
-            }
-        }
-        self.repository
-            .delete_connections_for_credential(&credential.credential_id)?;
-        self.repository
-            .remove_credential(&credential.credential_id)?;
-        Ok(())
-    }
-
     pub(crate) fn mutation_result(
         &self,
         outcome: ManagedAuthMutationOutcome,
@@ -1635,6 +1799,7 @@ where
         pending_restart_consumers: Vec<ManagedAuthConsumer>,
     ) -> ManagedAuthMutationResult {
         ManagedAuthMutationResult {
+            removal: None,
             contract_version: MANAGED_AUTH_CONTRACT_VERSION,
             operation_id: uuid::Uuid::new_v4().to_string(),
             outcome,
@@ -1687,11 +1852,15 @@ where
         &self,
         provider: ManagedAuthProvider,
         request: &ManagedAuthConnectionActionRequest,
+        target_revision: Option<&str>,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         let account_id = request
             .account_id
             .as_deref()
             .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
+        let authority = self
+            .authority_lock()
+            .map_err(ManagedAuthErrorDto::from_core)?;
         let rows = self
             .credentials_for_account(account_id)
             .map_err(ManagedAuthErrorDto::from_core)?;
@@ -1717,21 +1886,28 @@ where
                 ManagedAuthReasonCode::NativeProjectionUnavailable
             }));
         };
-        if matches!(
-            selected.credential.refresh_owner,
-            RefreshOwner::CodexNative | RefreshOwner::GrokNative
-        ) {
+        if target_revision != Some(account_revision(selected).as_str()) {
             return Err(ManagedAuthErrorDto::with_reason(
-                ManagedAuthReasonCode::ProviderNotSupported,
+                ManagedAuthReasonCode::TargetChanged,
+            ));
+        }
+        // Never mirror a second time from our pre-handoff cache. OpenCode
+        // may already have rotated it. Reconnecting needs a fresh login.
+        if selected.credential.refresh_owner != RefreshOwner::Fyagent {
+            return Err(ManagedAuthErrorDto::with_reason(
+                ManagedAuthReasonCode::RequiresReauth,
             ));
         }
         let bundle = self
-            .readback_bundle(&selected.credential.secret_handle)
+            .admitted_bundle(&selected.credential)
             .map_err(ManagedAuthErrorDto::from_core)?;
         let entry = projection_from_bundle(provider, &bundle).ok_or_else(|| {
             ManagedAuthErrorDto::with_reason(ManagedAuthReasonCode::NativeProjectionUnavailable)
         })?;
         let path = self.opencode_auth_path();
+        let transferring = GrantState::Transferring(uuid::Uuid::new_v4());
+        self.publish_grant_state(&selected.credential, GrantState::Active, transferring)
+            .map_err(ManagedAuthErrorDto::from_core)?;
         let receipt = opencode::upsert_projection(
             &path,
             provider,
@@ -1739,19 +1915,32 @@ where
             Some(request.expected_revision.as_str()),
         )
         .map_err(map_opencode_error)?;
-        let transferred = if selected.credential.refresh_owner != RefreshOwner::Opencode {
-            self.repository
-                .transfer_refresh_owner(
-                    &selected.credential.credential_id,
-                    selected.credential.generation,
-                    selected.credential.refresh_owner,
-                    RefreshOwner::Opencode,
-                    chrono::Utc::now().timestamp(),
-                )
-                .map_err(ManagedAuthErrorDto::from_core)?
-        } else {
-            true
-        };
+        let prior = &selected.credential;
+        let transferred = self
+            .repository
+            .transfer_refresh_owner(
+                &prior.credential_id,
+                prior.generation,
+                prior.refresh_owner,
+                RefreshOwner::Opencode,
+                chrono::Utc::now().timestamp(),
+            )
+            .map_err(ManagedAuthErrorDto::from_core)?;
+        if !transferred {
+            return Err(ManagedAuthErrorDto::with_reason(
+                ManagedAuthReasonCode::PartialCompletion,
+            ));
+        }
+        let mut projected = prior.clone();
+        projected.refresh_owner = RefreshOwner::Opencode;
+        fence::advance(
+            &self.secrets,
+            &projected,
+            Some((prior, transferring)),
+            GrantState::Active,
+            false,
+        )
+        .map_err(ManagedAuthErrorDto::from_core)?;
         self.upsert_opencode_connection(
             provider,
             Some(selected.credential.credential_id.clone()),
@@ -1759,13 +1948,7 @@ where
             receipt.pending_restart,
         )
         .map_err(ManagedAuthErrorDto::from_core)?;
-        if !transferred {
-            return Ok(self.mutation_result_with(
-                ManagedAuthMutationOutcome::Partial,
-                Some(ManagedAuthReasonCode::PartialCompletion),
-                vec![ManagedAuthConsumer::Opencode],
-            ));
-        }
+        drop(authority);
         Ok(self.opencode_write_result(receipt.pending_restart))
     }
 
@@ -1942,7 +2125,11 @@ async fn refresh_proxy_grant(
                 .await
                 .map_err(|error| match error {
                     openai::OpenAiOAuthError::RefreshTokenInvalid => ProxyRefreshFailure::Terminal,
-                    _ => ProxyRefreshFailure::Retriable,
+                    openai::OpenAiOAuthError::RefreshNotSent => ProxyRefreshFailure::Retriable,
+                    openai::OpenAiOAuthError::RefreshRateLimited(until) => {
+                        ProxyRefreshFailure::RateLimited(until)
+                    }
+                    _ => ProxyRefreshFailure::Unknown,
                 })?;
             Ok(RefreshedGrant {
                 access_token: token.access_token,
@@ -1959,7 +2146,11 @@ async fn refresh_proxy_grant(
                     XaiOAuthError::RefreshTokenInvalid | XaiOAuthError::ReauthRequired(_) => {
                         ProxyRefreshFailure::Terminal
                     }
-                    _ => ProxyRefreshFailure::Retriable,
+                    XaiOAuthError::RefreshNotSent => ProxyRefreshFailure::Retriable,
+                    XaiOAuthError::RefreshRateLimited(until) => {
+                        ProxyRefreshFailure::RateLimited(until)
+                    }
+                    _ => ProxyRefreshFailure::Unknown,
                 })?;
             Ok(RefreshedGrant {
                 access_token: token.access_token,
@@ -1972,18 +2163,16 @@ async fn refresh_proxy_grant(
     }
 }
 
-fn account_revision(row: &CredentialWithIdentity) -> String {
+pub(super) fn account_revision(row: &CredentialWithIdentity) -> String {
     stable_revision(&[
         &row.identity.identity_id,
+        &row.credential.credential_id,
+        row.credential.secret_handle.version().as_str(),
+        row.credential.refresh_owner.as_str(),
         row.credential.status.as_str(),
         &row.credential.generation.to_string(),
         &row.credential.updated_at.to_string(),
     ])
-}
-
-fn removal_preview_id(account_id: &str, revision: &str) -> String {
-    stable_revision(&["removal-preview", account_id, revision]).replacen("mr1:", "mp1:", 1)[..36]
-        .to_string()
 }
 
 fn account_summary(
@@ -2658,6 +2847,8 @@ mod tests {
         (service, dir, backend)
     }
 
+    include!("removal_tests.rs");
+
     mod codex_handoff_tests {
         include!("codex_handoff_tests.rs");
     }
@@ -2941,12 +3132,10 @@ mod tests {
         .expect("bundle");
         service
             .secrets
-            .create_reserved(
-                &reserved,
-                bundle.encode().expect("encode"),
-                SecretPurpose::ManagedOAuthCredential,
-            )
+            .create_grant(&reserved, bundle.encode().expect("encode"))
             .expect("native create");
+        fence::advance(&service.secrets, &stored, None, GrantState::Active, false)
+            .expect("independent grant committed before crash");
         service.recover_credentials().expect("recover");
         let recovered = service
             .repository
@@ -3482,6 +3671,7 @@ mod tests {
                 "legacy-credential": {
                   "credential_id": "legacy-credential",
                   "chatgpt_account_id": "workspace-subject",
+                  "id_token": "e30.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJ3b3Jrc3BhY2Utc3ViamVjdCIsImNoYXRncHRfdXNlcl9pZCI6ImZpeHR1cmUtcGVyc29uIn0.sig",
                   "email": "person@example.com",
                   "refresh_token": "refresh-value",
                   "authenticated_at": 1700000000
@@ -3593,11 +3783,10 @@ mod tests {
         let _home = TestHome::set(dir.path());
         let mut input = opencode_input("opencode-oversized-grant");
         input.access_token = Some(Zeroizing::new(
-            "a".repeat(crate::services::secret::MAX_SECRET_BYTES + 1),
+            "a".repeat(crate::services::secret::MAX_GRANT_BYTES + 1),
         ));
 
-        // Login admission must reject oversized credentials before vault writes
-        // or Ready status; begin_provisioning may leave a non-Ready metadata row.
+        // Size validation precedes both the OS claim lookup and SQLite admission.
         assert!(matches!(
             service.provision_legacy_credential(input),
             Err(ManagedAuthCoreError::CredentialTooLarge)
@@ -3606,12 +3795,46 @@ mod tests {
             .repository
             .list_all_credentials()
             .expect("credentials after rejected save");
-        assert!(!rows.is_empty(), "provisioning metadata must exist");
-        for row in &rows {
-            assert_ne!(row.credential.status, CredentialStatus::Ready);
-            assert!(!backend.contains(row.credential.secret_handle.secret_ref()));
-        }
+        assert!(
+            rows.is_empty(),
+            "invalid grants must not leave a provisioning row"
+        );
         assert_eq!(backend.operation_count(), 0, "no secret backend operations");
+        assert!(!service.opencode_auth_path().exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn connection_preview_cannot_apply_a_reauthenticated_target() {
+        let (service, dir) = service_with_memory();
+        let _home = TestHome::set(dir.path());
+        let previous = service
+            .provision_legacy_credential(opencode_input("preview"))
+            .unwrap();
+        let connection = service
+            .overview()
+            .connections
+            .into_iter()
+            .find(|c| {
+                c.consumer == ManagedAuthConsumer::Opencode
+                    && c.provider == Some(ManagedAuthProvider::Openai)
+            })
+            .unwrap();
+        let request = ManagedAuthConnectionActionRequest {
+            connection_id: connection.connection_id,
+            expected_revision: connection.revision,
+            account_id: Some(previous.identity_id.clone()),
+            action: ManagedAuthConnectionAction::ConnectAccount,
+        };
+        let preview = service.preview_connection_action(&request).unwrap();
+        let mut changed = opencode_input("preview");
+        changed.refresh_token = Some(Zeroizing::new("new-synthetic".into()));
+        service
+            .provision_confirmed_grant(Some(&previous), changed)
+            .unwrap();
+        assert!(service
+            .apply_connection_action(&request, Some(&preview.preview_id))
+            .is_err());
         assert!(!service.opencode_auth_path().exists());
     }
 
@@ -3718,6 +3941,14 @@ mod tests {
             .unwrap()
             .refresh_owner;
         assert_eq!(owner, RefreshOwner::Opencode);
+        let committed = service
+            .repository
+            .get_credential(&independent.credential_id)
+            .unwrap()
+            .unwrap();
+        fence::require(&service.secrets, &committed, GrantState::Active)
+            .expect("native ownership and durable authority must agree");
+        assert!(service.admitted_bundle(&independent).is_err());
         let openai = result
             .overview
             .connections
@@ -3745,7 +3976,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_missing_account_can_be_removed_when_vault_delete_is_denied() {
+    fn secret_missing_account_removal_waits_for_durable_tombstone() {
         let (service, _dir, backend) = service_with_shared_memory();
         service
             .provision_legacy_credential(sample_input("legacy-credential", "refresh-value", true))
@@ -3780,13 +4011,28 @@ mod tests {
         let preview = service
             .preview_account_removal(&account.account_id, &account.revision)
             .expect("preview");
+        let denied = service.remove_account(
+            &preview.preview_id,
+            &account.account_id,
+            &preview.expected_revision,
+        );
+        assert!(matches!(
+            denied,
+            Err(ManagedAuthCoreError::SecretUnavailable)
+        ));
+        assert!(!service
+            .repository
+            .list_all_credentials()
+            .unwrap()
+            .is_empty());
+        backend.set_mode(MemoryFailureMode::Healthy);
         let result = service
             .remove_account(
                 &preview.preview_id,
                 &account.account_id,
                 &preview.expected_revision,
             )
-            .expect("remove unusable account despite vault PermissionDenied");
+            .expect("can finish after unlocking the vault");
         assert_eq!(result.outcome, ManagedAuthMutationOutcome::Completed);
         assert!(result.overview.accounts.is_empty());
         assert!(service
@@ -3797,7 +4043,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_blocked_account_can_be_removed_when_vault_delete_is_denied() {
+    fn migration_blocked_account_removal_waits_for_durable_tombstone() {
         let (service, _dir, backend) = service_with_shared_memory();
         service
             .provision_legacy_credential(sample_input("legacy-credential", "refresh-value", true))
@@ -3826,13 +4072,28 @@ mod tests {
         let preview = service
             .preview_account_removal(&account.account_id, &account.revision)
             .expect("preview");
+        let denied = service.remove_account(
+            &preview.preview_id,
+            &account.account_id,
+            &preview.expected_revision,
+        );
+        assert!(matches!(
+            denied,
+            Err(ManagedAuthCoreError::SecretUnavailable)
+        ));
+        assert!(!service
+            .repository
+            .list_all_credentials()
+            .unwrap()
+            .is_empty());
+        backend.set_mode(MemoryFailureMode::Healthy);
         let result = service
             .remove_account(
                 &preview.preview_id,
                 &account.account_id,
                 &preview.expected_revision,
             )
-            .expect("remove leftover login admission despite vault PermissionDenied");
+            .expect("can finish after unlocking the vault");
         assert_eq!(result.outcome, ManagedAuthMutationOutcome::Completed);
         assert!(result.overview.accounts.is_empty());
     }

@@ -104,7 +104,6 @@ pub use windows_runtime::{initialize_windows_user_context, WindowsStartupErrorCo
 
 use std::{
     collections::VecDeque,
-    fmt,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -133,28 +132,6 @@ fn set_windows_app_user_model_id(app: &tauri::AppHandle) {
     } else {
         log::debug!("Windows AppUserModelID 已设置为 {app_id}");
     }
-}
-
-pub(crate) struct RedactedUrl<'a> {
-    url: &'a str,
-    known_secrets: &'a [String],
-}
-
-impl fmt::Display for RedactedUrl<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&redact_url_for_log_with_secrets(
-            self.url,
-            self.known_secrets,
-        ))
-    }
-}
-
-/// 为持有确切认证材料的调用方提供优先精确匹配、再启发式兜底的 URL 脱敏。
-pub(crate) fn url_for_log_with_secrets<'a>(
-    url: &'a str,
-    known_secrets: &'a [String],
-) -> RedactedUrl<'a> {
-    RedactedUrl { url, known_secrets }
 }
 
 /// 已知密钥参与子串脱敏的最短长度：过短的值(如 "api")当作子串会误伤无关文本，
@@ -1335,7 +1312,33 @@ pub fn run() {
                 }
             }
 
-            let app_state = AppState::new(db);
+            let app_config_dir = crate::config::get_app_config_dir();
+            let managed_auth = {
+                use crate::services::managed_auth::ManagedAuthService;
+                use crate::services::secret::{NativeSecretBackend, SecretService};
+                let db = db.clone();
+                let service = Arc::new(ManagedAuthService::new(
+                    db,
+                    SecretService::new(NativeSecretBackend::new()),
+                    app_config_dir.clone(),
+                ));
+                if let Err(error) = service.startup() {
+                    log::warn!("[ManagedAuth] startup failed closed: {error}");
+                }
+                app.manage(commands::ManagedAuthState(service.clone()));
+                log::info!("✓ ManagedAuthService initialized");
+                service
+            };
+
+            let codex_oauth_manager = Arc::new(
+                crate::proxy::providers::codex_oauth_auth::CodexOAuthManager::with_store_policy(
+                    app_config_dir.clone(),
+                    managed_auth.legacy_store_sealed(crate::services::managed_auth::CODEX_MIGRATION_ID),
+                ),
+            );
+            let app_state = AppState::new_with_codex_oauth_manager(db, codex_oauth_manager.clone());
+            managed_auth.attach_app_handle(app.handle().clone());
+            app.manage(commands::CodexOAuthState(codex_oauth_manager.clone()));
             crate::mode::operation::recover_on_startup(&app_state.db);
 
             // 设置 AppHandle 用于代理故障转移时的 UI 更新
@@ -1739,6 +1742,9 @@ pub fn run() {
                 log::warn!("Provider credential migration deferred");
             }
             crate::services::provider::ProviderCredentials::settle(&app_state.db);
+            if app_state.db.ensure_route_incarnation().is_err() || commands::recover_provider_headers(&app_state).is_err() {
+                log::warn!("Native request header recovery requires attention");
+            }
 
             // 注册 deep-link URL 处理器（使用正确的 DeepLinkExt API）
             log::info!("=== Registering deep-link URL handler ===");
@@ -1828,6 +1834,7 @@ pub fn run() {
             // 将同一个实例注入到全局状态，避免重复创建导致的不一致
             app.manage(commands::ConfigPackState::default());
             app_state.app_updater.attach(app.handle());
+            crate::services::secret::lifecycle::install(app.handle(), &app_state.db);
             app.manage(app_state);
             // The webview may have signalled readiness while native setup was running.
             if with_activation_inbox(|inbox| inbox.renderer_ready) {
@@ -1840,24 +1847,7 @@ pub fn run() {
             app.manage(services::qoderwork::QoderHooksState::new());
             app.manage(services::traework::TraeEndpointProbeState::default());
 
-            let app_config_dir = crate::config::get_app_config_dir();
-            let managed_auth = {
-                use crate::services::managed_auth::ManagedAuthService;
-                use crate::services::secret::{NativeSecretBackend, SecretService};
-                let db = app.state::<AppState>().db.clone();
-                let service = Arc::new(ManagedAuthService::new(
-                    db,
-                    SecretService::new(NativeSecretBackend::new()),
-                    app_config_dir.clone(),
-                ));
-                service.attach_app_handle(app.handle().clone());
-                if let Err(error) = service.startup() {
-                    log::warn!("[ManagedAuth] startup failed closed: {error}");
-                }
-                app.manage(commands::ManagedAuthState(service.clone()));
-                log::info!("✓ ManagedAuthService initialized");
-                service
-            };
+            codex_oauth_manager.remap_provider_bindings();
 
             // 初始化 CopilotAuthManager
             {
@@ -1866,27 +1856,11 @@ pub fn run() {
                 use commands::CopilotAuthState;
                 use tokio::sync::RwLock;
 
-                let copilot_auth_manager = CopilotAuthManager::new(app_config_dir.clone());
-                if managed_auth.legacy_store_sealed(COPILOT_MIGRATION_ID) {
-                    copilot_auth_manager.seal_json_store();
-                }
+                let copilot_auth_manager = CopilotAuthManager::with_store_policy(
+                    app_config_dir.clone(), managed_auth.legacy_store_sealed(COPILOT_MIGRATION_ID),
+                );
                 app.manage(CopilotAuthState(Arc::new(RwLock::new(copilot_auth_manager))));
                 log::info!("✓ CopilotAuthManager initialized");
-            }
-
-            // 初始化 CodexOAuthManager (ChatGPT Plus/Pro 反代)
-            {
-                use crate::proxy::providers::codex_oauth_auth::CodexOAuthManager;
-                use crate::services::managed_auth::CODEX_MIGRATION_ID;
-                use commands::CodexOAuthState;
-
-                let codex_oauth_manager = CodexOAuthManager::new(app_config_dir.clone());
-                if managed_auth.legacy_store_sealed(CODEX_MIGRATION_ID) {
-                    codex_oauth_manager.seal_json_store();
-                }
-                codex_oauth_manager.remap_provider_bindings();
-                app.manage(CodexOAuthState(Arc::new(codex_oauth_manager)));
-                log::info!("✓ CodexOAuthManager initialized");
             }
 
             // 初始化 xAI OAuthManager (Grok API 反代)
@@ -1896,10 +1870,9 @@ pub fn run() {
                 use commands::XaiOAuthState;
                 use tokio::sync::RwLock;
 
-                let xai_oauth_manager = XaiOAuthManager::new(app_config_dir);
-                if managed_auth.legacy_store_sealed(XAI_MIGRATION_ID) {
-                    xai_oauth_manager.seal_json_store();
-                }
+                let xai_oauth_manager = XaiOAuthManager::with_store_policy(
+                    app_config_dir, managed_auth.legacy_store_sealed(XAI_MIGRATION_ID),
+                );
                 app.manage(XaiOAuthState(Arc::new(RwLock::new(xai_oauth_manager))));
                 log::info!("✓ XaiOAuthManager initialized");
             }
@@ -2306,6 +2279,11 @@ pub fn run() {
             commands::preview_wsl_config_sync,
             commands::apply_wsl_config_sync,
             commands::probe_saved_model,
+            commands::get_provider_header_summary,
+            commands::retry_provider_headers,
+            commands::get_credential_vault_status,
+            commands::manage_credential_vault,
+            commands::probe_codex_draft,
             commands::get_codex_reload_status,
             // ours: endpoint speed test + custom endpoint management
             commands::test_api_endpoints,
@@ -2728,6 +2706,9 @@ pub fn run() {
         // macOS ⌘Q、Dock「退出」、注销关机只发 Exit，回调返回后进程就结束。
         // 重启交给 Tauri 默认流程；普通系统退出同步限时恢复直连并停止服务。
         if matches!(event, RunEvent::Exit) {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.db.credential_stores.lock_all();
+            }
             if !RESTART_REQUESTED.load(Ordering::SeqCst) {
                 cleanup_before_system_exit(app_handle);
             }

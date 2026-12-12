@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { managedAuthReasonCopy } from "@/pages/auth/presentation";
+import {
+  connectionActionLabel,
+  managedAuthReasonCopy,
+} from "@/pages/auth/presentation";
 
 import {
   assertManagedAuthConnectionActionRequest,
@@ -26,6 +29,29 @@ import {
 } from "../fixtures/managedAuth";
 
 describe("managed auth wire contract", () => {
+  it("resumes a local wait without implying a server limit or an unknown exchange can be retried", () => {
+    const connection = managedAuthOverviewFixture().connections[0]!;
+    for (const reason of [
+      "refresh_outcome_unknown",
+      "refresh_rate_limited",
+      "refresh_paused",
+    ] as const) {
+      expect(
+        parseManagedAuthCommandError({
+          contractVersion: 1,
+          reasonCode: reason,
+        }),
+      ).toBe(reason);
+      expect(managedAuthReasonCopy(reason)).toMatch(/续期|频率|暂停/);
+      expect(
+        connectionActionLabel("refresh", {
+          ...connection,
+          reasonCodes: [reason],
+        }),
+      ).toBe(reason === "refresh_paused" ? "解除本地暂停" : "刷新状态");
+    }
+  });
+
   it("preserves oversized credential failures and shows the save limit", () => {
     const reason = "credential_too_large";
     expect(
@@ -163,6 +189,28 @@ describe("managed auth wire contract", () => {
       accountId: OPENAI_ACCOUNT_ID,
       canApply: true,
     });
+    const removal = {
+      refresh: "completed",
+      connections: "completed",
+      nativeSignOut: "not_requested",
+      local: "completed",
+      serverRevocation: "unsupported",
+    };
+    expect(
+      parseManagedAuthMutationResult({ ...mutationResultFixture(), removal }),
+    ).toMatchObject({ removal });
+    for (const invalid of [
+      { ...removal, accessToken: "must-never-render" },
+      { ...removal, serverRevocation: "revoked" },
+      { ...removal, local: "unknown" },
+    ]) {
+      expect(() =>
+        parseManagedAuthMutationResult({
+          ...mutationResultFixture(),
+          removal: invalid,
+        }),
+      ).toThrow();
+    }
     expect(
       parseManagedAuthMutationResult(mutationResultFixture()),
     ).toMatchObject({

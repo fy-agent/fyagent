@@ -382,23 +382,34 @@ describe("OpenCode subscription restoration", () => {
     };
     const secondApiProvider = { ...apiProvider, id: "second-api-exact-id" };
     const restoredProviders = [builtinProvider, apiProvider, secondApiProvider];
-    let restored = false;
-    ports.opencodeModels.getSnapshot = vi.fn(async () => ({
-      ...snapshot(
-        restored ? restoredProviders : [managedProvider, ...restoredProviders],
-      ),
-      revision: restored ? "restored-revision" : "managed-revision",
-    }));
+    let current: ReturnType<typeof snapshot> = {
+      ...snapshot([managedProvider, ...restoredProviders]),
+      revision: "managed-revision",
+    };
+    ports.opencodeModels.getSnapshot = vi.fn(async () => current);
     ports.opencodeModels.restoreManagedProxy = vi.fn(async () => {
-      restored = true;
+      current = snapshot(restoredProviders);
     });
-    ports.opencodeModels.saveModels = vi.fn(async () => ({
-      state: "saved" as const,
-      revision: "saved-revision",
-      modelCount: 2,
-      createdEntries: 1,
-      updatedEntries: 0,
-    }));
+    ports.opencodeModels.saveModels = vi.fn(async () => {
+      current = {
+        ...snapshot([
+          builtinProvider,
+          apiProvider,
+          {
+            ...secondApiProvider,
+            modelIds: [...secondApiProvider.modelIds, "new-model"],
+          },
+        ]),
+        revision: "saved-revision",
+      };
+      return {
+        state: "saved" as const,
+        revision: "saved-revision",
+        modelCount: 2,
+        createdEntries: 1,
+        updatedEntries: 0,
+      };
+    });
     const onBlockWrites = vi.fn();
     renderWithPorts(
       <OpenCodeModelsPanel
@@ -448,15 +459,23 @@ describe("OpenCode subscription restoration", () => {
     await user.click(screen.getByRole("button", { name: "填入" }));
     await user.click(screen.getByRole("button", { name: "保存并应用" }));
     await waitFor(() =>
-      expect(ports.opencodeModels.saveModels).toHaveBeenCalledExactlyOnceWith({
-        providerId: secondApiProvider.id,
-        providerName: apiProvider.name,
-        baseUrl: "https://fixture.invalid/v1",
-        apiKey: "fixture-key",
-        selectedModelIds: ["new-model"],
-        removedModelIds: [],
-        expectedRevision: "restored-revision",
-      }),
+      expect(ports.opencodeModels.saveModels).toHaveBeenCalledExactlyOnceWith(
+        {
+          providerId: secondApiProvider.id,
+          providerName: apiProvider.name,
+          baseUrl: "https://fixture.invalid/v1",
+          apiKey: "fixture-key",
+          selectedModelIds: ["new-model"],
+          removedModelIds: [],
+          expectedRevision: "restored-revision",
+        },
+        expect.objectContaining({
+          operationId: expect.any(String),
+          requestDigest: expect.any(String),
+          targetId: "opencode",
+          expectedRevision: "restored-revision",
+        }),
+      ),
     );
     await waitFor(() =>
       expect(screen.getByLabelText("API Key")).toHaveValue(""),

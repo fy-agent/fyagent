@@ -20,7 +20,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
@@ -453,12 +452,23 @@ pub struct CopilotAuthManager {
     pending_migration: Arc<RwLock<Option<String>>>,
     /// 旧认证数据迁移失败时的状态消息
     migration_error: Arc<RwLock<Option<String>>>,
-    json_store_sealed: AtomicBool,
+    json_store_sealed: bool,
 }
 
 impl CopilotAuthManager {
     /// 创建新的认证管理器
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::with_store_policy(data_dir, false)
+    }
+
+    // Decide before loading any account, cache or binding. A sealed source
+    // must never become a fallback after a restore, even for one request.
+    pub(crate) fn with_store_policy(data_dir: PathBuf, sealed: bool) -> Self {
+        let backup = data_dir.join("copilot_auth.json.managed-auth-v1.bak");
+        let json_store_sealed = sealed
+            || backup
+                .try_exists()
+                .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotADirectory);
         let storage_path = data_dir.join("copilot_auth.json");
 
         let manager = Self {
@@ -472,8 +482,11 @@ impl CopilotAuthManager {
             storage_path,
             pending_migration: Arc::new(RwLock::new(None)),
             migration_error: Arc::new(RwLock::new(None)),
-            json_store_sealed: AtomicBool::new(false),
+            json_store_sealed,
         };
+        if json_store_sealed {
+            return manager;
+        }
 
         // 尝试从磁盘加载（同步，不发起网络请求）
         if let Err(e) = manager.load_from_disk_sync() {
@@ -481,10 +494,6 @@ impl CopilotAuthManager {
         }
 
         manager
-    }
-
-    pub fn seal_json_store(&self) {
-        self.json_store_sealed.store(true, Ordering::SeqCst);
     }
 
     // ==================== 多账号管理方法 ====================
@@ -1474,7 +1483,7 @@ impl CopilotAuthManager {
 
     /// 保存到磁盘
     async fn save_to_disk(&self) -> Result<(), CopilotAuthError> {
-        if self.json_store_sealed.load(Ordering::SeqCst) {
+        if self.json_store_sealed {
             log::info!("[CopilotAuth] vault owns credentials; skipping plaintext store write");
             return Ok(());
         }
@@ -1541,6 +1550,29 @@ pub(crate) async fn exchange_github_token_for_copilot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sealed_legacy_source_cannot_serve_reintroduced_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = CopilotAuthManager::new(dir.path().into());
+        writer
+            .add_account_internal(
+                "fixture".into(),
+                GitHubUser {
+                    id: 1,
+                    login: "user".into(),
+                    avatar_url: None,
+                },
+                "github.com".into(),
+            )
+            .await
+            .unwrap();
+        let live = CopilotAuthManager::new(dir.path().into());
+        assert_eq!(live.list_accounts().await.len(), 1);
+        let restored = CopilotAuthManager::with_store_policy(dir.path().into(), true);
+        assert!(restored.list_accounts().await.is_empty());
+        assert!(restored.resolve_default_account_id().await.is_none());
+    }
     use tempfile::tempdir;
 
     #[test]

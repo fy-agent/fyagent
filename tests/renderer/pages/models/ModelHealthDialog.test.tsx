@@ -180,6 +180,10 @@ describe("ModelHealthDialog", () => {
       name: "一键全端测速 (3)",
     });
     await user.click(probeAllBtn);
+    expect(ports.providers.probeSavedModel).not.toHaveBeenCalled();
+    await user.click(
+      screen.getByRole("button", { name: "确认发起测速 (3)" }),
+    );
 
     await waitFor(() =>
       expect(ports.providers.probeSavedModel).toHaveBeenCalledTimes(3),
@@ -238,18 +242,31 @@ describe("ModelHealthDialog", () => {
       async (req: CloneModelConfigRequest) => {
         attempt += 1;
         return {
-          outcomes: req.destinationTargets.map((target) => ({
-            target,
-            status:
-              attempt === 1 && target === "workbuddy"
-                ? ("failed" as const)
-                : ("applied" as const),
-            message:
-              attempt === 1 && target === "workbuddy"
-                ? "写入失败，已自动回滚"
-                : "已克隆并生效",
-            paths: [`~/.config/${target}/config`],
-          })),
+          outcomes: req.destinationTargets.map((target) => {
+            const failed = attempt === 1 && target === "workbuddy";
+            return {
+              target,
+              status: failed ? ("failed" as const) : ("applied" as const),
+              message: failed ? "RAW-CLONE-LEAK" : "已克隆并生效",
+              paths: [`~/.config/${target}/config`],
+              receipt: failed
+                ? {
+                    targetId: target,
+                    stage: "Write" as const,
+                    reason: "write_failed",
+                    outcome: "rollback_verified" as const,
+                    beforeRevision: "unversioned",
+                    afterRevision: "unversioned",
+                  }
+                : {
+                    targetId: target,
+                    stage: "Readback" as const,
+                    reason: "confirmed",
+                    outcome: "confirmed" as const,
+                    beforeRevision: "unversioned",
+                  },
+            };
+          }),
         };
       },
     );
@@ -272,8 +289,17 @@ describe("ModelHealthDialog", () => {
       }),
     );
 
+    expect(
+      screen.getByRole("button", { name: "确认克隆写入" }),
+    ).toBeDisabled();
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
     await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
-    expect(await screen.findByText("失败已回滚")).toBeVisible();
+    expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
+    expect(document.body.textContent).not.toContain("RAW-CLONE-LEAK");
 
     await user.click(screen.getByRole("button", { name: "重试失败项 (1)" }));
     await waitFor(() =>
@@ -283,6 +309,7 @@ describe("ModelHealthDialog", () => {
       vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[1][0]
         .destinationTargets,
     ).toEqual(["workbuddy"]);
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(2);
   });
 
   it("pre-selects same-host targets for API key rotation, trims new key, and applies", async () => {
@@ -432,5 +459,117 @@ describe("ModelHealthDialog", () => {
         within(screen.getByTestId("health-row-claude")).queryByText(/接口连通/),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("preserves rotate API key and marks missing targets unknown when rotation returns incomplete outcomes", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    ports.providers.previewApiKeyRotation = vi.fn(
+      async (req: ApiKeyRotationPreviewRequest) => ({
+        items: req.targets.map((target) => ({
+          target,
+          paths: [`~/.config/${target}/config`],
+          baseUrl: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          ready: true,
+        })),
+      }),
+    );
+    // Requested 2 targets (claude, codex), only 1 returned
+    ports.providers.applyApiKeyRotation = vi.fn(async () => ({
+      outcomes: [
+        {
+          target: "claude" as const,
+          status: "applied" as const,
+          message: "ok",
+          paths: ["~/.claude/settings.json"],
+          receipt: {
+            targetId: "claude",
+            stage: "Readback" as const,
+            reason: "confirmed",
+            outcome: "confirmed" as const,
+            beforeRevision: "unversioned",
+          },
+        },
+      ],
+    }));
+
+    renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(
+      within(claudeRow).getByRole("button", { name: "轮换 Key" }),
+    );
+    const keyInput = screen.getByPlaceholderText("粘贴新的 API Key");
+    await user.type(keyInput, "sk-keep-on-truncated-outcome");
+    await user.click(screen.getByRole("button", { name: "预览轮换范围" }));
+    await screen.findByText("即将更新密钥的配置文件");
+    await user.click(screen.getByRole("button", { name: "确认一键轮换" }));
+
+    expect(await screen.findByText("结果待确认")).toBeVisible();
+    expect(keyInput).toHaveValue("sk-keep-on-truncated-outcome");
+    expect(screen.getByRole("checkbox", { name: "Codex" })).toBeDisabled();
+  });
+
+  it("distinguishes remote_unauthorized (401/200) and remote_forbidden (403) without mislabeling them as network errors", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    ports.providers.probeSavedModel = vi.fn(
+      async (req: SavedModelProbeRequest) => {
+        if (req.target === "claude") {
+          return {
+            ok: false,
+            category: "remote_unauthorized" as const,
+            httpStatus: 200,
+            latencyMs: 42,
+            message: "网关返回未授权错误",
+            verifiedAtMs: 1700000000000,
+            verificationStage: "configured_only" as const,
+          };
+        }
+        if (req.target === "codex") {
+          return {
+            ok: false,
+            category: "remote_forbidden" as const,
+            httpStatus: 403,
+            latencyMs: 45,
+            message: "服务拒绝访问，请检查账号或模型权限 (HTTP 403)",
+            verifiedAtMs: 1700000000001,
+            verificationStage: "configured_only" as const,
+          };
+        }
+        return {
+          ok: false,
+          category: "remote_unauthorized" as const,
+          httpStatus: 401,
+          latencyMs: 40,
+          message: "服务未接受当前凭据，请检查凭据后重试 (HTTP 401)",
+          verifiedAtMs: 1700000000002,
+          verificationStage: "configured_only" as const,
+        };
+      },
+    );
+
+    renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(within(claudeRow).getByRole("button", { name: "测速" }));
+    expect(
+      await within(claudeRow).findByText("凭据未通过 (200)"),
+    ).toBeVisible();
+    expect(claudeRow).not.toHaveTextContent("网络异常");
+
+    const codexRow = screen.getByTestId("health-row-codex");
+    await user.click(within(codexRow).getByRole("button", { name: "测速" }));
+    expect(await within(codexRow).findByText("访问被拒绝 (403)")).toBeVisible();
+    expect(codexRow).not.toHaveTextContent("网络异常");
+
+    const ompRow = screen.getByTestId("health-row-omp");
+    await user.click(within(ompRow).getByRole("button", { name: "测速" }));
+    expect(await within(ompRow).findByText("凭据未通过 (401)")).toBeVisible();
   });
 });
