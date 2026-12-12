@@ -37,6 +37,7 @@ export const TARGET_RECEIPT_REASONS = [
   "batch_stopped",
   "no_change",
   "reconciliation_required",
+  "preview_stale",
 ] as const;
 export type KnownTargetReceiptReason = (typeof TARGET_RECEIPT_REASONS)[number];
 

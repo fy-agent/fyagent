@@ -353,6 +353,7 @@ export interface BatchProviderPreviewItem {
 }
 
 export interface BatchProviderPreviewResult {
+  previewId?: string;
   items: BatchProviderPreviewItem[];
 }
 

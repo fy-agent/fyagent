@@ -60,6 +60,17 @@ export function assertUnversionedWriteRequest(
   return checked;
 }
 
+export function assertBatchWriteRequest(write: WriteRequest): WriteRequest {
+  const checked = assertWriteRequest(write, "batch");
+  if (
+    checked.expectedRevision !== "unversioned" ||
+    checked.previewId === checked.operationId
+  ) {
+    throw new Error("Write request is invalid");
+  }
+  return checked;
+}
+
 export function parseTargetReceipt(
   value: unknown,
   expectedTargetIds?: string | readonly string[],

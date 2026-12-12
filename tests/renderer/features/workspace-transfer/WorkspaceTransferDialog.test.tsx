@@ -492,16 +492,17 @@ describe("WorkspaceTransferDialog", () => {
     expect(screen.queryByTestId("export-result-receipt")).toBeNull();
   });
 
-  it("shows final .fyagent-pack filename before overwrite confirmation and submits canonical path only after explicit confirmation", async () => {
+  it("re-opens native save picker with final .fyagent-pack filename on workspace_pack_overwrite_confirmation_required without exposing raw paths", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
 
     ports.workspaceTransfer.previewExport = vi.fn(async () =>
       makeExportPreview(),
     );
-    ports.workspaceTransfer.pickExportPath = vi.fn(
-      async () => "/tmp/my-archive",
-    );
+    ports.workspaceTransfer.pickExportPath = vi
+      .fn()
+      .mockResolvedValueOnce("/tmp/my-archive")
+      .mockResolvedValueOnce("/tmp/my-archive.fyagent-pack");
     ports.workspaceTransfer.exportPack = vi
       .fn()
       .mockRejectedValueOnce(
@@ -527,13 +528,11 @@ describe("WorkspaceTransferDialog", () => {
       expect.stringMatching(/\.fyagent-pack$/),
     );
     const confirmCard = await screen.findByTestId("export-overwrite-confirm");
-    expect(within(confirmCard).getByText("已有同名迁移包")).toBeVisible();
+    expect(within(confirmCard).getByText("需重新确认保存位置")).toBeVisible();
     expect(
       within(confirmCard).getAllByText("my-archive.fyagent-pack").length,
     ).toBeGreaterThan(0);
-    expect(
-      within(confirmCard).getByText("/tmp/my-archive.fyagent-pack"),
-    ).toBeVisible();
+    expect(confirmCard.textContent).not.toContain("/tmp/");
     expect(document.body.textContent).not.toContain(
       "workspace_pack_overwrite_confirmation_required",
     );
@@ -541,9 +540,17 @@ describe("WorkspaceTransferDialog", () => {
       screen.getByRole("button", { name: "生成换机迁移包" }),
     ).toBeDisabled();
 
-    // Confirming sends the canonical .fyagent-pack path
+    // Re-opening native save picker with final .fyagent-pack filename binds user confirmation natively
     await user.click(
-      within(confirmCard).getByRole("button", { name: "确认覆盖并导出" }),
+      within(confirmCard).getByRole("button", {
+        name: "重新选择并确认保存位置",
+      }),
+    );
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.pickExportPath).toHaveBeenCalledTimes(2),
+    );
+    expect(ports.workspaceTransfer.pickExportPath).toHaveBeenLastCalledWith(
+      "my-archive.fyagent-pack",
     );
     await waitFor(() =>
       expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledTimes(2),

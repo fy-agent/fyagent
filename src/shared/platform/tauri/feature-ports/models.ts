@@ -10,6 +10,7 @@ import {
 } from "../../../features/models";
 import {
   WriteReceiptCommandError,
+  isValidWriteMetadataValue,
   type WriteRequest,
 } from "../../../features/write-receipts";
 import { providerAggregationPorts } from "./providerAggregation";
@@ -68,6 +69,7 @@ import {
   isStringArray,
 } from "./validation";
 import {
+  assertBatchWriteRequest,
   assertUnversionedWriteRequest,
   assertWriteRequest,
   parseRejectionReceipt,
@@ -1058,12 +1060,24 @@ function parseCustomGatewayTemplates(value: unknown): CustomGatewayTemplate[] {
   return value.map(parseCustomGatewayTemplate);
 }
 
-function parseBatchPreviewResult(value: unknown): BatchProviderPreviewResult {
+function parseBatchPreviewResult(
+  value: unknown,
+  options?: { readonly requirePreviewId?: boolean },
+): BatchProviderPreviewResult {
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, ["items"]) ||
+    !hasRequiredAndOptionalKeys(value, ["items"], ["previewId"]) ||
     !Array.isArray(value.items)
   ) {
+    throw new Error("Batch provider preview result is unavailable");
+  }
+  let previewId: string | undefined;
+  if (value.previewId !== undefined) {
+    if (!isValidWriteMetadataValue(value.previewId)) {
+      throw new Error("Batch provider preview result is unavailable");
+    }
+    previewId = value.previewId;
+  } else if (options?.requirePreviewId) {
     throw new Error("Batch provider preview result is unavailable");
   }
   const items = value.items.map((item) => {
@@ -1094,7 +1108,10 @@ function parseBatchPreviewResult(value: unknown): BatchProviderPreviewResult {
       ...(typeof item.warning === "string" ? { warning: item.warning } : {}),
     };
   });
-  return { items };
+  return {
+    ...(previewId !== undefined ? { previewId } : {}),
+    items,
+  };
 }
 
 function parseBatchApplyResult(
@@ -1255,6 +1272,7 @@ export function createModelFeaturePorts(): Pick<
           await invoke<unknown>("preview_batch_provider_setup", {
             request: assertBatchPreviewRequest(request),
           }),
+          { requirePreviewId: true },
         ),
       applyBatchSetup: async (
         request: BatchProviderApplyRequest,
@@ -1262,9 +1280,7 @@ export function createModelFeaturePorts(): Pick<
       ) => {
         const checkedRequest = assertBatchApplyRequest(request);
         const checkedWrite =
-          write !== undefined
-            ? assertUnversionedWriteRequest(write, "batch")
-            : undefined;
+          write !== undefined ? assertBatchWriteRequest(write) : undefined;
         try {
           const raw = await invoke<unknown>(
             "apply_batch_provider_setup",

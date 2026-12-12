@@ -101,16 +101,21 @@ describe("#500 independent review audit reproductions", () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
 
+    let previewSeq = 0;
     ports.providers.previewBatchSetup = vi.fn(
-      async (req: BatchProviderPreviewRequest) => ({
-        items: req.targets.map((t) => ({
-          target: t.target,
-          paths: [`~/.config/${t.target}/config`],
-          baseUrl: t.baseUrl,
-          modelId: t.modelId,
-          ready: true,
-        })),
-      }),
+      async (req: BatchProviderPreviewRequest) => {
+        previewSeq += 1;
+        return {
+          previewId: `native-repro-1-${previewSeq}`,
+          items: req.targets.map((t) => ({
+            target: t.target,
+            paths: [`~/.config/${t.target}/config`],
+            baseUrl: t.baseUrl,
+            modelId: t.modelId,
+            ready: true,
+          })),
+        };
+      },
     );
 
     let call = 0;
@@ -206,8 +211,12 @@ describe("#500 independent review audit reproductions", () => {
     expect(await screen.findByText("恢复失败")).toBeVisible();
     expect(screen.getByText("本次未写入")).toBeVisible();
 
-    // Retry only codex (B)
-    await user.click(screen.getByRole("button", { name: "重试失败项 (1)" }));
+    // Retry only codex (B): re-display preview first, then confirm
+    await user.click(
+      screen.getByRole("button", { name: "重新预览失败项 (1)" }),
+    );
+    expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "确认一键写入" }));
     await waitFor(() =>
       expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(2),
     );
@@ -241,6 +250,7 @@ describe("#500 independent review audit reproductions", () => {
     ports.providers.listCustomGatewayTemplates = vi.fn(async () => []);
     ports.providers.previewBatchSetup = vi.fn(
       async (req: BatchProviderPreviewRequest) => ({
+        previewId: "native-repro-reopen-1",
         items: req.targets.map((t) => ({
           target: t.target,
           paths: [`~/.config/${t.target}/config`],
@@ -651,6 +661,7 @@ describe("#500 independent review audit reproductions", () => {
     // Stale preview containing ONLY A resolves -> must be discarded!
     await act(async () => {
       resolveStalePreview({
+        previewId: "stale-ticket-a",
         items: [
           {
             target: "claude",
@@ -946,6 +957,7 @@ describe("#500 independent review audit reproductions", () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     ports.providers.previewBatchSetup = vi.fn(async () => ({
+      previewId: "native-repro-missing-row-1",
       items: [
         {
           target: "claude" as const,
@@ -1064,9 +1076,10 @@ describe("#500 independent review audit reproductions", () => {
     ports.workspaceTransfer.previewExport = vi.fn(async () =>
       makeExportPreview(),
     );
-    ports.workspaceTransfer.pickExportPath = vi.fn(
-      async () => "/tmp/.fyagent-pack",
-    );
+    ports.workspaceTransfer.pickExportPath = vi
+      .fn()
+      .mockResolvedValueOnce("/tmp/.fyagent-pack")
+      .mockResolvedValueOnce("/tmp/.fyagent-pack.fyagent-pack");
     ports.workspaceTransfer.exportPack = vi
       .fn()
       .mockRejectedValueOnce(
@@ -1102,11 +1115,19 @@ describe("#500 independent review audit reproductions", () => {
     await user.click(screen.getByRole("button", { name: "生成换机迁移包" }));
     const confirmCard = await screen.findByTestId("export-overwrite-confirm");
     expect(
-      within(confirmCard).getByText("/tmp/.fyagent-pack.fyagent-pack"),
-    ).toBeVisible();
+      within(confirmCard).getAllByText(".fyagent-pack.fyagent-pack").length,
+    ).toBeGreaterThan(0);
+    expect(confirmCard.textContent).not.toContain("/tmp/");
 
     await user.click(
-      within(confirmCard).getByRole("button", { name: "确认覆盖并导出" }),
+      within(confirmCard).getByRole("button", {
+        name: "重新选择并确认保存位置",
+      }),
+    );
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.pickExportPath).toHaveBeenLastCalledWith(
+        ".fyagent-pack.fyagent-pack",
+      ),
     );
     await waitFor(() =>
       expect(ports.workspaceTransfer.exportPack).toHaveBeenLastCalledWith(
@@ -1114,6 +1135,242 @@ describe("#500 independent review audit reproductions", () => {
           targetPath: "/tmp/.fyagent-pack.fyagent-pack",
         }),
       ),
+    );
+    expect(await screen.findByTestId("export-result-receipt")).toBeVisible();
+  });
+
+  it("[Round 2 #1] requires native previewId, blocks apply when any item is ready=false, and requires re-displaying new preview before retrying preview_stale", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    let previewCall = 0;
+    ports.providers.previewBatchSetup = vi.fn(
+      async (req: BatchProviderPreviewRequest) => {
+        previewCall += 1;
+        if (previewCall === 1) {
+          // Preview without native previewId must be rejected (no frontend ticket fabrication)
+          return {
+            items: req.targets.map((t) => ({
+              target: t.target,
+              paths: [`~/.config/${t.target}/config`],
+              baseUrl: t.baseUrl,
+              modelId: t.modelId,
+              ready: true,
+            })),
+          };
+        }
+        if (previewCall === 2) {
+          // One target ready: false -> MUST NOT submit partial targets!
+          return {
+            previewId: "native-ticket-not-ready",
+            items: req.targets.map((t) => ({
+              target: t.target,
+              paths: [`~/.config/${t.target}/config`],
+              baseUrl: t.baseUrl,
+              modelId: t.modelId,
+              ready: t.target !== "omp",
+              ...(t.target === "omp"
+                ? { warning: "omp 存在旧版 models.json，需先迁移" }
+                : {}),
+            })),
+          };
+        }
+        return {
+          previewId: `native-ticket-${previewCall}`,
+          items: req.targets.map((t) => ({
+            target: t.target,
+            paths: [`~/.config/${t.target}/config`],
+            baseUrl: t.baseUrl,
+            modelId: t.modelId,
+            ready: true,
+            warning:
+              previewCall === 4
+                ? "检测到同名配置，本次将更新地址和密钥"
+                : undefined,
+          })),
+        };
+      },
+    );
+
+    let applyCall = 0;
+    ports.providers.applyBatchSetup = vi.fn(
+      async (req: BatchProviderApplyRequest) => {
+        applyCall += 1;
+        if (applyCall === 1) {
+          return {
+            outcomes: req.targets.map((t) => ({
+              target: t.target,
+              status: "failed" as const,
+              message: "配置或预览已变化，本次未写入，请重新预览",
+              paths: [],
+              receipt: {
+                targetId: t.target,
+                stage: "Readback" as const,
+                reason: "preview_stale",
+                outcome: "not_written" as const,
+                beforeRevision: "unversioned",
+              },
+            })),
+          };
+        }
+        return {
+          outcomes: req.targets.map((t) => ({
+            target: t.target,
+            status: "applied" as const,
+            message: "ok",
+            paths: [`~/.config/${t.target}/config`],
+            receipt: {
+              targetId: t.target,
+              stage: "Readback" as const,
+              reason: "confirmed",
+              outcome: "confirmed" as const,
+              beforeRevision: "unversioned",
+            },
+          })),
+        };
+      },
+    );
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer open onOpenChange={vi.fn()} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 .* API Key/),
+      "sk-round2-ticket-key",
+    );
+
+    // 1. Missing native previewId -> rejected, no confirm button
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    expect(await screen.findByText(/预览标识缺失或无效/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
+
+    // 2. Any target ready=false -> confirm disabled, cannot silently submit subset
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    expect(
+      await screen.findByText("omp 存在旧版 models.json，需先迁移"),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "确认一键写入" })).toBeDisabled();
+    expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
+
+    // Uncheck omp and re-preview -> all selected targets ready with native-ticket-3
+    await user.click(screen.getByRole("checkbox", { name: "Oh My Pi (omp)" }));
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    const confirmBtn = await screen.findByRole("button", {
+      name: "确认一键写入",
+    });
+    expect(confirmBtn).toBeEnabled();
+    await user.click(confirmBtn);
+
+    await waitFor(() =>
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1),
+    );
+    const firstWrite = vi.mocked(ports.providers.applyBatchSetup).mock
+      .calls[0]?.[1] as WriteRequest;
+    expect(firstWrite.previewId).toBe("native-ticket-3");
+    expect(firstWrite.previewId).not.toBe(firstWrite.operationId);
+
+    // 3. preview_stale -> prompts re-preview; clicking re-preview displays new warning and waits for second confirmation (NO auto-write!)
+    expect(
+      (await screen.findAllByText(/配置或预览已变化，本次未写入，请重新预览/))
+        .length,
+    ).toBeGreaterThan(0);
+    await user.click(screen.getByRole("button", { name: /重新预览/ }));
+
+    expect(
+      await screen.findAllByText("检测到同名配置，本次将更新地址和密钥"),
+    ).not.toHaveLength(0);
+    // MUST NOT have written yet before user confirms the new preview!
+    expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "确认一键写入" }));
+    await waitFor(() =>
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(2),
+    );
+    const secondWrite = vi.mocked(ports.providers.applyBatchSetup).mock
+      .calls[1]?.[1] as WriteRequest;
+    expect(secondWrite.previewId).toBe("native-ticket-4");
+    expect(secondWrite.operationId).not.toBe(firstWrite.operationId);
+  });
+
+  it("[Round 2 #2] re-opens native save picker on workspace_pack_overwrite_confirmation_required without exposing raw paths or bypassing native confirmation", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.workspaceTransfer.previewExport = vi.fn(async () =>
+      makeExportPreview(),
+    );
+    ports.workspaceTransfer.pickExportPath = vi
+      .fn()
+      .mockResolvedValueOnce("/Users/private-secret-dir/my-archive")
+      .mockResolvedValueOnce(
+        "/Users/private-secret-dir/my-archive.fyagent-pack",
+      );
+    ports.workspaceTransfer.exportPack = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new WorkspacePackExportError(
+          "workspace_pack_overwrite_confirmation_required",
+        ),
+      )
+      .mockResolvedValueOnce({
+        path: "/Users/private-secret-dir/my-archive.fyagent-pack",
+        packId: "fypk-round2-1",
+        compressedBytes: 1024,
+        uncompressedBytes: 2048,
+        fileSha256: "b".repeat(64),
+        hasEncryptedSecrets: false,
+        counts: makeExportPreview().counts,
+        warnings: [],
+      });
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <FeatureProvider ports={ports}>
+            <WorkspaceTransferDialog open onOpenChange={vi.fn()} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "生成换机迁移包" }));
+    const confirmCard = await screen.findByTestId("export-overwrite-confirm");
+
+    // Must NOT leak raw full filesystem path in overwrite prompt, and must NOT offer direct export bypassing picker
+    expect(confirmCard.textContent).not.toContain("/Users/private-secret-dir");
+    expect(
+      within(confirmCard).queryByRole("button", { name: "确认覆盖并导出" }),
+    ).toBeNull();
+    expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledTimes(1);
+
+    // User clicks re-select -> opens native save dialog again with .fyagent-pack filename, then exports chosen path
+    await user.click(
+      within(confirmCard).getByRole("button", {
+        name: "重新选择并确认保存位置",
+      }),
+    );
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.pickExportPath).toHaveBeenCalledTimes(2),
+    );
+    expect(ports.workspaceTransfer.pickExportPath).toHaveBeenLastCalledWith(
+      "my-archive.fyagent-pack",
+    );
+    await waitFor(() =>
+      expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledTimes(2),
     );
     expect(await screen.findByTestId("export-result-receipt")).toBeVisible();
   });

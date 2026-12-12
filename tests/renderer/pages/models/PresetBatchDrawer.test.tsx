@@ -22,16 +22,21 @@ describe("PresetBatchDrawer", () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
 
+    let previewSeq = 0;
     ports.providers.previewBatchSetup = vi.fn(
-      async (req: BatchProviderPreviewRequest) => ({
-        items: req.targets.map((t) => ({
-          target: t.target,
-          paths: [`~/.config/${t.target}/config`],
-          baseUrl: t.baseUrl,
-          modelId: t.modelId,
-          ready: true,
-        })),
-      }),
+      async (req: BatchProviderPreviewRequest) => {
+        previewSeq += 1;
+        return {
+          previewId: `native-preview-drawer-${previewSeq}`,
+          items: req.targets.map((t) => ({
+            target: t.target,
+            paths: [`~/.config/${t.target}/config`],
+            baseUrl: t.baseUrl,
+            modelId: t.modelId,
+            ready: true,
+          })),
+        };
+      },
     );
 
     let attempt = 0;
@@ -116,12 +121,18 @@ describe("PresetBatchDrawer", () => {
         requestDigest: expect.any(String),
         targetId: "batch",
         expectedRevision: "unversioned",
-        previewId: firstBatchWrite.operationId,
+        previewId: "native-preview-drawer-1",
       }),
     );
 
-    const retryBtn = screen.getByRole("button", { name: "重试失败项 (1)" });
-    await user.click(retryBtn);
+    const retryPreviewBtn = screen.getByRole("button", {
+      name: "重新预览失败项 (1)",
+    });
+    await user.click(retryPreviewBtn);
+    expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
+    expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "确认一键写入" }));
 
     await waitFor(() =>
       expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(2),
@@ -131,26 +142,32 @@ describe("PresetBatchDrawer", () => {
         .mocked(ports.providers.applyBatchSetup)
         .mock.calls[1][0].targets.map((t) => t.target),
     ).toEqual(["omp"]);
-    // Retrying a subset changes payload, so it uses a new operationId
+    // Retrying a subset uses a new native previewId and a new operationId
     const subsetRetryWrite = vi.mocked(ports.providers.applyBatchSetup).mock
       .calls[1]?.[1] as WriteRequest;
     expect(subsetRetryWrite.operationId).not.toBe(firstBatchWrite.operationId);
+    expect(subsetRetryWrite.previewId).toBe("native-preview-drawer-2");
   });
 
-  it("distinguishes per-target receipt outcomes, blocks blind retry on rollback_failed/unknown, and re-previews with new operationId on command-level lock_unavailable", async () => {
+  it("distinguishes per-target receipt outcomes, blocks blind retry on rollback_failed/unknown, and requires re-preview with new previewId & operationId on command-level lock_unavailable", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
 
+    let previewSeq = 0;
     ports.providers.previewBatchSetup = vi.fn(
-      async (req: BatchProviderPreviewRequest) => ({
-        items: req.targets.map((t) => ({
-          target: t.target,
-          paths: [`~/.config/${t.target}/config`],
-          baseUrl: t.baseUrl,
-          modelId: t.modelId,
-          ready: true,
-        })),
-      }),
+      async (req: BatchProviderPreviewRequest) => {
+        previewSeq += 1;
+        return {
+          previewId: `native-preview-lock-${previewSeq}`,
+          items: req.targets.map((t) => ({
+            target: t.target,
+            paths: [`~/.config/${t.target}/config`],
+            baseUrl: t.baseUrl,
+            modelId: t.modelId,
+            ready: true,
+          })),
+        };
+      },
     );
 
     ports.providers.applyBatchSetup = vi
@@ -247,8 +264,12 @@ describe("PresetBatchDrawer", () => {
     ).toBeVisible();
     expect(document.body.textContent).not.toContain("原文件未改动");
 
-    // 2. Manual retry re-previews and uses a NEW operationId (never replays cached failure)
-    await user.click(screen.getByRole("button", { name: "重新预览并重试" }));
+    // 2. Manual retry must re-display preview first, then confirm with a NEW previewId & operationId
+    await user.click(screen.getByRole("button", { name: "重新预览" }));
+    expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
+    expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "确认一键写入" }));
     await screen.findByText("执行结果");
 
     expect(ports.providers.previewBatchSetup).toHaveBeenCalledTimes(2);
@@ -256,6 +277,8 @@ describe("PresetBatchDrawer", () => {
       .calls[0]?.[1] as WriteRequest;
     const secondWrite = vi.mocked(ports.providers.applyBatchSetup).mock
       .calls[1]?.[1] as WriteRequest;
+    expect(firstWrite.previewId).toBe("native-preview-lock-1");
+    expect(secondWrite.previewId).toBe("native-preview-lock-2");
     expect(secondWrite.operationId).not.toBe(firstWrite.operationId);
 
     // 3. Honest per-target badges: confirmed, not_written, rollback_failed, and legacy missing-receipt -> unknown
@@ -270,7 +293,7 @@ describe("PresetBatchDrawer", () => {
 
     // Only codex (not_written) is retryable; rollback_failed & unknown are excluded from blind retry
     expect(
-      screen.getByRole("button", { name: "重试失败项 (1)" }),
+      screen.getByRole("button", { name: "重新预览失败项 (1)" }),
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "重新检查" })).toBeVisible();
   });
@@ -281,6 +304,7 @@ describe("PresetBatchDrawer", () => {
 
     ports.providers.previewBatchSetup = vi.fn(
       async (req: BatchProviderPreviewRequest) => ({
+        previewId: "native-preview-worker-1",
         items: req.targets.map((t) => ({
           target: t.target,
           paths: [`~/.config/${t.target}/config`],
@@ -417,6 +441,7 @@ describe("PresetBatchDrawer", () => {
     });
     ports.providers.previewBatchSetup = vi.fn(
       async (req: BatchProviderPreviewRequest) => ({
+        previewId: "native-preview-custom-1",
         items: req.targets.map((t) => ({
           target: t.target,
           paths: [`~/.config/${t.target}/config`],

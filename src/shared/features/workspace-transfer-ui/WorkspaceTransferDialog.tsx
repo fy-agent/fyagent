@@ -7,7 +7,6 @@ import { PROMPT_APP_IDS } from "../types";
 import {
   classifyWorkspacePackExportError,
   ensureWorkspacePackExtension,
-  hasWorkspacePackExtension,
   normalizeExportPathKey,
   normalizeWorkspacePackDefaultName,
   parseWorkspacePackExportOutcome,
@@ -55,9 +54,8 @@ type ExportRunState =
   | { kind: "exporting" }
   | {
       kind: "confirm_overwrite";
-      targetPath: string;
-      fileName: string;
-      options: WorkspacePackExportOptions;
+      displayFileName: string;
+      suggestedFileName: string;
     }
   | { kind: "succeeded"; outcome: WorkspacePackExportOutcome }
   | { kind: "cancelled" }
@@ -678,7 +676,6 @@ export function WorkspaceTransferDialog({
     options: WorkspacePackExportOptions,
     passphrase: string | null,
     runId: number,
-    overwriteConfirmed = false,
   ) => {
     setExportRun({ kind: "exporting" });
     try {
@@ -701,20 +698,16 @@ export function WorkspaceTransferDialog({
       if (
         classified.code === "workspace_pack_overwrite_confirmation_required"
       ) {
-        const finalPath = ensureWorkspacePackExtension(targetPath);
-        if (overwriteConfirmed && hasWorkspacePackExtension(targetPath)) {
-          setExportRun({
-            kind: "failed",
-            message:
-              "目标文件名无法直接覆盖确认，请重新选择带有效文件名的 .fyagent-pack 路径。",
-          });
-          return;
-        }
+        // Never expose raw filesystem paths or bypass native save dialog confirmation.
+        // Compute a safe .fyagent-pack filename suggestion so the user re-confirms in native picker.
+        const rawName = extractFileName(targetPath);
+        const displayFileName = ensureWorkspacePackExtension(rawName);
+        const suggestedFileName =
+          normalizeWorkspacePackDefaultName(displayFileName);
         setExportRun({
           kind: "confirm_overwrite",
-          targetPath: finalPath,
-          fileName: extractFileName(finalPath),
-          options,
+          displayFileName,
+          suggestedFileName,
         });
         return;
       }
@@ -783,7 +776,6 @@ export function WorkspaceTransferDialog({
         exportOptions,
         exportOptions.includeApiKeys ? exportPassphrase.trim() : null,
         runId,
-        false,
       );
     } catch {
       if (!mountedRef.current || runId !== exportRunIdRef.current) return;
@@ -791,52 +783,6 @@ export function WorkspaceTransferDialog({
         kind: "failed",
         message: "无法打开保存位置窗口，请重试。",
       });
-    } finally {
-      if (runId === exportRunIdRef.current) {
-        exportInFlightRef.current = false;
-        if (mountedRef.current) {
-          setExportInFlight(false);
-        }
-      }
-    }
-  };
-
-  const handleConfirmOverwriteExport = async () => {
-    if (exportInFlightRef.current || exportRun.kind !== "confirm_overwrite") {
-      return;
-    }
-    if (
-      exportRun.options.includeApiKeys &&
-      exportPassphrase.trim().length < 6
-    ) {
-      setExportRun({
-        kind: "failed",
-        message: "包含 API Key 导出时请设置至少 6 位加密口令。",
-      });
-      return;
-    }
-    const pending = exportRun;
-    const confirmedKey = normalizeExportPathKey(pending.targetPath);
-    const existingUnresolved = unresolvedExports[confirmedKey];
-    if (existingUnresolved) {
-      setExportRun({
-        kind: "unknown",
-        targetPath: existingUnresolved.targetPath,
-        fileName: existingUnresolved.fileName,
-      });
-      return;
-    }
-    const runId = ++exportRunIdRef.current;
-    exportInFlightRef.current = true;
-    setExportInFlight(true);
-    try {
-      await executeExportToPath(
-        pending.targetPath,
-        pending.options,
-        pending.options.includeApiKeys ? exportPassphrase.trim() : null,
-        runId,
-        true,
-      );
     } finally {
       if (runId === exportRunIdRef.current) {
         exportInFlightRef.current = false;
@@ -1503,27 +1449,22 @@ export function WorkspaceTransferDialog({
               ) : exportRun.kind === "confirm_overwrite" ? (
                 <section
                   className="fy-transfer-receipt"
-                  aria-label="确认覆盖同名迁移包"
+                  aria-label="需重新确认保存位置"
                   data-testid="export-overwrite-confirm"
                 >
                   <div className="fy-transfer-receipt-header">
                     <div className="fy-transfer-receipt-title">
-                      <Badge tone="warning">已有同名迁移包</Badge>
+                      <Badge tone="warning">需重新确认保存位置</Badge>
                       <code className="fy-transfer-receipt-filename">
-                        {exportRun.fileName}
+                        {exportRun.displayFileName}
                       </code>
                     </div>
                   </div>
                   <p className="fy-transfer-receipt-summary">
-                    目标位置已存在最终文件 <code>{exportRun.fileName}</code>
-                    。确认后将覆盖该文件，取消则保留原文件不变。
+                    目标位置存在同名迁移包，或打包期间文件状态已变化。请重新在保存面板中确认最终文件名{" "}
+                    <code>{exportRun.displayFileName}</code>{" "}
+                    后再导出，未确认前不会覆盖现有文件。
                   </p>
-                  <details className="fy-transfer-receipt-path" open>
-                    <summary>最终保存位置</summary>
-                    <code className="fy-transfer-full-path">
-                      {exportRun.targetPath}
-                    </code>
-                  </details>
                   <div className="fy-transfer-chip-row">
                     <Button
                       disabled={isExportRunning}
@@ -1532,17 +1473,13 @@ export function WorkspaceTransferDialog({
                       取消
                     </Button>
                     <Button
-                      disabled={isExportRunning}
-                      onClick={() => void handleRunExport(exportRun.fileName)}
-                    >
-                      重新选择位置
-                    </Button>
-                    <Button
                       className="fy-control-button-primary"
                       disabled={isExportRunning}
-                      onClick={() => void handleConfirmOverwriteExport()}
+                      onClick={() =>
+                        void handleRunExport(exportRun.suggestedFileName)
+                      }
                     >
-                      确认覆盖并导出
+                      重新选择并确认保存位置
                     </Button>
                   </div>
                 </section>

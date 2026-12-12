@@ -394,10 +394,33 @@ describe("#500 native write-receipt and export port contracts", () => {
         );
         expect(extractTargetReceipt(err)).toBeNull();
       }
+
+      // Post-write DB readback failure preserves ROLLBACK_PARTIAL_STATE_UNKNOWN + unknown receipt with snapshotId
+      const unknownWithSnapshot: TargetReceipt = {
+        targetId: "grokbuild",
+        stage: "Readback",
+        reason: "readback_failed",
+        outcome: "unknown",
+        beforeRevision: "unversioned",
+        snapshotId: SNAPSHOT_ID,
+      };
+      invoke.mockRejectedValueOnce({
+        code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+        receipt: unknownWithSnapshot,
+      });
+      try {
+        await port.applyQuickSetupWithResult(request, "grokbuild", write);
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe(
+          "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+        );
+        expect(extractTargetReceipt(err)).toEqual(unknownWithSnapshot);
+      }
     });
   });
 
-  describe("apply_batch_provider_setup", () => {
+  describe("preview_batch_provider_setup & apply_batch_provider_setup", () => {
     const batchReq = {
       apiKey: "batch-secret-key",
       targets: [
@@ -411,6 +434,96 @@ describe("#500 native write-receipt and export port contracts", () => {
       ],
     };
 
+    it("requires native previewId from preview_batch_provider_setup and passes it verbatim in apply write.previewId", async () => {
+      const { createModelFeaturePorts } = await import(
+        "@/shared/platform/tauri/feature-ports/models"
+      );
+      const port = createModelFeaturePorts().providers;
+
+      // Missing previewId in batch setup preview must be rejected (never fabricate a frontend ticket)
+      invoke.mockResolvedValueOnce({
+        items: [
+          {
+            target: "omp",
+            paths: ["~/.omp/agent/models.yml"],
+            baseUrl: "https://example.invalid/v1",
+            modelId: "model-a",
+            ready: true,
+          },
+        ],
+      });
+      await expect(
+        port.previewBatchSetup({ targets: batchReq.targets }),
+      ).rejects.toThrow("Batch provider preview result is unavailable");
+
+      // Valid preview returns native previewId verbatim
+      invoke.mockResolvedValueOnce({
+        previewId: "native-batch-preview-001",
+        items: [
+          {
+            target: "omp",
+            paths: ["~/.omp/agent/models.yml"],
+            baseUrl: "https://example.invalid/v1",
+            modelId: "model-a",
+            ready: true,
+            warning: "将更新已有配置的地址和密钥",
+          },
+        ],
+      });
+      const preview = await port.previewBatchSetup({
+        targets: batchReq.targets,
+      });
+      expect(preview.previewId).toBe("native-batch-preview-001");
+
+      // apply_batch_provider_setup rejects self-fabricated write where previewId === operationId
+      const fabricatedWrite = createWriteRequest({
+        operationId: OP_ID,
+        requestDigest: DIGEST_UUID,
+        targetId: "batch",
+        expectedRevision: "unversioned",
+      });
+      await expect(
+        port.applyBatchSetup(batchReq, fabricatedWrite),
+      ).rejects.toThrow("Write request is invalid");
+      expect(invoke).toHaveBeenCalledTimes(2);
+
+      // Native previewId in write.previewId is forwarded verbatim and preview_stale receipt is preserved
+      const nativeWrite = createWriteRequest({
+        operationId: OP_ID,
+        requestDigest: DIGEST_UUID,
+        targetId: "batch",
+        expectedRevision: "unversioned",
+        previewId: preview.previewId!,
+      });
+      invoke.mockResolvedValueOnce({
+        outcomes: [
+          {
+            target: "omp",
+            status: "failed",
+            message: "配置或预览已变化，本次未写入，请重新预览",
+            paths: [],
+            receipt: {
+              targetId: "omp",
+              stage: "Readback",
+              reason: "preview_stale",
+              outcome: "not_written",
+              beforeRevision: "unversioned",
+            },
+          },
+        ],
+      });
+      const staleRes = await port.applyBatchSetup(batchReq, nativeWrite);
+      expect(invoke).toHaveBeenLastCalledWith("apply_batch_provider_setup", {
+        request: batchReq,
+        write: nativeWrite,
+      });
+      expect(staleRes.outcomes[0]?.receipt).toMatchObject({
+        stage: "Readback",
+        reason: "preview_stale",
+        outcome: "not_written",
+      });
+    });
+
     it("forwards write, accepts per-target receipts, rejects applied+non-confirmed, and classifies command rejections", async () => {
       const { createModelFeaturePorts } = await import(
         "@/shared/platform/tauri/feature-ports/models"
@@ -421,6 +534,7 @@ describe("#500 native write-receipt and export port contracts", () => {
         requestDigest: DIGEST_UUID,
         targetId: "batch",
         expectedRevision: "unversioned",
+        previewId: "native-batch-preview-002",
       });
       const receipt: TargetReceipt = {
         targetId: "omp",

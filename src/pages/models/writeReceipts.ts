@@ -6,6 +6,7 @@ import type {
 } from "../../shared/features/models";
 import {
   createWriteRequest,
+  isValidWriteMetadataValue,
   type TargetReceipt,
   type TargetReceiptOutcome,
   type TargetReceiptStage,
@@ -113,10 +114,14 @@ export function buildProviderQuickSetupWriteRequest(
   });
 }
 
-export function buildBatchSetupWriteRequest(): WriteRequest {
+export function buildBatchSetupWriteRequest(previewId: string): WriteRequest {
+  if (!isValidWriteMetadataValue(previewId)) {
+    throw new Error("Batch preview id is invalid");
+  }
   return createWriteRequest({
     targetId: "batch",
     expectedRevision: "unversioned",
+    previewId,
   });
 }
 
@@ -125,6 +130,8 @@ function describeNotWrittenReason(
   reason: string | undefined,
 ): string {
   switch (reason) {
+    case "preview_stale":
+      return "配置或预览已变化，本次未写入，请重新预览后再确认写入。";
     case "batch_stopped":
       return "因同一批次中其他应用写入失败，已停止本次处理，当前应用未写入。";
     case "no_change":
@@ -205,6 +212,7 @@ function describeRollbackFailedReason(reason: string | undefined): string {
 function describeUnknownReason(
   stage: TargetReceiptStage | undefined,
   reason: string | undefined,
+  hasSnapshotId: boolean,
 ): string {
   switch (reason) {
     case "reconciliation_required":
@@ -212,7 +220,9 @@ function describeUnknownReason(
     case "external_change":
       return "保存后的核验阶段检测到外部变更，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
     case "readback_failed":
-      return "保存后核验文件内容失败，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
+      return hasSnapshotId
+        ? "保存后核验配置失败（已留存变更恢复记录），当前配置状态待确认。请先在变更历史核查恢复记录并重新检查当前配置，勿直接重复提交。"
+        : "保存后核验文件内容失败，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
     case "worker_failed":
       return "后台保存任务异常中断，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
     case "snapshot_failed":
@@ -225,15 +235,20 @@ function describeUnknownReason(
       break;
   }
   if (stage === "Readback") {
-    return "保存后核验文件内容失败，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
+    return hasSnapshotId
+      ? "保存后核验配置失败（已留存变更恢复记录），当前配置状态待确认。请先在变更历史核查恢复记录并重新检查当前配置，勿直接重复提交。"
+      : "保存后核验文件内容失败，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
   }
-  return "本次保存结果待确认，为避免覆盖现有配置已暂停继续保存。请先重新检查当前配置，确认后再决定是否重新提交。";
+  return hasSnapshotId
+    ? "本次保存结果待确认（已留存变更恢复记录），为避免覆盖现有配置已暂停继续保存。请先在变更历史核查恢复记录并重新检查当前配置。"
+    : "本次保存结果待确认，为避免覆盖现有配置已暂停继续保存。请先重新检查当前配置，确认后再决定是否重新提交。";
 }
 
 function describeReasonDetail(
   outcome: NonConfirmedReceiptOutcome,
   stage: TargetReceiptStage | undefined,
   reason: string | undefined,
+  hasSnapshotId = false,
 ): string {
   switch (outcome) {
     case "not_written":
@@ -243,7 +258,7 @@ function describeReasonDetail(
     case "rollback_failed":
       return describeRollbackFailedReason(reason);
     case "unknown":
-      return describeUnknownReason(stage, reason);
+      return describeUnknownReason(stage, reason, hasSnapshotId);
   }
 }
 
@@ -265,6 +280,7 @@ export function describeReceiptOutcome(
 
   if (outcome === "not_written") {
     const isExternalChange = reason === "external_change";
+    const isPreviewStale = reason === "preview_stale";
     const needsRecheckFirst =
       isExternalChange || reason === "operation_conflict";
     return {
@@ -273,15 +289,18 @@ export function describeReceiptOutcome(
       badgeTone: "warning",
       notice: {
         tone:
-          isExternalChange || reason === "lock_unavailable"
+          isExternalChange || isPreviewStale || reason === "lock_unavailable"
             ? "warning"
             : "error",
         title: isExternalChange
           ? "保存前检测到外部并发修改，未覆盖文件"
-          : `本次未写入 ${options.targetLabel} 配置`,
+          : isPreviewStale
+            ? "预览已失效，本次未写入"
+            : `本次未写入 ${options.targetLabel} 配置`,
         description: describeReasonDetail(outcome, stage, reason),
       },
-      canRetryFresh: !needsRecheckFirst && reason !== "invalid_request",
+      canRetryFresh:
+        !needsRecheckFirst && !isPreviewStale && reason !== "invalid_request",
       requiresRecheck: needsRecheckFirst,
       blocksWrites: false,
       keepDraftAndCredentials: true,
@@ -335,7 +354,12 @@ export function describeReceiptOutcome(
     notice: {
       tone: "error",
       title: "无法确认当前设置",
-      description: describeReasonDetail("unknown", stage, reason),
+      description: describeReasonDetail(
+        "unknown",
+        stage,
+        reason,
+        Boolean(receipt?.snapshotId),
+      ),
     },
     canRetryFresh: false,
     requiresRecheck: true,
@@ -434,7 +458,12 @@ export function describeBatchTargetOutcome(
       effectiveOutcome: "unknown",
       badgeLabel: "结果待确认",
       badgeTone: "warning",
-      summary: describeReasonDetail("unknown", receipt.stage, receipt.reason),
+      summary: describeReasonDetail(
+        "unknown",
+        receipt.stage,
+        receipt.reason,
+        Boolean(receipt.snapshotId),
+      ),
       ...(stageLabel ? { stageLabel } : {}),
       canRetry: false,
       blocksRetry: true,

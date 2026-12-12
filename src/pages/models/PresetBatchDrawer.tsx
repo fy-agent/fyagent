@@ -22,8 +22,10 @@ import {
 import type {
   BatchProviderPreviewItem,
   BatchSetupTargetId,
+  BatchSetupTargetSpec,
   BatchTargetOutcome,
 } from "../../shared/features/types";
+import { isValidWriteMetadataValue } from "../../shared/features/write-receipts";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
@@ -82,22 +84,31 @@ function emptyTemplateForm(
 }
 
 interface BoundBatchPreview {
+  readonly previewId: string;
   readonly draftSignature: string;
   readonly targets: readonly BatchSetupTargetId[];
+  readonly specs: readonly BatchSetupTargetSpec[];
   readonly items: readonly BatchProviderPreviewItem[];
+  readonly hasUnready: boolean;
 }
 
-function validatePreviewCoversTargets(
+function validatePreviewMatchesTargets(
   requestedTargets: readonly BatchSetupTargetId[],
   items: readonly BatchProviderPreviewItem[],
 ): boolean {
-  if (items.length === 0) return false;
+  if (items.length === 0 || items.length !== requestedTargets.length) {
+    return false;
+  }
   const seen = new Set<BatchSetupTargetId>();
-  for (const item of items) {
-    if (seen.has(item.target)) return false;
+  for (let index = 0; index < requestedTargets.length; index += 1) {
+    const item = items[index];
+    const expected = requestedTargets[index];
+    if (!item || item.target !== expected || seen.has(item.target)) {
+      return false;
+    }
     seen.add(item.target);
   }
-  return requestedTargets.every((target) => seen.has(target));
+  return true;
 }
 
 export function PresetBatchDrawer({
@@ -344,14 +355,21 @@ export function PresetBatchDrawer({
     }
   };
 
-  const handlePreview = async () => {
+  const handlePreview = async (
+    overrideTargets?: readonly BatchSetupTargetId[],
+  ) => {
     if (writeLockRef.current || busy) return;
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
       setError("请先粘贴 API Key");
       return;
     }
-    if (effectiveTargets.length === 0) {
+    const reqTargets = (overrideTargets ?? effectiveTargets).filter(
+      (id) =>
+        selectedPreset.targets[id] !== undefined &&
+        !effectiveBlockedTargets[id],
+    );
+    if (reqTargets.length === 0) {
       setError(
         hasBlockedTargets
           ? "当前已选应用存在待核对阻断，请先完成重新检查，或选择其他未受阻的应用。"
@@ -359,27 +377,47 @@ export function PresetBatchDrawer({
       );
       return;
     }
+    if (overrideTargets) {
+      setCheckedTargets([...reqTargets]);
+      // Keep only unresolved/blocked outcomes visible while displaying the fresh retry preview
+      setOutcomes((prev) => {
+        if (!prev) return null;
+        const unresolved = prev.filter(
+          (item) => describeBatchTargetOutcome(item).blocksRetry,
+        );
+        return unresolved.length > 0 ? unresolved : null;
+      });
+    }
     const reqGen = ++previewRequestGenRef.current;
-    const reqSignature = draftSignature;
-    const reqTargets = [...effectiveTargets];
+    const reqSignature = `${selectedPreset.id}::${apiKeyRevision}::${reqTargets.join(",")}`;
     setBusy(true);
     setError(null);
     setCommandError(null);
     try {
-      const targets = buildBatchTargetSpecs(selectedPreset, reqTargets);
-      const result = await ports.providers.previewBatchSetup({ targets });
+      const specs = buildBatchTargetSpecs(selectedPreset, reqTargets);
+      const result = await ports.providers.previewBatchSetup({
+        targets: specs,
+      });
       if (!mountedRef.current || previewRequestGenRef.current !== reqGen) {
         return;
       }
-      if (!validatePreviewCoversTargets(reqTargets, result.items)) {
+      if (!isValidWriteMetadataValue(result.previewId)) {
+        setPreviewState(null);
+        setError("预览标识缺失或无效，无法继续写入，请重新预览。");
+        return;
+      }
+      if (!validatePreviewMatchesTargets(reqTargets, result.items)) {
         setPreviewState(null);
         setError("预览结果缺少部分所选目标，已拒绝继续写入，请重新预览。");
         return;
       }
       setPreviewState({
+        previewId: result.previewId,
         draftSignature: reqSignature,
         targets: reqTargets,
+        specs,
         items: result.items,
+        hasUnready: result.items.some((item) => !item.ready),
       });
     } catch {
       if (!mountedRef.current || previewRequestGenRef.current !== reqGen) {
@@ -461,99 +499,71 @@ export function PresetBatchDrawer({
     );
   };
 
-  const handleApply = async (
-    overrideTargets?: BatchSetupTargetId[],
-    requireFreshPreview = false,
-  ) => {
+  const handleApply = async () => {
     if (writeLockRef.current || busy) return;
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
       setError("请先粘贴 API Key");
       return;
     }
-
-    const isRetryFlow = Boolean(overrideTargets) || requireFreshPreview;
-    const requestedTargets = (overrideTargets ?? effectiveTargets).filter(
-      (id) => !effectiveBlockedTargets[id],
-    );
-    if (requestedTargets.length === 0) {
-      setError("当前没有可写入的未受阻目标，请先完成重新检查。");
+    if (!activePreview) {
+      setError("配置已变更或尚未预览，请先点击“预览改动范围”。");
+      return;
+    }
+    if (!isValidWriteMetadataValue(activePreview.previewId)) {
+      setPreviewState(null);
+      setError("预览标识缺失或无效，请重新预览。");
+      return;
+    }
+    if (
+      activePreview.targets.some((id) => Boolean(effectiveBlockedTargets[id]))
+    ) {
+      setPreviewState(null);
+      setError("当前预览包含待核对阻断的应用，请先完成重新检查后重新预览。");
+      return;
+    }
+    if (
+      activePreview.hasUnready ||
+      activePreview.items.some((item) => !item.ready)
+    ) {
+      setError("存在未就绪目标，请先解决预览中的提示或取消勾选后重新预览。");
+      return;
+    }
+    if (
+      !validatePreviewMatchesTargets(activePreview.targets, activePreview.items)
+    ) {
+      setPreviewState(null);
+      setError("预览结果与所选目标不一致，已拒绝写入，请重新预览。");
       return;
     }
 
-    let boundItems: readonly BatchProviderPreviewItem[];
-    if (!isRetryFlow) {
-      if (!activePreview) {
-        setError("配置已变更或尚未预览，请先点击“预览改动范围”。");
-        return;
-      }
-      if (
-        !validatePreviewCoversTargets(requestedTargets, activePreview.items)
-      ) {
-        setError("预览结果缺少部分目标信息，已拒绝写入，请重新预览。");
-        return;
-      }
-      boundItems = activePreview.items;
-    } else {
-      boundItems = [];
-    }
+    const submittedPreview = activePreview;
+    // Consume one-time native previewId immediately so it cannot be reused
+    previewRequestGenRef.current += 1;
+    setPreviewState(null);
 
     writeLockRef.current = true;
     setBusy(true);
     setError(null);
     setCommandError(null);
 
-    let readyTargets: BatchSetupTargetId[] = [];
+    const submittedTargets = [...submittedPreview.targets];
     try {
-      if (isRetryFlow) {
-        // Manual retry after deterministic failure MUST re-preview and use a NEW operationId
-        const previewSpecs = buildBatchTargetSpecs(
-          selectedPreset,
-          requestedTargets,
-        );
-        const freshPreview = await ports.providers.previewBatchSetup({
-          targets: previewSpecs,
-        });
-        if (!mountedRef.current) return;
-        if (
-          !validatePreviewCoversTargets(requestedTargets, freshPreview.items)
-        ) {
-          setError("重新预览结果缺少部分目标信息，已拒绝写入。");
-          return;
-        }
-        boundItems = freshPreview.items;
-      }
-
-      const itemByTarget = new Map<
-        BatchSetupTargetId,
-        BatchProviderPreviewItem
-      >(boundItems.map((item) => [item.target, item]));
-
-      readyTargets = requestedTargets.filter((id) => {
-        const previewRow = itemByTarget.get(id);
-        return previewRow !== undefined && previewRow.ready === true;
-      });
-      if (readyTargets.length === 0) {
-        setError("当前所选目标均存在前置阻塞项，请先处理预览中的提示。");
-        return;
-      }
-
-      const specs = buildBatchTargetSpecs(selectedPreset, readyTargets);
-      const freshWrite = buildBatchSetupWriteRequest();
+      const freshWrite = buildBatchSetupWriteRequest(
+        submittedPreview.previewId,
+      );
       const res = await ports.providers.applyBatchSetup(
         {
           apiKey: trimmedKey,
-          targets: specs,
+          targets: [...submittedPreview.specs],
         },
         freshWrite,
       );
       if (!mountedRef.current) return;
 
-      const reconciled = reconcileBatchOutcomes(readyTargets, res.outcomes);
+      const reconciled = reconcileBatchOutcomes(submittedTargets, res.outcomes);
       const merged = mergeBatchOutcomes(outcomes, reconciled);
       setOutcomes(merged);
-      previewRequestGenRef.current += 1;
-      setPreviewState(null);
 
       const reconciledViews = reconciled.map((item) => ({
         outcome: item,
@@ -592,7 +602,7 @@ export function PresetBatchDrawer({
         hasBlockedTargets ||
         mergedViews.some((view) => !view.confirmed);
       const exactResponseComplete =
-        res.outcomes.length === readyTargets.length &&
+        res.outcomes.length === submittedTargets.length &&
         reconciledViews.every((entry) => entry.view.confirmed);
 
       if (exactResponseComplete && !hasAnyUnresolvedAfterMerge) {
@@ -605,10 +615,8 @@ export function PresetBatchDrawer({
       const view = describeBatchCommandError(code);
       setCommandError(view);
       if (view.blocksWrites) {
-        const affected =
-          readyTargets.length > 0 ? readyTargets : requestedTargets;
         recordBlockedTargets(
-          affected.map((target) => ({
+          submittedTargets.map((target) => ({
             target,
             outcome: "unknown",
             stage: "Readback",
@@ -620,8 +628,6 @@ export function PresetBatchDrawer({
                   : "readback_failed",
           })),
         );
-        previewRequestGenRef.current += 1;
-        setPreviewState(null);
       }
     } finally {
       writeLockRef.current = false;
@@ -645,6 +651,10 @@ export function PresetBatchDrawer({
           entry.view.canRetry && !effectiveBlockedTargets[entry.outcome.target],
       )
       .map((entry) => entry.outcome.target) ?? [];
+
+  const hasPreviewStaleOutcome = Boolean(
+    outcomes?.some((item) => item.receipt?.reason === "preview_stale"),
+  );
 
   const handleClose = () => {
     setApiKey("");
@@ -673,9 +683,27 @@ export function PresetBatchDrawer({
       actions={
         <>
           <Button onClick={handleClose}>关闭</Button>
-          {hasBlockedTargets &&
-          retryableFailedTargets.length === 0 &&
-          !activePreview ? (
+          {activePreview ? (
+            <>
+              <Button
+                disabled={busy}
+                onClick={() => {
+                  previewRequestGenRef.current += 1;
+                  setPreviewState(null);
+                  setCommandError(null);
+                }}
+              >
+                返回修改
+              </Button>
+              <Button
+                className="fy-control-button-primary"
+                disabled={busy || activePreview.hasUnready}
+                onClick={() => void handleApply()}
+              >
+                {busy ? "正在写入…" : "确认一键写入"}
+              </Button>
+            </>
+          ) : hasBlockedTargets && retryableFailedTargets.length === 0 ? (
             <Button
               className="fy-control-button-primary"
               disabled={busy}
@@ -693,38 +721,11 @@ export function PresetBatchDrawer({
               <Button
                 className="fy-control-button-primary"
                 disabled={busy}
-                onClick={() => void handleApply(retryableFailedTargets, true)}
+                onClick={() => void handlePreview(retryableFailedTargets)}
               >
-                重试失败项 ({retryableFailedTargets.length})
-              </Button>
-            </>
-          ) : activePreview ? (
-            <>
-              <Button
-                disabled={busy}
-                onClick={() => {
-                  previewRequestGenRef.current += 1;
-                  setPreviewState(null);
-                  setCommandError(null);
-                }}
-              >
-                返回修改
-              </Button>
-              <Button
-                className="fy-control-button-primary"
-                disabled={busy}
-                onClick={() =>
-                  void handleApply(
-                    undefined,
-                    Boolean(commandError?.canRetryFresh),
-                  )
-                }
-              >
-                {busy
-                  ? "正在写入…"
-                  : commandError?.canRetryFresh
-                    ? "重新预览并重试"
-                    : "确认一键写入"}
+                {hasPreviewStaleOutcome
+                  ? `重新预览 (${retryableFailedTargets.length})`
+                  : `重新预览失败项 (${retryableFailedTargets.length})`}
               </Button>
             </>
           ) : (
@@ -735,7 +736,11 @@ export function PresetBatchDrawer({
               }
               onClick={() => void handlePreview()}
             >
-              {busy ? "正在检查…" : "预览改动范围"}
+              {busy
+                ? "正在检查…"
+                : commandError?.canRetryFresh
+                  ? "重新预览"
+                  : "预览改动范围"}
             </Button>
           )}
         </>
@@ -1080,6 +1085,11 @@ export function PresetBatchDrawer({
               仅更新所选软件的模型地址、密钥与模型
               ID，写入前自动备份；绝不改动聊天记录、MCP、Skills、官方订阅登录及其他手改字段。
             </p>
+            {activePreview.hasUnready ? (
+              <InlineNotice tone="warning">
+                存在未就绪目标，请先处理下方提示或取消勾选未就绪应用后再重新预览。
+              </InlineNotice>
+            ) : null}
             <ul>
               {activePreview.items.map((item) => (
                 <li key={item.target}>
