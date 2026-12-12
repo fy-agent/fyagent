@@ -57,9 +57,9 @@
   --fy-surface-inset: rgba(204, 223, 237, 0.44);
   --fy-surface-raised: rgba(249, 252, 255, 0.68);
   --fy-surface-popup: #f4f9fd;
-  --fy-switch-track-off: #b8ccdc;
+  --fy-switch-track-off: #6d8395;
   --fy-switch-track-on: var(--fy-accent);
-  --fy-switch-thumb-off: #f7fbff;
+  --fy-switch-thumb-off: #ffffff;
   --fy-switch-thumb-on: #ffffff;
   --fy-brand-badge-surface: transparent;
   --fy-brand-badge-border: transparent;

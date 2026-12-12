@@ -62,6 +62,7 @@
 }
 
 .fy-sessions-breadcrumb > :first-child {
+  margin: 0;
   font-size: var(--fy-font-page-title);
   font-weight: var(--fy-weight-semibold);
   line-height: 1.25;
