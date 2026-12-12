@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -24,11 +24,8 @@ const {
 const SYNTHETIC_SNAPSHOT_ID = "55555555-5555-4555-8555-555555555555";
 
 afterEach(() => {
-  const resetter = (bulkAssignmentApi as Record<string, unknown>)
-    .resetBulkAssignmentPendingLocks;
-  if (typeof resetter === "function") {
-    (resetter as () => void)();
-  }
+  cleanup();
+  bulkAssignmentApi.resetBulkAssignmentPendingLocks();
 });
 
 interface ReproItemInput {
