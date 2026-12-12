@@ -48,10 +48,33 @@ describe("Rust modular architecture boundaries", () => {
         "hermes_config.rs",
         "omp_config/mod.rs",
         "openclaw_config.rs",
-        "services/managed_auth/consumers/codex/swap.rs",
+        "services/managed_auth/codex_handoff.rs",
         "services/provider/mod.rs",
       ].sort(),
     );
+    const codexSwap = read(
+      "src-tauri/src/services/managed_auth/consumers/codex/swap.rs",
+    );
+    expect(codexSwap).toContain("try_replace_rotating_auth(");
+    expect(codexSwap).not.toMatch(/restore_file_preimage|write_backup_file/u);
+    const handoff = read("src-tauri/src/services/managed_auth/codex_handoff.rs");
+    expect(handoff.match(/write_backup_file\(/gu)).toHaveLength(1);
+    expect(handoff).toContain("write_backup_file(&path, &encoded)");
+    expect(handoff).toContain("serde_json::to_vec(&intent)");
+    const rotatingWriters = fs
+      .readdirSync(root, { recursive: true, encoding: "utf8" })
+      .filter((entry) => entry.endsWith(".rs"))
+      .filter((entry) =>
+        /\btry_replace_rotating_auth\s*\(/u.test(
+          fs.readFileSync(path.join(root, entry), "utf8"),
+        ),
+      )
+      .map((entry) => entry.split(path.sep).join("/"))
+      .sort();
+    expect(rotatingWriters).toEqual([
+      "config/recovery/rotating_auth.rs",
+      "services/managed_auth/consumers/codex/swap.rs",
+    ]);
     const omp = read("src-tauri/src/omp_config/mod.rs");
     expect(omp).toContain("atomic_write_private(path, bytes)");
     expect(omp).not.toMatch(

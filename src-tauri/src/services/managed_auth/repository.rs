@@ -75,6 +75,17 @@ impl ManagedAuthRepository {
             .map_err(ManagedAuthCoreError::from)
     }
 
+    pub(super) fn transition_codex_owners(
+        &self,
+        changes: &[(&CredentialRecord, RefreshOwner)],
+        binding: Option<&ConnectionRecord>,
+    ) -> Result<(), ManagedAuthCoreError> {
+        if !self.db.managed_auth_codex_transition(changes, binding)? {
+            return Err(ManagedAuthCoreError::Stale);
+        }
+        Ok(())
+    }
+
     pub(crate) fn transfer_refresh_owner(
         &self,
         credential_id: &str,

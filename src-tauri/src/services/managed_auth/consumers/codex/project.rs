@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-use crate::app_config::AppType;
 use crate::codex_config::{comment_top_level_model_provider, uncomment_top_level_model_provider};
 use crate::codex_desktop::types::CodexDesktopRuntimeStatus;
 use crate::services::managed_auth::{
@@ -44,37 +43,7 @@ pub(crate) fn live_codex_requires_restart_for_app(app_state: &AppState) -> bool 
     live_codex_requires_restart_after_write(runtime.as_ref().ok())
 }
 
-/// Serialize with Provider writes, but never invoke a Provider writer from an
-/// account operation. The displayed revision covers both auth and the store/
-/// routing configuration used to decide whether file projection is supported.
-pub(crate) fn project_codex_official_account(
-    app_state: &AppState,
-    codex_home: &Path,
-    target_provider_subject: &str,
-    target_document: &CodexChatGptAuthDocument,
-    expected_connection_revision: &str,
-) -> Result<CodexProjectionOutcome, ManagedAuthReasonCode> {
-    let mut outcome = {
-        let _guard = futures::executor::block_on(
-            app_state
-                .proxy_service
-                .lock_switch_for_app(AppType::Codex.as_str()),
-        );
-        project_under_guard(
-            codex_home,
-            target_provider_subject,
-            target_document,
-            expected_connection_revision,
-        )?
-    };
-    if outcome.pending_restart && !live_codex_requires_restart_for_app(app_state) {
-        outcome.pending_restart = false;
-        outcome.reason = None;
-    }
-    Ok(outcome)
-}
-
-fn project_under_guard(
+pub(crate) fn project_under_guard(
     codex_home: &Path,
     target_provider_subject: &str,
     target_document: &CodexChatGptAuthDocument,
@@ -90,7 +59,14 @@ fn project_under_guard(
     let delta = plan_codex_managed_auth_delta(&live, target_provider_subject)
         .map_err(CodexDeltaError::reason_code)?;
     let config_path = codex_home.join("config.toml");
-    let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let config_text = match std::fs::read_to_string(&config_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Err(ManagedAuthReasonCode::ExternalChangeDetected),
+    };
+    if super::revision_for_bytes(config_text.as_bytes()) != live.config_revision {
+        return Err(ManagedAuthReasonCode::ExternalChangeDetected);
+    }
     let commented_config = comment_top_level_model_provider(&config_text);
     if delta == CodexManagedAuthDelta::Noop && commented_config.is_none() {
         return Ok(CodexProjectionOutcome {
@@ -103,6 +79,15 @@ fn project_under_guard(
     let _scope = crate::config::file_mutation_scope();
     let original_config = commented_config.as_ref().map(|_| config_text.into_bytes());
     if let Some(next) = commented_config.as_ref() {
+        use sha2::{Digest, Sha256};
+        let original = original_config
+            .as_deref()
+            .ok_or(ManagedAuthReasonCode::ExternalChangeDetected)?;
+        let _guard = crate::config::file_restore_scope(vec![(
+            config_path.clone(),
+            Some(format!("{:x}", Sha256::digest(original))),
+        )])
+        .map_err(|_| ManagedAuthReasonCode::OperationConflict)?;
         crate::config::atomic_write(&config_path, next.as_bytes())
             .map_err(|_| ManagedAuthReasonCode::PartialCompletion)?;
     }
@@ -122,7 +107,15 @@ fn project_under_guard(
             Ok(receipt) => receipt,
             Err(error) => {
                 if let Some(original) = original_config.as_deref() {
-                    let _ = crate::config::atomic_write(&config_path, original);
+                    let expected = crate::config::file_mutation_expected_hash(&config_path)
+                        .map_err(|_| ManagedAuthReasonCode::PartialCompletion)?
+                        .ok_or(ManagedAuthReasonCode::PartialCompletion)?;
+                    crate::config::restore_file_preimage_if_owned(
+                        &config_path,
+                        Some(original),
+                        expected.as_deref(),
+                    )
+                    .map_err(|_| ManagedAuthReasonCode::PartialCompletion)?;
                 }
                 return Err(match error {
                     CodexAuthSwapError::Stale | CodexAuthSwapError::ExternalChange => {

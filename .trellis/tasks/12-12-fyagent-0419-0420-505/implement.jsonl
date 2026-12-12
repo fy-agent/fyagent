@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/managed-auth.md", "reason": "确认身份、凭据轮换与持久化归属"}
+{"file": ".trellis/spec/backend/change-plan-executor.md", "reason": "复用现有确认、执行和回读路径"}
+{"file": ".trellis/spec/backend/reversible-user-config.md", "reason": "管理受控写入、冲突及撤销边界"}
+{"file": ".trellis/spec/frontend/security-boundaries.md", "reason": "限制渲染层权限与敏感数据流"}
+{"file": ".trellis/spec/frontend/surfaces-responsive.md", "reason": "核对小窗、缩放和滚动归属"}

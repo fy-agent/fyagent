@@ -4,6 +4,9 @@
 //! control data. Its hashes never cross IPC. Checked compensation detects stale
 //! ownership but provides no cross-process or file/database transaction.
 
+mod rotating_auth;
+pub(crate) use rotating_auth::try_replace_rotating_auth;
+
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};

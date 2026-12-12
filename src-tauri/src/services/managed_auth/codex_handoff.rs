@@ -1,0 +1,548 @@
+//! File projection and vault ownership have different commit points. Reserve
+//! both credentials in SQLite first. The device-local intent contains no
+//! grant, path, or account name. Recovery only observes; it never swaps auth.
+#[path = "codex_handoff_target.rs"]
+mod target;
+use super::*;
+use crate::services::managed_auth::consumers::codex::{
+    self, CodexChatGptAuthDocument, CodexManagedAuthDelta, CodexManagedAuthObservation,
+    CodexProjectionOutcome,
+};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+
+type Reason = ManagedAuthReasonCode;
+const UNKNOWN: Reason = Reason::PartialCompletion;
+const STALE: Reason = Reason::ExternalChangeDetected;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lineage {
+    id: String,
+    generation: u64,
+    version: String,
+}
+
+impl Lineage {
+    fn new(c: &CredentialRecord) -> Self {
+        Self {
+            id: c.credential_id.clone(),
+            generation: c.generation,
+            version: c.secret_handle.version().as_str().into(),
+        }
+    }
+
+    fn resolve<'a>(
+        &self,
+        rows: &'a [CredentialWithIdentity],
+    ) -> Result<&'a CredentialWithIdentity, Reason> {
+        rows.iter()
+            .find(|row| {
+                let c = &row.credential;
+                c.credential_id == self.id
+                    && c.generation == self.generation
+                    && c.secret_handle.version().as_str() == self.version
+                    && c.status == CredentialStatus::Ready
+                    && c.purpose == CredentialPurpose::CodexNative
+                    && c.consumer == Some(ManagedAuthConsumer::Codex)
+                    && c.provider == ManagedAuthProvider::Openai
+            })
+            .ok_or(STALE)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    operation: uuid::Uuid,
+    home: String,
+    before: String,
+    before_config: String,
+    after_config: String,
+    before_auth: Option<String>,
+    rotated: Option<Lineage>,
+    after_auth: String,
+    incoming: Lineage,
+    outgoing: Option<Lineage>,
+}
+
+impl<B: SecretBackend> ManagedAuthService<B> {
+    fn codex_intent_path(&self) -> PathBuf {
+        self.config_dir.join("codex-handoff-v1.json")
+    }
+
+    fn lock_codex_handoff(&self) -> Result<File, Reason> {
+        let path = self.config_dir.join("codex-handoff.lock");
+        if path.is_symlink() {
+            return Err(STALE);
+        }
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|_| UNKNOWN)?;
+        lock.try_lock().map_err(|_| Reason::OperationConflict)?;
+        Ok(lock)
+    }
+
+    pub(in crate::services::managed_auth) fn guard_codex_mutation(&self) -> Result<File, Reason> {
+        let guard = self.lock_codex_handoff()?;
+        let path = self.codex_intent_path();
+        if path.try_exists().map_err(|_| UNKNOWN)? || path.is_symlink() {
+            return Err(Reason::OperationConflict);
+        }
+        Ok(guard)
+    }
+
+    fn checked_codex_bundle(
+        &self,
+        c: &CredentialRecord,
+    ) -> Result<ManagedAuthSecretBundle, Reason> {
+        let bundle = self
+            .readback_bundle(&c.secret_handle)
+            .map_err(|_| Reason::SecretUnavailable)?;
+        if !bundle_matches_credential(&bundle, c) {
+            return Err(Reason::RequiresReauth);
+        }
+        Ok(bundle)
+    }
+
+    /// Absorb rotations while the outgoing grant is still native-owned.
+    /// Ownership is released only in the final two-row transaction.
+    fn reconcile_outgoing_codex_live_tokens(
+        &self,
+        home: &Path,
+        live: &CodexManagedAuthObservation,
+        row: &CredentialWithIdentity,
+    ) -> Result<Option<ManagedAuthSecretBundle>, Reason> {
+        let current = &row.credential;
+        if current.refresh_owner != RefreshOwner::CodexNative
+            || current.status != CredentialStatus::Ready
+        {
+            return Err(STALE);
+        }
+        let bytes = Zeroizing::new(
+            codex::capture_auth_preimage(&codex::auth_path_in(home))
+                .map_err(|_| UNKNOWN)?
+                .ok_or(STALE)?,
+        );
+        if live.auth_revision.as_deref() != Some(&codex::revision_for_bytes(&bytes)) {
+            return Err(STALE);
+        }
+        let document =
+            CodexChatGptAuthDocument::try_from_live_bytes(&bytes).ok_or(Reason::RequiresReauth)?;
+        if !document.identity_matches(&row.identity.provider_subject) {
+            return Err(Reason::IdentityMismatch);
+        }
+        let previous = self.checked_codex_bundle(current)?;
+        if previous.refresh_token() == Some(document.refresh_token())
+            && previous.access_token() == Some(document.access_token())
+            && previous.id_token() == Some(document.id_token())
+        {
+            return Ok(None);
+        }
+        let generation = current.generation.checked_add(1).ok_or(STALE)?;
+        let bundle = ManagedAuthSecretBundle::new(ManagedAuthSecretBundleParts {
+            credential_id: current.credential_id.clone(),
+            provider: current.provider,
+            generation,
+            access_token: Some(document.access_token().into()),
+            refresh_token: Some(document.refresh_token().into()),
+            id_token: Some(document.id_token().into()),
+            token_type: Some("Bearer".into()),
+            granted_scopes: Vec::new(),
+            issued_at: Some(chrono::Utc::now().timestamp()),
+            expires_at: None,
+        })
+        .map_err(|e| e.reason_code())?;
+        Ok(Some(bundle))
+    }
+
+    // A crash can leave the native vault one generation ahead of SQLite.
+    // Advance only the reserved version after proving the exact outgoing live
+    // grant. Never reconstruct a refresh token from a database backup.
+    fn publish_rotation(
+        &self,
+        old: &CredentialRecord,
+        next: &Lineage,
+        home: &Path,
+        auth_revision: &str,
+    ) -> Result<(), Reason> {
+        let grant = self
+            .readback_bundle(&old.secret_handle)
+            .map_err(|_| Reason::SecretUnavailable)?;
+        let bytes = Zeroizing::new(
+            codex::capture_auth_preimage(&codex::auth_path_in(home))
+                .map_err(|_| UNKNOWN)?
+                .ok_or(STALE)?,
+        );
+        let live = CodexChatGptAuthDocument::try_from_live_bytes(&bytes).ok_or(STALE)?;
+        if codex::revision_for_bytes(&bytes) != auth_revision
+            || next.id != old.credential_id
+            || old.generation.checked_add(1) != Some(next.generation)
+            || grant.credential_id() != old.credential_id
+            || grant.provider() != old.provider
+            || grant.generation() != next.generation
+            || grant.refresh_token() != Some(live.refresh_token())
+            || grant.access_token() != Some(live.access_token())
+            || grant.id_token().is_some_and(|id| id != live.id_token())
+        {
+            return Err(STALE);
+        }
+        let version = SecretVersion::parse(&next.version).map_err(|_| STALE)?;
+        if !self
+            .repository
+            .update_secret_cas(
+                &old.credential_id,
+                old.generation,
+                RefreshOwner::Unavailable,
+                next.generation,
+                &version,
+                grant.expires_at(),
+                CredentialStatus::Ready,
+                chrono::Utc::now().timestamp(),
+                None,
+            )
+            .map_err(|e| e.reason_code())?
+        {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+
+    pub(in crate::services::managed_auth) fn apply_codex_handoff(
+        &self,
+        selected: &CredentialWithIdentity,
+        expected: &str,
+        needs_restart: impl Fn() -> bool,
+    ) -> Result<CodexProjectionOutcome, Reason> {
+        let _operation = self.guard_codex_mutation()?;
+        let path = self.codex_intent_path();
+        let home = self.codex_home();
+        let live = codex::observe_codex_home(&home);
+        if live.connection_revision() != expected {
+            return Err(STALE);
+        }
+        let subject = &selected.identity.provider_subject;
+        let delta =
+            codex::plan_codex_managed_auth_delta(&live, subject).map_err(|e| e.reason_code())?;
+        let rows = self
+            .repository
+            .list_all_credentials()
+            .map_err(|_| UNKNOWN)?;
+        let target = Lineage::new(&selected.credential).resolve(&rows)?;
+        if target.identity.identity_id != selected.identity.identity_id
+            || target.identity.provider_subject != *subject
+        {
+            return Err(STALE);
+        }
+        let target_lock = self.refresh.lock_for(&target.credential.credential_id);
+        let _incoming = target_lock
+            .try_lock()
+            .map_err(|_| Reason::OperationConflict)?;
+        let source = codex::live_chatgpt_account_id(&live.auth_state)
+            .map(|account| {
+                let mut candidates = rows.iter().filter(|r| {
+                    r.credential.purpose == CredentialPurpose::CodexNative
+                        && r.identity.provider_subject == account
+                        && r.credential.consumer == Some(ManagedAuthConsumer::Codex)
+                });
+                let row = candidates.next().ok_or(STALE)?;
+                if candidates.next().is_some()
+                    || row.credential.refresh_owner != RefreshOwner::CodexNative
+                {
+                    return Err(STALE);
+                }
+                Ok(row)
+            })
+            .transpose()?;
+        let binding = self
+            .repository
+            .list_connections()
+            .map_err(|_| UNKNOWN)?
+            .into_iter()
+            .find(|c| c.consumer == ManagedAuthConsumer::Codex && c.provider_slot == "openai");
+        if binding
+            .as_ref()
+            .and_then(|c| c.credential_id.as_ref())
+            .is_some_and(|id| source.is_none_or(|s| s.credential.credential_id != *id))
+        {
+            return Err(STALE);
+        }
+        if delta == CodexManagedAuthDelta::Noop {
+            // A selector-only edit must never rotate or replay live native credentials.
+            if source.is_none_or(|s| s.credential.credential_id != target.credential.credential_id)
+            {
+                return Err(STALE);
+            }
+            let bytes = Zeroizing::new(
+                codex::capture_auth_preimage(&codex::auth_path_in(&home))
+                    .map_err(|_| UNKNOWN)?
+                    .ok_or(STALE)?,
+            );
+            let document = CodexChatGptAuthDocument::try_from_live_bytes(&bytes).ok_or(STALE)?;
+            let mut outcome = codex::project_under_guard(&home, subject, &document, expected)?;
+            outcome.pending_restart = (outcome.pending_restart
+                || binding.is_some_and(|c| c.pending_restart))
+                && needs_restart();
+            outcome.reason = outcome.pending_restart.then_some(Reason::PendingRestart);
+            self.repository
+                .upsert_connection(&Self::codex_binding(target, outcome.pending_restart))
+                .map_err(|_| UNKNOWN)?;
+            return Ok(outcome);
+        }
+        if target.credential.refresh_owner != RefreshOwner::Fyagent {
+            return Err(Reason::OperationConflict);
+        }
+        // Incomplete material requires re-authentication. A projection must
+        // not silently initiate a network refresh on a stale or native grant.
+        let bundle = self.checked_codex_bundle(&target.credential)?;
+        let document = codex::materialize_from_bundle(&bundle, subject)?;
+        let bytes = Zeroizing::new(
+            document
+                .serialize_bytes()
+                .map_err(|_| Reason::RequiresReauth)?,
+        );
+        let source_lock = source.map(|s| self.refresh.lock_for(&s.credential.credential_id));
+        let _outgoing = source_lock
+            .as_ref()
+            .map(|l| l.try_lock().map_err(|_| Reason::OperationConflict))
+            .transpose()?;
+        if source.is_some() && needs_restart() {
+            return Err(Reason::PendingRestart);
+        }
+        fs::create_dir_all(&home).map_err(|_| UNKNOWN)?;
+        let rotation = source
+            .map(|row| self.reconcile_outgoing_codex_live_tokens(&home, &live, row))
+            .transpose()?
+            .flatten();
+        let outgoing = source.map(|s| &s.credential);
+        let next = rotation.as_ref().zip(outgoing).map(|(bundle, c)| Lineage {
+            id: c.credential_id.clone(),
+            generation: bundle.generation(),
+            version: SecretVersion::generate().as_str().into(),
+        });
+        let intent = Intent {
+            operation: uuid::Uuid::new_v4(),
+            home: target::identity(&home)?,
+            before: expected.to_owned(),
+            before_auth: live.auth_revision.clone(),
+            before_config: live.config_revision.clone(),
+            after_config: target::planned_config(&home, &live.config_revision)?,
+            rotated: next,
+            after_auth: codex::revision_for_bytes(&bytes),
+            incoming: Lineage::new(&target.credential),
+            outgoing: outgoing.map(Lineage::new),
+        };
+        let encoded = serde_json::to_vec(&intent).map_err(|_| UNKNOWN)?;
+        crate::config::write_backup_file(&path, &encoded).map_err(|_| UNKNOWN)?;
+        if fs::read(&path).map_err(|_| UNKNOWN)? != encoded {
+            return Err(UNKNOWN);
+        }
+        let mut freeze = vec![(&target.credential, RefreshOwner::Unavailable)];
+        if let Some(old) = outgoing {
+            freeze.push((old, RefreshOwner::Unavailable));
+        }
+        self.repository
+            .transition_codex_owners(&freeze, None)
+            .map_err(|e| e.reason_code())?;
+        if let (Some(bundle), Some(next), Some(old)) = (rotation, intent.rotated.as_ref(), outgoing)
+        {
+            let handle = SecretHandle::new(
+                old.secret_handle.secret_ref().clone(),
+                SecretVersion::parse(&next.version).map_err(|_| STALE)?,
+            );
+            self.secrets
+                .replace_reserved(
+                    &old.secret_handle,
+                    &handle,
+                    bundle.encode().map_err(|e| e.reason_code())?,
+                    SecretPurpose::ManagedOAuthCredential,
+                )
+                .map_err(|_| Reason::SecretUnavailable)?;
+            self.publish_rotation(
+                old,
+                next,
+                &home,
+                live.auth_revision.as_deref().ok_or(STALE)?,
+            )?;
+        }
+        if self.codex_home() != home || target::identity(&home)? != intent.home {
+            return Err(STALE);
+        }
+        let mut outcome = codex::project_under_guard(&home, subject, &document, expected)?;
+        if !outcome.wrote_auth {
+            return Err(STALE);
+        }
+        outcome.pending_restart = needs_restart();
+        outcome.reason = outcome.pending_restart.then_some(Reason::PendingRestart);
+        if outgoing.is_some() && outcome.pending_restart {
+            return Err(Reason::PendingRestart);
+        }
+        self.settle_codex_handoff(&intent, &home, outcome.pending_restart, false)?;
+        Ok(outcome)
+    }
+
+    pub(in crate::services::managed_auth) fn recover_codex_handoff(&self) -> Result<(), Reason> {
+        let path = self.codex_intent_path();
+        if path.is_symlink() {
+            return Err(STALE);
+        }
+        if !path.try_exists().map_err(|_| UNKNOWN)? {
+            return Ok(());
+        }
+        let _operation = self.lock_codex_handoff()?;
+        let file = File::open(path).map_err(|_| UNKNOWN)?;
+        if !file.metadata().map_err(|_| UNKNOWN)?.is_file() {
+            return Err(STALE);
+        }
+        let intent: Intent = serde_json::from_reader(file.take(4096)).map_err(|_| UNKNOWN)?;
+        let home = self.codex_home();
+        if intent.outgoing.is_some()
+            && self
+                .with_app_state(codex::live_codex_requires_restart_for_app)
+                .unwrap_or(!cfg!(test))
+        {
+            return Err(Reason::PendingRestart);
+        }
+        self.settle_codex_handoff(&intent, &home, true, true)
+    }
+
+    fn settle_codex_handoff(
+        &self,
+        intent: &Intent,
+        home: &Path,
+        pending_restart: bool,
+        recovery: bool,
+    ) -> Result<(), Reason> {
+        if target::identity(home)? != intent.home || self.codex_home() != home {
+            return Err(STALE);
+        }
+        let mut live = codex::observe_codex_home(home);
+        if !live.effective_store.allows_native_file_projection() {
+            return Err(STALE);
+        }
+        let mut rows = self
+            .repository
+            .list_all_credentials()
+            .map_err(|_| UNKNOWN)?;
+        if let (Some(old), Some(next)) = (&intent.outgoing, &intent.rotated) {
+            if let Ok(previous) = old.resolve(&rows) {
+                let grant = self
+                    .readback_bundle(&previous.credential.secret_handle)
+                    .map_err(|_| Reason::SecretUnavailable)?;
+                if grant.generation() != previous.credential.generation {
+                    if !recovery
+                        || live.connection_revision() != intent.before
+                        || previous.credential.refresh_owner != RefreshOwner::Unavailable
+                    {
+                        return Err(STALE);
+                    }
+                    self.publish_rotation(
+                        &previous.credential,
+                        next,
+                        home,
+                        intent.before_auth.as_deref().ok_or(STALE)?,
+                    )?;
+                    rows = self
+                        .repository
+                        .list_all_credentials()
+                        .map_err(|_| UNKNOWN)?;
+                }
+            }
+        }
+        let incoming = intent.incoming.resolve(&rows)?;
+        let outgoing = intent
+            .outgoing
+            .as_ref()
+            .map(|old| {
+                if let Some(next) = &intent.rotated {
+                    if let Ok(rotated) = next.resolve(&rows) {
+                        return Ok(rotated);
+                    }
+                    if !recovery || live.connection_revision() != intent.before {
+                        return Err(STALE);
+                    }
+                }
+                old.resolve(&rows)
+            })
+            .transpose()?;
+        if recovery
+            && live.auth_revision == intent.before_auth
+            && live.config_revision == intent.after_config
+            && intent.before_config != intent.after_config
+        {
+            if incoming.credential.refresh_owner != RefreshOwner::Unavailable
+                || outgoing.is_some_and(|r| r.credential.refresh_owner != RefreshOwner::Unavailable)
+            {
+                return Err(STALE);
+            }
+            target::restore_selector(home, &intent.before_config, &intent.after_config)?;
+            live = codex::observe_codex_home(home);
+        }
+        let projected = live.auth_revision.as_ref() == Some(&intent.after_auth)
+            && live.config_revision == intent.after_config
+            && live.provider_route.is_official()
+            && codex::auth_matches_account(&live.auth_state, &incoming.identity.provider_subject);
+        let unchanged = recovery
+            && live.connection_revision() == intent.before
+            && codex::live_chatgpt_account_id(&live.auth_state)
+                == outgoing.map(|s| s.identity.provider_subject.as_str());
+        if !projected && !unchanged {
+            return Err(STALE);
+        }
+        let (to, from) = if projected {
+            (RefreshOwner::CodexNative, RefreshOwner::Fyagent)
+        } else {
+            (RefreshOwner::Fyagent, RefreshOwner::CodexNative)
+        };
+        let done = incoming.credential.refresh_owner == to
+            && outgoing.is_none_or(|row| row.credential.refresh_owner == from);
+        if !done {
+            if incoming.credential.refresh_owner != RefreshOwner::Unavailable
+                || outgoing.is_some_and(|r| r.credential.refresh_owner != RefreshOwner::Unavailable)
+            {
+                return Err(STALE);
+            }
+            self.checked_codex_bundle(&incoming.credential)?;
+            let mut changes = vec![(&incoming.credential, to)];
+            if let Some(previous) = outgoing {
+                self.checked_codex_bundle(&previous.credential)?;
+                changes.push((&previous.credential, from));
+            }
+            let binding = projected.then(|| Self::codex_binding(incoming, pending_restart));
+            self.repository
+                .transition_codex_owners(&changes, binding.as_ref())
+                .map_err(|e| e.reason_code())?;
+        }
+        fs::remove_file(self.codex_intent_path()).map_err(|_| UNKNOWN)
+    }
+    fn codex_binding(row: &CredentialWithIdentity, pending_restart: bool) -> ConnectionRecord {
+        let now = chrono::Utc::now().timestamp();
+        let connection_id = stable_connection_id(ManagedAuthConsumer::Codex, "", "openai");
+        ConnectionRecord {
+            connection_id: connection_id.clone(),
+            consumer: ManagedAuthConsumer::Codex,
+            target_id: String::new(),
+            provider_slot: "openai".to_string(),
+            credential_id: Some(row.credential.credential_id.clone()),
+            desired_revision: stable_revision(&[&connection_id, "desired"]),
+            observed_revision: Some(stable_revision(&[&connection_id, "observed"])),
+            status: if pending_restart {
+                ConnectionStatus::PendingRestart
+            } else {
+                ConnectionStatus::Connected
+            },
+            request_mode: ManagedAuthRequestMode::Unknown,
+            request_provider_label: None,
+            official_session_preserved: Some(true),
+            pending_restart,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
