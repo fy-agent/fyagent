@@ -399,6 +399,7 @@ fn review_home_junction_and_external_child() {
     use std::os::windows::process::CommandExt;
     let base = tempfile::tempdir().unwrap();
     fs::create_dir(base.path().join("real")).unwrap();
+    fs::create_dir(base.path().join("real").join("inside")).unwrap();
     fs::create_dir(base.path().join("outside")).unwrap();
     let junction = |name: &str, destination: &str| {
         let result = std::process::Command::new("cmd.exe")
@@ -410,12 +411,78 @@ fn review_home_junction_and_external_child() {
         assert!(result.status.success());
     };
     junction("home", "real");
+    junction(r"real\local", r"real\inside");
     junction(r"real\escape", "outside");
     let home = base.path().join("home");
     let _home = super::TestHomeGuard::set(&home);
+    // An elevated process can assign Administrators as the default owner.
+    // Create the user-owned fixture explicitly, including the junctions
+    // themselves. Keep the runtime SID check identical in both environments.
+    let (user, default_owner) = crate::windows_runtime::test_snapshot_sids().unwrap();
+    if user != default_owner {
+        for name in [
+            "home",
+            "real",
+            r"real\local",
+            r"real\inside",
+            r"real\escape",
+            "outside",
+        ] {
+            set_fixture_owner(&base.path().join(name), &user);
+        }
+    }
     assert_eq!(
         resolved_parent(&home).unwrap(),
         base.path().join("real").canonicalize().unwrap()
     );
+    assert_eq!(
+        resolved_parent(&home.join("local")).unwrap(),
+        base.path()
+            .join("real")
+            .join("inside")
+            .canonicalize()
+            .unwrap()
+    );
     assert!(resolved_parent(&home.join("escape")).is_err());
+}
+
+#[cfg(all(test, target_os = "windows"))]
+fn set_fixture_owner(path: &Path, user: &str) {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::{
+        core::{Owned, PCWSTR},
+        Win32::{
+            Foundation::{HANDLE, HLOCAL},
+            Security::{
+                Authorization::{ConvertStringSidToSidW, SetSecurityInfo, SE_FILE_OBJECT},
+                OWNER_SECURITY_INFORMATION, PSID,
+            },
+            Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, WRITE_OWNER,
+            },
+        },
+    };
+    let encoded = user.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mut sid = PSID::default();
+    // SAFETY: encoded is NUL-terminated and the allocated SID remains live until after SetSecurityInfo.
+    unsafe { ConvertStringSidToSidW(PCWSTR(encoded.as_ptr()), &mut sid) }.unwrap();
+    let _sid = unsafe { Owned::new(HLOCAL(sid.0)) };
+    let file = fs::OpenOptions::new()
+        .access_mode(WRITE_OWNER.0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .unwrap();
+    // SAFETY: this handle references a temporary fixture without following its last component.
+    let status = unsafe {
+        SetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(sid),
+            None,
+            None,
+            None,
+        )
+    };
+    assert_eq!(status.0, 0, "could not set temporary directory owner");
 }
