@@ -140,15 +140,21 @@ pub(super) struct Store {
 }
 impl Store {
     pub fn open(write: bool) -> Result<Option<Self>, HeaderError> {
+        Self::open_inner(write, write)
+    }
+    pub(super) fn open_existing_write() -> Result<Option<Self>, HeaderError> {
+        Self::open_inner(true, false)
+    }
+    fn open_inner(write: bool, create: bool) -> Result<Option<Self>, HeaderError> {
         let dir = config::resolved_parent(&root()).map_err(|_| HeaderCode::Storage)?;
         let path = dir.join("headers.sqlite3");
         config::validate_user_file_path(&path).map_err(|_| HeaderCode::Storage)?;
-        if !write && !path.try_exists().map_err(|_| HeaderCode::Storage)? {
+        if !create && !path.try_exists().map_err(|_| HeaderCode::Storage)? {
             return Ok(None);
         }
         let lease = private_lease(&dir).map_err(|_| HeaderCode::Storage)?;
         check(&dir)?;
-        if write && !path.try_exists().map_err(|_| HeaderCode::Storage)? {
+        if create && !path.try_exists().map_err(|_| HeaderCode::Storage)? {
             config::write_backup_file(&path, &[]).map_err(|_| HeaderCode::Storage)?;
         }
         check(&dir)?;
@@ -167,6 +173,11 @@ pub(super) fn check_set(
     provider: &str,
     owner: &str,
 ) -> Result<Option<Set>, HeaderError> {
+    if let Some(l) = ledger {
+        if l.unsettled(provider)? {
+            return Err(HeaderCode::Unknown.into());
+        }
+    }
     let set = ledger.map(|l| l.get(provider)).transpose()?.flatten();
     if let Some(set) = &set {
         let current = db
@@ -256,7 +267,7 @@ struct SummaryRow {
     state: &'static str,
 }
 
-fn source(row: &Row) -> Result<HeaderSourceInput, HeaderError> {
+pub(super) fn source(row: &Row) -> Result<HeaderSourceInput, HeaderError> {
     Ok(match row.source.as_str() {
         "literal"
             if !row.sensitive && public_literal(&row.name.to_ascii_lowercase(), &row.argument) =>

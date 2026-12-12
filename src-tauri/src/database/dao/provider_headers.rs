@@ -5,6 +5,31 @@ use std::path::Path;
 
 pub(crate) struct Ledger(Connection);
 
+pub(crate) struct Interrupted {
+    pub operation: String,
+    pub preview: String,
+    pub owner: String,
+    pub origin: String,
+    pub expected: u64,
+    pub stamp: String,
+    pub phase: String,
+    pub proof: Option<String>,
+    pub status: String,
+}
+
+impl Interrupted {
+    pub(crate) fn admission<'a>(&'a self, provider: &'a str) -> Admission<'a> {
+        Admission {
+            operation: &self.operation,
+            preview: &self.preview,
+            provider,
+            owner: &self.owner,
+            origin: &self.origin,
+            expected: self.expected,
+            stamp: &self.stamp,
+        }
+    }
+}
 pub(crate) struct Orphan {
     pub reference: String,
     pub binding: String,
@@ -200,14 +225,94 @@ impl Ledger {
         self.0.query_row("SELECT binding FROM header_credentials WHERE app_id='codex' AND provider_id=?1 AND row_id=?2 AND normalized_name=?3 AND ref_id=?4 AND owner=?5 AND origin=?6 AND status='ready'",
             params![provider,id,name,reference,set.owner,set.origin],|r|r.get(0)).optional()
     }
+    pub(crate) fn unsettled(&self, provider: &str) -> rusqlite::Result<bool> {
+        self.0.query_row("SELECT EXISTS(SELECT 1 FROM header_operations WHERE app_id='codex' AND provider_id=?1 AND status IN('pending','unknown'))",[provider],|r|r.get(0))
+    }
+    pub(crate) fn interrupted(&self, provider: &str) -> rusqlite::Result<Option<Interrupted>> {
+        let mut q=self.0.prepare("SELECT operation_id,preview_id,owner,origin,expected_version,stamp,phase,verified_definition,status
+            FROM header_operations WHERE app_id='codex' AND provider_id=?1 AND status IN('pending','unknown') LIMIT 2")?;
+        let mut found = q.query_map([provider], |r| {
+            Ok(Interrupted {
+                operation: r.get(0)?,
+                preview: r.get(1)?,
+                owner: r.get(2)?,
+                origin: r.get(3)?,
+                expected: r.get(4)?,
+                stamp: r.get(5)?,
+                phase: r.get(6)?,
+                proof: r.get(7)?,
+                status: r.get(8)?,
+            })
+        })?;
+        let result = found.next().transpose()?;
+        if found.next().is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Ok(result)
+    }
+    // Only after this transaction commits may the caller hand its projection
+    // to a filesystem writer. Earlier interruptions are safe to compensate.
+    pub(crate) fn publishing(&mut self, a: &Admission<'_>, rows: &[Row]) -> rusqlite::Result<()> {
+        let tx = self.0.transaction()?;
+        if !Self::matches(&tx,a,"pending")? || tx.execute("UPDATE header_operations SET phase='publishing' WHERE operation_id=?1 AND phase='allocating'",[a.operation])?!=1{
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        for r in rows {
+            tx.execute(
+                "INSERT INTO header_staged_rules VALUES(?1,?2,?3,?4,?5,?6)",
+                params![a.operation, r.id, r.name, r.source, r.argument, r.sensitive],
+            )?;
+        }
+        tx.commit()
+    }
+    pub(crate) fn verified(&self, a: &Admission<'_>, proof: &str) -> rusqlite::Result<()> {
+        if !Self::matches(&self.0,a,"pending")? || self.0.execute(
+            "UPDATE header_operations SET phase='verified', verified_definition=?2 WHERE operation_id=?1 AND phase='publishing'",
+            params![a.operation,proof])?!=1{
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Ok(())
+    }
+    pub(crate) fn staged(&self, a: &Admission<'_>) -> rusqlite::Result<Vec<Row>> {
+        if !Self::matches(&self.0, a, "pending")? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let mut q=self.0.prepare("SELECT row_id,name,kind,argument,sensitive FROM header_staged_rules WHERE operation_id=?1 ORDER BY rowid")?;
+        let rows = q
+            .query_map([a.operation], |r| {
+                Ok(Row {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    source: r.get(2)?,
+                    argument: r.get(3)?,
+                    sensitive: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+    pub(crate) fn staged_binding(
+        &self,
+        a: &Admission<'_>,
+        id: &str,
+        name: &str,
+        reference: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.0.query_row("SELECT binding FROM header_credentials WHERE app_id='codex' AND provider_id=?1 AND row_id=?2 AND normalized_name=?3 AND ref_id=?4 AND owner=?5 AND origin=?6
+                AND ((status='pending' AND operation_id=?7) OR (status='ready' AND EXISTS(
+                    SELECT 1 FROM header_rules WHERE app_id='codex' AND provider_id=?1 AND row_id=?2 AND name=?3 AND kind='credential' AND argument=?4)))",
+                params![a.provider,id,name,reference,a.owner,a.origin,a.operation],|r|r.get(0)).optional()
+    }
     pub(crate) fn finish(
         &mut self,
         a: &Admission<'_>,
         definition: &str,
-        rows: &[Row],
+        proof: &str,
     ) -> rusqlite::Result<()> {
         let tx = self.0.transaction()?;
-        if !Self::matches(&tx, a, "pending")? {
+        if !Self::matches(&tx, a, "pending")? || !tx.query_row(
+               "SELECT EXISTS(SELECT 1 FROM header_operations WHERE operation_id=?1 AND phase='verified' AND verified_definition=?2)",
+               params![a.operation,proof], |r|r.get::<_,bool>(0))? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let changed=tx.execute(
@@ -222,19 +327,12 @@ impl Ledger {
             "DELETE FROM header_rules WHERE app_id='codex' AND provider_id=?1",
             [a.provider],
         )?;
-        for row in rows {
-            tx.execute(
-                "INSERT INTO header_rules VALUES('codex',?1,?2,?3,?4,?5,?6)",
-                params![
-                    a.provider,
-                    row.id,
-                    row.name,
-                    row.source,
-                    row.argument,
-                    row.sensitive
-                ],
-            )?;
-        }
+        tx.execute("INSERT INTO header_rules SELECT 'codex',?1,row_id,name,kind,argument,sensitive FROM header_staged_rules WHERE operation_id=?2 ORDER BY rowid",
+           params![a.provider,a.operation])?;
+        tx.execute(
+            "DELETE FROM header_staged_rules WHERE operation_id=?1",
+            [a.operation],
+        )?;
         tx.execute("UPDATE header_credentials SET status='ready' WHERE operation_id=?1 AND status='pending'",[a.operation])?;
         tx.execute("UPDATE header_credentials SET status='retired' WHERE app_id='codex' AND provider_id=?1 AND status='ready'
             AND ref_id NOT IN (SELECT argument FROM header_rules WHERE app_id='codex' AND provider_id=?1 AND kind='credential')",[a.provider])?;
@@ -251,6 +349,10 @@ impl Ledger {
             params![state, operation],
         )?;
         if !unknown {
+            tx.execute(
+                "DELETE FROM header_staged_rules WHERE operation_id=?1",
+                [operation],
+            )?;
             tx.execute("UPDATE header_credentials SET status='orphan' WHERE operation_id=?1 AND status='pending'",[operation])?;
         }
         tx.commit()
@@ -306,10 +408,15 @@ mod tests {
             owner: "restored",
             ..a
         };
-        assert!(ledger.finish(&forged, "definition", &[]).is_err());
+        assert!(ledger.finish(&forged, "definition", "proof").is_err());
         assert!(ledger.get(a.provider).unwrap().is_none());
         assert!(!ledger.applied(&a).unwrap());
-        ledger.finish(&a, "definition", &[]).unwrap();
+        ledger.publishing(&a, &[]).unwrap();
+        assert!(ledger.finish(&a, "definition", "proof").is_err());
+        ledger.verified(&a, "proof").unwrap();
+        assert!(ledger.finish(&forged, "definition", "proof").is_err());
+        assert!(ledger.finish(&a, "definition", "wrong").is_err());
+        ledger.finish(&a, "definition", "proof").unwrap();
         assert!(ledger.applied(&a).unwrap());
         assert!(!ledger.applied(&forged).unwrap());
         assert!(!ledger

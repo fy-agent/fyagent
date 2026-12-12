@@ -95,37 +95,11 @@ impl Projection {
         Ok(codex::projected(current, patched, &self.old, &self.desired)?.0)
     }
     fn verify(&self, live: &str) -> Result<(), HeaderError> {
-        codex::verify(live, &self.desired)?;
-        let doc = codex::parse(live)?;
-        let (id, _) = codex::endpoint(live)?;
-        let table = doc
-            .get("model_providers")
-            .and_then(|m| m.get(&id))
-            .and_then(toml_edit::Item::as_table_like)
-            .ok_or(HeaderCode::Unknown)?;
-        for old in &self.old {
-            if self
-                .desired
-                .rows
-                .iter()
-                .any(|r| r.name.as_str().eq_ignore_ascii_case(&old.name))
-            {
-                continue;
-            }
-            for key in ["http_headers", "env_http_headers"] {
-                if table
-                    .get(key)
-                    .and_then(toml_edit::Item::as_table_like)
-                    .is_some_and(|m| {
-                        m.iter()
-                            .any(|(name, _)| name.eq_ignore_ascii_case(&old.name))
-                    })
-                {
-                    return Err(HeaderCode::Unknown.into());
-                }
-            }
-        }
-        Ok(())
+        codex::verify(
+            live,
+            &self.desired,
+            self.old.iter().map(|m| m.name.as_str()),
+        )
     }
 }
 
@@ -420,7 +394,7 @@ impl HeaderCommit {
             expected: self.preview.expected_version,
         };
         let credentials = self.context.credentials(&state.db);
-        let ledger = &self.store.ledger;
+        let ledger = &mut self.store.ledger;
         let _ = credentials.cleanup(ledger, &self.owner);
         ledger.admit(&a)?;
         let result = (|| {
@@ -453,6 +427,7 @@ impl HeaderCommit {
                     sensitive: row.sensitive,
                 });
             }
+            ledger.publishing(&a, &self.rows)?;
             Ok::<(), HeaderError>(())
         })();
         if let Err(error) = result {
@@ -483,9 +458,10 @@ impl HeaderCommit {
             origin: &self.preview.origin,
             expected: self.preview.expected_version,
         };
-        self.store
-            .ledger
-            .finish(&a, &store::definition(persisted)?, &self.rows)?;
+        let definition = store::definition(persisted)?;
+        let proof = recovery::proof(&definition, &self.rows)?;
+        self.store.ledger.verified(&a, &proof)?;
+        self.store.ledger.finish(&a, &definition, &proof)?;
         Ok(())
     }
     pub(crate) fn abort(&mut self, state: &AppState, uncertain: bool) -> Result<(), HeaderError> {
@@ -501,6 +477,9 @@ impl HeaderCommit {
 
 pub(crate) fn guard_direct(provider: &Provider) -> Result<(), HeaderError> {
     if let Some(store) = Store::open(false)? {
+        if store.ledger.unsettled(&provider.id)? {
+            return Err(HeaderCode::Unknown.into());
+        }
         if store
             .ledger
             .get(&provider.id)?

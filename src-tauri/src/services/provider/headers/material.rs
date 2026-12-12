@@ -2,8 +2,8 @@ use super::*;
 use crate::database::dao::provider_headers::{Admission, Ledger, Set};
 use crate::services::secret::{
     local_vault::{LocalEncryptedVaultBackend, VaultBinding, VaultError},
-    DecodeSecret, SecretBackend, SecretErrorCode, SecretHandle, SecretMaterial, SecretPurpose,
-    SecretService, SecretServiceError,
+    DecodeSecret, SecretAvailability, SecretBackend, SecretErrorCode, SecretHandle, SecretMaterial,
+    SecretPurpose, SecretService, SecretServiceError,
 };
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -101,6 +101,24 @@ impl Credentials<'_> {
             &tag(&set.owner, provider, id, name, &set.origin, reference),
         )
     }
+    pub(super) fn resolve_staged(
+        &self,
+        ledger: &Ledger,
+        a: &Admission<'_>,
+        id: &str,
+        name: &str,
+        reference: &str,
+    ) -> Result<Zeroizing<String>, HeaderError> {
+        let raw = ledger
+            .staged_binding(a, id, name, reference)?
+            .ok_or(HeaderCode::CredentialMissing)?;
+        let binding: Binding =
+            serde_json::from_str(&raw).map_err(|_| HeaderCode::CredentialMissing)?;
+        self.read(
+            &binding,
+            &tag(a.owner, a.provider, id, name, a.origin, reference),
+        )
+    }
     pub fn create(
         &self,
         ledger: &Ledger,
@@ -156,37 +174,70 @@ impl Credentials<'_> {
         }
         Ok(reference)
     }
-    pub fn cleanup(&self, ledger: &Ledger, owner: &str) -> Result<(), HeaderError> {
-        for orphan in ledger.orphans(owner)? {
-            let binding: Binding =
-                serde_json::from_str(&orphan.binding).map_err(|_| HeaderCode::Storage)?;
-            let tag = tag(
-                owner,
-                &orphan.provider,
-                &orphan.id,
-                &orphan.name,
-                &orphan.origin,
-                &orphan.reference,
-            );
-            // An uncertain or externally replaced item must not be deleted.
-            // Keep the durable orphan row so an explicit retry can settle it.
-            self.read(&binding, &tag)?;
-            match binding {
-                Binding::Native { handle } => {
-                    self.native.delete(&handle)?;
-                }
-                Binding::LocalVault { binding } => {
-                    let vault = self.vault()?;
-                    vault.remove(
-                        &uuid::Uuid::new_v4().to_string(),
-                        vault.status()?.revision,
-                        &binding,
-                    )?;
-                }
+    fn absent(&self, binding: &Binding) -> Result<bool, HeaderError> {
+        match binding {
+            Binding::Native { handle } => {
+                Ok(self.native.probe(handle, PURPOSE)?.availability()
+                    == SecretAvailability::Missing)
             }
-            ledger.cleared(&orphan.reference)?;
+            Binding::LocalVault { binding } => match self.vault()?.with_material(
+                binding,
+                PURPOSE,
+                DecodeSecret::new(|_: &[u8]| ()),
+            ) {
+                Err(VaultError::Missing | VaultError::Stale) => Ok(true),
+                Ok(()) => Ok(false),
+                Err(err) => Err(err.into()),
+            },
         }
-        Ok(())
+    }
+    pub fn cleanup(&self, ledger: &Ledger, owner: &str) -> Result<(), HeaderError> {
+        let mut result = Ok(());
+        for orphan in ledger.orphans(owner)? {
+            let cleanup = (|| {
+                let binding: Binding =
+                    serde_json::from_str(&orphan.binding).map_err(|_| HeaderCode::Storage)?;
+                let tag = tag(
+                    owner,
+                    &orphan.provider,
+                    &orphan.id,
+                    &orphan.name,
+                    &orphan.origin,
+                    &orphan.reference,
+                );
+                // An uncertain or externally replaced item must not be deleted.
+                // Keep the durable orphan row so an explicit retry can settle it.
+                if self.absent(&binding)? {
+                    // Interrupted between admission and creation, or between a
+                    // verified deletion and its SQLite acknowledgement.
+                    ledger.cleared(&orphan.reference)?;
+                    return Ok(());
+                }
+                self.read(&binding, &tag)?;
+                match &binding {
+                    Binding::Native { handle } => {
+                        self.native.delete(handle)?;
+                    }
+                    Binding::LocalVault { binding } => {
+                        let vault = self.vault()?;
+                        vault.remove(
+                            &uuid::Uuid::new_v4().to_string(),
+                            vault.status()?.revision,
+                            binding,
+                        )?;
+                    }
+                }
+                if !self.absent(&binding)? {
+                    return Err(HeaderCode::Unknown.into());
+                }
+                ledger.cleared(&orphan.reference)?;
+                Ok::<(), HeaderError>(())
+            })();
+            if cleanup.is_err() && result.is_ok() {
+                result = cleanup;
+            }
+        }
+        result
     }
 }
 
@@ -232,9 +283,8 @@ mod tests {
             .create(&ledger, &a, &row, HeaderStoreKind::Native)
             .unwrap();
         ledger
-            .finish(
+            .publishing(
                 &a,
-                "definition",
                 &[Row {
                     id: row.id.clone(),
                     name: row.original_name.clone(),
@@ -244,6 +294,8 @@ mod tests {
                 }],
             )
             .unwrap();
+        ledger.verified(&a, "proof").unwrap();
+        ledger.finish(&a, "definition", "proof").unwrap();
         let set = ledger.get(a.provider).unwrap().unwrap();
         let read = |provider: &str, id: &str, name: &str| {
             credentials.resolve(&ledger, provider, &set, id, name, &reference)
@@ -295,5 +347,53 @@ mod tests {
         assert!(!persisted
             .windows(row.value.len())
             .any(|w| w == row.value.as_bytes()));
+    }
+    #[test]
+    fn missing_reservation_does_not_block_the_next_owned_orphan() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("headers.sqlite3");
+        std::fs::File::create(&path).unwrap();
+        let mut ledger = Ledger::open(&path, true).unwrap();
+        let memory = MemorySecretBackend::new();
+        let native: Native = SecretService::new(Box::new(memory.clone()));
+        let credentials = Credentials {
+            native: &native,
+            vault: None,
+        };
+        let a = Admission {
+            operation: "op1",
+            preview: "preview1",
+            provider: "provider-a",
+            owner: "issuer",
+            origin: "https://gateway.invalid",
+            expected: 0,
+            stamp: "public",
+        };
+        ledger.admit(&a).unwrap();
+        let missing = Binding::Native {
+            handle: native.reserve(),
+        };
+        ledger
+            .reserve(
+                &a,
+                "interrupted",
+                "x-first",
+                "hc_missing",
+                &serde_json::to_string(&missing).unwrap(),
+            )
+            .unwrap();
+        let reference = credentials
+            .create(&ledger, &a, &sample(), HeaderStoreKind::Native)
+            .unwrap();
+        ledger.abort(a.operation, false).unwrap();
+        let orphans = ledger.orphans(a.owner).unwrap();
+        let orphan = orphans.iter().find(|o| o.reference == reference).unwrap();
+        let Binding::Native { handle } = serde_json::from_str(&orphan.binding).unwrap() else {
+            panic!("expected a native fixture");
+        };
+        assert!(memory.contains(handle.secret_ref()));
+        credentials.cleanup(&ledger, a.owner).unwrap();
+        assert!(ledger.orphans(a.owner).unwrap().is_empty());
+        assert!(!memory.contains(handle.secret_ref()));
     }
 }
