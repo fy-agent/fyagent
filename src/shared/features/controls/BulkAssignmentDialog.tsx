@@ -1,22 +1,280 @@
-import { useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { SKILL_TARGETS, type SkillTargetId } from "../directory";
-import type {
-  BulkAssignmentItem,
-  BulkAssignmentPlan,
-  BulkAssignmentResult,
+import {
+  analyzeBulkAssignmentPlan,
+  bulkAssignmentPendingLockKey,
+  bulkAssignmentResultKey,
+  createBulkAssignmentOperationId,
+  createBulkAssignmentPendingLock,
+  createBulkAssignmentResultTracker,
+  dedupeBulkAssignmentItems,
+  getBulkAssignmentPendingLocksSnapshot,
+  mergeVerificationResultsByKey,
+  partitionBulkAssignmentTargets,
+  reconstructBulkAssignmentVerificationPlans,
+  recordBulkAssignmentResult,
+  releaseBulkAssignmentPendingLocks,
+  resolveBulkAssignmentTargetInstallState,
+  selectRetryableBulkAssignmentIds,
+  subscribeBulkAssignmentPendingLocks,
+  summarizeBulkAssignmentExecution,
+  toAuthoritativeAssignmentStatus,
+  upsertBulkAssignmentPendingLocks,
+  type BulkAssignmentItem,
+  type BulkAssignmentKind,
+  type BulkAssignmentPendingLock,
+  type BulkAssignmentPlan,
+  type BulkAssignmentResult,
+  type BulkAssignmentResultTracker,
+  type BulkAssignmentTargetInstallState,
+  type PendingVerificationReason,
 } from "../bulk-assignment";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import type { DialogOriginRef } from "../../ui/dialogOrigin";
-import { Checkbox, InlineNotice } from "../../ui/primitives";
+import { Badge, Checkbox, InlineNotice } from "../../ui/primitives";
 import { FeatureSearch } from "../../ui/FeatureSearch";
 
-const resultLabels = {
-  confirmed: "完成：分配状态已读回",
-  failed: "失败：可能存在部分写入，请刷新后重新预览",
-  drift: "未执行：来源或分配状态已变化，请重新预览",
-  read_only: "未执行：链接资源或目标只读",
-};
+export interface BulkAssignmentDialogProps {
+  items: BulkAssignmentItem[];
+  kind: BulkAssignmentKind;
+  originRef: DialogOriginRef;
+  busy: boolean;
+  onClose(): void;
+  onExecute(
+    plan: BulkAssignmentPlan,
+    onResult: (result: BulkAssignmentResult) => void,
+  ): Promise<void>;
+  /** Optional install-state map; installed targets sort first and uninstalled targets collapse by default. */
+  targetInstallStates?: Readonly<Partial<Record<SkillTargetId, boolean>>>;
+  /** Optional read-only verification handler for `pending_verification` items (must never write). */
+  onVerifyPending?: (
+    plan: BulkAssignmentPlan,
+    pendingIds: readonly string[],
+  ) => Promise<readonly BulkAssignmentResult[] | void>;
+  /** Optional read-only refresh callback (must never trigger writes). */
+  onRefresh?: () => Promise<void> | void;
+}
+
+interface PlanInstallSnapshot {
+  readonly target: SkillTargetId;
+  readonly state: BulkAssignmentTargetInstallState;
+  readonly generation: number;
+}
+
+function itemDisplayName(item: BulkAssignmentItem): string {
+  const trimmed = item.name.trim();
+  return trimmed.length > 0 ? trimmed : item.id;
+}
+
+function formatResultStatusLabel(
+  result: BulkAssignmentResult,
+  preconfigureOnly?: boolean,
+): string {
+  switch (result.status) {
+    case "confirmed":
+      return result.preconfiguredOnly || preconfigureOnly
+        ? "已保存预配置（未安装）：仅写入管理库，待软件安装后生效"
+        : "完成：分配状态已读回";
+    case "unchanged":
+      return preconfigureOnly
+        ? "无需更改：管理库预配置已是目标状态（未安装，待安装后生效）"
+        : "无需更改：已是目标状态";
+    case "pending_verification":
+      return result.verificationReason === "submitted_readback_failed"
+        ? "已提交，待核对：已收到提交记录但读回状态失败，请先刷新核对，勿盲目重试"
+        : "结果待核对：未收到最终状态返回，请先刷新核对，严禁自动重试";
+    case "conflict":
+      return "冲突：配置已漂移或目标受限，未覆盖写入，请刷新后重新预览";
+    case "drift":
+      return "未执行：来源或分配状态已变化，请重新预览";
+    case "read_only":
+      return "未执行：链接资源或目标只读";
+    case "failed":
+      return "失败：可能存在部分写入，请刷新后重新预览";
+  }
+}
+
+function formatPreviewStatusLabel(
+  item: BulkAssignmentItem,
+  plan: BulkAssignmentPlan,
+  installState: BulkAssignmentTargetInstallState,
+): string {
+  if (item.readOnlyTargets?.includes(plan.target)) {
+    return "只读：执行时将拒绝";
+  }
+  if (item.apps[plan.target] === plan.enabled) {
+    if (plan.preconfigureOnly) {
+      return "无需更改：管理库预配置已是目标状态（未安装，待安装后生效）";
+    }
+    if (installState === "unknown") {
+      return "无需更改：管理库已记录为目标状态（安装状态未知）";
+    }
+    if (installState === "installed") {
+      return "无需更改：管理库已记录为目标状态（目标已安装）";
+    }
+    return "无需更改：已是目标状态";
+  }
+  if (installState === "unknown") {
+    return "仅预览：目标安装状态未知，暂不可确认执行";
+  }
+  if (plan.preconfigureOnly) {
+    return "待保存预配置（未安装）：仅写入管理库";
+  }
+  return "等待确认";
+}
+
+function describeSelectionRowState(
+  item: BulkAssignmentItem,
+  target: SkillTargetId,
+  enabled: boolean,
+  installState: BulkAssignmentTargetInstallState,
+  isLockedPending: boolean,
+): { label: string; tone: "neutral" | "accent" | "warning" } {
+  if (isLockedPending) {
+    return { label: "当前：待核对（已锁定）", tone: "warning" };
+  }
+  if (item.readOnlyTargets?.includes(target)) {
+    return { label: "当前：只读（不可写）", tone: "warning" };
+  }
+  const current = item.apps[target];
+  if (installState === "uninstalled") {
+    if (current === true) {
+      return {
+        label: enabled
+          ? "当前：已保存预配置（未生效 · 无需更改）"
+          : "当前：已保存预配置（未生效）",
+        tone: "neutral",
+      };
+    }
+    if (current === false) {
+      return {
+        label: enabled ? "当前：未预配置（待保存）" : "当前：未预配置（无需更改）",
+        tone: "neutral",
+      };
+    }
+    return { label: "当前：未配置（待保存）", tone: "neutral" };
+  }
+  if (installState === "unknown") {
+    if (current === true) {
+      return {
+        label: enabled
+          ? "当前：管理库已记录启用（安装状态未知 · 无需更改）"
+          : "当前：管理库已记录启用（安装状态未知）",
+        tone: "neutral",
+      };
+    }
+    if (current === false) {
+      return {
+        label: enabled ? "当前：未启用" : "当前：未启用（无需更改）",
+        tone: "neutral",
+      };
+    }
+    return { label: "当前：未配置", tone: "neutral" };
+  }
+  if (installState === "installed") {
+    if (current === enabled) {
+      return {
+        label: enabled
+          ? "当前：管理库已记录启用（目标已安装 · 无需更改）"
+          : "当前：未启用（无需更改）",
+        tone: "neutral",
+      };
+    }
+    if (current === undefined) {
+      return { label: "当前：未配置", tone: "neutral" };
+    }
+    return {
+      label: current ? "当前：管理库已记录启用（目标已安装）" : "当前：未启用",
+      tone: "accent",
+    };
+  }
+  if (current === enabled) {
+    return {
+      label: enabled
+        ? "当前：管理库已记录启用（无需更改）"
+        : "当前：未启用（无需更改）",
+      tone: "neutral",
+    };
+  }
+  if (current === undefined) {
+    return { label: "当前：未配置", tone: "neutral" };
+  }
+  return {
+    label: current ? "当前：管理库已记录启用" : "当前：未启用",
+    tone: "accent",
+  };
+}
+
+function describeSelectionRowMeta(
+  item: BulkAssignmentItem,
+  kind: BulkAssignmentKind,
+  target: SkillTargetId,
+): string {
+  const parts: string[] = [item.resourceTypeLabel ?? kind];
+  if (item.sourceLabel) {
+    parts.push(item.sourceLabel);
+  }
+  if (item.readOnlyTargets?.includes(target)) {
+    parts.push("只读");
+  } else if (item.readOnly) {
+    parts.push("链接来源");
+  }
+  return parts.join(" · ");
+}
+
+function collectPendingLocksForExecution(
+  kind: BulkAssignmentKind,
+  executedPlan: BulkAssignmentPlan,
+  tracker: BulkAssignmentResultTracker,
+): BulkAssignmentPendingLock[] {
+  const locks: BulkAssignmentPendingLock[] = [];
+  for (const item of dedupeBulkAssignmentItems(executedPlan.items)) {
+    const resultKey = bulkAssignmentResultKey(item.id, executedPlan.target);
+    const entry = tracker.byKey[resultKey];
+    if (
+      !entry ||
+      toAuthoritativeAssignmentStatus(entry.status) === "pending_verification"
+    ) {
+      const reason: PendingVerificationReason =
+        entry?.status === "pending_verification" &&
+        entry.verificationReason === "submitted_readback_failed"
+          ? "submitted_readback_failed"
+          : "response_lost";
+      locks.push(
+        createBulkAssignmentPendingLock(kind, executedPlan, item, reason),
+      );
+    }
+  }
+  return locks;
+}
+
+function collectSettledNonPendingLockKeys(
+  kind: BulkAssignmentKind,
+  executedPlan: BulkAssignmentPlan,
+  tracker: BulkAssignmentResultTracker,
+): string[] {
+  const keys: string[] = [];
+  for (const item of dedupeBulkAssignmentItems(executedPlan.items)) {
+    const resultKey = bulkAssignmentResultKey(item.id, executedPlan.target);
+    const entry = tracker.byKey[resultKey];
+    if (
+      entry &&
+      toAuthoritativeAssignmentStatus(entry.status) !== "pending_verification"
+    ) {
+      keys.push(
+        bulkAssignmentPendingLockKey(kind, executedPlan.target, item.id),
+      );
+    }
+  }
+  return keys;
+}
 
 export function BulkAssignmentDialog({
   items,
@@ -25,52 +283,645 @@ export function BulkAssignmentDialog({
   busy,
   onClose,
   onExecute,
-}: {
-  items: BulkAssignmentItem[];
-  kind: "Skills" | "MCP";
-  originRef: DialogOriginRef;
-  busy: boolean;
-  onClose(): void;
-  onExecute(
-    plan: BulkAssignmentPlan,
-    onResult: (result: BulkAssignmentResult) => void,
-  ): Promise<void>;
-}) {
+  targetInstallStates,
+  onVerifyPending,
+  onRefresh,
+}: BulkAssignmentDialogProps) {
+  const dedupedItems = useMemo(() => dedupeBulkAssignmentItems(items), [items]);
+  const targetPartition = useMemo(
+    () => partitionBulkAssignmentTargets(SKILL_TARGETS, targetInstallStates),
+    [targetInstallStates],
+  );
+  const initialTarget =
+    targetPartition.installed[0]?.id ??
+    targetPartition.primary[0]?.id ??
+    SKILL_TARGETS[0].id;
+
+  const allPendingLocks = useSyncExternalStore(
+    subscribeBulkAssignmentPendingLocks,
+    getBulkAssignmentPendingLocksSnapshot,
+    getBulkAssignmentPendingLocksSnapshot,
+  );
+
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
-  const [target, setTarget] = useState<SkillTargetId>(SKILL_TARGETS[0].id);
+  const [target, setTarget] = useState<SkillTargetId>(initialTarget);
   const [enabled, setEnabled] = useState(true);
+  const [showUninstalledTargets, setShowUninstalledTargets] = useState(false);
+  const [preconfigureConsentGen, setPreconfigureConsentGen] = useState<
+    number | null
+  >(null);
   const [plan, setPlan] = useState<BulkAssignmentPlan | null>(null);
-  const [results, setResults] = useState<BulkAssignmentResult[]>([]);
+  const [planInstallSnapshot, setPlanInstallSnapshot] =
+    useState<PlanInstallSnapshot | null>(null);
+  const [resultTracker, setResultTracker] =
+    useState<BulkAssignmentResultTracker | null>(null);
+  const [hasExecuted, setHasExecuted] = useState(false);
   const [running, setRunning] = useState(false);
-  const [error, setError] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [executionError, setExecutionError] = useState(false);
+  const [verifyFeedback, setVerifyFeedback] = useState<string | null>(null);
   const pending = useRef(false);
-  const locked = busy || running;
-  const visible = items.filter((item) =>
-    `${item.name} ${item.id}`
-      .toLocaleLowerCase()
-      .includes(search.trim().toLocaleLowerCase()),
+  const executionEpochRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      executionEpochRef.current += 1;
+    };
+  }, []);
+
+  const locked = busy || running || verifying;
+  const hasUninstalledTargets = targetPartition.uninstalled.length > 0;
+  const hasPrimaryTargets = targetPartition.primary.length > 0;
+  const activeTarget: SkillTargetId =
+    !hasPrimaryTargets ||
+    showUninstalledTargets ||
+    targetInstallStates?.[target] !== false
+      ? target
+      : (targetPartition.primary[0]?.id ?? target);
+  const activeTargetInstallState = resolveBulkAssignmentTargetInstallState(
+    targetInstallStates,
+    activeTarget,
   );
-  const chosen = items.filter((item) => selected.has(item.id));
-  const retry = () => {
-    if (pending.current) return;
-    setSelected(
-      new Set(
-        (plan?.items ?? [])
-          .filter(
-            (item) =>
-              !results.some(
-                (result) =>
-                  result.id === item.id && result.status === "confirmed",
-              ),
-          )
-          .map((item) => item.id),
+  const isTargetUninstalled = activeTargetInstallState === "uninstalled";
+  const isTargetUnknown = activeTargetInstallState === "unknown";
+
+  const trackedTarget: SkillTargetId = plan ? plan.target : activeTarget;
+  const trackedInstallState = resolveBulkAssignmentTargetInstallState(
+    targetInstallStates,
+    trackedTarget,
+  );
+  const [observedInstallBoundary, setObservedInstallBoundary] = useState<{
+    readonly target: SkillTargetId;
+    readonly state: BulkAssignmentTargetInstallState;
+    readonly generation: number;
+  }>(() => ({
+    target: initialTarget,
+    state: resolveBulkAssignmentTargetInstallState(
+      targetInstallStates,
+      initialTarget,
+    ),
+    generation: 0,
+  }));
+
+  const installGeneration =
+    observedInstallBoundary.target === trackedTarget &&
+    observedInstallBoundary.state === trackedInstallState
+      ? observedInstallBoundary.generation
+      : observedInstallBoundary.generation + 1;
+
+  if (
+    observedInstallBoundary.target !== trackedTarget ||
+    observedInstallBoundary.state !== trackedInstallState
+  ) {
+    setObservedInstallBoundary({
+      target: trackedTarget,
+      state: trackedInstallState,
+      generation: installGeneration,
+    });
+  }
+
+  const allowPreconfigure =
+    trackedInstallState === "uninstalled" &&
+    preconfigureConsentGen === installGeneration;
+
+  const currentPlanTargetInstallState = plan
+    ? resolveBulkAssignmentTargetInstallState(targetInstallStates, plan.target)
+    : null;
+  const isPlanInstallStateStale =
+    plan !== null &&
+    !hasExecuted &&
+    !running &&
+    planInstallSnapshot !== null &&
+    (currentPlanTargetInstallState !== planInstallSnapshot.state ||
+      installGeneration !== planInstallSnapshot.generation);
+  const isPlanTargetUnknown =
+    plan !== null &&
+    !hasExecuted &&
+    (planInstallSnapshot?.state === "unknown" ||
+      currentPlanTargetInstallState === "unknown");
+
+  const activeTargetPendingLocks = useMemo(
+    () =>
+      Object.values(allPendingLocks).filter(
+        (lock) => lock.kind === kind && lock.target === activeTarget,
+      ),
+    [allPendingLocks, kind, activeTarget],
+  );
+  const activeTargetLockedIds = useMemo(
+    () => new Set(activeTargetPendingLocks.map((lock) => lock.itemId)),
+    [activeTargetPendingLocks],
+  );
+
+  const nameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of dedupedItems) {
+      const displayName = itemDisplayName(item);
+      counts.set(displayName, (counts.get(displayName) ?? 0) + 1);
+    }
+    return counts;
+  }, [dedupedItems]);
+
+  const visible = useMemo(() => {
+    const query = search.trim().toLocaleLowerCase();
+    if (!query) return dedupedItems;
+    return dedupedItems.filter((item) =>
+      `${item.name} ${item.id} ${item.sourceLabel ?? ""}`
+        .toLocaleLowerCase()
+        .includes(query),
+    );
+  }, [dedupedItems, search]);
+
+  const selectableVisible = useMemo(
+    () => visible.filter((item) => !activeTargetLockedIds.has(item.id)),
+    [visible, activeTargetLockedIds],
+  );
+
+  const chosen = useMemo(
+    () =>
+      dedupedItems.filter(
+        (item) => selected.has(item.id) && !activeTargetLockedIds.has(item.id),
+      ),
+    [dedupedItems, selected, activeTargetLockedIds],
+  );
+
+  const selectionPreview = useMemo(
+    () => analyzeBulkAssignmentPlan(chosen, activeTarget, enabled),
+    [chosen, activeTarget, enabled],
+  );
+
+  const planPreview = useMemo(
+    () =>
+      plan
+        ? analyzeBulkAssignmentPlan(plan.items, plan.target, plan.enabled)
+        : null,
+    [plan],
+  );
+
+  const executionSummary = useMemo(
+    () =>
+      plan && resultTracker && hasExecuted
+        ? summarizeBulkAssignmentExecution(plan, resultTracker, executionError)
+        : null,
+    [plan, resultTracker, hasExecuted, executionError],
+  );
+
+  const planHasLockedPendingItem = useMemo(() => {
+    if (!plan) return false;
+    return dedupeBulkAssignmentItems(plan.items).some((item) =>
+      Object.prototype.hasOwnProperty.call(
+        allPendingLocks,
+        bulkAssignmentPendingLockKey(kind, plan.target, item.id),
       ),
     );
+  }, [plan, allPendingLocks, kind]);
+
+  const resetPreviewState = (options?: {
+    readonly preserveTarget?: SkillTargetId;
+    readonly stripLockedFromSelection?: boolean;
+  }) => {
+    executionEpochRef.current += 1;
+    const targetToKeep = options?.preserveTarget;
+    if (targetToKeep) {
+      setTarget(targetToKeep);
+      if (
+        resolveBulkAssignmentTargetInstallState(
+          targetInstallStates,
+          targetToKeep,
+        ) === "uninstalled"
+      ) {
+        setShowUninstalledTargets(true);
+      }
+      if (options?.stripLockedFromSelection) {
+        setSelected((current) => {
+          const next = new Set(current);
+          for (const lock of Object.values(allPendingLocks)) {
+            if (lock.kind === kind && lock.target === targetToKeep) {
+              next.delete(lock.itemId);
+            }
+          }
+          if (plan && resultTracker && hasExecuted) {
+            for (const item of dedupeBulkAssignmentItems(plan.items)) {
+              const entry =
+                resultTracker.byKey[
+                  bulkAssignmentResultKey(item.id, plan.target)
+                ];
+              if (
+                !entry ||
+                toAuthoritativeAssignmentStatus(entry.status) ===
+                  "pending_verification"
+              ) {
+                next.delete(item.id);
+              }
+            }
+          }
+          return next;
+        });
+      }
+    }
     setPlan(null);
-    setResults([]);
-    setError(false);
+    setPlanInstallSnapshot(null);
+    setPreconfigureConsentGen(null);
+    setResultTracker(null);
+    setHasExecuted(false);
+    setExecutionError(false);
+    setVerifyFeedback(null);
   };
+
+  const retry = (mode: "unfinished" | "failed_only" = "unfinished") => {
+    if (pending.current || !plan) return;
+    const retryIds = selectRetryableBulkAssignmentIds(
+      plan,
+      resultTracker,
+      mode,
+    ).filter(
+      (id) =>
+        !Object.prototype.hasOwnProperty.call(
+          allPendingLocks,
+          bulkAssignmentPendingLockKey(kind, plan.target, id),
+        ),
+    );
+    setSelected(new Set(retryIds));
+    resetPreviewState({ preserveTarget: plan.target });
+  };
+
+  const handleConfirmExecute = async () => {
+    if (
+      !plan ||
+      !planPreview ||
+      pending.current ||
+      locked ||
+      !plan.items.length ||
+      !planPreview.hasExecutableChanges ||
+      isPlanInstallStateStale ||
+      isPlanTargetUnknown ||
+      planHasLockedPendingItem ||
+      (plan.preconfigureOnly && !allowPreconfigure)
+    ) {
+      return;
+    }
+    const planToExecute: BulkAssignmentPlan =
+      plan.operationId && plan.operationId.length > 0
+        ? plan
+        : { ...plan, operationId: createBulkAssignmentOperationId() };
+    const executionEpoch = executionEpochRef.current + 1;
+    executionEpochRef.current = executionEpoch;
+    let acceptingResults = true;
+    pending.current = true;
+    setRunning(true);
+    setVerifyFeedback(null);
+    setExecutionError(false);
+    let currentTracker = createBulkAssignmentResultTracker(planToExecute);
+    setResultTracker(currentTracker);
+    // Record sanitized in-flight locks outside the dialog immediately so an abrupt
+    // close/unmount mid-execution still forces read-only verification on reopen.
+    upsertBulkAssignmentPendingLocks(
+      dedupeBulkAssignmentItems(planToExecute.items).map((item) =>
+        createBulkAssignmentPendingLock(
+          kind,
+          planToExecute,
+          item,
+          "response_lost",
+        ),
+      ),
+    );
+    try {
+      await onExecute(planToExecute, (result) => {
+        if (
+          !acceptingResults ||
+          executionEpochRef.current !== executionEpoch
+        ) {
+          return;
+        }
+        currentTracker = recordBulkAssignmentResult(currentTracker, result);
+        setResultTracker(currentTracker);
+      });
+      acceptingResults = false;
+      if (executionEpochRef.current !== executionEpoch) {
+        return;
+      }
+      const summary = summarizeBulkAssignmentExecution(
+        planToExecute,
+        currentTracker,
+        false,
+      );
+      releaseBulkAssignmentPendingLocks(
+        collectSettledNonPendingLockKeys(kind, planToExecute, currentTracker),
+        planToExecute.operationId,
+      );
+      upsertBulkAssignmentPendingLocks(
+        collectPendingLocksForExecution(kind, planToExecute, currentTracker),
+      );
+      setHasExecuted(true);
+      if (summary.hasError) {
+        setExecutionError(true);
+      }
+    } catch {
+      acceptingResults = false;
+      if (executionEpochRef.current !== executionEpoch) {
+        return;
+      }
+      releaseBulkAssignmentPendingLocks(
+        collectSettledNonPendingLockKeys(kind, planToExecute, currentTracker),
+        planToExecute.operationId,
+      );
+      upsertBulkAssignmentPendingLocks(
+        collectPendingLocksForExecution(kind, planToExecute, currentTracker),
+      );
+      setHasExecuted(true);
+      setExecutionError(true);
+    } finally {
+      acceptingResults = false;
+      pending.current = false;
+      setRunning(false);
+    }
+  };
+
+  const handleVerifyPending = async () => {
+    if (!plan || !resultTracker || pending.current || locked) return;
+    const pendingItems = dedupeBulkAssignmentItems(plan.items).filter(
+      (item) => {
+        const entry =
+          resultTracker.byKey[bulkAssignmentResultKey(item.id, plan.target)];
+        return (
+          !entry ||
+          toAuthoritativeAssignmentStatus(entry.status) ===
+            "pending_verification"
+        );
+      },
+    );
+    const pendingIds = pendingItems.map((item) => item.id);
+    if (pendingIds.length === 0) return;
+
+    if (!onVerifyPending && !onRefresh) {
+      setVerifyFeedback(
+        "当前视图暂未接入只读对账接口，请关闭后刷新列表核对最新状态，严禁自动重试写入。",
+      );
+      return;
+    }
+
+    const verifyEpoch = executionEpochRef.current;
+    pending.current = true;
+    setVerifying(true);
+    setVerifyFeedback(null);
+    try {
+      if (onVerifyPending) {
+        const verified = await onVerifyPending(plan, pendingIds);
+        if (executionEpochRef.current !== verifyEpoch) {
+          return;
+        }
+        const pendingIdSet = new Set(pendingIds);
+        const pendingItemById = new Map(
+          pendingItems.map((item) => [item.id, item]),
+        );
+        const merged = mergeVerificationResultsByKey(
+          verified ?? [],
+          plan.target,
+          pendingIdSet,
+        );
+        if (merged.ordered.length > 0) {
+          let nextTracker = resultTracker;
+          const keysToRelease: string[] = [];
+          const locksToRetain: BulkAssignmentPendingLock[] = [];
+
+          for (const entry of merged.ordered) {
+            nextTracker = recordBulkAssignmentResult(nextTracker, entry);
+            const lockKey = bulkAssignmentPendingLockKey(
+              kind,
+              plan.target,
+              entry.id,
+            );
+            if (
+              toAuthoritativeAssignmentStatus(entry.status) !==
+              "pending_verification"
+            ) {
+              keysToRelease.push(lockKey);
+            } else {
+              const item = pendingItemById.get(entry.id);
+              if (item) {
+                const resultKey = bulkAssignmentResultKey(
+                  entry.id,
+                  plan.target,
+                );
+                const reason: PendingVerificationReason =
+                  merged.contradictedKeys.has(resultKey)
+                    ? "response_lost"
+                    : (entry.verificationReason ??
+                      allPendingLocks[lockKey]?.reason ??
+                      "response_lost");
+                locksToRetain.push(
+                  createBulkAssignmentPendingLock(kind, plan, item, reason),
+                );
+              }
+            }
+          }
+
+          setResultTracker(nextTracker);
+          releaseBulkAssignmentPendingLocks(keysToRelease, plan.operationId);
+          upsertBulkAssignmentPendingLocks(locksToRetain);
+
+          const nextSummary = summarizeBulkAssignmentExecution(
+            plan,
+            nextTracker,
+            false,
+          );
+          setExecutionError(nextSummary.hasError);
+          if (merged.contradictedKeys.size > 0) {
+            setVerifyFeedback(
+              "只读核对返回了互相矛盾的状态，相关条目仍保持待核对并锁定，请稍后再次刷新核对，严禁自动重试写入。",
+            );
+          }
+        } else {
+          setVerifyFeedback(
+            "只读核对已完成，但暂未返回待核对项的最终状态，请稍后再次刷新核对，勿重复提交。",
+          );
+        }
+      } else if (onRefresh) {
+        await onRefresh();
+        if (executionEpochRef.current !== verifyEpoch) {
+          return;
+        }
+        setVerifyFeedback(
+          "已执行只读刷新，请核对最新列表状态后再决定是否重新预览，严禁盲目重试。",
+        );
+      }
+    } catch {
+      if (executionEpochRef.current === verifyEpoch) {
+        setVerifyFeedback(
+          "只读核对失败，暂未确认提交状态；请稍后再次刷新核对，严禁自动重试写入。",
+        );
+      }
+    } finally {
+      pending.current = false;
+      setVerifying(false);
+    }
+  };
+
+  const handleVerifySelectionLocks = async () => {
+    if (activeTargetPendingLocks.length === 0 || pending.current || locked) {
+      return;
+    }
+    if (!onVerifyPending && !onRefresh) {
+      setVerifyFeedback(
+        "当前视图暂未接入只读对账接口，请关闭后刷新列表核对最新状态，严禁自动重试写入。",
+      );
+      return;
+    }
+
+    const verifyEpoch = executionEpochRef.current;
+    pending.current = true;
+    setVerifying(true);
+    setVerifyFeedback(null);
+    try {
+      if (onVerifyPending) {
+        const batches = reconstructBulkAssignmentVerificationPlans(
+          activeTargetPendingLocks,
+          dedupedItems,
+        );
+        const locksByOperationAndItem = new Map<
+          string,
+          BulkAssignmentPendingLock
+        >();
+        for (const lock of activeTargetPendingLocks) {
+          locksByOperationAndItem.set(
+            `${lock.operationId}\u0000${lock.itemId}`,
+            lock,
+          );
+        }
+
+        let unlockedCount = 0;
+        let contradictedCount = 0;
+
+        for (const { plan: lockPlan, pendingIds: lockIds } of batches) {
+          const verified = await onVerifyPending(lockPlan, lockIds);
+          if (executionEpochRef.current !== verifyEpoch) {
+            return;
+          }
+          const lockIdSet = new Set(lockIds);
+          const merged = mergeVerificationResultsByKey(
+            verified ?? [],
+            lockPlan.target,
+            lockIdSet,
+          );
+          const keysToRelease: string[] = [];
+          const locksToRetain: BulkAssignmentPendingLock[] = [];
+
+          for (const entry of merged.ordered) {
+            const lock = locksByOperationAndItem.get(
+              `${lockPlan.operationId ?? ""}\u0000${entry.id}`,
+            );
+            if (!lock) continue;
+            if (
+              toAuthoritativeAssignmentStatus(entry.status) !==
+              "pending_verification"
+            ) {
+              keysToRelease.push(lock.key);
+              unlockedCount += 1;
+            } else {
+              const resultKey = bulkAssignmentResultKey(
+                entry.id,
+                lockPlan.target,
+              );
+              const nextReason: PendingVerificationReason =
+                merged.contradictedKeys.has(resultKey)
+                  ? "response_lost"
+                  : (entry.verificationReason ?? lock.reason);
+              locksToRetain.push({
+                ...lock,
+                reason: nextReason,
+              });
+            }
+          }
+
+          contradictedCount += merged.contradictedKeys.size;
+          releaseBulkAssignmentPendingLocks(
+            keysToRelease,
+            lockPlan.operationId,
+          );
+          upsertBulkAssignmentPendingLocks(locksToRetain);
+        }
+
+        if (unlockedCount > 0 && contradictedCount === 0) {
+          setVerifyFeedback(
+            unlockedCount === activeTargetPendingLocks.length
+              ? "待核对项已完成只读核对并解除锁定。"
+              : `已完成 ${unlockedCount} 项只读核对并解除锁定，其余待核对项仍保持锁定。`,
+          );
+        } else if (unlockedCount > 0 && contradictedCount > 0) {
+          setVerifyFeedback(
+            `已完成 ${unlockedCount} 项只读核对并解除锁定，另有 ${contradictedCount} 项返回状态矛盾仍保持锁定。`,
+          );
+        } else if (contradictedCount > 0) {
+          setVerifyFeedback(
+            "只读核对返回了互相矛盾的状态，相关条目仍保持锁定，请稍后再次刷新核对，严禁自动重试写入。",
+          );
+        } else {
+          setVerifyFeedback(
+            "只读核对已完成，但暂未返回待核对项的最终状态，相关条目仍保持锁定。",
+          );
+        }
+      } else if (onRefresh) {
+        await onRefresh();
+        if (executionEpochRef.current !== verifyEpoch) {
+          return;
+        }
+        setVerifyFeedback(
+          "已执行只读刷新，请关闭后核对最新列表状态，严禁盲目重试。",
+        );
+      }
+    } catch {
+      if (executionEpochRef.current === verifyEpoch) {
+        setVerifyFeedback(
+          "只读核对失败，暂未确认提交状态；相关条目仍保持锁定，请稍后再试。",
+        );
+      }
+    } finally {
+      pending.current = false;
+      setVerifying(false);
+    }
+  };
+
+  const handleReadOnlyRefresh = async () => {
+    if (!onRefresh || pending.current || locked) return;
+    const refreshEpoch = executionEpochRef.current;
+    pending.current = true;
+    setVerifying(true);
+    setVerifyFeedback(null);
+    try {
+      await onRefresh();
+      if (executionEpochRef.current === refreshEpoch) {
+        setVerifyFeedback("已执行只读刷新，请返回重新选择并生成新预览。");
+      }
+    } catch {
+      if (executionEpochRef.current === refreshEpoch) {
+        setVerifyFeedback("只读刷新失败，请稍后重试。");
+      }
+    } finally {
+      pending.current = false;
+      setVerifying(false);
+    }
+  };
+
+  const planTargetLabel = plan
+    ? (SKILL_TARGETS.find((entry) => entry.id === plan.target)?.label ??
+      plan.target)
+    : null;
+
+  const confirmDisabled =
+    locked ||
+    !plan ||
+    !plan.items.length ||
+    !planPreview?.hasExecutableChanges ||
+    isPlanInstallStateStale ||
+    isPlanTargetUnknown ||
+    planHasLockedPendingItem ||
+    (Boolean(plan.preconfigureOnly) && !allowPreconfigure);
+
+  const hasPendingVerification =
+    (executionSummary?.pendingVerificationCount ?? 0) > 0;
+  const hasFailedItems = (executionSummary?.failedCount ?? 0) > 0;
+  const hasConflictItems = (executionSummary?.conflictCount ?? 0) > 0;
+
   return (
     <Dialog
       open
@@ -97,175 +948,669 @@ export function BulkAssignmentDialog({
                 disabled={locked}
                 onClick={() => {
                   if (pending.current) return;
-                  setPlan(null);
-                  setResults([]);
-                  setError(false);
+                  resetPreviewState({
+                    preserveTarget: plan.target,
+                    stripLockedFromSelection: true,
+                  });
                 }}
               >
                 重新选择
               </Button>
-              {results.length > 0 || error ? (
-                <Button disabled={locked} onClick={retry}>
-                  选择未完成项重新预览
+              {hasExecuted ? (
+                executionSummary?.allSettledComplete ? (
+                  <Button
+                    className="fy-control-button-primary"
+                    disabled={locked}
+                    onClick={() => {
+                      if (!pending.current) onClose();
+                    }}
+                  >
+                    完成
+                  </Button>
+                ) : hasPendingVerification ? (
+                  <>
+                    {hasFailedItems ? (
+                      <Button
+                        disabled={locked}
+                        onClick={() => retry("failed_only")}
+                      >
+                        仅重试失败项
+                      </Button>
+                    ) : null}
+                    <Button
+                      className="fy-control-button-primary"
+                      disabled={locked}
+                      onClick={() => void handleVerifyPending()}
+                    >
+                      {verifying ? "核对中…" : "刷新核对"}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    {onRefresh && hasConflictItems ? (
+                      <Button
+                        disabled={locked}
+                        onClick={() => void handleReadOnlyRefresh()}
+                      >
+                        {verifying ? "核对中…" : "刷新核对"}
+                      </Button>
+                    ) : null}
+                    <Button
+                      disabled={locked}
+                      onClick={() => retry("unfinished")}
+                    >
+                      选择未完成项重新预览
+                    </Button>
+                  </>
+                )
+              ) : running ? (
+                <Button className="fy-control-button-primary" disabled>
+                  执行中…
                 </Button>
               ) : (
                 <Button
                   className="fy-control-button-primary"
-                  disabled={locked || !plan.items.length}
-                  onClick={async () => {
-                    if (pending.current || locked) return;
-                    pending.current = true;
-                    setRunning(true);
-                    try {
-                      const observed: BulkAssignmentResult[] = [];
-                      await onExecute(plan, (result) => {
-                        observed.push(result);
-                        setResults((current) => [...current, result]);
-                      });
-                      if (observed.length !== plan.items.length) setError(true);
-                    } catch {
-                      setError(true);
-                    } finally {
-                      pending.current = false;
-                      setRunning(false);
-                    }
-                  }}
+                  disabled={confirmDisabled}
+                  onClick={() => void handleConfirmExecute()}
                 >
-                  确认执行 · {plan.items.length}
+                  确认执行 · {planPreview?.netChangeCount ?? 0}
                 </Button>
               )}
             </>
           ) : (
-            <Button
-              disabled={locked || !chosen.length}
-              onClick={() => {
-                setPlan({
-                  target,
-                  enabled,
-                  items: chosen.map((item) => ({
-                    ...item,
-                    apps: { ...item.apps },
-                  })),
-                });
-              }}
-            >
-              预览所选 · {chosen.length}
-            </Button>
+            <>
+              {activeTargetPendingLocks.length > 0 ? (
+                <Button
+                  disabled={locked}
+                  onClick={() => void handleVerifySelectionLocks()}
+                >
+                  {verifying ? "核对中…" : "刷新核对"}
+                </Button>
+              ) : null}
+              <Button
+                className="fy-control-button-primary"
+                disabled={locked || !chosen.length}
+                onClick={() => {
+                  const eligibleChosen = chosen.filter(
+                    (item) => !activeTargetLockedIds.has(item.id),
+                  );
+                  if (eligibleChosen.length === 0) return;
+                  executionEpochRef.current += 1;
+                  setPlan({
+                    target: activeTarget,
+                    enabled,
+                    operationId: createBulkAssignmentOperationId(),
+                    items: eligibleChosen.map((item) => ({
+                      ...item,
+                      apps: { ...item.apps },
+                      ...(item.readOnlyTargets
+                        ? { readOnlyTargets: [...item.readOnlyTargets] }
+                        : {}),
+                    })),
+                    ...(activeTargetInstallState === "uninstalled"
+                      ? { preconfigureOnly: true }
+                      : {}),
+                  });
+                  setPlanInstallSnapshot({
+                    target: activeTarget,
+                    state: activeTargetInstallState,
+                    generation: installGeneration,
+                  });
+                  setResultTracker(null);
+                  setHasExecuted(false);
+                  setExecutionError(false);
+                  setVerifyFeedback(null);
+                }}
+              >
+                预览所选 · {chosen.length}
+              </Button>
+            </>
           )}
         </>
       }
     >
-      {plan ? (
-        <>
-          <p>
-            目标：
-            {
-              SKILL_TARGETS.find((entry) => entry.id === plan.target)?.label
-            } · {plan.enabled ? "启用" : "停用"} · {plan.items.length} 项
-          </p>
-          {error && (
+      {plan && planPreview ? (
+        <div style={{ display: "grid", gap: "var(--fy-space-md)" }}>
+          <div style={{ display: "grid", gap: "var(--fy-space-xs)" }}>
+            <p style={{ margin: 0 }}>
+              目标：{planTargetLabel} · {plan.enabled ? "启用" : "停用"} ·{" "}
+              {plan.items.length} 项
+            </p>
+            <p
+              style={{
+                margin: 0,
+                color: "var(--fy-text-secondary)",
+                fontSize: "var(--fy-font-caption)",
+              }}
+            >
+              {hasExecuted && executionSummary ? (
+                <>
+                  已确认净变更 {executionSummary.confirmedNetChangedCount} 项 ·
+                  无需更改 {executionSummary.unchangedCount} 项
+                  {executionSummary.pendingVerificationCount > 0
+                    ? ` · 待核对 ${executionSummary.pendingVerificationCount} 项${
+                        executionSummary.unreportedCount > 0
+                          ? `（含未返回结果 ${executionSummary.unreportedCount} 项）`
+                          : ""
+                      }`
+                    : ""}
+                  {executionSummary.conflictCount > 0
+                    ? ` · 冲突/只读 ${executionSummary.conflictCount} 项`
+                    : ""}
+                  {executionSummary.failedCount > 0
+                    ? ` · 失败 ${executionSummary.failedCount} 项`
+                    : ""}
+                  {executionSummary.duplicateCallbackCount > 0
+                    ? ` · 已合并重复回调 ${executionSummary.duplicateCallbackCount} 次`
+                    : ""}
+                </>
+              ) : (
+                <>
+                  本次将变更 {planPreview.netChangeCount} 项 · 无需更改{" "}
+                  {planPreview.unchangedCount} 项
+                  {planPreview.readOnlyCount > 0
+                    ? ` · 只读跳过 ${planPreview.readOnlyCount} 项`
+                    : ""}
+                </>
+              )}
+            </p>
+          </div>
+
+          {plan.preconfigureOnly ? (
+            <div style={{ display: "grid", gap: "var(--fy-space-sm)" }}>
+              <div className="fy-feature-card-meta">
+                {!hasExecuted ? (
+                  <>
+                    <Badge tone="neutral">待保存预配置（未安装）</Badge>
+                    <span className="fy-feature-card-note">
+                      该软件尚未安装，提交前不会保存任何更改；确认后仅保存预配置到管理库，不会创建外部软件目录，也不会立即生效。
+                    </span>
+                  </>
+                ) : executionSummary &&
+                  executionSummary.confirmedNetChangedCount > 0 ? (
+                  <>
+                    <Badge tone="neutral">已保存预配置（未安装）</Badge>
+                    <span className="fy-feature-card-note">
+                      {executionSummary.allSettledComplete
+                        ? "已确认保存预配置到管理库，未创建外部软件目录，待软件安装后生效。"
+                        : `已有 ${executionSummary.confirmedNetChangedCount} 项确认保存预配置到管理库，其余项未完成；未创建外部软件目录，待软件安装后生效。`}
+                    </span>
+                  </>
+                ) : hasPendingVerification ? (
+                  <>
+                    <Badge tone="warning">预配置待核对（未安装）</Badge>
+                    <span className="fy-feature-card-note">
+                      暂未确认预配置是否已保存，请先点击「刷新核对」，待软件安装后才会生效。
+                    </span>
+                  </>
+                ) : executionSummary?.allSettledComplete ? (
+                  <>
+                    <Badge tone="neutral">预配置已是目标状态（未安装）</Badge>
+                    <span className="fy-feature-card-note">
+                      管理库中的预配置记录已是目标状态，未创建外部软件目录，待软件安装后生效。
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Badge tone="warning">未保存预配置（未安装）</Badge>
+                    <span className="fy-feature-card-note">
+                      本次没有已确认保存的预配置，未创建外部软件目录，也不会在目标软件生效。
+                    </span>
+                  </>
+                )}
+              </div>
+              {!hasExecuted && !isPlanInstallStateStale ? (
+                <label
+                  className="fy-feature-check"
+                  style={{ cursor: locked ? "not-allowed" : "pointer" }}
+                >
+                  <Checkbox
+                    label="仅保存预配置"
+                    checked={allowPreconfigure}
+                    disabled={locked}
+                    onCheckedChange={(checked) =>
+                      setPreconfigureConsentGen(
+                        checked ? installGeneration : null,
+                      )
+                    }
+                  />
+                  <span>仅保存预配置（确认不创建外部目录，待安装后生效）</span>
+                </label>
+              ) : null}
+            </div>
+          ) : null}
+
+          {!hasExecuted && !running && isPlanInstallStateStale ? (
+            <InlineNotice tone="warning">
+              {currentPlanTargetInstallState === "uninstalled"
+                ? "目标软件的安装状态已变为未安装，当前预览已失效，无法直接执行。请点击「重新选择」重新预览并显式勾选「仅保存预配置」。"
+                : "目标软件的安装状态已发生变化，当前预览已失效，无法直接执行。请点击「重新选择」并重新生成预览。"}
+            </InlineNotice>
+          ) : null}
+
+          {!hasExecuted &&
+          !running &&
+          !isPlanInstallStateStale &&
+          isPlanTargetUnknown ? (
+            <InlineNotice tone="warning">
+              当前目标软件的安装状态未知，仅允许预览，不可确认执行。请等待状态明确后返回重新预览。
+            </InlineNotice>
+          ) : null}
+
+          {!hasExecuted && !planPreview.hasExecutableChanges ? (
+            <InlineNotice tone="info">
+              {planPreview.allUnchanged
+                ? "所选条目已是目标状态，无需更改"
+                : planPreview.allReadOnly
+                  ? "所选条目在当前目标上均为只读，无法写入更改。"
+                  : "本次无可执行变更（所选条目均为无需更改或只读），已禁用执行。"}
+            </InlineNotice>
+          ) : null}
+
+          {executionError ? (
             <InlineNotice tone="error">
               读取或执行失败；不能确认完成。请刷新后重新预览。
             </InlineNotice>
-          )}
+          ) : null}
+
+          {hasExecuted && executionSummary && hasPendingVerification ? (
+            <InlineNotice tone="warning">
+              {executionSummary.responseLostCount > 0
+                ? `结果待核对（${executionSummary.pendingVerificationCount} 项未收到最终状态返回或提交未知）。请先点击「刷新核对」执行只读查询，严禁自动重试写入。`
+                : `已提交，待核对（${executionSummary.pendingVerificationCount} 项已收到提交记录但状态读回失败）。请先点击「刷新核对」执行只读查询，勿盲目重试写入。`}
+            </InlineNotice>
+          ) : null}
+
+          {hasExecuted &&
+          executionSummary &&
+          !executionError &&
+          !hasPendingVerification &&
+          hasConflictItems ? (
+            <InlineNotice tone="warning">
+              存在冲突或只读项（{executionSummary.conflictCount}{" "}
+              项），未覆盖写入；请刷新核对后重新预览。
+            </InlineNotice>
+          ) : null}
+
+          {hasExecuted &&
+          executionSummary &&
+          !executionError &&
+          !hasPendingVerification &&
+          !hasConflictItems &&
+          hasFailedItems ? (
+            <InlineNotice tone="error">
+              {executionSummary.failedCount}{" "}
+              项未完成提交；可选择未完成项重新预览后再试。
+            </InlineNotice>
+          ) : null}
+
+          {hasExecuted && executionSummary?.allSettledComplete ? (
+            <InlineNotice tone="info">
+              {plan.preconfigureOnly
+                ? executionSummary.confirmedNetChangedCount > 0
+                  ? "已保存预配置（未安装），未创建外部配置目录，待软件安装后生效。"
+                  : "管理库预配置已是目标状态（未安装），未创建外部配置目录，待软件安装后生效。"
+                : "所选项目已全部核对完成。"}
+            </InlineNotice>
+          ) : null}
+
+          {verifyFeedback ? (
+            <InlineNotice tone="warning">{verifyFeedback}</InlineNotice>
+          ) : null}
+
           <div
             className="fy-feature-list"
             aria-label="批量预览与结果"
             aria-live="polite"
+            style={{ marginTop: 0 }}
           >
-            {plan.items.map((item) => (
-              <article key={item.id} className="fy-feature-card">
-                <strong>{item.name}</strong>
-                <p>{item.id}</p>
-                <p>
-                  {results.find((result) => result.id === item.id)
-                    ? resultLabels[
-                        results.find((result) => result.id === item.id)!.status
-                      ]
-                    : item.readOnlyTargets?.includes(plan.target)
-                      ? "只读：执行时将拒绝"
-                      : "等待确认"}
-                </p>
-              </article>
-            ))}
+            {plan.items.map((item) => {
+              const displayName = itemDisplayName(item);
+              const showSecondaryId = item.id !== displayName;
+              const resultKey = bulkAssignmentResultKey(item.id, plan.target);
+              const itemResult = resultTracker?.byKey[resultKey];
+              const statusText = itemResult
+                ? formatResultStatusLabel(itemResult, plan.preconfigureOnly)
+                : hasExecuted
+                  ? "结果待核对：未收到该项状态返回，请先点击「刷新核对」"
+                  : formatPreviewStatusLabel(
+                      item,
+                      plan,
+                      currentPlanTargetInstallState ?? "compat_unprovided",
+                    );
+
+              return (
+                <article key={item.id} className="fy-feature-card">
+                  <div className="fy-feature-card-meta">
+                    <strong>{displayName}</strong>
+                    {showSecondaryId ? (
+                      <span className="fy-feature-card-note">{item.id}</span>
+                    ) : null}
+                    {itemResult?.status === "confirmed" &&
+                    (itemResult.preconfiguredOnly || plan.preconfigureOnly) ? (
+                      <Badge tone="neutral">已保存预配置（未安装）</Badge>
+                    ) : null}
+                  </div>
+                  <p>{statusText}</p>
+                </article>
+              );
+            })}
           </div>
-        </>
+        </div>
       ) : (
-        <>
-          <label className="fy-control-field">
-            目标软件
-            <select
-              className="fy-control-select"
-              disabled={locked}
-              value={target}
-              onChange={(event) =>
-                setTarget(event.target.value as SkillTargetId)
-              }
-            >
-              {SKILL_TARGETS.map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {entry.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="fy-control-field">
-            分配操作
-            <select
-              className="fy-control-select"
-              disabled={locked}
-              value={enabled ? "enable" : "disable"}
-              onChange={(event) => setEnabled(event.target.value === "enable")}
-            >
-              <option value="enable">启用</option>
-              <option value="disable">停用</option>
-            </select>
-          </label>
+        <div style={{ display: "grid", gap: "var(--fy-space-md)" }}>
+          <div className="fy-feature-form-grid">
+            <label className="fy-control-field">
+              目标软件
+              <select
+                className="fy-control-select"
+                disabled={locked}
+                value={activeTarget}
+                onChange={(event) => {
+                  const nextTarget = event.target.value as SkillTargetId;
+                  setTarget(nextTarget);
+                  setPreconfigureConsentGen(null);
+                  setVerifyFeedback(null);
+                }}
+              >
+                {hasPrimaryTargets
+                  ? targetPartition.primary.map((entry) => {
+                      const entryState =
+                        resolveBulkAssignmentTargetInstallState(
+                          targetInstallStates,
+                          entry.id,
+                        );
+                      return (
+                        <option key={entry.id} value={entry.id}>
+                          {entryState === "installed"
+                            ? `${entry.label}（已安装）`
+                            : entryState === "unknown"
+                              ? `${entry.label}（安装状态未知）`
+                              : entry.label}
+                        </option>
+                      );
+                    })
+                  : null}
+                {hasUninstalledTargets &&
+                (showUninstalledTargets || !hasPrimaryTargets) ? (
+                  <optgroup label="未安装（仅预配置）">
+                    {targetPartition.uninstalled.map((entry) => (
+                      <option key={entry.id} value={entry.id}>
+                        {entry.label}（未安装 · 仅预配置）
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : null}
+              </select>
+            </label>
+            <label className="fy-control-field">
+              分配操作
+              <select
+                className="fy-control-select"
+                disabled={locked}
+                value={enabled ? "enable" : "disable"}
+                onChange={(event) =>
+                  setEnabled(event.target.value === "enable")
+                }
+              >
+                <option value="enable">启用</option>
+                <option value="disable">停用</option>
+              </select>
+            </label>
+          </div>
+
+          {hasUninstalledTargets && hasPrimaryTargets ? (
+            <div style={{ display: "grid", gap: "var(--fy-space-xs)" }}>
+              <Button
+                disabled={locked}
+                aria-expanded={showUninstalledTargets}
+                onClick={() => {
+                  const next = !showUninstalledTargets;
+                  setShowUninstalledTargets(next);
+                  if (!next && targetInstallStates?.[activeTarget] === false) {
+                    setTarget(
+                      targetPartition.primary[0]?.id ?? SKILL_TARGETS[0].id,
+                    );
+                    setPreconfigureConsentGen(null);
+                  }
+                }}
+              >
+                {showUninstalledTargets
+                  ? `收起未安装软件（${targetPartition.uninstalled.length} 个）`
+                  : `展开未安装软件（${targetPartition.uninstalled.length} 个 · 仅可预配置，不立即生效）`}
+              </Button>
+            </div>
+          ) : null}
+
+          {isTargetUninstalled ? (
+            <div style={{ display: "grid", gap: "var(--fy-space-xs)" }}>
+              <div className="fy-feature-card-meta">
+                <Badge tone="neutral">
+                  {chosen.length > 0 && selectionPreview.netChangeCount > 0
+                    ? "待保存预配置（未安装）"
+                    : "未安装（仅预配置）"}
+                </Badge>
+                <span className="fy-feature-card-note">
+                  该软件尚未安装，提交前不会保存任何更改；确认后仅保存预配置到管理库，不创建外部目录，待软件安装后生效。
+                </span>
+              </div>
+              <label
+                className="fy-feature-check"
+                style={{ cursor: locked ? "not-allowed" : "pointer" }}
+              >
+                <Checkbox
+                  label="仅保存预配置"
+                  checked={allowPreconfigure}
+                  disabled={locked}
+                  onCheckedChange={(checked) =>
+                    setPreconfigureConsentGen(
+                      checked ? installGeneration : null,
+                    )
+                  }
+                />
+                <span>仅保存预配置（确认不创建外部目录，待安装后生效）</span>
+              </label>
+            </div>
+          ) : null}
+
+          {isTargetUnknown ? (
+            <div className="fy-feature-card-meta">
+              <Badge tone="warning">安装状态未知</Badge>
+              <span className="fy-feature-card-note">
+                当前目标软件的安装状态未知，仅支持预览，暂不允许确认执行；请等待状态检测完成后再试。
+              </span>
+            </div>
+          ) : null}
+
+          {activeTargetPendingLocks.length > 0 ? (
+            <InlineNotice tone="warning">
+              当前目标有 {activeTargetPendingLocks.length}{" "}
+              项待核对，已锁定禁止重复写入；请先点击「刷新核对」完成只读核对后再决定是否重新选择。
+            </InlineNotice>
+          ) : null}
+
+          {verifyFeedback ? (
+            <InlineNotice tone="warning">{verifyFeedback}</InlineNotice>
+          ) : null}
+
           <FeatureSearch
             value={search}
             onValueChange={setSearch}
             disabled={locked}
             ariaLabel="筛选批量资源"
-            placeholder="按名称筛选"
+            placeholder="按名称或标识筛选"
           />
-          <p>
-            已选 {selected.size} 项 · 当前可用 {chosen.length} 项 · 筛选结果{" "}
-            {visible.length} 项
-          </p>
-          <Button disabled={locked} onClick={() => setSelected(new Set())}>
-            清空选择
-          </Button>
-          <Button
-            disabled={locked || !visible.length}
-            onClick={() =>
-              setSelected(
-                (current) =>
-                  new Set([...current, ...visible.map((item) => item.id)]),
-              )
-            }
+
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "var(--fy-space-sm)",
+            }}
           >
-            选择筛选结果
-          </Button>
-          <div className="fy-feature-list">
-            {visible.map((item) => (
-              <Checkbox
-                key={item.id}
-                label={`选择 ${item.name}`}
-                checked={selected.has(item.id)}
-                disabled={locked}
-                onCheckedChange={(checked) =>
-                  setSelected((current) => {
-                    const next = new Set(current);
-                    if (checked) next.add(item.id);
-                    else next.delete(item.id);
-                    return next;
-                  })
+            <p
+              style={{
+                margin: 0,
+                color: "var(--fy-text-secondary)",
+                fontSize: "var(--fy-font-caption)",
+              }}
+            >
+              已选 {chosen.length} 项 · 本次将变更{" "}
+              {selectionPreview.netChangeCount} 项 · 无需更改{" "}
+              {selectionPreview.unchangedCount} 项
+              {selectionPreview.readOnlyCount > 0
+                ? ` · 只读跳过 ${selectionPreview.readOnlyCount} 项`
+                : ""}{" "}
+              · 筛选结果 {visible.length} 项
+            </p>
+            <div className="fy-feature-actions">
+              <Button disabled={locked} onClick={() => setSelected(new Set())}>
+                清空选择
+              </Button>
+              <Button
+                disabled={locked || !selectableVisible.length}
+                onClick={() =>
+                  setSelected(
+                    (current) =>
+                      new Set([
+                        ...current,
+                        ...selectableVisible.map((item) => item.id),
+                      ]),
+                  )
                 }
-              />
-            ))}
+              >
+                选择筛选结果
+              </Button>
+            </div>
+          </div>
+
+          {chosen.length > 0 && !selectionPreview.hasExecutableChanges ? (
+            <InlineNotice tone="info">
+              {selectionPreview.allUnchanged
+                ? "所选条目已是目标状态，无需更改"
+                : selectionPreview.allReadOnly
+                  ? "所选条目在当前目标上均为只读，无法写入更改。"
+                  : "所选条目均无需更改或为只读，无法执行写入。"}
+            </InlineNotice>
+          ) : null}
+
+          <div className="fy-feature-list" style={{ marginTop: 0 }}>
+            {visible.map((item) => {
+              const displayName = itemDisplayName(item);
+              const showSecondaryId = item.id !== displayName;
+              const isDuplicateName = (nameCounts.get(displayName) ?? 0) > 1;
+              const isLockedPending = activeTargetLockedIds.has(item.id);
+              const isChecked = !isLockedPending && selected.has(item.id);
+              const checkboxLabel = isDuplicateName
+                ? `选择 ${displayName} (${item.id})`
+                : `选择 ${displayName}`;
+              const metaLabel = describeSelectionRowMeta(
+                item,
+                kind,
+                activeTarget,
+              );
+              const rowState = describeSelectionRowState(
+                item,
+                activeTarget,
+                enabled,
+                activeTargetInstallState,
+                isLockedPending,
+              );
+
+              return (
+                <label
+                  key={item.id}
+                  className="fy-feature-target-option"
+                  data-selected={isChecked ? "true" : undefined}
+                  style={{
+                    justifyContent: "space-between",
+                    borderColor: isChecked
+                      ? "var(--fy-selected-border)"
+                      : "var(--fy-border)",
+                    background: isChecked
+                      ? "var(--fy-selected-bg)"
+                      : "var(--fy-surface-soft)",
+                  }}
+                >
+                  <span
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "10px",
+                      minWidth: 0,
+                      flex: "1 1 auto",
+                    }}
+                  >
+                    <Checkbox
+                      label={checkboxLabel}
+                      checked={isChecked}
+                      disabled={locked || isLockedPending}
+                      onCheckedChange={(checked) => {
+                        if (isLockedPending) return;
+                        setSelected((current) => {
+                          const next = new Set(current);
+                          if (checked) next.add(item.id);
+                          else next.delete(item.id);
+                          return next;
+                        });
+                      }}
+                    />
+                    <span
+                      style={{
+                        display: "grid",
+                        gap: "2px",
+                        minWidth: 0,
+                      }}
+                    >
+                      <strong
+                        style={{
+                          color: "var(--fy-text)",
+                          fontSize: "var(--fy-font-control)",
+                          overflowWrap: "anywhere",
+                        }}
+                      >
+                        {displayName}
+                      </strong>
+                      {showSecondaryId ? (
+                        <span
+                          style={{
+                            color: "var(--fy-text-secondary)",
+                            fontSize: "var(--fy-font-caption)",
+                            overflowWrap: "anywhere",
+                          }}
+                        >
+                          {item.id}
+                        </span>
+                      ) : null}
+                    </span>
+                  </span>
+                  <span
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: "6px",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <span
+                      style={{
+                        color: "var(--fy-text-secondary)",
+                        fontSize: "var(--fy-font-caption)",
+                      }}
+                    >
+                      {metaLabel}
+                    </span>
+                    <Badge tone={rowState.tone}>{rowState.label}</Badge>
+                  </span>
+                </label>
+              );
+            })}
             {!visible.length && <p>没有筛选结果，已选项目仍保留。</p>}
           </div>
-        </>
+        </div>
       )}
     </Dialog>
   );

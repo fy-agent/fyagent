@@ -1,11 +1,12 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BulkAssignmentDialog } from "@/shared/features/controls/BulkAssignmentDialog";
-import type {
-  BulkAssignmentItem,
-  BulkAssignmentPlan,
-  BulkAssignmentResult,
+import {
+  resetBulkAssignmentPendingLocks,
+  type BulkAssignmentItem,
+  type BulkAssignmentPlan,
+  type BulkAssignmentResult,
 } from "@/shared/features/bulk-assignment";
 
 const items: BulkAssignmentItem[] = Array.from({ length: 70 }, (_, index) => ({
@@ -14,6 +15,11 @@ const items: BulkAssignmentItem[] = Array.from({ length: 70 }, (_, index) => ({
   identity: "original",
   apps: {},
 }));
+
+afterEach(() => {
+  cleanup();
+  resetBulkAssignmentPendingLocks();
+});
 
 describe("bulk assignment selection and confirmation", () => {
   it("starts empty, preserves hidden selection across refresh, and confirms one of 70", async () => {
@@ -85,7 +91,8 @@ describe("bulk assignment selection and confirmation", () => {
     expect(close).toHaveBeenCalledOnce();
     expect(execute).not.toHaveBeenCalled();
   });
-  it("does not offer the same confirmation again when execution returns no row results", async () => {
+
+  it("does not offer the same confirmation or blind retry when execution returns no row results", async () => {
     const user = userEvent.setup();
     const execute = vi.fn<
       (
@@ -115,7 +122,8 @@ describe("bulk assignment selection and confirmation", () => {
       screen.queryByRole("button", { name: "确认执行 · 1" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "选择未完成项重新预览" }),
-    ).toBeEnabled();
+      screen.queryByRole("button", { name: "选择未完成项重新预览" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "刷新核对" })).toBeEnabled();
   });
 });
