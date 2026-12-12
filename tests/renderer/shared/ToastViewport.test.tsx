@@ -13,4 +13,18 @@ describe("toast presentation ownership", () => {
     await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
     await waitFor(() => expect(document.querySelector(".fy-toast")).toBeNull());
   });
+
+  it("announces error toasts assertively with role=alert and aria-live=assertive", () => {
+    const message = {
+      id: 2,
+      title: "保存失败",
+      description: "请检查必填项后重试",
+      tone: "error" as const,
+    };
+    render(<ToastViewport messages={[message]} />);
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveAttribute("aria-live", "assertive");
+    expect(alert).toHaveAttribute("aria-atomic", "true");
+    expect(alert).toHaveTextContent("保存失败");
+  });
 });

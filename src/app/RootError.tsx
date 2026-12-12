@@ -7,6 +7,7 @@ export function RootError() {
     <section
       className="fy-root-error"
       role="alert"
+      aria-live="assertive"
       aria-labelledby="root-error-title"
     >
       <h1 id="root-error-title">页面暂时无法打开</h1>

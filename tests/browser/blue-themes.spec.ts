@@ -26,7 +26,7 @@ test("restores appearance before content and preserves pages and drafts across r
     .getByRole("region", { name: "Codex 模型配置" })
     .getByRole("textbox", { name: "配置名称", exact: true });
   await input.fill("theme-draft-fixture");
-  const theme = page.getByRole("button", { name: "切换为清亮蓝色" });
+  const theme = page.getByRole("button", { name: "切换为暖纸白浅色" });
   await expect(theme).toHaveCSS("border-radius", "50%");
   await expect(theme.locator("svg")).toHaveCSS("width", "20px");
   await theme.click({ position: { x: 10, y: 12 } });
@@ -39,7 +39,7 @@ test("restores appearance before content and preserves pages and drafts across r
   expect(await page.evaluate(() => localStorage.getItem("fyagent-theme"))).toBe(
     "light",
   );
-  await page.getByRole("button", { name: "切换为雾蓝暗色" }).focus();
+  await page.getByRole("button", { name: "切换为深石墨深色" }).focus();
   await page.keyboard.press("Enter");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(page.locator("html")).not.toHaveAttribute(
@@ -390,7 +390,7 @@ test("reduced motion, denied storage and unavailable transitions still switch ap
   });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await openRendererPage(page, "/agents");
-  await page.getByRole("button", { name: "切换为雾蓝暗色" }).click();
+  await page.getByRole("button", { name: "切换为深石墨深色" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(page.locator("html")).not.toHaveAttribute(
     "data-theme-reveal",

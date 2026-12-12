@@ -244,7 +244,7 @@ describe("FyAgent shell accessibility", () => {
     expectSystemOwnedChrome();
 
     const expectedTabOrder = [
-      screen.getByRole("button", { name: /切换为.*蓝/ }),
+      screen.getByRole("button", { name: /切换为(?:深石墨深色|暖纸白浅色)/ }),
       screen.getByRole("button", { name: "Token 用量与套餐额度" }),
       screen.getByRole("button", { name: "变更历史" }),
       screen.getByRole("button", { name: "环境迁移与远程推送" }),

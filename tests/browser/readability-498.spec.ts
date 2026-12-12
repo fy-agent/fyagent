@@ -80,7 +80,7 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
         });
       expect(parseAlpha(surfaceStyles.backgroundColor)).toBe(1);
       expect(surfaceStyles.backgroundColor).toBe(
-        theme === "light" ? "rgb(244, 249, 253)" : "rgb(30, 52, 72)",
+        theme === "light" ? "rgb(255, 255, 255)" : "rgb(30, 34, 33)",
       );
       expect(surfaceStyles.backdropFilter).toBe("none");
 

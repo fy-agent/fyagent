@@ -72,7 +72,7 @@ test("keeps shared hierarchy, rounded navigation and account dialog geometry con
     await activeNav.evaluate((node) =>
       parseFloat(getComputedStyle(node).borderTopLeftRadius),
     ),
-  ).toBeGreaterThanOrEqual(21);
+  ).toBe(6);
   await openRendererPage(page, "/auth");
   await expect(
     page.getByRole("button", { name: "添加账号", exact: true }).first(),

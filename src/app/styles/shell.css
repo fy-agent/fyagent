@@ -88,15 +88,13 @@
   width: 28px;
   height: 28px;
   object-fit: contain;
-  filter: drop-shadow(0 6px 11px rgba(9, 28, 47, 0.28));
 }
 
 .fy-brand-name {
-  color: var(--fy-text);
-  font-size: 19px;
+  color: var(--fy-text-primary);
+  font-size: 18px;
   font-weight: 650;
-  letter-spacing: -0.025em;
-  text-shadow: 0 2px 10px rgba(12, 30, 49, 0.22);
+  letter-spacing: -0.02em;
 }
 
 .fy-shell-body {
@@ -113,20 +111,13 @@
   min-width: 0;
   min-height: 0;
   padding: 12px 10px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-subtle);
   border-radius: var(--fy-radius-panel);
-  background-color: var(--fy-glass-structural);
-  background-image: linear-gradient(
-    155deg,
-    rgba(255, 255, 255, 0.12),
-    rgba(184, 220, 244, 0.035) 64%,
-    rgba(255, 255, 255, 0.06)
-  );
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    var(--fy-shadow-shell);
-  backdrop-filter: blur(24px) saturate(1.22);
-  -webkit-backdrop-filter: blur(24px) saturate(1.22);
+  background-color: var(--fy-surface-subtle);
+  background-image: none;
+  box-shadow: var(--fy-shadow-shell);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   overflow: auto;
 }
 
@@ -276,11 +267,7 @@
   border-color: var(--fy-selected-border);
   color: var(--fy-accent-text);
   background-color: var(--fy-selected-bg);
-  background-image: linear-gradient(
-    155deg,
-    rgba(255, 255, 255, 0.12),
-    rgba(180, 226, 251, 0.025)
-  );
+  background-image: none;
   box-shadow: var(--fy-selected-shadow);
 }
 
@@ -300,17 +287,14 @@
 
 .fy-liquid-glass-lens {
   height: 36px;
-  border: 1px solid var(--fy-border-strong);
-  border-radius: var(--fy-radius-pill);
+  border: 1px solid var(--fy-selected-border);
+  border-radius: var(--fy-radius-control);
   color: inherit;
-  background-color: var(--fy-glass-interactive);
-  background-image: var(--fy-selection-sheen);
-  box-shadow:
-    inset 0 1px 0 var(--fy-highlight),
-    inset 0 -1px 0 rgba(159, 208, 238, 0.16),
-    0 7px 18px rgba(8, 29, 48, 0.24);
-  backdrop-filter: blur(16px) saturate(1.3);
-  -webkit-backdrop-filter: blur(16px) saturate(1.3);
+  background-color: var(--fy-selected-bg);
+  background-image: none;
+  box-shadow: var(--fy-selected-shadow);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .fy-side-navigation-item-pending {
@@ -323,16 +307,14 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--fy-border);
-  color: var(--fy-text-secondary);
-  background-color: var(--fy-glass-interactive);
-  background-image: var(--fy-control-sheen);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.2),
-    0 5px 15px rgba(11, 29, 48, 0.13);
-  backdrop-filter: blur(16px) saturate(1.2);
-  -webkit-backdrop-filter: blur(16px) saturate(1.2);
-  cursor: default;
+  border: 1px solid var(--fy-border-control);
+  color: var(--fy-text-primary);
+  background-color: var(--fy-surface-primary);
+  background-image: none;
+  box-shadow: var(--fy-shadow-control);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  cursor: pointer;
 }
 
 .fy-icon-button {
@@ -343,12 +325,10 @@
 }
 
 .fy-icon-button:hover {
-  border-color: var(--fy-border-strong);
-  color: var(--fy-text);
-  background-color: var(--fy-glass-interactive);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.3),
-    var(--fy-shadow-control);
+  border-color: var(--fy-accent);
+  color: var(--fy-text-primary);
+  background-color: var(--fy-surface-hover);
+  box-shadow: var(--fy-shadow-control);
 }
 
 .fy-avatar-button {
@@ -357,12 +337,8 @@
   margin: 0 2px;
   border-color: var(--fy-selected-border);
   color: var(--fy-accent-text);
-  background-color: var(--fy-glass-interactive);
-  background-image: linear-gradient(
-    145deg,
-    rgba(242, 251, 255, 0.27),
-    rgba(143, 205, 238, 0.11)
-  );
+  background-color: var(--fy-selected-bg);
+  background-image: none;
 }
 
 .fy-content-frame {
@@ -388,18 +364,11 @@
   height: 100%;
   min-height: 0;
   overflow: auto;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-subtle);
   border-radius: var(--fy-content-radius);
-  background-color: var(--fy-glass-ambient);
-  background-image: linear-gradient(
-    155deg,
-    rgba(255, 255, 255, 0.07),
-    rgba(164, 204, 230, 0.025)
-  );
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.13),
-    0 20px 50px rgba(11, 30, 48, 0.18);
-  /* The content plane is not another nested optical surface. */
+  background-color: var(--fy-surface-primary);
+  background-image: none;
+  box-shadow: var(--fy-shadow-shell);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -427,19 +396,13 @@
 .fy-tooltip,
 .fy-popover {
   z-index: 100;
-  border: 1px solid var(--fy-border-strong);
-  color: var(--fy-text);
-  background-color: var(--fy-surface-popup);
-  background-image: linear-gradient(
-    155deg,
-    rgba(236, 249, 255, 0.18),
-    rgba(176, 219, 245, 0.08)
-  );
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    0 18px 42px rgba(8, 26, 44, 0.34);
-  backdrop-filter: blur(22px) saturate(1.25);
-  -webkit-backdrop-filter: blur(22px) saturate(1.25);
+  border: 1px solid var(--fy-border-control);
+  color: var(--fy-text-primary);
+  background-color: var(--fy-surface-dialog);
+  background-image: none;
+  box-shadow: var(--fy-glass-shadow);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .fy-tooltip {
@@ -485,12 +448,10 @@
 }
 
 .fy-glass-button:hover {
-  border-color: var(--fy-selected-border);
-  color: var(--fy-text);
-  background-color: var(--fy-glass-interactive);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.32),
-    var(--fy-shadow-control);
+  border-color: var(--fy-accent);
+  color: var(--fy-text-primary);
+  background-color: var(--fy-surface-hover);
+  box-shadow: var(--fy-shadow-control);
 }
 
 .fy-ui-lab {
@@ -533,19 +494,13 @@
 .fy-ui-lab-card {
   min-width: 0;
   padding: 18px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-subtle);
   border-radius: var(--fy-radius-panel);
-  background-color: var(--fy-glass-ambient);
-  background-image: linear-gradient(
-    150deg,
-    rgba(255, 255, 255, 0.08),
-    rgba(178, 218, 244, 0.025)
-  );
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.18),
-    0 12px 28px rgba(11, 30, 48, 0.12);
-  backdrop-filter: blur(15px) saturate(1.12);
-  -webkit-backdrop-filter: blur(15px) saturate(1.12);
+  background-color: var(--fy-surface-subtle);
+  background-image: none;
+  box-shadow: var(--fy-shadow-shell);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .fy-ui-lab-card h2 {
@@ -582,11 +537,11 @@
   display: inline-flex;
   gap: 3px;
   padding: 3px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-subtle);
   border-radius: var(--fy-radius-item);
-  background: var(--fy-glass-ambient);
-  backdrop-filter: blur(14px) saturate(1.12);
-  -webkit-backdrop-filter: blur(14px) saturate(1.12);
+  background: var(--fy-surface-subtle);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .fy-lab-tabs [role="tab"] {
@@ -642,8 +597,8 @@
   color: var(--fy-accent-text);
   font-size: 12px;
   font-weight: 700;
-  background: var(--fy-glass-interactive);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  background: var(--fy-selected-bg);
+  box-shadow: none;
 }
 
 .fy-ui-lab-copy p {

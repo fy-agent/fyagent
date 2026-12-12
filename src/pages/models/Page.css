@@ -89,10 +89,10 @@
   z-index: 4;
   margin: 0 -14px 0;
   padding: 14px;
-  border-bottom: 1px solid var(--fy-border-strong);
+  border-bottom: 1px solid var(--fy-border-subtle);
   border-radius: var(--fy-radius-panel) var(--fy-radius-panel) 0 0;
-  background: var(--fy-surface-opaque);
-  box-shadow: 0 4px 12px rgba(15, 36, 56, 0.12);
+  background: var(--fy-surface-primary);
+  box-shadow: var(--fy-shadow-shell);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -329,8 +329,8 @@
 
 .fy-models-help:hover,
 .fy-models-help:focus-visible {
-  color: var(--fy-text);
-  background: rgba(255, 255, 255, 0.08);
+  color: var(--fy-text-primary);
+  background: var(--fy-surface-hover);
 }
 
 .fy-models-help-copy {
@@ -356,23 +356,20 @@
   gap: 6px;
   min-height: 26px;
   padding: 3px 10px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-pill);
   color: var(--fy-text-secondary);
   font: inherit;
   font-size: 12px;
-  background: var(--fy-surface-inset);
+  background: var(--fy-surface-primary);
   cursor: pointer;
 }
 
 .fy-models-probe-filter-active,
 .fy-models-probe-filter[aria-pressed="true"] {
-  color: var(--fy-text);
-  border-color: color-mix(
-    in srgb,
-    var(--fy-accent, #6cb6ff) 70%,
-    var(--fy-border)
-  );
+  color: var(--fy-accent-text);
+  background: var(--fy-selected-bg);
+  border-color: var(--fy-selected-border);
 }
 
 .fy-models-probe-list {
@@ -471,7 +468,7 @@
 }
 
 .fy-models-existing-toggle:hover {
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--fy-surface-hover);
 }
 
 .fy-models-existing-toggle h3 {
@@ -580,11 +577,8 @@
 }
 
 .fy-models-chip-selected {
-  border-color: color-mix(
-    in srgb,
-    var(--fy-accent, #6cb6ff) 70%,
-    var(--fy-border)
-  );
+  border-color: var(--fy-selected-border);
+  background: var(--fy-selected-bg);
 }
 
 .fy-models-id-with-icon {
@@ -610,7 +604,7 @@
   border: 0;
   border-radius: var(--fy-radius-circle);
   color: var(--fy-text-secondary);
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--fy-surface-hover);
   cursor: pointer;
 }
 

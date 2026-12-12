@@ -196,12 +196,12 @@
 .fy-auth-filter-row button {
   min-height: 28px;
   padding: 3px 10px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-pill);
   color: var(--fy-text-secondary);
   font: inherit;
   font-size: 11px;
-  background: var(--fy-surface-soft);
+  background: var(--fy-surface-primary);
   cursor: pointer;
 }
 
@@ -457,11 +457,11 @@
   min-width: 0;
   min-height: 150px;
   padding: 14px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-item);
-  color: var(--fy-text);
+  color: var(--fy-text-primary);
   text-align: left;
-  background: var(--fy-surface-soft);
+  background: var(--fy-surface-subtle);
   cursor: pointer;
 }
 

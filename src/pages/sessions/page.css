@@ -15,23 +15,13 @@
 }
 
 .fy-sessions-memory-link {
-  color: var(--fy-brand-blue);
+  color: var(--fy-accent-text);
 }
 
 .fy-sessions-empty-state {
   margin: auto;
   text-align: center;
-  color: var(--fy-text-tertiary);
-}
-
-/* Small text needs primary ink on the brighter composited dark-blue surfaces. */
-:root[data-theme="dark"] .fy-sessions-page .fy-mode-tab.active,
-:root[data-theme="dark"] .fy-sessions-page .fy-session-item-provider-tag,
-:root[data-theme="dark"] .fy-sessions-page .fy-session-item-time,
-:root[data-theme="dark"] .fy-sessions-page .fy-sessions-memory-link,
-:root[data-theme="dark"] .fy-sessions-page .fy-session-item-meta,
-:root[data-theme="dark"] .fy-sessions-page .fy-sessions-empty-state {
-  color: var(--fy-text);
+  color: var(--fy-text-secondary);
 }
 
 /* ─── Top Bar ────────────────────────────────────────────────────── */
@@ -42,9 +32,10 @@
   align-items: center;
   justify-content: space-between;
   padding: 12px 24px;
-  border-bottom: 1px solid var(--fy-border);
-  background: var(--fy-glass-structural);
-  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--fy-border-subtle);
+  background: var(--fy-surface-subtle);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   min-height: 54px;
   gap: 10px 16px;
   flex-shrink: 0;
@@ -123,8 +114,8 @@
   border-radius: var(--fy-radius-pill);
   font-size: 12px;
   font-weight: 500;
-  border: 1px solid var(--fy-border);
-  background: var(--fy-glass-interactive);
+  border: 1px solid var(--fy-border-control);
+  background: var(--fy-surface-primary);
   color: var(--fy-text-secondary);
   cursor: pointer;
   transition:
@@ -163,17 +154,18 @@
   width: 100%;
   height: 34px;
   padding: 0 48px 0 32px;
-  border-radius: var(--fy-radius-compact);
-  border: 1px solid var(--fy-border);
-  background: var(--fy-surface-inset);
-  color: var(--fy-text);
+  border-radius: var(--fy-radius-control);
+  border: 1px solid var(--fy-border-control);
+  background: var(--fy-surface-input);
+  color: var(--fy-text-primary);
   font-size: 13px;
-  outline: none;
   transition: border-color var(--fy-motion-control) var(--fy-motion-ease);
 }
 
 .fy-sessions-search-input:focus-visible {
   border-color: var(--fy-focus);
+  outline: 2px solid var(--fy-focus);
+  outline-offset: 2px;
 }
 
 .fy-sessions-search-icon {
@@ -458,7 +450,7 @@
 }
 
 .fy-banner-action-btn:hover {
-  background: rgba(255, 255, 255, 0.15);
+  background: var(--fy-surface-hover);
 }
 
 /* Banner Variations */
@@ -475,9 +467,9 @@
 }
 
 .banner-amber {
-  background: rgba(245, 158, 11, 0.12);
-  border-color: rgba(245, 158, 11, 0.4);
-  color: #92400e;
+  background: var(--fy-warning-soft);
+  border-color: var(--fy-warning-border);
+  color: var(--fy-warning-text);
 }
 
 .banner-pending {
@@ -487,20 +479,20 @@
 }
 
 .banner-success {
-  background: rgba(33, 107, 120, 0.12);
-  border-color: var(--fy-brand-cyan);
-  color: var(--fy-brand-cyan);
+  background: var(--fy-status-ok-bg);
+  border-color: var(--fy-status-ok);
+  color: var(--fy-status-ok);
 }
 
 .banner-info {
-  background: rgba(40, 101, 143, 0.1);
-  border-color: rgba(40, 101, 143, 0.35);
-  color: var(--fy-brand-blue);
+  background: var(--fy-selected-bg);
+  border-color: var(--fy-selected-border);
+  color: var(--fy-accent-text);
 }
 
 .banner-subtle {
-  background: var(--fy-surface-raised);
-  border-color: var(--fy-border);
+  background: var(--fy-surface-subtle);
+  border-color: var(--fy-border-subtle);
   color: var(--fy-text-secondary);
 }
 
@@ -515,28 +507,27 @@
 
 .fy-message-card {
   border-radius: var(--fy-radius-panel);
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-subtle);
   padding: 16px 20px;
-  background: var(--fy-glass-structural);
+  background: var(--fy-surface-subtle);
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
 .fy-message-user {
-  background: var(--fy-surface-raised);
-  border-color: var(--fy-border);
+  background: var(--fy-surface-subtle);
+  border-color: var(--fy-border-subtle);
 }
 
 .fy-message-assistant {
-  background: var(--fy-glass-interactive);
-  border-color: rgba(73, 107, 133, 0.35);
+  background: var(--fy-surface-primary);
+  border-color: var(--fy-border-subtle);
 }
 
 .fy-message-indeterminate {
   background: var(--fy-danger-surface);
-  border-color: var(--fy-danger-border);
-  border-left: 4px solid var(--fy-danger-text);
+  border: 1.5px solid var(--fy-danger-border);
 }
 
 .fy-message-incomplete {
@@ -590,8 +581,9 @@
   font-size: 10px;
   padding: 2px 6px;
   border-radius: var(--fy-radius-compact);
-  background: var(--fy-brand-cyan);
-  color: #fff;
+  background: var(--fy-status-ok-bg);
+  border: 1px solid var(--fy-status-ok);
+  color: var(--fy-status-ok);
   font-weight: 700;
   letter-spacing: 0.04em;
 }
@@ -613,7 +605,7 @@
 .fy-indeterminate-contract-alert {
   padding: 8px 12px;
   border-radius: var(--fy-radius-compact);
-  background: rgba(143, 37, 59, 0.1);
+  background: var(--fy-danger-soft);
   border: 1px solid var(--fy-danger-border);
   font-size: 12px;
 }
@@ -635,8 +627,8 @@
 .fy-code-block-wrapper {
   margin: 10px 0;
   border-radius: var(--fy-radius-control);
-  border: 1px solid var(--fy-border-strong);
-  background: #142434;
+  border: 1px solid var(--fy-code-border);
+  background: var(--fy-code-surface);
   overflow: hidden;
 }
 
@@ -645,10 +637,10 @@
   align-items: center;
   justify-content: space-between;
   padding: 6px 12px;
-  background: rgba(255, 255, 255, 0.06);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--fy-code-header);
+  border-bottom: 1px solid var(--fy-code-border);
   font-size: 11px;
-  color: #92b1cb;
+  color: var(--fy-code-muted);
   font-family: var(--font-mono, monospace);
 }
 
@@ -657,8 +649,8 @@
   align-items: center;
   gap: 4px;
   background: transparent;
-  border: none;
-  color: #c0d8ed;
+  border: 1px solid transparent;
+  color: var(--fy-code-text);
   font-size: 11px;
   cursor: pointer;
   padding: 2px 6px;
@@ -669,8 +661,8 @@
 }
 
 .fy-code-copy-btn:hover {
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff;
+  background: var(--fy-code-border);
+  color: var(--fy-code-text);
 }
 
 .fy-code-content {
@@ -680,7 +672,7 @@
   font-family: var(--font-mono, monospace);
   font-size: 12.5px;
   line-height: 1.55;
-  color: #e2f0fc;
+  color: var(--fy-code-text);
 }
 
 /* ─── Dialog Specific Styles ─────────────────────────────────────── */
@@ -765,8 +757,8 @@
   gap: 14px;
   padding: 16px;
   border-radius: var(--fy-radius-control);
-  background: rgba(33, 107, 120, 0.1);
-  border: 1px solid var(--fy-brand-cyan);
+  background: var(--fy-status-ok-bg);
+  border: 1px solid var(--fy-status-ok);
 }
 
 .fy-export-success-header {
@@ -799,8 +791,9 @@
 .fy-export-error-item {
   font-size: 12px;
   padding: 6px 10px;
-  background: rgba(143, 37, 59, 0.1);
+  background: var(--fy-danger-surface);
   border: 1px solid var(--fy-danger-border);
+  color: var(--fy-danger-text);
   border-radius: var(--fy-radius-compact);
 }
 
@@ -914,9 +907,9 @@
 }
 
 .fy-result-banner.success {
-  background: rgba(33, 107, 120, 0.12);
-  border-color: var(--fy-brand-cyan);
-  color: var(--fy-brand-cyan);
+  background: var(--fy-status-ok-bg);
+  border-color: var(--fy-status-ok);
+  color: var(--fy-status-ok);
 }
 
 .fy-result-banner.error {
@@ -932,9 +925,9 @@
 }
 
 .fy-result-banner.info {
-  background: rgba(40, 101, 143, 0.1);
-  border-color: rgba(40, 101, 143, 0.35);
-  color: var(--fy-brand-blue);
+  background: var(--fy-selected-bg);
+  border-color: var(--fy-selected-border);
+  color: var(--fy-accent-text);
 }
 
 .fy-result-attempts-list {
@@ -1039,7 +1032,7 @@
 .fy-alert-contract-note {
   padding: 8px 12px;
   border-radius: var(--fy-radius-compact);
-  background: rgba(143, 37, 59, 0.1);
+  background: var(--fy-danger-soft);
   font-size: 12px;
 }
 
@@ -1116,17 +1109,18 @@
 .fy-input-text {
   height: 36px;
   padding: 0 12px;
-  border-radius: var(--fy-radius-compact);
-  border: 1px solid var(--fy-border);
-  background: var(--fy-surface-inset);
-  color: var(--fy-text);
+  border-radius: var(--fy-radius-control);
+  border: 1px solid var(--fy-border-control);
+  background: var(--fy-surface-input);
+  color: var(--fy-text-primary);
   font-size: 13px;
-  outline: none;
   width: 100%;
 }
 
 .fy-input-text:focus-visible {
   border-color: var(--fy-focus);
+  outline: 2px solid var(--fy-focus);
+  outline-offset: 2px;
 }
 
 .fy-input-with-button {
@@ -1136,11 +1130,11 @@
 }
 
 .fy-pure-text-box {
-  background: #142434;
-  border: 1px solid var(--fy-border);
+  background: var(--fy-code-surface);
+  border: 1px solid var(--fy-code-border);
   border-radius: var(--fy-radius-control);
   padding: 14px;
-  color: #e2f0fc;
+  color: var(--fy-code-text);
   font-family: var(--font-mono, monospace);
   font-size: 12px;
   max-height: 240px;
@@ -1266,9 +1260,9 @@
   align-items: flex-start;
   padding: 10px 14px;
   border-radius: var(--fy-radius-compact);
-  background: rgba(40, 101, 143, 0.08);
-  border: 1px solid rgba(40, 101, 143, 0.25);
-  color: var(--fy-brand-blue);
+  background: var(--fy-selected-bg);
+  border: 1px solid var(--fy-selected-border);
+  color: var(--fy-accent-text);
   gap: 10px;
   font-size: 12px;
   line-height: 1.5;
@@ -1511,8 +1505,9 @@
 }
 
 .fy-attempt-item-card.selected {
-  background: var(--fy-selected);
-  border-left: 3px solid var(--fy-brand-blue);
+  background: var(--fy-selected-bg);
+  border: 1px solid var(--fy-selected-border);
+  border-radius: var(--fy-radius-control);
 }
 
 .fy-attempt-item-top {

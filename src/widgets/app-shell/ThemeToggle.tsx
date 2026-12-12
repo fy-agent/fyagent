@@ -5,7 +5,7 @@ import { Button } from "../../shared/ui/Button";
 
 export function ThemeToggle() {
   const { theme, toggle } = useAppearance();
-  const label = theme === "light" ? "切换为雾蓝暗色" : "切换为清亮蓝色";
+  const label = theme === "light" ? "切换为深石墨深色" : "切换为暖纸白浅色";
   return (
     <Button
       className="fy-theme-toggle"

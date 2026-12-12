@@ -54,7 +54,7 @@ export function Badge({
   tone = "neutral",
 }: {
   children: ReactNode;
-  tone?: "neutral" | "accent" | "warning";
+  tone?: "neutral" | "accent" | "warning" | "ok" | "danger";
 }) {
   return (
     <span className={`fy-control-badge fy-control-badge-${tone}`}>
@@ -110,10 +110,13 @@ export function InlineNotice({
   children: ReactNode;
   tone?: "info" | "error" | "warning";
 }) {
+  const isError = tone === "error";
   return (
     <div
       className={`fy-control-notice fy-control-notice-${tone}`}
-      role={tone === "error" ? "alert" : "status"}
+      role={isError ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
+      aria-atomic="true"
     >
       {children}
     </div>
