@@ -82,7 +82,7 @@ export function BulkAssignmentPanel<T extends SkillTargetId>({
               <Badge tone="warning">只读（不可写）</Badge>
             ) : null}
             {isUninstalled ? (
-              <Badge tone="neutral">已保存预配置（未安装）</Badge>
+              <Badge tone="neutral">未安装（仅预配置）</Badge>
             ) : null}
           </span>
         ) : (
@@ -126,7 +126,7 @@ export function BulkAssignmentPanel<T extends SkillTargetId>({
           >
             {showUninstalled
               ? `收起未安装软件（${uninstalledTargets.length} 个）`
-              : `展开未安装软件（${uninstalledTargets.length} 个 · 仅保存预配置，不立即生效）`}
+              : `展开未安装软件（${uninstalledTargets.length} 个 · 仅可预配置，不立即生效）`}
           </Button>
           {showUninstalled ? uninstalledTargets.map(renderTargetRow) : null}
         </div>

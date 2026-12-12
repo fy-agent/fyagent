@@ -27,6 +27,16 @@ export type BulkAssignmentResultStatus =
   | "drift"
   | "read_only";
 
+/**
+ * Explicit four-state install status distinguishing legacy callers without
+ * install-state data from callers that report an unknown target install state.
+ */
+export type BulkAssignmentTargetInstallState =
+  | "compat_unprovided"
+  | "installed"
+  | "uninstalled"
+  | "unknown";
+
 export interface BulkAssignmentItem {
   id: string;
   name: string;
@@ -96,6 +106,7 @@ export interface BulkAssignmentTargetPartition<
   readonly unknown: readonly T[];
   readonly uninstalled: readonly T[];
   readonly primary: readonly T[];
+  readonly hasInstallStateData: boolean;
 }
 
 export interface BulkAssignmentResultTracker {
@@ -224,6 +235,19 @@ export function bulkAssignmentResultKey(
   return `${resourceId}\u0000${target}`;
 }
 
+export function resolveBulkAssignmentTargetInstallState(
+  installStates:
+    | Readonly<Partial<Record<SkillTargetId, boolean>>>
+    | undefined,
+  target: SkillTargetId,
+): BulkAssignmentTargetInstallState {
+  if (installStates === undefined) return "compat_unprovided";
+  const state = installStates[target];
+  if (state === true) return "installed";
+  if (state === false) return "uninstalled";
+  return "unknown";
+}
+
 export function dedupeBulkAssignmentItems(
   items: readonly BulkAssignmentItem[],
 ): BulkAssignmentItem[] {
@@ -250,12 +274,13 @@ export function partitionBulkAssignmentTargets<
     seen.add(target.id);
     uniqueTargets.push(target);
   }
-  if (!installStates) {
+  if (installStates === undefined) {
     return {
       installed: [],
-      unknown: uniqueTargets,
+      unknown: [],
       uninstalled: [],
       primary: uniqueTargets,
+      hasInstallStateData: false,
     };
   }
   const installed: T[] = [];
@@ -272,6 +297,7 @@ export function partitionBulkAssignmentTargets<
     unknown,
     uninstalled,
     primary: [...installed, ...unknown],
+    hasInstallStateData: true,
   };
 }
 
@@ -387,6 +413,8 @@ export function summarizeBulkAssignmentExecution(
     const result = tracker.byKey[key];
     if (!result) {
       unreportedItemIds.push(item.id);
+      pendingVerificationCount += 1;
+      responseLostCount += 1;
       continue;
     }
     reportedCount += 1;
@@ -453,8 +481,8 @@ export function selectRetryableBulkAssignmentIds(
   for (const item of uniqueItems) {
     const key = bulkAssignmentResultKey(item.id, plan.target);
     const result = tracker?.byKey[key];
+    // Unreported items have unknown commit status and must be verified read-only first, never pre-selected for retry.
     if (!result) {
-      if (mode === "unfinished") retryIds.push(item.id);
       continue;
     }
     const authoritative = toAuthoritativeAssignmentStatus(result.status);
@@ -569,6 +597,25 @@ function classifyMutationThrowStatus(
     }
   }
   return "pending_verification";
+}
+
+function buildReceiptItemMap(
+  items: readonly BatchAssignmentReceiptItem[],
+): Map<string, BatchAssignmentReceiptItem> {
+  const map = new Map<string, BatchAssignmentReceiptItem>();
+  for (const entry of items) {
+    const existing = map.get(entry.id);
+    if (!existing) {
+      map.set(entry.id, entry);
+    } else if (existing.status !== entry.status) {
+      map.set(entry.id, {
+        id: entry.id,
+        status: "pending_verification",
+        verificationReason: "response_lost",
+      });
+    }
+  }
+  return map;
 }
 
 function countAuthoritativeResults(
@@ -732,6 +779,9 @@ export async function executeBatchAssignmentWithSnapshot(
 
   let committedSnapshotId: string | null = null;
   let responseOperationId: string | null = plan.operationId ?? null;
+  let responseOperationMismatch = false;
+  let responseContractVersion: number | undefined;
+  let responseSubmittedCount: number | undefined;
   let receiptItemsById: Map<string, BatchAssignmentReceiptItem> | null = null;
   let mutateThrew = false;
   let mutateFailureStatus: "failed" | "conflict" | "pending_verification" =
@@ -765,14 +815,34 @@ export async function executeBatchAssignmentWithSnapshot(
         ...(plan.operationId ? { operationId: plan.operationId } : {}),
         ...(plan.preconfigureOnly ? { preconfigureOnly: true } : {}),
       });
-      committedSnapshotId = response?.snapshotId ?? null;
-      if (response?.operationId) {
-        responseOperationId = response.operationId;
-      }
-      if (response?.items) {
-        receiptItemsById = new Map(
-          response.items.map((entry) => [entry.id, entry]),
-        );
+      responseContractVersion = response?.contractVersion;
+      const hasStructuredPayload =
+        response?.items !== undefined ||
+        (response?.contractVersion !== undefined &&
+          response.contractVersion >= 2);
+      const operationIdMismatch = Boolean(
+        plan.operationId &&
+          (response?.operationId !== undefined
+            ? response.operationId !== plan.operationId
+            : hasStructuredPayload),
+      );
+      if (operationIdMismatch) {
+        responseOperationMismatch = true;
+      } else {
+        committedSnapshotId = response?.snapshotId ?? null;
+        if (response?.operationId) {
+          responseOperationId = response.operationId;
+        }
+        if (
+          typeof response?.submittedCount === "number" &&
+          Number.isFinite(response.submittedCount) &&
+          response.submittedCount >= 0
+        ) {
+          responseSubmittedCount = Math.floor(response.submittedCount);
+        }
+        if (response?.items) {
+          receiptItemsById = buildReceiptItemMap(response.items);
+        }
       }
     } catch (error) {
       mutateThrew = true;
@@ -789,11 +859,17 @@ export async function executeBatchAssignmentWithSnapshot(
     }
   }
 
+  const hasStructuredReceipt =
+    !responseOperationMismatch &&
+    (receiptItemsById !== null || (responseContractVersion ?? 0) >= 2);
+
+  let evidencedSubmittedCount = 0;
   const results: BulkAssignmentResult[] = [];
   for (const item of plannedItems) {
     const preStatus = preStatuses.get(item.id);
     let status: BulkAssignmentResultStatus;
     let verificationReason: PendingVerificationReason | undefined;
+    let itemHadSubmissionEvidence = false;
 
     if (preStatus) {
       status = preStatus;
@@ -802,86 +878,122 @@ export async function executeBatchAssignmentWithSnapshot(
       if (status === "pending_verification") {
         verificationReason = "response_lost";
       }
-    } else if (readbackFailed) {
-      const receiptItem = receiptItemsById?.get(item.id);
-      if (
-        receiptItem &&
-        (receiptItem.status === "conflict" ||
-          receiptItem.status === "drift" ||
-          receiptItem.status === "read_only" ||
-          receiptItem.status === "failed" ||
-          receiptItem.status === "unchanged")
-      ) {
-        status = receiptItem.status;
-      } else {
-        status = "pending_verification";
-        verificationReason =
-          receiptItem?.verificationReason ??
-          (committedSnapshotId !== null || receiptItem?.status === "confirmed"
-            ? "submitted_readback_failed"
-            : "response_lost");
-      }
     } else {
-      const current = currentById.get(item.id);
-      const observed = observedAfter?.find((entry) => entry.id === item.id);
       const receiptItem = receiptItemsById?.get(item.id);
-      const identityValid = Boolean(
-        current && observed && identityMatchesAfterWrite(current, observed),
-      );
-      const expectedApps = current
-        ? { ...current.apps, [plan.target]: plan.enabled }
-        : undefined;
-      const appsMatchExpected = Boolean(
-        current && observed && sameApps(observed.apps, expectedApps),
-      );
-      const appsStillOriginal = Boolean(
-        current && observed && sameApps(observed.apps, current.apps),
-      );
+      const hasItemCommitEvidence =
+        !responseOperationMismatch &&
+        (hasStructuredReceipt
+          ? receiptItem?.status === "confirmed"
+          : committedSnapshotId !== null);
+      const hasItemSubmittedReadbackPendingEvidence =
+        !responseOperationMismatch &&
+        receiptItem?.status === "pending_verification" &&
+        (receiptItem.verificationReason === "submitted_readback_failed" ||
+          (receiptItem.verificationReason === undefined &&
+            committedSnapshotId !== null));
+      itemHadSubmissionEvidence =
+        hasItemCommitEvidence || hasItemSubmittedReadbackPendingEvidence;
 
-      if (
-        receiptItem &&
-        (receiptItem.status === "conflict" ||
-          receiptItem.status === "drift" ||
-          receiptItem.status === "read_only")
-      ) {
-        status = receiptItem.status;
-      } else if (receiptItem?.status === "pending_verification") {
-        status = "pending_verification";
-        verificationReason =
-          receiptItem.verificationReason ??
-          (committedSnapshotId !== null
-            ? "submitted_readback_failed"
-            : "response_lost");
-      } else if (receiptItem?.status === "unchanged") {
-        status =
-          current && observed && identityValid && appsMatchExpected
-            ? "unchanged"
-            : "conflict";
-      } else if (receiptItem?.status === "failed") {
-        if (identityValid && appsStillOriginal) {
-          status = "failed";
+      if (readbackFailed) {
+        if (
+          receiptItem &&
+          (receiptItem.status === "conflict" ||
+            receiptItem.status === "drift" ||
+            receiptItem.status === "read_only" ||
+            receiptItem.status === "failed" ||
+            receiptItem.status === "unchanged")
+        ) {
+          status = receiptItem.status;
         } else {
           status = "pending_verification";
-          verificationReason = "submitted_readback_failed";
+          verificationReason =
+            receiptItem?.verificationReason ??
+            (hasItemCommitEvidence
+              ? "submitted_readback_failed"
+              : "response_lost");
         }
-      } else if (current && observed && identityValid && appsMatchExpected) {
-        status = "confirmed";
-      } else if (
-        !observed ||
-        !identityValid ||
-        observed.readOnlyTargets?.includes(plan.target) ||
-        !appsStillOriginal
-      ) {
-        status = "conflict";
-      } else if (
-        committedSnapshotId !== null ||
-        receiptItem?.status === "confirmed"
-      ) {
-        status = "pending_verification";
-        verificationReason = "submitted_readback_failed";
       } else {
-        status = "failed";
+        const current = currentById.get(item.id);
+        const observed = observedAfter?.find((entry) => entry.id === item.id);
+        const identityValid = Boolean(
+          current && observed && identityMatchesAfterWrite(current, observed),
+        );
+        const expectedApps = current
+          ? { ...current.apps, [plan.target]: plan.enabled }
+          : undefined;
+        const appsMatchExpected = Boolean(
+          current && observed && sameApps(observed.apps, expectedApps),
+        );
+        const appsStillOriginal = Boolean(
+          current && observed && sameApps(observed.apps, current.apps),
+        );
+        const observedReadOnly = Boolean(
+          observed?.readOnlyTargets?.includes(plan.target),
+        );
+
+        if (
+          receiptItem &&
+          (receiptItem.status === "conflict" ||
+            receiptItem.status === "drift" ||
+            receiptItem.status === "read_only")
+        ) {
+          status = receiptItem.status;
+        } else if (receiptItem?.status === "pending_verification") {
+          status = "pending_verification";
+          verificationReason =
+            receiptItem.verificationReason ??
+            (committedSnapshotId !== null
+              ? "submitted_readback_failed"
+              : "response_lost");
+        } else if (receiptItem?.status === "failed") {
+          if (identityValid && observedReadOnly) {
+            status = "read_only";
+          } else if (identityValid && appsStillOriginal) {
+            status = "failed";
+          } else {
+            status = "pending_verification";
+            verificationReason = "submitted_readback_failed";
+          }
+        } else if (!observed || !identityValid) {
+          status = "conflict";
+        } else if (observedReadOnly) {
+          // Read-only observation takes priority over target value match.
+          status = "read_only";
+        } else if (receiptItem?.status === "unchanged") {
+          status = appsMatchExpected ? "unchanged" : "conflict";
+        } else if (hasItemCommitEvidence && appsMatchExpected) {
+          status = "confirmed";
+        } else if (appsMatchExpected) {
+          // Live value flipped to target without matching operation/item commit evidence.
+          status = "pending_verification";
+          verificationReason = "response_lost";
+        } else if (!appsStillOriginal) {
+          status = "conflict";
+        } else if (hasItemCommitEvidence) {
+          status = "pending_verification";
+          verificationReason = "submitted_readback_failed";
+        } else if (
+          responseOperationMismatch ||
+          (hasStructuredReceipt && !receiptItem)
+        ) {
+          status = "pending_verification";
+          verificationReason = "response_lost";
+        } else {
+          status = "failed";
+        }
       }
+    }
+
+    if (
+      !preStatus &&
+      !mutateThrew &&
+      !responseOperationMismatch &&
+      itemHadSubmissionEvidence &&
+      (status === "confirmed" ||
+        (status === "pending_verification" &&
+          verificationReason === "submitted_readback_failed"))
+    ) {
+      evidencedSubmittedCount += 1;
     }
 
     const result: BulkAssignmentResult = {
@@ -898,6 +1010,10 @@ export async function executeBatchAssignmentWithSnapshot(
     onResult?.(result);
   }
 
+  const submittedCount =
+    responseSubmittedCount !== undefined
+      ? Math.min(evidencedSubmittedCount, responseSubmittedCount)
+      : evidencedSubmittedCount;
   const counts = countAuthoritativeResults(results);
   const canNotifyUndo =
     committedSnapshotId !== null &&
@@ -910,7 +1026,7 @@ export async function executeBatchAssignmentWithSnapshot(
     committedSnapshotId,
     changedCount: counts.confirmedNetChangedCount,
     operationId: responseOperationId,
-    submittedCount: toMutate.length,
+    submittedCount,
     confirmedNetChangedCount: counts.confirmedNetChangedCount,
     unchangedCount: counts.unchangedCount,
     pendingVerificationCount: counts.pendingVerificationCount,
@@ -942,8 +1058,14 @@ export async function reconcilePendingAssignment(
   if (plan.operationId && queryOperation) {
     receipt = await queryOperation(plan.operationId);
   }
-  const receiptById = receipt
-    ? new Map(receipt.items.map((entry) => [entry.id, entry]))
+  const validReceipt =
+    receipt != null &&
+    Boolean(plan.operationId) &&
+    receipt.operationId === plan.operationId
+      ? receipt
+      : null;
+  const receiptById = validReceipt
+    ? buildReceiptItemMap(validReceipt.items)
     : null;
   const fresh = await read();
 
@@ -966,6 +1088,12 @@ export async function reconcilePendingAssignment(
     const appsStillOriginal = Boolean(
       observed && sameApps(observed.apps, baseline.apps),
     );
+    const observedReadOnly = Boolean(
+      observed?.readOnlyTargets?.includes(plan.target),
+    );
+    const baselineAlreadyTarget = baseline.apps[plan.target] === plan.enabled;
+    const hasPerItemCommitEvidence =
+      validReceipt !== null && receiptItem?.status === "confirmed";
 
     if (
       receiptItem &&
@@ -978,26 +1106,37 @@ export async function reconcilePendingAssignment(
       status = "pending_verification";
       verificationReason =
         receiptItem.verificationReason ??
-        (receipt?.snapshotId ? "submitted_readback_failed" : "response_lost");
+        (validReceipt?.snapshotId
+          ? "submitted_readback_failed"
+          : "response_lost");
     } else if (receiptItem?.status === "failed") {
-      if (identityValid && appsStillOriginal) {
+      if (identityValid && observedReadOnly) {
+        status = "read_only";
+      } else if (identityValid && appsStillOriginal) {
         status = "failed";
       } else {
         status = "pending_verification";
         verificationReason = "submitted_readback_failed";
       }
-    } else if (receiptItem?.status === "unchanged") {
-      status =
-        observed && identityValid && observed.apps[plan.target] === plan.enabled
-          ? "unchanged"
-          : "conflict";
     } else if (!observed || !identityValid) {
       status = "conflict";
-    } else if (observed.readOnlyTargets?.includes(plan.target)) {
+    } else if (observedReadOnly) {
+      // Read-only observation takes priority over target value match.
       status = "read_only";
+    } else if (receiptItem?.status === "unchanged") {
+      status = appsMatchExpected ? "unchanged" : "conflict";
     } else if (appsMatchExpected) {
-      status =
-        baseline.apps[plan.target] === plan.enabled ? "unchanged" : "confirmed";
+      if (baselineAlreadyTarget) {
+        status = "unchanged";
+      } else if (hasPerItemCommitEvidence) {
+        status = "confirmed";
+      } else if (receipt === null && plan.operationId && queryOperation) {
+        // Backend explicitly confirmed this operation never ran, yet live value changed externally.
+        status = "conflict";
+      } else {
+        status = "pending_verification";
+        verificationReason = "response_lost";
+      }
     } else if (!appsStillOriginal) {
       status = "conflict";
     } else if (receipt === null && plan.operationId && queryOperation) {
@@ -1006,7 +1145,7 @@ export async function reconcilePendingAssignment(
       status = "failed";
     } else {
       status = "pending_verification";
-      verificationReason = receipt?.snapshotId
+      verificationReason = hasPerItemCommitEvidence
         ? "submitted_readback_failed"
         : "response_lost";
     }

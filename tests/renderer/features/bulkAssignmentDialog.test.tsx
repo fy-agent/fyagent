@@ -85,7 +85,8 @@ describe("bulk assignment selection and confirmation", () => {
     expect(close).toHaveBeenCalledOnce();
     expect(execute).not.toHaveBeenCalled();
   });
-  it("does not offer the same confirmation again when execution returns no row results", async () => {
+
+  it("does not offer the same confirmation or blind retry when execution returns no row results", async () => {
     const user = userEvent.setup();
     const execute = vi.fn<
       (
@@ -115,7 +116,8 @@ describe("bulk assignment selection and confirmation", () => {
       screen.queryByRole("button", { name: "确认执行 · 1" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "选择未完成项重新预览" }),
-    ).toBeEnabled();
+      screen.queryByRole("button", { name: "选择未完成项重新预览" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "刷新核对" })).toBeEnabled();
   });
 });
