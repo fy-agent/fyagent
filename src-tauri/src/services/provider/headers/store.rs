@@ -20,11 +20,13 @@ use std::{
     sync::Arc,
 };
 
+type RouteVerifier = fn(&Database) -> Result<String, AppError>;
+
 #[derive(Clone)]
 pub(crate) struct HeaderContext {
     incarnation: String,
     vault: Option<Arc<LocalEncryptedVaultBackend>>,
-    verifier: Option<fn(&Database) -> Result<String, AppError>>,
+    verifier: Option<RouteVerifier>,
 }
 
 impl HeaderContext {
@@ -35,10 +37,7 @@ impl HeaderContext {
             verifier: None,
         }
     }
-    pub(crate) fn with_verifier(
-        mut self,
-        verifier: fn(&Database) -> Result<String, AppError>,
-    ) -> Self {
+    pub(crate) fn with_verifier(mut self, verifier: RouteVerifier) -> Self {
         self.verifier = Some(verifier);
         self
     }
