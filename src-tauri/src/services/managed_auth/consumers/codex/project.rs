@@ -41,6 +41,7 @@ pub(crate) fn live_codex_requires_restart_for_app(app_state: &AppState) -> bool 
     let runtime =
         tauri::async_runtime::block_on(app_state.codex_desktop_service.get_runtime_status());
     live_codex_requires_restart_after_write(runtime.as_ref().ok())
+        || crate::services::provider::codex_client_catalog::auth_server_may_be_running()
 }
 
 pub(crate) fn project_under_guard(

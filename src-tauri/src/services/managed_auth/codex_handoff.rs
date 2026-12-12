@@ -378,6 +378,9 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         if !outcome.wrote_auth {
             return Err(STALE);
         }
+        // Projected files establish local state, not the identity billed on
+        // the first real request. Keep the operation partial until corroborated.
+        outcome.outcome = ManagedAuthMutationOutcome::Partial;
         outcome.pending_restart = needs_restart();
         outcome.reason = outcome.pending_restart.then_some(Reason::PendingRestart);
         if outgoing.is_some() && outcome.pending_restart {
@@ -535,7 +538,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             status: if pending_restart {
                 ConnectionStatus::PendingRestart
             } else {
-                ConnectionStatus::Connected
+                ConnectionStatus::Checking
             },
             request_mode: ManagedAuthRequestMode::Unknown,
             request_provider_label: None,

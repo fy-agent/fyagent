@@ -256,21 +256,54 @@ where
                 self.apply_codex_official_projection(request)
             }
             super::ManagedAuthConnectionAction::Restart => {
-                if let Some(mut connection) = self
+                let mut connection = self
                     .repository
                     .list_connections()
                     .map_err(ManagedAuthErrorDto::from_core)?
                     .into_iter()
-                    .find(|row| row.connection_id == request.connection_id)
+                    .find(|row| {
+                        row.connection_id == request.connection_id
+                            && row.consumer == ManagedAuthConsumer::Codex
+                            && row.pending_restart
+                    })
+                    .ok_or_else(|| {
+                        ManagedAuthErrorDto::from_reason(
+                            ManagedAuthReasonCode::ConnectionUnavailable,
+                        )
+                    })?;
+                if self
+                    .with_app_state(live_codex_requires_restart_for_app)
+                    .unwrap_or(true)
                 {
-                    connection.pending_restart = false;
-                    connection.status = ConnectionStatus::Connected;
-                    connection.updated_at = chrono::Utc::now().timestamp();
-                    self.repository
-                        .upsert_connection(&connection)
-                        .map_err(ManagedAuthErrorDto::from_core)?;
+                    return Ok(self.mutation_result(
+                        ManagedAuthMutationOutcome::Partial,
+                        Some(ManagedAuthReasonCode::PendingRestart),
+                    ));
                 }
-                Ok(self.mutation_result(ManagedAuthMutationOutcome::Completed, None))
+                let live = super::consumers::codex::observe_codex_home(&self.codex_home());
+                if live.connection_revision() != request.expected_revision {
+                    return Err(ManagedAuthErrorDto::from_reason(
+                        ManagedAuthReasonCode::ExternalChangeDetected,
+                    ));
+                }
+                connection.pending_restart = false;
+                connection.status = if connection.credential_id.is_some() {
+                    ConnectionStatus::Checking
+                } else {
+                    ConnectionStatus::Disconnected
+                };
+                connection.updated_at = chrono::Utc::now().timestamp();
+                self.repository
+                    .upsert_connection(&connection)
+                    .map_err(ManagedAuthErrorDto::from_core)?;
+                Ok(self.mutation_result(
+                    if connection.credential_id.is_some() {
+                        ManagedAuthMutationOutcome::Partial
+                    } else {
+                        ManagedAuthMutationOutcome::Completed
+                    },
+                    None,
+                ))
             }
             _ => Err(ManagedAuthErrorDto::from_reason(
                 ManagedAuthReasonCode::ProviderNotSupported,

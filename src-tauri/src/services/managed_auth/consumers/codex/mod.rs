@@ -84,6 +84,11 @@ pub(crate) fn connection_summary(
         ManagedAuthConnectionState::Unavailable
     } else if pending_restart {
         ManagedAuthConnectionState::PendingRestart
+    } else if live_matches_bound
+        && connection
+            .is_some_and(|c| c.status == crate::services::managed_auth::ConnectionStatus::Checking)
+    {
+        ManagedAuthConnectionState::Checking
     } else if live_matches_bound {
         ManagedAuthConnectionState::Connected
     } else {

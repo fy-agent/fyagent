@@ -432,3 +432,22 @@ fn codex_handoff_another_process_holds_the_lock() {
     assert_eq!(f.switch(), Err(ManagedAuthReasonCode::OperationConflict));
     assert!(!f.service.config_dir.join("codex-handoff-v1.json").exists());
 }
+
+#[test]
+fn codex_handoff_restart_without_runtime_evidence_stays_pending() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let mut connection = f.service.repository.list_connections().unwrap().remove(0);
+    connection.pending_restart = true;
+    connection.status = ConnectionStatus::PendingRestart;
+    f.service.repository.upsert_connection(&connection).unwrap();
+    let request = ManagedAuthConnectionActionRequest {
+        connection_id: connection.connection_id,
+        expected_revision: observe_codex_home(&f.service.codex_home()).connection_revision(),
+        action: ManagedAuthConnectionAction::Restart,
+        account_id: None,
+    };
+    let result = f.service.apply_prepared_connection_action(&request);
+    assert!(result.is_err() || result.unwrap().outcome != ManagedAuthMutationOutcome::Completed);
+    assert!(f.service.repository.list_connections().unwrap()[0].pending_restart);
+}
