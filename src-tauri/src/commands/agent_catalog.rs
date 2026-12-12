@@ -1831,6 +1831,9 @@ mod tests {
             "get_usage_quota_channel",
             "get_curated_skill_scenes",
             "preview_discoverable_skill",
+            "managed_auth_confirm_login",
+            "preview_legacy_snapshot_cleanup",
+            "confirm_legacy_snapshot_cleanup",
             "list_change_snapshots",
             "undo_change_snapshot",
             "batch_toggle_skill_app",
@@ -1838,7 +1841,7 @@ mod tests {
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 449, "review intentional handler changes");
+        assert_eq!(registered.len(), 452, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

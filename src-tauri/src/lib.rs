@@ -2129,6 +2129,8 @@ pub fn run() {
             commands::get_change_job,
             commands::list_recoverable_change_jobs,
             commands::list_change_snapshots,
+            commands::preview_legacy_snapshot_cleanup,
+            commands::confirm_legacy_snapshot_cleanup,
             commands::undo_change_snapshot,
             commands::batch_toggle_skill_app,
             commands::batch_toggle_mcp_app,

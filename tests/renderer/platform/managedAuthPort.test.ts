@@ -58,6 +58,23 @@ describe("Tauri managed auth port", () => {
       sessionId: SESSION_ID,
     });
 
+    const confirmationId = "12345678-1234-4abc-8def-123456789012";
+    invoke.mockResolvedValueOnce(
+      deviceLoginSessionFixture({
+        stage: "saving_account",
+        canCancel: false,
+        userCode: null,
+        verificationUri: null,
+        expiresAt: null,
+      }),
+    );
+    await port.confirmLogin(SESSION_ID, confirmationId);
+    expect(invoke).toHaveBeenLastCalledWith("managed_auth_confirm_login", {
+      sessionId: SESSION_ID,
+      confirmationId,
+    });
+    await expect(port.confirmLogin(SESSION_ID, "bad")).rejects.toThrow();
+
     invoke.mockResolvedValueOnce(
       deviceLoginSessionFixture({
         stage: "cancelled",

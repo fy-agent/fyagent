@@ -22,6 +22,7 @@ import {
   formatSnapshotAppLabel,
   formatUndoErrorMessage,
 } from "./formatters";
+import { LegacyCleanup } from "./LegacyCleanup";
 import { invalidateAfterSnapshotUndo } from "./invalidateAfterUndo";
 import {
   enterConflictModalPause,
@@ -463,6 +464,16 @@ export function ChangeHistoryDialog({
             </div>
           )}
 
+          {open && !isBrowserPreview ? (
+            <LegacyCleanup
+              disabled={undoingId !== null || forcePending}
+              onChange={() =>
+                void queryClient.invalidateQueries({
+                  queryKey: SNAPSHOT_LIST_KEY,
+                })
+              }
+            />
+          ) : null}
           {onOpenDatabaseRecovery ? (
             <div className="fy-change-history-recovery-hint">
               <span>

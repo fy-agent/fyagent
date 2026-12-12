@@ -78,6 +78,8 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
   };
 
   return {
+    previewLegacyCleanup: rejectNativeOnly,
+    confirmLegacyCleanup: rejectNativeOnly,
     list: async (limit = 30) =>
       snapshots.slice(0, Math.max(1, limit)).map(cloneSummary),
     undo: async (

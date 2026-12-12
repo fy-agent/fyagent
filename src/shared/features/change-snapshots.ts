@@ -45,7 +45,21 @@ export interface BatchToggleAssignmentResult {
   snapshotId: string | null;
 }
 
+export interface LegacyCleanupPreview {
+  previewId: string;
+  legacySnapshots: number;
+  affectedFiles: number;
+  bytes: number;
+  pendingCleanup: boolean;
+}
+export interface LegacyCleanupReceipt {
+  status: "cleaned" | "pending" | "empty" | "stale";
+  removedSnapshots: number;
+  removedFiles: number;
+}
 export interface ChangeSnapshotsPort {
+  previewLegacyCleanup(): Promise<LegacyCleanupPreview>;
+  confirmLegacyCleanup(previewId: string): Promise<LegacyCleanupReceipt>;
   list(limit?: number): Promise<ChangeSnapshotSummary[]>;
   undo(
     snapshotId: string,
