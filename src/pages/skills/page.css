@@ -62,15 +62,49 @@
   font-weight: 650;
 }
 
-@media (max-width: 760px) {
-  .fy-skills-page > .fy-feature-header {
-    grid-template-columns: minmax(0, 1fr);
-    align-items: start;
+@media (max-width: 1024px) {
+  .fy-skills-page {
+    padding: 14px 16px;
   }
 
-  .fy-skills-page > .fy-feature-header > .fy-feature-tabs,
+  .fy-skills-page > .fy-feature-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin-bottom: 8px;
+  }
+
   .fy-skills-page > .fy-feature-header > .fy-feature-actions {
-    grid-column: 1;
+    margin-left: auto;
+  }
+
+  .fy-skills-page .fy-feature-toolbar.fy-installed-toolbar {
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .fy-skills-page .fy-feature-panel {
+    padding: 12px 14px;
+  }
+
+  .fy-skills-page .fy-matrix-scroll {
+    max-width: 100%;
+    overflow: auto;
+  }
+
+  .fy-skills-page .fy-matrix-sticky-col {
+    min-width: 128px;
+    max-width: 176px;
+  }
+
+  .fy-skills-page .fy-matrix-target-col {
+    min-width: 78px;
+  }
+}
+
+@media (max-width: 760px) {
+  .fy-skills-page > .fy-feature-header > .fy-feature-actions {
     justify-content: flex-start;
     margin-left: 0;
   }

@@ -39,7 +39,7 @@
 }
 .fy-control-button-danger {
   color: var(--fy-danger-text);
-  border-color: var(--fy-danger-text);
+  border-color: var(--fy-danger-border);
   background: var(--fy-danger-surface);
 }
 .fy-control-button-danger:hover:not(:disabled) {
@@ -62,7 +62,12 @@
   color: var(--fy-text);
   font: inherit;
   font-size: 13px;
+  line-height: 1.35;
   background: var(--fy-surface-input);
+}
+.fy-control-input,
+.fy-control-select {
+  height: 38px;
 }
 .fy-control-input[aria-invalid="true"],
 .fy-control-select[aria-invalid="true"],
@@ -156,6 +161,8 @@
 }
 .fy-control-field {
   display: grid;
+  align-content: start;
+  align-self: start;
   gap: 6px;
   min-width: 0;
   color: var(--fy-text-secondary);
@@ -191,30 +198,35 @@
 }
 .fy-control-switch {
   position: relative;
+  flex: 0 0 auto;
   width: 36px;
   height: 20px;
   padding: 0;
   border: 0;
   border-radius: var(--fy-radius-pill);
-  background: var(--fy-bg);
+  background: var(--fy-switch-track-off);
   box-shadow: inset 0 0 0 1px var(--fy-border-strong);
   cursor: pointer;
 }
 .fy-control-switch[data-state="checked"] {
-  background: var(--fy-accent);
+  background: var(--fy-switch-track-on);
+  box-shadow: inset 0 0 0 1px var(--fy-accent);
 }
 .fy-control-switch-thumb {
   display: block;
   width: 16px;
   height: 16px;
   border-radius: var(--fy-radius-circle);
-  background: var(--fy-text);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  background: var(--fy-switch-thumb-off);
+  box-shadow:
+    0 1px 2px rgba(15, 36, 56, 0.28),
+    inset 0 0 0 1px rgba(73, 107, 133, 0.22);
   transform: translateX(2px);
   transition: transform var(--fy-motion-content) var(--fy-motion-ease);
 }
 .fy-control-switch[data-state="checked"] .fy-control-switch-thumb {
-  background: var(--fy-accent-ink);
+  background: var(--fy-switch-thumb-on);
+  box-shadow: 0 1px 3px rgba(15, 36, 56, 0.28);
   transform: translateX(18px);
 }
 .fy-control-checkbox {
@@ -278,6 +290,8 @@
   color: var(--fy-accent-text);
   font-size: 12px;
   background: var(--fy-selected);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .fy-control-notice-error {
   color: var(--fy-danger-text);
@@ -302,8 +316,9 @@
   display: grid;
   place-items: center;
   align-content: center;
-  min-height: 260px;
-  padding: 34px;
+  gap: 6px;
+  min-height: min(220px, 100%);
+  padding: 24px 20px;
   text-align: center;
 }
 .fy-control-empty h2 {
@@ -312,8 +327,9 @@
 }
 .fy-control-empty p {
   max-width: 520px;
-  margin: 8px 0 18px;
+  margin: 6px 0 14px;
   color: var(--fy-text-secondary);
+  overflow-wrap: anywhere;
 }
 .fy-control-dialog-overlay {
   position: fixed;
@@ -325,13 +341,13 @@
 }
 .fy-control-dialog {
   position: fixed;
-  z-index: 201;
+  z-index: 200;
   top: 50%;
   left: 50%;
   display: flex;
   flex-direction: column;
   width: min(480px, calc(100vw - 32px));
-  max-height: min(84vh, 760px);
+  max-height: min(calc(100dvh - 32px), 760px);
   overflow: visible;
   border: 1px solid transparent;
   border-radius: var(--fy-radius-dialog);
@@ -342,11 +358,13 @@
   background: transparent;
   transform: translate(-50%, -50%);
 }
+.fy-control-dialog:focus {
+  outline: none;
+}
 .fy-dialog-material {
   position: absolute;
   inset: -1px;
   z-index: -1;
-  isolation: isolate;
   pointer-events: none;
   border: 0;
   border-radius: inherit;
@@ -358,16 +376,18 @@
   inset: 0;
   border-radius: inherit;
   pointer-events: none;
-  isolation: isolate;
 }
 .fy-dialog-source-material {
   opacity: 0;
 }
 .fy-dialog-target-material {
   border: 1px solid var(--fy-border-strong);
+  background-color: var(--fy-dialog-surface);
   box-shadow: var(--fy-glass-shadow);
 }
 .fy-dialog-foreground {
+  position: relative;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -383,13 +403,13 @@
 .fy-frosted-surface {
   position: absolute;
   inset: 0;
-  z-index: -1;
+  z-index: 0;
   border-radius: inherit;
   pointer-events: none;
   background-color: var(--fy-dialog-surface);
-  background-image: var(--fy-glass-sheen);
-  backdrop-filter: blur(var(--fy-surface-blur)) saturate(1.08);
-  -webkit-backdrop-filter: blur(var(--fy-surface-blur)) saturate(1.08);
+  background-image: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 .fy-frosted-surface > span {
   display: block;
@@ -419,7 +439,7 @@
   (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
 ) {
   .fy-frosted-surface {
-    background: var(--fy-surface-opaque);
+    background: var(--fy-dialog-surface);
   }
 }
 @media (prefers-reduced-transparency: reduce) {
@@ -428,7 +448,7 @@
     -webkit-backdrop-filter: none;
   }
   .fy-frosted-surface {
-    background: var(--fy-surface-opaque);
+    background: var(--fy-dialog-surface);
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
   }
@@ -462,11 +482,13 @@
   width: min(720px, calc(100vw - 32px));
 }
 .fy-control-dialog-content {
+  flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
   overflow-wrap: break-word;
   word-break: normal;
+  padding-bottom: 16px;
   scrollbar-gutter: stable;
 }
 .fy-control-dialog-content {
@@ -488,22 +510,84 @@
 .fy-control-dialog-content:last-child {
   padding-bottom: 20px;
 }
+.fy-control-dialog-content:empty {
+  flex: 0 0 0;
+  padding: 0;
+  overflow: hidden;
+}
 .fy-control-dialog-header {
-  padding: 20px 24px 0;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 14px 24px;
+  border-bottom: 1px solid var(--fy-divider);
+  background: var(--fy-dialog-surface);
+}
+.fy-dialog-foreground:not(:has(.fy-control-dialog-body))
+  .fy-control-dialog-header {
+  border-bottom: 0;
+  padding-bottom: 16px;
+}
+.fy-control-dialog-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-height: min(32dvh, 148px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.fy-control-dialog-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  margin-top: -2px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--fy-radius-control);
+  background: transparent;
+  color: var(--fy-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color var(--fy-motion-control) var(--fy-motion-ease),
+    border-color var(--fy-motion-control) var(--fy-motion-ease),
+    color var(--fy-motion-control) var(--fy-motion-ease);
+}
+.fy-control-dialog-close:hover:not(:disabled) {
+  border-color: var(--fy-border);
+  background: var(--fy-surface-hover);
+  color: var(--fy-text);
+}
+.fy-control-dialog-close:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 .fy-control-dialog-title {
   margin: 0;
   font-size: var(--fy-font-dialog-title);
   font-weight: var(--fy-weight-semibold);
   line-height: var(--fy-line-heading);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .fy-control-dialog-description {
   margin: 8px 0 0;
   color: var(--fy-text-secondary);
   font-size: var(--fy-font-control);
   line-height: var(--fy-line-body);
-  overflow-wrap: break-word;
-  word-break: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.fy-control-dialog-body-description {
+  margin: 0 0 12px;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-control);
+  line-height: var(--fy-line-body);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .fy-control-dialog-body {
   padding: 16px 24px 0;
@@ -517,11 +601,13 @@
 .fy-control-dialog-actions {
   display: flex;
   flex: 0 0 auto;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
   gap: 8px;
-  padding: 20px 24px;
+  padding: 14px 24px;
+  border-top: 1px solid var(--fy-divider);
+  background: var(--fy-dialog-surface);
   overflow: visible;
   isolation: isolate;
 }
@@ -540,6 +626,41 @@
 }
 .fy-control-dialog-actions .fy-control-button:disabled {
   transform: none !important;
+}
+@media (max-height: 420px) {
+  .fy-control-dialog {
+    max-height: min(calc(100dvh - 16px), 760px);
+  }
+  .fy-control-dialog-header {
+    padding: 10px 14px 8px 16px;
+  }
+  .fy-control-dialog-heading {
+    max-height: calc(var(--fy-font-dialog-title) * var(--fy-line-heading) * 3);
+  }
+  .fy-control-dialog-content {
+    padding-bottom: 10px;
+  }
+  .fy-control-dialog-body {
+    padding: 10px 16px 0;
+  }
+  .fy-control-dialog-actions {
+    padding: 8px 16px;
+  }
+}
+/* Separate the destructive whole-database restore trigger from the Close button. */
+.fy-control-dialog:has([data-testid="change-history-dialog"])
+  .fy-control-dialog-actions
+  > :first-child:not(:last-child) {
+  margin-right: auto;
+  border-color: var(--fy-danger-border);
+  color: var(--fy-danger-text);
+  background: var(--fy-danger-surface);
+}
+.fy-control-dialog:has([data-testid="change-history-dialog"])
+  .fy-control-dialog-actions
+  > :first-child:not(:last-child):hover:not(:disabled) {
+  border-color: var(--fy-danger-text);
+  background: var(--fy-danger-soft);
 }
 .fy-toast-host {
   position: fixed;

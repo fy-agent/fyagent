@@ -41,10 +41,17 @@ export type AssignmentPanelProps<T extends SkillTargetId> =
   | RadioAssignmentPanelProps<T>
   | CheckboxAssignmentPanelProps<T>;
 
+const DARK_MONOCHROME_TARGET_IDS: ReadonlySet<SkillTargetId> = new Set([
+  "codex",
+  "grokbuild",
+  "opencode",
+]);
+
 function TargetIcon({ id }: { id: SkillTargetId }) {
   return (
     <img
       className="fy-feature-assignment-icon"
+      data-monochrome={DARK_MONOCHROME_TARGET_IDS.has(id) ? "true" : undefined}
       src={getSkillTargetIcon(id)}
       alt=""
       aria-hidden="true"

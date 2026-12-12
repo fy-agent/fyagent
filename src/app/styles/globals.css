@@ -70,6 +70,11 @@ h4 {
   font-size: var(--fy-font-body);
 }
 
+:focus:not(:focus-visible),
+[data-fy-pointer-return="true"]:focus-visible {
+  outline: none;
+}
+
 :focus-visible {
   outline: 2px solid var(--fy-focus);
   outline-offset: 2px;

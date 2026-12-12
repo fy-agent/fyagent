@@ -381,6 +381,64 @@
   height: 20px;
   object-fit: contain;
 }
+:root[data-theme="dark"] .fy-feature-assignment-icon[data-monochrome="true"] {
+  padding: 2px;
+  border-radius: var(--fy-radius-checkbox);
+  background: var(--fy-brand-badge-surface);
+  box-shadow: inset 0 0 0 1px var(--fy-brand-badge-border);
+}
+:root[data-theme="dark"]
+  :is(
+    [data-agent-id="codex"],
+    [data-agent-id="grokbuild"],
+    [data-agent-id="opencode"],
+    [data-testid="model-target-codex"],
+    [data-testid="model-target-grokbuild"],
+    [data-testid="model-target-opencode"],
+    [aria-label="Codex 配置"],
+    [aria-label="Grok Build 配置"],
+    [aria-label="OpenCode 配置"]
+  )
+  .fy-catalog-brand-frame,
+:root[data-theme="dark"]
+  .fy-catalog-brand-frame:has(
+    > img[src*="codex"],
+    > img[src*="grokbuild"],
+    > img[src*="opencode"],
+    > img[src*="OpenAI"],
+    > img[src*="Grok"],
+    > img[src*="211E1E"]
+  ) {
+  border-radius: var(--fy-radius-brand);
+  background: var(--fy-brand-badge-surface);
+  box-shadow: inset 0 0 0 1px var(--fy-brand-badge-border);
+}
+:root[data-theme="dark"]
+  :is(
+    [data-agent-id="codex"],
+    [data-agent-id="grokbuild"],
+    [data-agent-id="opencode"],
+    [data-testid="model-target-codex"],
+    [data-testid="model-target-grokbuild"],
+    [data-testid="model-target-opencode"],
+    [aria-label="Codex 配置"],
+    [aria-label="Grok Build 配置"],
+    [aria-label="OpenCode 配置"]
+  )
+  .fy-catalog-brand-frame
+  .fy-catalog-brand-artwork,
+:root[data-theme="dark"]
+  .fy-catalog-brand-frame:has(
+    > img[src*="codex"],
+    > img[src*="grokbuild"],
+    > img[src*="opencode"],
+    > img[src*="OpenAI"],
+    > img[src*="Grok"],
+    > img[src*="211E1E"]
+  )
+  .fy-catalog-brand-artwork {
+  transform: scale(calc(var(--fy-catalog-optical-scale, 0.9) * 0.84));
+}
 .fy-feature-target-picker {
   display: grid;
   gap: 4px;
@@ -439,6 +497,7 @@
   flex-direction: column;
   gap: 16px;
   min-height: 0;
+  padding-bottom: 56px;
 }
 .fy-feature-discovery-scroll {
   display: grid;
@@ -449,6 +508,7 @@
   flex: 1 1 auto;
   overflow: auto;
   overscroll-behavior: contain;
+  padding-bottom: 56px;
   scrollbar-width: thin;
 }
 .fy-feature-detail-header {
@@ -667,6 +727,29 @@
   gap: 8px;
   font-size: 12px;
 }
+/* Workspace transfer export/import 6-cell grid alignment across dialog widths */
+.fy-transfer-body {
+  padding-bottom: 8px;
+}
+.fy-transfer-checks {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  align-items: stretch;
+}
+.fy-transfer-check-row {
+  min-height: 32px;
+  padding: 3px 4px;
+}
+@container fy-dialog (max-width: 720px) {
+  .fy-transfer-checks {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container fy-dialog (max-width: 460px) {
+  .fy-transfer-checks {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 1180px) {
   .fy-feature-master {
     grid-template-columns: minmax(220px, 0.72fr) minmax(350px, 1.28fr);

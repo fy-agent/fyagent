@@ -3,6 +3,7 @@ import {
   useCallback,
   useLayoutEffect,
   useRef,
+  useState,
   type ChangeEvent,
   type InputHTMLAttributes,
 } from "react";
@@ -39,9 +40,20 @@ export const Checkbox = forwardRef<HTMLInputElement, CheckboxProps>(
     forwardedRef,
   ) => {
     const innerRef = useRef<HTMLInputElement | null>(null);
-    const isIndeterminate =
-      checked === "indeterminate" || Boolean(indeterminate);
     const isControlled = checked !== undefined;
+    const propIndeterminate =
+      checked === "indeterminate" || Boolean(indeterminate);
+    const [uncontrolledMixedCleared, setUncontrolledMixedCleared] =
+      useState(false);
+    const [prevPropIndeterminate, setPrevPropIndeterminate] =
+      useState(propIndeterminate);
+    if (prevPropIndeterminate !== propIndeterminate) {
+      setPrevPropIndeterminate(propIndeterminate);
+      setUncontrolledMixedCleared(false);
+    }
+    const isIndeterminate = isControlled
+      ? propIndeterminate
+      : propIndeterminate && !uncontrolledMixedCleared;
     const nativeChecked = isIndeterminate ? false : checked;
 
     const assignRef = useCallback(
@@ -60,11 +72,14 @@ export const Checkbox = forwardRef<HTMLInputElement, CheckboxProps>(
       if (innerRef.current) {
         innerRef.current.indeterminate = isIndeterminate;
       }
-    });
+    }, [isIndeterminate, isControlled, nativeChecked]);
 
     const handleChange = (event: ChangeEvent<HTMLInputElement>) => {
       if (disabled) return;
       const nextChecked = event.currentTarget.checked;
+      if (!isControlled && isIndeterminate) {
+        setUncontrolledMixedCleared(true);
+      }
       onChange?.(event);
       onCheckedChange?.(nextChecked);
       if (isControlled && isIndeterminate && innerRef.current) {

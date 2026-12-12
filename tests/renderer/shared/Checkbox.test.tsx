@@ -173,6 +173,44 @@ describe("Checkbox", () => {
     expect(controlledMixed).toHaveAttribute("aria-checked", "mixed");
   });
 
+  it("clears mixed aria-checked and data-state when an uncontrolled indeterminate checkbox is toggled", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const onCheckedChange = vi.fn();
+
+    render(
+      <Checkbox
+        indeterminate
+        label="非受控混合态"
+        onChange={(event) => onChange(event.currentTarget.checked)}
+        onCheckedChange={onCheckedChange}
+      />,
+    );
+
+    const checkbox = screen.getByRole("checkbox", {
+      name: "非受控混合态",
+    }) as HTMLInputElement;
+    expect(checkbox.indeterminate).toBe(true);
+    expect(checkbox).toHaveAttribute("aria-checked", "mixed");
+    expect(checkbox).toHaveAttribute("data-state", "indeterminate");
+
+    await user.click(checkbox);
+    expect(checkbox.indeterminate).toBe(false);
+    expect(checkbox).toBeChecked();
+    expect(checkbox).not.toHaveAttribute("aria-checked", "mixed");
+    expect(checkbox).not.toHaveAttribute("data-state", "indeterminate");
+    expect(onChange).toHaveBeenNthCalledWith(1, true);
+    expect(onCheckedChange).toHaveBeenNthCalledWith(1, true);
+
+    await user.keyboard(" ");
+    expect(checkbox.indeterminate).toBe(false);
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).not.toHaveAttribute("aria-checked", "mixed");
+    expect(checkbox).not.toHaveAttribute("data-state", "indeterminate");
+    expect(onChange).toHaveBeenNthCalledWith(2, false);
+    expect(onCheckedChange).toHaveBeenNthCalledWith(2, false);
+  });
+
   it("supports keyboard focus and Space key toggling without activating on Enter", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();

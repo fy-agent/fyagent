@@ -16,7 +16,7 @@ import { PlayIcon } from "@phosphor-icons/react/dist/csr/Play";
 import { Dialog } from "../../../shared/ui/Dialog";
 import { Button } from "../../../shared/ui/Button";
 import { usePersistentVisibility } from "../../../shared/ui/PersistentSurface";
-import { Spinner } from "../../../shared/ui/primitives";
+import { Checkbox, Spinner } from "../../../shared/ui/primitives";
 import type { DialogOriginRef } from "../../../shared/ui/dialogOrigin";
 import { subscribeNativeFileDrop } from "../../../shared/platform/fileDrop";
 import { FailureFeedback } from "./FailureFeedback";
@@ -1331,8 +1331,7 @@ export function ImportPackageDialog({
                         cursor: bindingLocked ? "not-allowed" : "pointer",
                       }}
                     >
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={isChecked}
                         disabled={bindingLocked}
                         onChange={() =>

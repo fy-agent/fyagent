@@ -297,6 +297,7 @@ export function ChangeHistoryDialog({
         open={open}
         originRef={originRef}
         initialFocusRef={closeRef}
+        dismissible={undoingId === null && !forcePending}
         onOpenChange={(next) => {
           if (!next && undoingId === null && !forcePending) onClose();
         }}
@@ -307,6 +308,7 @@ export function ChangeHistoryDialog({
           <>
             {onOpenDatabaseRecovery ? (
               <Button
+                className="fy-control-button-danger"
                 aria-haspopup="dialog"
                 dialogOriginRef={databaseRecoveryOriginRef}
                 disabled={undoingId !== null || forcePending}
@@ -358,7 +360,14 @@ export function ChangeHistoryDialog({
           ) : null}
 
           {snapshotsQuery.isLoading ? (
-            <Spinner label="正在读取变更历史" />
+            <div
+              className="fy-change-history-loading"
+              role="status"
+              aria-live="polite"
+            >
+              <Spinner label="正在读取变更历史" />
+              <span>正在读取变更历史…</span>
+            </div>
           ) : snapshotsQuery.isError ? (
             <InlineNotice tone="warning">
               无法读取变更历史，请点击「刷新」重试。

@@ -38,29 +38,42 @@
 
 .fy-sessions-topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 12px 24px;
   border-bottom: 1px solid var(--fy-border);
   background: var(--fy-glass-structural);
   backdrop-filter: blur(12px);
-  min-height: 52px;
-  gap: 16px;
+  min-height: 54px;
+  gap: 10px 16px;
   flex-shrink: 0;
 }
 
 .fy-sessions-breadcrumb {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
+  align-items: baseline;
   gap: 8px;
   font-size: 13px;
   font-weight: 500;
   color: var(--fy-text-secondary);
+  min-width: 0;
+}
+
+.fy-sessions-breadcrumb > :first-child {
+  margin: 0;
+  font-size: var(--fy-font-page-title);
+  font-weight: var(--fy-weight-semibold);
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--fy-text);
 }
 
 .fy-sessions-breadcrumb .fy-crumb-current {
-  color: var(--fy-text);
-  font-weight: 600;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-control);
+  font-weight: var(--fy-weight-medium);
 }
 
 .fy-sessions-top-actions {
@@ -159,7 +172,7 @@
   transition: border-color var(--fy-motion-control) var(--fy-motion-ease);
 }
 
-.fy-sessions-search-input:focus {
+.fy-sessions-search-input:focus-visible {
   border-color: var(--fy-focus);
 }
 
@@ -355,7 +368,7 @@
 .fy-sessions-stream-container {
   flex: 1;
   overflow-y: auto;
-  padding: 20px 24px;
+  padding: 20px 24px 64px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -1112,7 +1125,7 @@
   width: 100%;
 }
 
-.fy-input-text:focus {
+.fy-input-text:focus-visible {
   border-color: var(--fy-focus);
 }
 
@@ -1394,26 +1407,32 @@
 /* ─── Mode Switcher & Multi-select Toolbar ───────────────────────── */
 
 .fy-sessions-mode-bar {
-  display: flex;
-  padding: 10px 16px 0;
-  gap: 8px;
-  background: var(--fy-surface-soft);
-  border-bottom: 1px solid var(--fy-border);
+  display: inline-flex;
+  align-items: center;
+  margin: 10px 14px 4px;
+  padding: 3px;
+  gap: 4px;
+  width: fit-content;
+  max-width: calc(100% - 28px);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-inset);
+  border: 1px solid var(--fy-border);
 }
 
 .fy-mode-tab {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
+  min-height: 30px;
+  padding: 4px 12px;
   font-size: 12px;
-  font-weight: 500;
-  border-radius: var(--fy-radius-compact) var(--fy-radius-compact) 0 0;
+  font-weight: var(--fy-weight-medium);
+  border-radius: var(--fy-radius-control);
   border: 1px solid transparent;
-  border-bottom: none;
   background: transparent;
   color: var(--fy-text-secondary);
   cursor: pointer;
+  white-space: nowrap;
   transition:
     color var(--fy-motion-control) var(--fy-motion-ease),
     background-color var(--fy-motion-control) var(--fy-motion-ease),
@@ -1426,10 +1445,11 @@
 }
 
 .fy-mode-tab.active {
-  color: var(--fy-brand-blue);
-  background: var(--fy-surface);
-  border-color: var(--fy-border);
-  font-weight: 600;
+  color: var(--fy-accent-text);
+  background: var(--fy-selected-bg);
+  border-color: var(--fy-selected-border);
+  box-shadow: var(--fy-selected-shadow);
+  font-weight: var(--fy-weight-semibold);
 }
 
 .fy-selection-toolbar {
