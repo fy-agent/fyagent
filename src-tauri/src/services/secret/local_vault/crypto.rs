@@ -179,6 +179,9 @@ pub(crate) struct VaultBinding {
 }
 
 impl VaultBinding {
+    pub(crate) fn handle(&self) -> crate::services::secret::SecretHandle {
+        crate::services::secret::SecretHandle::new(self.secret_ref.clone(), self.version.clone())
+    }
     pub(crate) fn purpose(&self) -> crate::services::secret::SecretPurpose {
         self.purpose.into()
     }

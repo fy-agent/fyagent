@@ -1979,6 +1979,15 @@ pub(crate) fn inspect_codex_intended_provider(
             switch_mode_code: environment.mode_code(),
         },
     )?;
+    let baseline_digest = if let Some(storage) = target.meta.as_ref().and_then(|m| m.native_storage)
+    {
+        digest_serializable(
+            "fyagent.change-plan.credential-placement.v1",
+            &(&baseline_digest, storage),
+        )?
+    } else {
+        baseline_digest
+    };
     Ok(CodexSwitchInspection {
         db_current_provider_id,
         device_current_provider_id,

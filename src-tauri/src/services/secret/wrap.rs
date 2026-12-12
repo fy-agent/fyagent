@@ -55,6 +55,15 @@ pub(crate) struct WrappedBinding {
     purpose: AllowedPurpose,
 }
 
+impl WrappedBinding {
+    pub(crate) fn handle(&self) -> SecretHandle {
+        self.record.clone()
+    }
+    pub(crate) fn purpose(&self) -> SecretPurpose {
+        self.purpose.into()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Entry {
@@ -236,11 +245,21 @@ impl<B: SecretBackend> WrapKeyStore<B> {
             _ => Err(VaultError::WrapKeyMissing),
         }
     }
+    #[cfg(test)]
     pub(crate) fn create_new(
         &self,
         operation_id: &str,
         expected_revision: u64,
         material: SecretMaterial,
+    ) -> Result<WrappedBinding, VaultError> {
+        self.create_with_admission(operation_id, expected_revision, material, |_| Ok(()))
+    }
+    pub(crate) fn create_with_admission(
+        &self,
+        operation_id: &str,
+        expected_revision: u64,
+        material: SecretMaterial,
+        admit: impl FnOnce(&WrappedBinding) -> Result<(), VaultError>,
     ) -> Result<WrappedBinding, VaultError> {
         let purpose = AllowedPurpose::try_from(material.purpose())?;
         validate_operation(operation_id)?;
@@ -284,6 +303,7 @@ impl<B: SecretBackend> WrapKeyStore<B> {
             binding: binding.clone(),
             sealed,
         });
+        admit(&binding)?;
         let actual = data.publish(&files, &meta, key, operation_id)?;
         if !actual
             .item(&binding)?

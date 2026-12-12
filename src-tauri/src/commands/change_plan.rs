@@ -74,15 +74,22 @@ pub async fn create_codex_provider_switch_plan(
 pub(crate) async fn create_codex_provider_upsert_plan(
     app_handle: AppHandle,
     request: ProviderQuickSetupRequest,
+    credential_storage: Option<crate::provider::ProviderStorageIntent>,
     request_header_draft: Option<HeaderDraft>,
 ) -> Result<ChangePlan, PlanCommandError> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle
             .try_state::<AppState>()
             .ok_or(ChangePlanErrorCode::Internal)?;
-        let provider = request
+        let mut provider = request
             .into_provider(&AppType::Codex)
             .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
+        if let Some(choice) = credential_storage {
+            provider
+                .meta
+                .get_or_insert_with(Default::default)
+                .native_storage = Some(choice);
+        }
         match request_header_draft {
             Some(draft) => ChangePlanService::plan_codex_upsert_with_headers(
                 &state,

@@ -103,7 +103,6 @@ pub use windows_runtime::{initialize_windows_user_context, WindowsStartupErrorCo
 
 use std::{
     collections::VecDeque,
-    fmt,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -132,28 +131,6 @@ fn set_windows_app_user_model_id(app: &tauri::AppHandle) {
     } else {
         log::debug!("Windows AppUserModelID 已设置为 {app_id}");
     }
-}
-
-pub(crate) struct RedactedUrl<'a> {
-    url: &'a str,
-    known_secrets: &'a [String],
-}
-
-impl fmt::Display for RedactedUrl<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&redact_url_for_log_with_secrets(
-            self.url,
-            self.known_secrets,
-        ))
-    }
-}
-
-/// 为持有确切认证材料的调用方提供优先精确匹配、再启发式兜底的 URL 脱敏。
-pub(crate) fn url_for_log_with_secrets<'a>(
-    url: &'a str,
-    known_secrets: &'a [String],
-) -> RedactedUrl<'a> {
-    RedactedUrl { url, known_secrets }
 }
 
 /// 已知密钥参与子串脱敏的最短长度：过短的值(如 "api")当作子串会误伤无关文本，

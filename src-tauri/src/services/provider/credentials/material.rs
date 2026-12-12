@@ -248,6 +248,9 @@ impl CredentialMaterial {
         values
     }
 
+    pub(super) fn api_key_only(&self) -> bool {
+        !self.inference_key.is_empty() && self.usage.is_none()
+    }
     pub(super) fn is_empty(&self) -> bool {
         self.inference_key.is_empty() && self.usage.is_none()
     }

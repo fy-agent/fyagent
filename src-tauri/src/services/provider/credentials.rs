@@ -15,6 +15,7 @@ use crate::services::secret::{
 };
 
 mod material;
+mod storage;
 use material::CredentialMaterial;
 
 const REF_KEY: &str = "credentialRef";
@@ -512,13 +513,7 @@ impl ProviderCredentials {
         db: &Database,
         record: &ProviderCredentialRecord,
     ) -> Result<CredentialMaterial, AppError> {
-        db.provider_secrets
-            .with_material(
-                &record.handle,
-                PURPOSE,
-                DecodeSecret::new(CredentialMaterial::decode),
-            )
-            .map_err(secret_error)?
+        storage::with_material(db, record, DecodeSecret::new(CredentialMaterial::decode))?
     }
 
     fn matches(
@@ -526,13 +521,11 @@ impl ProviderCredentials {
         record: &ProviderCredentialRecord,
         material: &CredentialMaterial,
     ) -> Result<bool, AppError> {
-        db.provider_secrets
-            .with_material(
-                &record.handle,
-                PURPOSE,
-                DecodeSecret::new(|bytes: &[u8]| material.matches(bytes)),
-            )
-            .map_err(secret_error)?
+        storage::with_material(
+            db,
+            record,
+            DecodeSecret::new(|bytes: &[u8]| material.matches(bytes)),
+        )?
     }
     fn record(db: &Database, provider: &Provider) -> Result<ProviderCredentialRecord, AppError> {
         let id = binding(provider).ok_or_else(invalid)?;
@@ -837,13 +830,18 @@ impl ProviderCredentials {
             }
         }
 
+        let choice = storage::selected(db, provider, existing.as_ref(), &material)?;
         // Resume an admitted create whose native write completed but whose
         // readback/DB cutover did not. Compare the freshly supplied material;
         // a handle alone never proves ownership of an uncertain native item.
         for pending in db
             .provider_credential_records()?
             .into_iter()
-            .filter(|record| record.provider_id == provider.id && record.status == "pending")
+            .filter(|record| {
+                record.provider_id == provider.id
+                    && record.status == "pending"
+                    && storage::can_resume(record, choice)
+            })
         {
             match Self::matches(db, &pending, &material) {
                 Ok(true) => {
@@ -859,21 +857,7 @@ impl ProviderCredentials {
             }
         }
 
-        let encoded = material.encode()?;
-        let native_material =
-            SecretMaterial::from_native_input(encoded.to_vec(), PURPOSE).map_err(secret_error)?;
-        let record = ProviderCredentialRecord {
-            id: format!("pc_{}", uuid::Uuid::new_v4().simple()),
-            provider_id: provider.id.clone(),
-            handle: db.provider_secrets.reserve(),
-            status: "pending".into(),
-        };
-        // Admission precedes native create, including a create whose readback
-        // is uncertain. Failure leaves both this record and old config intact.
-        db.admit_provider_credential(&record)?;
-        db.provider_secrets
-            .create_reserved(&record.handle, native_material, PURPOSE)
-            .map_err(secret_error)?;
+        let record = storage::create(db, provider, &material, choice)?;
         let verified = Self::matches(db, &record, &material)?;
         if !verified {
             return Err(secret_error(SecretServiceError::verify_failed()));
@@ -925,13 +909,8 @@ impl ProviderCredentials {
                 continue;
             }
             db.set_provider_credential_status(&record.id, "revoked")?;
-            match db.provider_secrets.delete(&record.handle) {
-                Ok(_) => db.set_provider_credential_status(&record.id, "deleted")?,
-                Err(error) if error.code() == SecretErrorCode::Missing => {
-                    db.set_provider_credential_status(&record.id, "deleted")?
-                }
-                Err(error) => return Err(secret_error(error)),
-            }
+            storage::remove(db, &record)?;
+            db.set_provider_credential_status(&record.id, "deleted")?;
         }
         Ok(())
     }

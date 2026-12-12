@@ -11,10 +11,10 @@ mod types;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod wrap;
 
-pub(crate) use backend::DecodeSecret;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use backend::MaterialMatches;
+pub(crate) use backend::{DecodeSecret, SecretMaterialCallback};
 pub(crate) use backend::{SecretBackend, SecretService};
 pub(crate) use error::{SecretErrorCode, SecretServiceError};
 pub(crate) use material::SecretMaterial;
@@ -34,6 +34,9 @@ pub(crate) use types::{
 
 /// These stores belong to the running installation, never the imported DB.
 pub(crate) struct CredentialStores {
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) wrapped: wrap::WrapKeyStore<Box<dyn SecretBackend>>,
+    pub(crate) session: session::SessionMemoryBackend,
     pub(crate) local: std::sync::Arc<local_vault::LocalEncryptedVaultBackend>,
     #[cfg(test)]
     _dir: tempfile::TempDir,
@@ -48,7 +51,14 @@ impl CredentialStores {
         let root = dir.path().to_path_buf();
         #[cfg(not(test))]
         let root = crate::config::get_app_config_dir();
+        #[cfg(test)]
+        let native: Box<dyn SecretBackend> = Box::new(MemorySecretBackend::new());
+        #[cfg(all(target_os = "macos", not(test)))]
+        let native: Box<dyn SecretBackend> = Box::new(NativeSecretBackend::new());
         Ok(Self {
+            #[cfg(any(test, target_os = "macos"))]
+            wrapped: wrap::WrapKeyStore::new(root.join("credential-wrap"), native),
+            session: Default::default(),
             local: std::sync::Arc::new(local_vault::LocalEncryptedVaultBackend::new(
                 root.join("credential-vault"),
             )),

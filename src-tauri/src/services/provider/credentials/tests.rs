@@ -1304,6 +1304,7 @@ fn interrupted_admitted_create_reuses_verified_material_and_preserves_legacy_unt
     db.save_provider_record("codex", &legacy).unwrap();
     // Simulate interruption after native create but before readback/DB cutover.
     let record = ProviderCredentialRecord {
+        storage: None,
         id: "pc_interrupted".into(),
         provider_id: legacy.id.clone(),
         handle: db.provider_secrets.reserve(),
@@ -1796,4 +1797,82 @@ fn only_closed_public_headers_can_survive_codex_credential_admission() {
         .unwrap()
         .contains("team-22"));
     assert!(!serde_json::to_string(&saved).unwrap().contains(CANARY));
+}
+
+fn unlocked_local_fixture(db: &Database) -> Provider {
+    let vault = &db.credential_stores.local;
+    let pass = || Zeroizing::new("temporary local only fixture".into());
+    vault
+        .create(&uuid::Uuid::new_v4().to_string(), 0, pass(), true)
+        .unwrap();
+    let status = vault.unlock(pass()).unwrap();
+    let mut p = fixture();
+    p.meta.get_or_insert_with(Default::default).native_storage =
+        Some(crate::provider::ProviderStorageIntent::LocalVault {
+            revision: status.revision,
+            plaintext_confirmed: true,
+        });
+    p
+}
+
+#[test]
+fn explicit_local_admission_survives_native_failure_then_refuses_locked_or_forged_binding() {
+    let (db, backend) = database();
+    let p = unlocked_local_fixture(&db);
+    backend.set_mode(MemoryFailureMode::Unavailable);
+    db.save_provider("codex", &p).expect("explicit local save");
+    let saved = db.get_provider_by_id(&p.id, "codex").unwrap().unwrap();
+    let read = || ProviderCredentials::resolve(&db, "codex", &saved);
+    assert_eq!(
+        read().unwrap().settings_config["auth"]["OPENAI_API_KEY"],
+        CANARY
+    );
+    assert!(!serde_json::to_string(&saved).unwrap().contains(CANARY));
+    let id = binding(&saved).unwrap();
+    let encoded: String = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT storage_binding FROM provider_credentials WHERE credential_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!encoded.contains(CANARY));
+    backend.set_mode(MemoryFailureMode::Healthy);
+    db.credential_stores.local.lock();
+    let before = backend.operation_count();
+    assert!(read().is_err());
+    assert_eq!(backend.operation_count(), before);
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE provider_credentials SET storage_binding='{}' WHERE credential_id=?1",
+            [id],
+        )
+        .unwrap();
+    assert!(read().is_err());
+    assert_eq!(backend.operation_count(), before);
+}
+
+#[test]
+fn local_save_never_bypasses_locked_or_denied_native_or_enrolls_usage_secrets() {
+    let (db, backend) = database();
+    let p = unlocked_local_fixture(&db);
+    for mode in [
+        MemoryFailureMode::Locked,
+        MemoryFailureMode::Denied,
+        MemoryFailureMode::Healthy,
+    ] {
+        backend.set_mode(mode);
+        assert!(db.save_provider("codex", &p).is_err());
+    }
+    backend.set_mode(MemoryFailureMode::Unavailable);
+    let mut usage = usage_fixture();
+    usage.meta.as_mut().unwrap().native_storage = p.meta.as_ref().unwrap().native_storage;
+    assert!(db.save_provider("codex", &usage).is_err());
+    assert_eq!(db.credential_stores.local.status().unwrap().entries, 0);
+    assert!(db.provider_credential_records().unwrap().is_empty());
 }
