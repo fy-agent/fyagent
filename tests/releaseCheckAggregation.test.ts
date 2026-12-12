@@ -56,6 +56,21 @@ describe("release check diagnostic aggregation", () => {
     expect(contractTests?.[2]).toContain("tests/verifyCommitMessages.test.ts");
     expect(contractTests?.[2]).toContain("tests/versionConsistency.test.ts");
     expect(contractTests?.[2]).toContain("tests/windowsMsvcEnv.test.ts");
+    expect(contractTests?.[2]).toContain(
+      "tests/architecture/nativeBoundaryGuardrails.test.ts",
+    );
+    expect(contractTests?.[2]).toContain(
+      "tests/architecture/agentHookContracts.test.ts",
+    );
+    expect(contractTests?.[2]).toContain(
+      "tests/architecture/nativeSecurityOrdering.test.ts",
+    );
+    expect(contractTests?.[2]).toContain(
+      "tests/architecture/rustModuleBoundaries.test.ts",
+    );
+    expect(contractTests?.[2]).toContain(
+      "tests/renderer/platform/tauriAclContract.test.ts",
+    );
     expect(releaseCheckPlan(true)).toContainEqual([
       "supported-platform",
       "node",
