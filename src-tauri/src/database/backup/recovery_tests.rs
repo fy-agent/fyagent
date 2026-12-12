@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// Every production resolver must stay inside this fixture, including scratch.
 pub(super) struct IsolatedDatabaseHome {
     root: tempfile::TempDir,
-    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _home: crate::config::TestHomeGuard,
 }
 
 impl IsolatedDatabaseHome {
@@ -22,17 +22,10 @@ impl IsolatedDatabaseHome {
         let root = tempfile::tempdir().expect("exclusive database recovery root");
         let scratch = root.path().join("scratch");
         std::fs::create_dir(&scratch).unwrap();
-        let mut previous = Vec::new();
-        for (name, value) in [
-            ("FYAGENT_TEST_HOME", root.path()),
-            ("TMPDIR", scratch.as_path()),
-            ("TEMP", scratch.as_path()),
-            ("TMP", scratch.as_path()),
-        ] {
-            previous.push((name, std::env::var_os(name)));
-            std::env::set_var(name, value);
-        }
-        let fixture = Self { root, previous };
+        // Never redirect process-wide tempfile roots. Other test threads may
+        // still own directories there when this fixture is dropped.
+        let _home = crate::config::TestHomeGuard::set(root.path());
+        let fixture = Self { root, _home };
         assert!(
             crate::app_store::get_app_config_dir_override().is_none(),
             "app-store override must be absent"
@@ -68,12 +61,6 @@ impl IsolatedDatabaseHome {
 impl Drop for IsolatedDatabaseHome {
     fn drop(&mut self) {
         RECOVERY_TEST_FAULT.with(|fault| fault.set(None));
-        for (name, previous) in self.previous.drain(..).rev() {
-            match previous {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
     }
 }
 
@@ -908,5 +895,42 @@ fn route_generation_must_not_travel_in_sql_or_return_from_database_restore() -> 
     let imported = db.route_incarnation()?;
     assert_ne!(imported, restored);
     assert_ne!(imported, old);
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn binary_restore_cannot_rebind_deleted_provider_or_replay_a_proxy_preimage() -> Result<(), AppError>
+{
+    let _home = IsolatedDatabaseHome::new();
+    let db = live_database()?;
+    {
+        let conn = crate::database::lock_conn!(db.conn);
+        conn.execute_batch(r#"
+            INSERT INTO providers (id,app_type,name,settings_config,meta,is_current)
+            VALUES('old','codex','Old','{"model":"kept","credentialRef":"pc_archive"}','{}',1);
+            INSERT INTO provider_credentials (credential_id,provider_id,secret_ref,secret_version,status) VALUES('pc_archive','old','old-ref','old-version','ready');
+            INSERT INTO proxy_live_backup VALUES('codex','old-authorization','t1');
+        "#)?;
+    }
+    let prior = db.backup_database_file()?.unwrap();
+    {
+        let conn = crate::database::lock_conn!(db.conn);
+        conn.execute_batch(
+            "DELETE FROM providers WHERE id='old'; DELETE FROM proxy_live_backup;
+            UPDATE provider_credentials SET status='deleted' WHERE credential_id='pc_archive';",
+        )?;
+    }
+    db.restore_from_backup(prior.file_name().unwrap().to_str().unwrap())?;
+    let conn = crate::database::lock_conn!(db.conn);
+    let state=conn.query_row("SELECT (SELECT status FROM provider_credentials WHERE credential_id='pc_archive'),
+        (SELECT COUNT(*) FROM proxy_live_backup),settings_config,is_current FROM providers WHERE id='old'",[],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?)))?;
+    assert_eq!(state.0, "deleted");
+    assert_eq!(state.1, 0);
+    let route: serde_json::Value = serde_json::from_str(&state.2).unwrap();
+    assert_eq!(route["model"], "kept");
+    assert!(route.get("credentialRef").is_none());
+    assert!(!state.3);
     Ok(())
 }

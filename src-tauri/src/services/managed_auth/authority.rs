@@ -5,18 +5,7 @@ use std::fs::File;
 
 impl<B: SecretBackend> ManagedAuthService<B> {
     pub(super) fn authority_lock(&self) -> Result<File, ManagedAuthCoreError> {
-        std::fs::create_dir_all(&self.config_dir).map_err(|_| ManagedAuthCoreError::Io)?;
-        let path = self.config_dir.join("authorization-v1.lock");
-        if path.is_symlink() {
-            return Err(ManagedAuthCoreError::Conflict);
-        }
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|_| ManagedAuthCoreError::Io)?;
+        let lock = fence::open_authority_lock(&self.config_dir)?;
         lock.lock().map_err(|_| ManagedAuthCoreError::Conflict)?;
         Ok(lock)
     }

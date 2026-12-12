@@ -199,6 +199,10 @@ pub(crate) fn get_user_roaming_app_data_dir() -> PathBuf {
 /// under the frozen Shell user's LocalAppData instead. macOS retains its
 /// existing process temp behavior.
 pub(crate) fn get_user_temp_dir() -> PathBuf {
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(home) = test_home_dir() {
+        return home.join("scratch");
+    }
     #[cfg(target_os = "windows")]
     {
         get_user_local_app_data_dir()

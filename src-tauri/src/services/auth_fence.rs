@@ -51,7 +51,25 @@ fn slot(key: &str) -> SecretHandle {
     )
 }
 
-fn binding(c: &CredentialRecord) -> [u8; 32] {
+/// All publishers, including database recovery, share this native file.
+pub(crate) fn open_authority_lock(dir: &std::path::Path) -> Result<std::fs::File, Error> {
+    use std::fs::File;
+    std::fs::create_dir_all(dir).map_err(|_| Error::Io)?;
+    let path = dir.join("authorization-v1.lock");
+    if path.is_symlink() {
+        return Err(Error::Conflict);
+    }
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|_| Error::Io)?;
+    Ok(lock)
+}
+
+pub(crate) fn binding(c: &CredentialRecord) -> [u8; 32] {
     let mut h = Sha256::new();
     for part in [
         c.credential_id.as_str(),

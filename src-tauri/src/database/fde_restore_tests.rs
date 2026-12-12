@@ -360,6 +360,9 @@ fn release_integration_binary_restore_upgrades_both_v22_variants_without_changin
         }
         let bytes = std::fs::read(&path).unwrap();
         let target = Database::memory()?;
+        target.conn.lock().unwrap().execute(
+            "INSERT INTO proxy_live_backup(app_type,original_config,backed_up_at) VALUES('opencode','local-preimage','current-time')",[],
+        )?;
         target.restore_from_backup(name)?;
         let conn = crate::database::lock_conn!(target.conn);
         integration_assert_current(&conn, predecessor)?;
@@ -377,7 +380,7 @@ fn release_integration_binary_restore_upgrades_both_v22_variants_without_changin
                 [],
                 |row| row.get::<_, String>(0)
             )?,
-            "{\"version\":1,\"original\":null}"
+            "local-preimage"
         );
         if matches!(predecessor, IntegrationPredecessor::Fde22) {
             assert_eq!(
@@ -744,7 +747,10 @@ fn sql_import_archives_live_history_then_replaces_shared_config() -> Result<(), 
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(logs, 0, "ordinary import replaces local logs with the exported snapshot");
+        assert_eq!(
+            logs, 0,
+            "ordinary import replaces local logs with the exported snapshot"
+        );
     }
 
     let archives = list_retired_archives();
@@ -1072,9 +1078,7 @@ fn sql_preserves_live_receipts_while_archiving_retired_history() -> Result<(), A
             seed_restore_receipt(&conn, "local-unresolved", "ambiguous")?;
             integration_rows(&conn, "session_restore_attempts")?
         };
-        for sql in [
-            local.export_sql_string()?,
-        ] {
+        for sql in [local.export_sql_string()?] {
             assert!(!sql.contains("local-complete"));
             for table in RETIRED_MODULE_TABLES {
                 assert!(
