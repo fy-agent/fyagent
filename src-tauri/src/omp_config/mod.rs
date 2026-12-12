@@ -716,6 +716,17 @@ fn apply_omp_inner(
     )?;
     verify_prepared_preimage(&prepared)?;
     draft.stage_recovery(&serde_json::Value::Null)?;
+    let _scope = crate::config::file_restore_scope(
+        [&prepared.models_before, &prepared.config_before]
+            .into_iter()
+            .map(|snapshot| {
+                (
+                    snapshot.path.clone(),
+                    snapshot.existed.then(|| snapshot.content_hash.clone()),
+                )
+            })
+            .collect(),
+    )?;
     apply_prepared_save(&prepared, &mut draft, receipt)?;
     receipt.stage = Stage::Snapshot;
     receipt.outcome = Outcome::Unknown;
