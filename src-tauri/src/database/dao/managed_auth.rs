@@ -1008,7 +1008,7 @@ impl Database {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::services::managed_auth::{
         stable_credential_id, stable_identity_id, ManagedAuthProvider,
     };
@@ -1016,7 +1016,7 @@ mod tests {
 
     use super::*;
 
-    fn new_credential(db: &Database) -> NewCredential {
+    pub(crate) fn new_credential(db: &Database) -> NewCredential {
         let now = 1_750_000_000;
         let provider = ManagedAuthProvider::Openai;
         let purpose = CredentialPurpose::ProxyUpstream;

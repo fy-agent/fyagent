@@ -372,8 +372,16 @@ mutation IPC or create another account authority.
 
 `managed_auth_*` tables are local-only in the WebDAV skip/preserve sets.
 Opaque SecretRef values are device-bound; syncing them to another machine
-must not be treated as a portable login. Full SQL export may include
-metadata and must never include token columns.
+must not be treated as a portable login. SQL exports exclude login rows, including
+identity, migration, connection and default rows. For both SQL and binary
+restore, discard the candidate's authority rows and stage the live rows
+under the database lock. Before publication verify the OS installation
+and revision on both sides of staging, each grant's exact version and
+owner binding, and the credential ID, provider and generation in its native
+payload. Missing or stale evidence requires a new login. Clear affected
+defaults, stop dependent connections, and return a reauthentication warning.
+Never resolve an OS handle from an imported row. Route bindings use a
+separate native-only generation renewed at every database replacement.
 
 ## 4. Validation & Error Matrix
 

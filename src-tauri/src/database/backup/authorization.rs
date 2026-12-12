@@ -65,6 +65,16 @@ fn retain_with<B: SecretBackend>(
     } else {
         None
     };
+    stage_with_stamp(live, candidate, store, ready, stamp)
+}
+
+fn stage_with_stamp<B: SecretBackend>(
+    live: &Connection,
+    candidate: &Connection,
+    store: &SecretService<B>,
+    ready: i64,
+    stamp: Option<auth_fence::SecurityStamp>,
+) -> Result<bool, AppError> {
     Database::restore_tables(live, candidate, LOCAL)?;
     if ready == 0 {
         return Ok(false);
@@ -114,4 +124,81 @@ fn retain_with<B: SecretBackend>(
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::dao::managed_auth::tests::new_credential;
+    use crate::services::managed_auth::ManagedAuthSecretBundleParts;
+    use crate::services::secret::{MemoryFailureMode, MemorySecretBackend};
+
+    #[test]
+    fn only_unchanged_local_evidence_preserves_usable_default() {
+        let db = Database::memory().unwrap();
+        let destination = Database::memory().unwrap();
+        let input = new_credential(&db);
+        let c = db.managed_auth_begin_provisioning(&input).unwrap();
+        assert!(db
+            .managed_auth_mark_ready(
+                &c.credential_id,
+                c.generation,
+                c.secret_handle.version(),
+                CredentialStatus::Ready,
+                c.created_at + 1
+            )
+            .unwrap());
+        assert!(db
+            .managed_auth_set_default(
+                c.provider,
+                c.purpose,
+                c.consumer,
+                &c.credential_id,
+                c.created_at + 2
+            )
+            .unwrap());
+        let backend = MemorySecretBackend::new();
+        let store = SecretService::new(backend.clone());
+        let grant = ManagedAuthSecretBundle::new(ManagedAuthSecretBundleParts {
+            credential_id: c.credential_id.clone(),
+            generation: c.generation,
+            provider: c.provider,
+            access_token: Some("fixture".into()),
+            refresh_token: None,
+            id_token: None,
+            token_type: None,
+            granted_scopes: vec![],
+            issued_at: None,
+            expires_at: None,
+        })
+        .unwrap();
+        store
+            .create_reserved(
+                &c.secret_handle,
+                grant.encode().unwrap(),
+                SecretPurpose::ManagedOAuthCredential,
+            )
+            .unwrap();
+        auth_fence::advance(&store, &c, None, State::Active, false).unwrap();
+        let live = db.conn.lock().unwrap();
+        let candidate = destination.conn.lock().unwrap();
+        let counts = || {
+            candidate.query_row("SELECT (SELECT COUNT(*) FROM managed_auth_credentials WHERE status='ready'),(SELECT COUNT(*) FROM managed_auth_defaults)",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap()
+        };
+        assert!(!retain_with(&live, &candidate, &store).unwrap());
+        assert_eq!(counts(), (1, 1));
+        let stamp = auth_fence::current_in(&store).unwrap();
+        auth_fence::advance(&store, &c, Some((&c, State::Active)), State::Active, false).unwrap();
+        assert!(stage_with_stamp(&live, &candidate, &store, 1, Some(stamp)).unwrap());
+        assert_eq!(counts(), (0, 0));
+        assert!(!retain_with(&live, &candidate, &store).unwrap());
+        assert_eq!(counts(), (1, 1));
+        backend.set_mode(MemoryFailureMode::Locked);
+        assert!(retain_with(&live, &candidate, &store).unwrap());
+        assert_eq!(counts(), (0, 0));
+        backend.set_mode(MemoryFailureMode::Healthy);
+        auth_fence::advance(&store, &c, Some((&c, State::Active)), State::Deleted, false).unwrap();
+        assert!(retain_with(&live, &candidate, &store).unwrap());
+        assert_eq!(counts(), (0, 0));
+    }
 }
