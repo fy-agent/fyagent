@@ -47,9 +47,12 @@ const reasonCopies: Record<ManagedAuthReasonCode, string> = {
   observer_unavailable: "暂时无法读取最新状态，请稍后重试。",
   opencode_store_busy: "登录数据正被占用。请关闭 OpenCode 后重试。",
   opencode_store_read_only: "登录数据只读。请检查 OpenCode 的文件权限后重试。",
-  opencode_store_unsupported: "暂不支持此版本的登录数据。请在 OpenCode 中管理登录。",
-  opencode_store_corrupt: "无法识别登录数据。请在 OpenCode 中检查账号后再刷新。",
-  opencode_store_ambiguous: "无法确定要使用的登录记录。请先在 OpenCode 中确认账号。",
+  opencode_store_unsupported:
+    "暂不支持此版本的登录数据。请在 OpenCode 中管理登录。",
+  opencode_store_corrupt:
+    "无法识别登录数据。请在 OpenCode 中检查账号后再刷新。",
+  opencode_store_ambiguous:
+    "无法确定要使用的登录记录。请先在 OpenCode 中确认账号。",
   operation_conflict: "已有账号操作正在进行，请先完成或取消。",
   requires_reauth: "登录凭据已失效，需要重新登录。",
   migration_blocked: "旧账号数据尚未完成安全迁移。",
@@ -370,6 +373,11 @@ export function loginStagePresentation(stage: ManagedAuthLoginStage): {
       return {
         title: "正在确认官方登录",
       };
+    case "awaiting_confirmation":
+      return {
+        title: "请核对登录账号",
+        description: "请在 3 分钟内确认，超时后需要重新登录。",
+      };
     case "saving_account":
       return {
         title: "正在保存账号",
@@ -420,7 +428,10 @@ export function connectionPhaseCopy(
     reason.startsWith("opencode_store_"),
   );
   if (connection.consumer === "opencode" && storeIssue) {
-    return { title: "暂时无法确认 OpenCode 登录状态", next: reasonCopies[storeIssue] };
+    return {
+      title: "暂时无法确认 OpenCode 登录状态",
+      next: reasonCopies[storeIssue],
+    };
   }
   const name = managedAuthConsumerLabel(connection.consumer);
   const nativeOfficial = connection.requestMode === "official_subscription";
@@ -749,6 +760,8 @@ export function loginSessionTargetCopy(
     ? managedAuthConsumerLabel(session.consumer)
     : null;
 
+  if (session.review)
+    return consumerName ? `登录用途为 ${consumerName}` : "仅保存账号";
   if (session.purpose === "reauthenticate") {
     if (!session.terminal) {
       return "正在更新原账号的登录凭据";

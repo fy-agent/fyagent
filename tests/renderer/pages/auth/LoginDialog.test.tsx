@@ -32,6 +32,7 @@ function mockController(
     refreshSession: vi.fn(async () => null),
     cancel: vi.fn(async () => null),
     reopen: vi.fn(async () => null),
+    confirm: vi.fn(async () => null),
     switchMethod: vi.fn(async () => null),
     retry: vi.fn(async () => null),
     invalidateDraft: vi.fn(),
@@ -779,3 +780,43 @@ describe("LoginDialog (#497 regressions)", () => {
     await vi.waitFor(() => expect(retryVerifyButton).toHaveFocus());
   });
 });
+
+it.each([true, false])(
+  "saves only a matching identity after deliberate approval (match %s)",
+  async (matchesExpected) => {
+    const user = userEvent.setup();
+    const review = {
+      confirmationId: "12345678-1234-4abc-8def-123456789012",
+      memberLabel: "p•••@example.org",
+      workspaceLabel: "a1b2c3d4",
+      replacesExisting: false,
+      verifiedMember: true,
+      matchesExpected,
+    };
+    const controller = mockController({
+      snapshot: deviceLoginSessionFixture({
+        stage: "awaiting_confirmation",
+        review,
+        userCode: null,
+        verificationUri: null,
+        expiresAt: null,
+      }),
+    });
+    renderDialog({ controller });
+    expect(screen.getByText(/p•••@example.org/u)).toBeVisible();
+    expect(screen.getByText(/a1b2c3d4/u)).toBeVisible();
+    expect(screen.getByText(/费用归属尚未确认/u)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "重新打开官方页面" }),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "取消登录" })).toBeEnabled();
+    expect(controller.confirm).not.toHaveBeenCalled();
+    if (matchesExpected) {
+      await user.click(screen.getByRole("button", { name: "确认保存账号" }));
+      expect(controller.confirm).toHaveBeenCalledWith(review.confirmationId);
+    } else {
+      expect(screen.queryByRole("button", { name: "确认保存账号" })).toBeNull();
+      expect(screen.getByText(/与原账号不符/u)).toBeVisible();
+    }
+  },
+);

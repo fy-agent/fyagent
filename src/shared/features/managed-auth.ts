@@ -133,6 +133,7 @@ export const MANAGED_AUTH_LOGIN_STAGES = [
   "opening_browser",
   "awaiting_user",
   "exchanging_code",
+  "awaiting_confirmation",
   "saving_account",
   "connecting_consumer",
   "verifying",
@@ -240,6 +241,15 @@ export interface ManagedAuthConnectionSummary {
   reasonCodes: ManagedAuthReasonCode[];
 }
 
+export interface LoginReview {
+  confirmationId: string;
+  memberLabel: string;
+  workspaceLabel: string;
+  replacesExisting: boolean;
+  verifiedMember: boolean;
+  matchesExpected: boolean;
+}
+
 export interface ManagedAuthLoginSessionSnapshot {
   contractVersion: typeof MANAGED_AUTH_CONTRACT_VERSION;
   sessionId: string;
@@ -251,6 +261,7 @@ export interface ManagedAuthLoginSessionSnapshot {
   canCancel: boolean;
   canRetry: boolean;
   canSwitchToDeviceCode: boolean;
+  review?: LoginReview;
   officialHost: string;
   userCode: string | null;
   verificationUri: string | null;
@@ -334,6 +345,10 @@ export interface ManagedAuthPort {
   getLoginSession(sessionId: string): Promise<ManagedAuthLoginSessionSnapshot>;
   cancelLogin(sessionId: string): Promise<ManagedAuthLoginSessionSnapshot>;
   reopenLogin(sessionId: string): Promise<ManagedAuthLoginSessionSnapshot>;
+  confirmLogin(
+    sessionId: string,
+    confirmationId: string,
+  ): Promise<ManagedAuthLoginSessionSnapshot>;
   switchLoginMethod(
     sessionId: string,
     method: ManagedAuthLoginMethod,
@@ -689,6 +704,39 @@ function parseVerificationUri(
   return parsed.toString();
 }
 
+function parseLoginReview(value: unknown): LoginReview {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, [
+      "confirmationId",
+      "memberLabel",
+      "workspaceLabel",
+      "verifiedMember",
+      "matchesExpected",
+      "replacesExisting",
+    ]) ||
+    typeof value.memberLabel !== "string" ||
+    !/^(?:账号 [0-9a-f]{8}|[\p{L}\p{N}]•••@[a-zA-Z0-9.-]{1,100})$/u.test(
+      value.memberLabel,
+    ) ||
+    typeof value.workspaceLabel !== "string" ||
+    !/^[0-9a-f]{8}$/u.test(value.workspaceLabel) ||
+    typeof value.verifiedMember !== "boolean" ||
+    typeof value.matchesExpected !== "boolean" ||
+    typeof value.replacesExisting !== "boolean" ||
+    (!value.verifiedMember && value.replacesExisting)
+  )
+    dataError();
+  return {
+    confirmationId: parseSessionId(value.confirmationId),
+    memberLabel: value.memberLabel,
+    workspaceLabel: value.workspaceLabel,
+    verifiedMember: value.verifiedMember,
+    matchesExpected: value.matchesExpected,
+    replacesExisting: value.replacesExisting,
+  };
+}
+
 export function parseManagedAuthLoginSession(
   value: unknown,
 ): ManagedAuthLoginSessionSnapshot {
@@ -713,6 +761,7 @@ export function parseManagedAuthLoginSession(
       "connectionId",
       "reasonCode",
       "terminal",
+      ...(value.stage === "awaiting_confirmation" ? ["review"] : []),
     ]) ||
     value.contractVersion !== MANAGED_AUTH_CONTRACT_VERSION ||
     !isOneOf(value.provider, MANAGED_AUTH_PROVIDERS) ||
@@ -747,6 +796,10 @@ export function parseManagedAuthLoginSession(
           /^[A-Z0-9-]{4,32}$/u.test(value.userCode)
         ? value.userCode
         : dataError();
+  const review =
+    value.stage === "awaiting_confirmation"
+      ? parseLoginReview(value.review)
+      : undefined;
   const terminalStages: ManagedAuthLoginStage[] = [
     "completed",
     "partial",
@@ -767,12 +820,20 @@ export function parseManagedAuthLoginSession(
     value.canSwitchToDeviceCode !==
       (value.provider === "openai" &&
         value.method === "browser_loopback" &&
-        cancellable) ||
+        cancellable &&
+        !review) ||
+    (review &&
+      (userCode !== null ||
+        verificationUri !== null ||
+        expiresAt !== null ||
+        value.reasonCode !== null)) ||
     (value.method === "browser_loopback" &&
       (userCode !== null || verificationUri !== null || expiresAt !== null)) ||
     (value.method === "device_code" &&
       !terminal &&
       value.stage !== "preparing" &&
+      !review &&
+      cancellable &&
       (userCode === null || verificationUri === null || expiresAt === null)) ||
     (value.purpose === "save_only" && value.consumer !== null) ||
     (value.purpose === "connect_consumer" && value.consumer === null) ||
@@ -800,6 +861,7 @@ export function parseManagedAuthLoginSession(
     canCancel: value.canCancel,
     canRetry: value.canRetry,
     canSwitchToDeviceCode: value.canSwitchToDeviceCode,
+    ...(review ? { review } : {}),
     officialHost: value.officialHost,
     userCode,
     verificationUri,

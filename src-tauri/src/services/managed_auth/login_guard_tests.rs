@@ -88,7 +88,18 @@ async fn reauthentication_of_another_identity_never_persists_the_returned_grant(
         )
         .unwrap();
     let grant = serde_json::from_value(token_json()).unwrap();
-    let _result = service.save_grant(&request, &handle, grant).await;
+    let worker=service.clone();
+    let id=handle.session_id.clone();
+    let task=tokio::spawn(async move {worker.save_grant(&request,&handle,grant).await});
+    let review=loop {
+        if let Some(review)=service.get_login_session(&id).unwrap().review {break review;}
+        assert!(!task.is_finished());
+        tokio::task::yield_now().await;
+    };
+    assert!(!review.matches_expected);
+    assert!(service.confirm_login(&id,&review.confirmation_id).is_err());
+    service.cancel_login(&id).unwrap();
+    assert!(task.await.unwrap().is_err());
     assert!(service
         .repository
         .list_all_credentials()
@@ -117,4 +128,91 @@ fn issuing_a_grant_does_not_use_organization_order_to_identify_members() {
     assert_eq!(one, identity("user-1", "team-a", ["org-b", "org-a"]));
     assert_ne!(one, identity("user-2", "team-a", ["org-a", "org-b"]));
     assert_ne!(one, identity("user-1", "team-b", ["org-a", "org-b"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_browser_grant_waits_for_explicit_confirmation_before_saving() {
+    let (service, _dir) = service();
+    let request = StartManagedAuthLoginRequest {
+        purpose: ManagedAuthLoginPurpose::SaveOnly,
+        consumer: None,
+        account_id: None,
+        ..reauthentication()
+    };
+    let (snapshot, handle) = service
+        .login_sessions
+        .create(
+            &request,
+            request.method,
+            ManagedAuthLoginStage::ExchangingCode,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let worker = service.clone();
+    let login = tokio::spawn(async move {
+        let grant = serde_json::from_value(token_json()).unwrap();
+        worker.save_grant(&request, &handle, grant).await
+    });
+    let current = loop {
+        let current = service.get_login_session(&snapshot.session_id).unwrap();
+        if current.stage != ManagedAuthLoginStage::ExchangingCode || login.is_finished() {
+            break current;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(service
+        .repository
+        .list_all_credentials()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        serde_json::to_value(&current).unwrap()["stage"],
+        "awaiting_confirmation"
+    );
+    let cancelled = service.cancel_login(&snapshot.session_id).unwrap();
+    assert_eq!(cancelled.stage, ManagedAuthLoginStage::Cancelled);
+    let _ = tokio::time::timeout(Duration::from_secs(1), login)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(service
+        .repository
+        .list_all_credentials()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn confirmation_is_one_use_and_expiry_blocks_a_late_click() {
+    for expired in [false,true] {
+        let (service,_dir)=service();
+        let request=StartManagedAuthLoginRequest{purpose:ManagedAuthLoginPurpose::SaveOnly,consumer:None,
+            account_id:None,..reauthentication()};
+        let (snapshot, handle)=service.login_sessions.create(&request,request.method,
+            ManagedAuthLoginStage::ExchangingCode,None,None,None,None).unwrap();
+        let id=snapshot.session_id;
+        let worker=service.clone();
+        let task=tokio::spawn(async move {
+            worker.save_grant(&request,&handle,serde_json::from_value(token_json()).unwrap()).await
+        });
+        let review=loop {
+            if let Some(r)=service.get_login_session(&id).unwrap().review {break r;}
+            assert!(!task.is_finished());
+            tokio::task::yield_now().await;
+        };
+        assert!(review.verified_member && review.matches_expected && !review.replaces_existing);
+        assert_eq!(review.member_label,"p•••@example.com");
+        assert!(service.confirm_login(&id,&uuid::Uuid::new_v4().to_string()).is_err());
+        if expired {
+            service.login_sessions.lock().get_mut(&id).unwrap().pending.as_mut().unwrap().deadline=std::time::Instant::now();
+        }
+        let result=service.confirm_login(&id,&review.confirmation_id);
+        assert_eq!(result.is_ok(),!expired);
+        assert!(service.confirm_login(&id,&review.confirmation_id).is_err());
+        assert_eq!(task.await.unwrap().is_ok(),!expired);
+        assert_eq!(service.repository.list_all_credentials().unwrap().len(),usize::from(!expired));
+    }
 }

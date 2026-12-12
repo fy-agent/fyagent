@@ -312,6 +312,46 @@ where
         self.provision_legacy_credential_locked(input)
     }
 
+    /// Revalidate the exact credential that was shown in the login review.
+    /// A refresh, deletion or replacement invalidates that confirmation.
+    pub(super) fn provision_confirmed_grant(
+        &self,
+        expected: Option<&CredentialRecord>,
+        input: LegacyCredentialInput,
+    ) -> Result<CredentialRecord, ManagedAuthCoreError> {
+        let id = stable_credential_id(
+            input.provider,
+            input.purpose,
+            input.consumer,
+            &input.legacy_account_id,
+        );
+        let lock = self.refresh.lock_for(&id);
+        let _guard = lock.blocking_lock();
+        match (expected, self.repository.get_credential(&id)?) {
+            (None, None) => self.provision_legacy_credential_locked(input),
+            (Some(old), Some(now))
+                if old.credential_id == now.credential_id
+                    && old.secret_handle == now.secret_handle
+                    && old.generation == now.generation
+                    && now.identity_id
+                        == stable_identity_id(
+                            input.provider,
+                            &input.provider_subject,
+                            &input.provider_tenant,
+                        )
+                    && old.status == now.status
+                    && matches!(
+                        now.status,
+                        CredentialStatus::Ready | CredentialStatus::RequiresReauth
+                    )
+                    && old.refresh_owner == now.refresh_owner =>
+            {
+                self.replace_fresh_fyagent_grant_locked(now, input)
+            }
+            _ => Err(ManagedAuthCoreError::Stale),
+        }
+    }
+
     pub(crate) fn recover_credentials(&self) -> Result<(), ManagedAuthCoreError> {
         let recoverable = self.repository.list_recoverable_credentials()?;
         for credential in recoverable {
@@ -817,7 +857,12 @@ where
                 CredentialStatus::Ready | CredentialStatus::RequiresReauth
             )
         {
-            return self.replace_fresh_fyagent_proxy_grant_locked(stored, input);
+            if stored.purpose != CredentialPurpose::ProxyUpstream
+                || stored.consumer != Some(ManagedAuthConsumer::FyagentProxy)
+            {
+                return Err(ManagedAuthCoreError::Conflict);
+            }
+            return self.replace_fresh_fyagent_grant_locked(stored, input);
         }
         let handle = stored.secret_handle.clone();
         let encoded = match preflight {
@@ -1027,7 +1072,7 @@ where
         Ok(true)
     }
 
-    fn replace_fresh_fyagent_proxy_grant_locked(
+    fn replace_fresh_fyagent_grant_locked(
         &self,
         current: CredentialRecord,
         input: LegacyCredentialInput,
@@ -1037,8 +1082,12 @@ where
             || current.provider != input.provider
             || current.purpose != input.purpose
             || current.consumer != input.consumer
-            || current.purpose != CredentialPurpose::ProxyUpstream
-            || current.consumer != Some(ManagedAuthConsumer::FyagentProxy)
+            || current.identity_id
+                != stable_identity_id(
+                    input.provider,
+                    &input.provider_subject,
+                    &input.provider_tenant,
+                )
         {
             return Err(ManagedAuthCoreError::Conflict);
         }
@@ -1061,6 +1110,9 @@ where
             issued_at: Some(authenticated_at),
             expires_at: None,
         })?;
+        if input.purpose == CredentialPurpose::CodexNative {
+            bundle.require_lossless_encoding()?;
+        }
         if !self.replace_bundle_cas_locked_with(
             &current.credential_id,
             current.generation,

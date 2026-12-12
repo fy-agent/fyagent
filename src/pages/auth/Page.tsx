@@ -568,6 +568,18 @@ export function AuthPage() {
     if (activeSession) {
       loginOpenNonceRef.current += 1;
       loginOpenRef.current = true;
+      if (loginController.snapshot?.sessionId !== activeSession.sessionId) {
+        postLoginIntentRef.current = {
+          purpose: activeSession.purpose,
+          provider: activeSession.provider,
+          consumer: activeSession.consumer,
+          expectedAccountId:
+            activeSession.purpose === "reauthenticate"
+              ? activeSession.accountId
+              : null,
+          confirmConnectionOnComplete: false,
+        };
+      }
       loginController.resume(activeSession);
       void loginController.refreshSession(activeSession.sessionId);
       setLoginOpen(true);

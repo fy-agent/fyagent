@@ -243,6 +243,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       getLoginSession: rejectNativeOnly,
       cancelLogin: rejectNativeOnly,
       reopenLogin: rejectNativeOnly,
+      confirmLogin: rejectNativeOnly,
       switchLoginMethod: rejectNativeOnly,
       setDefaultAccount: rejectNativeOnly,
       previewAccountRemoval: rejectNativeOnly,

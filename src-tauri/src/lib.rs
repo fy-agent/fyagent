@@ -2105,6 +2105,7 @@ pub fn run() {
 
             commands::managed_auth_start_login,
             commands::managed_auth_get_login_session,
+            commands::managed_auth_confirm_login,
             commands::managed_auth_cancel_login,
             commands::managed_auth_reopen_login,
             commands::managed_auth_switch_login_method,

@@ -360,6 +360,23 @@ export function useManagedAuthLoginSession({
     );
   }, [invokeSessionAction, port]);
 
+  const confirm = useCallback(
+    async (confirmationId: string) => {
+      const current = snapshotRef.current;
+      if (
+        !current?.review?.matchesExpected ||
+        current.stage !== "awaiting_confirmation" ||
+        current.review.confirmationId !== confirmationId ||
+        pendingOpsRef.current > 0
+      )
+        return null;
+      return invokeSessionAction(current.sessionId, () =>
+        port.confirmLogin(current.sessionId, confirmationId),
+      );
+    },
+    [invokeSessionAction, port],
+  );
+
   const switchMethod = useCallback(
     async (method: ManagedAuthLoginMethod) => {
       const current = snapshotRef.current;
@@ -427,6 +444,7 @@ export function useManagedAuthLoginSession({
       refreshSession,
       cancel,
       reopen,
+      confirm,
       switchMethod,
       retry,
       invalidateDraft,
@@ -444,6 +462,7 @@ export function useManagedAuthLoginSession({
       snapshot,
       start,
       submitting,
+      confirm,
       switchMethod,
     ],
   );

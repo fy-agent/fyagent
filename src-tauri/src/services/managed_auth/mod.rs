@@ -13,6 +13,7 @@ mod connection_actions;
 pub(crate) mod consumers;
 mod core;
 mod login;
+mod login_review;
 mod login_sessions;
 mod migration;
 pub(crate) mod providers;
@@ -174,6 +175,7 @@ pub enum ManagedAuthLoginStage {
     OpeningBrowser,
     AwaitingUser,
     ExchangingCode,
+    AwaitingConfirmation,
     SavingAccount,
     ConnectingConsumer,
     Verifying,
@@ -273,6 +275,8 @@ pub struct ManagedAuthConnectionSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAuthLoginSessionSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<login_review::LoginReview>,
     pub contract_version: u8,
     pub session_id: String,
     pub provider: ManagedAuthProvider,

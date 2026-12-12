@@ -70,6 +70,8 @@ where
         request: StartManagedAuthLoginRequest,
     ) -> Result<ManagedAuthLoginSessionSnapshot, ManagedAuthErrorDto> {
         request.validate()?;
+        let mut request = request;
+        self.resolve_login_consumer(&mut request)?;
         if request.provider == ManagedAuthProvider::Xai {
             return self.start_xai_login(request);
         }
@@ -113,6 +115,15 @@ where
         session_id: &str,
     ) -> Result<ManagedAuthLoginSessionSnapshot, ManagedAuthErrorDto> {
         self.login_sessions.get(session_id)
+    }
+
+    pub(crate) fn confirm_login(
+        &self,
+        session_id: &str,
+        confirmation_id: &str,
+    ) -> Result<ManagedAuthLoginSessionSnapshot, ManagedAuthErrorDto> {
+        self.login_sessions
+            .confirm_review(session_id, confirmation_id)
     }
 
     pub(crate) fn cancel_login(
@@ -495,8 +506,7 @@ where
         )
         .await
         .map_err(map_openai_reason)?;
-        let save_res = self.save_grant(request, handle, grant).await;
-        save_res
+        self.save_grant(request, handle, grant).await
     }
 
     async fn run_device_login(
@@ -635,32 +645,53 @@ where
             ));
         }
         let identity_res = extract_identity(&grant);
-        let identity = identity_res.map_err(map_openai_reason)?;
+        let mut identity = identity_res.map_err(map_openai_reason)?;
+        let verified = identity.tenant.starts_with("member-v2:");
+        if !verified {
+            identity.tenant = format!("unverified-v2:{}", uuid::Uuid::new_v4());
+        }
         let (purpose, consumer) = purpose_for_login(request);
         let account =
             super::core::stable_identity_id(request.provider, &identity.subject, &identity.tenant);
+        let target = self.login_target(request, &account, purpose, consumer)?;
+        let matches = self
+            .check_login_target(request, &account, purpose, consumer)
+            .is_ok();
+        let review = crate::services::managed_auth::login_review::LoginReview::new(
+            &identity.login,
+            &identity.subject,
+            verified,
+            matches,
+            target.is_some(),
+        );
+        self.login_sessions.review(handle, review).await?;
         self.check_login_target(request, &account, purpose, consumer)?;
-        self.set_stage(handle, ManagedAuthLoginStage::SavingAccount, None)?;
         let provision_res = tokio::task::block_in_place(|| {
-            self.provision_legacy_credential(LegacyCredentialInput {
-                migration_id: None,
-                provider: ManagedAuthProvider::Openai,
-                purpose,
-                consumer,
-                legacy_account_id: format!("{}:{}", purpose.as_str(), account),
-                provider_subject: identity.subject.clone(),
-                provider_tenant: identity.tenant.clone(),
-                login: identity.login.clone(),
-                display_name: None,
-                avatar_url: None,
-                access_token: Some(Zeroizing::new(grant.access_token.clone())),
-                refresh_token: grant.refresh_token.clone().map(Zeroizing::new),
-                id_token: grant.id_token.clone().map(Zeroizing::new),
-                desired_status: CredentialStatus::Ready,
-                refresh_owner: RefreshOwner::Fyagent,
-                authenticated_at: chrono::Utc::now().timestamp(),
-                make_default: true,
-            })
+            self.provision_confirmed_grant(
+                target.as_ref(),
+                LegacyCredentialInput {
+                    migration_id: None,
+                    provider: ManagedAuthProvider::Openai,
+                    purpose,
+                    consumer,
+                    legacy_account_id: target
+                        .as_ref()
+                        .map(|c| c.legacy_account_id.clone())
+                        .unwrap_or_else(|| format!("{}:{}", purpose.as_str(), account)),
+                    provider_subject: identity.subject.clone(),
+                    provider_tenant: identity.tenant.clone(),
+                    login: identity.login.clone(),
+                    display_name: None,
+                    avatar_url: None,
+                    access_token: Some(Zeroizing::new(grant.access_token.clone())),
+                    refresh_token: grant.refresh_token.clone().map(Zeroizing::new),
+                    id_token: grant.id_token.clone().map(Zeroizing::new),
+                    desired_status: CredentialStatus::Ready,
+                    refresh_owner: RefreshOwner::Fyagent,
+                    authenticated_at: chrono::Utc::now().timestamp(),
+                    make_default: true,
+                },
+            )
         });
         let admitted = provision_res.map_err(|error| match error {
             ManagedAuthCoreError::CredentialTooLarge => (
@@ -832,7 +863,7 @@ mod tests {
 
     fn token_json() -> serde_json::Value {
         let access = jwt(
-            r#"{"chatgpt_account_id":"acct-login-1","email":"person@example.com","organizations":[{"id":"ws-1"}]}"#,
+            r#"{"sub":"user-1","chatgpt_account_id":"acct-login-1","email":"person@example.com","organizations":[{"id":"ws-1"}]}"#,
         );
         serde_json::json!({
             "access_token": access,
@@ -918,6 +949,11 @@ mod tests {
     ) -> ManagedAuthLoginSessionSnapshot {
         for _ in 0..80 {
             let snapshot = service.get_login_session(session_id).expect("session");
+            if let Some(review) = &snapshot.review {
+                service
+                    .confirm_login(session_id, &review.confirmation_id)
+                    .unwrap();
+            }
             if snapshot.terminal {
                 return snapshot;
             }

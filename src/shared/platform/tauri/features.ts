@@ -143,6 +143,8 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await managedAuth()).cancelLogin(...args),
       reopenLogin: async (...args) =>
         (await managedAuth()).reopenLogin(...args),
+      confirmLogin: async (...args) =>
+        (await managedAuth()).confirmLogin(...args),
       switchLoginMethod: async (...args) =>
         (await managedAuth()).switchLoginMethod(...args),
       setDefaultAccount: async (...args) =>

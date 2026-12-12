@@ -25,6 +25,7 @@ function loginPort(overrides: Partial<ManagedAuthPort> = {}): ManagedAuthPort {
     getLoginSession: vi.fn(async () => deviceLoginSessionFixture()),
     cancelLogin: vi.fn(),
     reopenLogin: vi.fn(),
+    confirmLogin: vi.fn(),
     switchLoginMethod: vi.fn(),
     setDefaultAccount: vi.fn(),
     previewAccountRemoval: vi.fn(),

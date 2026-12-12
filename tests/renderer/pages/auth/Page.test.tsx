@@ -59,6 +59,7 @@ function managedPorts(
       }),
     ),
     reopenLogin: vi.fn(async () => deviceLoginSessionFixture()),
+    confirmLogin: vi.fn(),
     switchLoginMethod: vi.fn(async () => deviceLoginSessionFixture()),
     setDefaultAccount: vi.fn(async () => mutationResultFixture()),
     previewAccountRemoval: vi.fn(async () => removalPreviewFixture()),

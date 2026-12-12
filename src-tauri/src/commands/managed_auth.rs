@@ -48,6 +48,17 @@ pub fn managed_auth_get_login_session(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+pub fn managed_auth_confirm_login(
+    session_id: String,
+    confirmation_id: String,
+    state: State<'_, ManagedAuthState>,
+) -> Result<ManagedAuthLoginSessionSnapshot, ManagedAuthErrorDto> {
+    validate_session_id(&session_id)?;
+    validate_session_id(&confirmation_id)?;
+    state.0.confirm_login(&session_id, &confirmation_id)
+}
+
+#[tauri::command(rename_all = "camelCase")]
 pub fn managed_auth_cancel_login(
     session_id: String,
     state: State<'_, ManagedAuthState>,

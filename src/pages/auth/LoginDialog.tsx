@@ -420,6 +420,34 @@ export function LoginDialog({
           </>
         );
       }
+      if (session.review) {
+        const review = session.review;
+        return (
+          <>
+            <Button
+              disabled={controller.submitting}
+              onClick={() => void controller.cancel()}
+            >
+              取消登录
+            </Button>
+            {review.matchesExpected ? (
+              <Button
+                className="fy-control-button-primary"
+                disabled={controller.submitting}
+                onClick={() => void controller.confirm(review.confirmationId)}
+              >
+                {review.replacesExisting
+                  ? "确认更新登录"
+                  : review.verifiedMember
+                    ? "确认保存账号"
+                    : "单独保存新账号"}
+              </Button>
+            ) : null}
+          </>
+        );
+      }
+      if (!session.canCancel)
+        return <Button onClick={() => onOpenChange(false)}>后台继续</Button>;
       return (
         <>
           {session.canSwitchToDeviceCode ? (
@@ -611,7 +639,8 @@ export function LoginDialog({
       {session && sessionHeading ? (
         <div className="fy-auth-login-session" data-stage={session.stage}>
           <div className="fy-auth-login-stage-heading">
-            {!session.terminal || isCheckingVerification ? (
+            {(!session.terminal && !session.review) ||
+            isCheckingVerification ? (
               <Spinner label={sessionHeading.title} />
             ) : null}
             <div>
@@ -628,7 +657,33 @@ export function LoginDialog({
             />
             {sessionTargetCopy ? <span>{sessionTargetCopy}</span> : null}
           </div>
-          {!session.terminal ? (
+          {session.review ? (
+            <section aria-label="核对登录身份">
+              <p>登录成员　{session.review.memberLabel}</p>
+              {session.provider === "openai" ? (
+                <p>工作区标识　{session.review.workspaceLabel}</p>
+              ) : (
+                <p>账号标识　{session.review.workspaceLabel}</p>
+              )}
+              <p>费用归属尚未确认。请在官方页面核对工作区和付款账号。</p>
+              {!session.review.matchesExpected ? (
+                <InlineNotice tone="warning">
+                  本次登录与原账号不符。请取消后改用原账号登录，或单独添加这个账号。
+                </InlineNotice>
+              ) : !session.review.verifiedMember ? (
+                <InlineNotice tone="warning">
+                  无法核实成员身份。继续会单独保存新账号，已有账号保持不变。
+                </InlineNotice>
+              ) : (
+                <InlineNotice tone="info">
+                  {session.review.replacesExisting
+                    ? "确认后将更新这个账号的登录信息。"
+                    : "确认后会在本机保存账号。"}
+                  软件连接保持不变。
+                </InlineNotice>
+              )}
+            </section>
+          ) : !session.terminal && session.canCancel ? (
             <InlineNotice tone="info">
               授权会在后台继续；收起窗口不会中断本次登录，取消也不保证撤销已在浏览器中完成的授权。
             </InlineNotice>
