@@ -114,7 +114,9 @@ export function OpenCodeModelsPanel({
     snapshotQuery.data?.providers.some((item) =>
       isManagedOpenCodeProvider(item.id),
     ) ?? false;
-  const apiWritesBlocked = writesBlocked || hasManagedProjection;
+  const canEditProviders =
+    snapshotQuery.data?.canEditProviders ?? !hasManagedProjection;
+  const apiWritesBlocked = writesBlocked || !canEditProviders;
   const providers = (snapshotQuery.data?.providers ?? []).filter(
     (provider) => !isManagedOpenCodeProvider(provider.id),
   );
@@ -607,8 +609,9 @@ export function OpenCodeModelsPanel({
         </InlineNotice>
       )}
 
-      {hasManagedProjection && (
+      {(hasManagedProjection || !canEditProviders) && (
         <OpenCodeSubscriptionRestore
+          canEditProviders={canEditProviders}
           disabled={
             busy !== null ||
             loading ||

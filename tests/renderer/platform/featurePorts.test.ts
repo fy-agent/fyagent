@@ -898,6 +898,7 @@ describe("Renderer feature ports", () => {
       }
       if (command === "get_opencode_model_snapshot") {
         return {
+          canEditProviders: true,
           providers: [
             {
               id: "gateway",
@@ -969,6 +970,7 @@ describe("Renderer feature ports", () => {
       truncated: false,
     });
     await expect(ports.opencodeModels.getSnapshot()).resolves.toEqual({
+      canEditProviders: true,
       providers: [
         {
           id: "gateway",

@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::change_snapshot::{transaction_lock, SnapshotDraft};
+use super::proxy::ProxyService;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -143,6 +144,7 @@ pub struct OpenCodeProviderSnapshot {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenCodeModelSnapshot {
+    pub can_edit_providers: bool,
     pub providers: Vec<OpenCodeProviderSnapshot>,
     pub selected_model: Option<String>,
     pub revision: Option<String>,
@@ -200,6 +202,12 @@ pub(crate) fn current_revision_locked() -> Result<Option<String>, OpenCodeModels
 
 pub(crate) fn get_opencode_model_snapshot() -> Result<OpenCodeModelSnapshot, OpenCodeModelsErrorDto>
 {
+    snapshot_for_editor(None)
+}
+
+pub(crate) fn snapshot_for_editor(
+    proxy: Option<&ProxyService>,
+) -> Result<OpenCodeModelSnapshot, OpenCodeModelsErrorDto> {
     let _guard = lock_opencode_config();
     let config_path = try_get_opencode_config_path()
         .map_err(|_| OpenCodeModelsErrorDto::new(OpenCodeModelsErrorCode::ConfigUnavailable))?;
@@ -208,6 +216,7 @@ pub(crate) fn get_opencode_model_snapshot() -> Result<OpenCodeModelSnapshot, Ope
         .map_err(|_| OpenCodeModelsErrorDto::new(OpenCodeModelsErrorCode::ConfigUnavailable))?;
     let Some(bytes) = bytes else {
         return Ok(OpenCodeModelSnapshot {
+            can_edit_providers: validate_edit_scope(&json!({}), proxy).is_ok(),
             providers: Vec::new(),
             selected_model: None,
             revision: None,
@@ -217,7 +226,13 @@ pub(crate) fn get_opencode_model_snapshot() -> Result<OpenCodeModelSnapshot, Ope
         });
     };
     let config = parse_config_object(&bytes)?;
-    let providers = project_providers(&config)?;
+    let mut providers = project_providers(&config)?;
+    let can_edit_providers = validate_edit_scope(&config, proxy).is_ok();
+    if !can_edit_providers {
+        for provider in &mut providers {
+            provider.editable = false;
+        }
+    }
     let selected_model = config
         .get("model")
         .and_then(Value::as_str)
@@ -231,6 +246,7 @@ pub(crate) fn get_opencode_model_snapshot() -> Result<OpenCodeModelSnapshot, Ope
         })
         .map(str::to_owned);
     Ok(OpenCodeModelSnapshot {
+        can_edit_providers,
         providers,
         selected_model,
         revision: Some(revision_for(&bytes)),
@@ -240,7 +256,15 @@ pub(crate) fn get_opencode_model_snapshot() -> Result<OpenCodeModelSnapshot, Ope
     })
 }
 
-pub(crate) async fn fetch_opencode_provider_models(
+#[cfg(test)]
+async fn fetch_opencode_provider_models(
+    request: FetchOpenCodeModelsRequest,
+) -> Result<FetchedModelList, OpenCodeModelsErrorDto> {
+    fetch_for_editor(None, request).await
+}
+
+pub(crate) async fn fetch_for_editor(
+    proxy: Option<&ProxyService>,
     request: FetchOpenCodeModelsRequest,
 ) -> Result<FetchedModelList, OpenCodeModelsErrorDto> {
     // Resolve under the same native lock as snapshots and writes. Do not hold
@@ -255,6 +279,7 @@ pub(crate) async fn fetch_opencode_provider_models(
                 return Err(error(OpenCodeModelsErrorCode::ConcurrentModification));
             }
             let config = parse_config_object(&bytes)?;
+            validate_edit_scope(&config, proxy)?;
             let provider = editable_provider(&config, id)?;
             resolve_connection(Some(provider), &request.base_url, &request.api_key)?
         } else {
@@ -390,7 +415,7 @@ fn editable_provider<'a>(config: &'a Value, id: &str) -> Result<&'a Value, OpenC
     let providers = providers_object(config)?;
     // A native v2 declaration may supersede the legacy entry. This editor
     // cannot guess its transport or fall back to a different saved identity.
-    if providers.keys().any(|id| is_managed_proxy_provider_id(id))
+    if is_managed_proxy_provider_id(id)
         || config
             .get("providers")
             .is_some_and(|native| !native.is_object() || native.get(id).is_some())
@@ -403,6 +428,27 @@ fn editable_provider<'a>(config: &'a Value, id: &str) -> Result<&'a Value, OpenC
         .ok_or_else(|| error(OpenCodeModelsErrorCode::ConfigUnavailable))
 }
 
+// Only the native service can verify the live binding. Batch setup has
+// no ownership evidence, so it must keep refusing a managed document.
+fn validate_edit_scope(
+    config: &Value,
+    proxy: Option<&ProxyService>,
+) -> Result<(), OpenCodeModelsErrorDto> {
+    if let Some(proxy) = proxy {
+        return proxy
+            .validate_opencode_model_edit(config)
+            .map_err(|_| error(OpenCodeModelsErrorCode::ConfigUnavailable));
+    }
+    if providers_object(config)?
+        .keys()
+        .any(|id| is_managed_proxy_provider_id(id))
+    {
+        return Err(error(OpenCodeModelsErrorCode::ConfigUnavailable));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn save_opencode_models(
     request: SaveOpenCodeModelsRequest,
 ) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto> {
@@ -413,13 +459,22 @@ pub(crate) fn save_opencode_models_with_preferred_id(
     request: SaveOpenCodeModelsRequest,
     preferred_new_id: Option<&str>,
 ) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto> {
+    save_for_editor(None, request, preferred_new_id)
+}
+
+pub(crate) fn save_for_editor(
+    proxy: Option<&ProxyService>,
+    request: SaveOpenCodeModelsRequest,
+    preferred_new_id: Option<&str>,
+) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto> {
     let _transaction =
         transaction_lock().map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
     let _guard = lock_opencode_config();
-    save_opencode_models_locked(&request, preferred_new_id)
+    save_opencode_models_locked(proxy, &request, preferred_new_id)
 }
 
 fn save_opencode_models_locked(
+    proxy: Option<&ProxyService>,
     request: &SaveOpenCodeModelsRequest,
     preferred_new_id: Option<&str>,
 ) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto> {
@@ -466,16 +521,7 @@ fn save_opencode_models_locked(
         Some(bytes) if !bytes.is_empty() => parse_config_object(bytes)?,
         _ => json!({}),
     };
-    // The subscription owner restores its preimage before ordinary model
-    // editing resumes. Mixing writers here would invalidate its recovery proof.
-    if providers_object(&config)?
-        .keys()
-        .any(|id| is_managed_proxy_provider_id(id))
-    {
-        return Err(OpenCodeModelsErrorDto::new(
-            OpenCodeModelsErrorCode::ConfigUnavailable,
-        ));
-    }
+    validate_edit_scope(&config, proxy)?;
     if is_managed_proxy_provider_id(&slugify(request.provider_name.trim())) {
         return Err(OpenCodeModelsErrorDto::new(
             OpenCodeModelsErrorCode::InvalidRequest,
@@ -526,6 +572,7 @@ fn save_opencode_models_locked(
         &selected,
         &removed,
     )?;
+    validate_edit_scope(&config, proxy)?;
     reject_secret_model_ids(&config, credential)?;
 
     let backup_path = config_path.with_file_name("opencode.json.backup");

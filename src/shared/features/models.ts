@@ -279,6 +279,7 @@ export const isManagedOpenCodeProvider = (id: string) =>
   /^fyagent-(openai|xai)-opencode-/u.test(id);
 
 export interface OpenCodeModelSnapshot {
+  canEditProviders?: boolean;
   providers: OpenCodeProviderSnapshot[];
   selectedModel?: string | null;
   revision: string | null;

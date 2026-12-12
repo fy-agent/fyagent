@@ -1140,3 +1140,87 @@ fn subscription_managed_shutdown_and_transaction_rollback_refuse_external_edits(
         }
     }
 }
+
+#[test]
+#[serial]
+fn subscription_opencode_native_editor_round_trip_preserves_unrelated_changes() {
+    use crate::services::opencode_models as editor;
+    let (_home, _guard, state, auth) = fixture();
+    let account = seed(&auth, "selected");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    ephemeral(&runtime, &state);
+    let (path, _, auth_path, native_auth) = write_native();
+    let bound = activate_target(&state, &auth, "opencode", &account.identity_id, "model").unwrap();
+    let snapshot = || editor::snapshot_for_editor(Some(&state.proxy_service)).unwrap();
+    let save = |target: Option<&str>, added: &[&str], removed: &[&str]| {
+        let submit = |overwrite_token| {
+            editor::save_for_editor(
+                Some(&state.proxy_service),
+                editor::SaveOpenCodeModelsRequest {
+                    provider_id: target.map(str::to_owned),
+                    provider_name: "Ordinary".into(),
+                    base_url: "https://api.example.com/v1".into(),
+                    api_key: "ordinary-api-key".into(),
+                    selected_model_ids: added.iter().map(|s| s.to_string()).collect(),
+                    removed_model_ids: removed.iter().map(|s| s.to_string()).collect(),
+                    expected_revision: revision(),
+                    overwrite_token,
+                },
+                None,
+            )
+        };
+        let result = submit(None)?;
+        if let editor::SaveOpenCodeModelsOutcome::OverwriteConfirmationRequired {
+            token,
+            existing_ids,
+        } = result
+        {
+            assert_eq!(existing_ids, ["discard"]);
+            return submit(Some(token));
+        }
+        Ok(result)
+    };
+    assert!(snapshot().can_edit_providers);
+    let live = std::fs::read(&path).unwrap();
+    assert!(save(Some(&bound.provider_id), &["blocked"], &[]).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), live);
+    assert!(snapshot()
+        .providers
+        .iter()
+        .any(|row| row.id == "user" && row.editable));
+    assert!(!snapshot()
+        .providers
+        .iter()
+        .any(|row| row.id == bound.provider_id && row.editable));
+    assert!(matches!(
+        save(None, &["discard", "keep"], &[]).unwrap(),
+        editor::SaveOpenCodeModelsOutcome::Saved { .. }
+    ));
+    assert!(matches!(
+        save(Some("ordinary"), &["next"], &["discard"]).unwrap(),
+        editor::SaveOpenCodeModelsOutcome::Saved { .. }
+    ));
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let edited = read();
+    assert!(edited["provider"]["ordinary"]["models"]["keep"].is_object());
+    assert!(edited["provider"]["ordinary"]["models"]["next"].is_object());
+    assert!(edited["provider"]["ordinary"]["models"]
+        .get("discard")
+        .is_none());
+    let mut drift = edited.clone();
+    drift["model"] = json!("user/changed");
+    std::fs::write(&path, serde_json::to_vec(&drift).unwrap()).unwrap();
+    assert!(!snapshot().can_edit_providers);
+    assert!(!snapshot().providers.iter().any(|row| row.editable));
+    assert!(save(Some("ordinary"), &["blocked"], &[]).is_err());
+    assert_eq!(read(), drift);
+    std::fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+    runtime
+        .block_on(state.proxy_service.set_takeover_for_app("opencode", false))
+        .unwrap();
+    let mut expected = original_config();
+    expected["provider"]["ordinary"] = edited["provider"]["ordinary"].clone();
+    assert_eq!(read(), expected);
+    assert_eq!(std::fs::read(&auth_path).unwrap(), native_auth);
+}

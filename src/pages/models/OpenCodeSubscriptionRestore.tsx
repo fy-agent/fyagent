@@ -13,6 +13,7 @@ import { Dialog } from "../../shared/ui/Dialog";
 import { InlineNotice } from "../../shared/ui/primitives";
 
 export function OpenCodeSubscriptionRestore({
+  canEditProviders = false,
   disabled,
   writeTargets,
   onBeginWrite,
@@ -20,6 +21,7 @@ export function OpenCodeSubscriptionRestore({
   onUnconfirmed,
   onRestored,
 }: {
+  canEditProviders?: boolean;
   disabled: boolean;
   writeTargets: readonly ModelWriteTarget[];
   onBeginWrite: () => boolean;
@@ -86,7 +88,9 @@ export function OpenCodeSubscriptionRestore({
   return (
     <>
       <InlineNotice tone="info">
-        OpenCode 已配置订阅来源。使用 API Key 前，请先恢复之前的模型配置。
+        {canEditProviders
+          ? "OpenCode 正在使用订阅。你可以继续管理其他供应商的模型。"
+          : "暂时无法确认订阅配置，已暂停修改。请核对配置或尝试恢复。"}
         <Button ref={origin} disabled={disabled} onClick={() => setOpen(true)}>
           恢复之前的模型配置
         </Button>
@@ -111,7 +115,7 @@ export function OpenCodeSubscriptionRestore({
         onOpenChange={setOpen}
         originRef={origin}
         title="恢复 OpenCode 模型配置"
-        description="停止为 OpenCode 使用此订阅，并恢复启用订阅前的模型配置。其他 Agent 的订阅设置保持原样。"
+        description="停止为 OpenCode 使用此订阅，恢复原来的默认模型。你后来添加或修改的第三方模型会保留。"
         actions={
           <>
             <Button onClick={() => setOpen(false)}>取消</Button>

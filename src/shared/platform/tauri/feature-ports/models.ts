@@ -485,8 +485,10 @@ function parseOpenCodeModelSnapshot(value: unknown): OpenCodeModelSnapshot {
     !hasRequiredAndOptionalKeys(
       value,
       ["providers", "revision", "path", "backupPath", "exists"],
-      ["selectedModel"],
+      ["selectedModel", "canEditProviders"],
     ) ||
+    (value.canEditProviders !== undefined &&
+      typeof value.canEditProviders !== "boolean") ||
     !Array.isArray(value.providers) ||
     (value.revision !== null && typeof value.revision !== "string") ||
     typeof value.path !== "string" ||
@@ -523,6 +525,9 @@ function parseOpenCodeModelSnapshot(value: unknown): OpenCodeModelSnapshot {
     throw new Error("OpenCode selected model is unavailable");
   return {
     providers,
+    ...(value.canEditProviders === undefined
+      ? {}
+      : { canEditProviders: value.canEditProviders }),
     ...(value.selectedModel === undefined
       ? {}
       : { selectedModel: value.selectedModel as string | null }),

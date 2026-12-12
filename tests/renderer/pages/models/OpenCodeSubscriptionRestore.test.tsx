@@ -338,6 +338,39 @@ describe("OpenCode subscription restoration", () => {
     },
   );
 
+  it.each([false, true])(
+    "allows only ordinary editing with native ownership evidence (existing: %s)",
+    async (existing) => {
+      const ports = configuredPorts();
+      const owner = { ...managedProvider, editable: false };
+      ports.opencodeModels.getSnapshot = vi.fn(async () => ({
+        ...snapshot(existing ? [owner, apiProvider] : [owner]),
+        canEditProviders: true,
+      }));
+      renderWithPorts(
+        <OpenCodeModelsPanel
+          active
+          writesBlocked={false}
+          onBlockWrites={vi.fn()}
+        />,
+        ports,
+      );
+      expect(
+        await screen.findByRole("button", { name: "恢复之前的模型配置" }),
+      ).toBeEnabled();
+      expect(screen.getByRole("button", { name: "保存并应用" })).toBeEnabled();
+      expect(screen.getByLabelText("供应商名称")).toHaveValue(
+        existing ? apiProvider.name : "",
+      );
+      expect(
+        within(screen.getByLabelText("供应商")).queryByRole("option", {
+          name: owner.name,
+        }),
+      ).not.toBeInTheDocument();
+      expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
+    },
+  );
+
   it("restores subscription ownership before editing an exact API provider while keeping builtin models read-only", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
