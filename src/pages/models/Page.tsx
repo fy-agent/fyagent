@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -153,6 +154,9 @@ export function ModelsPage() {
   const healthButtonOriginRef = useRef<HTMLElement | null>(null);
   const [configPackOpen, setConfigPackOpen] = useState(false);
   const configPackOriginRef = useRef<HTMLElement | null>(null);
+  const batchWideTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const healthWideTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const configPackWideTriggerRef = useRef<HTMLButtonElement | null>(null);
   const compactLayout = useCompactFeatureLayout();
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -201,9 +205,26 @@ export function ModelsPage() {
     setMoreMenuOpen(false);
   }
 
+  useLayoutEffect(() => {
+    batchButtonOriginRef.current = compactLayout
+      ? moreMenuTriggerRef.current
+      : batchWideTriggerRef.current;
+    healthButtonOriginRef.current = compactLayout
+      ? moreMenuTriggerRef.current
+      : healthWideTriggerRef.current;
+    configPackOriginRef.current = compactLayout
+      ? moreMenuTriggerRef.current
+      : configPackWideTriggerRef.current;
+  }, [compactLayout]);
+
   useEffect(() => {
     if (!moreMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
+      if (!moreMenuRef.current?.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const handleFocusIn = (event: FocusEvent) => {
       if (!moreMenuRef.current?.contains(event.target as Node)) {
         setMoreMenuOpen(false);
       }
@@ -216,9 +237,11 @@ export function ModelsPage() {
       }
     };
     document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("focusin", handleFocusIn);
     document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("focusin", handleFocusIn);
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [moreMenuOpen]);
@@ -313,6 +336,9 @@ export function ModelsPage() {
                   } else if (event.key === "End") {
                     event.preventDefault();
                     items[items.length - 1]?.focus();
+                  } else if (event.key === "Tab") {
+                    moreMenuTriggerRef.current?.focus();
+                    setMoreMenuOpen(false);
                   }
                 }}
               >
@@ -322,6 +348,7 @@ export function ModelsPage() {
                   }}
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="fy-models-more-menu-item"
                   onClick={() => {
                     setMoreMenuOpen(false);
@@ -336,6 +363,7 @@ export function ModelsPage() {
                   }}
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="fy-models-more-menu-item"
                   onClick={() => {
                     setMoreMenuOpen(false);
@@ -350,6 +378,7 @@ export function ModelsPage() {
                   }}
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="fy-models-more-menu-item"
                   onClick={() => {
                     setMoreMenuOpen(false);
@@ -364,15 +393,22 @@ export function ModelsPage() {
         ) : (
           <div className="fy-models-heading-actions">
             <Button
+              ref={batchWideTriggerRef}
               className="fy-control-button-primary"
               onClick={(e) => openBatchDrawer(e.currentTarget)}
             >
               一键配置主流大模型
             </Button>
-            <Button onClick={(e) => openHealthDialog(e.currentTarget)}>
+            <Button
+              ref={healthWideTriggerRef}
+              onClick={(e) => openHealthDialog(e.currentTarget)}
+            >
               全端体检与克隆
             </Button>
-            <Button onClick={(e) => openConfigPack(e.currentTarget)}>
+            <Button
+              ref={configPackWideTriggerRef}
+              onClick={(e) => openConfigPack(e.currentTarget)}
+            >
               导入 / 导出连接
             </Button>
           </div>

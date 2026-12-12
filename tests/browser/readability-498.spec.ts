@@ -685,6 +685,54 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     await expect(menu).toHaveCount(0);
     await expect(moreBtn).toBeFocused();
 
+    // Tabbing out of the 更多 ▾ menu must dismiss it and leave the compact selector unobstructed
+    await page.keyboard.press("ArrowDown");
+    await expect(menu).toBeVisible();
+    await expect(firstMenuItem).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(menu).toHaveCount(0);
+    await expect(compactSelect).toBeFocused();
+    const selectHitUnobstructed = await compactSelect.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        r.left + r.width / 2,
+        r.top + r.height / 2,
+      );
+      return hit === el || el.contains(hit);
+    });
+    expect(selectHitUnobstructed).toBe(true);
+
+    // Bidirectional cross-breakpoint focus return:
+    // Direction A: open from 900px 更多 ▾ -> resize to 1232px -> Escape -> focus lands on visible wide button
+    await moreBtn.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(firstMenuItem).toBeFocused();
+    await page.keyboard.press("Enter");
+    const batchDialog = page.getByRole("dialog", {
+      name: "一键配置主流大模型",
+    });
+    await expect(batchDialog).toBeVisible();
+    await page.setViewportSize({ width: 1232, height: 700 });
+    await expect(modelsPage).toHaveAttribute("data-compact-layout", "false");
+    await page.keyboard.press("Escape");
+    await expect(batchDialog).toHaveCount(0);
+    const wideBatchBtn = modelsPage.getByRole("button", {
+      name: "一键配置主流大模型",
+      exact: true,
+    });
+    await expect(wideBatchBtn).toBeFocused();
+
+    // Direction B: open from 1232px standalone button -> resize to 900px -> Escape -> focus lands on visible 更多 ▾
+    await wideBatchBtn.click();
+    await expect(batchDialog).toBeVisible();
+    await page.setViewportSize({ width: 900, height: 600 });
+    await expect(modelsPage).toHaveAttribute("data-compact-layout", "true");
+    await page.keyboard.press("Escape");
+    await expect(batchDialog).toHaveCount(0);
+    await expect(
+      modelsPage.getByRole("button", { name: "更多 ▾" }),
+    ).toBeFocused();
+
     // Fill draft before toggling theme and exercising true 200% zoom (450x300 = 200% of 900x600)
     const nameInput = modelsPage
       .getByRole("region", { name: "Codex 模型配置" })
@@ -794,10 +842,62 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     expect(stickyRowCheck!.visibleWidth).toBeGreaterThan(80);
     expect(stickyRowCheck!.leftDelta).toBeLessThanOrEqual(4);
 
-    // 200% zoom on MCP (450x300): zero document overflow, matrix stays operable
+    // 200% zoom on MCP (450x300): real hit-test, click/Space toggle on matrix checkbox AND detail switch
     await page.setViewportSize({ width: 450, height: 300 });
     await expectNoHorizontalOverflow(page);
     await expect(matrixScroll).toBeVisible();
+
+    const matrixCheckbox = matrixScroll
+      .locator('tbody input[type="checkbox"]:not(:disabled)')
+      .first();
+    await matrixCheckbox.scrollIntoViewIfNeeded();
+    const matrixCellHitOk = await matrixCheckbox.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        r.left + r.width / 2,
+        r.top + r.height / 2,
+      );
+      return Boolean(
+        hit && (hit === el || el.contains(hit) || hit.contains(el)),
+      );
+    });
+    expect(matrixCellHitOk).toBe(true);
+    const wasMatrixChecked = await matrixCheckbox.isChecked();
+    await matrixCheckbox.focus();
+    await page.keyboard.press("Space");
+    await expect(matrixCheckbox).toBeChecked({ checked: !wasMatrixChecked });
+    // Revert draft cleanly via Space so page returns to initial state
+    await page.keyboard.press("Space");
+    await expect(matrixCheckbox).toBeChecked({ checked: wasMatrixChecked });
+
+    // Switch back to detail view at 450x300 and verify real switch hit-test + Space toggle
+    const detailModeBtn = mcpPage.getByRole("button", {
+      name: "列表详情",
+      exact: true,
+    });
+    await detailModeBtn.scrollIntoViewIfNeeded();
+    await detailModeBtn.click();
+    const zoomedSwitch = mcpPage
+      .locator(".fy-feature-assignments:visible")
+      .getByRole("switch")
+      .first();
+    await zoomedSwitch.scrollIntoViewIfNeeded();
+    const switchHitOk = await zoomedSwitch.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        r.left + r.width / 2,
+        r.top + r.height / 2,
+      );
+      return Boolean(hit && (hit === el || el.contains(hit)));
+    });
+    expect(switchHitOk).toBe(true);
+    const initialAriaChecked = await zoomedSwitch.getAttribute("aria-checked");
+    await zoomedSwitch.focus();
+    await page.keyboard.press("Space");
+    await expect(zoomedSwitch).toHaveAttribute(
+      "aria-checked",
+      initialAriaChecked === "true" ? "false" : "true",
+    );
 
     await expectHealthyPage(page, health);
   });

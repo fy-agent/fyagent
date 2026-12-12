@@ -205,7 +205,10 @@ function DialogLayer({
     // immediate settlement when native animation cannot run.
     const presentationSource =
       !present && !dialogOriginGeometry(source.current, box).sourced
-        ? returnSource.current
+        ? (returnSource.current ??
+          requestedSource.current?.returnTarget ??
+          requestedSource.current?.current ??
+          null)
         : source.current;
     const liveOrigin = dialogOriginGeometry(presentationSource, box);
     element.dataset.motionOrigin = liveOrigin.sourced ? "trigger" : "neutral";
@@ -410,21 +413,33 @@ function DialogLayer({
                 document.activeElement !== document.body
               )
                 return;
-              const node = origin?.matches(
-                '[role="tab"][aria-selected="false"]',
-              )
-                ? origin
-                    .closest('[role="tablist"]')
-                    ?.querySelector<HTMLElement>(
-                      '[role="tab"][aria-selected="true"]',
-                    )
-                : origin;
-              if (
-                !node?.isConnected ||
-                node.closest("[hidden], [inert]") ||
-                node.matches(":disabled")
-              )
-                return;
+              const resolveReturnNode = (
+                candidate: HTMLElement | null | undefined,
+              ): HTMLElement | null => {
+                if (!candidate) return null;
+                const resolved = candidate.matches(
+                  '[role="tab"][aria-selected="false"]',
+                )
+                  ? (candidate
+                      .closest('[role="tablist"]')
+                      ?.querySelector<HTMLElement>(
+                        '[role="tab"][aria-selected="true"]',
+                      ) ?? null)
+                  : candidate;
+                if (
+                  !resolved?.isConnected ||
+                  resolved.closest("[hidden], [inert]") ||
+                  resolved.matches(":disabled")
+                ) {
+                  return null;
+                }
+                return resolved;
+              };
+              const node =
+                resolveReturnNode(origin) ??
+                resolveReturnNode(requestedSource.current?.returnTarget) ??
+                resolveReturnNode(requestedSource.current?.current);
+              if (!node) return;
               const dialogs = document.querySelectorAll(
                 '[role="dialog"][data-state="open"]',
               );
