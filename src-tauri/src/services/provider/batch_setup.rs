@@ -4,7 +4,7 @@
 //! configurable clients (`workbuddy`, `codex`, `claude`, `opencode`, `omp`,
 //! `grokbuild`). Each target executes through its authoritative atomic writer
 //! with pre-write backup, readback verification, and independent per-target
-//! rollback so a failure on one client never corrupts other succeeded clients.
+//! rollback. A failed batch compensates already published targets in reverse order.
 
 use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
 use std::fmt;
@@ -267,11 +267,76 @@ pub fn apply_batch_provider_setup(
     }
     let api_key = normalize_batch_api_key(&request.api_key)?;
     let mut outcomes = Vec::with_capacity(request.targets.len());
+    let mut failed = false;
     for spec in &request.targets {
+        if failed {
+            outcomes.push(BatchTargetOutcome {
+                target: spec.target,
+                status: BatchTargetStatus::Failed,
+                receipt: TargetReceipt::failure(
+                    spec.target.as_str(),
+                    Stage::Write,
+                    "batch_stopped",
+                    Outcome::NotWritten,
+                ),
+                message: "上一项未完成，本次未写入".to_string(),
+                paths: Vec::new(),
+            });
+            continue;
+        }
         let outcome = apply_single_target(state, spec, api_key.as_str());
+        if outcome.status == BatchTargetStatus::Failed {
+            failed = true;
+            // The undo service takes the domain lock and checks every current
+            // postimage. Never authorize a forced overwrite during compensation.
+            for previous in outcomes.iter_mut().rev() {
+                compensate_target(state, previous);
+            }
+        }
         outcomes.push(outcome);
     }
     Ok(BatchProviderApplyResult { outcomes })
+}
+
+fn compensate_target(state: &AppState, item: &mut BatchTargetOutcome) {
+    use crate::services::{change_snapshot, snapshot_domains::ManagedSnapshotDomain};
+    let receipt = &mut item.receipt;
+    item.status = BatchTargetStatus::Failed;
+    receipt.stage = Stage::Rollback;
+    let Some(id) = receipt.snapshot_id.as_deref() else {
+        if receipt
+            .after_revision
+            .as_ref()
+            .is_some_and(|after| after == &receipt.before_revision)
+        {
+            receipt.outcome = Outcome::NotWritten;
+            receipt.reason = "no_change";
+            item.message = "配置已是目标值，无需恢复".into();
+        } else {
+            receipt.outcome = Outcome::Unknown;
+            receipt.reason = "readback_failed";
+            item.message = "未取得恢复记录，请重新检查配置".into();
+        }
+        return;
+    };
+    match change_snapshot::undo(id, false, None, &ManagedSnapshotDomain(state)) {
+        Ok(result) if result.status == "undone" => {
+            receipt.outcome = Outcome::RollbackVerified;
+            receipt.reason = "batch_stopped";
+            receipt.after_revision = Some(receipt.before_revision.clone());
+            item.message = "其他目标未完成，已验证恢复原配置".into();
+        }
+        result => {
+            receipt.outcome = Outcome::RollbackFailed;
+            receipt.reason = if result.is_ok_and(|result| result.status == "conflict") {
+                "external_change"
+            } else {
+                "rollback_failed"
+            };
+            receipt.after_revision = None;
+            item.message = "无法安全恢复，请检查配置和变更历史".into();
+        }
+    }
 }
 
 fn collect_model_ids(spec: &BatchSetupTargetSpec) -> Vec<String> {
@@ -571,7 +636,7 @@ fn apply_claude(
         BatchTargetOutcome {
             target: BatchSetupTargetId::Claude,
             status: BatchTargetStatus::Applied,
-            receipt: TargetReceipt::confirmed("claude", None),
+            receipt: TargetReceipt::confirmed("claude", outcome.snapshot_id),
             message: "已写入 Claude 配置并生效".to_string(),
             paths,
         }
@@ -826,6 +891,43 @@ mod tests {
         assert_eq!(key.as_str(), "sk-batch-example-123");
         assert!(normalize_batch_api_key("   \n\t ").is_err());
         assert!(normalize_batch_api_key("sk-bad\0key").is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn batch_failure_compensates_prior_omp_target() {
+        let _env = crate::omp_config::test_support::TestOmpEnv::new();
+        let state = AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let first = BatchSetupTargetSpec {
+            target: BatchSetupTargetId::Omp,
+            provider_id: "example".into(),
+            provider_name: "example".into(),
+            base_url: "https://gateway.example.test/v1".into(),
+            model_id: "test-model".into(),
+            extra_model_ids: Vec::new(),
+            protocol: Some(ApiProtocol::Chat),
+        };
+        let mut invalid = first.clone();
+        invalid.target = BatchSetupTargetId::Grokbuild;
+        invalid.base_url.clear();
+        let result = apply_batch_provider_setup(
+            &state,
+            BatchProviderApplyRequest {
+                api_key: "test-synthetic".into(),
+                targets: vec![first, invalid],
+            },
+        )
+        .unwrap();
+        assert_eq!(result.outcomes[1].receipt.outcome, Outcome::NotWritten);
+        assert_eq!(
+            result.outcomes[0].receipt.outcome,
+            Outcome::RollbackVerified
+        );
+        let now = omp_config::read_omp_config().unwrap();
+        assert_eq!(now.models_revision, "missing");
+        assert_eq!(now.config_revision, "missing");
     }
 
     #[test]
