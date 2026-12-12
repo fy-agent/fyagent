@@ -1,5 +1,7 @@
 mod backend;
 mod error;
+mod grant;
+pub(crate) use grant::MAX_GRANT_BYTES;
 pub(crate) mod local_vault;
 mod material;
 mod memory;

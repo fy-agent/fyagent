@@ -250,12 +250,7 @@ fn new_generation_during_http_is_not_used_as_a_fallback() {
             let next = credential.secret_handle.rotate();
             service
                 .secrets
-                .replace_reserved(
-                    &credential.secret_handle,
-                    &next,
-                    bundle.encode().unwrap(),
-                    SecretPurpose::ManagedOAuthCredential,
-                )
+                .replace_grant(&credential.secret_handle, &next, bundle.encode().unwrap())
                 .unwrap();
             assert!(service
                 .repository
@@ -387,11 +382,7 @@ fn restore_old_grant(deleted: bool, copy_authority: bool) {
     if deleted || !copy_authority {
         restored
             .secrets
-            .create_reserved(
-                &credential.secret_handle,
-                bytes,
-                SecretPurpose::ManagedOAuthCredential,
-            )
+            .create_grant(&credential.secret_handle, bytes)
             .unwrap();
     }
     restored.recover_credentials().unwrap();

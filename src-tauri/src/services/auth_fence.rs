@@ -293,7 +293,7 @@ pub(crate) fn reconcile_replacement<B: SecretBackend>(
     if retired.secret_ref() == row.secret_handle.secret_ref() {
         return Err(Error::Conflict);
     }
-    if let Err(error) = store.delete(retired) {
+    if let Err(error) = store.delete_grant(retired) {
         if error.code() != SecretErrorCode::Missing {
             return Err(error.into());
         }

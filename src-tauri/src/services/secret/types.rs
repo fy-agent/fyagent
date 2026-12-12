@@ -30,6 +30,10 @@ fn parse_uuid_v4_simple<'a>(value: &'a str, prefix: &str) -> Result<&'a str, Sec
 pub(crate) struct SecretRef(String);
 
 impl SecretRef {
+    pub(super) fn grant_part(&self, bank: u8, index: usize) -> Self {
+        Self(format!("grant_v1_{}_{bank}_{index}", self.as_str()))
+    }
+
     /// Reserved OS namespace. An untrusted handle parsed from SQLite, a pack
     /// or an IPC payload cannot address or delete an authority record.
     pub(crate) fn authority(digest: &[u8; 32]) -> Self {

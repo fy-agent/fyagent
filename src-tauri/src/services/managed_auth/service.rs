@@ -893,9 +893,7 @@ where
         } else {
             encode_for(&stored)?
         };
-        let create_res =
-            self.secrets
-                .create_reserved(&handle, encoded, SecretPurpose::ManagedOAuthCredential);
+        let create_res = self.secrets.create_grant(&handle, encoded);
         let created = match create_res {
             Ok(_) => true,
             Err(error) if error.code() == SecretErrorCode::AlreadyExists => false,
@@ -1079,12 +1077,8 @@ where
         }
         let next_generation = bundle.generation();
         let access_expires_at = bundle.expires_at();
-        self.secrets.replace_reserved(
-            &current.secret_handle,
-            &next_handle,
-            bundle.encode()?,
-            SecretPurpose::ManagedOAuthCredential,
-        )?;
+        self.secrets
+            .replace_grant(&current.secret_handle, &next_handle, bundle.encode()?)?;
         let updated = self.repository.update_secret_cas(
             credential_id,
             expected_generation,
@@ -1201,7 +1195,7 @@ where
         // write must leave enough information to find the new slot at startup.
         let staged = self
             .secrets
-            .create_reserved(&next, encoded, SecretPurpose::ManagedOAuthCredential)
+            .create_grant(&next, encoded)
             .map_err(ManagedAuthCoreError::from)
             .and_then(|_| self.readback_bundle(&next))
             .and_then(|value| {
@@ -3138,11 +3132,7 @@ mod tests {
         .expect("bundle");
         service
             .secrets
-            .create_reserved(
-                &reserved,
-                bundle.encode().expect("encode"),
-                SecretPurpose::ManagedOAuthCredential,
-            )
+            .create_grant(&reserved, bundle.encode().expect("encode"))
             .expect("native create");
         fence::advance(&service.secrets, &stored, None, GrantState::Active, false)
             .expect("independent grant committed before crash");
@@ -3793,7 +3783,7 @@ mod tests {
         let _home = TestHome::set(dir.path());
         let mut input = opencode_input("opencode-oversized-grant");
         input.access_token = Some(Zeroizing::new(
-            "a".repeat(crate::services::secret::MAX_SECRET_BYTES + 1),
+            "a".repeat(crate::services::secret::MAX_GRANT_BYTES + 1),
         ));
 
         // Size validation precedes both the OS claim lookup and SQLite admission.

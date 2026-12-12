@@ -201,11 +201,7 @@ mod tests {
         })
         .unwrap();
         store
-            .create_reserved(
-                &c.secret_handle,
-                grant.encode().unwrap(),
-                SecretPurpose::ManagedOAuthCredential,
-            )
+            .create_grant(&c.secret_handle, grant.encode().unwrap())
             .unwrap();
         auth_fence::advance(&store, &c, None, State::Active, false).unwrap();
         let check = |stamp: Option<auth_fence::SecurityStamp>| {

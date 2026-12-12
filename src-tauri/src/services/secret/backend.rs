@@ -115,6 +115,10 @@ where
         Self { backend }
     }
 
+    pub(crate) fn native_backend(&self) -> &B {
+        &self.backend
+    }
+
     pub(crate) fn reserve(&self) -> SecretHandle {
         SecretHandle::new(SecretRef::generate(), SecretVersion::generate())
     }
@@ -202,6 +206,13 @@ where
         C: SecretMaterialCallback,
     {
         let material = self.backend.read(handle.secret_ref(), purpose)?;
+        if purpose == SecretPurpose::ManagedOAuthCredential {
+            if let Some(grant) =
+                super::grant::open(&self.backend, handle.secret_ref(), material.as_bytes())?
+            {
+                return Ok(callback.consume(&grant));
+            }
+        }
         Ok(callback.consume(material.as_bytes()))
     }
 

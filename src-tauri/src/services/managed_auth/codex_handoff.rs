@@ -402,11 +402,10 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 SecretVersion::parse(&next.version).map_err(|_| STALE)?,
             );
             self.secrets
-                .replace_reserved(
+                .replace_grant(
                     &old.secret_handle,
                     &handle,
                     bundle.encode().map_err(|e| e.reason_code())?,
-                    SecretPurpose::ManagedOAuthCredential,
                 )
                 .map_err(|_| Reason::SecretUnavailable)?;
             self.publish_rotation(

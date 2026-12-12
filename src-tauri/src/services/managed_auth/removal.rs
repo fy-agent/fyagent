@@ -127,7 +127,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         receipt.connections = Step::Completed;
         receipt.local = Step::Unknown;
         for c in rows {
-            match self.secrets.delete(&c.secret_handle) {
+            match self.secrets.delete_grant(&c.secret_handle) {
                 Ok(_) => {}
                 Err(e) if e.code() == SecretErrorCode::Missing => {}
                 Err(e) => return Err(e.into()),

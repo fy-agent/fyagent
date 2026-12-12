@@ -607,7 +607,7 @@ fn codex_handoff_does_not_overwrite_a_grant_that_cannot_be_saved_losslessly() {
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::json!({
             "chatgpt_account_id":"first", "email":"test@example.com",
-            "padding":"x".repeat(1260)
+            "padding":"x".repeat(7000)
         })
         .to_string(),
     );
@@ -635,7 +635,7 @@ fn codex_handoff_first_login_must_not_drop_id_token_or_leave_a_provisioning_row(
     let mut input = native_input("third", RefreshOwner::Fyagent);
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::json!({
-            "chatgpt_account_id": "third", "email": "test@example.com", "padding":"x".repeat(1260)
+            "chatgpt_account_id": "third", "email": "test@example.com", "padding":"x".repeat(7000)
         })
         .to_string(),
     );
@@ -804,4 +804,32 @@ fn codex_handoff_rejects_previous_session_of_same_member_after_reauth() {
     std::fs::write(auth_path_in(&home), &old).unwrap();
     assert!(switch(&b.credential_id).is_err());
     assert!(std::fs::read(auth_path_in(&home)).unwrap().as_slice() == old.as_slice());
+}
+
+#[test]
+fn codex_large_jwt_round_trip_preserves_all_native_grant_fields() {
+    let f = Switch::new();
+    let mut input = native_input("third", RefreshOwner::Fyagent);
+    let jwt = |typ: &str| {
+        format!(
+            "e30.{}.sig",
+            URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"chatgpt_account_id":"third","email":"test@example.com",
+            "scope":typ,"padding":"x".repeat(1850)})
+                .to_string()
+            )
+        )
+    };
+    let (access, id) = (jwt("access"), jwt("identity"));
+    input.access_token = Some(Zeroizing::new(access.clone()));
+    input.id_token = Some(Zeroizing::new(id.clone()));
+    let c = f
+        .service
+        .provision_legacy_credential(input)
+        .expect("native login");
+    f.service.startup().unwrap();
+    let grant = f.service.readback_bundle(&c.secret_handle).unwrap();
+    assert!(grant.access_token() == Some(access.as_str()));
+    assert!(grant.id_token() == Some(id.as_str()));
+    assert!(grant.refresh_token() == Some("synthetic-old-third"));
 }
