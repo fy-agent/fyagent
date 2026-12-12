@@ -6,6 +6,8 @@ mod memory;
 mod platform;
 pub(crate) mod session;
 mod types;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod wrap;
 
 pub(crate) use backend::DecodeSecret;
 #[cfg(test)]
