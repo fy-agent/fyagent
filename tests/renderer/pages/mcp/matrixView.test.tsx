@@ -37,6 +37,31 @@ function mcpFixture(
 }
 
 describe("McpPage assignment matrix view", () => {
+  it("never calls the legacy write port from the bulk preview without receipt verification", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.mcp.getAll = vi.fn(async () => ({
+      docs: mcpFixture("docs", "Preview fixture", []),
+    }));
+    const writer = vi.spyOn(ports.changeSnapshots, "batchToggleMcpApp");
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+    await screen.findByRole("heading", { name: "Preview fixture" });
+    await user.click(screen.getByRole("button", { name: "批量分配" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "MCP 批量分配" }),
+    );
+    await user.click(dialog.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
+    const confirm = dialog.getByRole("button", { name: "确认执行 · 1" });
+    await user.click(confirm);
+    expect(writer).not.toHaveBeenCalled();
+    expect(confirm).toBeDisabled();
+  });
+
   it("switches to matrix view, requires preview confirmation, retains failure draft across detail switch, and shows itemized errors", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();

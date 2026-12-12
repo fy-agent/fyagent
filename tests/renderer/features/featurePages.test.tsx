@@ -804,11 +804,11 @@ describe("MCP management", () => {
       await user.click(
         within(bulkDialog).getByRole("button", { name: "预览所选 · 1" }),
       );
-      await user.click(
-        within(bulkDialog).getByRole("button", { name: "确认执行 · 1" }),
-      );
       expect(
-        await within(bulkDialog).findByText("完成：分配状态已读回"),
+        within(bulkDialog).getByRole("button", { name: "确认执行 · 0" }),
+      ).toBeDisabled();
+      expect(
+        within(bulkDialog).getByText("所选条目已是目标状态，无需更改"),
       ).toBeVisible();
       await user.click(
         within(bulkDialog).getByRole("button", { name: "关闭" }),
@@ -2256,8 +2256,7 @@ describe("Skills management", () => {
             agentId === "claude-code"
               ? { state: "eligible", evidence: "cli_detected" }
               : { state: "not_detected", evidence: "none" },
-          inventoryState:
-            agentId === "claude-code" ? "single" : "not_observed",
+          inventoryState: agentId === "claude-code" ? "single" : "not_observed",
           requiresTargetSelection: false,
           updateState: "up_to_date",
           releaseId: null,
@@ -2286,9 +2285,7 @@ describe("Skills management", () => {
     );
     await user.click(within(picker).getByRole("button", { name: "安装" }));
 
-    expect(
-      await screen.findByText("MCP 已保存到 Claude Code"),
-    ).toBeVisible();
+    expect(await screen.findByText("MCP 已保存到 Claude Code")).toBeVisible();
     expect(
       await screen.findByText(/Grok Build 未检测到本地安装或配置目录/),
     ).toBeVisible();

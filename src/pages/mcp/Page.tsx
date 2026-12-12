@@ -54,12 +54,7 @@ import {
   type ResourceMatrixItem,
   type ResourceMatrixTarget,
 } from "../../shared/features/controls/ResourceAssignmentMatrix";
-import {
-  executeBatchAssignmentWithSnapshot,
-  type BulkAssignmentItem,
-  type BulkAssignmentPlan,
-  type BulkAssignmentResult,
-} from "../../shared/features/bulk-assignment";
+import { type BulkAssignmentItem } from "../../shared/features/bulk-assignment";
 import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureList, FeatureListItem } from "../../shared/ui/FeatureList";
@@ -95,8 +90,9 @@ export function McpPage({
   const [layoutMode, setLayoutMode] = useState<"detail" | "matrix">("detail");
   const [matrixDraft, setMatrixDraft] = useState<ResourceMatrixDraft>({});
   const [search, setSearch] = useState("");
+  const [bulkOpen, setBulkOpen] = useState(false);
   const targetInstallStates = useAssignmentTargetInstallStates(
-    tab === "installed" && layoutMode === "matrix",
+    bulkOpen || (tab === "installed" && layoutMode === "matrix"),
   );
   const matrixTargets = useMemo<ResourceMatrixTarget[]>(
     () =>
@@ -136,8 +132,6 @@ export function McpPage({
   const [deleteTarget, setDeleteTarget] = useState<McpServer | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [bulkOpen, setBulkOpen] = useState(false);
-  const [bulkTrustServerIds, setBulkTrustServerIds] = useState<string[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [importSources, setImportSources] = useState<McpImportSourceId[]>([]);
   const [importReport, setImportReport] = useState<McpImportReport | null>(
@@ -241,55 +235,6 @@ export function McpPage({
     apps: server.apps,
     identity: mcpMatrixIdentity(server),
   });
-  const executeAssignment = async (
-    plan: BulkAssignmentPlan,
-    onResult: (result: BulkAssignmentResult) => void,
-  ) => {
-    if (writeLock.current)
-      throw new UserFacingError("另一项操作仍在执行，请稍后重新预览。");
-    writeLock.current = true;
-    setBusy(true);
-    try {
-      const { results, snapshotId, changedCount } =
-        await executeBatchAssignmentWithSnapshot(
-          plan,
-          async () => Object.values(await ports.mcp.getAll()).map(bulkItem),
-          (args) => ports.changeSnapshots.batchToggleMcpApp(args),
-          onResult,
-        );
-      if (isChangeSnapshotId(snapshotId)) {
-        const count = changedCount > 0 ? changedCount : plan.items.length;
-        notifyUndoableChange({
-          snapshotId,
-          summary: `${plan.enabled ? "批量分配" : "取消分配"} ${count} 个 MCP`,
-          apps: [plan.target],
-        });
-      }
-      if (plan.target === "workbuddy" && plan.enabled) {
-        const enabledIds = results
-          .filter(
-            (result) =>
-              result.status === "confirmed" &&
-              plan.items.find((item) => item.id === result.id)?.apps[
-                plan.target
-              ] !== plan.enabled,
-          )
-          .map((result) => result.id);
-        if (enabledIds.length > 0) {
-          setBulkTrustServerIds((current) => [
-            ...new Set([...current, ...enabledIds]),
-          ]);
-        }
-      }
-    } finally {
-      try {
-        await refresh();
-      } finally {
-        setBusy(false);
-        writeLock.current = false;
-      }
-    }
-  };
   const applyMatrixChanges = async (
     changes: readonly ResourceMatrixChange[],
   ): Promise<ResourceMatrixApplyOutcome> => {
@@ -641,15 +586,8 @@ export function McpPage({
             originRef={dialogOriginRef}
             busy={busy}
             items={servers.map(bulkItem)}
-            onClose={() => {
-              setBulkOpen(false);
-              if (bulkTrustServerIds.length > 0) {
-                const pendingIds = bulkTrustServerIds;
-                setBulkTrustServerIds([]);
-                noteWorkBuddyTrust(pendingIds);
-              }
-            }}
-            onExecute={executeAssignment}
+            targetInstallStates={targetInstallStates}
+            onClose={() => setBulkOpen(false)}
           />
         )}
       </AnimatePresence>

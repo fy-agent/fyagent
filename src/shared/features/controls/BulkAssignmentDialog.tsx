@@ -47,7 +47,7 @@ export interface BulkAssignmentDialogProps {
   originRef: DialogOriginRef;
   busy: boolean;
   onClose(): void;
-  onExecute(
+  onExecute?(
     plan: BulkAssignmentPlan,
     onResult: (result: BulkAssignmentResult) => void,
   ): Promise<void>;
@@ -155,7 +155,9 @@ function describeSelectionRowState(
     }
     if (current === false) {
       return {
-        label: enabled ? "当前：未预配置（待保存）" : "当前：未预配置（无需更改）",
+        label: enabled
+          ? "当前：未预配置（待保存）"
+          : "当前：未预配置（无需更改）",
         tone: "neutral",
       };
     }
@@ -546,6 +548,7 @@ export function BulkAssignmentDialog({
   };
 
   const handleConfirmExecute = async () => {
+    if (!onExecute) return;
     if (
       !plan ||
       !planPreview ||
@@ -587,10 +590,7 @@ export function BulkAssignmentDialog({
     );
     try {
       await onExecute(planToExecute, (result) => {
-        if (
-          !acceptingResults ||
-          executionEpochRef.current !== executionEpoch
-        ) {
+        if (!acceptingResults || executionEpochRef.current !== executionEpoch) {
           return;
         }
         currentTracker = recordBulkAssignmentResult(currentTracker, result);
@@ -908,6 +908,7 @@ export function BulkAssignmentDialog({
     : null;
 
   const confirmDisabled =
+    !onExecute ||
     locked ||
     !plan ||
     !plan.items.length ||
@@ -942,6 +943,9 @@ export function BulkAssignmentDialog({
           >
             关闭
           </Button>
+          {plan && !onExecute && planPreview?.hasExecutableChanges ? (
+            <span role="status">当前只能预览，尚未更改分配。</span>
+          ) : null}
           {plan ? (
             <>
               <Button
