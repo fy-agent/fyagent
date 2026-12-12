@@ -1,5 +1,6 @@
 import { SKILL_TARGET_IDS, type SkillTargetId } from "./directory";
 import {
+  countHiddenSelectedItems,
   createBulkAssignmentSelectionSignature,
   hasBulkAssignmentItemPreviewDrift,
   hasBulkAssignmentPlanPreviewDrift,
@@ -13,6 +14,7 @@ import {
 } from "./bulk-assignment-matching";
 
 export {
+  countHiddenSelectedItems,
   createBulkAssignmentSelectionSignature,
   hasBulkAssignmentItemPreviewDrift,
   hasBulkAssignmentPlanPreviewDrift,
@@ -278,6 +280,25 @@ export interface BackendOperationReconciliationReceipt {
   failedCount?: number;
 }
 
+export interface BulkAssignmentRetainedResult {
+  readonly id: string;
+  readonly target: SkillTargetId;
+  readonly status: BulkAssignmentResultStatus;
+  readonly verificationReason?: PendingVerificationReason;
+  readonly failureReason?: BulkAssignmentFailureReason;
+  readonly preconfiguredOnly?: boolean;
+}
+
+export interface BulkAssignmentCountsSummary {
+  readonly confirmedNetChangedCount: number;
+  readonly unchangedCount: number;
+  readonly pendingVerificationCount: number;
+  readonly submittedReadbackFailedCount: number;
+  readonly responseLostCount: number;
+  readonly conflictCount: number;
+  readonly failedCount: number;
+}
+
 export interface BatchAssignmentOutcome {
   results: BulkAssignmentResult[];
   /**
@@ -298,6 +319,8 @@ export interface BatchAssignmentOutcome {
   confirmedNetChangedCount: number;
   unchangedCount: number;
   pendingVerificationCount: number;
+  submittedReadbackFailedCount: number;
+  responseLostCount: number;
   conflictCount: number;
   failedCount: number;
   canNotifyUndo: boolean;
@@ -341,8 +364,12 @@ let pendingLocksSnapshot: Readonly<Record<string, BulkAssignmentPendingLock>> =
 let inFlightLocksSnapshot: Readonly<
   Record<string, BulkAssignmentInFlightLock>
 > = Object.freeze({});
+let verifiedResultsSnapshot: Readonly<
+  Record<string, readonly BulkAssignmentRetainedResult[]>
+> = Object.freeze({});
 const pendingLockListeners = new Set<PendingLockListener>();
 const inFlightLockListeners = new Set<PendingLockListener>();
+const verifiedResultsListeners = new Set<PendingLockListener>();
 const activeInFlightOperations = new Set<string>();
 
 function emitPendingLocks(): void {
@@ -355,6 +382,67 @@ function emitInFlightLocks(): void {
   for (const listener of inFlightLockListeners) {
     listener();
   }
+}
+
+function emitVerifiedResults(): void {
+  for (const listener of verifiedResultsListeners) {
+    listener();
+  }
+}
+
+export function bulkAssignmentScopeKey(
+  kind: BulkAssignmentKind,
+  target: SkillTargetId,
+): string {
+  return `${kind}\u0000${target}`;
+}
+
+export function getBulkAssignmentVerifiedResultsSnapshot(): Readonly<
+  Record<string, readonly BulkAssignmentRetainedResult[]>
+> {
+  return verifiedResultsSnapshot;
+}
+
+export function subscribeBulkAssignmentVerifiedResults(
+  listener: PendingLockListener,
+): () => void {
+  verifiedResultsListeners.add(listener);
+  return () => {
+    verifiedResultsListeners.delete(listener);
+  };
+}
+
+export function setBulkAssignmentVerifiedResults(
+  kind: BulkAssignmentKind,
+  target: SkillTargetId,
+  results: readonly BulkAssignmentResult[],
+): void {
+  const scopeKey = bulkAssignmentScopeKey(kind, target);
+  if (results.length === 0) {
+    if (!Object.prototype.hasOwnProperty.call(verifiedResultsSnapshot, scopeKey)) {
+      return;
+    }
+    const next = { ...verifiedResultsSnapshot };
+    delete next[scopeKey];
+    verifiedResultsSnapshot = Object.freeze(next);
+    emitVerifiedResults();
+    return;
+  }
+  const sanitized: BulkAssignmentRetainedResult[] = results.map((entry) => ({
+    id: entry.id,
+    target: entry.target ?? target,
+    status: entry.status,
+    ...(entry.verificationReason
+      ? { verificationReason: entry.verificationReason }
+      : {}),
+    ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
+    ...(entry.preconfiguredOnly ? { preconfiguredOnly: true } : {}),
+  }));
+  verifiedResultsSnapshot = Object.freeze({
+    ...verifiedResultsSnapshot,
+    [scopeKey]: Object.freeze(sanitized),
+  });
+  emitVerifiedResults();
 }
 
 function fingerprintOpaqueText(input: string): string {
@@ -647,6 +735,10 @@ export function resetBulkAssignmentPendingLocks(): void {
     pendingLocksSnapshot = Object.freeze({});
     emitPendingLocks();
   }
+  if (Object.keys(verifiedResultsSnapshot).length > 0) {
+    verifiedResultsSnapshot = Object.freeze({});
+    emitVerifiedResults();
+  }
 }
 
 /**
@@ -686,6 +778,7 @@ export async function runTrackedBulkAssignmentExecution(
 
   let currentTracker = createBulkAssignmentResultTracker(planToExecute);
   onTrackerUpdate?.(currentTracker);
+  setBulkAssignmentVerifiedResults(kind, planToExecute.target, []);
   upsertBulkAssignmentInFlightLocks(operationId, inFlightLocks);
 
   let acceptingResults = true;
@@ -1479,19 +1572,17 @@ function hasReceiptCountContradiction(
   return false;
 }
 
-function countAuthoritativeResults(
-  results: readonly BulkAssignmentResult[],
-): Pick<
-  BatchAssignmentOutcome,
-  | "confirmedNetChangedCount"
-  | "unchangedCount"
-  | "pendingVerificationCount"
-  | "conflictCount"
-  | "failedCount"
-> {
+export function summarizeBulkAssignmentResults(
+  results: readonly Pick<
+    BulkAssignmentResult,
+    "status" | "verificationReason"
+  >[],
+): BulkAssignmentCountsSummary {
   let confirmedNetChangedCount = 0;
   let unchangedCount = 0;
   let pendingVerificationCount = 0;
+  let submittedReadbackFailedCount = 0;
+  let responseLostCount = 0;
   let conflictCount = 0;
   let failedCount = 0;
 
@@ -1505,6 +1596,11 @@ function countAuthoritativeResults(
         break;
       case "pending_verification":
         pendingVerificationCount += 1;
+        if (entry.verificationReason === "submitted_readback_failed") {
+          submittedReadbackFailedCount += 1;
+        } else {
+          responseLostCount += 1;
+        }
         break;
       case "conflict":
         conflictCount += 1;
@@ -1519,9 +1615,17 @@ function countAuthoritativeResults(
     confirmedNetChangedCount,
     unchangedCount,
     pendingVerificationCount,
+    submittedReadbackFailedCount,
+    responseLostCount,
     conflictCount,
     failedCount,
   };
+}
+
+function countAuthoritativeResults(
+  results: readonly BulkAssignmentResult[],
+): BulkAssignmentCountsSummary {
+  return summarizeBulkAssignmentResults(results);
 }
 
 /** Uses existing domain ports; a command acknowledgement is not readback. */
@@ -1691,6 +1795,8 @@ export async function executeBatchAssignmentWithSnapshot(
       confirmedNetChangedCount: 0,
       unchangedCount: 0,
       pendingVerificationCount: 0,
+      submittedReadbackFailedCount: 0,
+      responseLostCount: 0,
       conflictCount: results.length,
       failedCount: 0,
       canNotifyUndo: false,
@@ -1999,6 +2105,8 @@ export async function executeBatchAssignmentWithSnapshot(
     confirmedNetChangedCount: counts.confirmedNetChangedCount,
     unchangedCount: counts.unchangedCount,
     pendingVerificationCount: counts.pendingVerificationCount,
+    submittedReadbackFailedCount: counts.submittedReadbackFailedCount,
+    responseLostCount: counts.responseLostCount,
     conflictCount: counts.conflictCount,
     failedCount: counts.failedCount,
     canNotifyUndo,

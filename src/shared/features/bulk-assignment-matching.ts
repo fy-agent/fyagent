@@ -182,3 +182,18 @@ export function pruneStaleBulkAssignmentSelection(
   }
   return changed ? next : selected;
 }
+
+export function countHiddenSelectedItems(
+  chosen: readonly BulkAssignmentItem[],
+  visible: readonly BulkAssignmentItem[],
+): number {
+  if (chosen.length === 0) return 0;
+  const visibleIds = new Set(visible.map((item) => item.id));
+  let hidden = 0;
+  for (const item of chosen) {
+    if (!visibleIds.has(item.id)) {
+      hidden += 1;
+    }
+  }
+  return hidden;
+}

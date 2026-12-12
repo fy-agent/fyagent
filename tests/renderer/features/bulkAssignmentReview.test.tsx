@@ -1006,3 +1006,634 @@ describe("BulkAssignment #499 independent review Batch 1", () => {
     expect(recVerDrift[0]?.status).toBe("conflict");
   });
 });
+
+describe("BulkAssignment #499 independent review Batch 2", () => {
+  it("[B2-1] never silently moves selected item to another target on collapse or async install-state update, clears selection/preconfigure on target switch, and never restores hidden selection on unlock", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makeItem({
+        id: "item-x",
+        apps: { codex: false, claude: false, opencode: false },
+      }),
+    ];
+
+    // 1. Expand uninstalled targets, pick claude, check item-x + preconfigure, then collapse -> clears selection & preconfigure.
+    const collapseView = render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        targetInstallStates={{ codex: true, claude: false }}
+        onClose={vi.fn()}
+        onExecute={vi.fn(async () => {})}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /展开未安装软件/ }));
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "claude",
+    );
+    await user.click(screen.getByRole("checkbox", { name: "选择 item-x" }));
+    await user.click(screen.getByRole("checkbox", { name: "仅保存预配置" }));
+    expect(screen.getByRole("checkbox", { name: "选择 item-x" })).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: /收起未安装软件/ }));
+    expect(screen.getByRole("combobox", { name: "目标软件" })).toHaveValue(
+      "codex",
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "选择 item-x" }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "预览所选 · 0" })).toBeDisabled();
+
+    // Switching target via select also clears old selection and preconfigure opt-in.
+    await user.click(screen.getByRole("checkbox", { name: "选择 item-x" }));
+    expect(screen.getByRole("checkbox", { name: "选择 item-x" })).toBeChecked();
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "opencode",
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "选择 item-x" }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "预览所选 · 0" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: /展开未安装软件/ }));
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "claude",
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "仅保存预配置" }),
+    ).not.toBeChecked();
+    collapseView.unmount();
+
+    // 2. Async install-state update (claude unknown -> uninstalled) must NOT silently switch selected item-x to codex.
+    const asyncView = render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        targetInstallStates={{ codex: true }}
+        onClose={vi.fn()}
+        onExecute={vi.fn(async () => {})}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "claude",
+    );
+    await user.click(screen.getByRole("checkbox", { name: "选择 item-x" }));
+    expect(screen.getByRole("checkbox", { name: "选择 item-x" })).toBeChecked();
+
+    asyncView.rerender(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        targetInstallStates={{ codex: true, claude: false }}
+        onClose={vi.fn()}
+        onExecute={vi.fn(async () => {})}
+      />,
+    );
+
+    // Target MUST remain claude (not silently switched to codex!).
+    expect(screen.getByRole("combobox", { name: "目标软件" })).toHaveValue(
+      "claude",
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "仅保存预配置" }),
+    ).not.toBeChecked();
+    asyncView.unmount();
+
+    // 3. Unlocking a pending lock after verification must NEVER restore a hidden checkbox.
+    const onVerifyPending = vi.fn(
+      async (plan: BulkAssignmentPlan, pendingIds: readonly string[]) =>
+        pendingIds.map((id) => ({
+          id,
+          name: id,
+          status: "confirmed" as const,
+          target: plan.target,
+        })),
+    );
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={vi.fn(async () => {})}
+        onVerifyPending={onVerifyPending}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("checkbox", { name: "选择 item-x" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 1" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 1" }));
+    await user.click(await screen.findByRole("button", { name: "刷新核对" }));
+    await waitFor(() => expect(onVerifyPending).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "重新选择" }));
+
+    const afterUnlockBox = screen.getByRole("checkbox", {
+      name: "选择 item-x",
+    });
+    expect(afterUnlockBox).toBeEnabled();
+    expect(afterUnlockBox).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "预览所选 · 0" })).toBeDisabled();
+
+    // Also verify external pending lock arriving while checked in selection view never restores hidden check on unlock.
+    await user.click(afterUnlockBox);
+    expect(afterUnlockBox).toBeChecked();
+    act(() => {
+      bulkAssignmentApi.upsertBulkAssignmentPendingLocks([
+        bulkAssignmentApi.createBulkAssignmentPendingLock(
+          "MCP",
+          makePlan(items, "codex", true, "op-ext-lock"),
+          items[0],
+          "response_lost",
+        ),
+      ]);
+    });
+    expect(afterUnlockBox).toBeDisabled();
+    expect(afterUnlockBox).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "刷新核对" }));
+    await waitFor(() => expect(afterUnlockBox).toBeEnabled());
+    expect(afterUnlockBox).not.toBeChecked();
+  });
+
+  it("[B2-2] accurately indicates hidden selected count even when filter matches other rows", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makeItem({ id: "alpha", apps: { codex: false } }),
+      makeItem({ id: "beta", apps: { codex: false } }),
+      makeItem({ id: "gamma", apps: { codex: false } }),
+    ];
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={vi.fn(async () => {})}
+      />,
+    );
+
+    await user.click(screen.getByRole("checkbox", { name: "选择 alpha" }));
+    await user.click(screen.getByRole("checkbox", { name: "选择 beta" }));
+
+    const searchInput = screen.getByRole("searchbox", { name: "筛选批量资源" });
+    await user.type(searchInput, "beta");
+    expect(screen.getByText(/已选 2 项.*隐藏 1 项/)).toBeInTheDocument();
+
+    await user.clear(searchInput);
+    await user.type(searchInput, "gamma");
+    expect(screen.getByText(/已选 2 项.*隐藏 2 项/)).toBeInTheDocument();
+
+    await user.clear(searchInput);
+    expect(screen.queryByText(/隐藏 \d+ 项/)).not.toBeInTheDocument();
+  });
+
+  it("[B2-3] independently counts submitted-pending vs unknown, failed vs conflict, and unchanged across outcome and dialog summary", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makeItem({ id: "row-confirmed", apps: { codex: false } }),
+      makeItem({ id: "row-unchanged", apps: { codex: true } }),
+      makeItem({ id: "row-sub-pending", apps: { codex: false } }),
+      makeItem({ id: "row-unknown", apps: { codex: false } }),
+      makeItem({ id: "row-conflict", apps: { codex: false } }),
+      makeItem({ id: "row-failed", apps: { codex: false } }),
+    ];
+
+    // 1. Pure BatchAssignmentOutcome carries independent subtype counts.
+    let live = structuredClone(items);
+    const outcome = await executeBatchAssignmentWithSnapshot(
+      makePlan(items, "codex", true, "op-6-buckets"),
+      async () => structuredClone(live),
+      async () => {
+        live = live.map((entry) =>
+          entry.id === "row-confirmed"
+            ? { ...entry, apps: { ...entry.apps, codex: true } }
+            : entry,
+        );
+        return {
+          contractVersion: 2,
+          operationId: "op-6-buckets",
+          snapshotId: SYNTHETIC_SNAPSHOT_ID,
+          items: [
+            { id: "row-confirmed", status: "confirmed" },
+            {
+              id: "row-sub-pending",
+              status: "pending_verification",
+              verificationReason: "submitted_readback_failed",
+            },
+            {
+              id: "row-unknown",
+              status: "pending_verification",
+              verificationReason: "response_lost",
+            },
+            { id: "row-conflict", status: "conflict" },
+            { id: "row-failed", status: "failed" },
+          ],
+        };
+      },
+    );
+    expect(outcome.confirmedNetChangedCount).toBe(1);
+    expect(outcome.unchangedCount).toBe(1);
+    expect(outcome.pendingVerificationCount).toBe(2);
+    expect(
+      (outcome as unknown as Record<string, unknown>)
+        .submittedReadbackFailedCount,
+    ).toBe(1);
+    expect(
+      (outcome as unknown as Record<string, unknown>).responseLostCount,
+    ).toBe(1);
+    expect(outcome.conflictCount).toBe(1);
+    expect(outcome.failedCount).toBe(1);
+
+    // 2. Dialog renders all six counts independently (separating submitted-pending from unknown).
+    const onExecute = vi.fn(
+      async (
+        _plan: BulkAssignmentPlan,
+        onResult: (result: BulkAssignmentResult) => void,
+      ) => {
+        for (const result of outcome.results) {
+          onResult(result);
+        }
+      },
+    );
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={onExecute}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 6" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 5" }));
+
+    expect(
+      await screen.findByText(/已确认净变更 1 项/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/无需更改 1 项/)).toBeInTheDocument();
+    expect(screen.getByText(/已提交待核对 1 项/)).toBeInTheDocument();
+    expect(screen.getByText(/结果未知 1 项/)).toBeInTheDocument();
+    expect(screen.getByText(/冲突\/只读 1 项|冲突 1 项/)).toBeInTheDocument();
+    expect(screen.getByText(/失败 1 项/)).toBeInTheDocument();
+  });
+
+  it("[B2-4] offers 仅重试失败项 for mixed failed+conflict and retains per-row results after reopen verification", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makeItem({ id: "mix-ok", apps: { codex: false } }),
+      makeItem({ id: "mix-conflict", apps: { codex: false } }),
+      makeItem({ id: "mix-failed", apps: { codex: false } }),
+    ];
+
+    // 1. Mixed failed + conflict on result view offers 仅重试失败项 selecting ONLY failed row.
+    const mixedView = render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={async (plan, onResult) => {
+          onResult({
+            id: "mix-ok",
+            name: "mix-ok",
+            status: "confirmed",
+            target: plan.target,
+          });
+          onResult({
+            id: "mix-conflict",
+            name: "mix-conflict",
+            status: "conflict",
+            target: plan.target,
+          });
+          onResult({
+            id: "mix-failed",
+            name: "mix-failed",
+            status: "failed",
+            target: plan.target,
+          });
+        }}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 3" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 3" }));
+
+    const retryFailedOnly = await screen.findByRole("button", {
+      name: "仅重试失败项",
+    });
+    expect(retryFailedOnly).toBeEnabled();
+    await user.click(retryFailedOnly);
+
+    expect(
+      screen.getByRole("checkbox", { name: "选择 mix-failed" }),
+    ).toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 mix-conflict" }),
+    ).not.toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 mix-ok" }),
+    ).not.toBeChecked();
+    mixedView.unmount();
+
+    // 2. Reopen with pending locks, run read-only verification -> retains per-row results & offers 仅重试失败项.
+    const firstOpen = render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={async () => {
+          // Drop all row receipts so all 3 lock as pending.
+        }}
+      />,
+    );
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 3" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 3" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "刷新核对" })).toBeEnabled(),
+    );
+    firstOpen.unmount();
+
+    const onVerifyPending = vi.fn(async (plan: BulkAssignmentPlan) => [
+      {
+        id: "mix-ok",
+        name: "mix-ok",
+        status: "confirmed" as const,
+        target: plan.target,
+      },
+      {
+        id: "mix-conflict",
+        name: "mix-conflict",
+        status: "conflict" as const,
+        target: plan.target,
+      },
+      {
+        id: "mix-failed",
+        name: "mix-failed",
+        status: "failed" as const,
+        target: plan.target,
+      },
+    ]);
+
+    const firstReopenView = render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={vi.fn(async () => {})}
+        onVerifyPending={onVerifyPending}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "刷新核对" }));
+    await waitFor(() => expect(onVerifyPending).toHaveBeenCalledTimes(1));
+
+    const verifiedRegion = await screen.findByRole("region", {
+      name: "核对结果",
+    });
+    expect(
+      within(verifiedRegion).getByText("完成：分配状态已读回"),
+    ).toBeInTheDocument();
+    expect(
+      within(verifiedRegion).getByText(/冲突：配置已漂移或目标受限/),
+    ).toBeInTheDocument();
+    expect(
+      within(verifiedRegion).getByText(/失败：可能存在部分写入/),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(verifiedRegion).getByRole("button", { name: "仅重试失败项" }),
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "选择 mix-failed" }),
+    ).toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 mix-conflict" }),
+    ).not.toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 mix-ok" }),
+    ).not.toBeChecked();
+
+    // Closing and reopening again still preserves the per-row verified results for codex.
+    firstReopenView.unmount();
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={vi.fn(async () => {})}
+        onVerifyPending={onVerifyPending}
+      />,
+    );
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    const persistedRegion = screen.getByRole("region", { name: "核对结果" });
+    expect(
+      within(persistedRegion).getByText("完成：分配状态已读回"),
+    ).toBeInTheDocument();
+    expect(
+      within(persistedRegion).getByText(/冲突：配置已漂移或目标受限/),
+    ).toBeInTheDocument();
+    expect(
+      within(persistedRegion).getByText(/失败：可能存在部分写入/),
+    ).toBeInTheDocument();
+  });
+
+  it("[B2-5] preconfigure summary does not lump unchanged same-value rows into unfinished", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makeItem({ id: "pre-ok", apps: { claude: false } }),
+      makeItem({ id: "pre-same", apps: { claude: true } }),
+      makeItem({ id: "pre-fail", apps: { claude: false } }),
+    ];
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        targetInstallStates={{ codex: true, claude: false }}
+        onClose={vi.fn()}
+        onExecute={async (plan, onResult) => {
+          onResult({
+            id: "pre-ok",
+            name: "pre-ok",
+            status: "confirmed",
+            target: plan.target,
+            preconfiguredOnly: true,
+          });
+          onResult({
+            id: "pre-same",
+            name: "pre-same",
+            status: "unchanged",
+            target: plan.target,
+          });
+          onResult({
+            id: "pre-fail",
+            name: "pre-fail",
+            status: "failed",
+            target: plan.target,
+          });
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /展开未安装软件/ }));
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "claude",
+    );
+    await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 3" }));
+    await user.click(screen.getByRole("checkbox", { name: "仅保存预配置" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 2" }));
+
+    expect(
+      await screen.findByText(/1 项已是目标状态无需更改，1 项未完成/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/其余项未完成/)).not.toBeInTheDocument();
+
+    // Also verify 0 confirmed + 1 unchanged + 1 failed does not claim 已保存预配置 and separates unchanged from unfinished.
+    cleanup();
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={[items[1], items[2]]}
+        targetInstallStates={{ codex: true, claude: false }}
+        onClose={vi.fn()}
+        onExecute={async (plan, onResult) => {
+          onResult({
+            id: "pre-same",
+            name: "pre-same",
+            status: "unchanged",
+            target: plan.target,
+          });
+          onResult({
+            id: "pre-fail",
+            name: "pre-fail",
+            status: "failed",
+            target: plan.target,
+          });
+        }}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /展开未安装软件/ }));
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "claude",
+    );
+    await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 2" }));
+    await user.click(screen.getByRole("checkbox", { name: "仅保存预配置" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 1" }));
+    expect(
+      await screen.findByText(/1 项已是目标状态无需更改，1 项未完成/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/已保存预配置/)).not.toBeInTheDocument();
+  });
+
+  it("[B2-6] makes onExecute optional: allows preview, disables confirmation, and shows adjacent 当前只能预览，尚未更改分配 notice", async () => {
+    const user = userEvent.setup();
+    const items = [makeItem({ id: "preview-only-a", apps: { codex: false } })];
+    const onClose = vi.fn();
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        targetInstallStates={{ codex: true, claude: false }}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByText(/当前只能预览，尚未更改分配/)).toBeVisible();
+
+    await user.click(
+      screen.getByRole("checkbox", { name: "选择 preview-only-a" }),
+    );
+    await user.click(screen.getByRole("button", { name: "预览所选 · 1" }));
+
+    expect(
+      screen.getAllByText(/当前只能预览，尚未更改分配/).length,
+    ).toBeGreaterThanOrEqual(1);
+    const confirmBtn = screen.getByRole("button", { name: "确认执行 · 1" });
+    expect(confirmBtn).toBeDisabled();
+
+    // Even direct programmatic click must not mutate locks or transition to executed state.
+    act(() => {
+      confirmBtn.click();
+    });
+    expect(Object.keys(getBulkAssignmentPendingLocksSnapshot())).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "确认执行 · 1" })).toBeDisabled();
+
+    // Even on uninstalled target with 仅保存预配置 checked, confirm remains disabled when onExecute is omitted.
+    await user.click(screen.getByRole("button", { name: "重新选择" }));
+    await user.click(screen.getByRole("button", { name: /展开未安装软件/ }));
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "claude",
+    );
+    await user.click(
+      screen.getByRole("checkbox", { name: "选择 preview-only-a" }),
+    );
+    await user.click(screen.getByRole("button", { name: "预览所选 · 1" }));
+    await user.click(screen.getByRole("checkbox", { name: "仅保存预配置" }));
+    expect(screen.getByRole("button", { name: "确认执行 · 1" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+});
