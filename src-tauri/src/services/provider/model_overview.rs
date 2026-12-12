@@ -1059,8 +1059,15 @@ fn rotate_db_provider_in_place(
         .map(|list| list.into_iter().map(|t| t.path).collect::<Vec<_>>())
         .unwrap_or_default();
 
+    use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
     let fail = |msg: &str| BatchTargetOutcome {
         target,
+        receipt: TargetReceipt::failure(
+            target.as_str(),
+            Stage::PathPolicy,
+            "invalid_request",
+            Outcome::NotWritten,
+        ),
         status: BatchTargetStatus::Failed,
         message: msg.to_string(),
         paths: paths.clone(),
@@ -1142,11 +1149,20 @@ fn rotate_db_provider_in_place(
     match ProviderService::update(state, app_type, Some(&current_id), updated) {
         Ok(_) => BatchTargetOutcome {
             target,
+            receipt: TargetReceipt::confirmed(target.as_str(), None),
             status: BatchTargetStatus::Applied,
             message: "已原地轮换 API Key 并保留原有高级配置".to_string(),
             paths,
         },
-        Err(_) => fail("轮换写入失败，原配置未改动"),
+        Err(error) => BatchTargetOutcome {
+            receipt: TargetReceipt::from_error(
+                target.as_str(),
+                Stage::Write,
+                &error,
+                Outcome::Unknown,
+            ),
+            ..fail("轮换未完成，请重新检查配置")
+        },
     }
 }
 
