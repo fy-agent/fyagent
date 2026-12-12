@@ -901,4 +901,436 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
 
     await expectHealthyPage(page, health);
   });
+
+  test("AC-3/AC-4 item 1: 160-char Chinese and unbroken ASCII RemoveAccountDialog stays bounded and hit-testable at 450x300", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await installRichTauriFeatureFixture(page);
+
+    const longZhTail = "末尾核对甲乙丙丁戊己庚辛壬癸一二";
+    const longZhLogin =
+      "超长中文认证账号名称用于核对移除确认弹窗标题断词限制头部与确认按钮可达性"
+        .repeat(5)
+        .slice(0, 160 - longZhTail.length) + longZhTail;
+    const longAsciiTail = "tailcheck1";
+    const longAsciiLogin =
+      "longunbrokenaccountidentifier" +
+      "x".repeat(160 - 29 - longAsciiTail.length) +
+      longAsciiTail;
+    expect(longZhLogin).toHaveLength(160);
+    expect(longAsciiLogin).toHaveLength(160);
+
+    await page.addInitScript(
+      ({ zhLogin, asciiLogin }) => {
+        const baseInvoke = window.__TAURI_INTERNALS__.invoke;
+        window.__TAURI_INTERNALS__.invoke = async (command, payload) => {
+          if (command === "managed_auth_get_overview") {
+            const overview = (await baseInvoke(command, payload)) as {
+              accounts?: Array<{ login: string }>;
+            };
+            if (Array.isArray(overview.accounts)) {
+              if (overview.accounts[0]) overview.accounts[0].login = zhLogin;
+              if (overview.accounts[1]) overview.accounts[1].login = asciiLogin;
+            }
+            return overview;
+          }
+          return baseInvoke(command, payload);
+        };
+      },
+      { zhLogin: longZhLogin, asciiLogin: longAsciiLogin },
+    );
+
+    const health = monitorPageHealth(page);
+    await page.setViewportSize({ width: 450, height: 300 });
+    await openRendererPage(page, "/auth");
+
+    const openRemoveDialogFor = async (accountIndex: number) => {
+      const accountItem = page.getByTestId(
+        `managed-auth-account-ma1:${String(accountIndex + 1).repeat(32)}`,
+      );
+      await accountItem.click();
+      const removeTrigger = page.getByRole("button", {
+        name: "移除账号",
+        exact: true,
+      });
+      await removeTrigger.scrollIntoViewIfNeeded();
+      await removeTrigger.click();
+      const dialog = page.getByRole("dialog", { name: /^移除/ });
+      await expect(dialog).toBeVisible();
+      return dialog;
+    };
+
+    // 1a. 160-char unbroken ASCII account name (cancel after verifying word-break, full name, and hit-testable confirm)
+    const asciiDialog = await openRemoveDialogFor(1);
+    await expectNoHorizontalOverflow(page);
+    const asciiMetrics = await asciiDialog.evaluate((dialogNode) => {
+      const header = dialogNode.querySelector<HTMLElement>(
+        ".fy-control-dialog-header",
+      )!;
+      const heading = dialogNode.querySelector<HTMLElement>(
+        ".fy-control-dialog-heading",
+      )!;
+      const title = dialogNode.querySelector<HTMLElement>(
+        ".fy-control-dialog-title",
+      )!;
+      const body = dialogNode.querySelector<HTMLElement>(
+        ".fy-control-dialog-content",
+      )!;
+      const confirmBtn = Array.from(
+        dialogNode.querySelectorAll<HTMLButtonElement>("button"),
+      ).find((b) => b.textContent?.trim() === "移除账号")!;
+      const confirmRect = confirmBtn.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        confirmRect.left + confirmRect.width / 2,
+        confirmRect.top + confirmRect.height / 2,
+      );
+      heading.scrollTop = heading.scrollHeight;
+      const headingRect = heading.getBoundingClientRect();
+      const titleRect = title.getBoundingClientRect();
+      return {
+        dialogOverflowX: dialogNode.scrollWidth - dialogNode.clientWidth,
+        titleOverflowX: title.scrollWidth - title.clientWidth,
+        titleText: title.textContent ?? "",
+        titleEndReachable: titleRect.bottom <= headingRect.bottom + 2,
+        headerHasLongDesc: (header.textContent ?? "").includes(
+          "将删除 FyAgent 保存的账号凭证及其连接记录",
+        ),
+        bodyHasLongDesc: (body.textContent ?? "").includes(
+          "将删除 FyAgent 保存的账号凭证及其连接记录",
+        ),
+        confirmBottom: confirmRect.bottom,
+        confirmHitOk: Boolean(
+          hit && (hit === confirmBtn || confirmBtn.contains(hit)),
+        ),
+      };
+    });
+    expect(asciiMetrics.dialogOverflowX).toBeLessThanOrEqual(1);
+    expect(asciiMetrics.titleOverflowX).toBeLessThanOrEqual(1);
+    expect(asciiMetrics.titleText).toContain(longAsciiLogin);
+    expect(asciiMetrics.titleText).toContain(longAsciiTail);
+    expect(asciiMetrics.titleEndReachable).toBe(true);
+    expect(asciiMetrics.headerHasLongDesc).toBe(false);
+    expect(asciiMetrics.bodyHasLongDesc).toBe(true);
+    expect(asciiMetrics.confirmBottom).toBeLessThanOrEqual(300);
+    expect(asciiMetrics.confirmHitOk).toBe(true);
+    await asciiDialog
+      .getByRole("button", { name: "取消", exact: true })
+      .click();
+    await expect(asciiDialog).toHaveCount(0);
+
+    // 1b. 160-char Chinese account name (verify full name & actually click confirm)
+    const backBtn = page.getByRole("button", { name: "返回账号列表" });
+    if (await backBtn.isVisible()) {
+      await backBtn.click();
+    }
+    const zhDialog = await openRemoveDialogFor(0);
+    const zhMetrics = await zhDialog.evaluate((dialogNode) => {
+      const header = dialogNode.querySelector<HTMLElement>(
+        ".fy-control-dialog-header",
+      )!;
+      const heading = dialogNode.querySelector<HTMLElement>(
+        ".fy-control-dialog-heading",
+      )!;
+      const title = dialogNode.querySelector<HTMLElement>(
+        ".fy-control-dialog-title",
+      )!;
+      const body = dialogNode.querySelector<HTMLElement>(
+        ".fy-control-dialog-content",
+      )!;
+      const confirmBtn = Array.from(
+        dialogNode.querySelectorAll<HTMLButtonElement>("button"),
+      ).find((b) => b.textContent?.trim() === "移除账号")!;
+
+      const confirmRect = confirmBtn.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        confirmRect.left + confirmRect.width / 2,
+        confirmRect.top + confirmRect.height / 2,
+      );
+
+      heading.scrollTop = heading.scrollHeight;
+      const headingRect = heading.getBoundingClientRect();
+      const titleRect = title.getBoundingClientRect();
+
+      return {
+        dialogOverflowX: dialogNode.scrollWidth - dialogNode.clientWidth,
+        titleOverflowX: title.scrollWidth - title.clientWidth,
+        titleText: title.textContent ?? "",
+        titleEndReachable: titleRect.bottom <= headingRect.bottom + 2,
+        headerHasLongDesc: (header.textContent ?? "").includes(
+          "将删除 FyAgent 保存的账号凭证及其连接记录",
+        ),
+        bodyHasLongDesc: (body.textContent ?? "").includes(
+          "将删除 FyAgent 保存的账号凭证及其连接记录",
+        ),
+        confirmRect: {
+          top: confirmRect.top,
+          bottom: confirmRect.bottom,
+          left: confirmRect.left,
+          right: confirmRect.right,
+        },
+        confirmHitOk: Boolean(
+          hit && (hit === confirmBtn || confirmBtn.contains(hit)),
+        ),
+      };
+    });
+    expect(zhMetrics.dialogOverflowX).toBeLessThanOrEqual(1);
+    expect(zhMetrics.titleOverflowX).toBeLessThanOrEqual(1);
+    expect(zhMetrics.titleText).toContain(longZhLogin);
+    expect(zhMetrics.titleText).toContain(longZhTail);
+    expect(zhMetrics.titleEndReachable).toBe(true);
+    expect(zhMetrics.headerHasLongDesc).toBe(false);
+    expect(zhMetrics.bodyHasLongDesc).toBe(true);
+    expect(zhMetrics.confirmRect.top).toBeGreaterThanOrEqual(0);
+    expect(zhMetrics.confirmRect.bottom).toBeLessThanOrEqual(300);
+    expect(zhMetrics.confirmRect.right).toBeLessThanOrEqual(450);
+    expect(zhMetrics.confirmHitOk).toBe(true);
+    await zhDialog
+      .getByRole("button", { name: "移除账号", exact: true })
+      .click();
+    await expect(zhDialog).toHaveCount(0);
+    const removeCalls = await page.evaluate(() =>
+      window.__FYAGENT_FEATURE_FIXTURE__.calls.filter(
+        (call) => call.command === "managed_auth_remove_account",
+      ),
+    );
+    expect(removeCalls).toHaveLength(1);
+
+    await expectHealthyPage(page, health);
+  });
+
+  test("AC-3/AC-4 item 2: 30-day usage chart ArrowRight to day 2 avoids X-axis label overlap and clipping", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await installRichTauriFeatureFixture(page);
+    await page.addInitScript(() => {
+      const baseInvoke = window.__TAURI_INTERNALS__.invoke;
+      const now = Math.floor(Date.now() / 1000);
+      const num = (v: number) => ({ value: v, reason: null });
+      const dates30 = Array.from({ length: 30 }, (_, index) => {
+        const d = new Date(Date.UTC(2026, 10, 13 + index));
+        return d.toISOString().slice(0, 10);
+      });
+      const dates7 = dates30.slice(-7);
+      const makeMetrics = (scale: number) => ({
+        requests: num(scale),
+        inputTokens: num(scale * 3000),
+        outputTokens: num(scale * 2000),
+        cacheCreationTokens: num(0),
+        cacheReadTokens: num(scale * 1000),
+        totalTokens: num(scale * 5000),
+        cacheHitRate: num(0.2),
+        estimatedCostUsd: num(scale * 0.25),
+        sourceIds: ["codex:codex_session"],
+      });
+      const sources = [
+        {
+          sourceId: "codex:codex_session",
+          appType: "codex",
+          availability: "available",
+          lastSyncCompletedAt: now - 60,
+          lastRecordedAt: now - 120,
+          reason: null,
+        },
+      ];
+      window.__TAURI_INTERNALS__.invoke = async (command, payload) => {
+        if (command === "get_usage_dashboard") {
+          const raw = payload as
+            | {
+                days?: number;
+                query?: { days?: number };
+                request?: { days?: number };
+              }
+            | undefined;
+          const days = raw?.query?.days ?? raw?.request?.days ?? raw?.days ?? 7;
+          const dates = days === 30 ? dates30 : dates7;
+          return {
+            summary: makeMetrics(dates.length),
+            trends: dates.map((date, idx) => ({
+              date,
+              metrics: makeMetrics(idx + 1),
+            })),
+            sources,
+          };
+        }
+        if (command === "get_usage_day_breakdown") {
+          const raw = payload as
+            | {
+                date?: string;
+                query?: { date?: string };
+                request?: { date?: string };
+              }
+            | undefined;
+          const date =
+            raw?.query?.date ?? raw?.request?.date ?? raw?.date ?? dates7[6];
+          return {
+            date,
+            summary: makeMetrics(2),
+            byApp: [],
+            byModel: [],
+            topSessions: [],
+            sessionCoverageReason: null,
+            sources,
+          };
+        }
+        if (command === "list_usage_quota_channels") return [];
+        return baseInvoke(command, payload);
+      };
+    });
+
+    const health = monitorPageHealth(page);
+    await page.setViewportSize({ width: 900, height: 600 });
+    await openRendererPage(page, "/agents");
+    await page.getByTestId("usage-quota-trigger").click();
+    const uqDialog = page.getByRole("dialog", { name: "Token 用量与套餐额度" });
+    await expect(uqDialog).toBeVisible();
+    await uqDialog.getByRole("button", { name: "近 30 天" }).click();
+    const day1Bar = uqDialog.getByTestId("uq-trend-bar-2026-11-13");
+    const day2Bar = uqDialog.getByTestId("uq-trend-bar-2026-11-14");
+    await expect(day1Bar).toBeVisible();
+    await day1Bar.focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(day2Bar).toHaveAttribute("aria-pressed", "true");
+    await expect(uqDialog.getByTestId("uq-chart-readout")).toContainText(
+      "2026-11-14",
+    );
+
+    for (const size of [
+      { width: 900, height: 600 },
+      { width: 450, height: 300 },
+    ]) {
+      await page.setViewportSize(size);
+      const axisAudit = await uqDialog.evaluate((dialogNode) => {
+        const chart = dialogNode.querySelector<HTMLElement>(".fy-uq-chart")!;
+        const chartRect = chart.getBoundingClientRect();
+        const labels = Array.from(
+          chart.querySelectorAll<HTMLElement>(
+            ".fy-uq-bar-label:not(.is-hidden)",
+          ),
+        ).map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            text: el.textContent?.trim() ?? "",
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+            left: r.left,
+            right: r.right,
+            bottom: r.bottom,
+          };
+        });
+        return {
+          chartLeft: chartRect.left,
+          chartRight: chartRect.right,
+          chartBottom: chartRect.bottom,
+          labels,
+        };
+      });
+      expect(axisAudit.labels.length).toBeGreaterThanOrEqual(4);
+      const sorted = [...axisAudit.labels].sort((a, b) => a.left - b.left);
+      for (let i = 0; i < sorted.length; i += 1) {
+        const label = sorted[i];
+        expect(label.left).toBeGreaterThanOrEqual(axisAudit.chartLeft - 1);
+        expect(label.right).toBeLessThanOrEqual(axisAudit.chartRight + 1);
+        expect(label.bottom).toBeLessThanOrEqual(axisAudit.chartBottom + 1);
+        if (i > 0) {
+          expect(boxesOverlap(sorted[i - 1], label)).toBe(false);
+          expect(label.left - sorted[i - 1].right).toBeGreaterThanOrEqual(2);
+        }
+      }
+    }
+
+    await page.setViewportSize({ width: 900, height: 600 });
+    await uqDialog.getByRole("button", { name: "近 7 天" }).click();
+    await expect(
+      uqDialog.locator(".fy-uq-bar-label:not(.is-hidden)"),
+    ).toHaveCount(7);
+    await uqDialog.getByRole("button", { name: "关闭", exact: true }).click();
+    await expect(uqDialog).toHaveCount(0);
+    await expectHealthyPage(page, health);
+  });
+
+  test("AC-3/AC-4 item 3: <=560px (450x300) TopBar brand avoids collision and MCP reclaims usable workspace height", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await installRichTauriFeatureFixture(page);
+    const health = monitorPageHealth(page);
+
+    await page.setViewportSize({ width: 450, height: 300 });
+    await openRendererPage(page, "/mcp");
+    await expectNoHorizontalOverflow(page);
+
+    const topBarAudit = await page.evaluate(() => {
+      const brand = document.querySelector<HTMLElement>(".fy-brand")!;
+      const actions = document.querySelector<HTMLElement>(
+        ".fy-top-bar-actions",
+      )!;
+      const firstAction = actions.querySelector<HTMLElement>("button")!;
+      const br = brand.getBoundingClientRect();
+      const ar = actions.getBoundingClientRect();
+      const fr = firstAction.getBoundingClientRect();
+      return {
+        brand: {
+          x: br.x,
+          y: br.y,
+          width: br.width,
+          height: br.height,
+          right: br.right,
+        },
+        actions: {
+          x: ar.x,
+          y: ar.y,
+          width: ar.width,
+          height: ar.height,
+          left: ar.left,
+        },
+        firstActionLeft: fr.left,
+      };
+    });
+    expect(boxesOverlap(topBarAudit.brand, topBarAudit.actions)).toBe(false);
+    expect(topBarAudit.brand.right).toBeLessThanOrEqual(
+      topBarAudit.firstActionLeft - 2,
+    );
+
+    const mcpSpaceAudit = await page.evaluate(() => {
+      const viewport = document.querySelector<HTMLElement>(
+        ".fy-content-viewport",
+      )!;
+      const splitPanes =
+        document.querySelector<HTMLElement>(".fy-split-panes")!;
+      const vr = viewport.getBoundingClientRect();
+      const sr = splitPanes.getBoundingClientRect();
+      return {
+        viewportHeight: vr.height,
+        viewportScrollable: viewport.scrollHeight > viewport.clientHeight,
+        visibleSplitHeightBeforeScroll: Math.max(0, vr.bottom - sr.top),
+      };
+    });
+    expect(mcpSpaceAudit.viewportHeight).toBeGreaterThanOrEqual(190);
+    expect(mcpSpaceAudit.viewportScrollable).toBe(true);
+    expect(mcpSpaceAudit.visibleSplitHeightBeforeScroll).toBeGreaterThanOrEqual(
+      90,
+    );
+
+    const mcpSwitch = page
+      .getByTestId("mcp-page")
+      .locator(".fy-feature-assignments:visible")
+      .getByRole("switch")
+      .first();
+    await mcpSwitch.scrollIntoViewIfNeeded();
+    const switchHit = await mcpSwitch.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        r.left + r.width / 2,
+        r.top + r.height / 2,
+      );
+      return Boolean(hit && (hit === el || el.contains(hit)));
+    });
+    expect(switchHit).toBe(true);
+
+    await expectHealthyPage(page, health);
+  });
 });

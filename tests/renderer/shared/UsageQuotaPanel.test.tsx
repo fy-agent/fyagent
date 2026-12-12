@@ -296,4 +296,115 @@ describe("UsageQuotaPanel four-state semantics (#498)", () => {
       ),
     );
   });
+
+  it("keeps 30-day compact X-axis labels non-adjacent when ArrowRight selects day 2 while updating readout and aria state", async () => {
+    const user = userEvent.setup();
+    const dates30 = Array.from({ length: 30 }, (_, index) => {
+      const date = new Date(Date.UTC(2026, 10, 13 + index));
+      return date.toISOString().slice(0, 10);
+    });
+    const makeDashboard = (dates: string[]): UsageDashboard => ({
+      summary: buildMetrics({
+        requests: num(dates.length * 2),
+        totalTokens: num(dates.length * 10_000),
+        inputTokens: num(dates.length * 6_000),
+        outputTokens: num(dates.length * 4_000),
+        cacheReadTokens: num(dates.length * 2_000),
+        cacheCreationTokens: num(0),
+        cacheHitRate: num(0.2),
+        estimatedCostUsd: num(dates.length * 0.5),
+        sourceIds: ["codex:codex_session"],
+      }),
+      trends: dates.map((date, idx) => ({
+        date,
+        metrics: buildMetrics({
+          requests: num(idx + 1),
+          totalTokens: num((idx + 1) * 5_000),
+          inputTokens: num((idx + 1) * 3_000),
+          outputTokens: num((idx + 1) * 2_000),
+          cacheReadTokens: num((idx + 1) * 1_000),
+          cacheCreationTokens: num(0),
+          cacheHitRate: num(0.2),
+          estimatedCostUsd: num((idx + 1) * 0.25),
+          sourceIds: ["codex:codex_session"],
+        }),
+      })),
+      sources: [
+        {
+          sourceId: "codex:codex_session",
+          appType: "codex",
+          availability: "available",
+          reason: null,
+          lastSyncCompletedAt: Date.now(),
+          lastRecordedAt: Date.now(),
+        },
+      ],
+    });
+    const ports = createPorts({
+      dashboard: vi.fn().mockImplementation(async (query) => {
+        return makeDashboard(query.days === 30 ? dates30 : DATES);
+      }),
+      dayBreakdown: vi.fn().mockImplementation(async (query) => ({
+        date: query.date,
+        summary: buildMetrics({ totalTokens: num(10_000), requests: num(2) }),
+        byApp: [],
+        byModel: [],
+        topSessions: [],
+        sessionCoverageReason: null,
+        sources: [],
+      })),
+    });
+
+    const { container } = render(
+      <FeatureProvider ports={ports}>
+        <UsageQuotaPanel enabled />
+      </FeatureProvider>,
+    );
+
+    expect(await screen.findByTestId("uq-trend-bar-2026-12-06")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "近 30 天" }));
+
+    const day1Bar = await screen.findByTestId(`uq-trend-bar-${dates30[0]}`);
+    const day2Bar = screen.getByTestId(`uq-trend-bar-${dates30[1]}`);
+    const chart = container.querySelector<HTMLElement>(".fy-uq-chart");
+    expect(chart).toHaveAttribute("data-density", "compact");
+
+    await user.click(day1Bar);
+    await user.keyboard("{ArrowRight}");
+
+    expect(day2Bar).toHaveFocus();
+    expect(day2Bar).toHaveAttribute("aria-pressed", "true");
+    expect(day2Bar).toHaveAttribute(
+      "aria-label",
+      expect.stringContaining(dates30[1]),
+    );
+    expect(screen.getByTestId("uq-chart-readout")).toHaveTextContent(
+      dates30[1],
+    );
+
+    const visibleIndices = Array.from(
+      container.querySelectorAll<HTMLElement>(".fy-uq-bar-col"),
+    )
+      .map((bar, index) => {
+        const label = bar.querySelector<HTMLElement>(".fy-uq-bar-label");
+        return label && !label.classList.contains("is-hidden") ? index : -1;
+      })
+      .filter((index) => index >= 0);
+
+    expect(visibleIndices.length).toBeGreaterThanOrEqual(4);
+    expect(visibleIndices).toContain(0);
+    expect(visibleIndices).toContain(29);
+    for (let i = 1; i < visibleIndices.length; i += 1) {
+      expect(visibleIndices[i] - visibleIndices[i - 1]).toBeGreaterThanOrEqual(
+        4,
+      );
+    }
+
+    await user.click(screen.getByRole("button", { name: "近 7 天" }));
+    expect(await screen.findByTestId("uq-trend-bar-2026-12-06")).toBeVisible();
+    const sevenDayLabels = container.querySelectorAll(
+      ".fy-uq-bar-label:not(.is-hidden)",
+    );
+    expect(sevenDayLabels).toHaveLength(7);
+  });
 });

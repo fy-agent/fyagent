@@ -533,6 +533,9 @@
 .fy-control-dialog-heading {
   flex: 1 1 auto;
   min-width: 0;
+  max-height: min(32dvh, 148px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .fy-control-dialog-close {
   flex: 0 0 auto;
@@ -567,14 +570,24 @@
   font-size: var(--fy-font-dialog-title);
   font-weight: var(--fy-weight-semibold);
   line-height: var(--fy-line-heading);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .fy-control-dialog-description {
   margin: 8px 0 0;
   color: var(--fy-text-secondary);
   font-size: var(--fy-font-control);
   line-height: var(--fy-line-body);
-  overflow-wrap: break-word;
-  word-break: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.fy-control-dialog-body-description {
+  margin: 0 0 12px;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-control);
+  line-height: var(--fy-line-body);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .fy-control-dialog-body {
   padding: 16px 24px 0;
@@ -613,6 +626,26 @@
 }
 .fy-control-dialog-actions .fy-control-button:disabled {
   transform: none !important;
+}
+@media (max-height: 420px) {
+  .fy-control-dialog {
+    max-height: min(calc(100dvh - 16px), 760px);
+  }
+  .fy-control-dialog-header {
+    padding: 10px 14px 8px 16px;
+  }
+  .fy-control-dialog-heading {
+    max-height: calc(var(--fy-font-dialog-title) * var(--fy-line-heading) * 3);
+  }
+  .fy-control-dialog-content {
+    padding-bottom: 10px;
+  }
+  .fy-control-dialog-body {
+    padding: 10px 16px 0;
+  }
+  .fy-control-dialog-actions {
+    padding: 8px 16px;
+  }
 }
 /* Separate the destructive whole-database restore trigger from the Close button. */
 .fy-control-dialog:has([data-testid="change-history-dialog"])

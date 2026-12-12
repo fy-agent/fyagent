@@ -1530,12 +1530,20 @@ export function UsageQuotaPanel({
                           ),
                         )
                       : 0;
+                  const compactTickStep =
+                    trends.length > 10
+                      ? Math.max(5, Math.ceil(trends.length / 5))
+                      : 1;
+                  const compactTailGap = Math.max(
+                    4,
+                    Math.ceil(compactTickStep * 0.7),
+                  );
                   const showAxisLabel =
                     trends.length <= 10 ||
                     index === 0 ||
                     index === trends.length - 1 ||
-                    index % 5 === 0 ||
-                    isSelected;
+                    (index % compactTickStep === 0 &&
+                      trends.length - 1 - index >= compactTailGap);
                   const valueDescription =
                     metric.value === null
                       ? `${UNAVAILABLE_LABEL}（${metric.reason.message}）`

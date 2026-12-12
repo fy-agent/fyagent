@@ -730,14 +730,59 @@
 
 @media (max-width: 560px) {
   .fy-app-shell {
-    --fy-top-bar-height: 50px;
-    --fy-shell-gap: 6px;
+    --fy-top-bar-height: 42px;
+    --fy-shell-gap: 4px;
     --fy-shell-inline-padding: 6px;
     --fy-shell-block-padding: 6px;
   }
 
+  .fy-top-bar-chrome {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 6px;
+    padding: 0 8px;
+  }
+
+  .fy-brand {
+    gap: 6px;
+  }
+
+  .fy-brand-mark {
+    width: 22px;
+    height: 22px;
+  }
+
   .fy-brand-name {
-    font-size: 15px;
+    font-size: 14px;
+  }
+
+  .fy-top-bar-actions {
+    justify-content: flex-start;
+    min-width: 0;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .fy-top-bar-actions > * {
+    flex-shrink: 0;
+  }
+
+  .fy-top-bar-actions > :first-child {
+    margin-left: auto;
+  }
+
+  .fy-top-bar-actions .fy-about-trigger {
+    min-height: 28px;
+    padding: 3px 7px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .fy-control-button.fy-theme-toggle {
+    min-width: 28px;
+    min-height: 28px;
+    width: 28px;
+    height: 28px;
   }
 
   .fy-shell-body {
@@ -746,8 +791,8 @@
   }
 
   .fy-side-navigation {
-    max-height: 54px;
-    padding: 6px 8px;
+    max-height: 38px;
+    padding: 4px 6px;
     overflow-x: auto;
     overflow-y: hidden;
   }
@@ -791,15 +836,27 @@
   .fy-side-navigation-group:not(.fy-side-navigation-group-collapsible)
     .fy-side-navigation-item {
     width: auto;
-    min-height: 32px;
+    min-height: 26px;
   }
 
   .fy-side-navigation-toggle-content,
   .fy-side-navigation-item-label,
   .fy-side-navigation-group:not(.fy-side-navigation-group-collapsible)
     .fy-side-navigation-item-label {
-    height: 32px;
-    padding: 0 8px;
+    height: 26px;
+    padding: 0 7px;
+    font-size: 12px;
+  }
+
+  .fy-content-viewport:has(> :not([hidden]) .fy-split-page.fy-mcp-page) {
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .fy-content-viewport > :has(> .fy-split-page.fy-mcp-page):not([hidden]) {
+    flex: 0 0 auto;
+    height: auto;
+    min-height: 100%;
   }
 }
 

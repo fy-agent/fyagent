@@ -470,7 +470,25 @@
 }
 
 .fy-uq-chart[data-density="compact"] {
-  gap: 3px;
+  gap: 2px;
+  padding: 12px 10px 10px;
+}
+
+.fy-uq-chart[data-density="compact"] .fy-uq-bar-col {
+  padding-inline: 0;
+  overflow: visible;
+}
+
+.fy-uq-chart[data-density="compact"]
+  .fy-uq-bar-col:first-child
+  .fy-uq-bar-label {
+  align-self: flex-start;
+}
+
+.fy-uq-chart[data-density="compact"]
+  .fy-uq-bar-col:last-child
+  .fy-uq-bar-label {
+  align-self: flex-end;
 }
 
 .fy-uq-bar-col {
@@ -576,6 +594,8 @@
 
 .fy-uq-bar-label.is-hidden {
   visibility: hidden;
+  width: 0;
+  overflow: hidden;
 }
 
 .fy-uq-chart-legend {
