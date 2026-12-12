@@ -1034,7 +1034,7 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       "LEGACY_TYPED_TAURI_INVOKE_RATCHET",
     );
     expect(invokeRatchetResult.violations).toEqual([]);
-    expect(invokeRatchetResult.observedTotal).toBe(52);
+    expect(invokeRatchetResult.observedTotal).toBe(50);
 
     const queryKeyRatchetResult = auditExactCountRatchet(
       countOccurrences(cleanAudit.observedInlineQueryKeys),
