@@ -11,10 +11,7 @@ import {
 import type { ProviderApiFormFill } from "../../shared/features/controls/ProviderApiFields";
 import { getAgentBrand, type AgentIconId } from "../../shared/assets/agents";
 import { useCompactFeatureLayout } from "../../shared/features/responsive";
-import {
-  isOfficialOnlyModelTarget,
-  type ProviderAppId,
-} from "../../shared/features/types";
+import { isOfficialOnlyModelTarget } from "../../shared/features/types";
 import { Button } from "../../shared/ui/Button";
 import {
   CatalogList,
@@ -37,9 +34,15 @@ import { ProviderPanel } from "./ProviderPanel";
 import { QoderModelsPanel } from "./QoderModelsPanel";
 import { TraeModelsPanel } from "./TraeModelsPanel";
 import { WorkBuddyPanel } from "./WorkBuddyPanel";
+import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import { ConfigPackButton } from "../../shared/features/config-pack-ui/ConfigPackButton";
 import type { PortableProvider } from "../../domain/config-pack";
 import type { SaveCustomGatewayTemplateRequest } from "../../domain/configuration/presets/desktopPresetTemplates";
+import type {
+  BlockedModelTargetId,
+  BlockedWriteMap,
+  BlockedWriteRecord,
+} from "./writeReceipts";
 import "./Page.css";
 
 const PresetBatchDrawer = lazy(() =>
@@ -79,16 +82,19 @@ const TARGET_ICON_IDS: Readonly<Record<ModelTarget, AgentIconId>> = {
 function ModelsTargetPanel({
   target,
   active,
-  blockedProviderWrites,
-  onBlockProviderWrites,
-  onRecoverProviderWrites,
+  blockedWrites,
+  onBlockTarget,
+  onRecoverTarget,
   importedForm,
 }: {
   target: ModelTarget;
   active: boolean;
-  blockedProviderWrites: Partial<Record<ProviderAppId | "opencode", boolean>>;
-  onBlockProviderWrites: (app: ProviderAppId | "opencode") => void;
-  onRecoverProviderWrites: (app: ProviderAppId) => void;
+  blockedWrites: BlockedWriteMap;
+  onBlockTarget: (
+    app: BlockedModelTargetId,
+    record?: Omit<BlockedWriteRecord, "target">,
+  ) => void;
+  onRecoverTarget: (app: BlockedModelTargetId) => void;
   importedForm: {
     app: "claude" | "codex";
     sequence: number;
@@ -106,9 +112,10 @@ function ModelsTargetPanel({
           key={`${target}:${importedForm?.app === target ? importedForm.sequence : 0}`}
           app={target}
           active={active}
-          writesBlocked={Boolean(blockedProviderWrites[target])}
-          onBlockWrites={onBlockProviderWrites}
-          onRecoverWrites={onRecoverProviderWrites}
+          writesBlocked={Boolean(blockedWrites[target])}
+          blockedRecord={blockedWrites[target]}
+          onBlockWrites={(app, record) => onBlockTarget(app, record)}
+          onRecoverWrites={(app) => onRecoverTarget(app)}
           initialForm={
             importedForm?.app === target ? importedForm.form : undefined
           }
@@ -122,12 +129,22 @@ function ModelsTargetPanel({
       return (
         <OpenCodeModelsPanel
           active={active}
-          writesBlocked={Boolean(blockedProviderWrites.opencode)}
-          onBlockWrites={() => onBlockProviderWrites("opencode")}
+          writesBlocked={Boolean(blockedWrites.opencode)}
+          blockedRecord={blockedWrites.opencode}
+          onBlockWrites={(record) => onBlockTarget("opencode", record)}
+          onRecoverWrites={() => onRecoverTarget("opencode")}
         />
       );
     case "omp":
-      return <OmpModelsPanel active={active} />;
+      return (
+        <OmpModelsPanel
+          active={active}
+          writesBlocked={Boolean(blockedWrites.omp)}
+          blockedRecord={blockedWrites.omp}
+          onBlockWrites={(record) => onBlockTarget("omp", record)}
+          onRecoverWrites={() => onRecoverTarget("omp")}
+        />
+      );
   }
 }
 
@@ -141,9 +158,7 @@ export function ModelsPage() {
   }, []);
   const { visible, searchParams, setSearchParams } =
     usePersistentSearchParams();
-  const [blockedProviderWrites, setBlockedProviderWrites] = useState<
-    Partial<Record<ProviderAppId | "opencode", boolean>>
-  >({});
+  const [blockedWrites, setBlockedWrites] = useState<BlockedWriteMap>({});
   const [batchDrawerOpen, setBatchDrawerOpen] = useState(false);
   const [batchDrawerSeed, setBatchDrawerSeed] = useState<{
     key: number;
@@ -190,16 +205,63 @@ export function ModelsPage() {
   );
   const targets = useMemo(() => MODEL_TARGETS, []);
 
-  const blockProviderWrites = useCallback((app: ProviderAppId | "opencode") => {
-    if (!pageMountedRef.current) return;
-    setBlockedProviderWrites((current) => ({
-      ...current,
-      [app]: true,
-    }));
+  const blockTargets = useCallback((records: readonly BlockedWriteRecord[]) => {
+    if (!pageMountedRef.current || records.length === 0) return;
+    const currentUndoEpoch = getUndoEpochSnapshot();
+    setBlockedWrites((current) => {
+      const next: BlockedWriteMap = { ...current };
+      for (const record of records) {
+        next[record.target] = {
+          ...record,
+          undoEpochAtBlock: record.undoEpochAtBlock ?? currentUndoEpoch,
+        };
+      }
+      return next;
+    });
   }, []);
-  const recoverProviderWrites = (app: ProviderAppId) => {
-    setBlockedProviderWrites((current) => ({ ...current, [app]: false }));
-  };
+
+  const blockTarget = useCallback(
+    (
+      app: BlockedModelTargetId,
+      record?: Omit<BlockedWriteRecord, "target">,
+    ) => {
+      blockTargets([
+        {
+          target: app,
+          outcome: record?.outcome ?? "unknown",
+          ...(record?.stage ? { stage: record.stage } : {}),
+          ...(record?.reason ? { reason: record.reason } : {}),
+          ...(record?.beforeRevision
+            ? { beforeRevision: record.beforeRevision }
+            : {}),
+          ...(record?.paths ? { paths: record.paths } : {}),
+          undoEpochAtBlock: record?.undoEpochAtBlock ?? getUndoEpochSnapshot(),
+        },
+      ]);
+    },
+    [blockTargets],
+  );
+
+  const recoverTargets = useCallback(
+    (recovered: readonly BlockedModelTargetId[]) => {
+      if (!pageMountedRef.current || recovered.length === 0) return;
+      setBlockedWrites((current) => {
+        const next: BlockedWriteMap = { ...current };
+        for (const item of recovered) {
+          delete next[item];
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const recoverTarget = useCallback(
+    (app: BlockedModelTargetId) => {
+      recoverTargets([app]);
+    },
+    [recoverTargets],
+  );
 
   if (!compactLayout && moreMenuOpen) {
     setMoreMenuOpen(false);
@@ -461,6 +523,9 @@ export function ModelsPage() {
             originRef={batchButtonOriginRef}
             onOpenChange={setBatchDrawerOpen}
             initialTemplateDraft={batchDrawerSeed.draft}
+            blockedTargets={blockedWrites}
+            onBlockTargets={blockTargets}
+            onRecoverTargets={recoverTargets}
           />
         </Suspense>
       ) : null}
@@ -470,6 +535,9 @@ export function ModelsPage() {
             open={healthDialogOpen}
             originRef={healthButtonOriginRef}
             onOpenChange={setHealthDialogOpen}
+            blockedTargets={blockedWrites}
+            onBlockTargets={blockTargets}
+            onRecoverTargets={recoverTargets}
             onSaveAsTemplate={(draft) => {
               setBatchDrawerSeed((prev) => ({ key: prev.key + 1, draft }));
               setBatchDrawerOpen(true);
@@ -501,9 +569,9 @@ export function ModelsPage() {
           <ModelsTargetPanel
             target={target}
             active={visible}
-            blockedProviderWrites={blockedProviderWrites}
-            onBlockProviderWrites={blockProviderWrites}
-            onRecoverProviderWrites={recoverProviderWrites}
+            blockedWrites={blockedWrites}
+            onBlockTarget={blockTarget}
+            onRecoverTarget={recoverTarget}
             importedForm={importedForm}
           />
         </div>

@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   BATCH_CONFIGURABLE_TARGETS,
@@ -11,7 +11,9 @@ import {
   type SaveCustomGatewayTemplateRequest,
 } from "../../domain/configuration/presets/desktopPresetTemplates";
 import type { ApiProtocol } from "../../domain/configuration/providerApi";
+import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
+import { classifyBatchSetupCommandError } from "../../shared/features/models";
 import { useFeatures } from "../../shared/features/provider";
 import {
   featureKeys,
@@ -20,8 +22,10 @@ import {
 import type {
   BatchProviderPreviewItem,
   BatchSetupTargetId,
+  BatchSetupTargetSpec,
   BatchTargetOutcome,
 } from "../../shared/features/types";
+import { isValidWriteMetadataValue } from "../../shared/features/write-receipts";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
@@ -32,6 +36,21 @@ import {
   Input,
   Spinner,
 } from "../../shared/ui/primitives";
+import {
+  buildBatchSetupWriteRequest,
+  describeBatchCommandError,
+  describeBatchTargetOutcome,
+  mergeBatchOutcomes,
+  reconcileBatchOutcomes,
+  type BatchCommandErrorView,
+  type BlockedModelTargetId,
+  type BlockedWriteMap,
+  type BlockedWriteRecord,
+} from "./writeReceipts";
+import {
+  reconcileBlockedTargets,
+  type TargetReconciliationResult,
+} from "./writeReconcile";
 
 const TARGET_LABEL_MAP: Readonly<Record<BatchSetupTargetId, string>> =
   Object.fromEntries(
@@ -64,16 +83,50 @@ function emptyTemplateForm(
   };
 }
 
+interface BoundBatchPreview {
+  readonly previewId: string;
+  readonly draftSignature: string;
+  readonly targets: readonly BatchSetupTargetId[];
+  readonly specs: readonly BatchSetupTargetSpec[];
+  readonly items: readonly BatchProviderPreviewItem[];
+  readonly hasUnready: boolean;
+}
+
+function validatePreviewMatchesTargets(
+  requestedTargets: readonly BatchSetupTargetId[],
+  items: readonly BatchProviderPreviewItem[],
+): boolean {
+  if (items.length === 0 || items.length !== requestedTargets.length) {
+    return false;
+  }
+  const seen = new Set<BatchSetupTargetId>();
+  for (let index = 0; index < requestedTargets.length; index += 1) {
+    const item = items[index];
+    const expected = requestedTargets[index];
+    if (!item || item.target !== expected || seen.has(item.target)) {
+      return false;
+    }
+    seen.add(item.target);
+  }
+  return true;
+}
+
 export function PresetBatchDrawer({
   open,
   originRef,
   onOpenChange,
   initialTemplateDraft,
+  blockedTargets,
+  onBlockTargets,
+  onRecoverTargets,
 }: {
   open: boolean;
   originRef?: DialogOriginRef;
   onOpenChange: (open: boolean) => void;
   initialTemplateDraft?: Partial<SaveCustomGatewayTemplateRequest> | null;
+  blockedTargets?: BlockedWriteMap;
+  onBlockTargets?: (records: readonly BlockedWriteRecord[]) => void;
+  onRecoverTargets?: (targets: readonly BlockedModelTargetId[]) => void;
 }) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
@@ -88,18 +141,52 @@ export function PresetBatchDrawer({
     DESKTOP_PRESET_TEMPLATES[0].id,
   );
   const [apiKey, setApiKey] = useState("");
+  const [apiKeyRevision, setApiKeyRevision] = useState(0);
   const [checkedTargets, setCheckedTargets] = useState<BatchSetupTargetId[]>(
     () =>
       BATCH_CONFIGURABLE_TARGETS.filter((t) => t.defaultChecked).map(
         (t) => t.id,
       ),
   );
-  const [previewItems, setPreviewItems] = useState<
-    BatchProviderPreviewItem[] | null
-  >(null);
+  const [previewState, setPreviewState] = useState<BoundBatchPreview | null>(
+    null,
+  );
   const [outcomes, setOutcomes] = useState<BatchTargetOutcome[] | null>(null);
+  const [localBlockedTargets, setLocalBlockedTargets] =
+    useState<BlockedWriteMap>({});
+  const [recheckResults, setRecheckResults] = useState<
+    TargetReconciliationResult[] | null
+  >(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [commandError, setCommandError] =
+    useState<BatchCommandErrorView | null>(null);
+  const writeLockRef = useRef(false);
+  const previewRequestGenRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const effectiveBlockedTargets = useMemo<BlockedWriteMap>(
+    () => ({
+      ...localBlockedTargets,
+      ...(blockedTargets ?? {}),
+    }),
+    [localBlockedTargets, blockedTargets],
+  );
+  const blockedRecordList = useMemo(
+    () =>
+      Object.values(effectiveBlockedTargets).filter(
+        (item): item is BlockedWriteRecord => Boolean(item),
+      ),
+    [effectiveBlockedTargets],
+  );
+  const hasBlockedTargets = blockedRecordList.length > 0;
 
   // Custom template editor state
   const [templateForm, setTemplateForm] = useState<TemplateFormState | null>(
@@ -141,21 +228,75 @@ export function PresetBatchDrawer({
 
   const effectiveTargets = useMemo(
     () =>
-      checkedTargets.filter((id) => selectedPreset.targets[id] !== undefined),
-    [checkedTargets, selectedPreset],
+      checkedTargets.filter(
+        (id) =>
+          selectedPreset.targets[id] !== undefined &&
+          !effectiveBlockedTargets[id],
+      ),
+    [checkedTargets, selectedPreset, effectiveBlockedTargets],
   );
+
+  const draftSignature = `${selectedPreset.id}::${apiKeyRevision}::${effectiveTargets.join(",")}`;
+  const activePreview =
+    previewState && previewState.draftSignature === draftSignature
+      ? previewState
+      : null;
+
+  const recordBlockedTargets = (records: readonly BlockedWriteRecord[]) => {
+    if (records.length === 0) return;
+    const epoch = getUndoEpochSnapshot();
+    const enriched = records.map((record) => ({
+      ...record,
+      undoEpochAtBlock: record.undoEpochAtBlock ?? epoch,
+    }));
+    setLocalBlockedTargets((prev) => {
+      const next: BlockedWriteMap = { ...prev };
+      for (const item of enriched) {
+        next[item.target] = item;
+      }
+      return next;
+    });
+    onBlockTargets?.(enriched);
+  };
+
+  const releaseBlockedTargets = (targets: readonly BlockedModelTargetId[]) => {
+    if (targets.length === 0) return;
+    setLocalBlockedTargets((prev) => {
+      const next: BlockedWriteMap = { ...prev };
+      for (const target of targets) {
+        delete next[target];
+      }
+      return next;
+    });
+    onRecoverTargets?.(targets);
+    setOutcomes((prev) =>
+      prev ? prev.filter((item) => !targets.includes(item.target)) : prev,
+    );
+  };
+
+  const invalidateDraftPreview = () => {
+    previewRequestGenRef.current += 1;
+    setPreviewState(null);
+    setError(null);
+    setCommandError(null);
+    // Preserve unresolved/blocked outcomes even when the user edits key, preset, or checkboxes
+    setOutcomes((prev) => {
+      if (!prev) return null;
+      const unresolved = prev.filter(
+        (item) => describeBatchTargetOutcome(item).blocksRetry,
+      );
+      return unresolved.length > 0 ? unresolved : null;
+    });
+  };
 
   const handleSelectPreset = (id: string) => {
     setSelectedPresetId(id);
-    setPreviewItems(null);
-    setOutcomes(null);
-    setError(null);
+    invalidateDraftPreview();
   };
 
   const toggleTarget = (id: BatchSetupTargetId, next: boolean) => {
-    setPreviewItems(null);
-    setOutcomes(null);
-    setError(null);
+    if (effectiveBlockedTargets[id]) return;
+    invalidateDraftPreview();
     setCheckedTargets((prev) =>
       next
         ? prev.includes(id)
@@ -189,10 +330,8 @@ export function PresetBatchDrawer({
       });
       setTemplateForm(null);
       handleSelectPreset(saved.id);
-    } catch (err) {
-      setTemplateError(
-        err instanceof Error ? err.message : "保存自定义模板失败",
-      );
+    } catch {
+      setTemplateError("保存自定义模板失败，请检查填写内容后重试。");
     } finally {
       setTemplateSaving(false);
     }
@@ -209,36 +348,87 @@ export function PresetBatchDrawer({
       if (selectedPresetId === template.id) {
         handleSelectPreset(DESKTOP_PRESET_TEMPLATES[0].id);
       }
-    } catch (err) {
-      setTemplateError(
-        err instanceof Error ? err.message : "删除自定义模板失败",
-      );
+    } catch {
+      setTemplateError("删除自定义模板失败，请稍后重试。");
     } finally {
       setTemplateSaving(false);
     }
   };
 
-  const handlePreview = async () => {
+  const handlePreview = async (
+    overrideTargets?: readonly BatchSetupTargetId[],
+  ) => {
+    if (writeLockRef.current || busy) return;
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
       setError("请先粘贴 API Key");
       return;
     }
-    if (effectiveTargets.length === 0) {
-      setError("请至少勾选 1 个要配置的应用");
+    const reqTargets = (overrideTargets ?? effectiveTargets).filter(
+      (id) =>
+        selectedPreset.targets[id] !== undefined &&
+        !effectiveBlockedTargets[id],
+    );
+    if (reqTargets.length === 0) {
+      setError(
+        hasBlockedTargets
+          ? "当前已选应用存在待核对阻断，请先完成重新检查，或选择其他未受阻的应用。"
+          : "请至少勾选 1 个要配置的应用",
+      );
       return;
     }
+    if (overrideTargets) {
+      setCheckedTargets([...reqTargets]);
+      // Keep only unresolved/blocked outcomes visible while displaying the fresh retry preview
+      setOutcomes((prev) => {
+        if (!prev) return null;
+        const unresolved = prev.filter(
+          (item) => describeBatchTargetOutcome(item).blocksRetry,
+        );
+        return unresolved.length > 0 ? unresolved : null;
+      });
+    }
+    const reqGen = ++previewRequestGenRef.current;
+    const reqSignature = `${selectedPreset.id}::${apiKeyRevision}::${reqTargets.join(",")}`;
     setBusy(true);
     setError(null);
-    setOutcomes(null);
+    setCommandError(null);
     try {
-      const targets = buildBatchTargetSpecs(selectedPreset, effectiveTargets);
-      const result = await ports.providers.previewBatchSetup({ targets });
-      setPreviewItems(result.items);
+      const specs = buildBatchTargetSpecs(selectedPreset, reqTargets);
+      const result = await ports.providers.previewBatchSetup({
+        targets: specs,
+      });
+      if (!mountedRef.current || previewRequestGenRef.current !== reqGen) {
+        return;
+      }
+      if (!isValidWriteMetadataValue(result.previewId)) {
+        setPreviewState(null);
+        setError("预览标识缺失或无效，无法继续写入，请重新预览。");
+        return;
+      }
+      if (!validatePreviewMatchesTargets(reqTargets, result.items)) {
+        setPreviewState(null);
+        setError("预览结果缺少部分所选目标，已拒绝继续写入，请重新预览。");
+        return;
+      }
+      setPreviewState({
+        previewId: result.previewId,
+        draftSignature: reqSignature,
+        targets: reqTargets,
+        specs,
+        items: result.items,
+        hasUnready: result.items.some((item) => !item.ready),
+      });
     } catch {
+      if (!mountedRef.current || previewRequestGenRef.current !== reqGen) {
+        return;
+      }
+      setPreviewState(null);
       setError("无法生成批量配置预览，请检查配置文件权限后重试。");
     } finally {
-      setBusy(false);
+      if (mountedRef.current && previewRequestGenRef.current === reqGen) {
+        setBusy(false);
+      }
     }
   };
 
@@ -270,54 +460,205 @@ export function PresetBatchDrawer({
     ]);
   };
 
-  const handleApply = async (overrideTargets?: BatchSetupTargetId[]) => {
+  const handleRecheck = async () => {
+    if (writeLockRef.current || busy) return;
+    const targetsToCheck = blockedRecordList.map((item) => item.target);
+    if (targetsToCheck.length === 0) {
+      await invalidateModelQueries();
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setCommandError(null);
+    try {
+      const results = await reconcileBlockedTargets(
+        ports,
+        queryClient,
+        targetsToCheck,
+        effectiveBlockedTargets,
+      );
+      if (!mountedRef.current) return;
+      setRecheckResults(results);
+      const unlocked = results
+        .filter((item) => item.ok)
+        .map((item) => item.target);
+      if (unlocked.length > 0) {
+        releaseBlockedTargets(unlocked);
+      }
+      previewRequestGenRef.current += 1;
+      setPreviewState(null);
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleConfirmDivergentTarget = (target: BlockedModelTargetId) => {
+    releaseBlockedTargets([target]);
+    setRecheckResults((prev) =>
+      prev ? prev.filter((item) => item.target !== target) : null,
+    );
+  };
+
+  const handleApply = async () => {
+    if (writeLockRef.current || busy) return;
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
       setError("请先粘贴 API Key");
       return;
     }
-    const targetIds = overrideTargets ?? effectiveTargets;
-    const readyTargets = previewItems
-      ? targetIds.filter(
-          (id) =>
-            previewItems.find((item) => item.target === id)?.ready ?? true,
-        )
-      : targetIds;
-    if (readyTargets.length === 0) {
-      setError("当前所选目标均存在前置阻塞项，请先处理预览中的提示。");
+    if (!activePreview) {
+      setError("配置已变更或尚未预览，请先点击“预览改动范围”。");
       return;
     }
+    if (!isValidWriteMetadataValue(activePreview.previewId)) {
+      setPreviewState(null);
+      setError("预览标识缺失或无效，请重新预览。");
+      return;
+    }
+    if (
+      activePreview.targets.some((id) => Boolean(effectiveBlockedTargets[id]))
+    ) {
+      setPreviewState(null);
+      setError("当前预览包含待核对阻断的应用，请先完成重新检查后重新预览。");
+      return;
+    }
+    if (
+      activePreview.hasUnready ||
+      activePreview.items.some((item) => !item.ready)
+    ) {
+      setError("存在未就绪目标，请先解决预览中的提示或取消勾选后重新预览。");
+      return;
+    }
+    if (
+      !validatePreviewMatchesTargets(activePreview.targets, activePreview.items)
+    ) {
+      setPreviewState(null);
+      setError("预览结果与所选目标不一致，已拒绝写入，请重新预览。");
+      return;
+    }
+
+    const submittedPreview = activePreview;
+    // Consume one-time native previewId immediately so it cannot be reused
+    previewRequestGenRef.current += 1;
+    setPreviewState(null);
+
+    writeLockRef.current = true;
     setBusy(true);
     setError(null);
+    setCommandError(null);
+
+    const submittedTargets = [...submittedPreview.targets];
     try {
-      const specs = buildBatchTargetSpecs(selectedPreset, readyTargets);
-      const res = await ports.providers.applyBatchSetup({
-        apiKey: trimmedKey,
-        targets: specs,
-      });
-      setOutcomes(res.outcomes);
-      if (res.outcomes.some((o) => o.status === "applied")) {
+      const freshWrite = buildBatchSetupWriteRequest(
+        submittedPreview.previewId,
+      );
+      const res = await ports.providers.applyBatchSetup(
+        {
+          apiKey: trimmedKey,
+          targets: [...submittedPreview.specs],
+        },
+        freshWrite,
+      );
+      if (!mountedRef.current) return;
+
+      const reconciled = reconcileBatchOutcomes(submittedTargets, res.outcomes);
+      const merged = mergeBatchOutcomes(outcomes, reconciled);
+      setOutcomes(merged);
+
+      const reconciledViews = reconciled.map((item) => ({
+        outcome: item,
+        view: describeBatchTargetOutcome(item),
+      }));
+      const newlyBlocked: BlockedWriteRecord[] = reconciledViews
+        .filter((entry) => entry.view.blocksRetry)
+        .map((entry) => ({
+          target: entry.outcome.target,
+          outcome:
+            entry.view.effectiveOutcome === "rollback_failed"
+              ? "rollback_failed"
+              : "unknown",
+          ...(entry.outcome.receipt?.stage
+            ? { stage: entry.outcome.receipt.stage }
+            : {}),
+          ...(entry.outcome.receipt?.reason
+            ? { reason: entry.outcome.receipt.reason }
+            : {}),
+          ...(entry.outcome.receipt?.beforeRevision
+            ? { beforeRevision: entry.outcome.receipt.beforeRevision }
+            : {}),
+          paths: entry.outcome.paths,
+        }));
+      if (newlyBlocked.length > 0) {
+        recordBlockedTargets(newlyBlocked);
+      }
+
+      if (reconciledViews.some((entry) => entry.view.confirmed)) {
         markFirstUseGuideCompleted(queryClient, ports);
       }
-      if (res.outcomes.every((o) => o.status === "applied")) {
+
+      const mergedViews = merged.map(describeBatchTargetOutcome);
+      const hasAnyUnresolvedAfterMerge =
+        newlyBlocked.length > 0 ||
+        hasBlockedTargets ||
+        mergedViews.some((view) => !view.confirmed);
+      const exactResponseComplete =
+        res.outcomes.length === submittedTargets.length &&
+        reconciledViews.every((entry) => entry.view.confirmed);
+
+      if (exactResponseComplete && !hasAnyUnresolvedAfterMerge) {
         setApiKey("");
       }
       await invalidateModelQueries();
-    } catch {
-      setError("未能完成批量配置，原文件未改动。");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const code = classifyBatchSetupCommandError(err);
+      const view = describeBatchCommandError(code);
+      setCommandError(view);
+      if (view.blocksWrites) {
+        recordBlockedTargets(
+          submittedTargets.map((target) => ({
+            target,
+            outcome: "unknown",
+            stage: "Readback",
+            reason:
+              code === "reconciliation_required"
+                ? "reconciliation_required"
+                : code === "worker_failed"
+                  ? "worker_failed"
+                  : "readback_failed",
+          })),
+        );
+      }
     } finally {
-      setBusy(false);
+      writeLockRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
 
-  const failedTargets =
-    outcomes?.filter((o) => o.status === "failed").map((o) => o.target) ?? [];
+  const outcomeEntries = useMemo(
+    () =>
+      outcomes?.map((outcome) => ({
+        outcome,
+        view: describeBatchTargetOutcome(outcome),
+      })) ?? null,
+    [outcomes],
+  );
+
+  const retryableFailedTargets =
+    outcomeEntries
+      ?.filter(
+        (entry) =>
+          entry.view.canRetry && !effectiveBlockedTargets[entry.outcome.target],
+      )
+      .map((entry) => entry.outcome.target) ?? [];
+
+  const hasPreviewStaleOutcome = Boolean(
+    outcomes?.some((item) => item.receipt?.reason === "preview_stale"),
+  );
 
   const handleClose = () => {
     setApiKey("");
-    setPreviewItems(null);
-    setOutcomes(null);
-    setError(null);
+    invalidateDraftPreview();
     setTemplateForm(null);
     setTemplateError(null);
     onOpenChange(false);
@@ -331,9 +672,7 @@ export function PresetBatchDrawer({
       onOpenChange={(next) => {
         if (!next) {
           setApiKey("");
-          setPreviewItems(null);
-          setOutcomes(null);
-          setError(null);
+          invalidateDraftPreview();
           setTemplateForm(null);
           setTemplateError(null);
         }
@@ -344,40 +683,64 @@ export function PresetBatchDrawer({
       actions={
         <>
           <Button onClick={handleClose}>关闭</Button>
-          {outcomes && failedTargets.length > 0 ? (
-            <Button
-              className="fy-control-button-primary"
-              disabled={busy}
-              onClick={() => void handleApply(failedTargets)}
-            >
-              重试失败项 ({failedTargets.length})
-            </Button>
-          ) : previewItems ? (
+          {activePreview ? (
             <>
               <Button
                 disabled={busy}
                 onClick={() => {
-                  setPreviewItems(null);
-                  setOutcomes(null);
+                  previewRequestGenRef.current += 1;
+                  setPreviewState(null);
+                  setCommandError(null);
                 }}
               >
                 返回修改
               </Button>
               <Button
                 className="fy-control-button-primary"
-                disabled={busy}
+                disabled={busy || activePreview.hasUnready}
                 onClick={() => void handleApply()}
               >
                 {busy ? "正在写入…" : "确认一键写入"}
               </Button>
             </>
+          ) : hasBlockedTargets && retryableFailedTargets.length === 0 ? (
+            <Button
+              className="fy-control-button-primary"
+              disabled={busy}
+              onClick={() => void handleRecheck()}
+            >
+              重新检查
+            </Button>
+          ) : outcomes && retryableFailedTargets.length > 0 ? (
+            <>
+              {hasBlockedTargets ? (
+                <Button disabled={busy} onClick={() => void handleRecheck()}>
+                  重新检查
+                </Button>
+              ) : null}
+              <Button
+                className="fy-control-button-primary"
+                disabled={busy}
+                onClick={() => void handlePreview(retryableFailedTargets)}
+              >
+                {hasPreviewStaleOutcome
+                  ? `重新预览 (${retryableFailedTargets.length})`
+                  : `重新预览失败项 (${retryableFailedTargets.length})`}
+              </Button>
+            </>
           ) : (
             <Button
               className="fy-control-button-primary"
-              disabled={busy || templateForm !== null}
+              disabled={
+                busy || templateForm !== null || effectiveTargets.length === 0
+              }
               onClick={() => void handlePreview()}
             >
-              {busy ? "正在检查…" : "预览改动范围"}
+              {busy
+                ? "正在检查…"
+                : commandError?.canRetryFresh
+                  ? "重新预览"
+                  : "预览改动范围"}
             </Button>
           )}
         </>
@@ -616,10 +979,9 @@ export function PresetBatchDrawer({
               type="password"
               value={apiKey}
               onChange={(e) => {
+                setApiKeyRevision((value) => value + 1);
                 setApiKey(e.target.value);
-                setPreviewItems(null);
-                setOutcomes(null);
-                setError(null);
+                invalidateDraftPreview();
               }}
               placeholder={`粘贴 ${selectedPreset.name} 的 API Key`}
               autoComplete="off"
@@ -631,16 +993,26 @@ export function PresetBatchDrawer({
             <div className="fy-preset-batch-target-list">
               {supportedTargetIds.map((item) => {
                 const mapping = selectedPreset.targets[item.id]!;
+                const blocked = Boolean(effectiveBlockedTargets[item.id]);
                 return (
                   <label key={item.id} className="fy-preset-batch-target-row">
                     <Checkbox
-                      checked={effectiveTargets.includes(item.id)}
+                      checked={!blocked && effectiveTargets.includes(item.id)}
+                      disabled={blocked || busy}
                       onCheckedChange={(next) => toggleTarget(item.id, next)}
                       label={item.label}
                     />
                     <span className="fy-preset-batch-target-name">
                       {item.label}
                     </span>
+                    {blocked ? (
+                      <Badge tone="warning">
+                        {effectiveBlockedTargets[item.id]?.outcome ===
+                        "rollback_failed"
+                          ? "恢复失败，已暂停写入"
+                          : "结果待确认，已暂停写入"}
+                      </Badge>
+                    ) : null}
                     <code className="fy-preset-batch-target-meta">
                       {mapping.modelId} · {mapping.protocol}
                     </code>
@@ -658,9 +1030,52 @@ export function PresetBatchDrawer({
           </div>
         ) : null}
 
-        {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
+        {hasBlockedTargets ? (
+          <InlineNotice tone="error">
+            <div>
+              <strong>以下应用状态待确认或恢复未完成，已暂停写入：</strong>
+              <ul>
+                {blockedRecordList.map((record) => {
+                  const recheck = recheckResults?.find(
+                    (item) => item.target === record.target,
+                  );
+                  return (
+                    <li key={record.target}>
+                      <strong>{TARGET_LABEL_MAP[record.target]}</strong>（
+                      {record.outcome === "rollback_failed"
+                        ? "恢复失败"
+                        : "结果待确认"}
+                      ）
+                      {record.paths && record.paths.length > 0
+                        ? ` · 文件：${record.paths.join(" , ")}`
+                        : ""}
+                      {recheck && !recheck.ok ? ` · ${recheck.message}` : ""}
+                      {recheck?.requiresExplicitConfirm ? (
+                        <Button
+                          disabled={busy}
+                          onClick={() =>
+                            handleConfirmDivergentTarget(record.target)
+                          }
+                        >
+                          已核对 {TARGET_LABEL_MAP[record.target]}，解除限制
+                        </Button>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          </InlineNotice>
+        ) : null}
 
-        {previewItems && !outcomes ? (
+        {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
+        {commandError ? (
+          <InlineNotice tone={commandError.tone}>
+            {commandError.message}
+          </InlineNotice>
+        ) : null}
+
+        {activePreview ? (
           <section
             className="fy-preset-batch-preview"
             aria-label="即将改动的配置文件预览"
@@ -670,8 +1085,13 @@ export function PresetBatchDrawer({
               仅更新所选软件的模型地址、密钥与模型
               ID，写入前自动备份；绝不改动聊天记录、MCP、Skills、官方订阅登录及其他手改字段。
             </p>
+            {activePreview.hasUnready ? (
+              <InlineNotice tone="warning">
+                存在未就绪目标，请先处理下方提示或取消勾选未就绪应用后再重新预览。
+              </InlineNotice>
+            ) : null}
             <ul>
-              {previewItems.map((item) => (
+              {activePreview.items.map((item) => (
                 <li key={item.target}>
                   <div>
                     <strong>{TARGET_LABEL_MAP[item.target]}</strong> · 模型{" "}
@@ -692,25 +1112,26 @@ export function PresetBatchDrawer({
           </section>
         ) : null}
 
-        {outcomes ? (
+        {outcomeEntries ? (
           <section
             className="fy-preset-batch-outcomes"
             aria-label="批量写入结果"
           >
             <strong>执行结果</strong>
             <ul>
-              {outcomes.map((outcome) => (
+              {outcomeEntries.map(({ outcome, view }) => (
                 <li
                   key={outcome.target}
                   className="fy-preset-batch-outcome-row"
                 >
-                  <Badge
-                    tone={outcome.status === "applied" ? "accent" : "warning"}
-                  >
-                    {outcome.status === "applied" ? "已生效" : "失败已回滚"}
-                  </Badge>
+                  <Badge tone={view.badgeTone}>{view.badgeLabel}</Badge>
                   <strong>{TARGET_LABEL_MAP[outcome.target]}</strong>
-                  <span>{outcome.message}</span>
+                  <span>
+                    {view.summary}
+                    {view.blocksRetry && outcome.paths.length > 0
+                      ? `（受影响文件：${outcome.paths.join(" , ")}）`
+                      : ""}
+                  </span>
                 </li>
               ))}
             </ul>
