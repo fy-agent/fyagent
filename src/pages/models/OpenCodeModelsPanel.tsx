@@ -978,6 +978,20 @@ export function OpenCodeModelsPanel({
         </InlineNotice>
       )}
 
+      <div
+        className="fy-opencode-state-summary"
+        data-testid="opencode-model-state-summary"
+        aria-label="OpenCode 模型状态概览"
+      >
+        <Badge tone="neutral">已保存 {modelIds.length}</Badge>
+        <Badge tone={draftModelIds.length > 0 ? "warning" : "neutral"}>
+          待保存 {draftModelIds.length}
+        </Badge>
+        <Badge tone={candidateIds.length > 0 ? "accent" : "neutral"}>
+          新拉取 {currentFetchedModels ? candidateIds.length : 0}
+        </Badge>
+      </div>
+
       <ModelsExistingSection
         title="当前已有的第三方模型 ID"
         countLabel="已有第三方模型数量"
@@ -998,6 +1012,7 @@ export function OpenCodeModelsPanel({
         ) : null}
         <GroupedModelChips
           ids={filteredExistingIds}
+          disableCollapse={Boolean(existingSearch.trim())}
           removable
           removeDisabled={
             busy !== null ||
@@ -1152,7 +1167,12 @@ export function OpenCodeModelsPanel({
             data-invalid={isErrorNotice(notices.draft) || undefined}
             aria-label="待保存的模型 ID"
           >
-            <h3>待保存的模型 ID</h3>
+            <div className="fy-opencode-section-heading">
+              <h3>待保存的模型 ID</h3>
+              <Badge tone={draftModelIds.length > 0 ? "warning" : "neutral"}>
+                待保存 · {draftModelIds.length}
+              </Badge>
+            </div>
             {currentFetchedModels?.truncated ? (
               <p className="fy-models-muted">已达到可显示的模型数量上限。</p>
             ) : null}
@@ -1166,6 +1186,7 @@ export function OpenCodeModelsPanel({
             ) : null}
             <GroupedModelChips
               ids={filteredDraftIds}
+              disableCollapse={Boolean(draftSearch.trim())}
               removable
               removeDisabled={busy !== null}
               ownedByById={ownedByById}
@@ -1187,6 +1208,8 @@ export function OpenCodeModelsPanel({
                 <ModelConnectivityTest
                   searchId="opencode-probe-search"
                   modelIds={draftModelIds}
+                  targetLabel="OpenCode"
+                  protocolLabel="OpenAI Chat Completions"
                   ownedByById={ownedByById}
                   disabled={busy !== null && busy !== "reachability"}
                   resetVersion={draftCommit.resetVersion}
@@ -1232,7 +1255,10 @@ export function OpenCodeModelsPanel({
             </div>
             {currentFetchedModels && (
               <section aria-label="可添加的模型 ID">
-                <h3>选择要添加的模型</h3>
+                <div className="fy-opencode-section-heading">
+                  <h3>选择要添加的模型</h3>
+                  <Badge tone="accent">新拉取 · {candidateIds.length}</Badge>
+                </div>
                 {candidateIds.length > 0 && (
                   <ModelSearchField
                     id="opencode-fetched-search"
@@ -1243,6 +1269,7 @@ export function OpenCodeModelsPanel({
                 )}
                 <GroupedModelChips
                   ids={filterModelIds(candidateIds, fetchedSearch)}
+                  disableCollapse={Boolean(fetchedSearch.trim())}
                   selectedIds={draftModelIds}
                   selectDisabled={busy !== null}
                   ownedByById={ownedByById}

@@ -180,6 +180,10 @@ describe("ModelHealthDialog", () => {
       name: "一键全端测速 (3)",
     });
     await user.click(probeAllBtn);
+    expect(ports.providers.probeSavedModel).not.toHaveBeenCalled();
+    await user.click(
+      screen.getByRole("button", { name: "确认发起测速 (3)" }),
+    );
 
     await waitFor(() =>
       expect(ports.providers.probeSavedModel).toHaveBeenCalledTimes(3),
@@ -285,6 +289,14 @@ describe("ModelHealthDialog", () => {
       }),
     );
 
+    expect(
+      screen.getByRole("button", { name: "确认克隆写入" }),
+    ).toBeDisabled();
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
     await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
     expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
     expect(document.body.textContent).not.toContain("RAW-CLONE-LEAK");

@@ -17,6 +17,7 @@ import {
 } from "../../shared/ui/dialogOrigin";
 import { Badge, Checkbox, Tooltip } from "../../shared/ui/primitives";
 import { FieldFeedback, type Notice } from "./feedback";
+import { formatProbeErrorSummary } from "./probePresentation";
 import type {
   ModelProbeResult,
   ReachabilityResult,
@@ -180,9 +181,7 @@ export function noticeFromModelProbe(result: ModelProbeResult): Notice {
     return {
       tone: "error",
       title: "连通测试失败",
-      description:
-        (result.message.trim() || "请检查地址、凭据、模型和服务状态后重试。") +
-        usage,
+      description: formatProbeErrorSummary(result) + usage,
     };
   }
   if (result.status === "degraded") {

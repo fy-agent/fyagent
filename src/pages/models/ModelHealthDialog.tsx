@@ -26,6 +26,12 @@ import {
   Spinner,
 } from "../../shared/ui/primitives";
 import {
+  buildCloneFieldPlans,
+  computeOverviewFingerprint,
+} from "./cloneFieldPlan";
+import { ModelClonePreview } from "./ModelClonePreview";
+import { formatSavedProbeFailureMessage } from "./probePresentation";
+import {
   describeBatchTargetOutcome,
   mergeBatchOutcomes,
   reconcileBatchOutcomes,
@@ -141,7 +147,8 @@ function formatProbeSummary(entry: ProbeEntry | undefined): {
 
 interface BoundHealthPreview {
   readonly view: "clone" | "rotate";
-  readonly signature: string;
+  readonly baseDraftSignature: string;
+  readonly overviewFingerprint: string;
   readonly targets: readonly BatchSetupTargetId[];
   readonly items: readonly BatchProviderPreviewItem[];
 }
@@ -186,6 +193,8 @@ export function ModelHealthDialog({
   });
 
   const [view, setView] = useState<DialogView>("overview");
+  const [confirmingProbeAll, setConfirmingProbeAll] = useState(false);
+  const [lossyCloneConfirmed, setLossyCloneConfirmed] = useState(false);
   const [probeMap, setProbeMap] = useState<
     Partial<Record<BatchSetupTargetId, ProbeEntry>>
   >({});
@@ -271,9 +280,21 @@ export function ModelHealthDialog({
     () => targets.filter((item) => item.canProbe && Boolean(item.modelId)),
     [targets],
   );
+  const cloneableSources = useMemo(
+    () => targets.filter((item) => item.canCloneSource),
+    [targets],
+  );
   const rotatableTargets = useMemo(
     () => targets.filter((item) => item.canRotateKey),
     [targets],
+  );
+  const targetsById = useMemo(
+    () => new Map(targets.map((item) => [item.target, item])),
+    [targets],
+  );
+  const overviewFingerprint = useMemo(
+    () => computeOverviewFingerprint(overviewRevision, targets),
+    [overviewRevision, targets],
   );
   const activeCloneSnapshot = useMemo(
     () => targets.find((item) => item.target === cloneSource) ?? null,
@@ -291,16 +312,36 @@ export function ModelHealthDialog({
 
   const cloneSignature = `${cloneSource ?? ""}::${activeCloneDestinations.join(",")}::${cloneModelOverride.trim()}::${cloneClaudeUrlOverride.trim()}`;
   const rotateSignature = `${rotateKeyRevision}::${activeRotateTargets.join(",")}`;
+  const clonePreviewDrifted = Boolean(
+    view === "clone" &&
+      previewState &&
+      previewState.view === "clone" &&
+      previewState.baseDraftSignature === cloneSignature &&
+      previewState.overviewFingerprint !== overviewFingerprint,
+  );
   const activePreview =
     previewState &&
     ((view === "clone" &&
       previewState.view === "clone" &&
-      previewState.signature === cloneSignature) ||
+      previewState.baseDraftSignature === cloneSignature &&
+      previewState.overviewFingerprint === overviewFingerprint) ||
       (view === "rotate" &&
         previewState.view === "rotate" &&
-        previewState.signature === rotateSignature))
+        previewState.baseDraftSignature === rotateSignature))
       ? previewState
       : null;
+  const cloneFieldAnalysis = useMemo(
+    () =>
+      activePreview && activePreview.view === "clone"
+        ? buildCloneFieldPlans(
+            activeCloneSnapshot,
+            targetsById,
+            activePreview.items,
+            TARGET_LABEL_MAP,
+          )
+        : null,
+    [activeCloneSnapshot, activePreview, targetsById],
+  );
 
   const recordBlockedTargets = (records: readonly BlockedWriteRecord[]) => {
     if (records.length === 0) return;
@@ -337,6 +378,8 @@ export function ModelHealthDialog({
   const resetActionState = () => {
     previewGenRef.current += 1;
     setPreviewState(null);
+    setLossyCloneConfirmed(false);
+    setConfirmingProbeAll(false);
     setError(null);
     // Preserve unresolved/blocked target outcomes across draft edits or closing
     setOutcomes((prev) => {
@@ -554,8 +597,10 @@ export function ModelHealthDialog({
     }
     const reqGen = ++previewGenRef.current;
     const reqSig = cloneSignature;
+    const reqFingerprint = overviewFingerprint;
     const reqTargets = [...payload.destinationTargets];
     setBusy(true);
+    setLossyCloneConfirmed(false);
     setError(null);
     try {
       const result = await ports.providers.previewCloneModelConfig(payload);
@@ -567,7 +612,8 @@ export function ModelHealthDialog({
       }
       setPreviewState({
         view: "clone",
-        signature: reqSig,
+        baseDraftSignature: reqSig,
+        overviewFingerprint: reqFingerprint,
         targets: reqTargets,
         items: result.items,
       });
@@ -719,6 +765,7 @@ export function ModelHealthDialog({
     }
     const reqGen = ++previewGenRef.current;
     const reqSig = rotateSignature;
+    const reqFingerprint = overviewFingerprint;
     const reqTargets = [...activeRotateTargets];
     setBusy(true);
     setError(null);
@@ -734,7 +781,8 @@ export function ModelHealthDialog({
       }
       setPreviewState({
         view: "rotate",
-        signature: reqSig,
+        baseDraftSignature: reqSig,
+        overviewFingerprint: reqFingerprint,
         targets: reqTargets,
         items: result.items,
       });
@@ -914,17 +962,19 @@ export function ModelHealthDialog({
 
   const title =
     view === "clone"
-      ? `从 ${cloneSource ? TARGET_LABEL_MAP[cloneSource] : ""} 克隆配置`
+      ? cloneSource
+        ? `从 ${TARGET_LABEL_MAP[cloneSource]} 克隆配置`
+        : "跨端克隆模型配置"
       : view === "rotate"
         ? "API Key 一键轮换"
-        : "全端模型健康体检与克隆";
+        : "全端模型体检（只读）";
 
   const description =
     view === "clone"
-      ? "直接复用本地已保存的服务地址、模型与 API Key，同步到其他 AI 软件。"
+      ? "按目标逐项核对保留、转换、丢弃与覆盖字段后再写入，写入前自动备份。"
       : view === "rotate"
         ? "输入新 API Key，批量更新所选软件的密钥并保留各自原有模型与接口地址。"
-        : "集中查看 6 款可配软件当前模型状态，支持一键全端测速、跨端克隆与 Key 轮换。";
+        : "默认仅执行本地只读体检；联网测速、跨端克隆与 Key 轮换均需另行手动触发。";
 
   return (
     <Dialog
@@ -953,6 +1003,7 @@ export function ModelHealthDialog({
             <Button
               disabled={overviewQuery.isFetching || probingAll}
               onClick={() => {
+                setConfirmingProbeAll(false);
                 probeGenRef.current += 1;
                 setProbeMap({});
                 void overviewQuery.refetch();
@@ -960,19 +1011,43 @@ export function ModelHealthDialog({
             >
               刷新状态
             </Button>
-            <Button
-              className="fy-control-button-primary"
-              disabled={
-                overviewQuery.isPending ||
-                probingAll ||
-                probeableTargets.length === 0
-              }
-              onClick={() => void handleProbeAll()}
-            >
-              {probingAll
-                ? "正在全端测速…"
-                : `一键全端测速 (${probeableTargets.length})`}
-            </Button>
+            {confirmingProbeAll ? (
+              <>
+                <Button
+                  disabled={probingAll}
+                  onClick={() => setConfirmingProbeAll(false)}
+                >
+                  取消测速
+                </Button>
+                <Button
+                  className="fy-control-button-primary"
+                  disabled={
+                    overviewQuery.isPending ||
+                    probingAll ||
+                    probeableTargets.length === 0
+                  }
+                  onClick={() => {
+                    setConfirmingProbeAll(false);
+                    void handleProbeAll();
+                  }}
+                >
+                  {`确认发起测速 (${probeableTargets.length})`}
+                </Button>
+              </>
+            ) : (
+              <Button
+                disabled={
+                  overviewQuery.isPending ||
+                  probingAll ||
+                  probeableTargets.length === 0
+                }
+                onClick={() => setConfirmingProbeAll(true)}
+              >
+                {probingAll
+                  ? "正在全端测速…"
+                  : `一键全端测速 (${probeableTargets.length})`}
+              </Button>
+            )}
           </>
         ) : (
           <>
@@ -1023,7 +1098,12 @@ export function ModelHealthDialog({
                 </Button>
                 <Button
                   className="fy-control-button-primary"
-                  disabled={busy}
+                  disabled={
+                    busy ||
+                    (view === "clone" &&
+                      Boolean(cloneFieldAnalysis?.hasLossyChanges) &&
+                      !lossyCloneConfirmed)
+                  }
                   onClick={() =>
                     void (view === "clone"
                       ? handleApplyClone()
@@ -1058,8 +1138,72 @@ export function ModelHealthDialog({
         )
       }
     >
+      <div
+        className="fy-health-mode-tabs"
+        role="tablist"
+        aria-label="全端模型工具模式"
+      >
+        <Button
+          role="tab"
+          aria-selected={view === "overview"}
+          className={
+            view === "overview" ? "fy-control-button-primary" : undefined
+          }
+          disabled={busy || probingAll}
+          onClick={() => {
+            setRotateApiKey("");
+            setView("overview");
+            resetActionState();
+          }}
+        >
+          只读体检
+        </Button>
+        <Button
+          role="tab"
+          aria-selected={view === "clone"}
+          className={view === "clone" ? "fy-control-button-primary" : undefined}
+          disabled={busy || probingAll || cloneableSources.length === 0}
+          onClick={() => {
+            const seed =
+              activeCloneSnapshot ?? cloneableSources[0] ?? null;
+            if (seed) openCloneFlow(seed);
+          }}
+        >
+          跨端克隆
+        </Button>
+        <Button
+          role="tab"
+          aria-selected={view === "rotate"}
+          className={
+            view === "rotate" ? "fy-control-button-primary" : undefined
+          }
+          disabled={busy || probingAll || rotatableTargets.length === 0}
+          onClick={() => openRotateFlow()}
+        >
+          Key 轮换
+        </Button>
+      </div>
       {view === "overview" ? (
         <div className="fy-model-health-body">
+          {confirmingProbeAll && probeableTargets.length > 0 ? (
+            <InlineNotice tone="warning">
+              <div className="fy-health-probe-confirm">
+                <strong>
+                  即将向 {probeableTargets.length} 个已配置软件发起真实联网测速
+                </strong>
+                <p>
+                  目标与模型：
+                  {probeableTargets
+                    .map(
+                      (item) =>
+                        `${TARGET_LABEL_MAP[item.target]}（${item.modelId}）`,
+                    )
+                    .join("、")}
+                  。预计发起 {probeableTargets.length} 次真实请求，可能产生少量模型用量费用。请点击下方「确认发起测速」后执行。
+                </p>
+              </div>
+            </InlineNotice>
+          ) : null}
           {overviewQuery.isPending ? (
             <div className="fy-models-loading">
               <Spinner label="正在读取全端模型状态" />
@@ -1140,14 +1284,9 @@ export function ModelHealthDialog({
                                     "endpoint_verified" ? null : (
                                     <span>
                                       {" · "}
-                                      {activeEntry.result.message.trim() ||
-                                        (activeEntry.result.category ===
-                                        "remote_unauthorized"
-                                          ? "服务未接受当前凭据，请检查凭据后重试"
-                                          : activeEntry.result.category ===
-                                              "remote_forbidden"
-                                            ? "服务拒绝访问，请检查账号或模型权限"
-                                            : "请检查模型配置后重试")}
+                                      {formatSavedProbeFailureMessage(
+                                        activeEntry.result,
+                                      )}
                                     </span>
                                   )}
                                 </>
@@ -1324,11 +1463,10 @@ export function ModelHealthDialog({
                     );
                     return (
                       <li key={record.target}>
-                        <strong>{TARGET_LABEL_MAP[record.target]}</strong>（
+                        <strong>{TARGET_LABEL_MAP[record.target]}</strong> ·{" "}
                         {record.outcome === "rollback_failed"
                           ? "恢复失败"
                           : "结果待确认"}
-                        ）
                         {recheck && !recheck.ok ? ` · ${recheck.message}` : ""}
                         {recheck?.requiresExplicitConfirm ? (
                           <Button
@@ -1347,35 +1485,23 @@ export function ModelHealthDialog({
               </div>
             </InlineNotice>
           ) : null}
+          {clonePreviewDrifted ? (
+            <InlineNotice tone="warning">
+              检测到配置状态已变化（版本漂移），原克隆预览已失效，请重新点击「预览克隆范围」后再确认写入。
+            </InlineNotice>
+          ) : null}
           {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
 
-          {activePreview && activePreview.view === "clone" ? (
-            <section className="fy-preset-batch-preview" aria-label="克隆预览">
-              <strong>即将改动的配置文件</strong>
-              <p className="fy-preset-batch-paths">
-                仅同步模型地址、密钥与模型
-                ID，写入前自动备份；绝不改动聊天记录、MCP、Skills、官方订阅登录及其他手改字段。
-              </p>
-              <ul>
-                {activePreview.items.map((item) => (
-                  <li key={item.target}>
-                    <div>
-                      <strong>{TARGET_LABEL_MAP[item.target]}</strong> · 模型{" "}
-                      <code>{item.modelId}</code> · 地址{" "}
-                      <code>{item.baseUrl}</code>
-                    </div>
-                    {item.paths.length > 0 ? (
-                      <div className="fy-preset-batch-paths">
-                        文件：{item.paths.join(" , ")}
-                      </div>
-                    ) : null}
-                    {item.warning ? (
-                      <InlineNotice tone="warning">{item.warning}</InlineNotice>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </section>
+          {activePreview &&
+          activePreview.view === "clone" &&
+          cloneFieldAnalysis ? (
+            <ModelClonePreview
+              plans={cloneFieldAnalysis.plans}
+              hasLossyChanges={cloneFieldAnalysis.hasLossyChanges}
+              lossyConfirmed={lossyCloneConfirmed}
+              onLossyConfirmedChange={setLossyCloneConfirmed}
+              disabled={busy}
+            />
           ) : null}
 
           {outcomeEntries ? (
@@ -1487,11 +1613,10 @@ export function ModelHealthDialog({
                     );
                     return (
                       <li key={record.target}>
-                        <strong>{TARGET_LABEL_MAP[record.target]}</strong>（
+                        <strong>{TARGET_LABEL_MAP[record.target]}</strong> ·{" "}
                         {record.outcome === "rollback_failed"
                           ? "恢复失败"
                           : "结果待确认"}
-                        ）
                         {recheck && !recheck.ok ? ` · ${recheck.message}` : ""}
                         {recheck?.requiresExplicitConfirm ? (
                           <Button

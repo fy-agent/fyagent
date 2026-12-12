@@ -9,6 +9,7 @@ import { Button, PressableButton } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 import { FieldFeedback, type Notice } from "./feedback";
+import { modelGroupDisplayLabel } from "./modelChipPartition";
 import { GroupedModelChips, ModelSearchField } from "./modelChips";
 import { noticeFromModelProbe } from "./modelsShared";
 import {
@@ -35,6 +36,9 @@ function latestProbeSnapshot(
 
 export function ModelConnectivityTest({
   modelIds,
+  defaultModelId,
+  targetLabel,
+  protocolLabel,
   ownedByById,
   disabled = false,
   searchId,
@@ -46,6 +50,9 @@ export function ModelConnectivityTest({
   resetVersion,
 }: {
   modelIds: readonly string[];
+  defaultModelId?: string;
+  targetLabel?: string;
+  protocolLabel?: string;
   ownedByById?: Readonly<Record<string, string>>;
   disabled?: boolean;
   searchId: string;
@@ -140,23 +147,28 @@ export function ModelConnectivityTest({
 
   if (modelIds.length === 0) return null;
 
-  const resetPicker = () => {
+  const resolveInitialSelection = () => {
+    const candidate = defaultModelId?.trim();
+    return candidate && modelIds.includes(candidate) ? candidate : null;
+  };
+
+  const resetPicker = (preselectDefault = false) => {
     setSearch("");
     setGroupFilter(null);
-    setSelectedId(null);
+    setSelectedId(preselectDefault ? resolveInitialSelection() : null);
   };
 
   const openDialog = () => {
     if (!visible || disabled || activeRef.current) return;
     if (onPrepare && !onPrepare()) return;
-    resetPicker();
+    resetPicker(true);
     setOpen(true);
   };
 
   const closeDialog = (nextOpen: boolean) => {
     if (probing) return;
     setOpen(nextOpen);
-    if (!nextOpen) resetPicker();
+    if (!nextOpen) resetPicker(false);
   };
 
   const runProbe = async () => {
@@ -276,6 +288,28 @@ export function ModelConnectivityTest({
           </>
         }
       >
+        <div
+          className="fy-models-probe-preflight"
+          data-testid="model-probe-preflight"
+        >
+          <p>
+            {targetLabel ? (
+              <>
+                目标：<strong>{targetLabel}</strong> ·{" "}
+              </>
+            ) : null}
+            {protocolLabel ? (
+              <>
+                协议：<strong>{protocolLabel}</strong> ·{" "}
+              </>
+            ) : null}
+            待测模型：<code>{selectedId ?? "请在下方选择"}</code>
+          </p>
+          <p className="fy-models-muted">
+            仅在点击「开始测试」后发起真实请求（约 1024 tokens
+            兼容输入），可能产生少量用量费用。打开页面或连接设备不会自动探测。
+          </p>
+        </div>
         <ModelSearchField
           id={searchId}
           label="搜索模型"
@@ -309,7 +343,7 @@ export function ModelConnectivityTest({
               aria-pressed={groupFilter === group.type}
               onClick={() => setGroupFilter(group.type)}
             >
-              {group.type}
+              {modelGroupDisplayLabel(group.type)}
               <span className="fy-models-group-count">{group.ids.length}</span>
             </PressableButton>
           ))}
@@ -320,6 +354,7 @@ export function ModelConnectivityTest({
             selectedId={selectedId ?? undefined}
             onSelect={setSelectedId}
             ownedByById={ownedByById}
+            disableCollapse={Boolean(search.trim() || groupFilter)}
             emptyLabel={
               search.trim() || groupFilter
                 ? "没有匹配的模型 ID"

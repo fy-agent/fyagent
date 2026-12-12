@@ -904,6 +904,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
           ) : null}
           <GroupedModelChips
             ids={filteredExistingIds}
+            disableCollapse={Boolean(existingSearch.trim())}
             removable
             removeDisabled={busy !== null || loading || readFailed}
             removeOriginRef={deleteOriginRef}
@@ -1022,6 +1023,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
           ) : null}
           <GroupedModelChips
             ids={filteredDraftIds}
+            disableCollapse={Boolean(draftSearch.trim())}
             removable
             removeDisabled={busy !== null}
             onRemove={(modelId) => {
@@ -1041,6 +1043,8 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
               <ModelConnectivityTest
                 searchId="workbuddy-probe-search"
                 modelIds={draftModelIds}
+                targetLabel="WorkBuddy"
+                protocolLabel="OpenAI Chat Completions"
                 disabled={busy !== null && busy !== "reachability"}
                 resetVersion={draftCommit.resetVersion}
                 onPrepare={validateConnection}

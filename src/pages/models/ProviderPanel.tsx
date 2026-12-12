@@ -12,6 +12,7 @@ import {
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  API_PROTOCOL_LABELS,
   defaultApiProtocol,
   isToolOnlyApi,
   providerApiCredentialError,
@@ -1044,7 +1045,9 @@ export function ProviderPanel({
           title: "模型设置已保存并设为当前配置",
           description: hasPartialWarning
             ? "保存完成，但部分设置仍需确认。"
-            : "请在应用中刷新或新建会话后查看更改。",
+            : app === "grokbuild"
+              ? "保存完成，请在 Grok Build 中检查是否已采用新配置。"
+              : "请在应用中刷新或新建会话后查看更改。",
         });
       }
     } catch (error) {
@@ -1257,7 +1260,7 @@ export function ProviderPanel({
         summary={
           app === "claude" || app === "codex"
             ? "管理已保存供应商或快速直连配置，切换后立即生效。"
-            : "填写服务地址、API Key 与模型 ID，保存后立即生效。"
+            : "填写服务地址、API Key 与模型 ID，保存后检查是否已采用。"
         }
       />
       {(app === "claude" || app === "codex") && (
@@ -1343,7 +1346,7 @@ export function ProviderPanel({
                         );
                       }}
                     >
-                      管理 Codex 账号与来源
+                      管理 Codex 账号与认证
                     </Button>
                   </div>
                 ) : null}
@@ -1737,7 +1740,7 @@ export function ProviderPanel({
                 hideLabel="隐藏 API Key"
               />
               {app === "codex" ? (
-                <p className="fy-models-secret-warning">
+                <p className="fy-models-secret-warning" data-tone="neutral">
                   本地配置文件与备份包内含明文密钥，请勿分享这些文件。
                 </p>
               ) : null}
@@ -1796,6 +1799,9 @@ export function ProviderPanel({
                 <ModelConnectivityTest
                   searchId={`${app}-probe-search`}
                   modelIds={selectableModelIds}
+                  defaultModelId={modelId}
+                  targetLabel={label}
+                  protocolLabel={API_PROTOCOL_LABELS[protocol]}
                   ownedByById={ownedByById}
                   disabled={
                     busy || fetchBusy || writesBlocked || restrictedPlan
