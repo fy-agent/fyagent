@@ -610,8 +610,7 @@ export function OpenCodeModelsPanel({
       const rereadConfirmed =
         reread.ok &&
         (!saved ||
-          !savedRevision ||
-          reread.data?.revision === savedRevision);
+          (Boolean(savedRevision) && reread.data?.revision === savedRevision));
       if (mountedRef.current && saved) {
         if (rereadConfirmed) {
           markFirstUseGuideCompleted(queryClient, ports);

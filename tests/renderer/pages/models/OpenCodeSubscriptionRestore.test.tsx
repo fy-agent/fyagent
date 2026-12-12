@@ -382,23 +382,34 @@ describe("OpenCode subscription restoration", () => {
     };
     const secondApiProvider = { ...apiProvider, id: "second-api-exact-id" };
     const restoredProviders = [builtinProvider, apiProvider, secondApiProvider];
-    let restored = false;
-    ports.opencodeModels.getSnapshot = vi.fn(async () => ({
-      ...snapshot(
-        restored ? restoredProviders : [managedProvider, ...restoredProviders],
-      ),
-      revision: restored ? "restored-revision" : "managed-revision",
-    }));
+    let current: ReturnType<typeof snapshot> = {
+      ...snapshot([managedProvider, ...restoredProviders]),
+      revision: "managed-revision",
+    };
+    ports.opencodeModels.getSnapshot = vi.fn(async () => current);
     ports.opencodeModels.restoreManagedProxy = vi.fn(async () => {
-      restored = true;
+      current = snapshot(restoredProviders);
     });
-    ports.opencodeModels.saveModels = vi.fn(async () => ({
-      state: "saved" as const,
-      revision: "saved-revision",
-      modelCount: 2,
-      createdEntries: 1,
-      updatedEntries: 0,
-    }));
+    ports.opencodeModels.saveModels = vi.fn(async () => {
+      current = {
+        ...snapshot([
+          builtinProvider,
+          apiProvider,
+          {
+            ...secondApiProvider,
+            modelIds: [...secondApiProvider.modelIds, "new-model"],
+          },
+        ]),
+        revision: "saved-revision",
+      };
+      return {
+        state: "saved" as const,
+        revision: "saved-revision",
+        modelCount: 2,
+        createdEntries: 1,
+        updatedEntries: 0,
+      };
+    });
     const onBlockWrites = vi.fn();
     renderWithPorts(
       <OpenCodeModelsPanel
