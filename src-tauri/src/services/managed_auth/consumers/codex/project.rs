@@ -57,8 +57,9 @@ pub(crate) fn project_under_guard(
     if live.connection_revision() != expected_connection_revision {
         return Err(ManagedAuthReasonCode::ExternalChangeDetected);
     }
-    let delta = plan_codex_managed_auth_delta(&live, target_provider_subject)
-        .map_err(CodexDeltaError::reason_code)?;
+    let delta =
+        plan_codex_managed_auth_delta(&live, target_provider_subject, target_document.member())
+            .map_err(CodexDeltaError::reason_code)?;
     let config_path = codex_home.join("config.toml");
     let config_text = match std::fs::read_to_string(&config_path) {
         Ok(text) => text,

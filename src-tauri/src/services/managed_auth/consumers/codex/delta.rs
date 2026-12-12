@@ -41,6 +41,7 @@ impl CodexDeltaError {
 pub(crate) fn plan_codex_managed_auth_delta(
     live: &CodexManagedAuthObservation,
     target_provider_subject: &str,
+    target_member: Option<&str>,
 ) -> Result<CodexManagedAuthDelta, CodexDeltaError> {
     if !live.effective_store.allows_native_file_projection() {
         return Err(CodexDeltaError::StoreUnsupported);
@@ -68,7 +69,8 @@ pub(crate) fn plan_codex_managed_auth_delta(
         | CodexNativeAuthState::ThirdPartyApiKeyOnly { .. } => {}
     }
 
-    let account_matches = auth_matches_account(&live.auth_state, target_provider_subject);
+    let account_matches =
+        auth_matches_account(&live.auth_state, target_provider_subject, target_member);
     // Credentials do not own model routing tables. Official account projection
     // comments the top-level model_provider selector; provider tables stay put.
     Ok(if account_matches {
@@ -108,6 +110,7 @@ mod tests {
                 None => CodexNativeAuthState::Missing,
                 Some(id) => CodexNativeAuthState::ChatGptKnown {
                     account_id: id.to_string(),
+                    member: None,
                     revision: "mr1:auth".into(),
                 },
             },
@@ -119,23 +122,23 @@ mod tests {
     #[test]
     fn account_delta_is_independent_of_request_route() {
         assert_eq!(
-            plan_codex_managed_auth_delta(&live(Some("A"), true), "A").unwrap(),
+            plan_codex_managed_auth_delta(&live(Some("A"), true), "A", None).unwrap(),
             CodexManagedAuthDelta::Noop
         );
         assert_eq!(
-            plan_codex_managed_auth_delta(&live(Some("A"), true), "B").unwrap(),
+            plan_codex_managed_auth_delta(&live(Some("A"), true), "B", None).unwrap(),
             CodexManagedAuthDelta::AuthOnly
         );
         assert_eq!(
-            plan_codex_managed_auth_delta(&live(Some("A"), false), "A").unwrap(),
+            plan_codex_managed_auth_delta(&live(Some("A"), false), "A", None).unwrap(),
             CodexManagedAuthDelta::Noop
         );
         assert_eq!(
-            plan_codex_managed_auth_delta(&live(Some("A"), false), "B").unwrap(),
+            plan_codex_managed_auth_delta(&live(Some("A"), false), "B", None).unwrap(),
             CodexManagedAuthDelta::AuthOnly
         );
         assert_eq!(
-            plan_codex_managed_auth_delta(&live(None, false), "B").unwrap(),
+            plan_codex_managed_auth_delta(&live(None, false), "B", None).unwrap(),
             CodexManagedAuthDelta::AuthOnly
         );
     }
@@ -145,7 +148,7 @@ mod tests {
         let mut observation = live(Some("A"), true);
         observation.effective_store = CodexCredentialStore::Keyring;
         assert_eq!(
-            plan_codex_managed_auth_delta(&observation, "A"),
+            plan_codex_managed_auth_delta(&observation, "A", None),
             Err(CodexDeltaError::StoreUnsupported)
         );
     }

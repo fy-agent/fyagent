@@ -6,7 +6,7 @@ mod observation;
 mod project;
 mod swap;
 
-pub(crate) use auth_document::{CodexChatGptAuthDocument, CodexNativeAuthState};
+pub(crate) use auth_document::{verified_member, CodexChatGptAuthDocument, CodexNativeAuthState};
 pub(crate) use delta::{plan_codex_managed_auth_delta, CodexManagedAuthDelta};
 pub(crate) use observation::{
     auth_matches_account, live_chatgpt_account_id, observe_managed_auth, revision_for_bytes,
@@ -66,7 +66,11 @@ pub(crate) fn connection_summary(
     });
 
     let live_matches_bound = bound.is_some_and(|row| {
-        auth_matches_account(&observation.auth_state, &row.identity.provider_subject)
+        auth_matches_account(
+            &observation.auth_state,
+            &row.identity.provider_subject,
+            verified_member(&row.identity.provider_tenant),
+        )
     });
 
     let pending_restart = connection.is_some_and(|row| row.pending_restart);

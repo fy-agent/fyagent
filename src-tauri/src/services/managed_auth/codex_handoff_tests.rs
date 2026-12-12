@@ -611,3 +611,109 @@ fn codex_handoff_first_login_must_not_drop_id_token_or_leave_a_provisioning_row(
         2
     );
 }
+
+fn team_grant(member: &str, owner: RefreshOwner) -> LegacyCredentialInput {
+    use crate::services::managed_auth::providers::openai::{extract_identity, OpenAiTokenGrant};
+    let mut input = native_input("team", owner);
+    let payload = URL_SAFE_NO_PAD
+        .encode(serde_json::json!({"chatgpt_account_id":"team","sub":member}).to_string());
+    let token = format!("e30.{payload}.sig");
+    let grant = OpenAiTokenGrant {
+        access_token: token.clone(),
+        refresh_token: Some(format!("synthetic-{member}")),
+        id_token: Some(token.clone()),
+        expires_in: None,
+    };
+    input.provider_tenant = extract_identity(&grant).unwrap().tenant;
+    input.legacy_account_id = format!("native-team-{member}");
+    input.access_token = Some(Zeroizing::new(token.clone()));
+    input.id_token = Some(Zeroizing::new(token));
+    input.refresh_token = grant.refresh_token.map(Zeroizing::new);
+    input
+}
+
+#[test]
+fn codex_handoff_uses_member_and_workspace_for_selection_and_projection() {
+    let dir = tempdir().unwrap();
+    let service = ManagedAuthService::new(
+        Arc::new(Database::memory().unwrap()),
+        SecretService::new(MemorySecretBackend::new()),
+        dir.path().into(),
+    );
+    let home = service.codex_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let a = team_grant("alice", RefreshOwner::CodexNative);
+    let doc = CodexChatGptAuthDocument::from_tokens(
+        a.id_token.as_ref().unwrap(),
+        a.access_token.as_ref().unwrap(),
+        "synthetic-alice",
+        Some("team"),
+        Some(1_700_000_000),
+    )
+    .unwrap();
+    std::fs::write(auth_path_in(&home), doc.serialize_bytes().unwrap()).unwrap();
+    let previous = service.provision_legacy_credential(a).unwrap();
+    let b = service
+        .provision_legacy_credential(team_grant("bob", RefreshOwner::Fyagent))
+        .unwrap();
+    let rows = service.repository.list_all_credentials().unwrap();
+    let target = rows
+        .iter()
+        .find(|r| r.credential.credential_id == b.credential_id)
+        .unwrap();
+    let live = observe_codex_home(&home);
+    let result = service
+        .apply_codex_handoff(target, &live.connection_revision(), || false)
+        .unwrap();
+    assert!(result.wrote_auth);
+    let bytes = std::fs::read(auth_path_in(&home)).unwrap();
+    let readback = CodexChatGptAuthDocument::try_from_live_bytes(&bytes).unwrap();
+    assert_eq!(readback.refresh_token(), "synthetic-bob");
+    assert_eq!(
+        service
+            .repository
+            .get_credential(&previous.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::Fyagent
+    );
+    assert_eq!(
+        service
+            .repository
+            .get_credential(&b.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::CodexNative
+    );
+}
+
+#[test]
+fn codex_handoff_failed_credential_commit_preserves_previous_secret() {
+    let switch = Switch::new();
+    let before = &switch.target.credential;
+    switch.inject(
+        "secret_version ON managed_auth_credentials",
+        "ABORT, 'synthetic metadata fault'",
+    );
+    let mut input = native_input("second", RefreshOwner::Fyagent);
+    input.refresh_token = Some(Zeroizing::new("synthetic-not-committed".into()));
+    assert!(switch
+        .service
+        .provision_confirmed_grant(Some(before), input)
+        .is_err());
+    let latest = switch
+        .service
+        .repository
+        .get_credential(&before.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.secret_handle, latest.secret_handle);
+    let grant = switch
+        .service
+        .readback_bundle(&latest.secret_handle)
+        .unwrap();
+    assert_eq!(grant.generation(), before.generation);
+    assert_eq!(grant.refresh_token(), Some("synthetic-old"));
+}

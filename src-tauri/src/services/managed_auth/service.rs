@@ -1013,23 +1013,6 @@ where
         expected_owner: RefreshOwner,
         bundle: ManagedAuthSecretBundle,
     ) -> Result<bool, ManagedAuthCoreError> {
-        self.replace_bundle_cas_locked_with(
-            credential_id,
-            expected_generation,
-            expected_owner,
-            bundle,
-            None,
-        )
-    }
-
-    fn replace_bundle_cas_locked_with(
-        &self,
-        credential_id: &str,
-        expected_generation: u64,
-        expected_owner: RefreshOwner,
-        bundle: ManagedAuthSecretBundle,
-        authenticated_at: Option<i64>,
-    ) -> Result<bool, ManagedAuthCoreError> {
         let current = self
             .repository
             .get_credential(credential_id)?
@@ -1058,7 +1041,7 @@ where
             access_expires_at,
             CredentialStatus::Ready,
             chrono::Utc::now().timestamp(),
-            authenticated_at,
+            None,
         )?;
         if !updated {
             let _ = self.recover_one(
@@ -1113,22 +1096,42 @@ where
         if input.purpose == CredentialPurpose::CodexNative {
             bundle.require_lossless_encoding()?;
         }
-        if !self.replace_bundle_cas_locked_with(
-            &current.credential_id,
-            current.generation,
-            RefreshOwner::Fyagent,
-            bundle,
-            Some(authenticated_at),
-        )? {
+        let next = self.secrets.reserve();
+        self.secrets.create_reserved(
+            &next,
+            bundle.encode()?,
+            SecretPurpose::ManagedOAuthCredential,
+        )?;
+        let staged = self.readback_bundle(&next);
+        if !staged.as_ref().is_ok_and(|value| {
+            value.credential_id() == current.credential_id
+                && value.provider() == current.provider
+                && value.generation() == next_generation
+        }) {
+            let _ = self.secrets.delete(&next);
+            return Err(ManagedAuthCoreError::SecretMissing);
+        }
+        // A failed acknowledgement may still have published the new handle.
+        // Never remove it until a fresh read proves it is not referenced.
+        let published = self
+            .repository
+            .publish_login(&current, &next, authenticated_at);
+        let committed = self.repository.get_credential(&current.credential_id)?;
+        let Some(committed) = committed.filter(|row| row.secret_handle == next) else {
+            self.secrets.delete(&next)?;
+            published?;
+            return Err(ManagedAuthCoreError::Stale);
+        };
+        if committed.generation != next_generation
+            || committed.refresh_owner != RefreshOwner::Fyagent
+        {
             return Err(ManagedAuthCoreError::Stale);
         }
-        let committed = self
-            .repository
-            .get_credential(&current.credential_id)?
-            .ok_or(ManagedAuthCoreError::NotFound)?;
-        let readback = self.readback_bundle(&committed.secret_handle)?;
-        if !bundle_matches_credential(&readback, &committed) {
-            return Err(ManagedAuthCoreError::SecretMissing);
+        if let Err(error) = self.secrets.delete(&current.secret_handle) {
+            if error.code() != SecretErrorCode::Missing {
+                self.set_fail_closed(true, true);
+                return Err(error.into());
+            }
         }
         if input.make_default && input.desired_status == CredentialStatus::Ready {
             let _ = self.repository.set_default(

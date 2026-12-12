@@ -770,7 +770,7 @@ export function loginSessionTargetCopy(
       return "已取消重新登录，原账号未更改";
     }
     if (session.stage === "failed" || session.stage === "expired") {
-      return "重新登录未完成，原账号状态未更改";
+      return "重新登录结果待核对，请刷新账号列表。";
     }
     if (verificationState.status === "checking") {
       return "正在核验原账号更新结果";
@@ -789,7 +789,7 @@ export function loginSessionTargetCopy(
       return `已取消登录，未保存用于 ${consumerName} 的账号`;
     }
     if (session.stage === "failed") {
-      return `登录未完成，未保存用于 ${consumerName} 的账号`;
+      return `暂时无法确认 ${consumerName} 的账号是否已保存，请刷新账号列表。`;
     }
     if (session.stage === "expired") {
       return `登录已过期，未保存用于 ${consumerName} 的账号`;
@@ -810,7 +810,7 @@ export function loginSessionTargetCopy(
     return "已取消登录，未保存账号";
   }
   if (session.stage === "failed") {
-    return "登录未完成，未保存账号";
+    return "暂时无法确认账号是否已保存，请刷新账号列表。";
   }
   if (session.stage === "expired") {
     return "登录已过期，未保存账号";
