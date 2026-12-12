@@ -121,6 +121,51 @@
   .fy-mcp-page .fy-matrix-target-col {
     min-width: 78px;
   }
+
+  .fy-mcp-page[data-compact-layout="true"]
+    .fy-split-panes[data-stacked="true"]
+    .fy-split-group {
+    display: flex !important;
+    flex-direction: column !important;
+    height: auto !important;
+    min-height: 0 !important;
+    gap: 10px;
+  }
+
+  .fy-mcp-page[data-compact-layout="true"]
+    .fy-split-panes[data-stacked="true"]
+    .fy-split-resize-handle {
+    display: none !important;
+  }
+
+  .fy-mcp-page[data-compact-layout="true"]
+    .fy-split-panes[data-stacked="true"]
+    .fy-split-pane {
+    flex: 0 0 auto !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  .fy-mcp-page[data-compact-layout="true"]
+    .fy-split-panes[data-stacked="true"]
+    .fy-feature-list-panel {
+    height: auto;
+    min-height: 0;
+    max-height: 156px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 10px 12px;
+  }
+
+  .fy-mcp-page[data-compact-layout="true"]
+    .fy-split-panes[data-stacked="true"]
+    .fy-feature-detail-scroll {
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+    padding-bottom: 56px;
+  }
 }
 
 @media (max-width: 760px) {

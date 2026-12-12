@@ -9,16 +9,46 @@ import {
 } from "./support";
 import { sampleTextContrast } from "./support/visual";
 
+function parseRgba(color: string): [number, number, number, number] {
+  const rgba = /^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\s*\)$/.exec(
+    color,
+  );
+  if (!rgba) return [0, 0, 0, 0];
+  return [
+    Number(rgba[1]),
+    Number(rgba[2]),
+    Number(rgba[3]),
+    rgba[4] !== undefined ? Number(rgba[4]) : 1,
+  ];
+}
+
 function parseAlpha(color: string): number {
-  const rgba = /^rgba\(\s*\d+,\s*\d+,\s*\d+,\s*([\d.]+)\s*\)$/.exec(color);
-  if (rgba) return Number(rgba[1]);
-  if (/^rgb\(\s*\d+,\s*\d+,\s*\d+\s*\)$/.test(color)) return 1;
-  return 0;
+  return parseRgba(color)[3];
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const linear = [r, g, b].map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.03928
+      ? srgb / 12.92
+      : Math.pow((srgb + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+function contrastRatio(colorA: string, colorB: string): number {
+  const [r1, g1, b1] = parseRgba(colorA);
+  const [r2, g2, b2] = parseRgba(colorB);
+  const l1 = relativeLuminance([r1, g1, b1]);
+  const l2 = relativeLuminance([r2, g2, b2]);
+  const bright = Math.max(l1, l2);
+  const dark = Math.min(l1, l2);
+  return (bright + 0.05) / (dark + 0.05);
 }
 
 test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layouts", () => {
   for (const theme of ["light", "dark"] as const) {
-    test(`AC-1: ${theme} dialog backing is 100% opaque, readable, and sticky model header never leaks or collides`, async ({
+    test(`AC-1: ${theme} dialog backing is 100% opaque, header/close stay fixed on scroll, and sticky model header never leaks`, async ({
       page,
     }) => {
       await page.emulateMedia({ reducedMotion: "reduce" });
@@ -29,7 +59,7 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
       await installRichTauriFeatureFixture(page);
       const health = monitorPageHealth(page);
 
-      // 1. Opaque dialog surface
+      // 1. Opaque dialog surface & >=4.5:1 text contrast
       await openRendererPage(page, "/auth");
       await page
         .getByRole("button", { name: "添加账号", exact: true })
@@ -61,11 +91,67 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
       expect(dialogTextSamples.length).toBeGreaterThan(3);
       expect(dialogTextSamples.filter((s) => s.ratio < 4.5)).toEqual([]);
 
-      // Pointer dismissal suppresses lingering pointer focus ring without breaking focus return
-      await dialog.getByRole("button", { name: "取消", exact: true }).click();
+      // Fixed header close button dismisses cleanly
+      await dialog
+        .getByRole("button", { name: "关闭窗口", exact: true })
+        .click();
       await expect(dialog).toHaveCount(0);
 
-      // 2. Opaque sticky commit header on OpenCode without top leak gap
+      // 2. Long dialog scroll keeps header title + close button + footer pinned
+      await page.setViewportSize({ width: 900, height: 600 });
+      await openRendererPage(page, "/models?target=codex");
+      await page.getByRole("button", { name: "更多 ▾" }).click();
+      await page
+        .getByRole("menuitem", { name: "一键配置主流大模型", exact: true })
+        .click();
+      const batchDialog = page.getByRole("dialog", {
+        name: "一键配置主流大模型",
+      });
+      await expect(batchDialog).toBeVisible();
+      const pinnedMetrics = await batchDialog.evaluate((node) => {
+        const header = node.querySelector<HTMLElement>(
+          ".fy-control-dialog-header",
+        );
+        const closeBtn = node.querySelector<HTMLElement>(
+          ".fy-control-dialog-close",
+        );
+        const scroller = node.querySelector<HTMLElement>(
+          ".fy-control-dialog-content",
+        );
+        const footer = node.querySelector<HTMLElement>(
+          ".fy-control-dialog-actions",
+        );
+        if (!header || !closeBtn || !scroller || !footer) return null;
+        const beforeHeaderTop = header.getBoundingClientRect().top;
+        const beforeCloseTop = closeBtn.getBoundingClientRect().top;
+        const beforeFooterBottom = footer.getBoundingClientRect().bottom;
+        scroller.scrollTop = scroller.scrollHeight;
+        return {
+          headerInsideScroller: scroller.contains(header),
+          scrollTop: scroller.scrollTop,
+          headerDelta: Math.abs(
+            header.getBoundingClientRect().top - beforeHeaderTop,
+          ),
+          closeDelta: Math.abs(
+            closeBtn.getBoundingClientRect().top - beforeCloseTop,
+          ),
+          footerDelta: Math.abs(
+            footer.getBoundingClientRect().bottom - beforeFooterBottom,
+          ),
+        };
+      });
+      expect(pinnedMetrics).not.toBeNull();
+      expect(pinnedMetrics!.headerInsideScroller).toBe(false);
+      expect(pinnedMetrics!.scrollTop).toBeGreaterThan(20);
+      expect(pinnedMetrics!.headerDelta).toBeLessThanOrEqual(1);
+      expect(pinnedMetrics!.closeDelta).toBeLessThanOrEqual(1);
+      expect(pinnedMetrics!.footerDelta).toBeLessThanOrEqual(1);
+      await batchDialog
+        .getByRole("button", { name: "关闭窗口", exact: true })
+        .click();
+      await expect(batchDialog).toHaveCount(0);
+
+      // 3. Opaque sticky commit header on OpenCode without top leak gap
       await page.setViewportSize({ width: 1232, height: 700 });
       await openRendererPage(page, "/models?target=opencode");
       const modelsPage = page.getByTestId("models-page");
@@ -98,7 +184,7 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     });
   }
 
-  test("AC-2: dark brand icon badges, danger button contrast, switch polarity, and 4px native checkbox", async ({
+  test("AC-2: dark brand icon badges, danger button contrast, light/dark switch >=3:1 graphical contrast, and 4px native checkbox", async ({
     page,
   }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
@@ -110,6 +196,7 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
 
     // Dark monochrome icons get light rounded backing while colorful icons keep transparent frame
     await openRendererPage(page, "/agents");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     await expect(
       page.getByRole("button", { name: "重新扫描", exact: true }),
     ).toBeEnabled();
@@ -144,6 +231,62 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     expect(dangerSamples.length).toBeGreaterThan(0);
     expect(dangerSamples.filter((s) => s.ratio < 4.5)).toEqual([]);
 
+    // Verify real >= 3:1 Switch thumb-vs-track contrast in BOTH dark and light themes
+    for (const expectedTheme of ["dark", "light"] as const) {
+      if (expectedTheme === "light") {
+        await page.getByTestId("theme-toggle").click();
+      }
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-theme",
+        expectedTheme,
+      );
+      const offSwitch = mcpPage
+        .locator('.fy-control-switch[data-state="unchecked"]')
+        .first();
+      const onSwitch = mcpPage
+        .locator('.fy-control-switch[data-state="checked"]')
+        .first();
+      await expect(offSwitch).toBeVisible();
+      await expect(onSwitch).toBeVisible();
+      const switchColors = await page.evaluate(() => {
+        const root = document.querySelector('[data-testid="mcp-page"]')!;
+        const off = root.querySelector<HTMLElement>(
+          '.fy-control-switch[data-state="unchecked"]',
+        )!;
+        const offThumb = off.querySelector<HTMLElement>(
+          ".fy-control-switch-thumb",
+        )!;
+        const on = root.querySelector<HTMLElement>(
+          '.fy-control-switch[data-state="checked"]',
+        )!;
+        const onThumb = on.querySelector<HTMLElement>(
+          ".fy-control-switch-thumb",
+        )!;
+        const opaqueSurface = getComputedStyle(
+          document.documentElement,
+        ).getPropertyValue("--fy-surface-opaque");
+        return {
+          offTrack: getComputedStyle(off).backgroundColor,
+          offThumb: getComputedStyle(offThumb).backgroundColor,
+          onTrack: getComputedStyle(on).backgroundColor,
+          onThumb: getComputedStyle(onThumb).backgroundColor,
+          opaqueSurface: opaqueSurface.trim(),
+        };
+      });
+      expect(
+        contrastRatio(switchColors.offThumb, switchColors.offTrack),
+        `${expectedTheme} switch off thumb vs track >= 3:1`,
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        contrastRatio(switchColors.onThumb, switchColors.onTrack),
+        `${expectedTheme} switch on thumb vs track >= 3:1`,
+      ).toBeGreaterThanOrEqual(3);
+      expect(switchColors.offTrack).not.toBe(switchColors.onTrack);
+      if (expectedTheme === "light") {
+        expect(switchColors.offThumb).not.toBe("rgb(24, 50, 71)");
+      }
+    }
+
     // Native 4px checkbox with Space toggle on Models OpenCode
     await openRendererPage(page, "/models?target=opencode");
     const noKeyCheckbox = page.getByRole("checkbox", {
@@ -164,25 +307,10 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     await page.keyboard.press("Space");
     await expect(noKeyCheckbox).toBeChecked();
 
-    // Light switch off thumb must not use dark body ink (#183247)
-    await page.getByTestId("theme-toggle").click();
-    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-    await openRendererPage(page, "/mcp");
-    const offThumb = page
-      .locator(
-        '.fy-control-switch[data-state="unchecked"] .fy-control-switch-thumb',
-      )
-      .first();
-    await expect(offThumb).toBeVisible();
-    const offThumbColor = await offThumb.evaluate(
-      (el) => getComputedStyle(el).backgroundColor,
-    );
-    expect(offThumbColor).not.toBe("rgb(24, 50, 71)");
-
     await expectHealthyPage(page, health);
   });
 
-  test("AC-3: usage dialog split/x-axis geometry, sessions full viewport, change history footer isolation, and form alignment", async ({
+  test("AC-3: usage dialog split/x-axis/no_log collapse, sessions single h1 & keyboard checkbox, change history footer, about width, and form alignment", async ({
     page,
   }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
@@ -216,6 +344,17 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
         estimatedCostUsd: miss("pricing_unavailable", "暂不可查"),
         sourceIds: ["codex:codex_session"],
       };
+      const noLogMetrics = {
+        requests: miss("no_log_source", "未检测到本机日志文件"),
+        inputTokens: miss("no_log_source", "未检测到本机日志文件"),
+        outputTokens: miss("no_log_source", "未检测到本机日志文件"),
+        cacheCreationTokens: miss("no_log_source", "未检测到本机日志文件"),
+        cacheReadTokens: miss("no_log_source", "未检测到本机日志文件"),
+        totalTokens: miss("no_log_source", "未检测到本机日志文件"),
+        cacheHitRate: miss("no_log_source", "未检测到本机日志文件"),
+        estimatedCostUsd: miss("no_log_source", "未检测到本机日志文件"),
+        sourceIds: [],
+      };
       const sources = [
         {
           sourceId: "codex:codex_session",
@@ -228,6 +367,25 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
       ];
       window.__TAURI_INTERNALS__.invoke = async (command, payload) => {
         if (command === "get_usage_dashboard") {
+          if (sessionStorage.getItem("fy-test-usage-mode") === "no_log") {
+            return {
+              summary: noLogMetrics,
+              trends: dates.map((date) => ({ date, metrics: noLogMetrics })),
+              sources: [
+                {
+                  sourceId: "codex:codex_session",
+                  appType: "codex",
+                  availability: "unavailable",
+                  lastSyncCompletedAt: now - 120,
+                  lastRecordedAt: null,
+                  reason: {
+                    code: "no_log_source",
+                    message: "未检测到本机日志文件",
+                  },
+                },
+              ],
+            };
+          }
           return {
             summary,
             trends: dates.map((date, idx) => ({
@@ -271,7 +429,7 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     });
     const health = monitorPageHealth(page);
 
-    // 1. Usage Quota dialog: zero token-split cell overlap & X-axis labels completely inside chart above footer
+    // 1. Usage Quota dialog (normal): zero token-split cell overlap & X-axis labels completely inside chart above footer
     await openRendererPage(page, "/agents");
     await page.getByTestId("usage-quota-trigger").click();
     const uqDialog = page.getByRole("dialog", { name: "Token 用量与套餐额度" });
@@ -334,6 +492,32 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     await uqDialog.getByRole("button", { name: "关闭", exact: true }).click();
     await expect(uqDialog).toHaveCount(0);
 
+    // 1b. Usage Quota dialog (all no_log_source): collapses redundant KPI cards, filters, and fake bars
+    await page.evaluate(() => {
+      sessionStorage.setItem("fy-test-usage-mode", "no_log");
+    });
+    await page.reload();
+    await expect(page.getByTestId("usage-quota-trigger")).toBeVisible();
+    await page.getByTestId("usage-quota-trigger").click();
+    const emptyUqDialog = page.getByRole("dialog", {
+      name: "Token 用量与套餐额度",
+    });
+    await expect(emptyUqDialog.getByTestId("uq-no-log-empty")).toBeVisible();
+    await expect(
+      emptyUqDialog.getByRole("group", { name: "统计时间范围" }),
+    ).toHaveCount(0);
+    await expect(emptyUqDialog.getByTestId("uq-kpi-tokens")).toHaveCount(0);
+    await expect(
+      emptyUqDialog.getByTestId("uq-trend-bar-2026-12-12"),
+    ).toHaveCount(0);
+    await emptyUqDialog
+      .getByRole("button", { name: "关闭", exact: true })
+      .click();
+    await expect(emptyUqDialog).toHaveCount(0);
+    await page.evaluate(() => {
+      sessionStorage.removeItem("fy-test-usage-mode");
+    });
+
     // 2. Change history dialog separates destructive .db restore from Close
     await page.getByRole("button", { name: "变更历史", exact: true }).click();
     const historyDialog = page.getByRole("dialog", {
@@ -343,6 +527,7 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     const dbBtn = historyDialog.getByRole("button", {
       name: "数据库整库恢复（.db）",
     });
+    await expect(dbBtn).toHaveClass(/fy-control-button-danger/);
     const closeBtn = historyDialog.getByRole("button", {
       name: "关闭",
       exact: true,
@@ -384,8 +569,12 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
       .click();
     await expect(aboutDialog).toHaveCount(0);
 
-    // 3. Sessions page fills the entire content viewport (no ~200px dead whitespace)
+    // 3. Sessions page fills viewport, keeps strictly one <h1> (before & after selection), and Space toggles export Checkbox
     await openRendererPage(page, "/sessions");
+    const sessionsPage = page.getByTestId("sessions-page");
+    await expect(sessionsPage.locator("h1:visible")).toHaveCount(1);
+    await expect(sessionsPage.locator("h1:visible")).toHaveText("会话中心");
+
     const sessionsFill = await page.evaluate(() => {
       const viewport = document.querySelector<HTMLElement>(
         ".fy-content-viewport",
@@ -402,6 +591,19 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     expect(sessionsFill).not.toBeNull();
     expect(sessionsFill!.bottomGap).toBeLessThanOrEqual(4);
     expect(sessionsFill!.heightRatio).toBeGreaterThan(0.98);
+
+    const firstExportCheckbox = sessionsPage
+      .locator(".fy-session-item-card .fy-control-checkbox")
+      .first();
+    await expect(firstExportCheckbox).toBeVisible();
+    await expect(firstExportCheckbox).not.toBeChecked();
+    await firstExportCheckbox.focus();
+    await page.keyboard.press("Space");
+    await expect(firstExportCheckbox).toBeChecked();
+    await expect(sessionsPage.getByText("已选择 1 个会话")).toBeVisible();
+    // Selecting a session must STILL keep strictly one <h1>
+    await sessionsPage.getByRole("listitem").first().click();
+    await expect(sessionsPage.locator("h1:visible")).toHaveCount(1);
 
     // 4. Models Claude form: equal control heights & left warning does not stretch right column label-input gap
     await openRendererPage(page, "/models?target=claude");
@@ -436,47 +638,166 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     await expectHealthyPage(page, health);
   });
 
-  test("AC-4: 900x600 and 200% zoom pressure keep Models & MCP reachable without draft loss or overflow", async ({
+  test("AC-4: 900x600 compact Models selector/menu, single-column MCP + sticky matrix, and true 200% zoom keyboard/draft safety", async ({
     page,
   }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await installRichTauriFeatureFixture(page);
     const health = monitorPageHealth(page);
 
+    // 1. Models at 900x600: compact top selector replaces left rail, 3 header tools collapse into 更多 ▾
     await page.setViewportSize({ width: 900, height: 600 });
     await openRendererPage(page, "/models?target=codex");
-    const nameInput = page
+    const modelsPage = page.getByTestId("models-page");
+    await expect(modelsPage).toHaveAttribute("data-compact-layout", "true");
+    await expect(modelsPage.locator(".fy-catalog-rail")).toBeHidden();
+    const compactDetailFill = await modelsPage.evaluate((root) => {
+      const container = root.querySelector<HTMLElement>(
+        ".fy-catalog-master-detail",
+      );
+      const detail = root.querySelector<HTMLElement>(".fy-catalog-pane");
+      if (!container || !detail) return 0;
+      const cw = container.getBoundingClientRect().width;
+      return cw > 0 ? detail.getBoundingClientRect().width / cw : 0;
+    });
+    expect(compactDetailFill).toBeGreaterThan(0.95);
+    const compactSelect = modelsPage.getByRole("combobox", {
+      name: "选择应用",
+    });
+    await expect(compactSelect).toBeVisible();
+    await expect(compactSelect).toHaveValue("codex");
+
+    // 3 standalone buttons are replaced by 更多 ▾ menu with keyboard navigation
+    await expect(
+      modelsPage.getByRole("button", { name: "一键配置主流大模型" }),
+    ).toHaveCount(0);
+    const moreBtn = modelsPage.getByRole("button", { name: "更多 ▾" });
+    await expect(moreBtn).toBeVisible();
+    await moreBtn.focus();
+    await page.keyboard.press("ArrowDown");
+    const menu = page.getByRole("menu", { name: "模型管理更多工具" });
+    await expect(menu).toBeVisible();
+    const firstMenuItem = menu.getByRole("menuitem", {
+      name: "一键配置主流大模型",
+    });
+    await expect(firstMenuItem).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(moreBtn).toBeFocused();
+
+    // Fill draft before toggling theme and exercising true 200% zoom (450x300 = 200% of 900x600)
+    const nameInput = modelsPage
       .getByRole("region", { name: "Codex 模型配置" })
       .getByRole("textbox", { name: "配置名称", exact: true });
     await nameInput.fill("narrow-498-draft");
     const inputHandle = await nameInput.elementHandle();
 
-    // Toggle theme and resize down to 200%-zoom horizontal pressure (616px) and back
     await page.getByTestId("theme-toggle").click();
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-    await page.setViewportSize({ width: 616, height: 600 });
+
+    // True 200% zoom viewport (450x300 for 900x600 window & 640x360 for 1280x720 window)
+    for (const zoomedSize of [
+      { width: 640, height: 360 },
+      { width: 450, height: 300 },
+    ]) {
+      await page.setViewportSize(zoomedSize);
+      await expectNoHorizontalOverflow(page);
+      await expect(nameInput).toHaveValue("narrow-498-draft");
+      expect(await inputHandle!.evaluate((el) => el.isConnected)).toBe(true);
+      await nameInput.scrollIntoViewIfNeeded();
+      await nameInput.focus();
+      await expect(nameInput).toBeFocused();
+      // Keyboard Tab moves focus cleanly with a single active focus owner
+      await page.keyboard.press("Tab");
+      const activeIsSingleAndVisible = await page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (!el || el === document.body) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+      expect(activeIsSingleAndVisible).toBe(true);
+    }
+
+    // Crossing back through 900x600 -> 1232x700 preserves the exact DOM node and draft
+    await page.setViewportSize({ width: 900, height: 600 });
     await expectNoHorizontalOverflow(page);
     await expect(nameInput).toHaveValue("narrow-498-draft");
     expect(await inputHandle!.evaluate((el) => el.isConnected)).toBe(true);
 
-    await page.setViewportSize({ width: 900, height: 600 });
-    await expectNoHorizontalOverflow(page);
+    await page.setViewportSize({ width: 1232, height: 700 });
+    await expect(modelsPage).toHaveAttribute("data-compact-layout", "false");
     await expect(nameInput).toHaveValue("narrow-498-draft");
+    expect(await inputHandle!.evaluate((el) => el.isConnected)).toBe(true);
 
-    // MCP at 900x600: first switch immediately visible above the fold, all 7 reachable via scroll
+    // 2. MCP at 900x600: TRUE single-column stacked layout, operable switches, and scrollable matrix preserving sticky row names
+    await page.setViewportSize({ width: 900, height: 600 });
     await openRendererPage(page, "/mcp");
+    const mcpPage = page.getByTestId("mcp-page");
+    await expect(mcpPage).toHaveAttribute("data-compact-layout", "true");
+    await expect(mcpPage.locator(".fy-split-panes")).toHaveAttribute(
+      "data-stacked",
+      "true",
+    );
     await expectNoHorizontalOverflow(page);
-    const switches = page
+
+    const stackGeometry = await mcpPage.evaluate((root) => {
+      const list = root.querySelector<HTMLElement>(".fy-feature-list-panel");
+      const detail = root.querySelector<HTMLElement>(
+        ".fy-feature-detail-scroll",
+      );
+      if (!list || !detail) return null;
+      const lr = list.getBoundingClientRect();
+      const dr = detail.getBoundingClientRect();
+      return {
+        listBottom: lr.bottom,
+        detailTop: dr.top,
+        widthDelta: Math.abs(lr.width - dr.width),
+      };
+    });
+    expect(stackGeometry).not.toBeNull();
+    expect(stackGeometry!.detailTop).toBeGreaterThanOrEqual(
+      stackGeometry!.listBottom - 2,
+    );
+    expect(stackGeometry!.widthDelta).toBeLessThanOrEqual(4);
+
+    const switches = mcpPage
       .locator(".fy-feature-assignments:visible")
       .getByRole("switch");
     await expect(switches).toHaveCount(7);
-    await expect(switches.first()).toBeInViewport();
     await switches.last().scrollIntoViewIfNeeded();
     await expect(switches.last()).toBeInViewport();
 
-    await page.getByRole("button", { name: "分配矩阵", exact: true }).click();
-    await expect(page.locator(".fy-matrix-scroll")).toBeVisible();
+    // Matrix mode at 900x600: horizontal scroll keeps sticky row name visible and checkboxes operable
+    await mcpPage
+      .getByRole("button", { name: "分配矩阵", exact: true })
+      .click();
+    const matrixScroll = mcpPage.locator(".fy-matrix-scroll");
+    await expect(matrixScroll).toBeVisible();
     await expectNoHorizontalOverflow(page);
+    const stickyRowCheck = await matrixScroll.evaluate((scroller) => {
+      const beforeLeft = scroller.getBoundingClientRect().left;
+      scroller.scrollLeft = 240;
+      const stickyCell = scroller.querySelector<HTMLElement>(
+        "tbody .fy-matrix-sticky-col",
+      );
+      if (!stickyCell) return null;
+      const cellRect = stickyCell.getBoundingClientRect();
+      return {
+        scrolled: scroller.scrollLeft,
+        text: stickyCell.textContent?.trim(),
+        leftDelta: Math.abs(cellRect.left - beforeLeft),
+        visibleWidth: cellRect.width,
+      };
+    });
+    expect(stickyRowCheck).not.toBeNull();
+    expect(stickyRowCheck!.text?.length).toBeGreaterThan(0);
+    expect(stickyRowCheck!.visibleWidth).toBeGreaterThan(80);
+    expect(stickyRowCheck!.leftDelta).toBeLessThanOrEqual(4);
+
+    // 200% zoom on MCP (450x300): zero document overflow, matrix stays operable
+    await page.setViewportSize({ width: 450, height: 300 });
+    await expectNoHorizontalOverflow(page);
+    await expect(matrixScroll).toBeVisible();
 
     await expectHealthyPage(page, health);
   });
