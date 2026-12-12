@@ -1,3 +1,7 @@
+import {
+  AGENT_DISPLAY_ORDER,
+  directoryEntry,
+} from "../../shared/features/directory";
 import type {
   AgentCatalogEntry,
   AgentCatalogId,
@@ -15,12 +19,6 @@ export const GUIDE_PURPOSES: readonly {
   { id: "both", label: "两者都用", description: "办公与开发都会用" },
 ];
 
-const recommendedIds: Record<GuidePurpose, readonly AgentCatalogId[]> = {
-  office: ["workbuddy"],
-  coding: ["codex", "claude-code", "opencode", "omp", "grokbuild"],
-  both: ["workbuddy", "codex"],
-};
-
 const reasons: Record<AgentCatalogId, string> = {
   qoderwork: "整理文件、处理数据与生成文档（仅支持官方模型）",
   "trae-work": "文档、演示稿与资料调研（仅支持官方模型）",
@@ -36,7 +34,9 @@ export function firstUseRecommendations(
   entries: readonly AgentCatalogEntry[],
   purpose: GuidePurpose,
 ) {
-  const order = recommendedIds[purpose];
+  const order = AGENT_DISPLAY_ORDER.filter((id) =>
+    directoryEntry(id).guide.some((item) => item === purpose),
+  );
   return order.flatMap((id) => {
     const entry = entries.find((candidate) => candidate.id === id);
     if (!entry) return [];

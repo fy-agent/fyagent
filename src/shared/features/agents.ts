@@ -1,3 +1,4 @@
+import { AGENT_REGISTRY } from "./agentRegistry.generated";
 import type { AgentCatalogId, AgentVariantId } from "./directory";
 
 export const AGENT_OFFICIAL_LINK_IDS = [
@@ -101,7 +102,8 @@ export interface AgentCatalogEntry {
   capabilities: DeclaredAgentCapability[];
 }
 
-export const AGENT_CATALOG_CONTRACT_VERSION = 6;
+export const AGENT_CATALOG_CONTRACT_VERSION =
+  AGENT_REGISTRY.catalogContractVersion;
 export interface AgentCatalogResult {
   contractVersion: typeof AGENT_CATALOG_CONTRACT_VERSION;
   reviewedAt: string;

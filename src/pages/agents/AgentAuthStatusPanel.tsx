@@ -1,3 +1,4 @@
+import { directoryEntry } from "../../shared/features/directory";
 import { useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
@@ -32,20 +33,6 @@ import {
   isAgentAuthSessionTerminal,
   useAgentAuthSession,
 } from "../../shared/features/useAgentAuthSession";
-
-const DESKTOP_HANDOFF_AGENTS = new Set<AgentCatalogId>([
-  "qoderwork",
-  "trae-work",
-  "workbuddy",
-]);
-
-const MANAGED_AUTH_CONSUMER_BY_AGENT: Partial<
-  Record<AgentCatalogId, ManagedAuthConsumer>
-> = {
-  codex: "codex",
-  grokbuild: "grokbuild",
-  opencode: "opencode",
-};
 
 function managedAuthActionLabel(consumer: ManagedAuthConsumer): string {
   switch (consumer) {
@@ -212,9 +199,11 @@ function AgentAuthStatusPanelInner({
   const { ports } = useFeatures();
   const navigate = useNavigate();
   const { search } = useLocation();
-  const managedConsumer = MANAGED_AUTH_CONSUMER_BY_AGENT[agentId] ?? null;
+  const registration = directoryEntry(agentId);
+  const managedConsumer =
+    registration.auth === "managed" ? registration.agentId : null;
   const observationQuery = useAgentAuthObservation(agentId, enabled);
-  const desktopTarget = DESKTOP_HANDOFF_AGENTS.has(agentId);
+  const desktopTarget = registration.auth === "official_desktop";
   const inventoryQuery = useAgentInstallationInventory(
     agentId,
     enabled && mode === "detail" && desktopTarget,

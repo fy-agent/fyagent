@@ -22,9 +22,9 @@ describe("Shared product directory", () => {
         entry.assignmentId ? [entry.assignmentId] : [],
       ),
     ).toEqual([...MCP_TARGET_IDS]);
-    expect(new Set(PRODUCT_DIRECTORY.map((entry) => entry.modelTarget))).toEqual(
-      new Set(MODEL_DIRECTORY_IDS),
-    );
+    expect(
+      new Set(PRODUCT_DIRECTORY.map((entry) => entry.modelTarget)),
+    ).toEqual(new Set(MODEL_DIRECTORY_IDS));
     expect([
       ...PRODUCT_DIRECTORY.flatMap((entry) =>
         entry.promptAppId ? [entry.promptAppId] : [],
@@ -69,5 +69,30 @@ describe("Shared product directory", () => {
       "qoderwork",
       "trae",
     ]);
+  });
+});
+
+describe("versioned agent registry", () => {
+  it("keeps matrix membership independent of presentation order", () => {
+    const primary = PRODUCT_DIRECTORY.filter(
+      (row) => row.matrixTier === "primary",
+    );
+    expect(primary.map((row) => row.assignmentId)).toEqual([...MCP_TARGET_IDS]);
+    expect(
+      PRODUCT_DIRECTORY.filter((row) => row.matrixTier === "extended").map(
+        (row) => row.agentId,
+      ),
+    ).toEqual(["omp"]);
+    expect(new Set(PRODUCT_DIRECTORY.map((row) => row.variantId)).size).toBe(
+      PRODUCT_DIRECTORY.length,
+    );
+    const reordered = [...PRODUCT_DIRECTORY].reverse();
+    expect(
+      new Set(
+        reordered
+          .filter((row) => row.matrixTier === "primary")
+          .map((row) => row.assignmentId),
+      ),
+    ).toEqual(new Set(MCP_TARGET_IDS));
   });
 });

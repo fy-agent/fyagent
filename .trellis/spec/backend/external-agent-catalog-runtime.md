@@ -52,7 +52,7 @@ codex | claude-code | opencode
 home | skills | hooks | models | mcp
 ```
 
-The current static catalog contract version is `5`. Every product exposes the
+The current static catalog contract version is `6`. Every product exposes the
 same ordered capability IDs:
 
 ```text
@@ -84,6 +84,23 @@ Parser drift against this table rejects the whole catalog.
 ## 3. Contracts
 
 ### Static catalog
+
+- `commands/agent_catalog.rs::AGENT_REGISTRY` owns software and variant
+  membership. Its distribution metadata and the native lifecycle policy
+  generate `src/shared/features/agentRegistry.generated.ts` for synchronous
+  renderer reads. Regenerate with
+  `FYAGENT_GENERATE_DIRECTORY=1 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib registry_projection_matches_native_catalog`.
+  The same test without the environment variable verifies byte equality.
+- The directory projection has an independent schema version. Preserve the
+  existing v6 wire fields. Keep runtime installation evidence separate.
+  Derive lists and counts from capability and explicit matrix tier. Sorting
+  and guide recommendations cannot change write membership. Prompt-only
+  integrations have no implied install, session or credential permissions.
+- Check the business-component guard in
+  `tests/architecture/agentRegistryGuard.test.ts` when changing a page.
+  Model family identifiers describe model names and belong in the domain
+  classifier. They confer no application capability.
+
 
 - Directory descriptions state supported capabilities only, without a list of
   unsupported features or runtime uncertainty. Keep exact capability modes and
@@ -194,7 +211,7 @@ Required assertion points:
   enums in Rust and `src/shared/features/agents.ts`;
 - every directory description remains positive supported-capability prose while
   the exact capability modes/reasons stay unchanged and independently asserted;
-- `EXPECTED_AGENT_LINK_IDS` matches the native v5 table; Claude Desktop and
+- The generated official link IDs match the native v6 table; Claude Desktop and
   Claude CLI+Desktop payloads fail closed;
 - unknown/excess fields, duplicate IDs and legacy/future versions fail closed;
 - no Pi and no second renderer catalog;

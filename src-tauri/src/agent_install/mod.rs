@@ -9,7 +9,7 @@ mod diagnostics;
 mod fetch;
 mod inventory;
 mod jobs;
-mod lifecycle_policy;
+pub(crate) mod lifecycle_policy;
 mod macos;
 mod preflight;
 mod sources;
