@@ -149,11 +149,8 @@ pub fn backup_existing_file_to(
     path: &Path,
     backup_path: &Path,
 ) -> Result<Option<PathBuf>, AppError> {
-    recovery::validate_file_leaf(path)?;
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(AppError::io(path, error)),
+    let Some(bytes) = read_user_file(path)? else {
+        return Ok(None);
     };
     atomic_write_unbacked(backup_path, &bytes, true)?;
 
@@ -487,6 +484,29 @@ fn atomic_write_unbacked(path: &Path, data: &[u8], private: bool) -> Result<(), 
     staged.publish().inspect_err(|_| staged.cleanup())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExportFailure {
+    ConfirmationRequired,
+    BeforeReplace,
+    Unknown,
+}
+
+/// User-selected exports carry no managed recovery sidecars. If the dialog
+/// selected a bare stem it cannot have authorized replacing the suffixed file.
+pub(crate) fn atomic_write_export(
+    path: &Path,
+    data: &[u8],
+    replace_confirmed: bool,
+) -> Result<PathBuf, ExportFailure> {
+    let staged =
+        stage_write(path, data, Some(0o600), true).map_err(|_| ExportFailure::BeforeReplace)?;
+    if staged.original.is_some() && !replace_confirmed {
+        staged.cleanup();
+        return Err(ExportFailure::ConfirmationRequired);
+    }
+    staged.commit_export(data, StagedWrite::sync_directory)
+}
+
 /// Prepared bytes remain on disk until the engine records and completes its intent.
 #[derive(Debug)]
 pub struct StagedWrite {
@@ -516,9 +536,50 @@ impl StagedWrite {
         self.parent.remove_if_matches(&self.tmp, self.temporary);
     }
 
-    fn publish(&self) -> Result<(), AppError> {
+    fn rename(&self) -> Result<(), AppError> {
         self.verify()?;
-        commit_staged_unbacked(&self.tmp, &self.path, &self.parent)
+        rename_staged(&self.tmp, &self.path, &self.parent)
+    }
+
+    fn sync_directory(&self) -> Result<(), AppError> {
+        #[cfg(target_os = "macos")]
+        self.parent
+            .handle
+            .sync_all()
+            .map_err(|e| AppError::io(&self.parent.resolved, e))?;
+        self.parent
+            .verify(self.path.parent().ok_or_else(invalid_path)?)?;
+        if self.parent.identity(&self.path)? != Some(self.temporary) {
+            return Err(AppError::Config("config_external_change".into()));
+        }
+        Ok(())
+    }
+
+    fn publish(&self) -> Result<(), AppError> {
+        self.rename()?;
+        self.sync_directory()
+    }
+
+    fn commit_export(
+        &self,
+        data: &[u8],
+        sync_directory: impl FnOnce(&Self) -> Result<(), AppError>,
+    ) -> Result<PathBuf, ExportFailure> {
+        let matches = |path: &Path| {
+            recovery::read_file(path, data.len() as u64)
+                .is_ok_and(|value| value.as_deref() == Some(data))
+        };
+        if !matches(&self.tmp) || self.rename().is_err() {
+            self.cleanup();
+            return Err(ExportFailure::BeforeReplace);
+        }
+        if sync_directory(self).is_err() || !matches(&self.path) {
+            return Err(ExportFailure::Unknown);
+        }
+        Ok(self
+            .parent
+            .resolved
+            .join(self.path.file_name().ok_or(ExportFailure::Unknown)?))
     }
 
     fn commit_managed(&self) -> Result<(), AppError> {
@@ -652,7 +713,9 @@ pub(crate) fn stage_write(
     Ok(staged)
 }
 
-fn commit_staged_unbacked(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppError> {
+fn rename_staged(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    let _ = parent;
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -739,18 +802,54 @@ fn commit_staged_unbacked(tmp: &Path, path: &Path, parent: &Parent) -> Result<()
             path.file_name().ok_or_else(invalid_path)?,
         )
         .map_err(|e| AppError::io(path, e.into()))?;
-        parent
-            .handle
-            .sync_all()
-            .map_err(|e| AppError::io(&parent.resolved, e))?;
     }
-    parent.verify(path.parent().ok_or_else(invalid_path)?)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_corrupt_stage_preserves_previous_archive_and_removes_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("saved.fyagent-pack");
+        fs::write(&path, b"old archive").unwrap();
+        let stage = stage_write(&path, b"next", Some(0o600), true).unwrap();
+        fs::write(stage.tmp_path(), b"corrupt").unwrap();
+        assert_eq!(
+            stage.commit_export(b"next", StagedWrite::sync_directory),
+            Err(ExportFailure::BeforeReplace)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old archive");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(
+            atomic_write_export(&path, b"next", false),
+            Err(ExportFailure::ConfirmationRequired)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old archive");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn export_failed_directory_sync_returns_unknown_and_never_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("saved.fyagent-pack");
+        fs::write(&path, b"old archive").unwrap();
+        let stage = stage_write(&path, b"next", Some(0o600), true).unwrap();
+        assert_eq!(
+            stage.commit_export(b"next", |_| Err(AppError::Config("injected".into()))),
+            Err(ExportFailure::Unknown)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(
+            atomic_write_export(&path, b"third", true).unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn staged_commit_keeps_fyagent_recovery_preimage() {
