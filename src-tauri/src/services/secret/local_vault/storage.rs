@@ -198,6 +198,13 @@ impl Transaction {
     }
     pub(super) fn check(&self, operation: &str, expected: u64) -> Result<(), VaultError> {
         super::validate_operation(operation)?;
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|d| d.migration.is_some())
+        {
+            return Err(VaultError::MigrationPending);
+        }
         if self.revision() != expected
             || self.guard.current.operation_id.as_deref() == Some(operation)
         {

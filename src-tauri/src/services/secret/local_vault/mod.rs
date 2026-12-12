@@ -24,6 +24,7 @@ pub(crate) enum VaultError {
     NativeMissing,
     NativeUnavailable,
     SessionDiskForbidden,
+    #[cfg(any(target_os = "macos", test))]
     WrapKeyMissing,
     MigrationPending,
 }
@@ -71,7 +72,28 @@ impl From<AllowedPurpose> for SecretPurpose {
 }
 
 pub(super) mod crypto;
+mod migration;
 pub(crate) use crypto::VaultBinding;
+pub(crate) use migration::PendingMigration;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MigrationPosition {
+    Local,
+    Native,
+    Conflict,
+}
+
+/// Each method completes a standalone read or short conditional write. Neither
+/// may keep a DB transaction alive when returning to credential-store I/O.
+pub(crate) trait MigrationTarget {
+    fn current(
+        &self,
+        source: &VaultBinding,
+        target: &SecretHandle,
+    ) -> Result<MigrationPosition, VaultError>;
+    fn switch(&self, source: &VaultBinding, target: &SecretHandle) -> Result<(), VaultError>;
+}
+
 pub(super) mod storage;
 
 pub(super) fn validate_operation(operation: &str) -> Result<(), VaultError> {
@@ -85,7 +107,7 @@ pub(super) fn validate_operation(operation: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-use super::{backend::SecretMaterialCallback, SecretMaterial};
+use super::{backend::SecretMaterialCallback, SecretHandle, SecretMaterial};
 use crypto::{Document, Key};
 use std::{
     path::PathBuf,
@@ -417,6 +439,9 @@ impl LocalEncryptedVaultBackend {
         let mut s = self.state();
         let txn = self.transaction(&mut s)?;
         let doc = txn.document.as_ref().ok_or(VaultError::Missing)?;
+        if doc.migration.is_some() {
+            return Err(VaultError::MigrationPending);
+        }
         let confirmation_id = uuid::Uuid::new_v4().to_string();
         s.confirmation = Some((
             confirmation_id.clone(),

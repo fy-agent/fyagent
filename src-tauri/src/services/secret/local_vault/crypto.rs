@@ -1,7 +1,5 @@
 use super::{AllowedPurpose, VaultError};
-use crate::services::secret::{
-    SecretHandle, SecretMaterial, SecretRef, SecretVersion, MAX_SECRET_BYTES,
-};
+use crate::services::secret::{SecretMaterial, SecretRef, SecretVersion, MAX_SECRET_BYTES};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
@@ -181,9 +179,6 @@ pub(crate) struct VaultBinding {
 }
 
 impl VaultBinding {
-    pub(crate) fn handle(&self) -> SecretHandle {
-        SecretHandle::new(self.secret_ref.clone(), self.version.clone())
-    }
     pub(crate) fn purpose(&self) -> crate::services::secret::SecretPurpose {
         self.purpose.into()
     }
@@ -217,6 +212,8 @@ pub(super) struct Document {
     pub(super) revision: u64,
     pub(super) operation_id: String,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) migration: Option<super::PendingMigration>,
     manifest: Option<Sealed>,
 }
 
@@ -230,6 +227,7 @@ impl Document {
                 revision: 0,
                 operation_id: String::new(),
                 entries: Vec::new(),
+                migration: None,
                 manifest: None,
             },
             dek,
@@ -283,6 +281,17 @@ impl Document {
         Ok(kek)
     }
     fn manifest_aad(&self) -> Result<Vec<u8>, VaultError> {
+        if let Some(migration) = &self.migration {
+            return json(&(
+                "fyagent/local-vault/migration/v1",
+                &self.header,
+                self.revision,
+                &self.operation_id,
+                &self.entries,
+                migration,
+            ));
+        }
+
         json(&(
             "fyagent/local-vault/manifest/v1",
             &self.header,
