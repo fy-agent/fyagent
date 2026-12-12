@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "../../ui/Button";
+import { changePlanErrorCode } from "../change-plans-ui/changePlanErrors";
+import { describeChangePlanCredentialError } from "../change-plans-ui/view-model";
 import { useFeatures } from "../provider";
 import type {
   BatchSetupTargetId,
@@ -12,11 +14,25 @@ import "./inline-model-probe.css";
 const CATEGORY_SHORT_LABELS: Readonly<Record<SavedModelProbeCategory, string>> =
   {
     ok: "端点有效响应",
+    remote_unauthorized: "凭据未通过",
+    remote_forbidden: "访问被拒绝",
     invalid_key: "Key 无效",
     quota_exhausted: "额度不足",
     endpoint_or_model_mismatch: "模型/路径不匹配",
     network_unreachable: "网络异常",
   };
+
+const CATEGORY_FALLBACK_MESSAGES: Readonly<
+  Record<SavedModelProbeCategory, string>
+> = {
+  ok: "端点有效响应",
+  remote_unauthorized: "服务未接受当前凭据，请检查凭据后重试",
+  remote_forbidden: "服务拒绝访问，请检查账号或模型权限",
+  invalid_key: "API Key 无效或已过期",
+  quota_exhausted: "账户额度不足，请检查余额或套餐",
+  endpoint_or_model_mismatch: "模型 ID 不匹配或接口路径不兼容",
+  network_unreachable: "网络请求失败，请检查地址与网络状态",
+};
 
 function formatVerifiedAt(ms: number | null): string | null {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return null;
@@ -127,10 +143,14 @@ export function InlineModelProbeButton({
       ) {
         return;
       }
+      const credentialError = describeChangePlanCredentialError(
+        changePlanErrorCode(error),
+      );
       const message =
-        error instanceof Error && error.message.trim()
+        credentialError?.description ??
+        (error instanceof Error && error.message.trim()
           ? error.message.trim()
-          : "无法读取已保存凭据或发起测试";
+          : "无法读取已保存凭据或发起测试");
       setState({
         scopeKey: reqScopeKey,
         phase: "done",
@@ -168,6 +188,7 @@ export function InlineModelProbeButton({
       </Button>
       {current.phase === "done" && current.result ? (
         current.result.ok &&
+        current.result.category === "ok" &&
         current.result.verificationStage === "endpoint_verified" ? (
           <span
             className="fy-inline-probe-pill fy-inline-probe-ok"
@@ -189,15 +210,18 @@ export function InlineModelProbeButton({
             data-verification-stage={current.result.verificationStage}
             title={
               verifiedAtLabel
-                ? `${current.result.message} · 上次核验 ${verifiedAtLabel}`
-                : current.result.message
+                ? `${current.result.message.trim() || CATEGORY_FALLBACK_MESSAGES[current.result.category]} · 上次核验 ${verifiedAtLabel}`
+                : current.result.message.trim() ||
+                  CATEGORY_FALLBACK_MESSAGES[current.result.category]
             }
           >
             {CATEGORY_SHORT_LABELS[current.result.category]}
-            {current.result.httpStatus
+            {current.result.httpStatus !== null
               ? ` (${current.result.httpStatus})`
               : ""}{" "}
-            · {current.result.message}
+            ·{" "}
+            {current.result.message.trim() ||
+              CATEGORY_FALLBACK_MESSAGES[current.result.category]}
           </span>
         )
       ) : null}

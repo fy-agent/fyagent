@@ -8,6 +8,7 @@ import {
   createApplyViewModel,
   type ApplyStepPresentation,
   type ApplyWorkspaceError,
+  type CredentialErrorActionKind,
   type SaveReconciliation,
 } from "./view-model";
 import "./apply-workspace.css";
@@ -27,6 +28,7 @@ export type ApplyWorkspaceProps = {
   readonly error: ApplyWorkspaceError | null;
   readonly onConfirm: (input: ConfirmChangePlanInput) => void | Promise<void>;
   readonly onRegenerate: () => void;
+  readonly onCredentialAction?: (kind: CredentialErrorActionKind) => void;
   readonly onClose: () => void;
 };
 
@@ -56,6 +58,7 @@ export function ApplyWorkspace({
   error,
   onConfirm,
   onRegenerate,
+  onCredentialAction,
   onClose,
 }: ApplyWorkspaceProps) {
   const id = useId();
@@ -94,7 +97,11 @@ export function ApplyWorkspace({
         <div>
           <p className="fy-apply-eyebrow">配置确认</p>
           <h2 id={`${id}-title`}>{view.title}</h2>
-          <p>{view.description}</p>
+          <p
+            aria-live={view.mode === "blocked" || error ? "polite" : undefined}
+          >
+            {view.description}
+          </p>
         </div>
         <span className="fy-apply-status" data-tone={view.tone}>
           {view.statusLabel}
@@ -253,13 +260,23 @@ export function ApplyWorkspace({
         <Button onClick={onClose} disabled={busy}>
           关闭
         </Button>
+        {view.credentialAction &&
+        onCredentialAction &&
+        view.credentialAction.kind !== "recheck_credential" ? (
+          <Button
+            disabled={actionsDisabled}
+            onClick={() => onCredentialAction(view.credentialAction!.kind)}
+          >
+            {view.credentialAction.label}
+          </Button>
+        ) : null}
         {view.canRegenerate ? (
           <Button
             className="fy-control-button-primary"
             disabled={actionsDisabled}
             onClick={onRegenerate}
           >
-            重新生成预览
+            {view.regenerateLabel}
           </Button>
         ) : null}
         {!job && !view.canRegenerate ? (

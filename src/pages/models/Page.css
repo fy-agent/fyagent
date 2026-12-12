@@ -1175,3 +1175,30 @@
   line-height: 1.5;
   color: var(--fy-danger-text);
 }
+
+.fy-models-save-feedback {
+  display: grid;
+  gap: 8px;
+  border-radius: var(--fy-radius-control);
+}
+
+.fy-models-save-feedback:focus-visible {
+  outline: 2px solid var(--fy-accent-text);
+  outline-offset: 2px;
+}
+
+.fy-models-save-feedback-body {
+  display: grid;
+  gap: 6px;
+}
+
+.fy-models-save-feedback-body p {
+  margin: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fy-models-save-feedback {
+    animation: none;
+    transition: none;
+  }
+}

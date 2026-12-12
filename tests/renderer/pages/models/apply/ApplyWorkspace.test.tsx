@@ -323,7 +323,56 @@ describe("Apply view model", () => {
     expect(view.canConfirm).toBe(false);
     expect(view.canRegenerate).toBe(true);
     expect(view.mode).toBe("blocked");
+    expect(view.title).toBe("暂时无法验证凭据");
+    expect(view.description).not.toContain("API Key");
   });
+
+  it.each([
+    [
+      "credential_read_failed",
+      "无法读取系统凭据",
+      "请检查系统凭据库状态后重试",
+      "retry_credential",
+    ],
+    [
+      "managed_binding_unavailable",
+      "受管账号连接不可用",
+      "前往账号与认证检查",
+      "open_auth",
+    ],
+    [
+      "invalid_configuration",
+      "连接配置格式异常",
+      "核对地址或配置项",
+      "focus_configuration",
+    ],
+    [
+      "missing_api_key",
+      "尚未填写 API Key",
+      "补充后再保存",
+      "focus_api_key",
+    ],
+    [
+      "secret_dependency_unavailable",
+      "暂时无法验证凭据",
+      "重新检查",
+      "recheck_credential",
+    ],
+  ] as const)(
+    "projects exact blocked copy and action kind for %s",
+    (code, expectedTitle, expectedDescFragment, expectedAction) => {
+      const view = createApplyViewModel(null, null, {
+        busy: false,
+        error: { code },
+      });
+      expect(view.mode).toBe("blocked");
+      expect(view.canConfirm).toBe(false);
+      expect(view.canRegenerate).toBe(true);
+      expect(view.title).toBe(expectedTitle);
+      expect(view.description).toContain(expectedDescFragment);
+      expect(view.credentialAction?.kind).toBe(expectedAction);
+    },
+  );
 });
 
 describe("ApplyWorkspace", () => {

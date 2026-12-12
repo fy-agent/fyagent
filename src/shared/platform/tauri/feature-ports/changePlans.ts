@@ -51,7 +51,6 @@ function assertUpsertRequest(
     typeof request.baseUrl !== "string" ||
     !request.baseUrl ||
     typeof request.apiKey !== "string" ||
-    !request.apiKey ||
     typeof request.modelId !== "string" ||
     !request.modelId
   ) {

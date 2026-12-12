@@ -420,6 +420,11 @@ describe("OpenCode saved provider model refresh", () => {
     const user = userEvent.setup();
     const ports = setupPorts();
     const snapshotId = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+    let currentRevision = "revision-1";
+    ports.opencodeModels.getSnapshot = vi.fn(async () => ({
+      ...snapshot,
+      revision: currentRevision,
+    }));
     ports.opencodeModels.saveModels = vi
       .fn()
       .mockResolvedValueOnce({
@@ -427,13 +432,16 @@ describe("OpenCode saved provider model refresh", () => {
         token: "overwrite-token-1",
         existingIds: ["grok-4.6"],
       })
-      .mockResolvedValueOnce({
-        state: "saved" as const,
-        snapshotId,
-        revision: "revision-2",
-        modelCount: 1,
-        createdEntries: 0,
-        updatedEntries: 1,
+      .mockImplementationOnce(async () => {
+        currentRevision = "revision-2";
+        return {
+          state: "saved" as const,
+          snapshotId,
+          revision: "revision-2",
+          modelCount: 1,
+          createdEntries: 0,
+          updatedEntries: 1,
+        };
       });
     renderPanel(ports);
     await ready();
@@ -499,6 +507,11 @@ describe("OpenCode saved provider model refresh", () => {
       beforeRevision: "revision-1",
       afterRevision: "revision-1",
     };
+    let currentRevision = "revision-1";
+    ports.opencodeModels.getSnapshot = vi.fn(async () => ({
+      ...snapshot,
+      revision: currentRevision,
+    }));
     ports.opencodeModels.saveModels = vi
       .fn()
       .mockRejectedValueOnce(
@@ -513,12 +526,15 @@ describe("OpenCode saved provider model refresh", () => {
           receipt: rollbackVerifiedReceipt,
         }),
       )
-      .mockResolvedValueOnce({
-        state: "saved" as const,
-        revision: "revision-2",
-        modelCount: 2,
-        createdEntries: 1,
-        updatedEntries: 0,
+      .mockImplementationOnce(async () => {
+        currentRevision = "revision-2";
+        return {
+          state: "saved" as const,
+          revision: "revision-2",
+          modelCount: 2,
+          createdEntries: 1,
+          updatedEntries: 0,
+        };
       });
 
     const { onBlockWrites } = renderPanel(ports);

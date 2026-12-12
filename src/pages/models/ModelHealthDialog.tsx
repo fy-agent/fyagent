@@ -105,7 +105,11 @@ function formatProbeSummary(entry: ProbeEntry | undefined): {
   }
   const result = entry.result;
   if (!result) return null;
-  if (result.ok && result.verificationStage === "endpoint_verified") {
+  if (
+    result.ok &&
+    result.category === "ok" &&
+    result.verificationStage === "endpoint_verified"
+  ) {
     return {
       tone: "accent",
       text:
@@ -115,13 +119,17 @@ function formatProbeSummary(entry: ProbeEntry | undefined): {
     };
   }
   const shortLabel =
-    result.category === "invalid_key"
-      ? "Key 无效"
-      : result.category === "quota_exhausted"
-        ? "额度不足"
-        : result.category === "endpoint_or_model_mismatch"
-          ? "模型或路径不匹配"
-          : "网络异常";
+    result.category === "remote_unauthorized"
+      ? "凭据未通过"
+      : result.category === "remote_forbidden"
+        ? "访问被拒绝"
+        : result.category === "invalid_key"
+          ? "Key 无效"
+          : result.category === "quota_exhausted"
+            ? "额度不足"
+            : result.category === "endpoint_or_model_mismatch"
+              ? "模型或路径不匹配"
+              : "网络异常";
   return {
     tone: "warning",
     text:
@@ -1127,9 +1135,20 @@ export function ModelHealthDialog({
                                     <span> · 上次核验 {verifiedTime}</span>
                                   ) : null}
                                   {activeEntry.result.ok &&
+                                  activeEntry.result.category === "ok" &&
                                   activeEntry.result.verificationStage ===
                                     "endpoint_verified" ? null : (
-                                    <span> · {activeEntry.result.message}</span>
+                                    <span>
+                                      {" · "}
+                                      {activeEntry.result.message.trim() ||
+                                        (activeEntry.result.category ===
+                                        "remote_unauthorized"
+                                          ? "服务未接受当前凭据，请检查凭据后重试"
+                                          : activeEntry.result.category ===
+                                              "remote_forbidden"
+                                            ? "服务拒绝访问，请检查账号或模型权限"
+                                            : "请检查模型配置后重试")}
+                                    </span>
                                   )}
                                 </>
                               ) : null}

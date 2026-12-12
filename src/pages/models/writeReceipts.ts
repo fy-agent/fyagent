@@ -341,7 +341,7 @@ export function describeReceiptOutcome(
       canRetryFresh: false,
       requiresRecheck: true,
       blocksWrites: true,
-      keepDraftAndCredentials: false,
+      keepDraftAndCredentials: true,
       ...(stageLabel ? { stageLabel } : {}),
       ...(receipt ? { receipt } : {}),
     };
@@ -364,7 +364,7 @@ export function describeReceiptOutcome(
     canRetryFresh: false,
     requiresRecheck: true,
     blocksWrites: true,
-    keepDraftAndCredentials: false,
+    keepDraftAndCredentials: true,
     ...(stageLabel ? { stageLabel } : {}),
     ...(receipt ? { receipt } : {}),
   };

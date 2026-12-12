@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
+import {
+  appendAgentReturnToPath,
+  agentReturnDescriptorFromManagementSearch,
+} from "../../shared/features/agent-navigation";
 import type {
   ChangeJobSnapshot,
   ChangePlan,
@@ -48,7 +53,13 @@ import { hasElevatedPlanRisk } from "./apply/planRisk";
 import {
   changePlanErrorCode,
   isActiveJobStatus,
+  isCredentialChangePlanErrorCode,
+  type CredentialChangePlanErrorCode,
 } from "../../shared/features/change-plans-ui/changePlanErrors";
+import {
+  describeChangePlanCredentialError,
+  type CredentialErrorActionKind,
+} from "../../shared/features/change-plans-ui/view-model";
 import {
   addUniqueModelIds,
   filterModelIds,
@@ -71,10 +82,21 @@ type WorkBuddyNoticeField =
 
 export function WorkBuddyPanel({ active }: { active: boolean }) {
   const { ports } = useFeatures();
+  const navigate = useNavigate();
+  const { search } = useLocation();
   const queryClient = useQueryClient();
   const statusQuery = useWorkBuddyStatus(active);
   const modelIdsQuery = useWorkBuddyModelIds(active);
   const [sourceMode, setSourceMode] = useState<"api" | "subscription">("api");
+  const sourceModeRef = useRef(sourceMode);
+  useEffect(() => {
+    sourceModeRef.current = sourceMode;
+  }, [sourceMode]);
+  const [saveCredentialError, setSaveCredentialError] =
+    useState<CredentialChangePlanErrorCode | null>(null);
+  const [saveFeedbackFocusTick, setSaveFeedbackFocusTick] = useState(0);
+  const saveFeedbackRef = useRef<HTMLDivElement>(null);
+  const submittedSourceModeRef = useRef<"api" | "subscription">("api");
   const [subscriptionWriting, setSubscriptionWriting] = useState(false);
   const [subscriptionBlocked, setSubscriptionBlocked] = useState(false);
   const [baseUrl, setBaseUrl] = useState("");
@@ -122,12 +144,58 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
   const setApiKey = (value: string) => {
     apiKeyRef.current = value;
     setApiKeyState(value);
+    setSaveCredentialError(null);
     draftCommit.markDirty();
   };
   const clearApiKey = () => {
     apiKeyRef.current = "";
     if (mountedRef.current) setApiKeyState("");
   };
+
+  const openAuthPage = () => {
+    const descriptor = agentReturnDescriptorFromManagementSearch(search);
+    navigate(descriptor ? appendAgentReturnToPath("/auth", descriptor) : "/auth");
+  };
+
+  const handleCredentialAction = (kind: CredentialErrorActionKind) => {
+    if (workBuddySavePlan || workBuddySaveRequest) {
+      handleWorkBuddySaveDismiss();
+    }
+    switch (kind) {
+      case "open_auth":
+      case "retry_credential":
+        openAuthPage();
+        break;
+      case "focus_configuration":
+        focusControl(baseUrlInputRef.current);
+        break;
+      case "focus_api_key":
+        focusControl(apiKeyInputRef.current);
+        break;
+      case "recheck_credential":
+        startSave();
+        break;
+    }
+  };
+
+  const presentCredentialError = (code: CredentialChangePlanErrorCode) => {
+    setSaveCredentialError(code);
+    dismiss("save");
+    if (code === "missing_api_key") {
+      show("apiKey", {
+        tone: "error",
+        title: "尚未填写 API Key，请补充后再保存。",
+      });
+      focusControl(apiKeyInputRef.current);
+      return;
+    }
+    setSaveFeedbackFocusTick((tick) => tick + 1);
+  };
+
+  useEffect(() => {
+    if (saveFeedbackFocusTick === 0 || saveCredentialError === null) return;
+    focusControl(saveFeedbackRef.current);
+  }, [saveFeedbackFocusTick, saveCredentialError]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -143,12 +211,15 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         statusQuery.refetch(),
         modelIdsQuery.refetch(),
       ]);
-      return (
-        !statusResult.isError &&
-        statusResult.data !== undefined &&
-        !modelIdsResult.isError &&
-        modelIdsResult.data !== undefined
-      );
+      if (
+        statusResult.isError ||
+        statusResult.data === undefined ||
+        modelIdsResult.isError ||
+        modelIdsResult.data === undefined
+      ) {
+        return false;
+      }
+      return statusResult.data.revision === modelIdsResult.data.revision;
     } catch {
       return false;
     }
@@ -351,21 +422,31 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
     if (writeLock.current) return;
     writeLock.current = true;
     submittedRevisionRef.current = submittedRevision;
+    submittedSourceModeRef.current = sourceModeRef.current;
     setBusy("save");
     clear();
+    setSaveCredentialError(null);
     setWorkBuddySavePreviewError(null);
     setWorkBuddyAutoJob(null);
     let nextPlan: ChangePlan;
     try {
       nextPlan = await ports.changePlans.createWorkBuddySavePlan(request);
     } catch (cause) {
-      if (mountedRef.current) {
-        setWorkBuddySaveRequest(request);
-        setWorkBuddySavePlan(null);
-        setWorkBuddySavePreviewError({ code: changePlanErrorCode(cause) });
-        setBusy(null);
-      }
+      const code = changePlanErrorCode(cause);
       writeLock.current = false;
+      if (mountedRef.current) {
+        setBusy(null);
+        if (isCredentialChangePlanErrorCode(code)) {
+          setWorkBuddySaveRequest(null);
+          setWorkBuddySavePlan(null);
+          setWorkBuddySavePreviewError(null);
+          presentCredentialError(code);
+        } else {
+          setWorkBuddySaveRequest(request);
+          setWorkBuddySavePlan(null);
+          setWorkBuddySavePreviewError({ code });
+        }
+      }
       return;
     }
     if (!mountedRef.current) {
@@ -382,7 +463,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
           planDigest: nextPlan.planDigest,
         });
       } catch (applyCause) {
-        if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
+        // Admission unknown: preserve API key and draft while blocking further writes.
         if (mountedRef.current) {
           setWorkBuddySaveRequest(request);
           setWorkBuddySavePlan(nextPlan);
@@ -401,10 +482,17 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
       if (outcome.kind === "rejected") {
         writeLock.current = false;
         if (mountedRef.current) {
-          setWorkBuddySaveRequest(request);
-          setWorkBuddySavePlan(nextPlan);
-          setWorkBuddySavePreviewError({ code: outcome.errorCode });
           setBusy(null);
+          if (isCredentialChangePlanErrorCode(outcome.errorCode)) {
+            setWorkBuddySaveRequest(null);
+            setWorkBuddySavePlan(null);
+            setWorkBuddySavePreviewError(null);
+            presentCredentialError(outcome.errorCode);
+          } else {
+            setWorkBuddySaveRequest(request);
+            setWorkBuddySavePlan(nextPlan);
+            setWorkBuddySavePreviewError({ code: outcome.errorCode });
+          }
         }
         return;
       }
@@ -474,14 +562,10 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
 
   const handleWorkBuddySaveTerminal = (job: ChangeJobSnapshot) => {
     const submittedRevision = submittedRevisionRef.current;
+    const submittedSourceMode = submittedSourceModeRef.current;
     const unconfirmed = hasUnconfirmedAuthority(job);
     const applied =
       !unconfirmed && (job.status === "succeeded" || job.status === "warning");
-    if (applied) {
-      draftCommit.commitRevision(submittedRevision);
-      markFirstUseGuideCompleted(queryClient, ports);
-    }
-    if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
     void (async () => {
       const rereadConfirmed = await refreshAuthoritativeState();
       if (!mountedRef.current) return;
@@ -497,15 +581,25 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         return;
       }
       if (applied) {
-        if (isChangeSnapshotId(job.snapshotId)) {
-          notifyUndoableChange({
-            snapshotId: job.snapshotId,
-            summary: "保存 WorkBuddy 模型配置",
-            apps: ["workbuddy"],
-          });
+        markFirstUseGuideCompleted(queryClient, ports);
+        if (rereadConfirmed) {
+          if (isChangeSnapshotId(job.snapshotId)) {
+            notifyUndoableChange({
+              snapshotId: job.snapshotId,
+              summary: "保存 WorkBuddy 模型配置",
+              apps: ["workbuddy"],
+            });
+          }
+          if (
+            sourceModeRef.current === submittedSourceMode &&
+            draftCommit.isCurrentRevision(submittedRevision)
+          ) {
+            draftCommit.commitRevision(submittedRevision);
+            clearApiKey();
+          }
         }
         show("save", {
-          tone: "info",
+          tone: rereadConfirmed ? "info" : "warning",
           title: "WorkBuddy 模型配置已保存",
           description: rereadConfirmed
             ? "当前设置已更新。请在 WorkBuddy 中检查模型列表。"
@@ -653,7 +747,10 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
             busy !== null ||
             Boolean(workBuddySaveRequest)
           }
-          onClick={() => setSourceMode("api")}
+          onClick={() => {
+            setSaveCredentialError(null);
+            setSourceMode("api");
+          }}
         >
           API Key 配置
         </Button>
@@ -664,7 +761,10 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
             busy !== null ||
             Boolean(workBuddySaveRequest)
           }
-          onClick={() => setSourceMode("subscription")}
+          onClick={() => {
+            setSaveCredentialError(null);
+            setSourceMode("subscription");
+          }}
         >
           账号订阅
         </Button>
@@ -713,6 +813,49 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         />
       </div>
       <div hidden={sourceMode !== "api"}>
+        {(() => {
+          const credentialErrorPresentation =
+            describeChangePlanCredentialError(saveCredentialError);
+          return credentialErrorPresentation ? (
+            <div
+              ref={saveFeedbackRef}
+              tabIndex={-1}
+              className="fy-models-save-feedback"
+              data-testid="workbuddy-save-feedback"
+              aria-live="assertive"
+              aria-atomic="true"
+            >
+              <InlineNotice tone="error">
+                <div className="fy-models-save-feedback-body">
+                  <strong>{credentialErrorPresentation.title}</strong>
+                  <p>{credentialErrorPresentation.description}</p>
+                  <div className="fy-models-actions">
+                    {credentialErrorPresentation.action.kind !==
+                    "recheck_credential" ? (
+                      <Button
+                        disabled={busy !== null}
+                        onClick={() =>
+                          handleCredentialAction(
+                            credentialErrorPresentation.action.kind,
+                          )
+                        }
+                      >
+                        {credentialErrorPresentation.action.label}
+                      </Button>
+                    ) : null}
+                    <Button
+                      className="fy-control-button-primary"
+                      disabled={busy !== null}
+                      onClick={startSave}
+                    >
+                      {credentialErrorPresentation.retryLabel}
+                    </Button>
+                  </div>
+                </div>
+              </InlineNotice>
+            </div>
+          ) : null;
+        })()}
         <FieldFeedback id="workbuddy-save-error" notice={notices.save} />
         <WorkBuddySavePlanWorkspace
           key={workBuddySavePlan?.planId ?? "workbuddy-save-preview"}
@@ -722,6 +865,13 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
           request={workBuddySaveRequest}
           plan={workBuddySavePlan}
           previewError={workBuddySavePreviewError}
+          onApplyError={(code) => {
+            if (isCredentialChangePlanErrorCode(code)) {
+              handleWorkBuddySaveDismiss();
+              presentCredentialError(code);
+            }
+          }}
+          onCredentialAction={handleCredentialAction}
           onPlanChange={handleWorkBuddySavePlanChange}
           onTerminal={handleWorkBuddySaveTerminal}
           onDismiss={handleWorkBuddySaveDismiss}

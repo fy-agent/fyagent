@@ -146,6 +146,10 @@ export function OpenCodeModelsPanel({
   const selectedTarget =
     providerSelection ??
     (defaultProvider ? `existing:${defaultProvider.id}` : "new");
+  const selectedTargetRef = useRef(selectedTarget);
+  useEffect(() => {
+    selectedTargetRef.current = selectedTarget;
+  }, [selectedTarget]);
   const selectedProviderId = selectedTarget.startsWith("existing:")
     ? selectedTarget.slice(9)
     : null;
@@ -236,14 +240,23 @@ export function OpenCodeModelsPanel({
     draftCommit.commitRevision(draftCommit.captureRevision());
   };
 
-  const refreshAuthoritativeState = async (): Promise<boolean> => {
+  const refreshAuthoritativeSnapshot = async (): Promise<{
+    ok: boolean;
+    data?: typeof snapshotQuery.data;
+  }> => {
     try {
       const result = await snapshotQuery.refetch();
-      return !result.isError && result.data !== undefined;
+      return {
+        ok: !result.isError && result.data !== undefined,
+        data: result.data,
+      };
     } catch {
-      return false;
+      return { ok: false };
     }
   };
+
+  const refreshAuthoritativeState = async (): Promise<boolean> =>
+    (await refreshAuthoritativeSnapshot()).ok;
 
   const handleRecheckBlocked = async () => {
     if (writeLock.current || busy !== null) return;
@@ -444,13 +457,15 @@ export function OpenCodeModelsPanel({
   ) => {
     if (readOnlyProvider || writeLock.current || apiWritesBlocked) return;
     writeLock.current = true;
+    const submittedTarget = selectedTargetRef.current;
     setBusy("save");
     clear();
     setSaveOutcomeView(null);
     setShowSaveDetails(false);
     setRecheckFeedback(null);
     let saved = false;
-    let shouldClearApiKey = false;
+    let savedRevision: string | null = null;
+    let savedSnapshotId: string | null | undefined = null;
     let rereadNotice: { confirmed: Notice; unconfirmed: Notice } | null = null;
     // Always mint a fresh WriteRequest (new operationId) for each new or retried user submit
     // because Rust caches both Ok and Err outcomes per operationId.
@@ -480,7 +495,6 @@ export function OpenCodeModelsPanel({
         const view = describeReceiptOutcome(result.receipt, {
           targetLabel: "OpenCode",
         });
-        shouldClearApiKey = !view.keepDraftAndCredentials;
         if (view.blocksWrites) {
           onBlockWrites({
             outcome:
@@ -499,18 +513,12 @@ export function OpenCodeModelsPanel({
         }
         return;
       }
-      if (result.state === "saved" && isChangeSnapshotId(result.snapshotId)) {
-        notifyUndoableChange({
-          snapshotId: result.snapshotId,
-          summary: "保存 OpenCode 模型配置",
-          apps: ["opencode"],
-        });
-      }
       if (!mountedRef.current) return;
       switch (result.state) {
         case "saved":
           saved = true;
-          shouldClearApiKey = true;
+          savedRevision = result.revision;
+          savedSnapshotId = result.snapshotId;
           rereadNotice = {
             confirmed: {
               tone: "info",
@@ -578,7 +586,6 @@ export function OpenCodeModelsPanel({
         const view = describeReceiptOutcome(receipt, {
           targetLabel: "OpenCode",
         });
-        shouldClearApiKey = !view.keepDraftAndCredentials;
         if (view.blocksWrites) {
           onBlockWrites({
             outcome:
@@ -599,18 +606,28 @@ export function OpenCodeModelsPanel({
         }
       }
     } finally {
-      if (
-        shouldClearApiKey &&
-        draftCommit.isCurrentRevision(submittedRevision)
-      ) {
-        clearApiKey();
-      }
-      const rereadConfirmed = await refreshAuthoritativeState();
+      const reread = await refreshAuthoritativeSnapshot();
+      const rereadConfirmed =
+        reread.ok &&
+        (!saved ||
+          !savedRevision ||
+          reread.data?.revision === savedRevision);
       if (mountedRef.current && saved) {
         if (rereadConfirmed) {
-          draftCommit.commitRevision(submittedRevision);
           markFirstUseGuideCompleted(queryClient, ports);
-          if (draftCommit.isCurrentRevision(submittedRevision)) {
+          if (isChangeSnapshotId(savedSnapshotId)) {
+            notifyUndoableChange({
+              snapshotId: savedSnapshotId,
+              summary: "保存 OpenCode 模型配置",
+              apps: ["opencode"],
+            });
+          }
+          if (
+            selectedTargetRef.current === submittedTarget &&
+            draftCommit.isCurrentRevision(submittedRevision)
+          ) {
+            draftCommit.commitRevision(submittedRevision);
+            clearApiKey();
             setDraftModelIds([]);
             setManualDraft("");
             if (request.providerId !== null) setBaseUrl("");
@@ -619,7 +636,7 @@ export function OpenCodeModelsPanel({
           onBlockWrites({
             outcome: "unknown",
             stage: "Readback",
-            reason: "readback_failed",
+            reason: reread.data ? "external_change" : "readback_failed",
             beforeRevision: request.expectedRevision ?? "missing",
             paths: writeTargets.map((item) => item.path),
           });

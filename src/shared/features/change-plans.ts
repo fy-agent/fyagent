@@ -12,6 +12,10 @@ export type ChangePlanErrorCode =
   | "invalid_target"
   | "target_not_found"
   | "target_already_current"
+  | "credential_read_failed"
+  | "managed_binding_unavailable"
+  | "invalid_configuration"
+  | "missing_api_key"
   | "secret_dependency_unavailable"
   | "invalid_digest"
   | "expired"
@@ -670,6 +674,10 @@ const ERROR_CODES = [
   "invalid_target",
   "target_not_found",
   "target_already_current",
+  "credential_read_failed",
+  "managed_binding_unavailable",
+  "invalid_configuration",
+  "missing_api_key",
   "secret_dependency_unavailable",
   "invalid_digest",
   "expired",

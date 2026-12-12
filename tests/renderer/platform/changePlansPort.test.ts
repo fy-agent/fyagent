@@ -114,6 +114,41 @@ describe("Tauri Change Plans port", () => {
       } as never),
     ).rejects.toThrow("Change Plan WorkBuddy save request is invalid");
   });
+
+  it("allows empty apiKey when retaining a saved Codex credential and preserves the 4 credential rejection codes", async () => {
+    const port = createChangePlansPort();
+    invoke.mockRejectedValueOnce("credential_read_failed");
+    await expect(
+      port.createCodexProviderUpsertPlan({
+        name: "Gateway",
+        baseUrl: "https://codex.example/v1",
+        apiKey: "",
+        modelId: "gpt-5",
+      }),
+    ).rejects.toBe("credential_read_failed");
+    expect(invoke).toHaveBeenCalledWith("create_codex_provider_upsert_plan", {
+      request: {
+        name: "Gateway",
+        baseUrl: "https://codex.example/v1",
+        apiKey: "",
+        modelId: "gpt-5",
+      },
+    });
+
+    invoke.mockResolvedValueOnce({
+      kind: "rejected",
+      errorCode: "managed_binding_unavailable",
+    });
+    expect(
+      await port.applyChangePlan({
+        planId: "plan-1",
+        planDigest: "a".repeat(64),
+      }),
+    ).toEqual({
+      kind: "rejected",
+      errorCode: "managed_binding_unavailable",
+    });
+  });
 });
 
 describe("WorkBuddy subscription plan port", () => {

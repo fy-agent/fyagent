@@ -500,4 +500,64 @@ describe("ModelHealthDialog", () => {
     expect(keyInput).toHaveValue("sk-keep-on-truncated-outcome");
     expect(screen.getByRole("checkbox", { name: "Codex" })).toBeDisabled();
   });
+
+  it("distinguishes remote_unauthorized (401/200) and remote_forbidden (403) without mislabeling them as network errors", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    ports.providers.probeSavedModel = vi.fn(
+      async (req: SavedModelProbeRequest) => {
+        if (req.target === "claude") {
+          return {
+            ok: false,
+            category: "remote_unauthorized" as const,
+            httpStatus: 200,
+            latencyMs: 42,
+            message: "网关返回未授权错误",
+            verifiedAtMs: 1700000000000,
+            verificationStage: "configured_only" as const,
+          };
+        }
+        if (req.target === "codex") {
+          return {
+            ok: false,
+            category: "remote_forbidden" as const,
+            httpStatus: 403,
+            latencyMs: 45,
+            message: "服务拒绝访问，请检查账号或模型权限 (HTTP 403)",
+            verifiedAtMs: 1700000000001,
+            verificationStage: "configured_only" as const,
+          };
+        }
+        return {
+          ok: false,
+          category: "remote_unauthorized" as const,
+          httpStatus: 401,
+          latencyMs: 40,
+          message: "服务未接受当前凭据，请检查凭据后重试 (HTTP 401)",
+          verifiedAtMs: 1700000000002,
+          verificationStage: "configured_only" as const,
+        };
+      },
+    );
+
+    renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(within(claudeRow).getByRole("button", { name: "测速" }));
+    expect(
+      await within(claudeRow).findByText("凭据未通过 (200)"),
+    ).toBeVisible();
+    expect(claudeRow).not.toHaveTextContent("网络异常");
+
+    const codexRow = screen.getByTestId("health-row-codex");
+    await user.click(within(codexRow).getByRole("button", { name: "测速" }));
+    expect(await within(codexRow).findByText("访问被拒绝 (403)")).toBeVisible();
+    expect(codexRow).not.toHaveTextContent("网络异常");
+
+    const ompRow = screen.getByTestId("health-row-omp");
+    await user.click(within(ompRow).getByRole("button", { name: "测速" }));
+    expect(await within(ompRow).findByText("凭据未通过 (401)")).toBeVisible();
+  });
 });

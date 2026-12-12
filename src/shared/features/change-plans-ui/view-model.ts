@@ -1,4 +1,79 @@
 import type { ChangeJobSnapshot, ChangePlan } from "../change-plans";
+import type { CredentialChangePlanErrorCode } from "./changePlanErrors";
+
+export type CredentialErrorActionKind =
+  | "retry_credential"
+  | "open_auth"
+  | "focus_configuration"
+  | "focus_api_key"
+  | "recheck_credential";
+
+export type CredentialErrorPresentation = {
+  readonly code: CredentialChangePlanErrorCode;
+  readonly title: string;
+  readonly description: string;
+  readonly statusLabel: string;
+  readonly action: {
+    readonly kind: CredentialErrorActionKind;
+    readonly label: string;
+  };
+  readonly retryLabel: string;
+};
+
+export function describeChangePlanCredentialError(
+  code: string | null | undefined,
+): CredentialErrorPresentation | null {
+  switch (code) {
+    case "credential_read_failed":
+      return {
+        code,
+        title: "无法读取系统凭据",
+        description:
+          "无法读取系统凭据，配置尚未保存。请检查系统凭据库状态后重试。",
+        statusLabel: "凭据读取失败",
+        action: { kind: "retry_credential", label: "检查凭据" },
+        retryLabel: "重新验证",
+      };
+    case "managed_binding_unavailable":
+      return {
+        code,
+        title: "受管账号连接不可用",
+        description: "当前受管账号连接不可用，请前往账号与认证检查。",
+        statusLabel: "需检查账号认证",
+        action: { kind: "open_auth", label: "前往账号与认证" },
+        retryLabel: "重新检查",
+      };
+    case "invalid_configuration":
+      return {
+        code,
+        title: "连接配置格式异常",
+        description: "当前连接配置格式异常，请核对地址或配置项后重试。",
+        statusLabel: "配置格式异常",
+        action: { kind: "focus_configuration", label: "检查地址与配置" },
+        retryLabel: "重试",
+      };
+    case "missing_api_key":
+      return {
+        code,
+        title: "尚未填写 API Key",
+        description: "尚未填写 API Key，请补充后再保存。",
+        statusLabel: "需要 API Key",
+        action: { kind: "focus_api_key", label: "填写 API Key" },
+        retryLabel: "重试",
+      };
+    case "secret_dependency_unavailable":
+      return {
+        code,
+        title: "暂时无法验证凭据",
+        description: "暂时无法验证凭据，请重新检查。",
+        statusLabel: "需重新检查",
+        action: { kind: "recheck_credential", label: "重新检查" },
+        retryLabel: "重新检查",
+      };
+    default:
+      return null;
+  }
+}
 
 export type ApplyTone =
   | "neutral"
@@ -88,6 +163,8 @@ export type ApplyPresentation = {
   readonly resources: readonly ApplyResourcePresentation[];
   readonly canConfirm: boolean;
   readonly canRegenerate: boolean;
+  readonly regenerateLabel: string;
+  readonly credentialAction: CredentialErrorPresentation["action"] | null;
   readonly confirmLabel: string;
 };
 
@@ -180,7 +257,7 @@ function secretCapabilityLabel(value: ChangePlan["secretCapability"]): string {
     case "no_new_credential_material":
       return "不会新增或更改登录凭据";
     case "secret_dependency_unavailable":
-      return "缺少可用凭据，请先返回补充";
+      return "暂时无法验证凭据，请重新检查";
     default:
       return assertNever(value);
   }
@@ -512,7 +589,8 @@ export function createApplyViewModel(
     expired ||
     plan?.status === "consumed" ||
     (error ? REGENERATE_ERRORS.has(error.code) : false);
-  const secretBlocked = error?.code === "secret_dependency_unavailable";
+  const credentialError = describeChangePlanCredentialError(error?.code);
+  const secretBlocked = credentialError !== null;
 
   const awaitingReconciliation =
     job &&
@@ -541,9 +619,9 @@ export function createApplyViewModel(
         ? {
             mode: "blocked" as const,
             tone: "warning" as const,
-            title: "缺少可用凭据",
-            description: "请返回连接设置补充 API Key 或登录信息，然后重试。",
-            statusLabel: "需要补充凭据",
+            title: credentialError.title,
+            description: credentialError.description,
+            statusLabel: credentialError.statusLabel,
           }
         : mustRegenerate
           ? {
@@ -602,6 +680,10 @@ export function createApplyViewModel(
     resources,
     canConfirm,
     canRegenerate: !job && (mustRegenerate || secretBlocked),
+    regenerateLabel: mustRegenerate
+      ? "重新生成预览"
+      : (credentialError?.retryLabel ?? "重新生成预览"),
+    credentialAction: !job && credentialError ? credentialError.action : null,
     confirmLabel: busy ? "正在应用…" : "应用更改",
   };
 }
