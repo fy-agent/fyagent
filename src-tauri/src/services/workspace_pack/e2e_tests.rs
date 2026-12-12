@@ -1880,3 +1880,41 @@ fn review_dialog_selection_binds_old_bytes_absence_and_final_name() {
         .unwrap();
     assert!(super::selected_destination(&file, &file).is_err());
 }
+
+#[test]
+#[serial_test::serial]
+fn review501_including_credentials_rejects_missing_or_wrong_passphrase() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-required-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let row = mcp_row(
+        "fixture",
+        json!({"command":"fixture","env":{"TOKEN":"canary-env-448"}}),
+    );
+    McpService::upsert_server(&source, row).unwrap();
+    let path = home.path().join("credentials.fyagent-pack");
+    let export = |passphrase: Option<&str>| {
+        export_workspace_pack(
+            &source,
+            WorkspacePackExportRequest {
+                target_path: path.to_string_lossy().into_owned(),
+                options: mcp_export_options(true),
+                passphrase: passphrase.map(str::to_owned),
+            },
+        )
+    };
+    for missing in [None, Some("   "), Some("short")] {
+        assert!(export(missing).is_err());
+        assert!(!path.exists());
+    }
+    let outcome = export(Some("fixture-passphrase")).unwrap();
+    assert!(outcome.has_encrypted_secrets);
+    assert_no_mcp_canaries(&fs::read(&path).unwrap());
+    let inspect = |passphrase: &str| {
+        inspect_workspace_pack(WorkspacePackInspectRequest {
+            path: outcome.path.clone(),
+            passphrase: Some(passphrase.into()),
+        })
+    };
+    assert!(inspect("other-passphrase").is_err());
+    assert!(!inspect("fixture-passphrase").unwrap().secrets_locked);
+}
