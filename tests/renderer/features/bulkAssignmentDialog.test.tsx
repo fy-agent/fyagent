@@ -1,11 +1,12 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BulkAssignmentDialog } from "@/shared/features/controls/BulkAssignmentDialog";
-import type {
-  BulkAssignmentItem,
-  BulkAssignmentPlan,
-  BulkAssignmentResult,
+import {
+  resetBulkAssignmentPendingLocks,
+  type BulkAssignmentItem,
+  type BulkAssignmentPlan,
+  type BulkAssignmentResult,
 } from "@/shared/features/bulk-assignment";
 
 const items: BulkAssignmentItem[] = Array.from({ length: 70 }, (_, index) => ({
@@ -14,6 +15,10 @@ const items: BulkAssignmentItem[] = Array.from({ length: 70 }, (_, index) => ({
   identity: "original",
   apps: {},
 }));
+
+afterEach(() => {
+  resetBulkAssignmentPendingLocks();
+});
 
 describe("bulk assignment selection and confirmation", () => {
   it("starts empty, preserves hidden selection across refresh, and confirms one of 70", async () => {

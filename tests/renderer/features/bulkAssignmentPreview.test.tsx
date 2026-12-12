@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   analyzeBulkAssignmentPlan,
@@ -9,6 +9,7 @@ import {
   executeBulkAssignment,
   reconcilePendingAssignment,
   recordBulkAssignmentResult,
+  resetBulkAssignmentPendingLocks,
   resolveUndoToastForBulkAssignment,
   selectRetryableBulkAssignmentIds,
   summarizeBulkAssignmentExecution,
@@ -21,6 +22,10 @@ import { MCP_TARGETS, type SkillTargetId } from "@/shared/features/directory";
 import { BulkAssignmentPanel } from "@/shared/ui/BulkAssignmentPanel";
 
 const SYNTHETIC_SNAPSHOT_ID = "44444444-4444-4444-8444-444444444444";
+
+afterEach(() => {
+  resetBulkAssignmentPendingLocks();
+});
 
 interface PreviewItemInput {
   id: string;

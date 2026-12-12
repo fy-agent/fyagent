@@ -1,4 +1,4 @@
-import type { SkillTargetId } from "./directory";
+import { SKILL_TARGET_IDS, type SkillTargetId } from "./directory";
 
 /** Closed five-state protocol status for bulk assignment (#499 AC-2). */
 export type AuthoritativeAssignmentStatus =
@@ -36,6 +36,8 @@ export type BulkAssignmentTargetInstallState =
   | "installed"
   | "uninstalled"
   | "unknown";
+
+export type BulkAssignmentKind = "Skills" | "MCP";
 
 export interface BulkAssignmentItem {
   id: string;
@@ -75,6 +77,36 @@ export interface BulkAssignmentResult {
   verificationReason?: PendingVerificationReason;
   /** Marks a confirmed write as uninstalled pre-provisioning only (not active in vendor app). */
   preconfiguredOnly?: boolean;
+}
+
+export interface BulkAssignmentPendingLock {
+  readonly key: string;
+  readonly kind: BulkAssignmentKind;
+  readonly target: SkillTargetId;
+  readonly itemId: string;
+  readonly operationId: string;
+  readonly enabled: boolean;
+  readonly preconfigureOnly?: boolean;
+  readonly reason: PendingVerificationReason;
+  /** Non-secret baseline target booleans only (never secrets, config bodies, or names). */
+  readonly baselineApps: Readonly<Partial<Record<SkillTargetId, boolean>>>;
+  readonly baselineReadOnly?: boolean;
+  readonly baselineReadOnlyTargets?: readonly SkillTargetId[];
+  readonly allowAdoption?: boolean;
+  /** Opaque non-reversible digest of item identity for drift detection across dialog reopen. */
+  readonly identityDigest?: string;
+  readonly readbackIdentityDigest?: string;
+}
+
+export interface MergedVerificationResults {
+  readonly byKey: Readonly<Record<string, BulkAssignmentResult>>;
+  readonly ordered: readonly BulkAssignmentResult[];
+  readonly contradictedKeys: ReadonlySet<string>;
+}
+
+export interface ReconstructedVerificationBatch {
+  readonly plan: BulkAssignmentPlan;
+  readonly pendingIds: readonly string[];
 }
 
 export type BulkAssignmentPreviewState =
@@ -212,6 +244,10 @@ const TARGET_LABEL_FALLBACK: Readonly<Record<SkillTargetId, string>> = {
   opencode: "OpenCode",
 };
 
+const SKILL_TARGET_ID_SET: ReadonlySet<string> = new Set<string>(
+  SKILL_TARGET_IDS,
+);
+
 const UNCOMMITTED_ERROR_CODES = new Set([
   "uncommitted",
   "rolled_back",
@@ -220,6 +256,376 @@ const UNCOMMITTED_ERROR_CODES = new Set([
 ]);
 
 const CONFLICT_ERROR_CODES = new Set(["conflict", "drift", "read_only"]);
+
+type PendingLockListener = () => void;
+
+let operationSequence = 0;
+let pendingLocksSnapshot: Readonly<Record<string, BulkAssignmentPendingLock>> =
+  Object.freeze({});
+const pendingLockListeners = new Set<PendingLockListener>();
+
+function emitPendingLocks(): void {
+  for (const listener of pendingLockListeners) {
+    listener();
+  }
+}
+
+function fingerprintOpaqueText(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  let h3 = 0x85ebca6b;
+  let h4 = 0xc2b2ae35;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
+    h3 = Math.imul(h3 ^ (code ^ (i << 1)), 0xc2b2ae35);
+    h4 = Math.imul(h4 ^ ((code << 5) ^ i), 0x27d4eb2f);
+  }
+  const finalize = (value: number): string => {
+    let x = value >>> 0;
+    x ^= x >>> 16;
+    x = Math.imul(x, 0x85ebca6b) >>> 0;
+    x ^= x >>> 13;
+    x = Math.imul(x, 0xc2b2ae35) >>> 0;
+    x ^= x >>> 16;
+    return (x >>> 0).toString(16).padStart(8, "0");
+  };
+  return [
+    finalize(h1 ^ Math.imul(h2, 0x27d4eb2f)),
+    finalize(h2 ^ Math.imul(h3, 0x165667b1)),
+    finalize(h3 ^ Math.imul(h4, 0x9e3779b1)),
+    finalize(h4 ^ Math.imul(h1, 0x85ebca6b)),
+  ].join("");
+}
+
+export function createBulkAssignmentOperationId(): string {
+  operationSequence += 1;
+  const suffix =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `bulk-assign-${operationSequence}-${suffix}`;
+}
+
+export function bulkAssignmentPendingLockKey(
+  kind: BulkAssignmentKind,
+  target: SkillTargetId,
+  itemId: string,
+): string {
+  return `${kind}\u0000${target}\u0000${itemId}`;
+}
+
+export function createBulkAssignmentPendingLock(
+  kind: BulkAssignmentKind,
+  plan: BulkAssignmentPlan,
+  item: BulkAssignmentItem,
+  reason: PendingVerificationReason,
+): BulkAssignmentPendingLock {
+  const operationId =
+    plan.operationId && plan.operationId.length > 0
+      ? plan.operationId
+      : createBulkAssignmentOperationId();
+  const baselineApps: Partial<Record<SkillTargetId, boolean>> = {};
+  for (const targetId of SKILL_TARGET_IDS) {
+    const value = item.apps[targetId];
+    if (typeof value === "boolean") {
+      baselineApps[targetId] = value;
+    }
+  }
+  const baselineReadOnlyTargets = item.readOnlyTargets
+    ? item.readOnlyTargets.filter((entry): entry is SkillTargetId =>
+        SKILL_TARGET_ID_SET.has(entry),
+      )
+    : undefined;
+  const identityDigest =
+    item.identity.length > 0 ? fingerprintOpaqueText(item.identity) : undefined;
+  const readbackIdentityDigest =
+    item.readbackIdentity !== undefined
+      ? fingerprintOpaqueText(item.readbackIdentity)
+      : undefined;
+
+  return {
+    key: bulkAssignmentPendingLockKey(kind, plan.target, item.id),
+    kind,
+    target: plan.target,
+    itemId: item.id,
+    operationId,
+    enabled: plan.enabled,
+    ...(plan.preconfigureOnly ? { preconfigureOnly: true } : {}),
+    reason,
+    baselineApps,
+    ...(item.readOnly !== undefined ? { baselineReadOnly: item.readOnly } : {}),
+    ...(baselineReadOnlyTargets !== undefined
+      ? { baselineReadOnlyTargets }
+      : {}),
+    ...(item.allowAdoption ? { allowAdoption: true } : {}),
+    ...(identityDigest !== undefined ? { identityDigest } : {}),
+    ...(readbackIdentityDigest !== undefined ? { readbackIdentityDigest } : {}),
+  };
+}
+
+function samePendingLock(
+  a: BulkAssignmentPendingLock | undefined,
+  b: BulkAssignmentPendingLock,
+): boolean {
+  if (!a) return false;
+  return (
+    a.key === b.key &&
+    a.kind === b.kind &&
+    a.target === b.target &&
+    a.itemId === b.itemId &&
+    a.operationId === b.operationId &&
+    a.enabled === b.enabled &&
+    a.preconfigureOnly === b.preconfigureOnly &&
+    a.reason === b.reason &&
+    a.baselineReadOnly === b.baselineReadOnly &&
+    a.allowAdoption === b.allowAdoption &&
+    a.identityDigest === b.identityDigest &&
+    a.readbackIdentityDigest === b.readbackIdentityDigest &&
+    sameSets(a.baselineReadOnlyTargets, b.baselineReadOnlyTargets) &&
+    sameApps(
+      a.baselineApps as Record<string, boolean | undefined>,
+      b.baselineApps as Record<string, boolean | undefined>,
+    )
+  );
+}
+
+export function getBulkAssignmentPendingLocksSnapshot(): Readonly<
+  Record<string, BulkAssignmentPendingLock>
+> {
+  return pendingLocksSnapshot;
+}
+
+export function subscribeBulkAssignmentPendingLocks(
+  listener: PendingLockListener,
+): () => void {
+  pendingLockListeners.add(listener);
+  return () => {
+    pendingLockListeners.delete(listener);
+  };
+}
+
+export function upsertBulkAssignmentPendingLocks(
+  locks: readonly BulkAssignmentPendingLock[],
+): void {
+  if (locks.length === 0) return;
+  let changed = false;
+  const next: Record<string, BulkAssignmentPendingLock> = {
+    ...pendingLocksSnapshot,
+  };
+  for (const lock of locks) {
+    if (!samePendingLock(next[lock.key], lock)) {
+      next[lock.key] = lock;
+      changed = true;
+    }
+  }
+  if (changed) {
+    pendingLocksSnapshot = Object.freeze(next);
+    emitPendingLocks();
+  }
+}
+
+export function releaseBulkAssignmentPendingLocks(
+  keys: readonly string[],
+  expectedOperationId?: string,
+): void {
+  if (keys.length === 0) return;
+  let changed = false;
+  const next: Record<string, BulkAssignmentPendingLock> = {
+    ...pendingLocksSnapshot,
+  };
+  for (const key of keys) {
+    const existing = next[key];
+    if (!existing) continue;
+    if (
+      expectedOperationId !== undefined &&
+      existing.operationId !== expectedOperationId
+    ) {
+      continue;
+    }
+    delete next[key];
+    changed = true;
+  }
+  if (changed) {
+    pendingLocksSnapshot = Object.freeze(next);
+    emitPendingLocks();
+  }
+}
+
+export function resetBulkAssignmentPendingLocks(): void {
+  if (Object.keys(pendingLocksSnapshot).length === 0) return;
+  pendingLocksSnapshot = Object.freeze({});
+  emitPendingLocks();
+}
+
+export function reconstructBulkAssignmentVerificationPlans(
+  locks: readonly BulkAssignmentPendingLock[],
+  currentItems: readonly BulkAssignmentItem[],
+): ReconstructedVerificationBatch[] {
+  const currentById = new Map(
+    dedupeBulkAssignmentItems(currentItems).map((item) => [item.id, item]),
+  );
+  const groups = new Map<
+    string,
+    {
+      operationId: string;
+      target: SkillTargetId;
+      enabled: boolean;
+      preconfigureOnly: boolean;
+      locks: BulkAssignmentPendingLock[];
+    }
+  >();
+
+  for (const lock of locks) {
+    const groupKey = `${lock.operationId}\u0000${lock.target}\u0000${lock.enabled ? "1" : "0"}\u0000${lock.preconfigureOnly ? "1" : "0"}`;
+    let group = groups.get(groupKey);
+    if (!group) {
+      group = {
+        operationId: lock.operationId,
+        target: lock.target,
+        enabled: lock.enabled,
+        preconfigureOnly: Boolean(lock.preconfigureOnly),
+        locks: [],
+      };
+      groups.set(groupKey, group);
+    }
+    group.locks.push(lock);
+  }
+
+  const batches: ReconstructedVerificationBatch[] = [];
+  for (const group of groups.values()) {
+    const items: BulkAssignmentItem[] = [];
+    const pendingIds: string[] = [];
+    for (const lock of group.locks) {
+      const liveItem = currentById.get(lock.itemId);
+      const reconstructedApps: Record<string, boolean | undefined> = liveItem
+        ? { ...liveItem.apps }
+        : {};
+      for (const targetId of SKILL_TARGET_IDS) {
+        if (Object.prototype.hasOwnProperty.call(lock.baselineApps, targetId)) {
+          reconstructedApps[targetId] = lock.baselineApps[targetId];
+        } else {
+          delete reconstructedApps[targetId];
+        }
+      }
+
+      const identityMatchesLock = Boolean(
+        liveItem &&
+          (lock.identityDigest === undefined
+            ? liveItem.identity.length === 0
+            : fingerprintOpaqueText(liveItem.identity) === lock.identityDigest),
+      );
+      const readbackIdentityMatchesLock = Boolean(
+        liveItem &&
+          liveItem.readbackIdentity !== undefined &&
+          lock.readbackIdentityDigest !== undefined &&
+          fingerprintOpaqueText(liveItem.readbackIdentity) ===
+            lock.readbackIdentityDigest,
+      );
+
+      const resolvedName = liveItem?.name.trim() ? liveItem.name : lock.itemId;
+      const resolvedIdentity =
+        identityMatchesLock && liveItem
+          ? liveItem.identity
+          : `__pending_identity_mismatch__:${lock.identityDigest ?? ""}`;
+
+      items.push({
+        id: lock.itemId,
+        name: resolvedName,
+        identity: resolvedIdentity,
+        apps: reconstructedApps,
+        ...(lock.allowAdoption ? { allowAdoption: true } : {}),
+        ...(readbackIdentityMatchesLock &&
+        liveItem?.readbackIdentity !== undefined
+          ? { readbackIdentity: liveItem.readbackIdentity }
+          : {}),
+        ...(lock.baselineReadOnly !== undefined
+          ? { readOnly: lock.baselineReadOnly }
+          : {}),
+        ...(lock.baselineReadOnlyTargets !== undefined
+          ? { readOnlyTargets: [...lock.baselineReadOnlyTargets] }
+          : {}),
+      });
+      pendingIds.push(lock.itemId);
+    }
+
+    batches.push({
+      plan: {
+        target: group.target,
+        enabled: group.enabled,
+        items,
+        operationId: group.operationId,
+        ...(group.preconfigureOnly ? { preconfigureOnly: true } : {}),
+      },
+      pendingIds,
+    });
+  }
+  return batches;
+}
+
+export function mergeVerificationResultsByKey(
+  results: readonly BulkAssignmentResult[],
+  target: SkillTargetId,
+  allowedItemIds: ReadonlySet<string>,
+): MergedVerificationResults {
+  const byKey: Record<string, BulkAssignmentResult> = {};
+  const keyOrder: string[] = [];
+  const contradictedKeys = new Set<string>();
+
+  for (const entry of results) {
+    if (!allowedItemIds.has(entry.id)) continue;
+    if ((entry.target ?? target) !== target) continue;
+
+    const key = bulkAssignmentResultKey(entry.id, target);
+    const normalized: BulkAssignmentResult = { ...entry, target };
+    const existing = byKey[key];
+
+    if (!existing) {
+      byKey[key] = normalized;
+      keyOrder.push(key);
+      continue;
+    }
+
+    if (contradictedKeys.has(key)) {
+      continue;
+    }
+
+    const existingAuth = toAuthoritativeAssignmentStatus(existing.status);
+    const nextAuth = toAuthoritativeAssignmentStatus(normalized.status);
+    if (existing.status !== normalized.status || existingAuth !== nextAuth) {
+      contradictedKeys.add(key);
+      byKey[key] = {
+        id: normalized.id,
+        name: normalized.name || existing.name,
+        target,
+        status: "pending_verification",
+        verificationReason: "response_lost",
+      };
+      continue;
+    }
+
+    if (existingAuth === "pending_verification") {
+      const agreedReason: PendingVerificationReason =
+        existing.verificationReason === "submitted_readback_failed" &&
+        normalized.verificationReason === "submitted_readback_failed"
+          ? "submitted_readback_failed"
+          : "response_lost";
+      byKey[key] = {
+        ...normalized,
+        verificationReason: agreedReason,
+      };
+    } else {
+      byKey[key] = normalized;
+    }
+  }
+
+  return {
+    byKey,
+    ordered: keyOrder.map((key) => byKey[key]),
+    contradictedKeys,
+  };
+}
 
 export function toAuthoritativeAssignmentStatus(
   status: BulkAssignmentResultStatus,
@@ -505,13 +911,15 @@ export function selectRetryableBulkAssignmentIds(
 export function resolveUndoToastForBulkAssignment(
   plan: BulkAssignmentPlan,
   outcome: BatchAssignmentOutcome,
-  kind: "Skills" | "MCP",
+  kind: BulkAssignmentKind,
   targetLabel?: string,
 ): BulkAssignmentUndoToastPayload | null {
   if (
     plan.preconfigureOnly ||
+    !outcome.canNotifyUndo ||
     outcome.committedSnapshotId === null ||
-    outcome.confirmedNetChangedCount <= 0
+    outcome.confirmedNetChangedCount <= 0 ||
+    outcome.submittedCount < outcome.confirmedNetChangedCount
   ) {
     return null;
   }
@@ -603,11 +1011,29 @@ function buildReceiptItemMap(
   items: readonly BatchAssignmentReceiptItem[],
 ): Map<string, BatchAssignmentReceiptItem> {
   const map = new Map<string, BatchAssignmentReceiptItem>();
+  const contradicted = new Set<string>();
   for (const entry of items) {
     const existing = map.get(entry.id);
     if (!existing) {
       map.set(entry.id, entry);
-    } else if (existing.status !== entry.status) {
+      continue;
+    }
+    if (contradicted.has(entry.id)) {
+      continue;
+    }
+    if (existing.status !== entry.status) {
+      contradicted.add(entry.id);
+      map.set(entry.id, {
+        id: entry.id,
+        status: "pending_verification",
+        verificationReason: "response_lost",
+      });
+      continue;
+    }
+    if (
+      existing.status === "pending_verification" &&
+      existing.verificationReason !== entry.verificationReason
+    ) {
       map.set(entry.id, {
         id: entry.id,
         status: "pending_verification",
@@ -616,6 +1042,110 @@ function buildReceiptItemMap(
     }
   }
   return map;
+}
+
+function isValidOptionalNonNegativeInt(
+  value: unknown,
+): value is number | undefined {
+  return (
+    value === undefined ||
+    (typeof value === "number" && Number.isInteger(value) && value >= 0)
+  );
+}
+
+function hasReceiptCountContradiction(
+  response: BatchAssignmentMutationResponse | undefined,
+  candidateSnapshotId: string | null,
+  candidateReceiptItemsById: Map<string, BatchAssignmentReceiptItem> | null,
+): boolean {
+  if (
+    !isValidOptionalNonNegativeInt(response?.submittedCount) ||
+    !isValidOptionalNonNegativeInt(response?.confirmedNetChangedCount) ||
+    !isValidOptionalNonNegativeInt(response?.pendingVerificationCount) ||
+    !isValidOptionalNonNegativeInt(response?.conflictCount) ||
+    !isValidOptionalNonNegativeInt(response?.failedCount)
+  ) {
+    return true;
+  }
+
+  const claimedSubmitted = response?.submittedCount;
+  const claimedConfirmed = response?.confirmedNetChangedCount;
+  const claimedPending = response?.pendingVerificationCount;
+  const claimedConflict = response?.conflictCount;
+  const claimedFailed = response?.failedCount;
+
+  if (
+    claimedSubmitted !== undefined &&
+    claimedConfirmed !== undefined &&
+    claimedConfirmed > claimedSubmitted
+  ) {
+    return true;
+  }
+
+  if (candidateReceiptItemsById !== null) {
+    let receiptConfirmedCount = 0;
+    let receiptSubmittedPendingCount = 0;
+    let receiptPendingCount = 0;
+    let receiptConflictCount = 0;
+    let receiptFailedCount = 0;
+
+    for (const receiptEntry of candidateReceiptItemsById.values()) {
+      const authoritative = toAuthoritativeAssignmentStatus(
+        receiptEntry.status,
+      );
+      if (authoritative === "confirmed") {
+        receiptConfirmedCount += 1;
+      } else if (authoritative === "pending_verification") {
+        receiptPendingCount += 1;
+        if (receiptEntry.verificationReason === "submitted_readback_failed") {
+          receiptSubmittedPendingCount += 1;
+        }
+      } else if (authoritative === "conflict") {
+        receiptConflictCount += 1;
+      } else if (authoritative === "failed") {
+        receiptFailedCount += 1;
+      }
+    }
+
+    const receiptClaimedSubmitted =
+      receiptConfirmedCount + receiptSubmittedPendingCount;
+
+    if (
+      claimedSubmitted !== undefined &&
+      claimedSubmitted < receiptClaimedSubmitted
+    ) {
+      return true;
+    }
+    if (
+      claimedConfirmed !== undefined &&
+      claimedConfirmed !== receiptConfirmedCount
+    ) {
+      return true;
+    }
+    if (claimedPending !== undefined && claimedPending < receiptPendingCount) {
+      return true;
+    }
+    if (
+      claimedConflict !== undefined &&
+      claimedConflict < receiptConflictCount
+    ) {
+      return true;
+    }
+    if (claimedFailed !== undefined && claimedFailed < receiptFailedCount) {
+      return true;
+    }
+    return false;
+  }
+
+  if (
+    candidateSnapshotId !== null &&
+    (claimedSubmitted === 0 ||
+      (claimedConfirmed === 0 && (claimedPending ?? 0) === 0))
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 function countAuthoritativeResults(
@@ -779,7 +1309,7 @@ export async function executeBatchAssignmentWithSnapshot(
 
   let committedSnapshotId: string | null = null;
   let responseOperationId: string | null = plan.operationId ?? null;
-  let responseOperationMismatch = false;
+  let responseReceiptInvalid = false;
   let responseContractVersion: number | undefined;
   let responseSubmittedCount: number | undefined;
   let receiptItemsById: Map<string, BatchAssignmentReceiptItem> | null = null;
@@ -816,32 +1346,35 @@ export async function executeBatchAssignmentWithSnapshot(
         ...(plan.preconfigureOnly ? { preconfigureOnly: true } : {}),
       });
       responseContractVersion = response?.contractVersion;
-      const hasStructuredPayload =
-        response?.items !== undefined ||
-        (response?.contractVersion !== undefined &&
-          response.contractVersion >= 2);
+      const requestedOperationId =
+        typeof plan.operationId === "string" && plan.operationId.length > 0
+          ? plan.operationId
+          : null;
       const operationIdMismatch = Boolean(
-        plan.operationId &&
-          (response?.operationId !== undefined
-            ? response.operationId !== plan.operationId
-            : hasStructuredPayload),
+        requestedOperationId && response?.operationId !== requestedOperationId,
       );
-      if (operationIdMismatch) {
-        responseOperationMismatch = true;
+      const candidateSnapshotId = response?.snapshotId ?? null;
+      const candidateReceiptItemsById = response?.items
+        ? buildReceiptItemMap(response.items)
+        : null;
+      const countContradiction = hasReceiptCountContradiction(
+        response,
+        candidateSnapshotId,
+        candidateReceiptItemsById,
+      );
+
+      if (operationIdMismatch || countContradiction) {
+        responseReceiptInvalid = true;
       } else {
-        committedSnapshotId = response?.snapshotId ?? null;
+        committedSnapshotId = candidateSnapshotId;
         if (response?.operationId) {
           responseOperationId = response.operationId;
         }
-        if (
-          typeof response?.submittedCount === "number" &&
-          Number.isFinite(response.submittedCount) &&
-          response.submittedCount >= 0
-        ) {
-          responseSubmittedCount = Math.floor(response.submittedCount);
+        if (response?.submittedCount !== undefined) {
+          responseSubmittedCount = response.submittedCount;
         }
-        if (response?.items) {
-          receiptItemsById = buildReceiptItemMap(response.items);
+        if (candidateReceiptItemsById !== null) {
+          receiptItemsById = candidateReceiptItemsById;
         }
       }
     } catch (error) {
@@ -860,7 +1393,7 @@ export async function executeBatchAssignmentWithSnapshot(
   }
 
   const hasStructuredReceipt =
-    !responseOperationMismatch &&
+    !responseReceiptInvalid &&
     (receiptItemsById !== null || (responseContractVersion ?? 0) >= 2);
 
   let evidencedSubmittedCount = 0;
@@ -881,16 +1414,14 @@ export async function executeBatchAssignmentWithSnapshot(
     } else {
       const receiptItem = receiptItemsById?.get(item.id);
       const hasItemCommitEvidence =
-        !responseOperationMismatch &&
+        !responseReceiptInvalid &&
         (hasStructuredReceipt
           ? receiptItem?.status === "confirmed"
           : committedSnapshotId !== null);
       const hasItemSubmittedReadbackPendingEvidence =
-        !responseOperationMismatch &&
+        !responseReceiptInvalid &&
         receiptItem?.status === "pending_verification" &&
-        (receiptItem.verificationReason === "submitted_readback_failed" ||
-          (receiptItem.verificationReason === undefined &&
-            committedSnapshotId !== null));
+        receiptItem.verificationReason === "submitted_readback_failed";
       itemHadSubmissionEvidence =
         hasItemCommitEvidence || hasItemSubmittedReadbackPendingEvidence;
 
@@ -907,10 +1438,9 @@ export async function executeBatchAssignmentWithSnapshot(
         } else {
           status = "pending_verification";
           verificationReason =
-            receiptItem?.verificationReason ??
-            (hasItemCommitEvidence
+            hasItemSubmittedReadbackPendingEvidence || hasItemCommitEvidence
               ? "submitted_readback_failed"
-              : "response_lost");
+              : "response_lost";
         }
       } else {
         const current = currentById.get(item.id);
@@ -940,19 +1470,18 @@ export async function executeBatchAssignmentWithSnapshot(
           status = receiptItem.status;
         } else if (receiptItem?.status === "pending_verification") {
           status = "pending_verification";
-          verificationReason =
-            receiptItem.verificationReason ??
-            (committedSnapshotId !== null
-              ? "submitted_readback_failed"
-              : "response_lost");
+          verificationReason = hasItemSubmittedReadbackPendingEvidence
+            ? "submitted_readback_failed"
+            : "response_lost";
         } else if (receiptItem?.status === "failed") {
           if (identityValid && observedReadOnly) {
             status = "read_only";
           } else if (identityValid && appsStillOriginal) {
             status = "failed";
           } else {
+            // Explicit failure receipt has no submission evidence; keep pending conservatively without inducing retry.
             status = "pending_verification";
-            verificationReason = "submitted_readback_failed";
+            verificationReason = "response_lost";
           }
         } else if (!observed || !identityValid) {
           status = "conflict";
@@ -973,7 +1502,7 @@ export async function executeBatchAssignmentWithSnapshot(
           status = "pending_verification";
           verificationReason = "submitted_readback_failed";
         } else if (
-          responseOperationMismatch ||
+          responseReceiptInvalid ||
           (hasStructuredReceipt && !receiptItem)
         ) {
           status = "pending_verification";
@@ -987,7 +1516,7 @@ export async function executeBatchAssignmentWithSnapshot(
     if (
       !preStatus &&
       !mutateThrew &&
-      !responseOperationMismatch &&
+      !responseReceiptInvalid &&
       itemHadSubmissionEvidence &&
       (status === "confirmed" ||
         (status === "pending_verification" &&
@@ -1018,6 +1547,7 @@ export async function executeBatchAssignmentWithSnapshot(
   const canNotifyUndo =
     committedSnapshotId !== null &&
     counts.confirmedNetChangedCount > 0 &&
+    submittedCount >= counts.confirmedNetChangedCount &&
     !plan.preconfigureOnly;
 
   return {
@@ -1105,18 +1635,18 @@ export async function reconcilePendingAssignment(
     } else if (receiptItem?.status === "pending_verification") {
       status = "pending_verification";
       verificationReason =
-        receiptItem.verificationReason ??
-        (validReceipt?.snapshotId
+        receiptItem.verificationReason === "submitted_readback_failed"
           ? "submitted_readback_failed"
-          : "response_lost");
+          : "response_lost";
     } else if (receiptItem?.status === "failed") {
       if (identityValid && observedReadOnly) {
         status = "read_only";
       } else if (identityValid && appsStillOriginal) {
         status = "failed";
       } else {
+        // Explicit failure receipt has no submission evidence; keep pending conservatively without inducing retry.
         status = "pending_verification";
-        verificationReason = "submitted_readback_failed";
+        verificationReason = "response_lost";
       }
     } else if (!observed || !identityValid) {
       status = "conflict";

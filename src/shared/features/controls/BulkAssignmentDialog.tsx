@@ -1,17 +1,34 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { SKILL_TARGETS, type SkillTargetId } from "../directory";
 import {
   analyzeBulkAssignmentPlan,
+  bulkAssignmentPendingLockKey,
   bulkAssignmentResultKey,
+  createBulkAssignmentOperationId,
+  createBulkAssignmentPendingLock,
   createBulkAssignmentResultTracker,
   dedupeBulkAssignmentItems,
+  getBulkAssignmentPendingLocksSnapshot,
+  mergeVerificationResultsByKey,
   partitionBulkAssignmentTargets,
+  reconstructBulkAssignmentVerificationPlans,
   recordBulkAssignmentResult,
+  releaseBulkAssignmentPendingLocks,
   resolveBulkAssignmentTargetInstallState,
   selectRetryableBulkAssignmentIds,
+  subscribeBulkAssignmentPendingLocks,
   summarizeBulkAssignmentExecution,
   toAuthoritativeAssignmentStatus,
+  upsertBulkAssignmentPendingLocks,
   type BulkAssignmentItem,
+  type BulkAssignmentKind,
+  type BulkAssignmentPendingLock,
   type BulkAssignmentPlan,
   type BulkAssignmentResult,
   type BulkAssignmentResultTracker,
@@ -26,7 +43,7 @@ import { FeatureSearch } from "../../ui/FeatureSearch";
 
 export interface BulkAssignmentDialogProps {
   items: BulkAssignmentItem[];
-  kind: "Skills" | "MCP";
+  kind: BulkAssignmentKind;
   originRef: DialogOriginRef;
   busy: boolean;
   onClose(): void;
@@ -43,14 +60,6 @@ export interface BulkAssignmentDialogProps {
   ) => Promise<readonly BulkAssignmentResult[] | void>;
   /** Optional read-only refresh callback (must never trigger writes). */
   onRefresh?: () => Promise<void> | void;
-}
-
-interface PendingVerificationLock {
-  readonly key: string;
-  readonly itemId: string;
-  readonly target: SkillTargetId;
-  readonly plan: BulkAssignmentPlan;
-  readonly reason: PendingVerificationReason;
 }
 
 interface PlanInstallSnapshot {
@@ -101,9 +110,16 @@ function formatPreviewStatusLabel(
     return "只读：执行时将拒绝";
   }
   if (item.apps[plan.target] === plan.enabled) {
-    return plan.preconfigureOnly
-      ? "无需更改：管理库预配置已是目标状态（未安装，待安装后生效）"
-      : "无需更改：已是目标状态";
+    if (plan.preconfigureOnly) {
+      return "无需更改：管理库预配置已是目标状态（未安装，待安装后生效）";
+    }
+    if (installState === "unknown") {
+      return "无需更改：管理库已记录为目标状态（安装状态未知）";
+    }
+    if (installState === "installed") {
+      return "无需更改：管理库已记录为目标状态（目标已安装）";
+    }
+    return "无需更改：已是目标状态";
   }
   if (installState === "unknown") {
     return "仅预览：目标安装状态未知，暂不可确认执行";
@@ -166,7 +182,7 @@ function describeSelectionRowState(
     if (current === enabled) {
       return {
         label: enabled
-          ? "当前：已启用（已生效 · 无需更改）"
+          ? "当前：管理库已记录启用（目标已安装 · 无需更改）"
           : "当前：未启用（无需更改）",
         tone: "neutral",
       };
@@ -175,13 +191,15 @@ function describeSelectionRowState(
       return { label: "当前：未配置", tone: "neutral" };
     }
     return {
-      label: current ? "当前：已启用（已生效）" : "当前：未启用",
+      label: current ? "当前：管理库已记录启用（目标已安装）" : "当前：未启用",
       tone: "accent",
     };
   }
   if (current === enabled) {
     return {
-      label: enabled ? "当前：已启用（无需更改）" : "当前：未启用（无需更改）",
+      label: enabled
+        ? "当前：管理库已记录启用（无需更改）"
+        : "当前：未启用（无需更改）",
       tone: "neutral",
     };
   }
@@ -189,14 +207,14 @@ function describeSelectionRowState(
     return { label: "当前：未配置", tone: "neutral" };
   }
   return {
-    label: current ? "当前：已启用" : "当前：未启用",
+    label: current ? "当前：管理库已记录启用" : "当前：未启用",
     tone: "accent",
   };
 }
 
 function describeSelectionRowMeta(
   item: BulkAssignmentItem,
-  kind: "Skills" | "MCP",
+  kind: BulkAssignmentKind,
   target: SkillTargetId,
 ): string {
   const parts: string[] = [item.resourceTypeLabel ?? kind];
@@ -212,31 +230,50 @@ function describeSelectionRowMeta(
 }
 
 function collectPendingLocksForExecution(
+  kind: BulkAssignmentKind,
   executedPlan: BulkAssignmentPlan,
   tracker: BulkAssignmentResultTracker,
-): Record<string, PendingVerificationLock> {
-  const locks: Record<string, PendingVerificationLock> = {};
+): BulkAssignmentPendingLock[] {
+  const locks: BulkAssignmentPendingLock[] = [];
   for (const item of dedupeBulkAssignmentItems(executedPlan.items)) {
-    const key = bulkAssignmentResultKey(item.id, executedPlan.target);
-    const entry = tracker.byKey[key];
+    const resultKey = bulkAssignmentResultKey(item.id, executedPlan.target);
+    const entry = tracker.byKey[resultKey];
     if (
       !entry ||
       toAuthoritativeAssignmentStatus(entry.status) === "pending_verification"
     ) {
-      locks[key] = {
-        key,
-        itemId: item.id,
-        target: executedPlan.target,
-        plan: executedPlan,
-        reason:
-          entry?.status === "pending_verification" &&
-          entry.verificationReason === "submitted_readback_failed"
-            ? "submitted_readback_failed"
-            : "response_lost",
-      };
+      const reason: PendingVerificationReason =
+        entry?.status === "pending_verification" &&
+        entry.verificationReason === "submitted_readback_failed"
+          ? "submitted_readback_failed"
+          : "response_lost";
+      locks.push(
+        createBulkAssignmentPendingLock(kind, executedPlan, item, reason),
+      );
     }
   }
   return locks;
+}
+
+function collectSettledNonPendingLockKeys(
+  kind: BulkAssignmentKind,
+  executedPlan: BulkAssignmentPlan,
+  tracker: BulkAssignmentResultTracker,
+): string[] {
+  const keys: string[] = [];
+  for (const item of dedupeBulkAssignmentItems(executedPlan.items)) {
+    const resultKey = bulkAssignmentResultKey(item.id, executedPlan.target);
+    const entry = tracker.byKey[resultKey];
+    if (
+      entry &&
+      toAuthoritativeAssignmentStatus(entry.status) !== "pending_verification"
+    ) {
+      keys.push(
+        bulkAssignmentPendingLockKey(kind, executedPlan.target, item.id),
+      );
+    }
+  }
+  return keys;
 }
 
 export function BulkAssignmentDialog({
@@ -260,6 +297,12 @@ export function BulkAssignmentDialog({
     targetPartition.primary[0]?.id ??
     SKILL_TARGETS[0].id;
 
+  const allPendingLocks = useSyncExternalStore(
+    subscribeBulkAssignmentPendingLocks,
+    getBulkAssignmentPendingLocksSnapshot,
+    getBulkAssignmentPendingLocksSnapshot,
+  );
+
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
   const [target, setTarget] = useState<SkillTargetId>(initialTarget);
@@ -273,9 +316,6 @@ export function BulkAssignmentDialog({
     useState<PlanInstallSnapshot | null>(null);
   const [resultTracker, setResultTracker] =
     useState<BulkAssignmentResultTracker | null>(null);
-  const [pendingVerificationLocks, setPendingVerificationLocks] = useState<
-    Readonly<Record<string, PendingVerificationLock>>
-  >({});
   const [hasExecuted, setHasExecuted] = useState(false);
   const [running, setRunning] = useState(false);
   const [verifying, setVerifying] = useState(false);
@@ -363,10 +403,10 @@ export function BulkAssignmentDialog({
 
   const activeTargetPendingLocks = useMemo(
     () =>
-      Object.values(pendingVerificationLocks).filter(
-        (lock) => lock.target === activeTarget,
+      Object.values(allPendingLocks).filter(
+        (lock) => lock.kind === kind && lock.target === activeTarget,
       ),
-    [pendingVerificationLocks, activeTarget],
+    [allPendingLocks, kind, activeTarget],
   );
   const activeTargetLockedIds = useMemo(
     () => new Set(activeTargetPendingLocks.map((lock) => lock.itemId)),
@@ -430,11 +470,11 @@ export function BulkAssignmentDialog({
     if (!plan) return false;
     return dedupeBulkAssignmentItems(plan.items).some((item) =>
       Object.prototype.hasOwnProperty.call(
-        pendingVerificationLocks,
-        bulkAssignmentResultKey(item.id, plan.target),
+        allPendingLocks,
+        bulkAssignmentPendingLockKey(kind, plan.target, item.id),
       ),
     );
-  }, [plan, pendingVerificationLocks]);
+  }, [plan, allPendingLocks, kind]);
 
   const resetPreviewState = (options?: {
     readonly preserveTarget?: SkillTargetId;
@@ -455,8 +495,8 @@ export function BulkAssignmentDialog({
       if (options?.stripLockedFromSelection) {
         setSelected((current) => {
           const next = new Set(current);
-          for (const lock of Object.values(pendingVerificationLocks)) {
-            if (lock.target === targetToKeep) {
+          for (const lock of Object.values(allPendingLocks)) {
+            if (lock.kind === kind && lock.target === targetToKeep) {
               next.delete(lock.itemId);
             }
           }
@@ -497,8 +537,8 @@ export function BulkAssignmentDialog({
     ).filter(
       (id) =>
         !Object.prototype.hasOwnProperty.call(
-          pendingVerificationLocks,
-          bulkAssignmentResultKey(id, plan.target),
+          allPendingLocks,
+          bulkAssignmentPendingLockKey(kind, plan.target, id),
         ),
     );
     setSelected(new Set(retryIds));
@@ -520,6 +560,10 @@ export function BulkAssignmentDialog({
     ) {
       return;
     }
+    const planToExecute: BulkAssignmentPlan =
+      plan.operationId && plan.operationId.length > 0
+        ? plan
+        : { ...plan, operationId: createBulkAssignmentOperationId() };
     const executionEpoch = executionEpochRef.current + 1;
     executionEpochRef.current = executionEpoch;
     let acceptingResults = true;
@@ -527,10 +571,22 @@ export function BulkAssignmentDialog({
     setRunning(true);
     setVerifyFeedback(null);
     setExecutionError(false);
-    let currentTracker = createBulkAssignmentResultTracker(plan);
+    let currentTracker = createBulkAssignmentResultTracker(planToExecute);
     setResultTracker(currentTracker);
+    // Record sanitized in-flight locks outside the dialog immediately so an abrupt
+    // close/unmount mid-execution still forces read-only verification on reopen.
+    upsertBulkAssignmentPendingLocks(
+      dedupeBulkAssignmentItems(planToExecute.items).map((item) =>
+        createBulkAssignmentPendingLock(
+          kind,
+          planToExecute,
+          item,
+          "response_lost",
+        ),
+      ),
+    );
     try {
-      await onExecute(plan, (result) => {
+      await onExecute(planToExecute, (result) => {
         if (
           !acceptingResults ||
           executionEpochRef.current !== executionEpoch
@@ -545,14 +601,17 @@ export function BulkAssignmentDialog({
         return;
       }
       const summary = summarizeBulkAssignmentExecution(
-        plan,
+        planToExecute,
         currentTracker,
         false,
       );
-      const newLocks = collectPendingLocksForExecution(plan, currentTracker);
-      if (Object.keys(newLocks).length > 0) {
-        setPendingVerificationLocks((current) => ({ ...current, ...newLocks }));
-      }
+      releaseBulkAssignmentPendingLocks(
+        collectSettledNonPendingLockKeys(kind, planToExecute, currentTracker),
+        planToExecute.operationId,
+      );
+      upsertBulkAssignmentPendingLocks(
+        collectPendingLocksForExecution(kind, planToExecute, currentTracker),
+      );
       setHasExecuted(true);
       if (summary.hasError) {
         setExecutionError(true);
@@ -562,10 +621,13 @@ export function BulkAssignmentDialog({
       if (executionEpochRef.current !== executionEpoch) {
         return;
       }
-      const newLocks = collectPendingLocksForExecution(plan, currentTracker);
-      if (Object.keys(newLocks).length > 0) {
-        setPendingVerificationLocks((current) => ({ ...current, ...newLocks }));
-      }
+      releaseBulkAssignmentPendingLocks(
+        collectSettledNonPendingLockKeys(kind, planToExecute, currentTracker),
+        planToExecute.operationId,
+      );
+      upsertBulkAssignmentPendingLocks(
+        collectPendingLocksForExecution(kind, planToExecute, currentTracker),
+      );
       setHasExecuted(true);
       setExecutionError(true);
     } finally {
@@ -577,8 +639,8 @@ export function BulkAssignmentDialog({
 
   const handleVerifyPending = async () => {
     if (!plan || !resultTracker || pending.current || locked) return;
-    const pendingIds = dedupeBulkAssignmentItems(plan.items)
-      .filter((item) => {
+    const pendingItems = dedupeBulkAssignmentItems(plan.items).filter(
+      (item) => {
         const entry =
           resultTracker.byKey[bulkAssignmentResultKey(item.id, plan.target)];
         return (
@@ -586,8 +648,9 @@ export function BulkAssignmentDialog({
           toAuthoritativeAssignmentStatus(entry.status) ===
             "pending_verification"
         );
-      })
-      .map((item) => item.id);
+      },
+    );
+    const pendingIds = pendingItems.map((item) => item.id);
     if (pendingIds.length === 0) return;
 
     if (!onVerifyPending && !onRefresh) {
@@ -608,50 +671,66 @@ export function BulkAssignmentDialog({
           return;
         }
         const pendingIdSet = new Set(pendingIds);
-        const scopedVerified = (verified ?? []).filter(
-          (entry) =>
-            pendingIdSet.has(entry.id) &&
-            (entry.target ?? plan.target) === plan.target,
+        const pendingItemById = new Map(
+          pendingItems.map((item) => [item.id, item]),
         );
-        if (scopedVerified.length > 0) {
+        const merged = mergeVerificationResultsByKey(
+          verified ?? [],
+          plan.target,
+          pendingIdSet,
+        );
+        if (merged.ordered.length > 0) {
           let nextTracker = resultTracker;
-          for (const entry of scopedVerified) {
-            nextTracker = recordBulkAssignmentResult(nextTracker, {
-              ...entry,
-              target: plan.target,
-            });
-          }
-          setResultTracker(nextTracker);
-          setPendingVerificationLocks((current) => {
-            const next = { ...current };
-            for (const entry of scopedVerified) {
-              const key = bulkAssignmentResultKey(entry.id, plan.target);
-              if (
-                toAuthoritativeAssignmentStatus(entry.status) !==
-                "pending_verification"
-              ) {
-                delete next[key];
-              } else {
-                next[key] = {
-                  key,
-                  itemId: entry.id,
-                  target: plan.target,
-                  plan,
-                  reason:
-                    entry.verificationReason ??
-                    next[key]?.reason ??
-                    "response_lost",
-                };
+          const keysToRelease: string[] = [];
+          const locksToRetain: BulkAssignmentPendingLock[] = [];
+
+          for (const entry of merged.ordered) {
+            nextTracker = recordBulkAssignmentResult(nextTracker, entry);
+            const lockKey = bulkAssignmentPendingLockKey(
+              kind,
+              plan.target,
+              entry.id,
+            );
+            if (
+              toAuthoritativeAssignmentStatus(entry.status) !==
+              "pending_verification"
+            ) {
+              keysToRelease.push(lockKey);
+            } else {
+              const item = pendingItemById.get(entry.id);
+              if (item) {
+                const resultKey = bulkAssignmentResultKey(
+                  entry.id,
+                  plan.target,
+                );
+                const reason: PendingVerificationReason =
+                  merged.contradictedKeys.has(resultKey)
+                    ? "response_lost"
+                    : (entry.verificationReason ??
+                      allPendingLocks[lockKey]?.reason ??
+                      "response_lost");
+                locksToRetain.push(
+                  createBulkAssignmentPendingLock(kind, plan, item, reason),
+                );
               }
             }
-            return next;
-          });
+          }
+
+          setResultTracker(nextTracker);
+          releaseBulkAssignmentPendingLocks(keysToRelease, plan.operationId);
+          upsertBulkAssignmentPendingLocks(locksToRetain);
+
           const nextSummary = summarizeBulkAssignmentExecution(
             plan,
             nextTracker,
             false,
           );
           setExecutionError(nextSummary.hasError);
+          if (merged.contradictedKeys.size > 0) {
+            setVerifyFeedback(
+              "只读核对返回了互相矛盾的状态，相关条目仍保持待核对并锁定，请稍后再次刷新核对，严禁自动重试写入。",
+            );
+          }
         } else {
           setVerifyFeedback(
             "只读核对已完成，但暂未返回待核对项的最终状态，请稍后再次刷新核对，勿重复提交。",
@@ -695,48 +774,86 @@ export function BulkAssignmentDialog({
     setVerifyFeedback(null);
     try {
       if (onVerifyPending) {
-        const grouped = new Map<BulkAssignmentPlan, string[]>();
+        const batches = reconstructBulkAssignmentVerificationPlans(
+          activeTargetPendingLocks,
+          dedupedItems,
+        );
+        const locksByOperationAndItem = new Map<
+          string,
+          BulkAssignmentPendingLock
+        >();
         for (const lock of activeTargetPendingLocks) {
-          const ids = grouped.get(lock.plan) ?? [];
-          ids.push(lock.itemId);
-          grouped.set(lock.plan, ids);
+          locksByOperationAndItem.set(
+            `${lock.operationId}\u0000${lock.itemId}`,
+            lock,
+          );
         }
-        const unlockedKeys = new Set<string>();
-        for (const [lockPlan, lockIds] of grouped.entries()) {
+
+        let unlockedCount = 0;
+        let contradictedCount = 0;
+
+        for (const { plan: lockPlan, pendingIds: lockIds } of batches) {
           const verified = await onVerifyPending(lockPlan, lockIds);
           if (executionEpochRef.current !== verifyEpoch) {
             return;
           }
           const lockIdSet = new Set(lockIds);
-          for (const entry of verified ?? []) {
-            if (
-              !lockIdSet.has(entry.id) ||
-              (entry.target ?? lockPlan.target) !== lockPlan.target
-            ) {
-              continue;
-            }
+          const merged = mergeVerificationResultsByKey(
+            verified ?? [],
+            lockPlan.target,
+            lockIdSet,
+          );
+          const keysToRelease: string[] = [];
+          const locksToRetain: BulkAssignmentPendingLock[] = [];
+
+          for (const entry of merged.ordered) {
+            const lock = locksByOperationAndItem.get(
+              `${lockPlan.operationId ?? ""}\u0000${entry.id}`,
+            );
+            if (!lock) continue;
             if (
               toAuthoritativeAssignmentStatus(entry.status) !==
               "pending_verification"
             ) {
-              unlockedKeys.add(
-                bulkAssignmentResultKey(entry.id, lockPlan.target),
+              keysToRelease.push(lock.key);
+              unlockedCount += 1;
+            } else {
+              const resultKey = bulkAssignmentResultKey(
+                entry.id,
+                lockPlan.target,
               );
+              const nextReason: PendingVerificationReason =
+                merged.contradictedKeys.has(resultKey)
+                  ? "response_lost"
+                  : (entry.verificationReason ?? lock.reason);
+              locksToRetain.push({
+                ...lock,
+                reason: nextReason,
+              });
             }
           }
+
+          contradictedCount += merged.contradictedKeys.size;
+          releaseBulkAssignmentPendingLocks(
+            keysToRelease,
+            lockPlan.operationId,
+          );
+          upsertBulkAssignmentPendingLocks(locksToRetain);
         }
-        if (unlockedKeys.size > 0) {
-          setPendingVerificationLocks((current) => {
-            const next = { ...current };
-            for (const key of unlockedKeys) {
-              delete next[key];
-            }
-            return next;
-          });
+
+        if (unlockedCount > 0 && contradictedCount === 0) {
           setVerifyFeedback(
-            unlockedKeys.size === activeTargetPendingLocks.length
+            unlockedCount === activeTargetPendingLocks.length
               ? "待核对项已完成只读核对并解除锁定。"
-              : `已完成 ${unlockedKeys.size} 项只读核对并解除锁定，其余待核对项仍保持锁定。`,
+              : `已完成 ${unlockedCount} 项只读核对并解除锁定，其余待核对项仍保持锁定。`,
+          );
+        } else if (unlockedCount > 0 && contradictedCount > 0) {
+          setVerifyFeedback(
+            `已完成 ${unlockedCount} 项只读核对并解除锁定，另有 ${contradictedCount} 项返回状态矛盾仍保持锁定。`,
+          );
+        } else if (contradictedCount > 0) {
+          setVerifyFeedback(
+            "只读核对返回了互相矛盾的状态，相关条目仍保持锁定，请稍后再次刷新核对，严禁自动重试写入。",
           );
         } else {
           setVerifyFeedback(
@@ -922,6 +1039,7 @@ export function BulkAssignmentDialog({
                   setPlan({
                     target: activeTarget,
                     enabled,
+                    operationId: createBulkAssignmentOperationId(),
                     items: eligibleChosen.map((item) => ({
                       ...item,
                       apps: { ...item.apps },
@@ -1197,10 +1315,11 @@ export function BulkAssignmentDialog({
               >
                 {hasPrimaryTargets
                   ? targetPartition.primary.map((entry) => {
-                      const entryState = resolveBulkAssignmentTargetInstallState(
-                        targetInstallStates,
-                        entry.id,
-                      );
+                      const entryState =
+                        resolveBulkAssignmentTargetInstallState(
+                          targetInstallStates,
+                          entry.id,
+                        );
                       return (
                         <option key={entry.id} value={entry.id}>
                           {entryState === "installed"
