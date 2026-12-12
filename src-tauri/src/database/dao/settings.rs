@@ -35,7 +35,7 @@ impl Database {
         Self::read_route_incarnation(&conn)
     }
 
-    /// Called only when the user explicitly configures a route.
+    /// Startup initializes the installation binding before any route can be used.
     pub(crate) fn ensure_route_incarnation(&self) -> Result<String, AppError> {
         let conn = lock_conn!(self.conn);
         conn.execute(

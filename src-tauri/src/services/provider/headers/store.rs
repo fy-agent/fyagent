@@ -30,6 +30,15 @@ pub(crate) struct HeaderContext {
 }
 
 impl HeaderContext {
+    pub(crate) fn for_database(db: &Database) -> Self {
+        // Missing or invalid ownership never permits resolution. Only startup
+        // may initialize the installation, never a draft or a forwarded call.
+        Self::new(
+            db.route_incarnation().unwrap_or_default(),
+            Some(db.credential_stores.local.clone()),
+        )
+        .with_verifier(Database::route_incarnation)
+    }
     pub(crate) fn new(incarnation: String, vault: Option<Arc<LocalEncryptedVaultBackend>>) -> Self {
         Self {
             incarnation,

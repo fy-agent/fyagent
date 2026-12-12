@@ -7,9 +7,53 @@ use crate::services::change_plan::{
     ChangeJobEventHint, ChangeJobSnapshot, ChangePlan, ChangePlanErrorCode, ChangePlanService,
     WriterReceipt,
 };
+use crate::services::provider::headers::{
+    self, HeaderApply, HeaderContext, HeaderDraft, HeaderError, HeaderSummary,
+};
 use crate::services::workbuddy::types::SaveWorkBuddyModelsRequest;
 use crate::services::ProviderService;
 use crate::store::AppState;
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum PlanCommandError {
+    Plan(ChangePlanErrorCode),
+    Header(HeaderError),
+}
+impl From<ChangePlanErrorCode> for PlanCommandError {
+    fn from(value: ChangePlanErrorCode) -> Self {
+        Self::Plan(value)
+    }
+}
+
+const CODEX_QUICK: &str = "fyagent-v2-quick-setup-codex";
+
+pub(crate) fn recover_provider_headers(state: &AppState) -> Result<(), HeaderError> {
+    headers::reconcile(state, &HeaderContext::for_database(&state.db), CODEX_QUICK)
+}
+
+#[tauri::command]
+pub(crate) async fn get_provider_header_summary(
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+) -> Result<HeaderSummary, HeaderError> {
+    if provider_id != CODEX_QUICK {
+        return Err(headers::HeaderCode::UnsupportedClient.into());
+    }
+    headers::summary(
+        &state,
+        &HeaderContext::for_database(&state.db),
+        &provider_id,
+    )
+}
+
+#[tauri::command]
+pub(crate) async fn retry_provider_headers(
+    state: tauri::State<'_, AppState>,
+) -> Result<HeaderSummary, HeaderError> {
+    recover_provider_headers(&state)?;
+    get_provider_header_summary(state, CODEX_QUICK.into()).await
+}
 
 #[tauri::command]
 pub async fn create_codex_provider_switch_plan(
@@ -27,10 +71,11 @@ pub async fn create_codex_provider_switch_plan(
 }
 
 #[tauri::command]
-pub async fn create_codex_provider_upsert_plan(
+pub(crate) async fn create_codex_provider_upsert_plan(
     app_handle: AppHandle,
     request: ProviderQuickSetupRequest,
-) -> Result<ChangePlan, ChangePlanErrorCode> {
+    request_header_draft: Option<HeaderDraft>,
+) -> Result<ChangePlan, PlanCommandError> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle
             .try_state::<AppState>()
@@ -38,7 +83,17 @@ pub async fn create_codex_provider_upsert_plan(
         let provider = request
             .into_provider(&AppType::Codex)
             .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
-        ChangePlanService::plan_codex_upsert(&state, provider)
+        match request_header_draft {
+            Some(draft) => ChangePlanService::plan_codex_upsert_with_headers(
+                &state,
+                provider,
+                draft,
+                HeaderContext::for_database(&state.db),
+            )
+            .map_err(PlanCommandError::Header),
+            None => ChangePlanService::plan_codex_upsert(&state, provider)
+                .map_err(PlanCommandError::Plan),
+        }
     })
     .await
     .map_err(|_| ChangePlanErrorCode::Internal)?
@@ -75,45 +130,64 @@ pub async fn create_workbuddy_subscription_plan(
 }
 
 #[tauri::command]
-pub async fn apply_change_plan(
+pub(crate) async fn apply_change_plan(
     app_handle: AppHandle,
     plan_id: String,
     plan_digest: String,
-) -> Result<ApplyChangePlanOutcome, ChangePlanErrorCode> {
+    request_header_approval: Option<HeaderApply>,
+) -> Result<ApplyChangePlanOutcome, PlanCommandError> {
     let app_for_work = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_work
             .try_state::<AppState>()
             .ok_or(ChangePlanErrorCode::Internal)?;
         let app_for_events = app_for_work.clone();
-        ChangePlanService::apply_with_writers(
-            &state,
-            &plan_id,
-            &plan_digest,
-            |target_provider_id| {
-                ProviderService::with_live_config_result(AppType::Codex, || {
-                    ProviderService::switch_with_lock_held(
-                        &state,
-                        AppType::Codex,
-                        target_provider_id,
-                    )
-                    .map(|_| true)
-                })
-                .map(|result| WriterReceipt {
-                    live_config_changed: result.live_config_changed,
-                })
-            },
-            |provider| {
-                ProviderService::apply_quick_setup_with_lock_held(&state, AppType::Codex, provider)
+        let run = || {
+            ChangePlanService::apply_with_writers(
+                &state,
+                &plan_id,
+                &plan_digest,
+                |target_provider_id| {
+                    ProviderService::with_live_config_result(AppType::Codex, || {
+                        ProviderService::switch_with_lock_held(
+                            &state,
+                            AppType::Codex,
+                            target_provider_id,
+                        )
+                        .map(|_| true)
+                    })
                     .map(|result| WriterReceipt {
                         live_config_changed: result.live_config_changed,
                     })
-            },
-            write_workbuddy_save_locked,
-            move |hint: ChangeJobEventHint| {
-                let _ = app_for_events.emit("change-job://updated", hint);
-            },
-        )
+                },
+                |provider| {
+                    ProviderService::apply_quick_setup_with_lock_held(
+                        &state,
+                        AppType::Codex,
+                        provider,
+                    )
+                    .map(|result| WriterReceipt {
+                        live_config_changed: result.live_config_changed,
+                    })
+                },
+                write_workbuddy_save_locked,
+                move |hint: ChangeJobEventHint| {
+                    let _ = app_for_events.emit("change-job://updated", hint);
+                },
+            )
+        };
+        match request_header_approval {
+            Some(approval) => ChangePlanService::with_header_approval(
+                &state,
+                &plan_id,
+                &plan_digest,
+                approval,
+                HeaderContext::for_database(&state.db),
+                run,
+            )
+            .map_err(PlanCommandError::Header),
+            None => run().map_err(PlanCommandError::Plan),
+        }
     })
     .await
     .map_err(|_| ChangePlanErrorCode::Internal)?

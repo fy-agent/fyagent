@@ -1761,3 +1761,39 @@ fn fresh_usage_token_does_not_inherit_a_saved_api_key() {
         Some("fixture-fresh-access-token")
     );
 }
+
+#[test]
+fn only_closed_public_headers_can_survive_codex_credential_admission() {
+    let (db, _) = database();
+    let mut provider = fixture();
+    let base = provider.settings_config["config"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for restricted in [
+        "env_http_headers = { X-Team-Id = 'TEAM' }",
+        "http_headers = { X-Project-Id = 'sk-private' }",
+        "http_headers = { X-Team-Id = 'one', x-team-id = 'two' }",
+        "http_headers = { X-Private = 'plain' }",
+    ] {
+        provider.settings_config["config"] = json!(format!("{base}{restricted}\n"));
+        assert!(
+            db.save_provider("codex", &provider).is_err(),
+            "{restricted}"
+        );
+    }
+    provider.settings_config["config"] = json!(format!(
+        "{base}http_headers = {{ X-Team-Id = 'team-22' }}\n"
+    ));
+    db.save_provider("codex", &provider)
+        .expect("closed public marker");
+    let saved = db
+        .get_provider_by_id(&provider.id, "codex")
+        .unwrap()
+        .unwrap();
+    assert!(saved.settings_config["config"]
+        .as_str()
+        .unwrap()
+        .contains("team-22"));
+    assert!(!serde_json::to_string(&saved).unwrap().contains(CANARY));
+}

@@ -143,6 +143,9 @@ describe("Native ACL contract", () => {
       "preview_ssh_config_push",
       "apply_ssh_config_push",
       "probe_saved_model",
+      "get_provider_header_summary",
+      "retry_provider_headers",
+      "probe_codex_draft",
       "probe_remote_mcp_server",
     ]) {
       expect(renderer.commands.has(command)).toBe(true);

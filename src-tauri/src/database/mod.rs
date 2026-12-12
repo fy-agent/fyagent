@@ -159,6 +159,7 @@ pub struct Database {
     pub(crate) provider_secrets:
         crate::services::secret::SecretService<Box<dyn crate::services::secret::SecretBackend>>,
     pub(crate) provider_secret_guard: Mutex<()>,
+    pub(crate) credential_stores: crate::services::secret::CredentialStores,
 }
 
 impl Database {
@@ -248,6 +249,7 @@ impl Database {
             conn: Mutex::new(conn),
             provider_secrets: crate::services::secret::SecretService::new(backend),
             provider_secret_guard: Mutex::new(()),
+            credential_stores: crate::services::secret::CredentialStores::new()?,
             log_count_cache: Mutex::new(None),
         };
         // Recognize the existing version before any schema write. A failed
@@ -356,6 +358,7 @@ impl Database {
                 crate::services::secret::MemorySecretBackend::new(),
             )),
             provider_secret_guard: Mutex::new(()),
+            credential_stores: crate::services::secret::CredentialStores::new()?,
             log_count_cache: Mutex::new(None),
         };
         db.create_tables()?;

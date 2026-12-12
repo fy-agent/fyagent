@@ -200,21 +200,14 @@ fn strip_key(provider: &mut Provider, secret: &str) -> Result<(), AppError> {
     fn has_other_secret(value: &Value) -> bool {
         match value {
             Value::Object(m) => m.iter().any(|(name, value)| {
-                // This exact built-in feature marker carries no credential.
-                // Other header values still fail closed, including a changed
-                // value under the same header name or an additional header.
-                if name == "http_headers"
-                    && value.as_object().is_some_and(|headers| {
-                        headers.len() == 1
-                            && headers.iter().all(|(header, value)| {
-                                header.eq_ignore_ascii_case(
-                                    crate::codex_config::CODEX_IMAGE_EXTENSION_HEADER,
-                                ) && value.as_str()
-                                    == Some(crate::codex_config::CODEX_IMAGE_EXTENSION_VALUE)
-                            })
-                    })
-                {
-                    return false;
+                // Only strictly public IDs and the exact built-in marker may
+                // remain in a saved provider. Environment bindings never do.
+                if name.eq_ignore_ascii_case("env_http_headers") {
+                    return has_material(value);
+                }
+                if name.eq_ignore_ascii_case("http_headers") {
+                    return name != "http_headers"
+                        || !super::headers::public_provider_headers(value);
                 }
                 name != REF_KEY
                     && ((crate::provider::is_sensitive_config_key(name) && has_material(value))

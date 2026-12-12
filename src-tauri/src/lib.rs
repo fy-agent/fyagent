@@ -1764,6 +1764,9 @@ pub fn run() {
                 log::warn!("Provider credential migration deferred");
             }
             crate::services::provider::ProviderCredentials::settle(&app_state.db);
+            if app_state.db.ensure_route_incarnation().is_err() || commands::recover_provider_headers(&app_state).is_err() {
+                log::warn!("Native request header recovery requires attention");
+            }
 
             // 注册 deep-link URL 处理器（使用正确的 DeepLinkExt API）
             log::info!("=== Registering deep-link URL handler ===");
@@ -2297,6 +2300,9 @@ pub fn run() {
             commands::preview_wsl_config_sync,
             commands::apply_wsl_config_sync,
             commands::probe_saved_model,
+            commands::get_provider_header_summary,
+            commands::retry_provider_headers,
+            commands::probe_codex_draft,
             commands::get_codex_reload_status,
             // ours: endpoint speed test + custom endpoint management
             commands::test_api_endpoints,

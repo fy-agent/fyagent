@@ -31,3 +31,29 @@ pub(crate) use types::{
     BackendProbe, SecretAvailability, SecretBackendKind, SecretDeleteReceiptDto, SecretHandle,
     SecretPresence, SecretPurpose, SecretRef, SecretSummaryDto, SecretVersion,
 };
+
+/// These stores belong to the running installation, never the imported DB.
+pub(crate) struct CredentialStores {
+    pub(crate) local: std::sync::Arc<local_vault::LocalEncryptedVaultBackend>,
+    #[cfg(test)]
+    _dir: tempfile::TempDir,
+}
+
+impl CredentialStores {
+    pub(crate) fn new() -> Result<Self, crate::error::AppError> {
+        #[cfg(test)]
+        let dir = tempfile::tempdir()
+            .map_err(|_| crate::error::AppError::Database("isolated_vault_unavailable".into()))?;
+        #[cfg(test)]
+        let root = dir.path().to_path_buf();
+        #[cfg(not(test))]
+        let root = crate::config::get_app_config_dir();
+        Ok(Self {
+            local: std::sync::Arc::new(local_vault::LocalEncryptedVaultBackend::new(
+                root.join("credential-vault"),
+            )),
+            #[cfg(test)]
+            _dir: dir,
+        })
+    }
+}

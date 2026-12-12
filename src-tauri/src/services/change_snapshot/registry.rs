@@ -384,6 +384,9 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     read_only("list_wsl_distros"),
     write("preview_wsl_config_sync", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
     write("apply_wsl_config_sync", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
+    read_only("get_provider_header_summary"),
+    write("retry_provider_headers", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
+    write("probe_codex_draft", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
     write("probe_saved_model", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
     read_only("get_codex_reload_status"),
 
