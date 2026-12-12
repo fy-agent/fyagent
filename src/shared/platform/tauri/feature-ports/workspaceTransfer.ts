@@ -1,32 +1,49 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import type {
-  RemotePushApplyResult,
-  RemotePushPreviewResult,
-  RemotePushRequest,
-  SaveSshPushProfileRequest,
-  SshConnectionTestResult,
-  SshHostEntry,
-  SshPushProfile,
-  SshTargetSpec,
-  WorkspacePackExportOptions,
-  WorkspacePackExportOutcome,
-  WorkspacePackExportPreview,
-  WorkspacePackExportRequest,
-  WorkspacePackImportOutcome,
-  WorkspacePackImportPreview,
-  WorkspacePackImportRequest,
-  WorkspacePackInspectRequest,
-  WorkspaceTransferPort,
-  WslEnvironmentStatus,
-  WslSyncRequest,
+import {
+  WorkspacePackExportError,
+  classifyWorkspacePackExportError,
+  normalizeWorkspacePackDefaultName,
+  type RemotePushApplyResult,
+  type RemotePushPreviewResult,
+  type RemotePushRequest,
+  type SaveSshPushProfileRequest,
+  type SshConnectionTestResult,
+  type SshHostEntry,
+  type SshPushProfile,
+  type SshTargetSpec,
+  type WorkspacePackExportOptions,
+  type WorkspacePackExportOutcome,
+  type WorkspacePackExportPreview,
+  type WorkspacePackExportRequest,
+  type WorkspacePackImportOutcome,
+  type WorkspacePackImportPreview,
+  type WorkspacePackImportRequest,
+  type WorkspacePackInspectRequest,
+  type WorkspaceTransferPort,
+  type WslEnvironmentStatus,
+  type WslSyncRequest,
 } from "../../../features/workspace-transfer";
+
+function validateExportOutcome(
+  outcome: WorkspacePackExportOutcome,
+): WorkspacePackExportOutcome {
+  if (
+    typeof outcome !== "object" ||
+    outcome === null ||
+    typeof outcome.path !== "string" ||
+    outcome.path.trim().length === 0
+  ) {
+    throw new WorkspacePackExportError("workspace_pack_export_unknown");
+  }
+  return outcome;
+}
 
 export function createWorkspaceTransferPort(): WorkspaceTransferPort {
   return {
     pickExportPath: (defaultName: string) =>
       invoke<string | null>("pick_workspace_pack_export_path", {
-        defaultName,
+        defaultName: normalizeWorkspacePackDefaultName(defaultName),
       }),
     pickImportFile: () => invoke<string | null>("pick_workspace_pack_file"),
     previewExport: (options: WorkspacePackExportOptions) =>
@@ -34,7 +51,15 @@ export function createWorkspaceTransferPort(): WorkspaceTransferPort {
         options,
       }),
     exportPack: (request: WorkspacePackExportRequest) =>
-      invoke<WorkspacePackExportOutcome>("export_workspace_pack", { request }),
+      invoke<WorkspacePackExportOutcome>("export_workspace_pack", {
+        request,
+      }).then(validateExportOutcome, (error) => {
+        const classified = classifyWorkspacePackExportError(error);
+        throw new WorkspacePackExportError(
+          classified.code,
+          classified.safeValidationMessage,
+        );
+      }),
     inspectPack: (request: WorkspacePackInspectRequest) =>
       invoke<WorkspacePackImportPreview>("inspect_workspace_pack", { request }),
     applyImport: (request: WorkspacePackImportRequest) =>

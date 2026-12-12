@@ -1,0 +1,552 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  BatchSetupCommandError,
+  type OpenCodeSaveModelsRequest,
+  type ProviderQuickSetupRequest,
+} from "@/shared/features/models";
+import { OmpPortError, ompErrorReceipt } from "@/shared/features/omp";
+import {
+  WorkspacePackExportError,
+  type WorkspacePackExportRequest,
+} from "@/shared/features/workspace-transfer";
+import {
+  createWriteRequest,
+  extractTargetReceipt,
+  type TargetReceipt,
+  type WriteRequest,
+} from "@/shared/features/write-receipts";
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+
+const SNAPSHOT_ID = "11111111-1111-4111-8111-111111111111";
+const OP_ID = "26e22460-74e1-4df4-811f-267327f24354";
+const DIGEST_UUID = "9b54f7be-8b0c-4a34-974f-703f6743c0c1";
+
+function ompSavedWire(receipt?: TargetReceipt) {
+  return {
+    ...(receipt?.snapshotId ? { snapshotId: receipt.snapshotId } : {}),
+    ...(receipt ? { receipt } : {}),
+    modelsPath: "~/.omp/agent/models.yml",
+    configPath: "~/.omp/agent/config.yml",
+    modelsRevision: "rev-models-2",
+    configRevision: "rev-config-2",
+    provider: {
+      id: "fyagent-example",
+      baseUrl: "https://example.invalid/v1",
+      api: "openai-completions",
+      auth: "apiKey",
+      hasApiKey: true,
+      hasCommandKey: false,
+      models: [{ id: "model-a", name: null }],
+    },
+    defaultModel: "fyagent-example/model-a",
+    modelsWritten: true,
+    configWritten: true,
+  };
+}
+
+describe("#500 native write-receipt and export port contracts", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+  });
+
+  describe("apply_omp_save", () => {
+    it("sends top-level write on retryable saves, supports missing-file first creation and no-op confirmed receipts", async () => {
+      const { createOmpModelsPort } = await import(
+        "@/shared/platform/tauri/feature-ports/ompModels"
+      );
+      const port = createOmpModelsPort();
+      const write: WriteRequest = {
+        operationId: OP_ID,
+        requestDigest: "plan-digest-1",
+        targetId: "omp",
+        expectedRevision: "missing|missing",
+        previewId: "plan-id-1",
+      };
+      const receipt: TargetReceipt = {
+        targetId: "omp",
+        stage: "Readback",
+        reason: "confirmed",
+        outcome: "confirmed",
+        beforeRevision: "missing|missing",
+        afterRevision: "rev-models-2|rev-config-2",
+        snapshotId: SNAPSHOT_ID,
+      };
+      invoke.mockResolvedValueOnce(ompSavedWire(receipt));
+
+      const result = await port.applySave(
+        { planId: "plan-id-1", planDigest: "plan-digest-1" },
+        write,
+      );
+      expect(invoke).toHaveBeenCalledWith("apply_omp_save", {
+        plan: { planId: "plan-id-1", planDigest: "plan-digest-1" },
+        write,
+      });
+      expect(result.receipt).toEqual(receipt);
+
+      // Confirmed no-op without snapshotId is valid
+      const noopReceipt: TargetReceipt = {
+        targetId: "omp",
+        stage: "Readback",
+        reason: "confirmed",
+        outcome: "confirmed",
+        beforeRevision: "rev-models-2|rev-config-2",
+        afterRevision: "rev-models-2|rev-config-2",
+      };
+      invoke.mockResolvedValueOnce(ompSavedWire(noopReceipt));
+      const noopResult = await port.applySave({
+        planId: "plan-id-2",
+        planDigest: "plan-digest-2",
+      });
+      expect(invoke).toHaveBeenLastCalledWith("apply_omp_save", {
+        plan: { planId: "plan-id-2", planDigest: "plan-digest-2" },
+      });
+      expect(noopResult.receipt).toEqual(noopReceipt);
+    });
+
+    it("rejects invalid WriteRequest metadata before invoke", async () => {
+      const { createOmpModelsPort } = await import(
+        "@/shared/platform/tauri/feature-ports/ompModels"
+      );
+      const port = createOmpModelsPort();
+      const baseWrite: WriteRequest = {
+        operationId: OP_ID,
+        requestDigest: "plan-digest-1",
+        targetId: "omp",
+        expectedRevision: "missing|missing",
+        previewId: "plan-id-1",
+      };
+      for (const bad of [
+        { ...baseWrite, targetId: "opencode" },
+        { ...baseWrite, previewId: "other-plan" },
+        { ...baseWrite, requestDigest: "other-digest" },
+        { ...baseWrite, operationId: "" },
+        { ...baseWrite, operationId: "bad\nid" },
+        { ...baseWrite, expectedRevision: "a".repeat(513) },
+      ]) {
+        await expect(
+          port.applySave(
+            { planId: "plan-id-1", planDigest: "plan-digest-1" },
+            bad,
+          ),
+        ).rejects.toThrow(OmpPortError);
+      }
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it("preserves parsed rejection receipts and never treats unparseable rejections or non-confirmed fulfillments as safe", async () => {
+      const { createOmpModelsPort } = await import(
+        "@/shared/platform/tauri/feature-ports/ompModels"
+      );
+      const port = createOmpModelsPort();
+
+      const rollbackVerified: TargetReceipt = {
+        targetId: "omp",
+        stage: "Write",
+        reason: "write_failed",
+        outcome: "rollback_verified",
+        beforeRevision: "missing|missing",
+        afterRevision: "missing|missing",
+      };
+      invoke.mockRejectedValueOnce({ receipt: rollbackVerified });
+      try {
+        await port.applySave({ planId: "p1", planDigest: "d1" });
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect(err).toBeInstanceOf(OmpPortError);
+        expect(ompErrorReceipt(err)).toEqual(rollbackVerified);
+      }
+
+      const rollbackFailed: TargetReceipt = {
+        targetId: "omp",
+        stage: "Rollback",
+        reason: "rollback_failed",
+        outcome: "rollback_failed",
+        beforeRevision: "missing|missing",
+      };
+      invoke.mockRejectedValueOnce({ receipt: rollbackFailed });
+      try {
+        await port.applySave({ planId: "p1", planDigest: "d1" });
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect(ompErrorReceipt(err)).toEqual(rollbackFailed);
+      }
+
+      // Unparseable transport rejection -> no fabricated not_written receipt
+      invoke.mockRejectedValueOnce("IPC transport dropped sk-secret-123");
+      try {
+        await port.applySave({ planId: "p1", planDigest: "d1" });
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect(err).toBeInstanceOf(OmpPortError);
+        expect((err as OmpPortError).code).toBe("unknown");
+        expect(ompErrorReceipt(err)).toBeNull();
+        expect(String(err)).not.toContain("sk-secret-123");
+      }
+
+      // Non-confirmed receipt on fulfilled response must NEVER be treated as confirmed success
+      invoke.mockResolvedValueOnce(
+        ompSavedWire({
+          targetId: "omp",
+          stage: "Readback",
+          reason: "readback_failed",
+          outcome: "unknown",
+          beforeRevision: "missing|missing",
+        }),
+      );
+      await expect(
+        port.applySave({ planId: "p1", planDigest: "d1" }),
+      ).rejects.toThrow(OmpPortError);
+    });
+  });
+
+  describe("save_opencode_models", () => {
+    const request: OpenCodeSaveModelsRequest = {
+      providerId: "gateway",
+      providerName: "Gateway",
+      baseUrl: "https://example.invalid/v1",
+      apiKey: "oc-secret-key",
+      selectedModelIds: ["model-a"],
+      expectedRevision: "oc-rev-1",
+    };
+
+    it("forwards write, parses receipt on saved, and preserves code + receipt on rejection", async () => {
+      const { createModelFeaturePorts } = await import(
+        "@/shared/platform/tauri/feature-ports/models"
+      );
+      const port = createModelFeaturePorts().opencodeModels;
+      const write: WriteRequest = {
+        operationId: OP_ID,
+        requestDigest: DIGEST_UUID,
+        targetId: "opencode",
+        expectedRevision: "oc-rev-1",
+        previewId: OP_ID,
+      };
+      const receipt: TargetReceipt = {
+        targetId: "opencode",
+        stage: "Readback",
+        reason: "confirmed",
+        outcome: "confirmed",
+        beforeRevision: "oc-rev-1",
+        afterRevision: "oc-rev-2",
+        snapshotId: SNAPSHOT_ID,
+      };
+      invoke.mockResolvedValueOnce({
+        state: "saved",
+        snapshotId: SNAPSHOT_ID,
+        revision: "oc-rev-2",
+        modelCount: 1,
+        createdEntries: 1,
+        updatedEntries: 0,
+        receipt,
+      });
+
+      const saved = await port.saveModels(request, write);
+      expect(invoke).toHaveBeenCalledWith("save_opencode_models", {
+        request,
+        write,
+      });
+      expect(saved).toMatchObject({ state: "saved", receipt });
+
+      // Rejection with { code, receipt } retains both
+      const rejectedReceipt: TargetReceipt = {
+        targetId: "opencode",
+        stage: "Lock",
+        reason: "lock_unavailable",
+        outcome: "not_written",
+        beforeRevision: "oc-rev-1",
+      };
+      invoke.mockRejectedValueOnce({
+        code: "OPENCODE_WRITE_FAILED",
+        receipt: rejectedReceipt,
+      });
+      try {
+        await port.saveModels(request, write);
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe("OPENCODE_WRITE_FAILED");
+        expect(extractTargetReceipt(err)).toEqual(rejectedReceipt);
+      }
+
+      // Overwrite token binds previewId to token
+      const overwriteReq = { ...request, overwriteToken: "tok-1" };
+      await expect(port.saveModels(overwriteReq, write)).rejects.toThrow(
+        "OpenCode model request is invalid",
+      );
+    });
+
+    it("never treats malformed receipt or unknown fulfillment as success or not_written", async () => {
+      const { createModelFeaturePorts } = await import(
+        "@/shared/platform/tauri/feature-ports/models"
+      );
+      const port = createModelFeaturePorts().opencodeModels;
+
+      invoke.mockResolvedValueOnce({
+        state: "saved",
+        revision: "oc-rev-2",
+        modelCount: 1,
+        createdEntries: 1,
+        updatedEntries: 0,
+        receipt: {
+          targetId: "opencode",
+          stage: "Readback",
+          reason: "readback_failed",
+          outcome: "unknown",
+          beforeRevision: "oc-rev-1",
+        },
+      });
+      await expect(port.saveModels(request)).rejects.toThrow();
+
+      invoke.mockRejectedValueOnce({
+        code: "OPENCODE_WRITE_FAILED",
+        receipt: { targetId: "opencode", outcome: "not_written" },
+      });
+      try {
+        await port.saveModels(request);
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect(extractTargetReceipt(err)).toBeNull();
+      }
+    });
+  });
+
+  describe("apply_provider_quick_setup_with_result", () => {
+    const request: ProviderQuickSetupRequest = {
+      name: "Grok",
+      baseUrl: "https://example.invalid/v1",
+      apiKey: "grok-secret-key",
+      modelId: "grok-4",
+    };
+
+    it("forwards unversioned write, preserves receipt on success/failure, and degrades malformed receipt to unknown", async () => {
+      const { createModelFeaturePorts } = await import(
+        "@/shared/platform/tauri/feature-ports/models"
+      );
+      const port = createModelFeaturePorts().providers;
+      const write = createWriteRequest({
+        operationId: OP_ID,
+        requestDigest: DIGEST_UUID,
+        targetId: "grokbuild",
+        expectedRevision: "unversioned",
+      });
+      const confirmedReceipt: TargetReceipt = {
+        targetId: "grokbuild",
+        stage: "Readback",
+        reason: "confirmed",
+        outcome: "confirmed",
+        beforeRevision: "unversioned",
+        snapshotId: SNAPSHOT_ID,
+      };
+      invoke.mockResolvedValueOnce({
+        snapshotId: SNAPSHOT_ID,
+        value: { warnings: [] },
+        liveConfigChanged: true,
+        app: "grokbuild",
+        receipt: confirmedReceipt,
+      });
+
+      const ok = await port.applyQuickSetupWithResult(
+        request,
+        "grokbuild",
+        write,
+      );
+      expect(invoke).toHaveBeenCalledWith(
+        "apply_provider_quick_setup_with_result",
+        { request, app: "grokbuild", write },
+      );
+      expect(ok.receipt).toEqual(confirmedReceipt);
+
+      // Legacy code APPLY_FAILED_ROLLED_BACK paired with not_written receipt preserves receipt
+      const preWriteReceipt: TargetReceipt = {
+        targetId: "grokbuild",
+        stage: "PathPolicy",
+        reason: "path_rejected",
+        outcome: "not_written",
+        beforeRevision: "unversioned",
+      };
+      invoke.mockRejectedValueOnce({
+        code: "APPLY_FAILED_ROLLED_BACK",
+        receipt: preWriteReceipt,
+      });
+      try {
+        await port.applyQuickSetupWithResult(request, "grokbuild", write);
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe(
+          "APPLY_FAILED_ROLLED_BACK",
+        );
+        expect(extractTargetReceipt(err)).toEqual(preWriteReceipt);
+      }
+
+      // Malformed receipt with legacy APPLY_FAILED_ROLLED_BACK must NOT trust legacy code
+      invoke.mockRejectedValueOnce({
+        code: "APPLY_FAILED_ROLLED_BACK",
+        receipt: { bogus: true },
+      });
+      try {
+        await port.applyQuickSetupWithResult(request, "grokbuild", write);
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe(
+          "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+        );
+        expect(extractTargetReceipt(err)).toBeNull();
+      }
+    });
+  });
+
+  describe("apply_batch_provider_setup", () => {
+    const batchReq = {
+      apiKey: "batch-secret-key",
+      targets: [
+        {
+          target: "omp" as const,
+          providerId: "fyagent-demo",
+          providerName: "Demo",
+          baseUrl: "https://example.invalid/v1",
+          modelId: "model-a",
+        },
+      ],
+    };
+
+    it("forwards write, accepts per-target receipts, rejects applied+non-confirmed, and classifies command rejections", async () => {
+      const { createModelFeaturePorts } = await import(
+        "@/shared/platform/tauri/feature-ports/models"
+      );
+      const port = createModelFeaturePorts().providers;
+      const write = createWriteRequest({
+        operationId: OP_ID,
+        requestDigest: DIGEST_UUID,
+        targetId: "batch",
+        expectedRevision: "unversioned",
+      });
+      const receipt: TargetReceipt = {
+        targetId: "omp",
+        stage: "Readback",
+        reason: "confirmed",
+        outcome: "confirmed",
+        beforeRevision: "missing|missing",
+        afterRevision: "rev-2|rev-2",
+        snapshotId: SNAPSHOT_ID,
+      };
+      invoke.mockResolvedValueOnce({
+        outcomes: [
+          {
+            target: "omp",
+            status: "applied",
+            message: "ok",
+            paths: ["~/.omp/agent/models.yml"],
+            receipt,
+          },
+        ],
+      });
+
+      const res = await port.applyBatchSetup(batchReq, write);
+      expect(invoke).toHaveBeenCalledWith("apply_batch_provider_setup", {
+        request: batchReq,
+        write,
+      });
+      expect(res.outcomes[0]?.receipt).toEqual(receipt);
+
+      // Inconsistent status: applied with unknown receipt is rejected
+      invoke.mockResolvedValueOnce({
+        outcomes: [
+          {
+            target: "omp",
+            status: "applied",
+            message: "ok",
+            paths: ["~/.omp/agent/models.yml"],
+            receipt: { ...receipt, outcome: "unknown" },
+          },
+        ],
+      });
+      await expect(port.applyBatchSetup(batchReq, write)).rejects.toThrow(
+        "Batch provider apply result is unavailable",
+      );
+
+      // Command-level replay/state string errors become closed BatchSetupCommandError without leaking raw text
+      invoke.mockRejectedValueOnce("operation_conflict");
+      await expect(port.applyBatchSetup(batchReq, write)).rejects.toMatchObject(
+        {
+          name: "BatchSetupCommandError",
+          code: "operation_conflict",
+        },
+      );
+
+      invoke.mockRejectedValueOnce("raw backend secret batch-secret-key panic");
+      try {
+        await port.applyBatchSetup(batchReq, write);
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect(err).toBeInstanceOf(BatchSetupCommandError);
+        expect((err as BatchSetupCommandError).code).toBe("unknown");
+        expect(String(err)).not.toContain("batch-secret-key");
+      }
+    });
+  });
+
+  describe("workspaceTransfer export port", () => {
+    const exportReq: WorkspacePackExportRequest = {
+      targetPath: "/tmp/my-pack",
+      options: {
+        includeModels: true,
+        includeCustomTemplates: false,
+        includeMcp: false,
+        includePrompts: false,
+        includeSkills: false,
+        includeSessions: false,
+        includeApiKeys: false,
+        sessionMode: "full_dialogue",
+      },
+      passphrase: null,
+    };
+
+    it("enforces .fyagent-pack default filename and normalizes export error codes without leaking raw errors", async () => {
+      const { createWorkspaceTransferPort } = await import(
+        "@/shared/platform/tauri/feature-ports/workspaceTransfer"
+      );
+      const port = createWorkspaceTransferPort();
+
+      invoke.mockResolvedValueOnce("/tmp/custom.fyagent-pack");
+      await port.pickExportPath("my-backup");
+      expect(invoke).toHaveBeenLastCalledWith(
+        "pick_workspace_pack_export_path",
+        { defaultName: "my-backup.fyagent-pack" },
+      );
+
+      invoke.mockRejectedValueOnce(
+        "workspace_pack_overwrite_confirmation_required",
+      );
+      await expect(port.exportPack(exportReq)).rejects.toMatchObject({
+        name: "WorkspacePackExportError",
+        code: "workspace_pack_overwrite_confirmation_required",
+      });
+
+      invoke.mockRejectedValueOnce("workspace_pack_export_failed");
+      await expect(port.exportPack(exportReq)).rejects.toMatchObject({
+        name: "WorkspacePackExportError",
+        code: "workspace_pack_export_failed",
+      });
+
+      invoke.mockRejectedValueOnce("workspace_pack_export_unknown");
+      await expect(port.exportPack(exportReq)).rejects.toMatchObject({
+        name: "WorkspacePackExportError",
+        code: "workspace_pack_export_unknown",
+      });
+
+      invoke.mockRejectedValueOnce("IO panic with passphrase-secret-999");
+      try {
+        await port.exportPack(exportReq);
+        expect.unreachable("should reject");
+      } catch (err) {
+        expect(err).toBeInstanceOf(WorkspacePackExportError);
+        expect((err as WorkspacePackExportError).code).toBe(
+          "workspace_pack_export_unknown",
+        );
+        expect(String(err)).not.toContain("passphrase-secret-999");
+      }
+    });
+  });
+});

@@ -1,5 +1,101 @@
 import type { BatchSetupTargetId } from "./models";
 
+export const WORKSPACE_PACK_EXTENSION = ".fyagent-pack";
+
+export const WORKSPACE_PACK_EXPORT_ERROR_CODES = [
+  "workspace_pack_overwrite_confirmation_required",
+  "workspace_pack_export_failed",
+  "workspace_pack_export_unknown",
+] as const;
+export type WorkspacePackExportErrorCode =
+  (typeof WORKSPACE_PACK_EXPORT_ERROR_CODES)[number];
+
+const KNOWN_EXPORT_VALIDATION_MESSAGES = [
+  "请先选择迁移包保存路径",
+  "包含 API Key 或 MCP 凭证导出时必须设置加密口令（至少 6 位）",
+] as const;
+
+export class WorkspacePackExportError extends Error {
+  constructor(
+    readonly code: WorkspacePackExportErrorCode,
+    readonly safeValidationMessage?: string,
+  ) {
+    super(code);
+    this.name = "WorkspacePackExportError";
+  }
+}
+
+export function hasWorkspacePackExtension(filePath: string): boolean {
+  return filePath.trim().toLowerCase().endsWith(WORKSPACE_PACK_EXTENSION);
+}
+
+export function ensureWorkspacePackExtension(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (!trimmed) return trimmed;
+  return hasWorkspacePackExtension(trimmed)
+    ? trimmed
+    : `${trimmed}${WORKSPACE_PACK_EXTENSION}`;
+}
+
+export function normalizeWorkspacePackDefaultName(defaultName: string): string {
+  const trimmed = defaultName.trim();
+  const hasControl = [...trimmed].some((char) => {
+    const code = char.codePointAt(0) ?? 0;
+    return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+  });
+  if (
+    !trimmed ||
+    hasControl ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes(":")
+  ) {
+    return `fyagent-workspace${WORKSPACE_PACK_EXTENSION}`;
+  }
+  const withExt = ensureWorkspacePackExtension(trimmed);
+  if (withExt.length > 200) {
+    return `fyagent-workspace${WORKSPACE_PACK_EXTENSION}`;
+  }
+  return withExt;
+}
+
+export function classifyWorkspacePackExportError(error: unknown): {
+  code: WorkspacePackExportErrorCode;
+  safeValidationMessage?: string;
+} {
+  if (error instanceof WorkspacePackExportError) {
+    return {
+      code: error.code,
+      ...(error.safeValidationMessage
+        ? { safeValidationMessage: error.safeValidationMessage }
+        : {}),
+    };
+  }
+  const raw =
+    typeof error === "string"
+      ? error.trim()
+      : error instanceof Error
+        ? error.message.trim()
+        : "";
+  if (
+    raw === "workspace_pack_overwrite_confirmation_required" ||
+    raw === "workspace_pack_export_failed" ||
+    raw === "workspace_pack_export_unknown"
+  ) {
+    return { code: raw };
+  }
+  const knownValidation = KNOWN_EXPORT_VALIDATION_MESSAGES.find(
+    (item) => item === raw,
+  );
+  if (knownValidation) {
+    return {
+      code: "workspace_pack_export_failed",
+      safeValidationMessage: knownValidation,
+    };
+  }
+  return { code: "workspace_pack_export_unknown" };
+}
+
 export type SessionProjectionMode = "full_dialogue" | "compact_context";
 
 export interface PackSectionCounts {

@@ -448,15 +448,23 @@ describe("OpenCode subscription restoration", () => {
     await user.click(screen.getByRole("button", { name: "填入" }));
     await user.click(screen.getByRole("button", { name: "保存并应用" }));
     await waitFor(() =>
-      expect(ports.opencodeModels.saveModels).toHaveBeenCalledExactlyOnceWith({
-        providerId: secondApiProvider.id,
-        providerName: apiProvider.name,
-        baseUrl: "https://fixture.invalid/v1",
-        apiKey: "fixture-key",
-        selectedModelIds: ["new-model"],
-        removedModelIds: [],
-        expectedRevision: "restored-revision",
-      }),
+      expect(ports.opencodeModels.saveModels).toHaveBeenCalledExactlyOnceWith(
+        {
+          providerId: secondApiProvider.id,
+          providerName: apiProvider.name,
+          baseUrl: "https://fixture.invalid/v1",
+          apiKey: "fixture-key",
+          selectedModelIds: ["new-model"],
+          removedModelIds: [],
+          expectedRevision: "restored-revision",
+        },
+        expect.objectContaining({
+          operationId: expect.any(String),
+          requestDigest: expect.any(String),
+          targetId: "opencode",
+          expectedRevision: "restored-revision",
+        }),
+      ),
     );
     await waitFor(() =>
       expect(screen.getByLabelText("API Key")).toHaveValue(""),

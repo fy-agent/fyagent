@@ -1,5 +1,17 @@
 import { isChangeSnapshotId } from "../../../features/change-snapshots";
-import type { WorkBuddySubscriptionSourceResult } from "../../../features/models";
+import {
+  BatchSetupCommandError,
+  classifyBatchSetupCommandError,
+  type OpenCodeSaveModelsResult,
+  type ProviderMutationResult,
+  type ProviderQuickSetupFailureCode,
+  type ProviderSwitchResult,
+  type WorkBuddySubscriptionSourceResult,
+} from "../../../features/models";
+import {
+  WriteReceiptCommandError,
+  type WriteRequest,
+} from "../../../features/write-receipts";
 import { providerAggregationPorts } from "./providerAggregation";
 import {
   parseClaudeQuickSetupApplyRequest,
@@ -47,7 +59,6 @@ import {
   type SavedModelProbeRequest,
   type SavedModelProbeResult,
   type TargetModelSnapshot,
-  type WorkBuddySaveModelsResult,
 } from "../../../features/types";
 import {
   hasExactKeys,
@@ -56,6 +67,12 @@ import {
   isRecord,
   isStringArray,
 } from "./validation";
+import {
+  assertUnversionedWriteRequest,
+  assertWriteRequest,
+  parseRejectionReceipt,
+  parseTargetReceipt,
+} from "./writeReceipts";
 
 function parseSubscriptionSource(
   value: unknown,
@@ -538,7 +555,26 @@ function parseOpenCodeModelSnapshot(value: unknown): OpenCodeModelSnapshot {
   };
 }
 
-function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
+function assertOpenCodeWriteRequest(
+  request: OpenCodeSaveModelsRequest,
+  write: WriteRequest,
+): WriteRequest {
+  const checked = assertWriteRequest(write, "opencode");
+  const expectedRevision = request.expectedRevision ?? "missing";
+  const expectedPreviewId = request.overwriteToken ?? checked.operationId;
+  if (
+    checked.expectedRevision !== expectedRevision ||
+    checked.previewId !== expectedPreviewId
+  ) {
+    throw new Error("OpenCode model request is invalid");
+  }
+  return checked;
+}
+
+function parseRevisionedSaveResult(
+  value: unknown,
+  expectedTargetId?: string,
+): OpenCodeSaveModelsResult {
   if (!isRecord(value) || typeof value.state !== "string")
     throw new Error("Model save result is unavailable");
   if (value.state === "saved") {
@@ -546,7 +582,7 @@ function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
       !hasRequiredAndOptionalKeys(
         value,
         ["state", "revision", "modelCount", "createdEntries", "updatedEntries"],
-        ["snapshotId"],
+        ["snapshotId", "receipt"],
       ) ||
       (value.snapshotId != null && !isChangeSnapshotId(value.snapshotId)) ||
       typeof value.revision !== "string" ||
@@ -555,11 +591,30 @@ function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
       typeof value.updatedEntries !== "number"
     )
       throw new Error("Model save result is unavailable");
+    let receipt: ReturnType<typeof parseTargetReceipt> | undefined;
+    if (value.receipt !== undefined) {
+      receipt = parseTargetReceipt(value.receipt, expectedTargetId);
+      if (receipt.outcome !== "confirmed") {
+        throw new WriteReceiptCommandError({
+          name: "OpenCodeModelsCommandError",
+          message: "Model save result is unavailable",
+          receipt,
+        });
+      }
+      if (
+        typeof value.snapshotId === "string" &&
+        receipt.snapshotId !== undefined &&
+        receipt.snapshotId !== value.snapshotId
+      ) {
+        throw new Error("Model save result is unavailable");
+      }
+    }
     return {
       state: "saved",
       ...(value.snapshotId !== undefined
         ? { snapshotId: value.snapshotId }
         : {}),
+      ...(receipt !== undefined ? { receipt } : {}),
       revision: value.revision,
       modelCount: value.modelCount,
       createdEntries: value.createdEntries,
@@ -585,6 +640,112 @@ function parseRevisionedSaveResult(value: unknown): WorkBuddySaveModelsResult {
     return { state: "concurrent_modification" };
   }
   throw new Error("Model save result is unavailable");
+}
+
+function normalizeOpenCodeSaveError(error: unknown): Error {
+  if (error instanceof WriteReceiptCommandError) return error;
+  const code =
+    isRecord(error) &&
+    typeof error.code === "string" &&
+    /^[A-Z0-9_]{1,80}$/u.test(error.code)
+      ? error.code
+      : undefined;
+  const parsed = parseRejectionReceipt(error, "opencode");
+  if (parsed.status === "valid") {
+    return new WriteReceiptCommandError({
+      name: "OpenCodeModelsCommandError",
+      message: code ?? "opencode_save_failed",
+      code,
+      receipt: parsed.receipt,
+    });
+  }
+  if (parsed.status === "invalid") {
+    return new WriteReceiptCommandError({
+      name: "OpenCodeModelsCommandError",
+      message: "opencode_save_unknown",
+    });
+  }
+  return new WriteReceiptCommandError({
+    name: "OpenCodeModelsCommandError",
+    message: code ?? "opencode_save_unknown",
+    code,
+  });
+}
+
+const PROVIDER_QUICK_SETUP_FAILURE_CODES: readonly ProviderQuickSetupFailureCode[] =
+  ["APPLY_FAILED_ROLLED_BACK", "ROLLBACK_PARTIAL_STATE_UNKNOWN"];
+
+function parseProviderQuickSetupResult(
+  raw: unknown,
+  app: Exclude<ProviderAppId, "claude">,
+): ProviderMutationResult<ProviderSwitchResult> {
+  if (!isRecord(raw)) {
+    throw new WriteReceiptCommandError({
+      name: "ProviderQuickSetupPortError",
+      message: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+      code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+    });
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(raw, "receipt") &&
+    raw.receipt !== undefined
+  ) {
+    let receipt: ReturnType<typeof parseTargetReceipt>;
+    try {
+      receipt = parseTargetReceipt(raw.receipt, app);
+    } catch {
+      throw new WriteReceiptCommandError({
+        name: "ProviderQuickSetupPortError",
+        message: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+        code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+      });
+    }
+    if (receipt.outcome !== "confirmed") {
+      throw new WriteReceiptCommandError({
+        name: "ProviderQuickSetupPortError",
+        message: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+        code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+        receipt,
+      });
+    }
+    return {
+      ...(raw as unknown as ProviderMutationResult<ProviderSwitchResult>),
+      receipt,
+    };
+  }
+  return raw as unknown as ProviderMutationResult<ProviderSwitchResult>;
+}
+
+function normalizeProviderQuickSetupError(
+  error: unknown,
+  app: Exclude<ProviderAppId, "claude">,
+): Error {
+  if (error instanceof WriteReceiptCommandError) return error;
+  const code =
+    isRecord(error) && isOneOf(error.code, PROVIDER_QUICK_SETUP_FAILURE_CODES)
+      ? error.code
+      : undefined;
+  const parsed = parseRejectionReceipt(error, [app, "provider"]);
+  if (parsed.status === "valid") {
+    return new WriteReceiptCommandError({
+      name: "ProviderQuickSetupPortError",
+      message: code ?? "provider_quick_setup_failed",
+      code,
+      receipt: parsed.receipt,
+    });
+  }
+  if (parsed.status === "invalid") {
+    return new WriteReceiptCommandError({
+      name: "ProviderQuickSetupPortError",
+      message: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+      code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+    });
+  }
+  return new WriteReceiptCommandError({
+    name: "ProviderQuickSetupPortError",
+    message: code ?? "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+    code,
+  });
 }
 
 function parsePublicConnection(value: unknown): ApiConnection {
@@ -947,7 +1108,11 @@ function parseBatchApplyResult(value: unknown): BatchProviderApplyResult {
   const outcomes = value.outcomes.map((item) => {
     if (
       !isRecord(item) ||
-      !hasExactKeys(item, ["target", "status", "message", "paths"]) ||
+      !hasRequiredAndOptionalKeys(
+        item,
+        ["target", "status", "message", "paths"],
+        ["receipt"],
+      ) ||
       !isOneOf(item.target, BATCH_SETUP_TARGET_IDS) ||
       !isOneOf(item.status, ["applied", "failed"] as const) ||
       typeof item.message !== "string" ||
@@ -955,11 +1120,23 @@ function parseBatchApplyResult(value: unknown): BatchProviderApplyResult {
     ) {
       throw new Error("Batch provider apply result is unavailable");
     }
+    let receipt: ReturnType<typeof parseTargetReceipt> | undefined;
+    if (item.receipt !== undefined) {
+      try {
+        receipt = parseTargetReceipt(item.receipt, item.target);
+      } catch {
+        throw new Error("Batch provider apply result is unavailable");
+      }
+      if (item.status === "applied" && receipt.outcome !== "confirmed") {
+        throw new Error("Batch provider apply result is unavailable");
+      }
+    }
     return {
       target: item.target,
       status: item.status,
       message: item.message,
       paths: item.paths,
+      ...(receipt !== undefined ? { receipt } : {}),
     };
   });
   return { outcomes };
@@ -1060,12 +1237,35 @@ export function createModelFeaturePorts(): Pick<
             request: assertBatchPreviewRequest(request),
           }),
         ),
-      applyBatchSetup: async (request: BatchProviderApplyRequest) =>
-        parseBatchApplyResult(
-          await invoke<unknown>("apply_batch_provider_setup", {
-            request: assertBatchApplyRequest(request),
-          }),
-        ),
+      applyBatchSetup: async (
+        request: BatchProviderApplyRequest,
+        write?: WriteRequest,
+      ) => {
+        const checkedRequest = assertBatchApplyRequest(request);
+        const checkedWrite =
+          write !== undefined
+            ? assertUnversionedWriteRequest(write, "batch")
+            : undefined;
+        try {
+          const raw = await invoke<unknown>(
+            "apply_batch_provider_setup",
+            checkedWrite
+              ? { request: checkedRequest, write: checkedWrite }
+              : { request: checkedRequest },
+          );
+          return parseBatchApplyResult(raw);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message === "Batch provider apply result is unavailable"
+          ) {
+            throw error;
+          }
+          throw new BatchSetupCommandError(
+            classifyBatchSetupCommandError(error),
+          );
+        }
+      },
       getModelHealthOverview: async () =>
         parseModelHealthOverview(
           await invoke<unknown>("get_model_health_overview"),
@@ -1124,13 +1324,25 @@ export function createModelFeaturePorts(): Pick<
         (
           await import("./managedSubscriptions")
         ).managedProviderPorts.restoreManagedProxy(app),
-      applyQuickSetupWithResult: (request, app) => {
+      applyQuickSetupWithResult: (request, app, write) => {
         if (app === "claude")
           throw new Error("请通过 Claude Code 模型设置保存配置");
-        return invoke("apply_provider_quick_setup_with_result", {
-          request: assertQuickSetupRequest(request, app),
-          app,
-        });
+        const checkedRequest = assertQuickSetupRequest(request, app);
+        const checkedWrite =
+          write !== undefined
+            ? assertUnversionedWriteRequest(write, app)
+            : undefined;
+        return invoke<ProviderMutationResult<ProviderSwitchResult>>(
+          "apply_provider_quick_setup_with_result",
+          checkedWrite
+            ? { request: checkedRequest, app, write: checkedWrite }
+            : { request: checkedRequest, app },
+        ).then(
+          (raw) => parseProviderQuickSetupResult(raw, app),
+          (error) => {
+            throw normalizeProviderQuickSetupError(error, app);
+          },
+        );
       },
       fetchModels: async (baseUrl, apiKey) =>
         parseFetchedModelRefs(
@@ -1189,12 +1401,31 @@ export function createModelFeaturePorts(): Pick<
             request: assertOpenCodeFetchRequest(request),
           }),
         ),
-      saveModels: async (request) =>
-        parseRevisionedSaveResult(
-          await invoke<unknown>("save_opencode_models", {
-            request: assertOpenCodeSaveRequest(request),
-          }),
-        ),
+      saveModels: async (request, write) => {
+        const checkedRequest = assertOpenCodeSaveRequest(request);
+        const checkedWrite =
+          write !== undefined
+            ? assertOpenCodeWriteRequest(checkedRequest, write)
+            : undefined;
+        try {
+          const raw = await invoke<unknown>(
+            "save_opencode_models",
+            checkedWrite
+              ? { request: checkedRequest, write: checkedWrite }
+              : { request: checkedRequest },
+          );
+          return parseRevisionedSaveResult(raw, "opencode");
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message === "Model save result is unavailable" &&
+            !(error instanceof WriteReceiptCommandError)
+          ) {
+            throw error;
+          }
+          throw normalizeOpenCodeSaveError(error);
+        }
+      },
       checkReachability: invokeReachability,
       checkModel: invokeModelProbe,
       getModelProbeStatus: invokeModelProbeStatus,

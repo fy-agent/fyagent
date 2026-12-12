@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import {
   BATCH_CONFIGURABLE_TARGETS,
@@ -12,6 +12,7 @@ import {
 } from "../../domain/configuration/presets/desktopPresetTemplates";
 import type { ApiProtocol } from "../../domain/configuration/providerApi";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
+import { classifyBatchSetupCommandError } from "../../shared/features/models";
 import { useFeatures } from "../../shared/features/provider";
 import {
   featureKeys,
@@ -22,6 +23,7 @@ import type {
   BatchSetupTargetId,
   BatchTargetOutcome,
 } from "../../shared/features/types";
+import type { WriteRequest } from "../../shared/features/write-receipts";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
@@ -32,6 +34,12 @@ import {
   Input,
   Spinner,
 } from "../../shared/ui/primitives";
+import {
+  buildBatchSetupWriteRequest,
+  describeBatchCommandError,
+  describeBatchTargetOutcome,
+  type BatchCommandErrorView,
+} from "./writeReceipts";
 
 const TARGET_LABEL_MAP: Readonly<Record<BatchSetupTargetId, string>> =
   Object.fromEntries(
@@ -100,6 +108,16 @@ export function PresetBatchDrawer({
   const [outcomes, setOutcomes] = useState<BatchTargetOutcome[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [commandError, setCommandError] =
+    useState<BatchCommandErrorView | null>(null);
+  const [batchBlocked, setBatchBlocked] = useState(false);
+  const writeLockRef = useRef(false);
+  const apiKeyRevisionRef = useRef(0);
+  const previewEpochRef = useRef(0);
+  const pendingBatchWriteRef = useRef<{
+    signature: string;
+    write: WriteRequest;
+  } | null>(null);
 
   // Custom template editor state
   const [templateForm, setTemplateForm] = useState<TemplateFormState | null>(
@@ -145,17 +163,22 @@ export function PresetBatchDrawer({
     [checkedTargets, selectedPreset],
   );
 
-  const handleSelectPreset = (id: string) => {
-    setSelectedPresetId(id);
+  const resetBatchSubmitState = () => {
+    pendingBatchWriteRef.current = null;
     setPreviewItems(null);
     setOutcomes(null);
     setError(null);
+    setCommandError(null);
+    setBatchBlocked(false);
+  };
+
+  const handleSelectPreset = (id: string) => {
+    setSelectedPresetId(id);
+    resetBatchSubmitState();
   };
 
   const toggleTarget = (id: BatchSetupTargetId, next: boolean) => {
-    setPreviewItems(null);
-    setOutcomes(null);
-    setError(null);
+    resetBatchSubmitState();
     setCheckedTargets((prev) =>
       next
         ? prev.includes(id)
@@ -189,10 +212,8 @@ export function PresetBatchDrawer({
       });
       setTemplateForm(null);
       handleSelectPreset(saved.id);
-    } catch (err) {
-      setTemplateError(
-        err instanceof Error ? err.message : "保存自定义模板失败",
-      );
+    } catch {
+      setTemplateError("保存自定义模板失败，请检查填写内容后重试。");
     } finally {
       setTemplateSaving(false);
     }
@@ -209,16 +230,15 @@ export function PresetBatchDrawer({
       if (selectedPresetId === template.id) {
         handleSelectPreset(DESKTOP_PRESET_TEMPLATES[0].id);
       }
-    } catch (err) {
-      setTemplateError(
-        err instanceof Error ? err.message : "删除自定义模板失败",
-      );
+    } catch {
+      setTemplateError("删除自定义模板失败，请稍后重试。");
     } finally {
       setTemplateSaving(false);
     }
   };
 
   const handlePreview = async () => {
+    if (writeLockRef.current || busy || batchBlocked) return;
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
       setError("请先粘贴 API Key");
@@ -230,10 +250,13 @@ export function PresetBatchDrawer({
     }
     setBusy(true);
     setError(null);
+    setCommandError(null);
     setOutcomes(null);
+    pendingBatchWriteRef.current = null;
     try {
       const targets = buildBatchTargetSpecs(selectedPreset, effectiveTargets);
       const result = await ports.providers.previewBatchSetup({ targets });
+      previewEpochRef.current += 1;
       setPreviewItems(result.items);
     } catch {
       setError("无法生成批量配置预览，请检查配置文件权限后重试。");
@@ -270,7 +293,24 @@ export function PresetBatchDrawer({
     ]);
   };
 
+  const handleRecheck = async () => {
+    if (writeLockRef.current || busy) return;
+    setBusy(true);
+    try {
+      await invalidateModelQueries();
+      pendingBatchWriteRef.current = null;
+      setBatchBlocked(false);
+      setCommandError(null);
+      setError(null);
+      setPreviewItems(null);
+      setOutcomes(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleApply = async (overrideTargets?: BatchSetupTargetId[]) => {
+    if (writeLockRef.current || busy || batchBlocked) return;
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
       setError("请先粘贴 API Key");
@@ -287,37 +327,73 @@ export function PresetBatchDrawer({
       setError("当前所选目标均存在前置阻塞项，请先处理预览中的提示。");
       return;
     }
+    writeLockRef.current = true;
     setBusy(true);
     setError(null);
+    setCommandError(null);
+    const submitSignature = `${previewEpochRef.current}:${apiKeyRevisionRef.current}:${selectedPreset.id}:${readyTargets.join(",")}`;
+    const write =
+      pendingBatchWriteRef.current?.signature === submitSignature
+        ? pendingBatchWriteRef.current.write
+        : buildBatchSetupWriteRequest();
+    pendingBatchWriteRef.current = { signature: submitSignature, write };
     try {
       const specs = buildBatchTargetSpecs(selectedPreset, readyTargets);
-      const res = await ports.providers.applyBatchSetup({
-        apiKey: trimmedKey,
-        targets: specs,
-      });
+      const res = await ports.providers.applyBatchSetup(
+        {
+          apiKey: trimmedKey,
+          targets: specs,
+        },
+        write,
+      );
       setOutcomes(res.outcomes);
-      if (res.outcomes.some((o) => o.status === "applied")) {
+      const views = res.outcomes.map(describeBatchTargetOutcome);
+      if (views.some((view) => view.confirmed)) {
         markFirstUseGuideCompleted(queryClient, ports);
       }
-      if (res.outcomes.every((o) => o.status === "applied")) {
+      if (views.every((view) => view.confirmed)) {
+        pendingBatchWriteRef.current = null;
         setApiKey("");
+      } else if (views.some((view) => view.blocksRetry)) {
+        pendingBatchWriteRef.current = null;
       }
       await invalidateModelQueries();
-    } catch {
-      setError("未能完成批量配置，原文件未改动。");
+    } catch (err) {
+      const code = classifyBatchSetupCommandError(err);
+      const view = describeBatchCommandError(code);
+      setCommandError(view);
+      if (view.blocksWrites) {
+        pendingBatchWriteRef.current = null;
+        setBatchBlocked(true);
+      } else if (!view.canRetrySameSubmit) {
+        pendingBatchWriteRef.current = null;
+      }
     } finally {
+      writeLockRef.current = false;
       setBusy(false);
     }
   };
 
-  const failedTargets =
-    outcomes?.filter((o) => o.status === "failed").map((o) => o.target) ?? [];
+  const outcomeEntries = useMemo(
+    () =>
+      outcomes?.map((outcome) => ({
+        outcome,
+        view: describeBatchTargetOutcome(outcome),
+      })) ?? null,
+    [outcomes],
+  );
+
+  const retryableFailedTargets =
+    outcomeEntries
+      ?.filter((entry) => entry.view.canRetry)
+      .map((entry) => entry.outcome.target) ?? [];
+
+  const blockedOutcomeEntries =
+    outcomeEntries?.filter((entry) => entry.view.blocksRetry) ?? [];
 
   const handleClose = () => {
     setApiKey("");
-    setPreviewItems(null);
-    setOutcomes(null);
-    setError(null);
+    resetBatchSubmitState();
     setTemplateForm(null);
     setTemplateError(null);
     onOpenChange(false);
@@ -331,9 +407,7 @@ export function PresetBatchDrawer({
       onOpenChange={(next) => {
         if (!next) {
           setApiKey("");
-          setPreviewItems(null);
-          setOutcomes(null);
-          setError(null);
+          resetBatchSubmitState();
           setTemplateForm(null);
           setTemplateError(null);
         }
@@ -344,21 +418,46 @@ export function PresetBatchDrawer({
       actions={
         <>
           <Button onClick={handleClose}>关闭</Button>
-          {outcomes && failedTargets.length > 0 ? (
+          {batchBlocked ? (
             <Button
               className="fy-control-button-primary"
               disabled={busy}
-              onClick={() => void handleApply(failedTargets)}
+              onClick={() => void handleRecheck()}
             >
-              重试失败项 ({failedTargets.length})
+              重新检查
+            </Button>
+          ) : outcomes && retryableFailedTargets.length > 0 ? (
+            <>
+              {blockedOutcomeEntries.length > 0 ? (
+                <Button disabled={busy} onClick={() => void handleRecheck()}>
+                  重新检查
+                </Button>
+              ) : null}
+              <Button
+                className="fy-control-button-primary"
+                disabled={busy}
+                onClick={() => void handleApply(retryableFailedTargets)}
+              >
+                重试失败项 ({retryableFailedTargets.length})
+              </Button>
+            </>
+          ) : outcomes && blockedOutcomeEntries.length > 0 ? (
+            <Button
+              className="fy-control-button-primary"
+              disabled={busy}
+              onClick={() => void handleRecheck()}
+            >
+              重新检查
             </Button>
           ) : previewItems ? (
             <>
               <Button
                 disabled={busy}
                 onClick={() => {
+                  pendingBatchWriteRef.current = null;
                   setPreviewItems(null);
                   setOutcomes(null);
+                  setCommandError(null);
                 }}
               >
                 返回修改
@@ -368,7 +467,11 @@ export function PresetBatchDrawer({
                 disabled={busy}
                 onClick={() => void handleApply()}
               >
-                {busy ? "正在写入…" : "确认一键写入"}
+                {busy
+                  ? "正在写入…"
+                  : commandError?.canRetrySameSubmit
+                    ? "重试写入"
+                    : "确认一键写入"}
               </Button>
             </>
           ) : (
@@ -616,10 +719,9 @@ export function PresetBatchDrawer({
               type="password"
               value={apiKey}
               onChange={(e) => {
+                apiKeyRevisionRef.current += 1;
                 setApiKey(e.target.value);
-                setPreviewItems(null);
-                setOutcomes(null);
-                setError(null);
+                resetBatchSubmitState();
               }}
               placeholder={`粘贴 ${selectedPreset.name} 的 API Key`}
               autoComplete="off"
@@ -659,6 +761,11 @@ export function PresetBatchDrawer({
         ) : null}
 
         {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
+        {commandError ? (
+          <InlineNotice tone={commandError.tone}>
+            {commandError.message}
+          </InlineNotice>
+        ) : null}
 
         {previewItems && !outcomes ? (
           <section
@@ -692,25 +799,31 @@ export function PresetBatchDrawer({
           </section>
         ) : null}
 
-        {outcomes ? (
+        {outcomeEntries ? (
           <section
             className="fy-preset-batch-outcomes"
             aria-label="批量写入结果"
           >
             <strong>执行结果</strong>
+            {blockedOutcomeEntries.length > 0 ? (
+              <InlineNotice tone="error">
+                部分应用恢复未完成或结果待确认，已暂停直接重复写入，请先核对受影响文件并点击“重新检查”。
+              </InlineNotice>
+            ) : null}
             <ul>
-              {outcomes.map((outcome) => (
+              {outcomeEntries.map(({ outcome, view }) => (
                 <li
                   key={outcome.target}
                   className="fy-preset-batch-outcome-row"
                 >
-                  <Badge
-                    tone={outcome.status === "applied" ? "accent" : "warning"}
-                  >
-                    {outcome.status === "applied" ? "已生效" : "失败已回滚"}
-                  </Badge>
+                  <Badge tone={view.badgeTone}>{view.badgeLabel}</Badge>
                   <strong>{TARGET_LABEL_MAP[outcome.target]}</strong>
-                  <span>{outcome.message}</span>
+                  <span>
+                    {view.summary}
+                    {view.blocksRetry && outcome.paths.length > 0
+                      ? `（受影响文件：${outcome.paths.join(" , ")}）`
+                      : ""}
+                  </span>
                 </li>
               ))}
             </ul>

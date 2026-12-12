@@ -22,6 +22,11 @@ import type { ProviderAppId } from "@/shared/features/models";
 import { FeatureProvider } from "@/shared/features/provider";
 import type { AgentCatalogResult } from "@/shared/features/types";
 import type { ChangeJobSnapshot } from "@/shared/features/change-plans";
+import {
+  WriteReceiptCommandError,
+  type TargetReceipt,
+  type WriteRequest,
+} from "@/shared/features/write-receipts";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
 import {
@@ -746,6 +751,12 @@ describe("Models page", () => {
           providerName: "New Gateway",
           selectedModelIds: ["new-model"],
         }),
+        expect.objectContaining({
+          operationId: expect.any(String),
+          requestDigest: expect.any(String),
+          targetId: "opencode",
+          expectedRevision: "builtin-revision",
+        }),
       ),
     );
   });
@@ -804,6 +815,12 @@ describe("Models page", () => {
         expect.objectContaining({
           providerId: "custom-exact-id",
           providerName: "Gateway",
+        }),
+        expect.objectContaining({
+          operationId: expect.any(String),
+          requestDigest: expect.any(String),
+          targetId: "opencode",
+          expectedRevision: "r1",
         }),
       ),
     );
@@ -865,15 +882,23 @@ describe("Models page", () => {
     );
     await user.click(screen.getByRole("button", { name: "保存并应用" }));
     await waitFor(() =>
-      expect(ports.opencodeModels.saveModels).toHaveBeenCalledWith({
-        providerId: null,
-        providerName: "Gateway",
-        baseUrl: "https://gateway.example.test/v1",
-        apiKey: secret,
-        selectedModelIds: ["gpt-4o"],
-        removedModelIds: [],
-        expectedRevision: "revision-1",
-      }),
+      expect(ports.opencodeModels.saveModels).toHaveBeenCalledWith(
+        {
+          providerId: null,
+          providerName: "Gateway",
+          baseUrl: "https://gateway.example.test/v1",
+          apiKey: secret,
+          selectedModelIds: ["gpt-4o"],
+          removedModelIds: [],
+          expectedRevision: "revision-1",
+        },
+        expect.objectContaining({
+          operationId: expect.any(String),
+          requestDigest: expect.any(String),
+          targetId: "opencode",
+          expectedRevision: "revision-1",
+        }),
+      ),
     );
     expect(await screen.findByText("OpenCode 模型配置已保存")).toBeVisible();
     expect(screen.getByLabelText("API Key")).toHaveValue("");
@@ -2726,9 +2751,117 @@ describe("production API presets", () => {
     await screen.findByText("模型设置已保存并设为当前配置");
     expect(screen.queryByRole("dialog", { name: "保存前确认" })).toBeNull();
     expect(ports.providers.applyQuickSetupWithResult).toHaveBeenCalledTimes(1);
+    const grokWrite = vi.mocked(ports.providers.applyQuickSetupWithResult).mock
+      .calls[0]?.[2] as WriteRequest;
+    expect(grokWrite).toEqual(
+      expect.objectContaining({
+        operationId: expect.any(String),
+        requestDigest: expect.any(String),
+        targetId: "grokbuild",
+        expectedRevision: "unversioned",
+        previewId: grokWrite.operationId,
+      }),
+    );
     expect(getUndoToastsSnapshot()).toEqual([
       expect.objectContaining({ snapshotId, apps: ["grokbuild"] }),
     ]);
+  });
+
+  it("prefers receipt.outcome over legacy provider code, preserves draft & key on retryable failures with idempotent WriteRequest, and blocks writes on rollback_failed or unknown", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getSummary = vi.fn(async () => ({
+      providers: {},
+      currentId: "",
+      writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
+    }));
+
+    const preWriteNotWritten: TargetReceipt = {
+      targetId: "grokbuild",
+      stage: "PathPolicy",
+      reason: "path_rejected",
+      outcome: "not_written",
+      beforeRevision: "unversioned",
+    };
+    const rollbackVerified: TargetReceipt = {
+      targetId: "grokbuild",
+      stage: "Write",
+      reason: "write_failed",
+      outcome: "rollback_verified",
+      beforeRevision: "unversioned",
+      afterRevision: "unversioned",
+    };
+    const rollbackFailed: TargetReceipt = {
+      targetId: "grokbuild",
+      stage: "Rollback",
+      reason: "rollback_failed",
+      outcome: "rollback_failed",
+      beforeRevision: "unversioned",
+    };
+    ports.providers.applyQuickSetupWithResult = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new WriteReceiptCommandError({
+          code: "APPLY_FAILED_ROLLED_BACK",
+          receipt: preWriteNotWritten,
+        }),
+      )
+      .mockRejectedValueOnce(
+        new WriteReceiptCommandError({
+          code: "APPLY_FAILED_ROLLED_BACK",
+          receipt: rollbackVerified,
+        }),
+      )
+      .mockRejectedValueOnce(
+        new WriteReceiptCommandError({
+          code: "ROLLBACK_PARTIAL_STATE_UNKNOWN",
+          receipt: rollbackFailed,
+        }),
+      );
+
+    renderPage(ports, "grokbuild");
+    await screen.findByTestId("provider-status");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://grok.example/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "grok-retry-secret-1");
+    await user.type(screen.getByLabelText("模型 ID"), "grok-4");
+    await user.click(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    );
+
+    // 1. Legacy APPLY_FAILED_ROLLED_BACK with not_written receipt -> shows 本次未写入, keeps API key
+    expect(await screen.findByText("本次未写入")).toBeVisible();
+    expect(screen.queryByText("未能保存设置，已恢复原配置")).toBeNull();
+    expect(screen.getByLabelText("API Key")).toHaveValue("grok-retry-secret-1");
+
+    // 2. Clicking 重试 reuses the exact same WriteRequest
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
+    expect(screen.getByLabelText("API Key")).toHaveValue("grok-retry-secret-1");
+    const firstWrite = vi.mocked(ports.providers.applyQuickSetupWithResult).mock
+      .calls[0]?.[2] as WriteRequest;
+    const retryWrite = vi.mocked(ports.providers.applyQuickSetupWithResult).mock
+      .calls[1]?.[2] as WriteRequest;
+    expect(retryWrite).toEqual(firstWrite);
+
+    // 3. Editing form starts a new operationId; rollback_failed blocks writes and clears API key
+    await user.type(screen.getByLabelText("模型 ID"), "-next");
+    await user.click(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    );
+    expect(await screen.findByText("恢复失败")).toBeVisible();
+    expect(screen.getByText("保存失败，且恢复原配置未完成")).toBeVisible();
+    const thirdWrite = vi.mocked(ports.providers.applyQuickSetupWithResult).mock
+      .calls[2]?.[2] as WriteRequest;
+    expect(thirdWrite.operationId).not.toBe(firstWrite.operationId);
+    expect(screen.getByLabelText("API Key")).toHaveValue("");
+    expect(document.body.textContent).not.toContain("grok-retry-secret-1");
+    expect(
+      screen.getByRole("button", { name: "暂时无法确认当前设置" }),
+    ).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
   });
 
   it("clears stale quick-setup validation errors when ProviderModesPanel switches providers", async () => {

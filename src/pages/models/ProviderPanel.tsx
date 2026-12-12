@@ -85,7 +85,16 @@ import {
   changePlanErrorCode,
   isActiveJobStatus,
 } from "../../shared/features/change-plans-ui/changePlanErrors";
+import {
+  extractTargetReceipt,
+  type WriteRequest,
+} from "../../shared/features/write-receipts";
 import { addUniqueModelIds } from "./workBuddyModels";
+import {
+  buildProviderQuickSetupWriteRequest,
+  describeReceiptOutcome,
+  type WriteOutcomeView,
+} from "./writeReceipts";
 
 const ProviderModesPanel = lazy(() =>
   import("./ProviderModesPanel").then((module) => ({
@@ -235,6 +244,18 @@ export function ProviderPanel({
     message?: string;
   } | null>(null);
   const writeLock = useRef(false);
+  const pendingDirectWriteRef = useRef<{
+    revision: number;
+    write: WriteRequest;
+  } | null>(null);
+  const [directOutcomeView, setDirectOutcomeView] =
+    useState<WriteOutcomeView | null>(null);
+  const [showDirectDetails, setShowDirectDetails] = useState(false);
+  const [retryableDirectSave, setRetryableDirectSave] = useState<{
+    request: ProviderQuickSetupRequest;
+    revision: number;
+    write: WriteRequest;
+  } | null>(null);
   const [claudeOutcome, setClaudeOutcome] =
     useState<ClaudeQuickSetupOutcome | null>(null);
   const previewGeneration = useRef(0);
@@ -293,12 +314,20 @@ export function ProviderPanel({
     imageExtension !== committedSnapshot.imageExtension ||
     websockets !== committedSnapshot.websockets;
 
+  const clearPendingDirectWrite = () => {
+    pendingDirectWriteRef.current = null;
+    setRetryableDirectSave(null);
+    setDirectOutcomeView(null);
+    setShowDirectDetails(false);
+  };
+
   const setApiKey = (value: string) => {
     apiKeyRef.current = value;
     setApiKeyState(value);
     setErrors((current) =>
       current.apiKey ? { ...current, apiKey: undefined } : current,
     );
+    clearPendingDirectWrite();
     draftCommit.markDirty();
   };
   const clearApiKey = () => {
@@ -344,6 +373,7 @@ export function ProviderPanel({
     setWebsockets(false);
     setErrors({});
     setNotice(null);
+    clearPendingDirectWrite();
     draftCommit.markDirty();
   };
 
@@ -642,12 +672,15 @@ export function ProviderPanel({
   const submit = async (
     request: ProviderQuickSetupRequest,
     submittedRevision: number,
+    reusedWrite?: WriteRequest,
   ) => {
     if (writeLock.current || writesBlocked) return;
     writeLock.current = true;
     setBusy(true);
     setErrors({});
     setNotice(null);
+    setDirectOutcomeView(null);
+    setShowDirectDetails(false);
     setWarningCodes([]);
     if (app === "codex") {
       submittedRevisionRef.current = submittedRevision;
@@ -773,11 +806,53 @@ export function ProviderPanel({
 
     let authorityRereadAttempted = false;
     let keepWriteLock = false;
+    let shouldClearApiKey = false;
+    const directWrite =
+      reusedWrite ??
+      (pendingDirectWriteRef.current?.revision === submittedRevision
+        ? pendingDirectWriteRef.current.write
+        : buildProviderQuickSetupWriteRequest(app));
+    pendingDirectWriteRef.current = {
+      revision: submittedRevision,
+      write: directWrite,
+    };
     try {
       const applyResult = await ports.providers.applyQuickSetupWithResult(
         request,
         app,
+        directWrite,
       );
+      if (applyResult.receipt && applyResult.receipt.outcome !== "confirmed") {
+        const view = describeReceiptOutcome(applyResult.receipt, {
+          targetLabel: PROVIDER_LABELS[app],
+        });
+        shouldClearApiKey = !view.keepDraftAndCredentials;
+        if (view.blocksWrites) {
+          keepWriteLock = true;
+          pendingDirectWriteRef.current = null;
+          onBlockWrites(app);
+          if (mountedRef.current) setRetryableDirectSave(null);
+        } else if (view.canRetrySameSubmit) {
+          if (mountedRef.current) {
+            setRetryableDirectSave({
+              request,
+              revision: submittedRevision,
+              write: directWrite,
+            });
+          }
+        } else {
+          pendingDirectWriteRef.current = null;
+          if (mountedRef.current) setRetryableDirectSave(null);
+        }
+        if (mountedRef.current) {
+          setDirectOutcomeView(view);
+          setShowDirectDetails(false);
+          setNotice(view.notice);
+        }
+        return;
+      }
+      shouldClearApiKey = true;
+      pendingDirectWriteRef.current = null;
       markFirstUseGuideCompleted(queryClient, ports);
       if (isChangeSnapshotId(applyResult.snapshotId)) {
         notifyUndoableChange({
@@ -787,6 +862,8 @@ export function ProviderPanel({
         });
       }
       if (!mountedRef.current) return;
+      setRetryableDirectSave(null);
+      setDirectOutcomeView(null);
       draftCommit.commitRevision(submittedRevision);
       if (submittedSnapshotRef.current) {
         setCommittedSnapshot(submittedSnapshotRef.current);
@@ -826,30 +903,60 @@ export function ProviderPanel({
         });
       }
     } catch (error) {
-      const rollbackConfirmed =
+      const receipt = extractTargetReceipt(error);
+      const legacyRollbackConfirmed =
+        receipt === null &&
         typeof error === "object" &&
         error !== null &&
         "code" in error &&
         error.code === "APPLY_FAILED_ROLLED_BACK";
-      const stateUnknown = !rollbackConfirmed;
-      if (stateUnknown) {
+      const view = describeReceiptOutcome(receipt, {
+        targetLabel: PROVIDER_LABELS[app],
+        ...(legacyRollbackConfirmed
+          ? { legacyOutcome: "rollback_verified" as const }
+          : {}),
+      });
+      shouldClearApiKey = !view.keepDraftAndCredentials;
+      if (view.blocksWrites) {
         keepWriteLock = true;
+        pendingDirectWriteRef.current = null;
         onBlockWrites(app);
+        if (mountedRef.current) setRetryableDirectSave(null);
+      } else if (view.canRetrySameSubmit) {
+        pendingDirectWriteRef.current = {
+          revision: submittedRevision,
+          write: directWrite,
+        };
+        if (mountedRef.current) {
+          setRetryableDirectSave({
+            request,
+            revision: submittedRevision,
+            write: directWrite,
+          });
+        }
+      } else {
+        pendingDirectWriteRef.current = null;
+        if (mountedRef.current) setRetryableDirectSave(null);
       }
       if (mountedRef.current) {
-        setNotice({
-          tone: "error",
-          title: stateUnknown
-            ? "无法确认当前设置"
-            : "未能保存设置，已还原之前的状态",
-          description: stateUnknown
-            ? "为避免覆盖现有设置，已暂停继续保存。请重新打开页面并检查当前配置。"
-            : "请检查输入后重试。",
-        });
+        setDirectOutcomeView(view);
+        setShowDirectDetails(false);
+        setNotice(view.notice);
       }
     } finally {
-      if (draftCommit.isCurrentRevision(submittedRevision)) clearApiKey();
-      if (!authorityRereadAttempted) await summaryQuery.refetch();
+      if (
+        shouldClearApiKey &&
+        draftCommit.isCurrentRevision(submittedRevision)
+      ) {
+        clearApiKey();
+      }
+      if (!authorityRereadAttempted) {
+        try {
+          await summaryQuery.refetch();
+        } catch {
+          /* Preserve parsed write outcome if reread fails. */
+        }
+      }
       if (mountedRef.current) setBusy(false);
       if (!keepWriteLock) writeLock.current = false;
     }
@@ -1154,6 +1261,7 @@ export function ProviderPanel({
                   setImageExtension(false);
                   setWebsockets(false);
                 }
+                clearPendingDirectWrite();
                 draftCommit.markDirty();
               }}
             />
@@ -1170,6 +1278,7 @@ export function ProviderPanel({
                   setErrors((current) =>
                     current.name ? { ...current, name: undefined } : current,
                   );
+                  clearPendingDirectWrite();
                   draftCommit.markDirty();
                 }}
                 aria-invalid={Boolean(errors.name)}
@@ -1203,6 +1312,7 @@ export function ProviderPanel({
                       ? { ...current, baseUrl: undefined }
                       : current,
                   );
+                  clearPendingDirectWrite();
                   draftCommit.markDirty();
                 }}
                 placeholder={
@@ -1298,6 +1408,7 @@ export function ProviderPanel({
                         ? { ...current, modelId: undefined }
                         : current,
                     );
+                    clearPendingDirectWrite();
                     draftCommit.markDirty();
                   }}
                   autoComplete="off"
@@ -1379,6 +1490,7 @@ export function ProviderPanel({
                 selectedId={modelId}
                 onSelect={(id) => {
                   setModelId(id);
+                  clearPendingDirectWrite();
                   draftCommit.markDirty();
                 }}
                 removable
@@ -1390,6 +1502,7 @@ export function ProviderPanel({
                   );
                   if (modelId === id) {
                     setModelId("");
+                    clearPendingDirectWrite();
                     draftCommit.markDirty();
                   }
                 }}
@@ -1431,6 +1544,113 @@ export function ProviderPanel({
         </section>
 
         <NoticeView notice={notice} />
+        {directOutcomeView && (
+          <div data-testid="provider-write-outcome">
+            <div className="fy-models-actions">
+              <Badge tone={directOutcomeView.badgeTone}>
+                {directOutcomeView.badgeLabel}
+              </Badge>
+              {directOutcomeView.outcome === "not_written" ? (
+                <>
+                  <Button
+                    disabled={busy}
+                    onClick={() => setShowDirectDetails((prev) => !prev)}
+                  >
+                    {showDirectDetails ? "收起设置信息" : "检查设置"}
+                  </Button>
+                  {directOutcomeView.canRetrySameSubmit &&
+                  retryableDirectSave &&
+                  !writesBlocked ? (
+                    <Button
+                      className="fy-control-button-primary"
+                      disabled={busy}
+                      onClick={() =>
+                        void submit(
+                          retryableDirectSave.request,
+                          retryableDirectSave.revision,
+                          retryableDirectSave.write,
+                        )
+                      }
+                    >
+                      重试
+                    </Button>
+                  ) : (
+                    <Button
+                      disabled={busy}
+                      onClick={() => void summaryQuery.refetch()}
+                    >
+                      重新检查
+                    </Button>
+                  )}
+                </>
+              ) : directOutcomeView.outcome === "rollback_verified" ? (
+                <>
+                  <Button
+                    disabled={busy}
+                    onClick={() => setShowDirectDetails((prev) => !prev)}
+                  >
+                    {showDirectDetails ? "收起详情" : "查看详情"}
+                  </Button>
+                  {retryableDirectSave && !writesBlocked ? (
+                    <Button
+                      className="fy-control-button-primary"
+                      disabled={busy}
+                      onClick={() =>
+                        void submit(
+                          retryableDirectSave.request,
+                          retryableDirectSave.revision,
+                          retryableDirectSave.write,
+                        )
+                      }
+                    >
+                      重试
+                    </Button>
+                  ) : null}
+                </>
+              ) : directOutcomeView.outcome === "rollback_failed" ? (
+                <>
+                  <Button
+                    disabled={busy}
+                    onClick={() => setShowDirectDetails((prev) => !prev)}
+                  >
+                    {showDirectDetails ? "收起受影响文件" : "查看受影响文件"}
+                  </Button>
+                  <Button
+                    className="fy-control-button-primary"
+                    disabled={busy}
+                    onClick={() => void summaryQuery.refetch()}
+                  >
+                    重新检查
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  className="fy-control-button-primary"
+                  disabled={busy}
+                  onClick={() => void summaryQuery.refetch()}
+                >
+                  重新检查
+                </Button>
+              )}
+            </div>
+            {showDirectDetails ? (
+              <InlineNotice tone="info">
+                {directOutcomeView.stageLabel
+                  ? `中断阶段：${directOutcomeView.stageLabel}。`
+                  : null}
+                {(summaryQuery.data?.writeTargets.length ?? 0) > 0 ? (
+                  <>
+                    涉及文件：
+                    {summaryQuery
+                      .data!.writeTargets.map((item) => item.path)
+                      .join("、")}
+                    。
+                  </>
+                ) : null}
+              </InlineNotice>
+            ) : null}
+          </div>
+        )}
         {claudeOutcome && (
           <ul aria-label="Claude 文件保存结果">
             {claudeOutcome.files.map((file) => (
