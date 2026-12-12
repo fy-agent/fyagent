@@ -140,8 +140,12 @@ async function renderSessions({
     const navigate = useNavigate();
     return (
       <>
-        <button onClick={() => void navigate("/models")}>切到模型</button>
-        <button onClick={() => void navigate("/sessions")}>切回会话</button>
+        <button onClick={() => void navigate("/connections/sources/models")}>
+          切到模型
+        </button>
+        <button onClick={() => void navigate("/workbench/sessions")}>
+          切回会话
+        </button>
         <PersistentPrimaryOutlet />
         <Dialog
           open={externalDialog}
@@ -155,7 +159,7 @@ async function renderSessions({
     );
   }
   const router = createMemoryRouter([{ path: "*", element: <Shell /> }], {
-    initialEntries: ["/sessions"],
+    initialEntries: ["/workbench/sessions"],
   });
   const { PersistentSurface } = await import("@/shared/ui/PersistentSurface");
   const view = render(
@@ -473,7 +477,7 @@ describe("session shortcuts on the production keep-alive page", () => {
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(path).toHaveValue("C:/fixture/unsaved-package.json");
     await act(async () => {
-      await router.navigate("/models");
+      await router.navigate("/connections/sources/models");
     });
     await screen.findByRole("textbox", { name: "模型页输入" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

@@ -80,7 +80,7 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
         });
       expect(parseAlpha(surfaceStyles.backgroundColor)).toBe(1);
       expect(surfaceStyles.backgroundColor).toBe(
-        theme === "light" ? "rgb(244, 249, 253)" : "rgb(30, 52, 72)",
+        theme === "light" ? "rgb(255, 255, 255)" : "rgb(30, 34, 33)",
       );
       expect(surfaceStyles.backdropFilter).toBe("none");
 
@@ -431,7 +431,10 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
 
     // 1. Usage Quota dialog (normal): zero token-split cell overlap & X-axis labels completely inside chart above footer
     await openRendererPage(page, "/agents");
-    await page.getByTestId("usage-quota-trigger").click();
+    await page.getByTestId("system-safety-trigger").click();
+    const safetyDrawer1 = page.getByRole("dialog", { name: "系统与安全" });
+    await expect(safetyDrawer1).toBeVisible();
+    await safetyDrawer1.getByTestId("usage-quota-trigger").click();
     const uqDialog = page.getByRole("dialog", { name: "Token 用量与套餐额度" });
     await expect(uqDialog).toBeVisible();
     await expect(uqDialog.locator(".fy-uq-token-split")).toBeVisible();
@@ -497,8 +500,11 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
       sessionStorage.setItem("fy-test-usage-mode", "no_log");
     });
     await page.reload();
-    await expect(page.getByTestId("usage-quota-trigger")).toBeVisible();
-    await page.getByTestId("usage-quota-trigger").click();
+    await expect(page.getByTestId("system-safety-trigger")).toBeVisible();
+    await page.getByTestId("system-safety-trigger").click();
+    const safetyDrawer1b = page.getByRole("dialog", { name: "系统与安全" });
+    await expect(safetyDrawer1b).toBeVisible();
+    await safetyDrawer1b.getByTestId("usage-quota-trigger").click();
     const emptyUqDialog = page.getByRole("dialog", {
       name: "Token 用量与套餐额度",
     });
@@ -519,7 +525,12 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     });
 
     // 2. Change history dialog separates destructive .db restore from Close
-    await page.getByRole("button", { name: "变更历史", exact: true }).click();
+    await page.getByTestId("system-safety-trigger").click();
+    const safetyDrawer2 = page.getByRole("dialog", { name: "系统与安全" });
+    await expect(safetyDrawer2).toBeVisible();
+    await safetyDrawer2
+      .getByRole("button", { name: "变更历史", exact: true })
+      .click();
     const historyDialog = page.getByRole("dialog", {
       name: "变更历史与备份恢复",
     });
@@ -539,7 +550,10 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     await expect(historyDialog).toHaveCount(0);
 
     // 2b. About dialog update settings disclosure expands full-width without half-width collapse
-    await page
+    await page.getByTestId("system-safety-trigger").click();
+    const safetyDrawer2b = page.getByRole("dialog", { name: "系统与安全" });
+    await expect(safetyDrawer2b).toBeVisible();
+    await safetyDrawer2b
       .getByRole("button", { name: "关于 FyAgent", exact: true })
       .click();
     const aboutDialog = page.getByRole("dialog", { name: "关于 FyAgent" });
@@ -1182,7 +1196,10 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     const health = monitorPageHealth(page);
     await page.setViewportSize({ width: 900, height: 600 });
     await openRendererPage(page, "/agents");
-    await page.getByTestId("usage-quota-trigger").click();
+    await page.getByTestId("system-safety-trigger").click();
+    const safetyDrawer30 = page.getByRole("dialog", { name: "系统与安全" });
+    await expect(safetyDrawer30).toBeVisible();
+    await safetyDrawer30.getByTestId("usage-quota-trigger").click();
     const uqDialog = page.getByRole("dialog", { name: "Token 用量与套餐额度" });
     await expect(uqDialog).toBeVisible();
     await uqDialog.getByRole("button", { name: "近 30 天" }).click();

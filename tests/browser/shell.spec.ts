@@ -9,40 +9,31 @@ import {
   requiredBox,
 } from "./support";
 
-const navigationContract = [
-  { path: "/agents", label: "Agent目录" },
-  { path: "/auth", label: "账号与认证" },
-  { path: "/models", label: "模型管理" },
-  { path: "/skills", label: "Skills 管理" },
-  { path: "/mcp", label: "MCP 管理" },
-  { path: "/prompts", label: "提示词管理" },
-  { path: "/sessions", label: "会话中心" },
-  { path: "/memory", label: "记忆模块" },
+const primaryNavContract = [
+  { path: "/workbench", label: "工作台" },
+  { path: "/knowledge/instructions", label: "资料与记忆" },
+  { path: "/connections/software", label: "连接与能力" },
 ] as const;
 
 const visibleControlTestIds = [
+  "project-switcher",
+  "command-palette-trigger",
+  "system-safety-trigger",
   "theme-toggle",
-  "usage-quota-trigger",
-  "change-history-trigger",
-  "workspace-transfer",
-  "about",
 ] as const;
 
 const shellRegionTestIds = ["brand"] as const;
 
 const windowControlNames = ["最小化", "最大化/还原", "关闭"] as const;
 
-const primaryControlTestIds = [
-  ...visibleControlTestIds,
-  "#/agents",
-  "#/auth",
-  "configuration-management-toggle",
-  "#/models",
-  "#/skills",
-  "#/mcp",
-  "#/prompts",
-  "#/sessions",
-  "#/memory",
+const primaryControlOrder = [
+  "project-switcher",
+  "command-palette-trigger",
+  "#/workbench",
+  "#/knowledge/instructions",
+  "#/connections/software",
+  "system-safety-trigger",
+  "theme-toggle",
 ] as const;
 
 function routeLink(navigation: Locator, label: string): Locator {
@@ -53,11 +44,11 @@ function escapedRegularExpression(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-test("keeps the complete shell visible, separate, and overflow-free", async ({
+test("keeps the 3-navigation shell visible, separate, and overflow-free", async ({
   page,
 }) => {
   const health = monitorPageHealth(page);
-  await openRendererPage(page, "/agents");
+  await openRendererPage(page, "/workbench");
 
   await expectNoHorizontalOverflow(page);
 
@@ -85,79 +76,22 @@ test("keeps the complete shell visible, separate, and overflow-free", async ({
     await expect(page.getByRole("button", { name })).toHaveCount(0);
   }
 
-  const regionBoxes = new Map<
-    string,
-    Awaited<ReturnType<typeof requiredBox>>
-  >();
-  for (const testId of shellRegionTestIds) {
-    regionBoxes.set(
-      testId,
-      await requiredBox(page.getByTestId(testId), testId),
-    );
-  }
-
-  for (
-    let firstIndex = 0;
-    firstIndex < shellRegionTestIds.length;
-    firstIndex += 1
-  ) {
-    for (
-      let secondIndex = firstIndex + 1;
-      secondIndex < shellRegionTestIds.length;
-      secondIndex += 1
-    ) {
-      const firstId = shellRegionTestIds[firstIndex];
-      const secondId = shellRegionTestIds[secondIndex];
-      const firstBox = regionBoxes.get(firstId);
-      const secondBox = regionBoxes.get(secondId);
-
-      expect(firstBox).toBeDefined();
-      expect(secondBox).toBeDefined();
-      expect(
-        boxesOverlap(firstBox!, secondBox!),
-        `${firstId} must not overlap ${secondId}`,
-      ).toBe(false);
-    }
-  }
-
   const navigation = page.getByRole("navigation", { name: "主导航" });
   await expect(navigation).toHaveAttribute("data-testid", "side-navigation");
-  await expect(
-    navigation.getByText("Agent目录", { exact: true }),
-  ).toBeVisible();
-  const configurationToggle = navigation.getByRole("button", {
-    name: "配置管理",
-  });
-  await expect(configurationToggle).toBeVisible();
-  await expect(configurationToggle).toHaveAttribute("aria-expanded", "true");
-  await expect(navigation.getByText("记忆模块", { exact: true })).toBeVisible();
-  await expect(
-    navigation.locator(
-      ".fy-side-navigation-group > .fy-side-navigation-item, .fy-side-navigation-group > .fy-side-navigation-toggle",
-    ),
-  ).toHaveCount(5);
+  await expect(navigation.getByRole("link")).toHaveCount(3);
   await expect(navigation.locator('a[href="#/health"]')).toHaveCount(0);
-  await expect(
-    navigation.getByRole("link", { name: "Agent 目录" }),
-  ).toHaveCount(0);
-  await expect(
-    navigation.getByRole("link", { name: "记忆", exact: true }),
-  ).toHaveCount(0);
+
   const primaryControls: Locator[] = [];
-  for (const { label } of navigationContract) {
+  for (const { label } of primaryNavContract) {
     const link = routeLink(navigation, label);
     await expect(link).toBeVisible();
     primaryControls.push(link);
   }
   for (const testId of visibleControlTestIds) {
-    const control =
-      testId === "about"
-        ? page.getByRole("button", { name: "关于 FyAgent" })
-        : page.getByTestId(testId);
+    const control = page.getByTestId(testId);
     await expect(control).toBeVisible();
     primaryControls.push(control);
   }
-  primaryControls.push(configurationToggle);
 
   const viewportSize = page.viewportSize();
   expect(viewportSize).not.toBeNull();
@@ -187,14 +121,14 @@ test("keeps the complete shell visible, separate, and overflow-free", async ({
   await expectHealthyPage(page, health);
 });
 
-test("keeps hash, selected link, and aria-current aligned for every route", async ({
+test("keeps hash, selected link, and aria-current aligned for all 3 primary items", async ({
   page,
 }) => {
   const health = monitorPageHealth(page);
-  await openRendererPage(page, "/agents");
+  await openRendererPage(page, "/workbench");
 
   const navigation = page.getByRole("navigation", { name: "主导航" });
-  for (const { path, label } of navigationContract) {
+  for (const { path, label } of primaryNavContract) {
     const link = routeLink(navigation, label);
     await link.click();
 
@@ -205,9 +139,7 @@ test("keeps hash, selected link, and aria-current aligned for every route", asyn
     const selectedLinks = navigation.locator('a[aria-current="page"]');
     await expect(selectedLinks).toHaveCount(1);
     await expect(selectedLinks).toHaveText(label);
-    const lenses = page.getByTestId("liquid-glass-lens");
-    await expect(lenses).toHaveCount(0);
-    await expect(link.getByTestId("liquid-glass-lens")).toHaveCount(0);
+    await expect(page.getByTestId("liquid-glass-lens")).toHaveCount(0);
     await expect(link).toHaveClass(/fy-side-navigation-item-selected/);
     await expect(page.getByTestId("content-viewport")).not.toHaveText("");
 
@@ -227,69 +159,20 @@ test("keeps hash, selected link, and aria-current aligned for every route", asyn
           }),
         {
           message:
-            "Selected navigation must settle on a CSS border, surface, and shadow independent of the SVG filter",
+            "Selected navigation must settle on a CSS border, surface, and shadow",
         },
       )
       .toBe(true);
-
-    const selectedTreatment = await link.evaluate((element) => {
-      const after = getComputedStyle(element, "::after");
-      return {
-        afterContent: after.content,
-      };
-    });
-    expect(
-      ["none", "normal"],
-      "Selected navigation must not use the retired underline pseudo-element",
-    ).toContain(selectedTreatment.afterContent);
   }
 
   await expectHealthyPage(page, health);
 });
 
-test("keeps the memory lens on the memory link after expanding configuration", async ({
+test("reaches every primary shell control with the keyboard in document order", async ({
   page,
 }) => {
   const health = monitorPageHealth(page);
-  await openRendererPage(page, "/memory");
-
-  const navigation = page.getByRole("navigation", { name: "主导航" });
-  const toggle = navigation.getByRole("button", { name: "配置管理" });
-  const memory = routeLink(navigation, "记忆模块");
-  await expect(memory).toHaveAttribute("aria-current", "page");
-
-  await toggle.click();
-  await expect(toggle).toHaveAttribute("aria-expanded", "false");
-  await toggle.click();
-  await expect(toggle).toHaveAttribute("aria-expanded", "true");
-  await expect(
-    navigation.getByRole("link", { name: "模型管理" }),
-  ).toBeVisible();
-
-  const selectedLens = navigation.getByTestId("selection-lens");
-  await expect(selectedLens).toHaveCount(1);
-  await expect
-    .poll(async () => {
-      const memoryBox = await memory.boundingBox();
-      const lensBox = await selectedLens.boundingBox();
-      if (!memoryBox || !lensBox) {
-        return false;
-      }
-      return (
-        Math.abs(memoryBox.x - lensBox.x) < 4 &&
-        Math.abs(memoryBox.y - lensBox.y) < 4
-      );
-    })
-    .toBe(true);
-
-  await expectHealthyPage(page, health);
-});
-
-test("reaches every primary control with the keyboard in document order", async ({
-  page,
-}) => {
-  const health = monitorPageHealth(page);
-  await openRendererPage(page, "/agents");
+  await openRendererPage(page, "/workbench");
 
   expect(
     await page
@@ -303,21 +186,20 @@ test("reaches every primary control with the keyboard in document order", async 
           ).filter(
             (control) =>
               control.tabIndex >= 0 &&
-              control.closest('[data-testid="top-bar"], nav'),
+              control.closest(
+                '[data-testid="top-bar"], [data-testid="side-navigation"]',
+              ),
           ).length,
       ),
-    "Renderer shell must contain the complete grouped keyboard path",
-  ).toBe(primaryControlTestIds.length);
+    "Renderer shell must contain the complete 3-nav keyboard path",
+  ).toBe(primaryControlOrder.length);
 
   const focusedControlIds: string[] = [];
-  for (let index = 0; index < primaryControlTestIds.length; index += 1) {
+  for (let index = 0; index < primaryControlOrder.length; index += 1) {
     await page.keyboard.press("Tab");
     focusedControlIds.push(
       (await page.evaluate(() => {
         const activeElement = document.activeElement;
-        if (activeElement?.getAttribute("aria-label") === "关于 FyAgent") {
-          return "about";
-        }
         return (
           activeElement?.getAttribute("data-testid") ??
           activeElement?.getAttribute("href")
@@ -326,74 +208,66 @@ test("reaches every primary control with the keyboard in document order", async 
     );
   }
 
-  expect(focusedControlIds).toEqual([...primaryControlTestIds]);
+  expect(focusedControlIds).toEqual([...primaryControlOrder]);
 
   await expectHealthyPage(page, health);
 });
 
-test("supports expand, collapse, focus movement, and reduced motion", async ({
+test("supports arrow key movement and reduced motion in SideNavigation", async ({
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   const health = monitorPageHealth(page);
-  await openRendererPage(page, "/agents");
+  await openRendererPage(page, "/workbench");
 
   const navigation = page.getByRole("navigation", { name: "主导航" });
-  const configurationToggle = navigation.getByRole("button", {
-    name: "配置管理",
-  });
-  const configurationItems = page.getByTestId("configuration-management-items");
-  const caret = page.getByTestId("configuration-management-caret");
-
-  await expect(configurationToggle).toHaveAttribute("aria-expanded", "true");
-  await expect(configurationItems).toBeVisible();
+  const workbenchLink = routeLink(navigation, "工作台");
+  await workbenchLink.focus();
   expect(
-    await caret.evaluate(
+    await workbenchLink.evaluate(
       (element) => getComputedStyle(element).transitionDuration,
     ),
   ).toBe("0s");
 
-  await configurationToggle.focus();
-  await page.keyboard.press("Enter");
-  await expect(configurationToggle).toHaveAttribute("aria-expanded", "false");
-  await expect(configurationItems).toBeHidden();
-
-  await page.keyboard.press("ArrowRight");
-  await expect(configurationToggle).toHaveAttribute("aria-expanded", "true");
-  await page.keyboard.press("ArrowRight");
-  const modelsLink = routeLink(navigation, "模型管理");
-  await expect(modelsLink).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  const knowledgeLink = routeLink(navigation, "资料与记忆");
+  await expect(knowledgeLink).toBeFocused();
   expect(
-    await modelsLink.evaluate(
+    await knowledgeLink.evaluate(
       (element) => getComputedStyle(element).outlineStyle,
     ),
   ).not.toBe("none");
 
   await page.keyboard.press("ArrowDown");
-  await expect(routeLink(navigation, "Skills 管理")).toBeFocused();
-  await page.keyboard.press("Escape");
-  await expect(configurationToggle).toBeFocused();
-  await expect(configurationToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(routeLink(navigation, "连接与能力")).toBeFocused();
+
+  await page.keyboard.press("End");
+  await expect(page.getByTestId("theme-toggle")).toBeFocused();
+
+  await page.keyboard.press("Home");
+  await expect(workbenchLink).toBeFocused();
 
   await expectHealthyPage(page, health);
 });
 
-test("keeps the Agents page mounted and skips the loading flash when opening Models", async ({
+test("keeps the Software page mounted and skips the loading flash when switching to Models", async ({
   page,
 }) => {
   const health = monitorPageHealth(page);
-  await openRendererPage(page, "/agents");
+  await openRendererPage(page, "/connections/software");
 
-  const navigation = page.getByRole("navigation", { name: "主导航" });
-  await routeLink(navigation, "模型管理").click();
+  const subnav = page.getByTestId("workspace-subnav");
+  await subnav.getByRole("link", { name: "来源与账号", exact: true }).click();
+  await expect(page).toHaveURL(/#\/connections\/sources\/auth/);
+  await subnav.getByRole("link", { name: "模型配置", exact: true }).click();
 
-  await expect(page).toHaveURL(/#\/models/);
+  await expect(page).toHaveURL(/#\/connections\/sources\/models/);
   await expect(page.getByTestId("models-page")).toBeVisible();
   await expect(page.locator(".fy-feature-route-loading")).toHaveCount(0);
   await expect(page.getByTestId("agents-page")).toBeHidden();
 
-  await routeLink(navigation, "Agent目录").click();
-  await expect(page).toHaveURL(/#\/agents/);
+  await subnav.getByRole("link", { name: "软件列表", exact: true }).click();
+  await expect(page).toHaveURL(/#\/connections\/software/);
   await expect(page.getByTestId("agents-page")).toBeVisible();
   await expect(page.getByTestId("models-page")).toBeHidden();
   await expect(page.locator(".fy-feature-route-loading")).toHaveCount(0);

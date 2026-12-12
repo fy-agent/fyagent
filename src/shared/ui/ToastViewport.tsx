@@ -19,6 +19,7 @@ function ToastItem({ message }: { message: ToastMessage }) {
   const reduce = useReducedMotion();
   const present = useIsPresent();
   const duration = reduce ? 0 : motionDuration("toast");
+  const isError = message.tone === "error";
   return (
     <motion.div
       layout="position"
@@ -27,7 +28,9 @@ function ToastItem({ message }: { message: ToastMessage }) {
       exit={{ opacity: 0, y: reduce ? 0 : 4, scale: reduce ? 1 : 0.98 }}
       transition={{ duration, ease: [...fySpatialEase] }}
       className={classNames("fy-toast", `fy-toast-${message.tone}`)}
-      role="status"
+      role={isError ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
+      aria-atomic="true"
       aria-hidden={present ? undefined : true}
     >
       <strong>{message.title}</strong>

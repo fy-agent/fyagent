@@ -177,12 +177,14 @@
 }
 
 @media (max-width: 560px) {
-  .fy-content-viewport:has(> :not([hidden]) .fy-split-page.fy-mcp-page) {
+  .fy-content-viewport:has(> :not([hidden]) .fy-split-page.fy-mcp-page),
+  .fy-workspace-stage:has(> :not([hidden]) .fy-split-page.fy-mcp-page) {
     overflow-y: auto;
     overflow-x: hidden;
   }
 
-  .fy-content-viewport > :has(> .fy-split-page.fy-mcp-page):not([hidden]) {
+  .fy-content-viewport > :has(> .fy-split-page.fy-mcp-page):not([hidden]),
+  .fy-workspace-stage > :has(> .fy-split-page.fy-mcp-page):not([hidden]) {
     flex: 0 0 auto;
     height: auto;
     min-height: 100%;

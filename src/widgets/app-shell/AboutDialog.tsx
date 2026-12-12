@@ -6,6 +6,11 @@ import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import "./about-dialog.css";
 
+export { CommandPaletteDialog } from "./CommandPaletteDialog";
+export { CompactNavMenuDialog } from "./CompactNavMenuDialog";
+export { ProjectContextDialog } from "./ProjectContextDialog";
+export { SystemSafetyDialog } from "./SystemSafetyDialog";
+
 const UpdateSection = lazy(
   () => import("../../shared/features/app-updater-ui/UpdateSection"),
 );

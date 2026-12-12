@@ -24,11 +24,13 @@
   flex: 0 0 260px;
   height: 260px;
 }
-.fy-content-viewport:has(> :not([hidden]) .fy-split-page) {
+.fy-content-viewport:has(> :not([hidden]) .fy-split-page),
+.fy-workspace-stage:has(> :not([hidden]) .fy-split-page) {
   overflow: hidden;
   scrollbar-gutter: stable;
 }
-.fy-content-viewport > :has(> .fy-split-page):not([hidden]) {
+.fy-content-viewport > :has(> .fy-split-page):not([hidden]),
+.fy-workspace-stage > :has(> .fy-split-page):not([hidden]) {
   display: flex;
   flex-direction: column;
   height: 100%;

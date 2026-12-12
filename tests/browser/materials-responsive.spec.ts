@@ -184,13 +184,13 @@ test("glass has blurred backing, readable fallback and fixed reachable actions",
     await overlay.evaluate(
       (element) => getComputedStyle(element).backdropFilter,
     ),
-  ).toContain("blur(");
+  ).toBe("none");
   const glass = dialog.locator(".fy-frosted-surface");
   expect(
     await glass.evaluate(
       (element) => getComputedStyle(element).backgroundColor,
     ),
-  ).toBe("rgb(244, 249, 253)");
+  ).toBe("rgb(255, 255, 255)");
   await expect(glass.locator(".fy-glass-rim")).toHaveCount(1);
   expect(
     await glass

@@ -316,15 +316,21 @@
   overflow: auto;
   overscroll-behavior: contain;
   resize: none;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-control);
   outline: 0;
-  color: var(--fy-text);
+  color: var(--fy-text-primary);
   font-family: ui-monospace, Consolas, monospace;
   font-size: 13px;
   line-height: 1.6;
   white-space: pre-wrap;
-  background: var(--fy-surface-soft);
+  background: var(--fy-surface-input);
+}
+
+.fy-prompts-editor-content:read-only,
+.fy-prompts-live-content:read-only {
+  background: var(--fy-surface-subtle);
+  border-style: dashed;
 }
 
 .fy-prompts-editor-content:focus-visible,
@@ -439,10 +445,10 @@
   gap: 7px;
   min-height: 34px;
   padding: 4px 10px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-control);
-  background: var(--fy-surface-soft);
-  color: var(--fy-text);
+  background: var(--fy-surface-primary);
+  color: var(--fy-text-primary);
   font-size: 12px;
   font-weight: var(--fy-weight-medium);
   cursor: pointer;
