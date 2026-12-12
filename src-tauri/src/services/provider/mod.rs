@@ -21,6 +21,7 @@ pub(crate) mod gemini_direct;
 mod gemini_editor;
 pub(crate) mod grok_direct;
 mod grok_editor;
+pub(crate) mod headers;
 mod live;
 mod managed_proxy;
 pub(crate) mod model_overview;
