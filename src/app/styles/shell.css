@@ -374,7 +374,7 @@
 .fy-content-frame:has(
   .fy-content-viewport
     > :not([hidden])
-    :is(.fy-split-page, .fy-feature-workspace)
+    :is(.fy-split-page, .fy-feature-workspace, .fy-sessions-page)
 ) {
   display: flex;
   flex-direction: column;
@@ -405,7 +405,7 @@
 }
 
 .fy-content-viewport:has(
-  > :not([hidden]) :is(.fy-split-page, .fy-feature-workspace)
+  > :not([hidden]) :is(.fy-split-page, .fy-feature-workspace, .fy-sessions-page)
 ) {
   display: flex;
   flex: 1 1 auto;
@@ -414,7 +414,9 @@
 }
 
 .fy-content-viewport
-  > :has(> :is(.fy-split-page, .fy-feature-workspace)):not([hidden]) {
+  > :has(> :is(.fy-split-page, .fy-feature-workspace, .fy-sessions-page)):not(
+    [hidden]
+  ) {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -683,9 +685,9 @@
   }
 }
 
-@media (max-width: 920px) {
+@media (max-width: 960px) {
   .fy-app-shell {
-    --fy-side-navigation-width: 178px;
+    --fy-side-navigation-width: 164px;
     --fy-shell-gap: 8px;
     --fy-shell-inline-padding: 10px;
     --fy-shell-block-padding: 10px;

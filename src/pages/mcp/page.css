@@ -66,15 +66,65 @@
   font-size: 13px;
 }
 
-@media (max-width: 760px) {
-  .fy-mcp-page > .fy-feature-header {
-    grid-template-columns: minmax(0, 1fr);
-    align-items: start;
+@media (max-width: 1024px) {
+  .fy-mcp-page {
+    padding: 14px 16px;
   }
 
-  .fy-mcp-page > .fy-feature-header > .fy-feature-tabs,
+  .fy-mcp-page > .fy-feature-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin-bottom: 8px;
+  }
+
   .fy-mcp-page > .fy-feature-header > .fy-feature-actions {
-    grid-column: 1;
+    margin-left: auto;
+  }
+
+  .fy-mcp-page .fy-feature-toolbar.fy-installed-toolbar {
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .fy-mcp-page .fy-feature-toolbar > .fy-feature-search {
+    flex: 1 1 200px;
+  }
+
+  .fy-mcp-page .fy-feature-panel {
+    padding: 12px 14px;
+  }
+
+  .fy-mcp-page .fy-feature-detail-scroll {
+    gap: 10px;
+  }
+
+  .fy-mcp-page .fy-feature-detail {
+    gap: 8px;
+  }
+
+  .fy-mcp-page .fy-feature-assignments {
+    gap: 6px;
+  }
+
+  .fy-mcp-page .fy-matrix-scroll {
+    max-width: 100%;
+    overflow: auto;
+  }
+
+  .fy-mcp-page .fy-matrix-sticky-col {
+    min-width: 128px;
+    max-width: 176px;
+  }
+
+  .fy-mcp-page .fy-matrix-target-col {
+    min-width: 78px;
+  }
+}
+
+@media (max-width: 760px) {
+  .fy-mcp-page > .fy-feature-header > .fy-feature-actions {
     justify-content: flex-start;
     margin-left: 0;
   }

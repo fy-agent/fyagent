@@ -497,6 +497,7 @@
   flex-direction: column;
   gap: 16px;
   min-height: 0;
+  padding-bottom: 56px;
 }
 .fy-feature-discovery-scroll {
   display: grid;
@@ -507,6 +508,7 @@
   flex: 1 1 auto;
   overflow: auto;
   overscroll-behavior: contain;
+  padding-bottom: 56px;
   scrollbar-width: thin;
 }
 .fy-feature-detail-header {
@@ -725,6 +727,29 @@
   gap: 8px;
   font-size: 12px;
 }
+/* Workspace transfer export/import 6-cell grid alignment across dialog widths */
+.fy-transfer-body {
+  padding-bottom: 8px;
+}
+.fy-transfer-checks {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  align-items: stretch;
+}
+.fy-transfer-check-row {
+  min-height: 32px;
+  padding: 3px 4px;
+}
+@container fy-dialog (max-width: 720px) {
+  .fy-transfer-checks {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container fy-dialog (max-width: 460px) {
+  .fy-transfer-checks {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 1180px) {
   .fy-feature-master {
     grid-template-columns: minmax(220px, 0.72fr) minmax(350px, 1.28fr);

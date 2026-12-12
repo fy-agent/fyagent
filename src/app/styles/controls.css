@@ -62,7 +62,12 @@
   color: var(--fy-text);
   font: inherit;
   font-size: 13px;
+  line-height: 1.35;
   background: var(--fy-surface-input);
+}
+.fy-control-input,
+.fy-control-select {
+  height: 38px;
 }
 .fy-control-input[aria-invalid="true"],
 .fy-control-select[aria-invalid="true"],
@@ -156,6 +161,8 @@
 }
 .fy-control-field {
   display: grid;
+  align-content: start;
+  align-self: start;
   gap: 6px;
   min-width: 0;
   color: var(--fy-text-secondary);
@@ -309,8 +316,9 @@
   display: grid;
   place-items: center;
   align-content: center;
-  min-height: 260px;
-  padding: 34px;
+  gap: 6px;
+  min-height: min(220px, 100%);
+  padding: 24px 20px;
   text-align: center;
 }
 .fy-control-empty h2 {
@@ -319,8 +327,9 @@
 }
 .fy-control-empty p {
   max-width: 520px;
-  margin: 8px 0 18px;
+  margin: 6px 0 14px;
   color: var(--fy-text-secondary);
+  overflow-wrap: anywhere;
 }
 .fy-control-dialog-overlay {
   position: fixed;
@@ -555,6 +564,21 @@
 }
 .fy-control-dialog-actions .fy-control-button:disabled {
   transform: none !important;
+}
+/* Separate the destructive whole-database restore trigger from the Close button. */
+.fy-control-dialog:has([data-testid="change-history-dialog"])
+  .fy-control-dialog-actions
+  > :first-child:not(:last-child) {
+  margin-right: auto;
+  border-color: var(--fy-danger-border);
+  color: var(--fy-danger-text);
+  background: var(--fy-danger-surface);
+}
+.fy-control-dialog:has([data-testid="change-history-dialog"])
+  .fy-control-dialog-actions
+  > :first-child:not(:last-child):hover:not(:disabled) {
+  border-color: var(--fy-danger-text);
+  background: var(--fy-danger-soft);
 }
 .fy-toast-host {
   position: fixed;

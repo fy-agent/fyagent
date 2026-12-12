@@ -320,6 +320,7 @@
   display: grid;
   align-content: start;
   gap: 14px;
+  padding-bottom: 56px;
 }
 
 .fy-auth-detail-header,
