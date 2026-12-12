@@ -80,6 +80,7 @@ pub use prompt::Prompt;
 pub use provider::{Provider, ProviderMeta};
 #[cfg(all(target_os = "windows", feature = "test-hooks", debug_assertions))]
 pub use services::change_snapshot::register_snapshot_test_home;
+pub use services::delivery_contract;
 pub use services::provider::{EditorSave, EditorView};
 pub use services::{
     profile::{ProfilePayload, ProfileScope, ProfileService},

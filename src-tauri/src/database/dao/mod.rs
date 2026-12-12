@@ -4,6 +4,7 @@
 
 pub(crate) mod change_plan;
 mod config_pack;
+pub(crate) mod delivery;
 pub mod failover;
 pub(crate) mod managed_auth;
 pub mod mcp;
