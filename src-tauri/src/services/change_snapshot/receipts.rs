@@ -150,7 +150,7 @@ impl Stage {
 struct Operation {
     id: String,
     digest: [u8; 32],
-    reply: OnceLock<Option<Box<dyn Any + Send + Sync>>>,
+    reply: OnceLock<Result<Box<dyn Any + Send + Sync>, TargetReceipt>>,
 }
 static OPERATIONS: Mutex<VecDeque<Arc<Operation>>> = Mutex::new(VecDeque::new());
 
@@ -218,16 +218,34 @@ pub fn execute_once<T: Clone + Send + Sync + 'static>(
         }
     };
     let response = operation.reply.get_or_init(|| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        use super::operation_journal::{self, Admission};
+        let recheck = || {
+            TargetReceipt::failure(
+                target,
+                Stage::Readback,
+                "reconciliation_required",
+                Outcome::Unknown,
+            )
+        };
+        match operation_journal::reserve(&request.operation_id, &digest).map_err(|e| {
+            TargetReceipt::from_error(target, Stage::Snapshot, &e, Outcome::NotWritten)
+        })? {
+            Admission::Conflict => return Err(reject("operation_conflict")),
+            Admission::Reconcile => return Err(recheck()),
+            Admission::Accepted => (),
+        }
+        let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Box::new(apply()) as Box<dyn Any + Send + Sync>
         }))
-        .ok()
+        .map_err(|_| {
+            TargetReceipt::failure(target, Stage::Readback, "worker_failed", Outcome::Unknown)
+        })?;
+        operation_journal::complete(&request.operation_id, &digest).map_err(|_| recheck())?;
+        Ok(value)
     });
     response
         .as_ref()
-        .ok_or_else(|| {
-            TargetReceipt::failure(target, Stage::Readback, "worker_failed", Outcome::Unknown)
-        })?
+        .map_err(Clone::clone)?
         .downcast_ref::<T>()
         .cloned()
         .ok_or_else(|| reject("operation_conflict"))
@@ -249,6 +267,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn simultaneous_retries_execute_once_and_compare_native_payload() {
         let request = request();
         let count = AtomicUsize::new(0);
@@ -276,6 +295,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn worker_failure_never_replays_a_write() {
         let request = request();
         let result = execute_once(Some(&request), "omp", (), || -> usize {
@@ -336,5 +356,53 @@ mod tests {
             assert!(payload.get("snapshotId").is_none());
             assert!(payload.get("afterRevision").is_none());
         }
+    }
+    #[test]
+    #[serial_test::serial]
+    fn losing_the_process_cache_must_not_repeat_an_existing_write() {
+        let write = request();
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            execute_once(Some(&write), "omp", "synthetic-input", || calls
+                .fetch_add(1, Ordering::SeqCst))
+            .unwrap(),
+            0
+        );
+        OPERATIONS
+            .lock()
+            .unwrap()
+            .retain(|op| op.id != write.operation_id);
+        let replay = execute_once(Some(&write), "omp", "synthetic-input", || {
+            calls.fetch_add(1, Ordering::SeqCst)
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(replay.unwrap_err().outcome, Outcome::Unknown);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn durable_operation_rejects_changed_native_input_without_exposing_it() {
+        let write = request();
+        assert_eq!(
+            execute_once(Some(&write), "omp", "private-secret", || 1usize).unwrap(),
+            1
+        );
+        OPERATIONS
+            .lock()
+            .unwrap()
+            .retain(|op| op.id != write.operation_id);
+        let refusal = execute_once(Some(&write), "omp", "different-input", || {
+            panic!("must not run")
+        })
+        .unwrap_err();
+        assert_eq!(refusal.reason, "operation_conflict");
+        assert!(!serde_json::to_string(&refusal)
+            .unwrap()
+            .contains("private-secret"));
+        let path = crate::services::change_snapshot::storage::directory().join("history.sqlite3");
+        let db = std::fs::read(path).unwrap();
+        assert!(!db
+            .windows(b"private-secret".len())
+            .any(|bytes| bytes == b"private-secret"));
     }
 }

@@ -149,8 +149,11 @@ pub(super) fn undo_at(
             conflict_paths: vec![],
         });
     }
-    let document: Value =
-        serde_json::from_str(&document).map_err(|_| error("snapshot_invalid_domain"))?;
+    if !private_image::available(&document) {
+        return Err(error("snapshot_quarantined"));
+    }
+    let cipher = private_image::Cipher::load(&db)?;
+    let document = cipher.open_domain(id, &document)?;
     let _domain_guard = if document.is_null() {
         domain.lock_files_for_undo(&snapshot.apps)?
     } else {
@@ -179,7 +182,10 @@ pub(super) fn undo_at(
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
         let path = PathBuf::from(row.get::<_, String>(0)?);
-        if path.starts_with(dir) {
+        let parent = path
+            .parent()
+            .ok_or_else(|| error("snapshot_path_encoding"))?;
+        if config::resolved_parent(parent)?.starts_with(config::resolved_parent(dir)?) {
             return Err(error("snapshot_recursive_target"));
         }
         let current = match config::read_user_file(&path) {
@@ -198,13 +204,25 @@ pub(super) fn undo_at(
             }
             Err(err) => return Err(err),
         };
+        if current.as_deref().is_some_and(private_image::rotating) {
+            conflicts.push(config::display_user_path(&path));
+            unrestorable = true;
+            continue;
+        }
         let observed = digest(current.as_deref());
         if row.get::<_, Option<String>>(2)? != observed {
             conflicts.push(config::display_user_path(&path));
         }
+        let encoded: Vec<u8> = row.get(1)?;
+        let preimage = cipher.open_file(
+            id,
+            path.to_str()
+                .ok_or_else(|| error("snapshot_path_encoding"))?,
+            &encoded,
+        )?;
         writes.push(ChangeSnapshotFileEntry {
             path,
-            preimage: Zeroizing::new(row.get(1)?),
+            preimage,
             current,
             observed,
         });

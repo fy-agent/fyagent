@@ -146,6 +146,7 @@ impl SecretHandle {
 pub(crate) enum SecretPurpose {
     CodexApiKey,
     ManagedOAuthCredential,
+    SnapshotEncryptionKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

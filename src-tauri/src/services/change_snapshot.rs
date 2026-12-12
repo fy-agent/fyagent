@@ -10,6 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
+mod legacy_cleanup;
+mod legacy_inspection;
+mod operation_journal;
+mod private_image;
+pub(crate) use legacy_cleanup::{
+    confirm_legacy_cleanup, preview_legacy_cleanup, LegacyCleanupPreview, LegacyCleanupReceipt,
+};
 pub(crate) mod receipts;
 mod recovery;
 mod storage;
@@ -123,6 +130,7 @@ pub struct ChangeSnapshotSummary {
 pub(crate) struct SnapshotDraft {
     info: ChangeSnapshotSummary,
     before: BTreeMap<PathBuf, Zeroizing<Option<Vec<u8>>>>,
+    cipher: private_image::Cipher,
     pending: bool,
     _lease: storage::Lease,
 }
@@ -145,7 +153,7 @@ impl SnapshotDraft {
         paths: Vec<PathBuf>,
     ) -> Result<Self, AppError> {
         as_user(|| {
-            let info = ChangeSnapshotSummary {
+            let mut info = ChangeSnapshotSummary {
                 snapshot_id: uuid::Uuid::new_v4().to_string(),
                 created_at: now(),
                 action_type: action_type.into(),
@@ -159,24 +167,49 @@ impl SnapshotDraft {
             let lease = storage::lease(&directory)?;
             let db = storage::writer(&lease)?;
             recovery::recover_orphans(&db)?;
-            db.execute("INSERT INTO history(id,created,action,title,apps,paths,domain) VALUES(?,?,?,?,?,'[]','null')",params![info.snapshot_id,info.created_at,info.action_type,info.summary,serde_json::json!(info.apps).to_string()])?;
+            let cipher = private_image::Cipher::create_or_load(&db)?;
+            let resolved_store = config::resolved_parent(&directory)?;
+            let mut targets = BTreeSet::new();
+            db.execute("INSERT INTO history(id,created,action,title,apps,paths,domain) VALUES(?,?,?,?,?,'[]',?)",
+                params![info.snapshot_id,info.created_at,info.action_type,info.summary,
+                serde_json::json!(info.apps).to_string(),cipher.domain(&info.snapshot_id,&Value::Null,true)?])?;
             for path in paths.into_iter().collect::<BTreeSet<_>>() {
-                if path.starts_with(&directory) {
+                let resolved = config::resolved_parent(
+                    path.parent()
+                        .ok_or_else(|| error("snapshot_path_encoding"))?,
+                )?
+                .join(
+                    path.file_name()
+                        .ok_or_else(|| error("snapshot_path_encoding"))?,
+                );
+                if resolved.starts_with(&resolved_store) || !targets.insert(resolved) {
                     return Err(error("snapshot_recursive_target"));
                 }
                 let name = path
                     .to_str()
                     .ok_or_else(|| error("snapshot_path_encoding"))?;
                 let bytes = Zeroizing::new(config::read_user_file(&path)?);
+                info.can_undo &= !bytes.as_deref().is_some_and(private_image::rotating);
+                let protected = cipher.file(&info.snapshot_id, name, bytes.as_deref())?;
                 db.execute(
                     "INSERT INTO files(id,path,preimage) VALUES(?,?,?)",
-                    params![info.snapshot_id, name, bytes.as_deref()],
+                    params![info.snapshot_id, name, protected],
                 )?;
                 before.insert(path, bytes);
+            }
+            if !info.can_undo {
+                db.execute(
+                    "UPDATE history SET domain=? WHERE id=?",
+                    params![
+                        cipher.domain(&info.snapshot_id, &Value::Null, false)?,
+                        info.snapshot_id
+                    ],
+                )?;
             }
             db.execute_batch("COMMIT")?;
             Ok(Self {
                 info,
+                cipher,
                 before,
                 pending: true,
                 _lease: lease,
@@ -201,13 +234,18 @@ impl SnapshotDraft {
         self.before.get(path).map(|image| digest(image.as_deref()))
     }
 
+    fn protected_domain(&self, domain: &Value) -> Result<String, AppError> {
+        self.cipher
+            .domain(&self.info.snapshot_id, domain, self.info.can_undo)
+    }
+
     #[cfg(test)]
     fn stage_domain(&mut self, before: &Value) -> Result<(), AppError> {
         as_user(|| {
             let db = storage::writer(&self._lease)?;
             db.execute(
                 "UPDATE history SET domain=? WHERE id=? AND published=0",
-                params![before.to_string(), self.info.snapshot_id],
+                params![self.protected_domain(before)?, self.info.snapshot_id],
             )?;
             db.execute_batch("COMMIT")?;
             Ok(())
@@ -248,7 +286,7 @@ impl SnapshotDraft {
             let updated = db.execute(
                 "UPDATE history SET published=2,domain=?,paths=? WHERE id=? AND published=0",
                 params![
-                    domain.to_string(),
+                    self.protected_domain(domain)?,
                     serde_json::json!(paths).to_string(),
                     self.info.snapshot_id
                 ],
@@ -281,7 +319,7 @@ impl SnapshotDraft {
             let db = storage::writer(&self._lease)?;
             if db.execute(
                 "UPDATE history SET domain=? WHERE id=? AND published=2",
-                params![domain.to_string(), self.info.snapshot_id],
+                params![self.protected_domain(domain)?, self.info.snapshot_id],
             )? != 1
             {
                 return Err(error("snapshot_stage_missing"));
@@ -346,6 +384,11 @@ impl SnapshotDraft {
                         .get(path)
                         .cloned()
                         .unwrap_or_else(|| digest(before.as_deref()));
+                    if written.contains_key(path)
+                        && current.as_deref().is_some_and(private_image::rotating)
+                    {
+                        self.info.can_undo = false;
+                    }
                     if expected != digest(current.as_deref()) {
                         return Err(AppError::Conflict(config::display_user_path(path)));
                     }
@@ -376,9 +419,11 @@ impl SnapshotDraft {
                 self.info.affected_paths.sort();
                 self.info.affected_paths.dedup();
                 let affected = serde_json::json!(self.info.affected_paths).to_string();
+                let encoded = self.protected_domain(&domain)?;
+                self.info.can_undo &= private_image::available(&encoded);
                 let updated = db.execute(
                     "UPDATE history SET published=1,domain=?,paths=? WHERE id=? AND published IN (0,2)",
-                    params![domain.to_string(), affected, self.info.snapshot_id],
+                    params![encoded, affected, self.info.snapshot_id],
                 )?;
                 if updated != 1 {
                     return Err(error("snapshot_stage_missing"));
@@ -514,13 +559,18 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
         }
     }
     let sql = format!(
-        "SELECT {},published FROM history WHERE published IN (1,-3) ORDER BY seq DESC LIMIT ?",
+        "SELECT {},published,domain FROM history WHERE published IN (1,-3,-4,-5) ORDER BY seq DESC LIMIT ?",
         storage::COLUMNS
     );
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt.query_map([limit.unwrap_or(30).min(30) as i64], |row| {
         let mut item = storage::summary(row)?;
-        item.can_undo &= row.get::<_, i64>(7)? == 1;
+        let published = row.get::<_, i64>(7)?;
+        item.can_undo &= published == 1 && private_image::available(&row.get::<_, String>(8)?);
+        if matches!(published, -4 | -5) {
+            item.summary = "旧版变更已隔离，不能直接撤销".to_owned();
+            item.affected_paths.clear();
+        }
         Ok(item)
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -536,8 +586,8 @@ fn credential_pinned_at(dir: &Path, id: &str) -> Result<bool, AppError> {
     };
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM history h,json_each(h.domain,'$.credentialPins') p
-            WHERE h.undone IS NULL AND p.value=?)",
-        [id],
+            WHERE h.undone IS NULL AND p.value IN (?1,?2))",
+        params![id, digest(Some(id.as_bytes()))],
         |row| row.get(0),
     )?)
 }
