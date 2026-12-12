@@ -624,3 +624,48 @@ fn a_rotating_grant_is_not_shareable_between_consumers() {
     duplicate.consumer = Some(ManagedAuthConsumer::Opencode);
     assert!(service.provision_legacy_credential(duplicate).is_err());
 }
+
+#[test]
+fn relogin_interrupted_at_sql_publication_never_serves_the_old_grant() {
+    use crate::services::secret::MemoryFailureMode;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let service = ManagedAuthService::new(
+        db.clone(),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    let old = service.provision_legacy_credential(input()).unwrap();
+    let injected = vault.clone();
+    db.set_change_listener(move |table| {
+        if table == "managed_auth_credentials" {
+            injected.set_mode(MemoryFailureMode::Locked);
+        }
+    })
+    .unwrap();
+    let mut fresh = input();
+    fresh.refresh_token = Some(Zeroizing::new("fixture-replacement".into()));
+    let result = service.provision_confirmed_grant(Some(&old), fresh);
+    assert!(result.is_err());
+    vault.set_mode(MemoryFailureMode::Healthy);
+    db.set_change_listener(|_| {}).unwrap();
+    let committed = service
+        .repository
+        .get_credential(&old.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.generation, old.generation + 1);
+    assert!(
+        service.admitted_bundle(&old).is_err(),
+        "previous grant still usable after SQL commit"
+    );
+    drop(service);
+    let reopened =
+        ManagedAuthService::new(db, SecretService::new(vault.clone()), dir.path().into());
+    reopened.startup().unwrap();
+    let current = reopened.admitted_bundle(&committed).unwrap();
+    assert_eq!(current.refresh_token(), Some("fixture-replacement"));
+    assert!(!vault.contains(old.secret_handle.secret_ref()));
+    assert!(reopened.admitted_bundle(&old).is_err());
+}

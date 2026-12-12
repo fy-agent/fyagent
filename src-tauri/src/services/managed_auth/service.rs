@@ -361,6 +361,21 @@ where
     }
 
     pub(crate) fn recover_credentials(&self) -> Result<(), ManagedAuthCoreError> {
+        {
+            let _authority = self.authority_lock()?;
+            for row in self.repository.list_all_credentials()? {
+                let c = &row.credential;
+                if c.purpose == CredentialPurpose::ProxyUpstream
+                    && c.refresh_owner == RefreshOwner::Fyagent
+                    && matches!(
+                        c.status,
+                        CredentialStatus::Ready | CredentialStatus::RequiresReauth
+                    )
+                {
+                    self.finish_login_replacement(c, None)?;
+                }
+            }
+        }
         let recoverable = self.repository.list_recoverable_credentials()?;
         for credential in recoverable {
             let lock = self.refresh.lock_for(&credential.credential_id);
@@ -1103,6 +1118,20 @@ where
         Ok(true)
     }
 
+    fn finish_login_replacement(
+        &self,
+        c: &CredentialRecord,
+        not_published: Option<GrantState>,
+    ) -> Result<(), ManagedAuthCoreError> {
+        fence::reconcile_replacement(&self.secrets, c, not_published, || {
+            if bundle_matches_credential(&self.readback_bundle(&c.secret_handle)?, c) {
+                Ok(())
+            } else {
+                Err(ManagedAuthCoreError::SecretMissing)
+            }
+        })
+    }
+
     fn replace_fresh_fyagent_grant_locked(
         &self,
         current: CredentialRecord,
@@ -1145,49 +1174,67 @@ where
             bundle.require_lossless_encoding()?;
         }
         let _authority = self.authority_lock()?;
+        let latest = self
+            .repository
+            .get_credential(&current.credential_id)?
+            .ok_or(ManagedAuthCoreError::NotFound)?;
+        if fence::binding(&latest) != fence::binding(&current) || latest.status != current.status {
+            return Err(ManagedAuthCoreError::Stale);
+        }
+        self.finish_login_replacement(&latest, None)?;
         let next = self.secrets.reserve();
         if current.provider != ManagedAuthProvider::GithubCopilot {
             if let Some(token) = bundle.refresh_token() {
                 fence::claim_rotation(&self.secrets, token, next.version())?;
             }
         }
-        self.secrets.create_reserved(
-            &next,
-            bundle.encode()?,
-            SecretPurpose::ManagedOAuthCredential,
-        )?;
-        let staged = self.readback_bundle(&next);
-        if !staged.as_ref().is_ok_and(|value| {
-            value.credential_id() == current.credential_id
-                && value.provider() == current.provider
-                && value.generation() == next_generation
-        }) {
-            let _ = self.secrets.delete(&next);
-            return Err(ManagedAuthCoreError::SecretMissing);
+        let encoded = bundle.encode()?;
+        let mut successor = current.clone();
+        successor.generation = next_generation;
+        successor.secret_handle = next.clone();
+        successor.authenticated_at = authenticated_at;
+        // Invalidate the previous grant *before* publishing the successor.
+        // On a lost acknowledgement, the durable OS intent and a fresh DB
+        // read decide which slot can safely be retired.
+        let previous = fence::begin_replacement(&self.secrets, &current, &successor)?;
+        // Reserve both handles durably before the first write. An ambiguous
+        // write must leave enough information to find the new slot at startup.
+        let staged = self
+            .secrets
+            .create_reserved(&next, encoded, SecretPurpose::ManagedOAuthCredential)
+            .map_err(ManagedAuthCoreError::from)
+            .and_then(|_| self.readback_bundle(&next))
+            .and_then(|value| {
+                if bundle_matches_credential(&value, &successor) {
+                    Ok(())
+                } else {
+                    Err(ManagedAuthCoreError::SecretMissing)
+                }
+            });
+        if let Err(error) = staged {
+            self.finish_login_replacement(&current, Some(previous))?;
+            return Err(error);
         }
-        // A failed acknowledgement may still have published the new handle.
-        // Never remove it until a fresh read proves it is not referenced.
         let published = self
             .repository
             .publish_login(&current, &next, authenticated_at);
-        let committed = self.repository.get_credential(&current.credential_id)?;
-        let Some(committed) = committed.filter(|row| row.secret_handle == next) else {
-            self.secrets.delete(&next)?;
+        let committed = self
+            .repository
+            .get_credential(&current.credential_id)?
+            .ok_or(ManagedAuthCoreError::Stale)?;
+        if fence::binding(&committed) != fence::binding(&successor) {
+            let unchanged = fence::binding(&committed) == fence::binding(&current)
+                && committed.status == current.status;
+            if unchanged && !matches!(published, Ok(true)) {
+                self.finish_login_replacement(&committed, Some(previous))?;
+            }
             published?;
             return Err(ManagedAuthCoreError::Stale);
-        };
-        if committed.generation != next_generation
-            || committed.refresh_owner != RefreshOwner::Fyagent
-        {
+        }
+        if committed.status != CredentialStatus::Ready {
             return Err(ManagedAuthCoreError::Stale);
         }
-        fence::advance(&self.secrets, &committed, None, GrantState::Active, true)?;
-        if let Err(error) = self.secrets.delete(&current.secret_handle) {
-            if error.code() != SecretErrorCode::Missing {
-                self.set_fail_closed(true, true);
-                return Err(error.into());
-            }
-        }
+        self.finish_login_replacement(&committed, None)?;
         if input.make_default && input.desired_status == CredentialStatus::Ready {
             let _ = self.repository.set_default(
                 current.provider,
@@ -3634,6 +3681,7 @@ mod tests {
                 "legacy-credential": {
                   "credential_id": "legacy-credential",
                   "chatgpt_account_id": "workspace-subject",
+                  "id_token": "e30.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJ3b3Jrc3BhY2Utc3ViamVjdCIsImNoYXRncHRfdXNlcl9pZCI6ImZpeHR1cmUtcGVyc29uIn0.sig",
                   "email": "person@example.com",
                   "refresh_token": "refresh-value",
                   "authenticated_at": 1700000000

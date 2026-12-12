@@ -30,6 +30,7 @@ pub(crate) enum State {
     Suspended,
     Deleted,
     Transferring(Uuid),
+    Replacing(Uuid),
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +40,16 @@ struct Anchor {
     epoch: u64,
     fingerprint: [u8; 32],
     state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<Replacement>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    previous: [u8; 32],
+    previous_handle: SecretHandle,
+    successor_handle: SecretHandle,
 }
 
 fn slot(key: &str) -> SecretHandle {
@@ -202,8 +213,99 @@ pub(crate) fn advance<B: SecretBackend>(
         epoch,
         fingerprint: binding(subject),
         state,
+        replacement: None,
     };
     publish(store, &key, &mark, old.is_some())
+}
+
+/// The successor is inert until SQLite points at it and we have retired
+/// the previous slot. This record is the only authority for either handle.
+pub(crate) fn begin_replacement<B: SecretBackend>(
+    store: &SecretService<B>,
+    before: &CredentialRecord,
+    next: &CredentialRecord,
+) -> Result<State, Error> {
+    let key = slot(&before.credential_id);
+    let old = load::<_, Anchor>(store, &key)?.ok_or(Error::Conflict)?;
+    if old.fingerprint != binding(before)
+        || old.installation != current_in(store)?.installation
+        || old.replacement.is_some()
+        || matches!(
+            old.state,
+            State::Deleted | State::Transferring(_) | State::Replacing(_)
+        )
+        || before.credential_id != next.credential_id
+        || before.secret_handle.secret_ref() == next.secret_handle.secret_ref()
+        || before.generation.checked_add(1) != Some(next.generation)
+    {
+        return Err(Error::Stale);
+    }
+    let mark = Anchor {
+        installation: invalidate(store)?.installation,
+        epoch: old.epoch.checked_add(1).ok_or(Error::InvalidData)?,
+        fingerprint: binding(next),
+        state: State::Replacing(Uuid::new_v4()),
+        replacement: Some(Replacement {
+            previous: binding(before),
+            previous_handle: before.secret_handle.clone(),
+            successor_handle: next.secret_handle.clone(),
+        }),
+    };
+    publish(store, &key, &mark, true)?;
+    Ok(old.state)
+}
+
+/// Caller holds the authorization lease. Only immediate, positively observed
+/// non-publication may restore the old state. A rollback seen on a later
+/// startup cannot distinguish a crash from replay of an old business DB.
+pub(crate) fn reconcile_replacement<B: SecretBackend>(
+    store: &SecretService<B>,
+    row: &CredentialRecord,
+    not_published: Option<State>,
+    verify: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let key = slot(&row.credential_id);
+    let Some(mark) = load::<_, Anchor>(store, &key)? else {
+        return Ok(());
+    };
+    let Some(pending) = mark.replacement.as_ref() else {
+        return Ok(());
+    };
+    if !matches!(mark.state, State::Replacing(_))
+        || mark.installation != current_in(store)?.installation
+        || mark.epoch == 0
+    {
+        return Err(Error::Conflict);
+    }
+    let current = binding(row);
+    let (retired, state) =
+        if mark.fingerprint == current && pending.successor_handle == row.secret_handle {
+            verify()?;
+            (&pending.previous_handle, State::Active)
+        } else if pending.previous == current && pending.previous_handle == row.secret_handle {
+            (
+                &pending.successor_handle,
+                not_published.unwrap_or(State::Suspended),
+            )
+        } else {
+            return Err(Error::Stale);
+        };
+    if retired.secret_ref() == row.secret_handle.secret_ref() {
+        return Err(Error::Conflict);
+    }
+    if let Err(error) = store.delete(retired) {
+        if error.code() != SecretErrorCode::Missing {
+            return Err(error.into());
+        }
+    }
+    let next = Anchor {
+        installation: invalidate(store)?.installation,
+        epoch: mark.epoch.checked_add(1).ok_or(Error::InvalidData)?,
+        fingerprint: current,
+        state,
+        replacement: None,
+    };
+    publish(store, &key, &next, true)
 }
 
 /// Keep a one-way claim for each distinct rotating grant outside exports and

@@ -263,7 +263,17 @@ fn codex_handoff_does_not_absorb_tokens_from_inactive_file_store() {
 #[test]
 fn codex_handoff_vault_ahead_retries_after_restart() {
     for failure in ["ABORT, 'fixture'", "IGNORE"] {
-        let f = Switch::new();
+        let mut f = Switch::new();
+        // Deterministically cross a revision boundary without sleeping.
+        f.db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE managed_auth_credentials SET updated_at = 1 WHERE credential_id = ?1",
+                [&f.target.credential.credential_id],
+            )
+            .unwrap();
+        f.target.credential.updated_at = 1;
         f.inject("generation ON managed_auth_credentials", failure);
         assert!(f.switch().is_err());
         f.db.conn
@@ -272,7 +282,22 @@ fn codex_handoff_vault_ahead_retries_after_restart() {
             .execute_batch("DROP TRIGGER handoff_fault;")
             .unwrap();
         f.service.startup().unwrap();
-        f.switch().expect("same verified live lineage must recover");
+        assert_eq!(
+            f.switch(),
+            Err(ManagedAuthReasonCode::ExternalChangeDetected),
+            "an approval from before the handoff cannot be replayed"
+        );
+        f.target = f
+            .service
+            .repository
+            .list_all_credentials()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.credential.credential_id == f.target.credential.credential_id)
+            .unwrap();
+        assert_eq!(f.target.credential.refresh_owner, RefreshOwner::Fyagent);
+        f.switch()
+            .expect("fresh approval of the verified live lineage must recover");
     }
 }
 
