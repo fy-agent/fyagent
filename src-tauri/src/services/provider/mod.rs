@@ -29,8 +29,8 @@ mod universal;
 mod usage;
 
 pub use batch_setup::{
-    apply_batch_provider_setup, preview_batch_provider_setup, BatchProviderApplyRequest,
-    BatchProviderApplyResult, BatchProviderPreviewRequest, BatchProviderPreviewResult,
+    BatchPreview, BatchProviderApplyRequest, BatchProviderApplyResult, BatchProviderPreviewRequest,
+    BatchProviderPreviewResult,
 };
 pub use claude_write_projection::{
     ClaudeQuickSetupApplyRequest, ClaudeQuickSetupOutcome, ClaudeQuickSetupPreview,
@@ -327,6 +327,7 @@ pub enum QuickSetupApplyFailureCode {
 #[derive(Debug)]
 pub struct QuickSetupApplyError {
     pub code: QuickSetupApplyFailureCode,
+    snapshot_id: Option<String>,
     stage: Stage,
     reason: &'static str,
     outcome: Outcome,
@@ -335,6 +336,7 @@ pub struct QuickSetupApplyError {
 impl QuickSetupApplyError {
     fn invalid_input() -> Self {
         Self {
+            snapshot_id: None,
             code: QuickSetupApplyFailureCode::ApplyFailedRolledBack,
             stage: Stage::PathPolicy,
             reason: "invalid_request",
@@ -345,6 +347,7 @@ impl QuickSetupApplyError {
     fn at(stage: Stage, error: AppError, outcome: Outcome) -> Self {
         let receipt = TargetReceipt::from_error("", stage, &error, outcome);
         Self {
+            snapshot_id: None,
             code: if matches!(receipt.outcome, Outcome::Unknown | Outcome::RollbackFailed) {
                 QuickSetupApplyFailureCode::RollbackPartialStateUnknown
             } else {
@@ -361,7 +364,10 @@ impl QuickSetupApplyError {
     }
 
     pub(crate) fn receipt(&self, target: &str) -> TargetReceipt {
-        TargetReceipt::failure(target, self.stage, self.reason, self.outcome)
+        TargetReceipt {
+            snapshot_id: self.snapshot_id.clone(),
+            ..TargetReceipt::failure(target, self.stage, self.reason, self.outcome)
+        }
     }
 }
 
@@ -6717,9 +6723,17 @@ impl ProviderService {
                 return Err(error);
             }
         };
-        result.snapshot_id = snapshot
-            .finish(state)
-            .map_err(|e| QuickSetupApplyError::at(Stage::Snapshot, e, Outcome::Unknown))?;
+        let staged_id = snapshot.staged_id();
+        result.snapshot_id = snapshot.finish(state).map_err(|error| {
+            if matches!(&error, AppError::Config(code) if code == "snapshot_observation_failed") {
+                let mut failure =
+                    QuickSetupApplyError::at(Stage::Readback, error, Outcome::Unknown);
+                failure.snapshot_id = Some(staged_id);
+                failure
+            } else {
+                QuickSetupApplyError::at(Stage::Snapshot, error, Outcome::Unknown)
+            }
+        })?;
         Ok(result)
     }
 

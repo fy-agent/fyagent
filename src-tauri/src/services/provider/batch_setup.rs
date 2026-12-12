@@ -134,6 +134,193 @@ pub struct BatchProviderApplyResult {
     pub outcomes: Vec<BatchTargetOutcome>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPreview {
+    pub preview_id: String,
+    #[serde(flatten)]
+    pub preview: BatchProviderPreviewResult,
+}
+
+#[derive(PartialEq, Eq)]
+struct Baseline {
+    revision: String,
+    overwrite: bool,
+    paths: Vec<String>,
+}
+
+struct PreviewTicket {
+    id: String,
+    issued: std::time::Instant,
+    request: [u8; 32],
+    targets: Vec<Baseline>,
+}
+
+static PREVIEWS: std::sync::Mutex<std::collections::VecDeque<PreviewTicket>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn spec_digest(targets: &[BatchSetupTargetSpec]) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    let json = serde_json::to_vec(targets).map_err(|_| "invalid_request")?;
+    Ok(Sha256::digest(json).into())
+}
+
+fn baseline(spec: &BatchSetupTargetSpec) -> Option<Baseline> {
+    let ids = collect_model_ids(spec);
+    let raw = spec.provider_id.trim();
+    let prefixed = format!("fyagent-{raw}");
+    let (revision, overwrite, paths) = match spec.target {
+        BatchSetupTargetId::Workbuddy => {
+            let status = futures::executor::block_on(get_workbuddy_status()).ok()?;
+            let models = futures::executor::block_on(get_workbuddy_model_ids()).ok()?;
+            if models.revision != status.revision {
+                return None;
+            }
+            (
+                status.revision.unwrap_or_else(|| "missing".into()),
+                ids.iter().any(|id| models.ids.contains(id)),
+                vec![status.path],
+            )
+        }
+        BatchSetupTargetId::Opencode => {
+            let snapshot = get_opencode_model_snapshot().ok()?;
+            let collision = snapshot.providers.iter().any(|p| {
+                p.id == raw || p.id == prefixed || p.model_ids.iter().any(|id| ids.contains(id))
+            });
+            (
+                snapshot.revision.unwrap_or_else(|| "missing".into()),
+                collision,
+                vec![snapshot.path],
+            )
+        }
+        BatchSetupTargetId::Omp => {
+            let config = omp_config::read_omp_config().ok()?;
+            let collision = config
+                .providers
+                .iter()
+                .any(|p| p.id == raw || p.id == prefixed);
+            (
+                format!("{}|{}", config.models_revision, config.config_revision),
+                collision,
+                vec![config.models_path, config.config_path],
+            )
+        }
+        target => {
+            use sha2::{Digest, Sha256};
+            let app = match target {
+                BatchSetupTargetId::Codex => AppType::Codex,
+                BatchSetupTargetId::Claude => AppType::Claude,
+                BatchSetupTargetId::Grokbuild => AppType::GrokBuild,
+                _ => return None,
+            };
+            let mut digest = Sha256::new();
+            let files = super::snapshot_quick_setup_live(&app).ok()?;
+            let overwrite = files.iter().any(|file| file.bytes.is_some());
+            for file in files {
+                digest.update(Sha256::digest(file.path.as_os_str().as_encoded_bytes()));
+                digest.update([u8::from(file.bytes.is_some())]);
+                digest.update(Sha256::digest(
+                    Zeroizing::new(file.bytes.unwrap_or_default()).as_slice(),
+                ));
+            }
+            let paths = ProviderService::quick_setup_write_targets(&app)
+                .ok()?
+                .into_iter()
+                .map(|t| t.path)
+                .collect();
+            (format!("{:x}", digest.finalize()), overwrite, paths)
+        }
+    };
+    Some(Baseline {
+        revision,
+        overwrite,
+        paths,
+    })
+}
+
+pub(crate) fn issue_preview(request: BatchProviderPreviewRequest) -> Result<BatchPreview, String> {
+    let mut preview = preview_batch_provider_setup(request.clone())?;
+    let mut targets = Vec::with_capacity(request.targets.len());
+    for (item, spec) in preview.items.iter_mut().zip(&request.targets) {
+        if let Some(current) = baseline(spec).filter(|b| item.ready && b.paths == item.paths) {
+            if current.overwrite {
+                item.warning = Some("已有同名模型或配置，确认后会更新服务地址和密钥".into());
+            }
+            targets.push(current);
+        } else {
+            item.ready = false;
+            item.warning
+                .get_or_insert_with(|| "无法核对当前配置，请重新预览".into());
+        }
+    }
+    let preview_id = uuid::Uuid::new_v4().to_string();
+    if targets.len() == request.targets.len() {
+        let ticket = PreviewTicket {
+            id: preview_id.clone(),
+            issued: std::time::Instant::now(),
+            request: spec_digest(&request.targets)?,
+            targets,
+        };
+        let mut cache = PREVIEWS.lock().map_err(|_| "lock_unavailable")?;
+        if cache.len() >= 128 {
+            cache.pop_front();
+        }
+        cache.push_back(ticket);
+    }
+    Ok(BatchPreview {
+        preview_id,
+        preview,
+    })
+}
+
+fn stale_target(spec: &BatchSetupTargetSpec) -> BatchTargetOutcome {
+    BatchTargetOutcome {
+        target: spec.target,
+        paths: Vec::new(),
+        status: BatchTargetStatus::Failed,
+        receipt: TargetReceipt::failure(
+            spec.target.as_str(),
+            Stage::Readback,
+            "preview_stale",
+            Outcome::NotWritten,
+        ),
+        message: "配置或预览已变化，本次未写入，请重新预览".into(),
+    }
+}
+
+pub(crate) fn apply_preview(
+    state: &AppState,
+    request: BatchProviderApplyRequest,
+    id: &str,
+) -> Result<BatchProviderApplyResult, String> {
+    if request.targets.is_empty() || request.targets.len() > 8 {
+        return Err("invalid_request".into());
+    }
+    let ticket = {
+        let mut cache = PREVIEWS.lock().map_err(|_| "lock_unavailable")?;
+        cache
+            .iter()
+            .position(|p| p.id == id)
+            .and_then(|i| cache.remove(i))
+    };
+    let digest = spec_digest(&request.targets)?;
+    let Some(ticket) = ticket.filter(|ticket| {
+        ticket.issued.elapsed().as_secs() < 300
+            && ticket.request == digest
+            && ticket.targets.len() == request.targets.len()
+            && request
+                .targets
+                .iter()
+                .zip(&ticket.targets)
+                .all(|(spec, expected)| baseline(spec).as_ref() == Some(expected))
+    }) else {
+        return Ok(BatchProviderApplyResult {
+            outcomes: request.targets.iter().map(stale_target).collect(),
+        });
+    };
+    apply_checked(state, request, Some(&ticket.targets))
+}
+
 pub fn preview_batch_provider_setup(
     request: BatchProviderPreviewRequest,
 ) -> Result<BatchProviderPreviewResult, String> {
@@ -262,13 +449,21 @@ pub fn apply_batch_provider_setup(
     state: &AppState,
     request: BatchProviderApplyRequest,
 ) -> Result<BatchProviderApplyResult, String> {
+    apply_checked(state, request, None)
+}
+
+fn apply_checked(
+    state: &AppState,
+    request: BatchProviderApplyRequest,
+    targets: Option<&[Baseline]>,
+) -> Result<BatchProviderApplyResult, String> {
     if request.targets.is_empty() || request.targets.len() > 8 {
         return Err("请选择至少 1 个目标应用".to_string());
     }
     let api_key = normalize_batch_api_key(&request.api_key)?;
     let mut outcomes = Vec::with_capacity(request.targets.len());
     let mut failed = false;
-    for spec in &request.targets {
+    for (index, spec) in request.targets.iter().enumerate() {
         if failed {
             outcomes.push(BatchTargetOutcome {
                 target: spec.target,
@@ -284,9 +479,18 @@ pub fn apply_batch_provider_setup(
             });
             continue;
         }
-        let outcome = apply_single_target(state, spec, api_key.as_str());
+        let mut outcome =
+            apply_single_target(state, spec, api_key.as_str(), targets.map(|t| &t[index]));
         if outcome.status == BatchTargetStatus::Failed {
             failed = true;
+            if matches!(
+                spec.target,
+                BatchSetupTargetId::Workbuddy | BatchSetupTargetId::Opencode
+            ) && outcome.receipt.stage == Stage::Readback
+                && outcome.receipt.snapshot_id.is_some()
+            {
+                compensate_target(state, &mut outcome);
+            }
             // The undo service takes the domain lock and checks every current
             // postimage. Never authorize a forced overwrite during compensation.
             for previous in outcomes.iter_mut().rev() {
@@ -429,20 +633,38 @@ fn apply_single_target(
     state: &AppState,
     spec: &BatchSetupTargetSpec,
     api_key: &str,
+    expected: Option<&Baseline>,
 ) -> BatchTargetOutcome {
+    if expected.is_some() && baseline(spec).as_ref() != expected {
+        return stale_target(spec);
+    }
     match spec.target {
-        BatchSetupTargetId::Workbuddy => apply_workbuddy(spec, api_key),
+        BatchSetupTargetId::Workbuddy => apply_workbuddy_checked(spec, api_key, expected),
         BatchSetupTargetId::Codex => apply_codex_or_grok(state, AppType::Codex, spec, api_key),
         BatchSetupTargetId::Grokbuild => {
             apply_codex_or_grok(state, AppType::GrokBuild, spec, api_key)
         }
         BatchSetupTargetId::Claude => apply_claude(state, spec, api_key),
-        BatchSetupTargetId::Opencode => apply_opencode(spec, api_key),
-        BatchSetupTargetId::Omp => apply_omp(spec, api_key),
+        BatchSetupTargetId::Opencode => apply_opencode_checked(spec, api_key, expected),
+        BatchSetupTargetId::Omp => apply_omp_checked(spec, api_key, expected),
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EDIT_WORKBUDDY_AFTER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutcome {
+    apply_workbuddy_checked(spec, api_key, None)
+}
+
+fn apply_workbuddy_checked(
+    spec: &BatchSetupTargetSpec,
+    api_key: &str,
+    expected: Option<&Baseline>,
+) -> BatchTargetOutcome {
     let status = match futures::executor::block_on(get_workbuddy_status()) {
         Ok(s) => s,
         Err(_) => {
@@ -462,6 +684,9 @@ fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOut
     };
     let paths = vec![status.path.clone()];
     let before = status.revision.clone().unwrap_or_else(|| "missing".into());
+    if expected.is_some_and(|b| b.revision != before || b.paths != paths) {
+        return stale_target(spec);
+    }
     let mut req = SaveWorkBuddyModelsRequest {
         base_url: spec.base_url.trim().to_string(),
         api_key: api_key.to_string(),
@@ -475,6 +700,9 @@ fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOut
     };
     let outcome = match futures::executor::block_on(save_workbuddy_models(req.clone())) {
         Ok(SaveWorkBuddyModelsOutcome::OverwriteConfirmationRequired { token, .. }) => {
+            if expected.is_some_and(|b| !b.overwrite) {
+                return stale_target(spec);
+            }
             req.overwrite_token = Some(token);
             futures::executor::block_on(save_workbuddy_models(req))
         }
@@ -486,8 +714,23 @@ fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOut
             snapshot_id,
             ..
         }) => {
+            #[cfg(test)]
+            if EDIT_WORKBUDDY_AFTER_WRITE.replace(false) {
+                let file = crate::services::workbuddy::current_paths().models;
+                let raw = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(
+                    file,
+                    raw.replace("synthetic-original-key", "synthetic-editor-key"),
+                )
+                .unwrap();
+            }
             let verified = futures::executor::block_on(get_workbuddy_model_ids())
-                .map(|readback| readback.ids.iter().any(|id| id == spec.model_id.trim()))
+                .map(|readback| {
+                    readback.revision.as_ref() == Some(&revision)
+                        && collect_model_ids(spec)
+                            .iter()
+                            .all(|id| readback.ids.contains(id))
+                })
                 .unwrap_or(false);
             if verified {
                 BatchTargetOutcome {
@@ -502,13 +745,17 @@ fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOut
                 BatchTargetOutcome {
                     target: BatchSetupTargetId::Workbuddy,
                     status: BatchTargetStatus::Failed,
-                    receipt: TargetReceipt::failure(
-                        "workbuddy",
-                        Stage::Readback,
-                        "readback_failed",
-                        Outcome::Unknown,
-                    ),
-                    message: "写入后未检测到目标模型".to_string(),
+                    receipt: TargetReceipt {
+                        snapshot_id,
+                        ..TargetReceipt::failure(
+                            "workbuddy",
+                            Stage::Readback,
+                            "readback_failed",
+                            Outcome::Unknown,
+                        )
+                        .revisions(before, None)
+                    },
+                    message: "写入后配置未通过核对，请重新检查".to_string(),
                     paths,
                 }
             }
@@ -676,7 +923,16 @@ fn apply_claude(
     }
 }
 
+#[cfg(test)]
 fn apply_opencode(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutcome {
+    apply_opencode_checked(spec, api_key, None)
+}
+
+fn apply_opencode_checked(
+    spec: &BatchSetupTargetSpec,
+    api_key: &str,
+    expected: Option<&Baseline>,
+) -> BatchTargetOutcome {
     let snapshot = match get_opencode_model_snapshot() {
         Ok(s) => s,
         Err(_) => {
@@ -713,6 +969,9 @@ fn apply_opencode(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutc
         .revision
         .clone()
         .unwrap_or_else(|| "missing".into());
+    if expected.is_some_and(|b| b.revision != before || b.paths != paths) {
+        return stale_target(spec);
+    }
     let mut req = SaveOpenCodeModelsRequest {
         provider_id: existing_editable_id,
         provider_name: spec.provider_name.trim().to_string(),
@@ -726,6 +985,9 @@ fn apply_opencode(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutc
     let outcome =
         match save_opencode_models_with_preferred_id(req.clone(), preferred_new_id.as_deref()) {
             Ok(SaveOpenCodeModelsOutcome::OverwriteConfirmationRequired { token, .. }) => {
+                if expected.is_some_and(|b| !b.overwrite) {
+                    return stale_target(spec);
+                }
                 req.overwrite_token = Some(token);
                 save_opencode_models_with_preferred_id(req, preferred_new_id.as_deref())
             }
@@ -736,14 +998,36 @@ fn apply_opencode(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutc
             revision,
             snapshot_id,
             ..
-        }) => BatchTargetOutcome {
-            target: BatchSetupTargetId::Opencode,
-            status: BatchTargetStatus::Applied,
-            receipt: TargetReceipt::confirmed("opencode", snapshot_id)
-                .revisions(before, Some(revision)),
-            message: "已写入 OpenCode 配置并同步密钥".to_string(),
-            paths,
-        },
+        }) => {
+            if !get_opencode_model_snapshot()
+                .is_ok_and(|actual| actual.revision.as_ref() == Some(&revision))
+            {
+                return BatchTargetOutcome {
+                    target: spec.target,
+                    status: BatchTargetStatus::Failed,
+                    paths,
+                    message: "写入后配置未通过核对，请重新检查".into(),
+                    receipt: TargetReceipt {
+                        snapshot_id,
+                        ..TargetReceipt::failure(
+                            "opencode",
+                            Stage::Readback,
+                            "readback_failed",
+                            Outcome::Unknown,
+                        )
+                        .revisions(before, None)
+                    },
+                };
+            }
+            BatchTargetOutcome {
+                target: BatchSetupTargetId::Opencode,
+                status: BatchTargetStatus::Applied,
+                receipt: TargetReceipt::confirmed("opencode", snapshot_id)
+                    .revisions(before, Some(revision)),
+                message: "已写入 OpenCode 配置并同步密钥".to_string(),
+                paths,
+            }
+        }
         Ok(SaveOpenCodeModelsOutcome::ConcurrentModification) => BatchTargetOutcome {
             target: BatchSetupTargetId::Opencode,
             status: BatchTargetStatus::Failed,
@@ -776,7 +1060,16 @@ fn apply_opencode(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutc
     }
 }
 
+#[cfg(test)]
 pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutcome {
+    apply_omp_checked(spec, api_key, None)
+}
+
+fn apply_omp_checked(
+    spec: &BatchSetupTargetSpec,
+    api_key: &str,
+    expected: Option<&Baseline>,
+) -> BatchTargetOutcome {
     let read_before = omp_config::read_omp_config().ok();
     let paths = read_before
         .as_ref()
@@ -797,6 +1090,9 @@ pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTarg
         };
     };
     let before = format!("{}|{}", current.models_revision, current.config_revision);
+    if expected.is_some_and(|b| b.revision != before || b.paths != paths) {
+        return stale_target(spec);
+    }
     let omp_api = match spec.protocol {
         Some(ApiProtocol::Responses) => "openai-responses",
         _ => "openai-completions",
@@ -854,20 +1150,24 @@ pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTarg
                 BatchTargetOutcome {
                     target: BatchSetupTargetId::Omp,
                     status: BatchTargetStatus::Failed,
-                    receipt: TargetReceipt::failure(
-                        "omp",
-                        Stage::Rollback,
-                        if restored {
-                            "readback_failed"
-                        } else {
-                            "rollback_failed"
-                        },
-                        if restored {
-                            Outcome::RollbackVerified
-                        } else {
-                            Outcome::RollbackFailed
-                        },
-                    ),
+                    receipt: TargetReceipt {
+                        snapshot_id: saved.snapshot_id,
+                        ..TargetReceipt::failure(
+                            "omp",
+                            Stage::Rollback,
+                            if restored {
+                                "readback_failed"
+                            } else {
+                                "rollback_failed"
+                            },
+                            if restored {
+                                Outcome::RollbackVerified
+                            } else {
+                                Outcome::RollbackFailed
+                            },
+                        )
+                        .revisions(before.clone(), restored.then_some(before))
+                    },
                     message: "omp 配置校验未通过，请检查恢复结果".to_string(),
                     paths,
                 }
@@ -911,6 +1211,131 @@ mod tests {
         );
         let failed = apply_omp(&review_spec(), "synthetic-test");
         assert_eq!(failed.receipt.outcome, Outcome::RollbackFailed);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn review_postwrite_rows_unavailable_keeps_snapshot() {
+        let result = super::super::tests::with_test_home(|state, _| {
+            let mut spec = review_spec();
+            spec.target = BatchSetupTargetId::Codex;
+            spec.protocol = Some(ApiProtocol::Responses);
+            super::super::snapshot::FAIL_ROWS_AFTER_WRITE.set(true);
+            apply_codex_or_grok(state, AppType::Codex, &spec, "synthetic-example-key")
+        });
+        assert_eq!(result.receipt.outcome, Outcome::Unknown);
+        assert!(result.receipt.snapshot_id.is_some());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn review_preview_before_same_name_creation_is_stale() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(temp.path());
+        let state = AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let mut spec = review_spec();
+        spec.target = BatchSetupTargetId::Opencode;
+        let preview = issue_preview(BatchProviderPreviewRequest {
+            targets: vec![spec.clone()],
+        })
+        .unwrap();
+        assert!(preview.preview.items[0].ready);
+        assert_eq!(
+            apply_opencode(&spec, "synthetic-external-key").status,
+            BatchTargetStatus::Applied
+        );
+        let current = get_opencode_model_snapshot().unwrap().revision;
+        let result = apply_preview(
+            &state,
+            BatchProviderApplyRequest {
+                targets: vec![spec],
+                api_key: "synthetic-replacement".into(),
+            },
+            &preview.preview_id,
+        )
+        .unwrap();
+        assert_eq!(result.outcomes[0].receipt.outcome, Outcome::NotWritten);
+        assert_eq!(result.outcomes[0].receipt.reason, "preview_stale");
+        assert_eq!(get_opencode_model_snapshot().unwrap().revision, current);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn review_native_ticket_is_single_use_and_binds_the_ordered_request() {
+        let _env = crate::omp_config::test_support::TestOmpEnv::new();
+        let state = AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let request = BatchProviderPreviewRequest {
+            targets: vec![review_spec()],
+        };
+        let apply = BatchProviderApplyRequest {
+            targets: request.targets.clone(),
+            api_key: "synthetic-test-credential".into(),
+        };
+        let first = issue_preview(request.clone()).unwrap();
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json["previewId"], first.preview_id);
+        assert_eq!(json["items"][0]["ready"], true);
+        assert_eq!(
+            apply_preview(&state, apply.clone(), &first.preview_id)
+                .unwrap()
+                .outcomes[0]
+                .receipt
+                .outcome,
+            Outcome::Confirmed
+        );
+        let next = issue_preview(request.clone()).unwrap();
+        assert!(next.preview.items[0].warning.is_some());
+        let mut changed = apply.clone();
+        changed.targets[0].base_url = "https://other.example.test/v1".into();
+        assert_eq!(
+            apply_preview(&state, changed, &next.preview_id)
+                .unwrap()
+                .outcomes[0]
+                .receipt
+                .reason,
+            "preview_stale"
+        );
+        assert_eq!(
+            apply_preview(&state, apply.clone(), &next.preview_id)
+                .unwrap()
+                .outcomes[0]
+                .receipt
+                .reason,
+            "preview_stale"
+        );
+        let expired = issue_preview(request).unwrap();
+        PREVIEWS
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|ticket| ticket.id == expired.preview_id)
+            .unwrap()
+            .issued -= std::time::Duration::from_secs(301);
+        assert_eq!(
+            apply_preview(&state, apply, &expired.preview_id)
+                .unwrap()
+                .outcomes[0]
+                .receipt
+                .reason,
+            "preview_stale"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn review_workbuddy_same_id_changed_key_is_not_confirmed() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(temp.path());
+        let mut spec = review_spec();
+        spec.target = BatchSetupTargetId::Workbuddy;
+        EDIT_WORKBUDDY_AFTER_WRITE.set(true);
+        let result = apply_workbuddy(&spec, "synthetic-original-key");
+        assert_ne!(result.receipt.outcome, Outcome::Confirmed);
+        assert!(result.receipt.snapshot_id.is_some());
     }
 
     #[test]
