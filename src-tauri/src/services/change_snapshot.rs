@@ -19,6 +19,7 @@ pub(crate) use legacy_cleanup::{
 };
 pub(crate) mod receipts;
 mod recovery;
+mod registry;
 mod storage;
 mod undo;
 pub(crate) use storage::{business_database_identity, verify_legacy_database_identity};
