@@ -62,7 +62,7 @@ Consumer boundaries:
 codex::observe_codex_home(path) -> CodexManagedAuthObservation
 codex::plan_codex_managed_auth_delta(live, target)
   -> Result<Noop|AuthOnly, CodexDeltaError> // auth-file delta only
-codex::project_codex_official_account(app_state, home, subject, doc, expected_rev)
+ManagedAuthService::apply_codex_handoff(selected, expected_rev, needs_restart)
   -> CodexProjectionOutcome
 codex::file_projection_enabled() -> true when capability is generally available;
   unsupported effective stores still fail closed at plan time
@@ -151,8 +151,8 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
 
 - Codex file-store projection is capability-gated by machine-checkable facts:
   effective store is unset/default-file or explicit file; complete identity-
-  matched ChatGPT auth material; revision CAS; mandatory backup and atomic
-  private write; auth readback. Matching-host HIL is optional smoke
+  matched ChatGPT auth material, revision CAS, a journaled private atomic
+  write and exact auth readback. Matching-host HIL is optional smoke
   evidence and does not control a production boolean gate.
 - Effective defaults follow the pinned OpenAI Codex contract: unset
   `cli_auth_credentials_store` → file; missing `model_provider` → openai.
@@ -176,21 +176,34 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
   operation owns provider tables, model, MCP or features; disconnect does not
   delete `auth.json`.
 - Auth projection takes the existing Codex Provider guard but does not call a
-  Provider writer or backfill credentials into Provider rows. The shared file
-  recovery owner preserves the exact outgoing auth preimage, including legacy
-  API-key-only documents. Commenting the selector is the intended official
-  ChatGPT routing change; it is not permission to rewrite provider tables.
+  Provider writer or backfill credentials into Provider rows. An API-key-only
+  preimage keeps the standard private backup under a checked write scope.
+  Rotating credentials use `config::try_replace_rotating_auth`. Never archive
+  them as ordinary undo material or restore old grants after an uncertain
+  rename. The same rule applies when the previous file was missing.
 - A saved request-source change is a separate, explicitly confirmed
   Provider/Change Plan operation and preserves auth bytes. Do not confuse a
   low-level auth swap with full official connection: the latter can also
   change routing through the selector. The actual selected source and live
   process pickup still require their own observations.
-- `project_under_guard` writes a changed selector before swapping auth. An
-  auth-swap error attempts to restore the config preimage; that compensation
-  currently ignores its own write error. This is not an atomic two-file
-  transaction or proof of successful rollback. Preserve the recovery receipts
-  and require reread after a failed operation; never report both files restored
-  from the auth error alone.
+- Take the provider lock, a device-local handoff lock and the per-grant
+  locks before changing owners. An outgoing native process must be stopped.
+  Persist the intended generations, vault versions, destination identity and
+  document fingerprints before freezing both owners in one SQLite transaction.
+  No tokens, document contents or user paths belong in this intent. A failed
+  comparison or zero affected rows must abort the transaction. Deletion,
+  disconnect and further handoffs are blocked while an intent is outstanding.
+- A rotated outgoing grant can reach the vault before SQLite. Advance only
+  the reserved generation after verifying the vault and exact live grant.
+  On restart, reconcile from a verified preimage or postimage at the original
+  destination. A selector-only interruption can compensate the selector after
+  checking its recovery record. Never replay the auth document. Unrecognized
+  edits keep owners unavailable. Only refresh can request reconciliation.
+  Commit both final owners and the new binding together before retiring the
+  intent. Runtime pickup and the first request still need separate evidence.
+- Run `cargo test --manifest-path src-tauri/Cargo.toml --lib -- codex_handoff
+  rotating_auth` with synthetic credentials. Cover both CAS directions, stale
+  receipts, interrupted writes, conflicting processes and destination drift.
 - Apply the shared runtime/restart rule above after an auth or selector write.
   Do not emit `native_projection_unavailable` for a successful write, or turn
   positive `completed + pending_restart` into a generic retry failure.

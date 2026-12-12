@@ -7,13 +7,14 @@ mod project;
 mod swap;
 
 pub(crate) use auth_document::{CodexChatGptAuthDocument, CodexNativeAuthState};
+pub(crate) use delta::{plan_codex_managed_auth_delta, CodexManagedAuthDelta};
 pub(crate) use observation::{
-    auth_matches_account, live_chatgpt_account_id, observe_managed_auth,
+    auth_matches_account, live_chatgpt_account_id, observe_managed_auth, revision_for_bytes,
     CodexManagedAuthObservation,
 };
 pub(crate) use project::{
-    live_codex_requires_restart_for_app, materialize_from_bundle, project_codex_official_account,
-    restore_unofficial_codex_selector,
+    live_codex_requires_restart_for_app, materialize_from_bundle, project_under_guard,
+    restore_unofficial_codex_selector, CodexProjectionOutcome,
 };
 pub(crate) use swap::{auth_path_in, capture_auth_preimage};
 
@@ -21,7 +22,7 @@ use crate::services::managed_auth::{
     stable_connection_id, ConnectionRecord, CredentialPurpose, CredentialStatus,
     CredentialWithIdentity, ManagedAuthConnectionAction, ManagedAuthConnectionState,
     ManagedAuthConnectionSummary, ManagedAuthConsumer, ManagedAuthCredentialManager,
-    ManagedAuthProvider, ManagedAuthReasonCode,
+    ManagedAuthProvider, ManagedAuthReasonCode, RefreshOwner,
 };
 
 pub(crate) fn file_projection_enabled() -> bool {
@@ -73,7 +74,15 @@ pub(crate) fn connection_summary(
         reason_codes.push(ManagedAuthReasonCode::NativeProjectionUnavailable);
     }
 
-    let auth_status = if pending_restart {
+    let frozen = all_accounts.iter().any(|row| {
+        row.credential.purpose == CredentialPurpose::CodexNative
+            && row.credential.refresh_owner == RefreshOwner::Unavailable
+            && row.credential.status == CredentialStatus::Ready
+    });
+    let auth_status = if frozen {
+        reason_codes.push(ManagedAuthReasonCode::OperationConflict);
+        ManagedAuthConnectionState::Unavailable
+    } else if pending_restart {
         ManagedAuthConnectionState::PendingRestart
     } else if live_matches_bound {
         ManagedAuthConnectionState::Connected
@@ -124,6 +133,9 @@ pub(crate) fn connection_summary(
         allowed_actions.push(ManagedAuthConnectionAction::Restart);
     }
 
+    if frozen {
+        allowed_actions.retain(|action| *action == ManagedAuthConnectionAction::Refresh);
+    }
     let display_account = if live_matches_bound {
         bound
     } else {

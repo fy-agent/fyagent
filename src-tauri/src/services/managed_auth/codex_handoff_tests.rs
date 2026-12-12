@@ -1,0 +1,434 @@
+use super::*;
+use crate::services::managed_auth::consumers::codex::{
+    auth_path_in, observe_codex_home, CodexChatGptAuthDocument,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+struct Switch {
+    service: ManagedAuthService<MemorySecretBackend>,
+    db: Arc<Database>,
+    target: CredentialWithIdentity,
+    outgoing: CredentialRecord,
+    _dir: tempfile::TempDir,
+}
+
+fn native_input(subject: &str, owner: RefreshOwner) -> LegacyCredentialInput {
+    let mut input = sample_input(subject, "synthetic-old", false);
+    input.migration_id = None;
+    input.purpose = CredentialPurpose::CodexNative;
+    input.consumer = Some(ManagedAuthConsumer::Codex);
+    input.provider_subject = subject.into();
+    input.refresh_owner = owner;
+    let payload = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "chatgpt_account_id": subject, "email":"test@example.com"
+        })
+        .to_string(),
+    );
+    let token = format!("e30.{payload}.sig");
+    input.id_token = Some(Zeroizing::new(token.clone()));
+    input.access_token = Some(Zeroizing::new(token));
+    input
+}
+
+impl Switch {
+    fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        let service = ManagedAuthService::new(
+            db.clone(),
+            SecretService::new(MemorySecretBackend::new()),
+            dir.path().into(),
+        );
+        let from = native_input("first", RefreshOwner::CodexNative);
+        let live = CodexChatGptAuthDocument::from_tokens(
+            from.id_token.as_ref().unwrap(),
+            from.access_token.as_ref().unwrap(),
+            "synthetic-rotated",
+            Some("first"),
+            Some(1_700_000_000),
+        )
+        .unwrap();
+        std::fs::create_dir_all(service.codex_home()).unwrap();
+        std::fs::write(
+            auth_path_in(&service.codex_home()),
+            live.serialize_bytes().unwrap(),
+        )
+        .unwrap();
+        let outgoing = service.provision_legacy_credential(from).unwrap();
+        let to = service
+            .provision_legacy_credential(native_input("second", RefreshOwner::Fyagent))
+            .unwrap();
+        let target = service
+            .repository
+            .list_all_credentials()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.credential.credential_id == to.credential_id)
+            .unwrap();
+        Self {
+            service,
+            db,
+            target,
+            outgoing,
+            _dir: dir,
+        }
+    }
+
+    fn switch(&self) -> Result<(), ManagedAuthReasonCode> {
+        let revision = observe_codex_home(&self.service.codex_home()).connection_revision();
+        self.service
+            .apply_codex_handoff(&self.target, &revision, || false)
+            .map(|_| ())
+    }
+
+    fn inject(&self, event: &str, failure: &str) {
+        self.db.conn.lock().unwrap().execute_batch(&format!(
+            "CREATE TEMP TRIGGER handoff_fault BEFORE UPDATE OF {event} BEGIN SELECT RAISE({failure}); END;"
+        )).unwrap();
+    }
+}
+
+#[test]
+fn codex_handoff_outgoing_reconcile_error_stops_before_writing() {
+    let f = Switch::new();
+    let path = auth_path_in(&f.service.codex_home());
+    let before = std::fs::read(&path).unwrap();
+    f.inject("generation ON managed_auth_credentials", "ABORT, 'fixture'");
+    let result = f.switch();
+    assert!(result.is_err(), "swallowed outgoing vault metadata failure");
+    assert!(std::fs::read(path).unwrap() == before);
+}
+
+fn owner_fault(to: &str, failure: &str) {
+    let f = Switch::new();
+    f.inject(
+        &format!("refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = '{to}'"),
+        failure,
+    );
+    let result = f.switch();
+    assert!(result.is_err(), "ignored handoff to {to} with {failure}");
+    for id in [
+        &f.outgoing.credential_id,
+        &f.target.credential.credential_id,
+    ] {
+        assert_ne!(
+            f.service
+                .repository
+                .get_credential(id)
+                .unwrap()
+                .unwrap()
+                .refresh_owner,
+            RefreshOwner::Fyagent
+        );
+    }
+}
+
+#[test]
+fn codex_handoff_forward_error() {
+    owner_fault("codex_native", "ABORT, 'fixture'");
+}
+#[test]
+fn codex_handoff_forward_miss() {
+    owner_fault("codex_native", "IGNORE");
+}
+#[test]
+fn codex_handoff_reverse_error() {
+    owner_fault("fyagent", "ABORT, 'fixture'");
+}
+#[test]
+fn codex_handoff_reverse_miss() {
+    owner_fault("fyagent", "IGNORE");
+}
+
+#[test]
+fn codex_handoff_switch_succeeds_without_faults() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let previous = f
+        .service
+        .repository
+        .get_credential(&f.outgoing.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous.refresh_owner, RefreshOwner::Fyagent);
+    let material = f.service.readback_bundle(&previous.secret_handle).unwrap();
+    assert!(material.refresh_token() == Some("synthetic-rotated"));
+    assert_eq!(
+        f.service
+            .repository
+            .get_credential(&f.target.credential.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::CodexNative
+    );
+}
+
+#[test]
+fn codex_handoff_recovery_observes_postimage_and_never_replays_it() {
+    let f = Switch::new();
+    f.inject(
+        "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = 'fyagent'",
+        "IGNORE",
+    );
+    assert!(f.switch().is_err());
+    let file = auth_path_in(&f.service.codex_home());
+    let after = std::fs::read(&file).unwrap();
+    let receipt =
+        std::fs::read_to_string(f.service.config_dir.join("codex-handoff-v1.json")).unwrap();
+    assert!(!receipt.contains("synthetic-") && !receipt.contains("example.com"));
+    assert!(f.service.repository.list_connections().unwrap().is_empty());
+    f.db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER handoff_fault;")
+        .unwrap();
+    f.service.startup().unwrap();
+    f.service.recover_codex_handoff().unwrap();
+    assert!(std::fs::read(&file).unwrap() == after);
+    let connections = f.service.repository.list_connections().unwrap();
+    let binding = connections
+        .iter()
+        .find(|c| c.consumer == ManagedAuthConsumer::Codex)
+        .unwrap();
+    assert_eq!(
+        binding.credential_id.as_deref(),
+        Some(f.target.credential.credential_id.as_str())
+    );
+    assert!(binding.pending_restart);
+    assert_eq!(
+        f.service
+            .repository
+            .get_credential(&f.target.credential.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::CodexNative
+    );
+}
+
+#[test]
+fn codex_handoff_external_edit_blocks_recovery() {
+    let f = Switch::new();
+    f.inject(
+        "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = 'codex_native'",
+        "IGNORE",
+    );
+    assert!(f.switch().is_err());
+    let file = auth_path_in(&f.service.codex_home());
+    std::fs::write(&file, b"external").unwrap();
+    assert!(f.service.recover_codex_handoff().is_err());
+    assert!(f.switch().is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"external");
+    assert_eq!(
+        f.service
+            .repository
+            .get_credential(&f.target.credential.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::Unavailable
+    );
+}
+
+#[test]
+fn codex_handoff_does_not_absorb_tokens_from_inactive_file_store() {
+    let f = Switch::new();
+    let path = auth_path_in(&f.service.codex_home());
+    let before = std::fs::read(&path).unwrap();
+    for mode in ["keyring", "auto", "ephemeral", "unsupported"] {
+        std::fs::write(
+            f.service.codex_home().join("config.toml"),
+            format!("cli_auth_credentials_store = '{mode}'\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            f.switch(),
+            Err(ManagedAuthReasonCode::NativeProjectionUnavailable)
+        );
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert_eq!(
+            f.service
+                .repository
+                .get_credential(&f.outgoing.credential_id)
+                .unwrap()
+                .unwrap()
+                .generation,
+            f.outgoing.generation
+        );
+    }
+}
+
+#[test]
+fn codex_handoff_vault_ahead_retries_after_restart() {
+    for failure in ["ABORT, 'fixture'", "IGNORE"] {
+        let f = Switch::new();
+        f.inject("generation ON managed_auth_credentials", failure);
+        assert!(f.switch().is_err());
+        f.db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER handoff_fault;")
+            .unwrap();
+        f.service.startup().unwrap();
+        f.switch().expect("same verified live lineage must recover");
+    }
+}
+
+#[test]
+fn codex_handoff_selector_only_interruption_never_replays_auth() {
+    let f = Switch::new();
+    let home = f.service.codex_home();
+    let config = home.join("config.toml");
+    std::fs::write(&config, b"model_provider = 'third-party'\n").unwrap();
+    let path = auth_path_in(&home);
+    let old = std::fs::read(&path).unwrap();
+    f.inject(
+        "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = 'fyagent'",
+        "IGNORE",
+    );
+    assert!(f.switch().is_err());
+    f.db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER handoff_fault;")
+        .unwrap();
+    // Reconstruct the durable cut after selector commit but before auth replacement.
+    std::fs::write(&path, &old).unwrap();
+    f.service.recover_codex_handoff().unwrap();
+    assert!(std::fs::read(&path).unwrap() == old);
+    assert_eq!(
+        std::fs::read(&config).unwrap(),
+        b"model_provider = 'third-party'\n"
+    );
+    assert_eq!(
+        f.service
+            .repository
+            .get_credential(&f.outgoing.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::CodexNative
+    );
+}
+
+#[test]
+fn codex_handoff_relocated_empty_home_cannot_release_grant() {
+    let f = Switch::new();
+    let home = f.service.codex_home();
+    std::fs::remove_file(auth_path_in(&home)).unwrap();
+    f.inject(
+        "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = 'codex_native'",
+        "IGNORE",
+    );
+    assert!(f.switch().is_err());
+    f.db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER handoff_fault;")
+        .unwrap();
+    assert!(auth_path_in(&home).exists());
+    std::fs::rename(&home, f.service.config_dir.join("prior-home")).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    assert!(f.service.recover_codex_handoff().is_err());
+    assert_eq!(
+        f.service
+            .repository
+            .get_credential(&f.target.credential.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::Unavailable
+    );
+}
+
+#[test]
+fn codex_handoff_outstanding_blocks_account_removal() {
+    let f = Switch::new();
+    f.inject(
+        "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = 'fyagent'",
+        "IGNORE",
+    );
+    assert!(f.switch().is_err());
+    let account = &f.target.identity.identity_id;
+    let revision = account_revision(&f.service.credentials_for_account(account).unwrap()[0]);
+    let preview = f
+        .service
+        .preview_account_removal(account, &revision)
+        .unwrap();
+    assert!(f
+        .service
+        .remove_account(&preview.preview_id, account, &revision)
+        .is_err());
+    assert!(f
+        .service
+        .repository
+        .get_credential(&f.target.credential.credential_id)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn codex_handoff_does_not_archive_a_rotating_credential() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let path = auth_path_in(&f.service.codex_home());
+    assert!(!crate::config::rolling_backup_path(&path).exists());
+}
+
+#[test]
+fn codex_handoff_pending_grant_offers_reconciliation_only() {
+    let f = Switch::new();
+    f.inject(
+        "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner = 'fyagent'",
+        "IGNORE",
+    );
+    assert!(f.switch().is_err());
+    let rows = f.service.repository.list_all_credentials().unwrap();
+    let summary = crate::services::managed_auth::consumers::codex::connection_summary(
+        &observe_codex_home(&f.service.codex_home()),
+        None,
+        None,
+        &rows,
+        String::new(),
+    );
+    assert_eq!(summary.auth_status, ManagedAuthConnectionState::Unavailable);
+    assert_eq!(
+        summary.allowed_actions,
+        [ManagedAuthConnectionAction::Refresh]
+    );
+    assert!(summary
+        .reason_codes
+        .contains(&ManagedAuthReasonCode::OperationConflict));
+}
+
+#[test]
+fn codex_handoff_running_process_cannot_release_native_grant() {
+    let f = Switch::new();
+    let path = auth_path_in(&f.service.codex_home());
+    let before = std::fs::read(&path).unwrap();
+    let revision = observe_codex_home(&f.service.codex_home()).connection_revision();
+    assert!(f
+        .service
+        .apply_codex_handoff(&f.target, &revision, || true)
+        .is_err());
+    assert!(std::fs::read(&path).unwrap() == before);
+    assert_eq!(
+        f.service
+            .repository
+            .get_credential(&f.outgoing.credential_id)
+            .unwrap()
+            .unwrap()
+            .refresh_owner,
+        RefreshOwner::CodexNative
+    );
+}
+
+#[test]
+fn codex_handoff_another_process_holds_the_lock() {
+    let f = Switch::new();
+    let _guard = f.service.guard_codex_mutation().unwrap();
+    assert_eq!(f.switch(), Err(ManagedAuthReasonCode::OperationConflict));
+    assert!(!f.service.config_dir.join("codex-handoff-v1.json").exists());
+}

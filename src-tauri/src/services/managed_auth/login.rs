@@ -9,10 +9,9 @@ use chrono::{SecondsFormat, Utc};
 use zeroize::Zeroizing;
 
 use super::consumers::codex::{
-    file_projection_enabled, live_codex_requires_restart_for_app, project_codex_official_account,
-    restore_unofficial_codex_selector, CodexChatGptAuthDocument,
+    file_projection_enabled, live_codex_requires_restart_for_app, restore_unofficial_codex_selector,
 };
-use super::core::{stable_connection_id, stable_revision, ConnectionRecord, ConnectionStatus};
+use super::core::{stable_connection_id, ConnectionStatus};
 use super::login_sessions::{map_openai_reason, LoginSessionHandle};
 use super::migration::LegacyCredentialInput;
 use super::providers::openai::{
@@ -26,8 +25,8 @@ use super::{
     CredentialPurpose, CredentialStatus, CredentialWithIdentity, ManagedAuthConsumer,
     ManagedAuthCoreError, ManagedAuthErrorDto, ManagedAuthLoginMethod, ManagedAuthLoginPurpose,
     ManagedAuthLoginSessionSnapshot, ManagedAuthLoginStage, ManagedAuthMutationOutcome,
-    ManagedAuthMutationResult, ManagedAuthProvider, ManagedAuthReasonCode, ManagedAuthRequestMode,
-    RefreshOwner, StartManagedAuthLoginRequest,
+    ManagedAuthMutationResult, ManagedAuthProvider, ManagedAuthReasonCode, RefreshOwner,
+    StartManagedAuthLoginRequest,
 };
 use crate::services::secret::SecretBackend;
 
@@ -198,8 +197,20 @@ where
         {
             return self.apply_grok_connection_action(request);
         }
+        let _guard = matches!(
+            request.action,
+            super::ManagedAuthConnectionAction::Disconnect
+                | super::ManagedAuthConnectionAction::Restart
+        )
+        .then(|| {
+            self.guard_codex_mutation()
+                .map_err(ManagedAuthErrorDto::from_reason)
+        })
+        .transpose()?;
         match request.action {
             super::ManagedAuthConnectionAction::Refresh => {
+                self.recover_codex_handoff()
+                    .map_err(ManagedAuthErrorDto::from_reason)?;
                 Ok(self.mutation_result(ManagedAuthMutationOutcome::Completed, None))
             }
             super::ManagedAuthConnectionAction::Disconnect => {
@@ -279,45 +290,21 @@ where
                 ManagedAuthReasonCode::NativeProjectionUnavailable,
             ));
         }
-        let document = self
-            .materialize_codex_auth_document(&selected)
-            .map_err(ManagedAuthErrorDto::from_reason)?;
         let Some(app_state_result) = self.with_app_state(|app_state| {
-            let codex_home = self.codex_home();
-            // Absorb Codex-rotated tokens for the outgoing managed account
-            // before covering live auth.json.
-            let _ = self.reconcile_outgoing_codex_live_tokens(
-                &codex_home,
-                &selected.identity.provider_subject,
+            let _guard = futures::executor::block_on(
+                app_state
+                    .proxy_service
+                    .lock_switch_for_app(crate::app_config::AppType::Codex.as_str()),
             );
-            project_codex_official_account(
-                app_state,
-                &codex_home,
-                &selected.identity.provider_subject,
-                &document,
-                &request.expected_revision,
-            )
+            self.apply_codex_handoff(&selected, &request.expected_revision, || {
+                live_codex_requires_restart_for_app(app_state)
+            })
         }) else {
-            // Tests and early startup without AppHandle: persist metadata only.
-            self.upsert_codex_connection_metadata(&selected, false)
-                .map_err(ManagedAuthErrorDto::from_core)?;
-            return Ok(self.mutation_result(
-                ManagedAuthMutationOutcome::Partial,
-                Some(ManagedAuthReasonCode::PartialCompletion),
+            return Err(ManagedAuthErrorDto::from_reason(
+                ManagedAuthReasonCode::ConnectionUnavailable,
             ));
         };
         let outcome = app_state_result.map_err(ManagedAuthErrorDto::from_reason)?;
-        self.upsert_codex_connection_metadata(&selected, outcome.pending_restart)
-            .map_err(ManagedAuthErrorDto::from_core)?;
-        if outcome.wrote_auth {
-            let _ = self.repository.transfer_refresh_owner(
-                &selected.credential.credential_id,
-                selected.credential.generation,
-                selected.credential.refresh_owner,
-                RefreshOwner::CodexNative,
-                chrono::Utc::now().timestamp(),
-            );
-        }
         Ok(self.mutation_result(outcome.outcome, outcome.reason))
     }
 
@@ -356,13 +343,6 @@ where
             row.credential.purpose == CredentialPurpose::CodexNative
                 && row.credential.status == CredentialStatus::Ready
         }))
-    }
-
-    fn materialize_codex_auth_document(
-        &self,
-        selected: &CredentialWithIdentity,
-    ) -> Result<CodexChatGptAuthDocument, ManagedAuthReasonCode> {
-        self.materialize_codex_document_for(selected)
     }
 
     fn spawn_login(
@@ -704,35 +684,6 @@ where
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
-    }
-
-    fn upsert_codex_connection_metadata(
-        &self,
-        row: &CredentialWithIdentity,
-        pending_restart: bool,
-    ) -> Result<(), ManagedAuthCoreError> {
-        let now = chrono::Utc::now().timestamp();
-        let connection_id = stable_connection_id(ManagedAuthConsumer::Codex, "", "openai");
-        self.repository.upsert_connection(&ConnectionRecord {
-            connection_id: connection_id.clone(),
-            consumer: ManagedAuthConsumer::Codex,
-            target_id: String::new(),
-            provider_slot: "openai".to_string(),
-            credential_id: Some(row.credential.credential_id.clone()),
-            desired_revision: stable_revision(&[&connection_id, "desired"]),
-            observed_revision: Some(stable_revision(&[&connection_id, "observed"])),
-            status: if pending_restart {
-                ConnectionStatus::PendingRestart
-            } else {
-                ConnectionStatus::Connected
-            },
-            request_mode: ManagedAuthRequestMode::Unknown,
-            request_provider_label: None,
-            official_session_preserved: Some(true),
-            pending_restart,
-            created_at: now,
-            updated_at: now,
-        })
     }
 }
 
