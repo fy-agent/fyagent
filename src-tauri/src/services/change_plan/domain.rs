@@ -134,11 +134,33 @@ string_enum!(ChangeResultCode {
     ReadbackUnavailable,
     RecoveryRequired
 });
+// Closed preflight causes, independent of the legacy persisted capability.
+string_enum!(SecretDependencyReason {
+    CredentialReadFailed,
+    ManagedBindingUnavailable,
+    InvalidConfiguration,
+    MissingApiKey
+});
+impl From<SecretDependencyReason> for ChangePlanErrorCode {
+    fn from(reason: SecretDependencyReason) -> Self {
+        match reason {
+            SecretDependencyReason::CredentialReadFailed => Self::CredentialReadFailed,
+            SecretDependencyReason::ManagedBindingUnavailable => Self::ManagedBindingUnavailable,
+            SecretDependencyReason::InvalidConfiguration => Self::InvalidConfiguration,
+            SecretDependencyReason::MissingApiKey => Self::MissingApiKey,
+        }
+    }
+}
+
 string_enum!(ChangePlanErrorCode {
     UnsupportedOperation,
     InvalidTarget,
     TargetNotFound,
     TargetAlreadyCurrent,
+    CredentialReadFailed,
+    ManagedBindingUnavailable,
+    InvalidConfiguration,
+    MissingApiKey,
     SecretDependencyUnavailable,
     InvalidDigest,
     Expired,

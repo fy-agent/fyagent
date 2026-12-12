@@ -37,7 +37,7 @@ pub async fn create_codex_provider_upsert_plan(
             .ok_or(ChangePlanErrorCode::Internal)?;
         let provider = request
             .into_provider(&AppType::Codex)
-            .map_err(|_| ChangePlanErrorCode::InvalidTarget)?;
+            .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
         ChangePlanService::plan_codex_upsert(&state, provider)
     })
     .await
