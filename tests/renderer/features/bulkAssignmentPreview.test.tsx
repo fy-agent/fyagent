@@ -3,14 +3,21 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  analyzeBulkAssignmentPlan,
+  createBulkAssignmentResultTracker,
   executeBatchAssignmentWithSnapshot,
   executeBulkAssignment,
+  reconcilePendingAssignment,
+  recordBulkAssignmentResult,
+  resolveUndoToastForBulkAssignment,
+  summarizeBulkAssignmentExecution,
   type BulkAssignmentItem,
   type BulkAssignmentPlan,
   type BulkAssignmentResult,
 } from "@/shared/features/bulk-assignment";
 import { BulkAssignmentDialog } from "@/shared/features/controls/BulkAssignmentDialog";
-import type { SkillTargetId } from "@/shared/features/directory";
+import { MCP_TARGETS, type SkillTargetId } from "@/shared/features/directory";
+import { BulkAssignmentPanel } from "@/shared/ui/BulkAssignmentPanel";
 
 const SYNTHETIC_SNAPSHOT_ID = "44444444-4444-4444-8444-444444444444";
 
@@ -493,7 +500,7 @@ describe("BulkAssignment #499 isolated preview baseline contracts (current GREEN
   });
 });
 
-describe("BulkAssignment #499 reproducible defect previews (RED on baseline 543e60c90)", () => {
+describe("BulkAssignment #499 AC-1 & AC-2 defect regression suite (8 fixed reproductions)", () => {
   it("REPRO #499 AC-1 [同名/可见名称]: renders visible labels before selection so same-name items are not blind checkboxes", () => {
     const items = [
       makePreviewItem({
@@ -772,5 +779,632 @@ describe("BulkAssignment #499 reproducible defect previews (RED on baseline 543e
       screen.queryByRole("button", { name: "选择未完成项重新预览" }),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "完成" })).toBeEnabled();
+  });
+});
+
+describe("BulkAssignment #499 AC-1 & AC-2 five-state, reconciliation, and pre-provisioning contracts", () => {
+  it("computes mutually exclusive five-state counts across a mixed batch with versioned receipt", async () => {
+    const initial = [
+      makePreviewItem({ id: "same-val", apps: { codex: true } }),
+      makePreviewItem({
+        id: "ro-item",
+        apps: { codex: false },
+        readOnlyTargets: ["codex"],
+      }),
+      makePreviewItem({ id: "net-ok", apps: { codex: false } }),
+      makePreviewItem({ id: "net-pending", apps: { codex: false } }),
+      makePreviewItem({ id: "net-failed", apps: { codex: false } }),
+    ];
+    let live = structuredClone(initial);
+    const mutateBatch = vi.fn(async () => {
+      live = live.map((entry) =>
+        entry.id === "net-ok"
+          ? { ...entry, apps: { ...entry.apps, codex: true } }
+          : entry,
+      );
+      return {
+        contractVersion: 2,
+        operationId: "op-mixed-5state",
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        items: [
+          { id: "net-ok", status: "confirmed" as const },
+          {
+            id: "net-pending",
+            status: "pending_verification" as const,
+            verificationReason: "submitted_readback_failed" as const,
+          },
+          { id: "net-failed", status: "failed" as const },
+        ],
+      };
+    });
+
+    const plan: BulkAssignmentPlan = {
+      ...makePreviewPlan(initial, "codex", true),
+      operationId: "op-mixed-5state",
+    };
+
+    const preview = analyzeBulkAssignmentPlan(plan.items, plan.target, plan.enabled);
+    expect(preview.netChangeCount).toBe(3);
+    expect(preview.unchangedCount).toBe(1);
+    expect(preview.readOnlyCount).toBe(1);
+    expect(preview.hasExecutableChanges).toBe(true);
+
+    const outcome = await executeBatchAssignmentWithSnapshot(
+      plan,
+      async () => structuredClone(live),
+      mutateBatch,
+    );
+
+    expect(mutateBatch).toHaveBeenCalledTimes(1);
+    expect(outcome.submittedCount).toBe(3);
+    expect(outcome.unchangedCount).toBe(1);
+    expect(outcome.conflictCount).toBe(1);
+    expect(outcome.confirmedNetChangedCount).toBe(1);
+    expect(outcome.changedCount).toBe(1);
+    expect(outcome.pendingVerificationCount).toBe(1);
+    expect(outcome.failedCount).toBe(1);
+    expect(
+      outcome.unchangedCount +
+        outcome.conflictCount +
+        outcome.confirmedNetChangedCount +
+        outcome.pendingVerificationCount +
+        outcome.failedCount,
+    ).toBe(outcome.results.length);
+    expect(outcome.snapshotId).toBe(SYNTHETIC_SNAPSHOT_ID);
+    expect(outcome.committedSnapshotId).toBe(SYNTHETIC_SNAPSHOT_ID);
+    expect(outcome.canNotifyUndo).toBe(true);
+    expect(
+      outcome.results.find((entry) => entry.id === "same-val")?.status,
+    ).toBe("unchanged");
+    expect(
+      outcome.results.find((entry) => entry.id === "ro-item")?.status,
+    ).toBe("read_only");
+    expect(
+      outcome.results.find((entry) => entry.id === "net-ok")?.status,
+    ).toBe("confirmed");
+    expect(
+      outcome.results.find((entry) => entry.id === "net-pending"),
+    ).toMatchObject({
+      status: "pending_verification",
+      verificationReason: "submitted_readback_failed",
+    });
+    expect(
+      outcome.results.find((entry) => entry.id === "net-failed")?.status,
+    ).toBe("failed");
+
+    const toast = resolveUndoToastForBulkAssignment(plan, outcome, "MCP");
+    expect(toast).toEqual({
+      snapshotId: SYNTHETIC_SNAPSHOT_ID,
+      summary: "已为 Codex 启用 net-ok",
+      apps: ["codex"],
+      confirmedCount: 1,
+    });
+  });
+
+  it("marks response-lost mutation throws as pending_verification without auto-retry or false success", async () => {
+    const planned = [
+      makePreviewItem({ id: "memory-demo", apps: { codex: false } }),
+    ];
+    const mutateBatch = vi.fn(async () => {
+      throw new Error("IPC response dropped");
+    });
+
+    const plan: BulkAssignmentPlan = {
+      ...makePreviewPlan(planned, "codex", true),
+      operationId: "op-response-lost",
+    };
+
+    const outcome = await executeBatchAssignmentWithSnapshot(
+      plan,
+      async () => structuredClone(planned),
+      mutateBatch,
+    );
+
+    expect(mutateBatch).toHaveBeenCalledTimes(1);
+    expect(outcome.snapshotId).toBeNull();
+    expect(outcome.committedSnapshotId).toBeNull();
+    expect(outcome.changedCount).toBe(0);
+    expect(outcome.confirmedNetChangedCount).toBe(0);
+    expect(outcome.pendingVerificationCount).toBe(1);
+    expect(outcome.failedCount).toBe(0);
+    expect(outcome.canNotifyUndo).toBe(false);
+    expect(outcome.results[0]).toMatchObject({
+      id: "memory-demo",
+      status: "pending_verification",
+      verificationReason: "response_lost",
+    });
+    expect(resolveUndoToastForBulkAssignment(plan, outcome, "MCP")).toBeNull();
+  });
+
+  it("retains committedSnapshotId while suppressing undo snapshotId when post-commit readback fails", async () => {
+    const planned = [
+      makePreviewItem({ id: "memory-demo", apps: { codex: false } }),
+    ];
+    let reads = 0;
+    const read = vi.fn(async () => {
+      reads += 1;
+      if (reads === 1) return structuredClone(planned);
+      throw new Error("readback timed out");
+    });
+    const mutateBatch = vi.fn(async () => ({
+      snapshotId: SYNTHETIC_SNAPSHOT_ID,
+    }));
+    const plan = makePreviewPlan(planned, "codex", true);
+
+    const outcome = await executeBatchAssignmentWithSnapshot(
+      plan,
+      read,
+      mutateBatch,
+    );
+
+    expect(mutateBatch).toHaveBeenCalledTimes(1);
+    expect(outcome.snapshotId).toBeNull();
+    expect(outcome.committedSnapshotId).toBe(SYNTHETIC_SNAPSHOT_ID);
+    expect(outcome.changedCount).toBe(0);
+    expect(outcome.pendingVerificationCount).toBe(1);
+    expect(outcome.canNotifyUndo).toBe(false);
+    expect(outcome.results[0]).toMatchObject({
+      id: "memory-demo",
+      status: "pending_verification",
+      verificationReason: "submitted_readback_failed",
+    });
+    expect(resolveUndoToastForBulkAssignment(plan, outcome, "MCP")).toBeNull();
+  });
+
+  it("verifies pending_verification items read-only without re-calling onExecute and transitions to 完成 once confirmed", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makePreviewItem({ id: "memory-demo", apps: { codex: false } }),
+    ];
+    const onExecute = vi.fn<
+      (
+        plan: BulkAssignmentPlan,
+        onResult: (result: BulkAssignmentResult) => void,
+      ) => Promise<void>
+    >(async (plan, onResult) => {
+      const [first] = plan.items;
+      onResult({
+        id: first.id,
+        name: first.name,
+        status: "pending_verification",
+        verificationReason: "submitted_readback_failed",
+      });
+    });
+    const onVerifyPending = vi.fn<
+      (
+        plan: BulkAssignmentPlan,
+        pendingIds: readonly string[],
+      ) => Promise<readonly BulkAssignmentResult[]>
+    >(async (plan, pendingIds) => {
+      expect(pendingIds).toEqual(["memory-demo"]);
+      return [
+        {
+          id: "memory-demo",
+          name: "memory-demo",
+          status: "confirmed",
+          target: plan.target,
+        },
+      ];
+    });
+    const onClose = vi.fn();
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={onClose}
+        onExecute={onExecute}
+        onVerifyPending={onVerifyPending}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(
+      screen.getByRole("checkbox", { name: "选择 memory-demo" }),
+    );
+    await user.click(screen.getByRole("button", { name: "预览所选 · 1" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 1" }));
+
+    const card = screen.getByRole("article");
+    expect(
+      await within(card).findByText(/已提交，待核对/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(/已提交，待核对/);
+    expect(
+      screen.queryByRole("button", { name: "完成" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "选择未完成项重新预览" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "刷新核对" }));
+    expect(onVerifyPending).toHaveBeenCalledTimes(1);
+    expect(onExecute).toHaveBeenCalledTimes(1);
+
+    const doneButton = await screen.findByRole("button", { name: "完成" });
+    expect(doneButton).toBeEnabled();
+    await user.click(doneButton);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("separates pending_verification from failed items and retries only failed items", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makePreviewItem({ id: "pending-item", apps: { codex: false } }),
+      makePreviewItem({ id: "failed-item", apps: { codex: false } }),
+      makePreviewItem({ id: "done-item", apps: { codex: false } }),
+    ];
+    const onExecute = vi.fn<
+      (
+        plan: BulkAssignmentPlan,
+        onResult: (result: BulkAssignmentResult) => void,
+      ) => Promise<void>
+    >(async (plan, onResult) => {
+      onResult({
+        id: "pending-item",
+        name: "pending-item",
+        status: "pending_verification",
+        verificationReason: "response_lost",
+        target: plan.target,
+      });
+      onResult({
+        id: "failed-item",
+        name: "failed-item",
+        status: "failed",
+        target: plan.target,
+      });
+      onResult({
+        id: "done-item",
+        name: "done-item",
+        status: "confirmed",
+        target: plan.target,
+      });
+    });
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={onExecute}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 3" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 3" }));
+
+    const cards = screen.getAllByRole("article");
+    expect(
+      await within(cards[0]).findByText(/结果待核对/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(/结果待核对/);
+    expect(
+      screen.queryByRole("button", { name: "完成" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "刷新核对" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "仅重试失败项" }));
+    expect(
+      screen.getByRole("checkbox", { name: "选择 pending-item" }),
+    ).not.toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 done-item" }),
+    ).not.toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 failed-item" }),
+    ).toBeChecked();
+  });
+
+  it("never shows 完成 when every planned item resolves as conflict", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makePreviewItem({ id: "alpha", apps: { codex: false } }),
+      makePreviewItem({ id: "beta", apps: { codex: false } }),
+    ];
+    const onExecute = vi.fn<
+      (
+        plan: BulkAssignmentPlan,
+        onResult: (result: BulkAssignmentResult) => void,
+      ) => Promise<void>
+    >(async (plan, onResult) => {
+      onResult({
+        id: "alpha",
+        name: "alpha",
+        status: "conflict",
+        target: plan.target,
+      });
+      onResult({
+        id: "beta",
+        name: "beta",
+        status: "conflict",
+        target: plan.target,
+      });
+    });
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={onExecute}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 2" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 2" }));
+
+    expect(await screen.findByText(/存在冲突或只读项/)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "完成" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "选择未完成项重新预览" }),
+    ).toBeEnabled();
+  });
+
+  it("tracks duplicate and out-of-plan callbacks per (resourceId, target) without masking unreported items", () => {
+    const plan = makePreviewPlan(
+      [
+        makePreviewItem({ id: "alpha", apps: { codex: false } }),
+        makePreviewItem({ id: "beta", apps: { codex: false } }),
+      ],
+      "codex",
+      true,
+    );
+
+    let tracker = createBulkAssignmentResultTracker(plan);
+    tracker = recordBulkAssignmentResult(tracker, {
+      id: "alpha",
+      name: "alpha",
+      status: "failed",
+      target: "codex",
+    });
+    tracker = recordBulkAssignmentResult(tracker, {
+      id: "alpha",
+      name: "alpha",
+      status: "confirmed",
+      target: "codex",
+    });
+    // Wrong-target callback for beta must be rejected as unexpected, never confirming codex.
+    tracker = recordBulkAssignmentResult(tracker, {
+      id: "beta",
+      name: "beta",
+      status: "confirmed",
+      target: "claude",
+    });
+
+    const summary = summarizeBulkAssignmentExecution(plan, tracker, false);
+    expect(summary.confirmedNetChangedCount).toBe(1);
+    expect(summary.failedCount).toBe(0);
+    expect(summary.duplicateCallbackCount).toBe(1);
+    expect(summary.unexpectedCallbackCount).toBe(1);
+    expect(summary.unreportedItemIds).toEqual(["beta"]);
+    expect(summary.hasError).toBe(true);
+    expect(summary.allSettledComplete).toBe(false);
+  });
+
+  it("disambiguates same-name items with visible IDs so selecting one targets only that ID", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makePreviewItem({
+        id: "mcp-local-memory",
+        name: "memory-demo",
+        apps: { codex: false },
+      }),
+      makePreviewItem({
+        id: "mcp-remote-memory",
+        name: "memory-demo",
+        apps: { codex: false },
+      }),
+    ];
+    const onExecute = vi.fn<
+      (
+        plan: BulkAssignmentPlan,
+        onResult: (result: BulkAssignmentResult) => void,
+      ) => Promise<void>
+    >(async (plan, onResult) => {
+      for (const item of plan.items) {
+        onResult({ id: item.id, name: item.name, status: "confirmed" });
+      }
+    });
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        onClose={vi.fn()}
+        onExecute={onExecute}
+      />,
+    );
+
+    expect(screen.getByText("mcp-local-memory")).toBeVisible();
+    expect(screen.getByText("mcp-remote-memory")).toBeVisible();
+
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "选择 memory-demo (mcp-remote-memory)",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "预览所选 · 1" }));
+
+    const card = screen.getByRole("article");
+    expect(within(card).getByText("memory-demo")).toBeVisible();
+    expect(within(card).getByText("mcp-remote-memory")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "确认执行 · 1" }));
+    await waitFor(() => expect(onExecute).toHaveBeenCalledOnce());
+    expect(onExecute.mock.calls[0]?.[0].items.map((item) => item.id)).toEqual([
+      "mcp-remote-memory",
+    ]);
+  });
+
+  it("collapses uninstalled targets by default, requires explicit preconfigure opt-in, and renders neutral badges in dialog and panel", async () => {
+    const user = userEvent.setup();
+    const items = [
+      makePreviewItem({ id: "memory-demo", apps: { codex: false, claude: false } }),
+    ];
+    const onExecute = vi.fn<
+      (
+        plan: BulkAssignmentPlan,
+        onResult: (result: BulkAssignmentResult) => void,
+      ) => Promise<void>
+    >(async (plan, onResult) => {
+      for (const item of plan.items) {
+        onResult({
+          id: item.id,
+          name: item.name,
+          status: "confirmed",
+          preconfiguredOnly: plan.preconfigureOnly,
+        });
+      }
+    });
+
+    render(
+      <BulkAssignmentDialog
+        kind="MCP"
+        originRef={{ current: null }}
+        busy={false}
+        items={items}
+        targetInstallStates={{
+          codex: true,
+          claude: false,
+          qoderwork: false,
+          "trae-work": false,
+          workbuddy: false,
+          grokbuild: false,
+          opencode: false,
+        }}
+        onClose={vi.fn()}
+        onExecute={onExecute}
+      />,
+    );
+
+    const targetSelect = screen.getByRole("combobox", { name: "目标软件" });
+    expect(targetSelect).toHaveValue("codex");
+    expect(
+      within(targetSelect).queryByRole("option", { name: /Claude Code/ }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: /展开未安装软件（6 个/ }),
+    );
+    await user.selectOptions(targetSelect, "claude");
+    expect(screen.getByText("已保存预配置（未安装）")).toBeVisible();
+
+    await user.click(
+      screen.getByRole("checkbox", { name: "选择 memory-demo" }),
+    );
+    await user.click(screen.getByRole("button", { name: "预览所选 · 1" }));
+
+    const confirmButton = screen.getByRole("button", { name: "确认执行 · 1" });
+    expect(confirmButton).toBeDisabled();
+    expect(onExecute).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("checkbox", { name: "仅保存预配置" }));
+    expect(confirmButton).toBeEnabled();
+    await user.click(confirmButton);
+
+    await waitFor(() => expect(onExecute).toHaveBeenCalledOnce());
+    expect(onExecute.mock.calls[0]?.[0].preconfigureOnly).toBe(true);
+    expect(
+      await screen.findByText(/已保存预配置（未安装）：仅写入管理库/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "完成" })).toBeEnabled();
+  });
+
+  it("renders read-only disabled controls and collapsed uninstalled targets in BulkAssignmentPanel", async () => {
+    const user = userEvent.setup();
+    const onToggle = vi.fn();
+
+    render(
+      <BulkAssignmentPanel
+        targets={MCP_TARGETS.map((target) => ({
+          ...target,
+          installed: target.id === "codex" || target.id === "claude",
+          readOnly: target.id === "claude",
+        }))}
+        onToggle={onToggle}
+      />,
+    );
+
+    expect(screen.getByText("Codex")).toBeVisible();
+    expect(screen.getByText("Claude Code")).toBeVisible();
+    expect(screen.getByText("只读（不可写）")).toBeVisible();
+    expect(screen.queryByText("WorkBuddy")).not.toBeInTheDocument();
+
+    const claudeRow = screen
+      .getByText("Claude Code")
+      .closest(".fy-feature-bulk-row") as HTMLElement;
+    expect(within(claudeRow).getByRole("button", { name: "全开" })).toBeDisabled();
+    expect(within(claudeRow).getByRole("button", { name: "全关" })).toBeDisabled();
+
+    await user.click(
+      screen.getByRole("button", { name: /展开未安装软件（5 个/ }),
+    );
+    expect(screen.getByText("WorkBuddy")).toBeVisible();
+    expect(screen.getAllByText("已保存预配置（未安装）")).toHaveLength(5);
+  });
+
+  it("reconciles pending_verification items read-only by operationId without writes", async () => {
+    const baseline = [
+      makePreviewItem({ id: "alpha", apps: { codex: false } }),
+      makePreviewItem({ id: "beta", apps: { codex: false } }),
+      makePreviewItem({ id: "gamma", apps: { codex: false } }),
+    ];
+    const plan: BulkAssignmentPlan = {
+      ...makePreviewPlan(baseline, "codex", true),
+      operationId: "op-reconcile-1",
+    };
+
+    const live: BulkAssignmentItem[] = [
+      { ...structuredClone(baseline[0]), apps: { ...baseline[0].apps, codex: true } },
+      { ...structuredClone(baseline[1]), identity: JSON.stringify({ drifted: true }) },
+      structuredClone(baseline[2]),
+    ];
+
+    const reconciled = await reconcilePendingAssignment(
+      plan,
+      ["alpha", "beta", "gamma"],
+      async () => structuredClone(live),
+      async (operationId) => {
+        expect(operationId).toBe("op-reconcile-1");
+        return {
+          operationId,
+          snapshotId: SYNTHETIC_SNAPSHOT_ID,
+          items: [
+            { id: "alpha", status: "confirmed" },
+            { id: "beta", status: "confirmed" },
+            { id: "gamma", status: "failed" },
+          ],
+        };
+      },
+    );
+
+    expect(reconciled.map((entry) => [entry.id, entry.status])).toEqual([
+      ["alpha", "confirmed"],
+      ["beta", "conflict"],
+      ["gamma", "failed"],
+    ]);
   });
 });
