@@ -57,7 +57,9 @@ describe("Rust modular architecture boundaries", () => {
     );
     expect(codexSwap).toContain("try_replace_rotating_auth(");
     expect(codexSwap).not.toMatch(/restore_file_preimage|write_backup_file/u);
-    const handoff = read("src-tauri/src/services/managed_auth/codex_handoff.rs");
+    const handoff = read(
+      "src-tauri/src/services/managed_auth/codex_handoff.rs",
+    );
     expect(handoff.match(/write_backup_file\(/gu)).toHaveLength(1);
     expect(handoff).toContain("write_backup_file(&path, &encoded)");
     expect(handoff).toContain("serde_json::to_vec(&intent)");
