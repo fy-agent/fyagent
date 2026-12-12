@@ -12,6 +12,7 @@ const KNOWN_TYPE_ORDER = [
   "doubao",
   "minimax",
   "command",
+  "image",
 ] as const;
 
 const KNOWN_TYPE_INDEX = new Map<string, number>(
@@ -22,6 +23,11 @@ const TYPE_MATCHERS: ReadonlyArray<{
   type: (typeof KNOWN_TYPE_ORDER)[number];
   pattern: RegExp;
 }> = [
+  {
+    type: "image",
+    pattern:
+      /^(gpt-image(?:[-._]|$)|dall-e(?:[-._]|$)|imagen(?:[-._]|$)|flux(?:[-._]|$)|.*-image(?:[-._]|$))/i,
+  },
   { type: "gpt", pattern: /^(gpt|chatgpt|o[1-9](?:\b|[-._]))/i },
   { type: "claude", pattern: /^claude/i },
   { type: "gemini", pattern: /^gemini/i },

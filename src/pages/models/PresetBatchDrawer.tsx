@@ -359,8 +359,9 @@ export function PresetBatchDrawer({
     overrideTargets?: readonly BatchSetupTargetId[],
   ) => {
     if (writeLockRef.current || busy) return;
-    const trimmedKey = apiKey.trim();
-    if (!trimmedKey) {
+    const effectiveKey =
+      apiKey.trim() || selectedPreset.optionalDefaultApiKey || "";
+    if (!effectiveKey) {
       setError("请先粘贴 API Key");
       return;
     }
@@ -501,8 +502,9 @@ export function PresetBatchDrawer({
 
   const handleApply = async () => {
     if (writeLockRef.current || busy) return;
-    const trimmedKey = apiKey.trim();
-    if (!trimmedKey) {
+    const effectiveKey =
+      apiKey.trim() || selectedPreset.optionalDefaultApiKey || "";
+    if (!effectiveKey) {
       setError("请先粘贴 API Key");
       return;
     }
@@ -554,7 +556,7 @@ export function PresetBatchDrawer({
       );
       const res = await ports.providers.applyBatchSetup(
         {
-          apiKey: trimmedKey,
+          apiKey: effectiveKey,
           targets: [...submittedPreview.specs],
         },
         freshWrite,
@@ -974,7 +976,11 @@ export function PresetBatchDrawer({
 
         <section aria-label="填写 API Key 与目标软件">
           <label className="fy-models-field">
-            <strong>2. 粘贴 API Key</strong>
+            <strong>
+              {selectedPreset.optionalDefaultApiKey
+                ? "2. API Key（本地模型可留空）"
+                : "2. 粘贴 API Key"}
+            </strong>
             <Input
               type="password"
               value={apiKey}
@@ -983,9 +989,20 @@ export function PresetBatchDrawer({
                 setApiKey(e.target.value);
                 invalidateDraftPreview();
               }}
-              placeholder={`粘贴 ${selectedPreset.name} 的 API Key`}
+              placeholder={
+                selectedPreset.optionalDefaultApiKey
+                  ? `留空将使用本地占位符 ${selectedPreset.optionalDefaultApiKey}`
+                  : `粘贴 ${selectedPreset.name} 的 API Key`
+              }
               autoComplete="off"
             />
+            {selectedPreset.optionalDefaultApiKey ? (
+              <small className="fy-models-muted">
+                本机 Ollama 默认无需真实 API Key，留空将使用本地占位符{" "}
+                <code>{selectedPreset.optionalDefaultApiKey}</code>
+                （如已启用鉴权代理可直接填写密钥）。
+              </small>
+            ) : null}
           </label>
 
           <div className="fy-preset-batch-targets">
@@ -1041,11 +1058,10 @@ export function PresetBatchDrawer({
                   );
                   return (
                     <li key={record.target}>
-                      <strong>{TARGET_LABEL_MAP[record.target]}</strong>（
+                      <strong>{TARGET_LABEL_MAP[record.target]}</strong> ·{" "}
                       {record.outcome === "rollback_failed"
                         ? "恢复失败"
                         : "结果待确认"}
-                      ）
                       {record.paths && record.paths.length > 0
                         ? ` · 文件：${record.paths.join(" , ")}`
                         : ""}
