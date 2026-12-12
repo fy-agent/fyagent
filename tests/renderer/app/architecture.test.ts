@@ -362,6 +362,23 @@ describe("FyAgent single renderer architecture boundary", () => {
     ).toEqual([]);
   });
 
+  it("keeps react-resizable-panels behind its shared split vendor owner", () => {
+    const allowedOwner = "shared/ui/split/vendor.ts";
+    const violations = parsedModules.flatMap(({ references }) =>
+      references.flatMap(({ file, line, specifier }) =>
+        specifier === "react-resizable-panels" &&
+        relativeSourcePath(file) !== allowedOwner
+          ? [`${relativeSourcePath(file)}:${line} imports ${specifier}`]
+          : [],
+      ),
+    );
+
+    expect(
+      violations,
+      `react-resizable-panels escaped ${allowedOwner}:\n${violations.join("\n")}`,
+    ).toEqual([]);
+  });
+
   it("does not use layoutId scale projection for the selection pill", () => {
     const source = fs.readFileSync(
       path.join(sourceRoot, "shared/ui/SelectionLens.tsx"),

@@ -19,3 +19,12 @@ If you're using Codex or another agent-capable tool, additional project-scoped h
 Managed by Trellis. Edits outside this block are preserved; edits inside may be overwritten by a future `trellis update`.
 
 <!-- TRELLIS:END -->
+
+## Repository Guardrails & Verification
+
+- **Authority & Boundaries**: Rust (`src-tauri/src/`) owns filesystem transactions (`config::atomic_write`), SQLite (`database/dao/**`), secrets, network, and processes; the single React renderer (`src/`) submits closed semantic IDs via `src/shared/platform/**` ports and verifies authoritative readback where contracts require it.
+- **UI & Copy**: Product UI is Simplified Chinese written from the user's task (outcome, uncertainty, next step). `UserFacingError` is reserved for locally validated static/safe display text—never constructed in `src/shared/platform/**` or wrapped around raw `error.message`.
+- **Verification**:
+  - Fast frontend check: `mise run typecheck && mise run lint && mise run test:unit`
+  - Fast Rust check: `mise run rust:fmt:check && mise run rust:clippy && mise run rust:test`
+  - Full repository gate: `mise run check`

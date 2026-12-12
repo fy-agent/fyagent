@@ -309,6 +309,26 @@ describe("repository change classifier", () => {
       domains("contracts", "docsSpec"),
     ],
     [
+      "standalone Codex hook registration",
+      [".codex/hooks.json"],
+      domains("contracts", "docsSpec"),
+    ],
+    [
+      "standalone Cursor hook registration",
+      [".cursor/hooks.json"],
+      domains("contracts", "docsSpec"),
+    ],
+    [
+      "standalone Tauri permission manifest",
+      ["src-tauri/permissions/allow-app-updater.toml"],
+      domains("contracts", "backend"),
+    ],
+    [
+      "standalone Rust command transport file",
+      ["src-tauri/src/commands/provider.rs"],
+      domains("contracts", "backend"),
+    ],
+    [
       "frontend repository task",
       ["scripts/tasks/frontend.mjs"],
       domains("contracts", "frontend"),

@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  maskRustCommentsAndStrings,
+  stripRustTestItems,
+} from "./support/rustSource";
 
 const repositoryRoot = path.resolve(process.cwd());
 
@@ -116,9 +120,7 @@ describe("Rust modular architecture boundaries", () => {
     expect(versions).not.toMatch(/fn parse_semver/u);
     expect(read("src-tauri/src/mcp/mod.rs")).toMatch(/^mod json_document;$/mu);
     for (const name of ["workbuddy", "qoderwork", "traework"]) {
-      const source = read(`src-tauri/src/mcp/${name}.rs`).split(
-        "#[cfg(test)]\nmod tests",
-      )[0];
+      const source = stripRustTestItems(read(`src-tauri/src/mcp/${name}.rs`));
       expect(source).toContain("super::json_document::");
       expect(source).toContain("write_servers(");
       expect(source).not.toMatch(
@@ -321,6 +323,60 @@ describe("Rust modular architecture boundaries", () => {
     for (const source of [provider, skill, proxy, codex]) {
       expect(source).not.toMatch(
         /pub(?:\(crate\))? mod (?:common_config|universal|assignment|discovery|marketplace|migration|repository|takeover|auth|catalog|features|storage);/u,
+      );
+    }
+  });
+
+  it("keeps agent_install split across focused private submodules and three command facades", () => {
+    const commandsMod = maskRustCommentsAndStrings(
+      stripRustTestItems(read("src-tauri/src/commands/mod.rs")),
+    );
+    const agentInstallMod = maskRustCommentsAndStrings(
+      stripRustTestItems(read("src-tauri/src/agent_install/mod.rs")),
+    );
+
+    expect(
+      fs.existsSync(
+        path.join(repositoryRoot, "src-tauri/src/agent_install.rs"),
+      ),
+    ).toBe(false);
+
+    for (const facade of [
+      "agent_auth",
+      "agent_catalog",
+      "agent_install_readiness",
+    ]) {
+      expect(commandsMod).toMatch(
+        new RegExp(
+          `(?<!\\bpub(?:\\s*\\([^)]*\\))?\\s+)\\bmod\\s+${facade}\\s*;`,
+          "u",
+        ),
+      );
+      expect(commandsMod).toMatch(
+        new RegExp(`\\bpub\\s+use\\s+${facade}\\s*::\\s*\\*\\s*;`, "u"),
+      );
+      expect(
+        fs.existsSync(
+          path.join(repositoryRoot, `src-tauri/src/commands/${facade}.rs`),
+        ),
+      ).toBe(true);
+    }
+
+    for (const submod of [
+      "auth_actions",
+      "auth_sessions",
+      "inventory",
+      "jobs",
+      "lifecycle_policy",
+      "preflight",
+      "sources",
+      "types",
+    ]) {
+      expect(agentInstallMod).toMatch(
+        new RegExp(`\\bmod\\s+${submod}\\s*;`, "u"),
+      );
+      expect(agentInstallMod).not.toMatch(
+        new RegExp(`\\bpub(?:\\s*\\([^)]*\\))?\\s+mod\\s+${submod}\\b`, "u"),
       );
     }
   });

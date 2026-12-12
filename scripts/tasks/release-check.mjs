@@ -35,6 +35,11 @@ const CI_SAFE_TESTS = Object.freeze([
   "tests/verifyCommitMessages.test.ts",
   "tests/versionConsistency.test.ts",
   "tests/windowsMsvcEnv.test.ts",
+  "tests/architecture/nativeBoundaryGuardrails.test.ts",
+  "tests/architecture/agentHookContracts.test.ts",
+  "tests/architecture/nativeSecurityOrdering.test.ts",
+  "tests/architecture/rustModuleBoundaries.test.ts",
+  "tests/renderer/platform/tauriAclContract.test.ts",
 ]);
 
 const LOCAL_MISE_TESTS = Object.freeze([

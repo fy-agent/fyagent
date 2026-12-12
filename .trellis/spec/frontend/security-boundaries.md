@@ -11,7 +11,7 @@ parsing/security, which belongs to
 
 ## Contracts
 
-Untrusted strings render as text, never HTML. URLs are parsed structurally and
+Untrusted strings render as text, never HTML (raw DOM/JSX HTML sinks, `eval`, platform-layer `UserFacingError` usage, and direct or local-variable raw-error `UserFacingError` wrapping are guarded by `eslint.config.mjs` and `tests/architecture/agentFrontendGuardrails.test.ts`). URLs are parsed structurally and
 validated at the appropriate native port; a domain substring is not an origin
 check. Configuration objects are decoded from `unknown` before field access.
 Own-key structural merge/removal must not mutate prototypes or inherited values.

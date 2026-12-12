@@ -59,20 +59,7 @@ Keep product terms when users must identify or act on them:
 Desktop lifecycle launch is **「打开软件」**, not 「打开应用」 and not a
 helper/XPC/transaction label.
 
-Do not expose internal-only concepts or cold-water defensive disclaimers as
-interface copy:
-
-- Change Plan / Change Job identifiers;
-- adapters, projections, baselines, compensation engines, or write side effects (`写入副作用`);
-- receipt jargon (`恢复回执`, `权威回执`, `系统回执阶段`, `建立恢复回执`, `尚无匹配恢复回执`);
-- event sequence numbers, revisions, digests, opaque tokens;
-- “readiness”, “authoritative state”, “success evidence”, “optimistic state”,
-  or renderer/backend wiring;
-- defensive post-action disclaimers that undercut completed operations (`不代表外部软件已加载`,
-  `分配状态不代表连接已验证`, `不代表连接或实际运行`, `尚未确认软件连接`, `安装来源尚未确认`).
-
-An internal reason code may map to ordinary language, but the code itself is
-not user copy.
+Do not expose internal-only concepts (Change Plan/Job IDs, adapters, projections, compensation mechanics, sequence numbers, revisions, digests, opaque tokens, readiness/authoritative/optimistic wiring) or defensive post-action disclaimers that undercut completed operations — e.g., `写入副作用`, `恢复回执`, `权威回执`, `不代表外部软件已加载`, `分配状态不代表连接已验证`, `不代表连接或实际运行`, `尚未确认软件连接`, `安装来源尚未确认`. `tests/renderer/app/userFacingCopy.test.ts` enforces `forbiddenFragments` across all `src/**` and `retiredCopy` across `src/pages/**`; `docs/**` and READMEs require manual review. An internal reason code may map to ordinary language, but the code itself is not user copy.
 
 ### Success, failure, and uncertainty
 

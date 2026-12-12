@@ -8,8 +8,6 @@ entry; independent configuration/domain code is not an alternative renderer.
 
 ## 2. Signatures and owners
 
-`tsconfig.json` covers `src/**/*`, `tests/**/*` and `config/**/*.ts`, with
-`strict`, unused-symbol checks, switch fallthrough checks and `@/* -> src/*`.
 `shared/features/ports.ts` composes typed feature ports; capability modules own
 DTOs and parsers. `directory.ts` owns the closed catalogue/assignment/model/
 prompt identifiers, re-exported by the named `types.ts` facade.
@@ -48,8 +46,8 @@ fields to an existing opaque request. `zod/mini` is the adopted strict-schema
 subpath for file recovery and managed write contracts; preserve bundle budgets.
 
 Use `import type` for types, meaningful discriminated unions for variants and
-runtime narrowing for dynamic objects. A type assertion is not validation.
-No broad `any`, `ts-ignore` or weakened compiler settings to make migration pass.
+runtime narrowing for dynamic objects. A type assertion is not validation; do
+not use broad `any` or weaken `tsconfig.json` strictness. Compiler-comment bans (`@ts-ignore`, `@ts-nocheck`, unannotated `@ts-expect-error`) and the Tauri `invoke` `unknown`/`void` boundary ratchet (covering explicit `<T>`, contextual inference, aliases, and downstream `as`-casts) are guarded by `eslint.config.mjs` and `tests/architecture/agentFrontendGuardrails.test.ts`; runtime validation itself remains owned by domain parsers and contract tests.
 
 Use the concrete DOM type for a mounted host ref, such as
 `useRef<HTMLDivElement>(null)` in `AgentLifecycleActionSlot`. The installed

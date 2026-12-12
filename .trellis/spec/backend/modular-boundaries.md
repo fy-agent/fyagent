@@ -54,35 +54,7 @@ renderer typed port
 
 ### Agent modules
 
-The current `agent_install` family is intentionally split by responsibility:
-
-```text
-auth_actions.rs
-auth_sessions.rs
-cli.rs
-desktop.rs
-fetch.rs
-inventory.rs
-jobs.rs
-lifecycle_policy.rs
-macos.rs
-sources/**
-types.rs
-windows.rs
-```
-
-Do not refer to retired generic names such as `auth` or `source`. Transport is
-also split deliberately:
-
-```text
-commands/agent_catalog.rs
-commands/agent_auth.rs
-commands/agent_install_readiness.rs
-```
-
-Catalog/runtime, Auth sessions and lifecycle/jobs have separate Spec owners
-and command façades. New work must extend the owning module instead of
-recombining them into an `agent_install.rs` monolith.
+Catalog/runtime, Auth sessions and lifecycle/jobs are split across focused private submodules under `src-tauri/src/agent_install/**` (`auth_actions`, `auth_sessions`, `inventory`, `jobs`, `lifecycle_policy`, `preflight`, `sources`, `types`, plus platform/cli/desktop/fetch helpers) and three command façades (`commands/agent_{catalog,auth,install_readiness}.rs`). `tests/architecture/rustModuleBoundaries.test.ts` enforces the three command façades, core private submodule split, and absence of a monolithic `agent_install.rs`. Do not refer to retired generic names (`auth`, `source`) or recombine them into a monolith.
 
 ### Proxy modules
 
@@ -151,15 +123,7 @@ Pure domain functions receive values/traits and can be tested without
 
 ### Registration and permission closure
 
-- Adding/removing/renaming a command requires synchronized updates to:
-  1. command implementation/export;
-  2. `generate_handler!` registration;
-  3. generated permission identifier;
-  4. active application capability manifest;
-  5. frontend adapter/parser and contract tests.
-- The union of active application capability permissions equals the complete
-  registered handler set. Feature-local permission additions must not silently
-  remove unrelated commands.
+- `tests/renderer/platform/tauriAclContract.test.ts` and `tests/architecture/nativeBoundaryGuardrails.test.ts` enforce active command/permission set closure across `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/permissions/*.toml` (including `allow`/`deny` and duplicate-ID checks), and `src-tauri/capabilities/default.json` (plus full-crate command transport, visibility, and raw `fs::write` bidirectional ratchets). Update frontend port parsers and contract tests whenever adding, removing, or renaming a command.
 - Remote origins remain absent unless a separately reviewed threat model and
   capability manifest explicitly admits them.
 

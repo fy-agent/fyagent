@@ -34,6 +34,7 @@ const forbiddenFragments = [
   "恢复回执",
   "写入副作用",
   "不代表外部软件已加载",
+  "分配状态不代表连接已验证",
   "不代表连接或实际运行",
   "不代表已验证",
   "尚未确认软件连接",
@@ -166,6 +167,12 @@ describe("FyAgent user-facing copy contract", () => {
   });
 
   it("does not expose reviewed implementation narration", () => {
+    expect(
+      forbiddenFragments.some((fragment) =>
+        "分配状态不代表连接已验证".includes(fragment),
+      ),
+    ).toBe(true);
+
     const violations = listSourceFiles(rendererRoot)
       .flatMap(collectCopy)
       .flatMap((occurrence) =>
