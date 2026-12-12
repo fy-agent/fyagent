@@ -40,7 +40,7 @@ use self::{
 };
 use crate::{
     app_config::{AppType, McpApps},
-    config::{atomic_write, atomic_write_export, get_app_config_dir, ExportFailure},
+    config::{atomic_write, get_app_config_dir, ExportDestination, ExportFailure},
     services::{
         mcp::McpService,
         prompt::PromptService,
@@ -433,6 +433,73 @@ fn stage_skill_files(root: &Path, files: &[schema::ProjectedSkillFile]) -> anyho
     Ok(())
 }
 
+struct PickedExport {
+    selected: PathBuf,
+    destination: ExportDestination,
+    picked: std::time::Instant,
+}
+
+static PICKED_EXPORT: std::sync::Mutex<Option<PickedExport>> = std::sync::Mutex::new(None);
+
+fn final_export_path(selected: &Path) -> PathBuf {
+    if selected
+        .extension()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("fyagent-pack"))
+    {
+        selected.to_owned()
+    } else {
+        let mut name = selected.as_os_str().to_owned();
+        name.push(".fyagent-pack");
+        name.into()
+    }
+}
+
+fn export_error(error: ExportFailure) -> String {
+    match error {
+        ExportFailure::ConfirmationRequired => "workspace_pack_overwrite_confirmation_required",
+        ExportFailure::BeforeReplace => "workspace_pack_export_failed",
+        ExportFailure::Unknown => "workspace_pack_export_unknown",
+    }
+    .into()
+}
+
+/// Only a native dialog selection may confirm replacement of an existing file.
+pub(crate) fn remember_export_selection(selected: PathBuf) -> Result<String, String> {
+    let target = final_export_path(&selected);
+    let destination =
+        ExportDestination::capture(&target, selected == target).map_err(export_error)?;
+    let result = selected
+        .to_str()
+        .ok_or("workspace_pack_export_failed")?
+        .to_owned();
+    *PICKED_EXPORT
+        .lock()
+        .map_err(|_| "workspace_pack_export_failed")? = Some(PickedExport {
+        selected,
+        destination,
+        picked: std::time::Instant::now(),
+    });
+    Ok(result)
+}
+
+fn selected_destination(selected: &Path, target: &Path) -> Result<ExportDestination, String> {
+    let picked = PICKED_EXPORT
+        .lock()
+        .map_err(|_| "workspace_pack_export_failed")?
+        .take();
+    if let Some(picked) =
+        picked.filter(|p| p.selected == selected && p.picked.elapsed().as_secs() < 300)
+    {
+        return Ok(picked.destination);
+    }
+    ExportDestination::capture(target, false).map_err(export_error)
+}
+
+#[cfg(test)]
+thread_local! {
+    static CREATE_DURING_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn export_workspace_pack(
     state: &AppState,
     request: WorkspacePackExportRequest,
@@ -442,21 +509,9 @@ pub fn export_workspace_pack(
         return Err("请先选择迁移包保存路径".to_string());
     }
 
-    let suffix_selected = Path::new(target_path)
-        .extension()
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("fyagent-pack"));
-    let target_path = if suffix_selected {
-        PathBuf::from(target_path)
-    } else {
-        let final_path = PathBuf::from(format!("{target_path}.fyagent-pack"));
-        if final_path
-            .try_exists()
-            .map_err(|_| "workspace_pack_export_failed")?
-        {
-            return Err("workspace_pack_overwrite_confirmation_required".to_string());
-        }
-        final_path
-    };
+    let selected = Path::new(target_path);
+    let target_path = final_export_path(selected);
+    let destination = selected_destination(selected, &target_path)?;
 
     let mut built = build_pack_payload(state, &request.options);
     enforce_hard_budget_by_pruning_oldest_sessions(
@@ -512,17 +567,12 @@ pub fn export_workspace_pack(
         &payload_sha256,
         encrypted_secrets.as_ref(),
     )?;
+    #[cfg(test)]
+    if CREATE_DURING_BUILD.replace(false) {
+        fs::write(&target_path, b"external").unwrap();
+    }
     let file_sha256 = sha256_hex(&bytes);
-    let saved =
-        atomic_write_export(&target_path, &bytes, suffix_selected).map_err(
-            |error| match error {
-                ExportFailure::ConfirmationRequired => {
-                    "workspace_pack_overwrite_confirmation_required"
-                }
-                ExportFailure::BeforeReplace => "workspace_pack_export_failed",
-                ExportFailure::Unknown => "workspace_pack_export_unknown",
-            },
-        )?;
+    let saved = destination.publish(&bytes).map_err(export_error)?;
 
     Ok(WorkspacePackExportOutcome {
         path: saved.to_string_lossy().into_owned(),

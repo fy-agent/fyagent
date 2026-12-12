@@ -491,20 +491,69 @@ pub(crate) enum ExportFailure {
     Unknown,
 }
 
-/// User-selected exports carry no managed recovery sidecars. If the dialog
-/// selected a bare stem it cannot have authorized replacing the suffixed file.
-pub(crate) fn atomic_write_export(
-    path: &Path,
-    data: &[u8],
-    replace_confirmed: bool,
-) -> Result<PathBuf, ExportFailure> {
-    let staged =
-        stage_write(path, data, Some(0o600), true).map_err(|_| ExportFailure::BeforeReplace)?;
-    if staged.original.is_some() && !replace_confirmed {
-        staged.cleanup();
-        return Err(ExportFailure::ConfirmationRequired);
+/// Pin the dialog's file (or absence) before serializing the workspace.
+pub(crate) struct ExportDestination {
+    path: PathBuf,
+    parent: Parent,
+    original: Option<Identity>,
+    hash: Option<String>,
+}
+
+impl ExportDestination {
+    pub(crate) fn capture(path: &Path, confirmed: bool) -> Result<Self, ExportFailure> {
+        let capture = || -> Result<Self, AppError> {
+            validate_user_file_path(path)?;
+            let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, false)?;
+            let original = parent.identity(path)?;
+            let hash = pinned_digest(&parent, path)?;
+            if parent.identity(path)? != original || original.is_some() != hash.is_some() {
+                return Err(AppError::Config("config_external_change".into()));
+            }
+            Ok(Self {
+                path: path.into(),
+                parent,
+                original,
+                hash,
+            })
+        };
+        let destination = capture().map_err(export_stage_error)?;
+        if !confirmed && destination.original.is_some() {
+            return Err(ExportFailure::ConfirmationRequired);
+        }
+        Ok(destination)
     }
-    staged.commit_export(data, StagedWrite::sync_directory)
+
+    pub(crate) fn publish(self, data: &[u8]) -> Result<PathBuf, ExportFailure> {
+        let staged = stage_at(
+            &self.path,
+            data,
+            true,
+            self.parent,
+            self.original,
+            self.hash,
+        )
+        .map_err(export_stage_error)?;
+        staged.commit_export(data, StagedWrite::sync_directory)
+    }
+}
+
+fn export_stage_error(error: AppError) -> ExportFailure {
+    match error {
+        AppError::Config(code)
+            if matches!(
+                code.as_str(),
+                "config_external_change"
+                    | "config_directory_not_regular"
+                    | "config_file_not_regular"
+            ) =>
+        {
+            ExportFailure::ConfirmationRequired
+        }
+        AppError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            ExportFailure::ConfirmationRequired
+        }
+        _ => ExportFailure::BeforeReplace,
+    }
 }
 
 /// Prepared bytes remain on disk until the engine records and completes its intent.
@@ -544,6 +593,9 @@ impl StagedWrite {
         #[cfg(test)]
         recovery::edit_before_publication(&self.path);
         self.verify()?;
+        if self.original.is_none() {
+            return publish_new(&self.tmp, &self.path, &self.parent);
+        }
         rename_staged(&self.tmp, &self.path, &self.parent)
     }
 
@@ -575,9 +627,13 @@ impl StagedWrite {
             recovery::read_file(path, data.len() as u64)
                 .is_ok_and(|value| value.as_deref() == Some(data))
         };
-        if !matches(&self.tmp) || self.rename().is_err() {
+        if !matches(&self.tmp) {
             self.cleanup();
             return Err(ExportFailure::BeforeReplace);
+        }
+        if let Err(error) = self.rename() {
+            self.cleanup();
+            return Err(export_stage_error(error));
         }
         if sync_directory(self).is_err() || !matches(&self.path) {
             return Err(ExportFailure::Unknown);
@@ -741,9 +797,54 @@ fn stage_at(
     Ok(staged)
 }
 
+// Never let a file that appeared after the last verification be replaced.
+fn publish_new(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let name = |p: &Path| {
+            std::ffi::CString::new(p.file_name().ok_or_else(invalid_path)?.as_bytes())
+                .map_err(|_| invalid_path())
+        };
+        let old = name(tmp)?;
+        let new = name(path)?;
+        let fd = parent.handle.as_raw_fd();
+        // SAFETY: names are NUL-terminated leaf components relative to a live directory.
+        if unsafe { libc::renameatx_np(fd, old.as_ptr(), fd, new.as_ptr(), libc::RENAME_EXCL) } != 0
+        {
+            return Err(AppError::io(path, std::io::Error::last_os_error()));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        let old = wide(tmp);
+        let new = wide(
+            &parent
+                .resolved
+                .join(path.file_name().ok_or_else(invalid_path)?),
+        );
+        // SAFETY: both UTF-16 buffers outlive MoveFileW, which never replaces an existing file.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(old.as_ptr(), new.as_ptr()) }
+            == 0
+        {
+            return Err(AppError::io(path, std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
 fn rename_staged(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppError> {
     #[cfg(target_os = "windows")]
-    let _ = parent;
+    let path = &parent
+        .resolved
+        .join(path.file_name().ok_or_else(invalid_path)?);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -852,7 +953,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"old archive");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
         assert_eq!(
-            atomic_write_export(&path, b"next", false),
+            ExportDestination::capture(&path, false).and_then(|d| d.publish(b"next")),
             Err(ExportFailure::ConfirmationRequired)
         );
         assert_eq!(fs::read(&path).unwrap(), b"old archive");
@@ -872,7 +973,10 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"next");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
         assert_eq!(
-            atomic_write_export(&path, b"third", true).unwrap(),
+            ExportDestination::capture(&path, true)
+                .unwrap()
+                .publish(b"third")
+                .unwrap(),
             path.canonicalize().unwrap()
         );
         assert_eq!(fs::read(&path).unwrap(), b"third");
