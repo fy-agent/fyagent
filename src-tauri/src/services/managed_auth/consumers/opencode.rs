@@ -1,8 +1,10 @@
-//! OpenCode Desktop `auth.json` consumer.
+//! OpenCode Desktop credential storage.
 //!
-//! Path and schema follow official OpenCode MIT pin `b578b726`
-//! (`Global.Path.data/auth.json`). This module does not copy cockpit-tools
-//! and does not probe the private Desktop sidecar.
+//! The legacy `Global.Path.data/auth.json` location follows OpenCode MIT
+//! pin `b578b726`. Never infer an active file from a leftover migration input.
+//! No CLI invocation or discovery of the private Desktop sidecar.
+
+mod storage;
 
 use std::fs;
 use std::io::Read;
@@ -64,7 +66,6 @@ type LoadedAuthJson = (Zeroizing<AuthJsonMap>, Zeroizing<Option<Vec<u8>>>);
 /// External `auth.json` writes are not proven to hot-reload a live Desktop.
 pub(crate) const OPENCODE_EXTERNAL_WRITE_HOT_RELOAD_PROVEN: bool = false;
 
-#[cfg_attr(not(test), allow(dead_code))]
 const AUTH_JSON_NAME: &str = "auth.json";
 const MAX_AUTH_JSON_BYTES: usize = 256 * 1024;
 const MAX_PROVIDER_KEYS: usize = 64;
@@ -168,6 +169,9 @@ pub(crate) enum OpencodeAuthError {
     Invalid,
     Stale,
     Io,
+    ReadOnly,
+    Unsupported,
+    Ambiguous,
 }
 
 impl From<OpencodeAuthError> for ManagedAuthCoreError {
@@ -176,13 +180,21 @@ impl From<OpencodeAuthError> for ManagedAuthCoreError {
             OpencodeAuthError::NotFound => Self::NotFound,
             OpencodeAuthError::Invalid => Self::InvalidData,
             OpencodeAuthError::Stale => Self::Stale,
-            OpencodeAuthError::Io => Self::Io,
+            OpencodeAuthError::Io | OpencodeAuthError::ReadOnly => Self::Io,
+            OpencodeAuthError::Unsupported => Self::MigrationBlocked,
+            OpencodeAuthError::Ambiguous => Self::Conflict,
         }
     }
 }
 
 pub(crate) fn default_auth_json_path() -> PathBuf {
     crate::opencode_config::get_opencode_auth_json_path()
+}
+
+pub(crate) fn auth_write_target(path: &Path) -> Result<PathBuf, OpencodeAuthError> {
+    storage::require_legacy(path)?;
+    storage::ensure_writable(path)?;
+    Ok(path.to_owned())
 }
 
 pub(crate) fn slot_connection_id(provider: ManagedAuthProvider) -> String {
@@ -219,6 +231,7 @@ pub(crate) fn upsert_projection(
     let _guard = auth_json_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    auth_write_target(path)?;
     let (mut raw, source_bytes) = load_raw_map(path)?;
     let current = revision_for_source(path.exists(), source_bytes.as_deref());
     if let Some(expected) = expected_revision {
@@ -240,6 +253,7 @@ pub(crate) fn remove_file_key(
     let _guard = auth_json_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    auth_write_target(path)?;
     let (mut raw, source_bytes) = load_raw_map(path)?;
     let current = revision_for_source(path.exists(), source_bytes.as_deref());
     if let Some(expected) = expected_revision {
@@ -266,7 +280,11 @@ pub(crate) fn remove_capability(
         .find(|provider| provider.capability_id() == capability_id)
         .map(|provider| provider.official_key().to_string())
         .ok_or(OpencodeAuthError::NotFound)?;
-    remove_file_key(path, &official_key, expected_revision)
+    remove_file_key(
+        path,
+        &official_key,
+        expected_revision.or(Some(&observed.revision)),
+    )
 }
 
 pub(crate) fn connection_summaries(
@@ -395,6 +413,9 @@ fn slot_summary(
 }
 
 fn observe_auth_store_locked(path: &Path) -> OpencodeAuthObservation {
+    if storage::require_legacy(path).is_err() {
+        return OpencodeAuthObservation::unreadable(true);
+    }
     match read_auth_bytes(path) {
         Ok(None) => OpencodeAuthObservation::empty_missing(),
         Ok(Some(bytes)) => classify_bytes(&bytes),
@@ -564,17 +585,24 @@ fn load_raw_map(path: &Path) -> Result<LoadedAuthJson, OpencodeAuthError> {
             }
             Ok((object, Zeroizing::new(Some(std::mem::take(&mut *bytes)))))
         }
-        Err(_) => Err(OpencodeAuthError::Io),
+        Err(error) => Err(error),
     }
 }
 
 fn commit_map(
     path: &Path,
     raw: &Map<String, Value>,
-    _preimage: Option<&[u8]>,
+    preimage: Option<&[u8]>,
 ) -> Result<AuthJsonWriteReceipt, OpencodeAuthError> {
     let mut serialized = Zeroizing::new(Vec::new());
     serde_json::to_writer_pretty(&mut *serialized, raw).map_err(|_| OpencodeAuthError::Invalid)?;
+    if serialized.len() > MAX_AUTH_JSON_BYTES || raw.len() > MAX_PROVIDER_KEYS {
+        return Err(OpencodeAuthError::Invalid);
+    }
+    auth_write_target(path)?;
+    if read_auth_bytes(path)?.as_deref().map(Vec::as_slice) != preimage {
+        return Err(OpencodeAuthError::Stale);
+    }
     write_auth_json_0600(path, &serialized).map_err(|_| OpencodeAuthError::Io)?;
     match read_auth_bytes(path) {
         Ok(Some(readback)) if readback == serialized => Ok(AuthJsonWriteReceipt {
@@ -597,6 +625,7 @@ fn write_auth_json_0600(path: &Path, bytes: &[u8]) -> Result<(), ManagedAuthCore
 }
 
 fn read_auth_bytes(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, OpencodeAuthError> {
+    storage::regular_file(path)?;
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -999,3 +1028,7 @@ mod tests {
             .any(|(id, label)| { label == "xAI" && id.starts_with("p1:") && id.len() == 35 }));
     }
 }
+
+#[cfg(test)]
+#[path = "opencode/tests.rs"]
+mod storage_tests;
