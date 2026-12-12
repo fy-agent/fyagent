@@ -120,7 +120,9 @@ grantedScopes, issuedAt?, expiresAt?
 At least one of access/refresh/id is required. Encoded UTF-8 JSON must fit
 `MAX_SECRET_BYTES` (2560), the Windows generic-credential blob cap. Tokens
 are never truncated and never spilled to a second file. When the encoded
-bundle would exceed 2560, omit optional `idToken` first. Never discard
+bundle would exceed 2560, omit `idToken` only for grants where it is optional.
+Codex native login and switch-away require a lossless bundle. Fail before
+provisioning or overwriting the current session if it cannot fit. Never discard
 `accessToken`: the shared encoder has no consumer context and OpenCode cannot use refresh-only
 projections. Fail before native write with `credential_too_large` if the
 remaining fields exceed 2560; reject NUL. Existing refresh-only proxy bundles

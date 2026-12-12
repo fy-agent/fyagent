@@ -140,6 +140,11 @@ pub enum ManagedAuthCredentialManager {
 pub enum ManagedAuthReasonCode {
     NativeOnly,
     ObserverUnavailable,
+    OpencodeStoreBusy,
+    OpencodeStoreReadOnly,
+    OpencodeStoreUnsupported,
+    OpencodeStoreCorrupt,
+    OpencodeStoreAmbiguous,
     OperationConflict,
     RequiresReauth,
     MigrationBlocked,
@@ -371,6 +376,14 @@ pub struct ManagedAuthAccountRemovalPreview {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ManagedAuthWriteTarget {
+    pub path: String,
+    pub backup_path: Option<String>,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ManagedAuthConnectionActionPreview {
     pub contract_version: u8,
     pub preview_id: String,
@@ -378,7 +391,7 @@ pub struct ManagedAuthConnectionActionPreview {
     pub expected_revision: String,
     pub action: ManagedAuthConnectionAction,
     pub account_id: Option<String>,
-    pub write_targets: Vec<crate::config::FileWriteTarget>,
+    pub write_targets: Vec<ManagedAuthWriteTarget>,
     pub preserved_paths: Vec<String>,
     pub can_apply: bool,
     pub reason_codes: Vec<ManagedAuthReasonCode>,

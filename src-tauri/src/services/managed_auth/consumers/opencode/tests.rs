@@ -11,7 +11,14 @@ fn corrupt_database_never_reverts_to_stale_auth_json() {
     fs::write(&db, b"not a database").unwrap();
     let attempted = remove_file_key(&auth, "openai", None);
     assert_eq!(attempted.unwrap_err(), OpencodeAuthError::Corrupt);
-    assert!(!observe_auth_store(&auth).readable);
+    let observed = observe_auth_store(&auth);
+    assert!(!observed.readable);
+    assert!(connection_summaries(&observed, &[], &[], String::new())
+        .iter()
+        .all(|row| row
+            .reason_codes
+            .contains(&ManagedAuthReasonCode::OpencodeStoreCorrupt)
+            && row.allowed_actions == [ManagedAuthConnectionAction::Refresh]));
     assert_eq!(fs::read(&auth).unwrap(), legacy);
     assert_eq!(fs::read(&db).unwrap(), b"not a database");
 }

@@ -76,6 +76,7 @@ describe("Rust modular architecture boundaries", () => {
     expect(rotatingWriters).toEqual([
       "config/recovery/rotating_auth.rs",
       "services/managed_auth/consumers/codex/swap.rs",
+      "services/managed_auth/consumers/opencode.rs",
     ]);
     const omp = read("src-tauri/src/omp_config/mod.rs");
     expect(omp).toContain("atomic_write_private(path, bytes)");

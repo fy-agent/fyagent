@@ -539,7 +539,7 @@ fn after_codex_executable(command: &str) -> Option<&str> {
             if let Some(stripped) = rest.strip_prefix('"') {
                 rest = stripped;
             }
-            if rest.is_empty() || rest.starts_with(' ') {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
                 return Some(rest);
             }
         }
@@ -934,5 +934,12 @@ mod tests {
 fn auth_server_quoted_windows_command() {
     assert!(auth_server_present(Some(
         r#"23 00:03 "C:\Program Files\Codex\codex.exe" "app-server" --stdio"#
+    )));
+}
+
+#[test]
+fn auth_server_quoted_windows_command_with_tab() {
+    assert!(auth_server_present(Some(
+        r#"23 00:03 "C:\Apps\codex.exe"	"app-server" --stdio"#
     )));
 }

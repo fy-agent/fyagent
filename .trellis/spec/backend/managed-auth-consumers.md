@@ -232,11 +232,15 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
   neither case are CLI installation, a vault row, or opening a vendor page
   verified Grok login evidence.
 
-### OpenCode Desktop `auth.json`
+### OpenCode Desktop credential stores
 
-- Resolve the official Desktop data path through
-  `opencode_config::get_opencode_auth_json_path`; observation and Path B writes
-  do not require a PATH `opencode` CLI.
+- Resolve the Desktop data root without requiring a PATH CLI. Inspect the
+  database and its complete migration lineage before choosing the destination.
+  Use `auth.json` for a missing default DB or the verified legacy schema.
+  Verified v2 stores use the credential table, even when it is empty.
+  Unknown schemas, incomplete migrations, multiple candidates, read-only
+  paths, damage and exhausted lock retries block writes. Never migrate,
+  unlock or fall back to stale JSON on a database error.
 - Closed file keys are `openai`, `xai`, and `github-copilot`. Preserve every
   unrelated provider, undecodable value, `wellknown` entry, and extra official
   field not owned by the replacement operation.
@@ -244,15 +248,17 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
   invent, delete, or claim to observe them through `auth.json`.
 - The private Desktop sidecar and `OPENCODE_SERVER_PASSWORD` are not a control
   plane. Do not scan, guess, persist, or probe loopback ports/passwords.
-- Writes use the shared mandatory backup/private atomic writer and require
-  byte/semantic readback. If a later readback differs, return stale/uncertain
-  rather than blindly overwriting another writer's contents. Core write
-  failures use guarded compensation; later recovery uses the durable receipt.
+- Show the resolved store in the native preview. Credential-only rewrites
+  use `backupPath: null` for rotating Codex and OpenCode secrets. Do not
+  leave a replayable backup. JSON uses guarded private atomic replacement
+  and readback. SQLite checks the schema, integrity and expected revision
+  inside an immediate transaction and changes only the selected integration.
+  A stale revision invalidates the preview. Never overwrite a later writer.
 - `consumer=opencode` creates an independent
   `purpose=opencode_provider` credential. Proxy/Codex/Grok/Copilot purposes are
   rejected rather than copied. After successful file readback, the service
   attempts to transfer refresh ownership to `opencode`.
-- An unreadable OpenCode auth file exposes refresh only, even if an independent
+- An unavailable OpenCode store exposes refresh only, even if an independent
   ready credential exists. Provider-purpose choices exclude this target until a
   fresh read confirms manual repair; observation itself writes zero bytes.
 - External-write hot reload is not proven. A successful FyAgent write remains
@@ -284,7 +290,7 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
 | Grok helper/file gate is false                                                                        | `Unsupported` / `partial`; no vendor file write                                                                          |
 | Proxy tries to resolve `purpose=grok_native`                                                          | conflict; no refresh                                                                                                     |
 | OpenCode data dir exists but PATH CLI does not                                                        | observe `auth.json`; not `AuthObserverUnavailable`                                                                       |
-| OpenCode `auth.json` is missing                                                                       | empty provider set; not observer failure                                                                                 |
+| OpenCode legacy JSON and default DB are both absent                                                                       | empty provider set; not observer failure                                                                                 |
 | OpenCode readback differs                                                                             | report stale/uncertain; preserve backup and never blindly overwrite external bytes                                       |
 | OpenCode write and readback succeed while hot reload is unproven                                      | `completed` + `pending_restart`; returned overview marks the connection pending; not `native_projection_unavailable`     |
 | Codex write succeeds while Desktop is `NotRunning` or `NotInstalled`                                  | `completed` with no `pending_restart`; connect/switch status follows identity readback, disconnect clears the binding    |

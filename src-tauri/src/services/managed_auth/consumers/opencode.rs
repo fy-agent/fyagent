@@ -180,6 +180,20 @@ pub(crate) enum OpencodeAuthError {
     Corrupt,
 }
 
+impl OpencodeAuthError {
+    pub(crate) fn reason_code(self) -> ManagedAuthReasonCode {
+        match self {
+            Self::Busy => ManagedAuthReasonCode::OpencodeStoreBusy,
+            Self::ReadOnly => ManagedAuthReasonCode::OpencodeStoreReadOnly,
+            Self::Unsupported => ManagedAuthReasonCode::OpencodeStoreUnsupported,
+            Self::Corrupt | Self::Invalid => ManagedAuthReasonCode::OpencodeStoreCorrupt,
+            Self::Ambiguous => ManagedAuthReasonCode::OpencodeStoreAmbiguous,
+            Self::Io => ManagedAuthReasonCode::ObserverUnavailable,
+            Self::Stale | Self::NotFound => ManagedAuthReasonCode::ExternalChangeDetected,
+        }
+    }
+}
+
 impl From<OpencodeAuthError> for ManagedAuthCoreError {
     fn from(error: OpencodeAuthError) -> Self {
         match error {
@@ -392,7 +406,12 @@ fn slot_summary(
     };
     let mut reason_codes = Vec::new();
     if !observation.readable {
-        reason_codes.push(ManagedAuthReasonCode::ObserverUnavailable);
+        reason_codes.push(
+            observation
+                .storage_error
+                .map(OpencodeAuthError::reason_code)
+                .unwrap_or(ManagedAuthReasonCode::ObserverUnavailable),
+        );
     } else if !available {
         reason_codes.push(ManagedAuthReasonCode::TargetSelectionRequired);
     }

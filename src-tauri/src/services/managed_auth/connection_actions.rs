@@ -105,8 +105,31 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
         let write_targets = paths
             .iter()
             .map(|path| {
-                file_write_target(path).map_err(|_| {
-                    ManagedAuthErrorDto::with_reason(ManagedAuthReasonCode::ConnectionUnavailable)
+                let unavailable = || ManagedAuthErrorDto::with_reason(ManagedAuthReasonCode::ConnectionUnavailable);
+                let rotating = match connection.consumer {
+                    ManagedAuthConsumer::Codex if path == &self.codex_home().join("auth.json") => {
+                        let live = super::consumers::codex::observe_codex_home(&self.codex_home());
+                        if live.connection_revision() != request.expected_revision {
+                            return Err(stale());
+                        }
+                        !matches!(live.auth_state, super::consumers::codex::CodexNativeAuthState::ThirdPartyApiKeyOnly { .. })
+                    }
+                    ManagedAuthConsumer::Opencode => true,
+                    _ => false,
+                };
+                if rotating {
+                    crate::config::validate_user_file_path(path).map_err(|_| unavailable())?;
+                    return Ok(super::ManagedAuthWriteTarget {
+                        path: display_user_path(path),
+                        exists: path.try_exists().map_err(|_| unavailable())?,
+                        backup_path: None,
+                    });
+                }
+                let target = file_write_target(path).map_err(|_| unavailable())?;
+                Ok(super::ManagedAuthWriteTarget {
+                    path: target.path,
+                    exists: target.exists,
+                    backup_path: Some(target.backup_path),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -254,16 +277,19 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
                 ManagedAuthConnectionAction::ConnectAccount
                 | ManagedAuthConnectionAction::SwitchAccount
                 | ManagedAuthConnectionAction::Disconnect,
-            ) => Ok((
-                vec![self.opencode_auth_path()],
-                vec![
-                    crate::opencode_config::get_opencode_config_path().map_err(|_| {
-                        ManagedAuthErrorDto::with_reason(
-                            ManagedAuthReasonCode::NativeProjectionUnavailable,
-                        )
-                    })?,
-                ],
-            )),
+            ) => {
+                Ok((
+                    vec![super::consumers::opencode::auth_write_target(&self.opencode_auth_path())
+                    .map_err(|error| ManagedAuthErrorDto::with_reason(error.reason_code()))?],
+                    vec![
+                        crate::opencode_config::get_opencode_config_path().map_err(|_| {
+                            ManagedAuthErrorDto::with_reason(
+                                ManagedAuthReasonCode::NativeProjectionUnavailable,
+                            )
+                        })?,
+                    ],
+                ))
+            }
             (ManagedAuthConsumer::Grokbuild, ManagedAuthConnectionAction::Disconnect) => Ok((
                 Vec::new(),
                 vec![

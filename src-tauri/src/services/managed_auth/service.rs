@@ -786,6 +786,29 @@ where
                 updated_at: now,
             },
         };
+        // A Codex grant without its ID token cannot be restored. Reject a
+        // lossy first login before committing even a provisioning row.
+        let encode_for = |stored: &CredentialRecord| {
+            let bundle = ManagedAuthSecretBundle::new(ManagedAuthSecretBundleParts {
+                credential_id: stored.credential_id.clone(),
+                provider: stored.provider,
+                generation: stored.generation,
+                access_token: input.access_token.as_deref().cloned(),
+                refresh_token: input.refresh_token.as_deref().cloned(),
+                id_token: input.id_token.as_deref().cloned(),
+                token_type: None,
+                granted_scopes: Vec::new(),
+                issued_at: Some(input.authenticated_at),
+                expires_at: None,
+            })?;
+            if stored.purpose == CredentialPurpose::CodexNative {
+                bundle.require_lossless_encoding()?;
+            }
+            bundle.encode()
+        };
+        let preflight = (input.purpose == CredentialPurpose::CodexNative)
+            .then(|| encode_for(&new_credential.credential))
+            .transpose()?;
         let stored_res = self.repository.begin_provisioning(&new_credential);
         let stored = stored_res?;
         if input.migration_id.is_none()
@@ -797,25 +820,19 @@ where
             return self.replace_fresh_fyagent_proxy_grant_locked(stored, input);
         }
         let handle = stored.secret_handle.clone();
-        let bundle_res = ManagedAuthSecretBundle::new(ManagedAuthSecretBundleParts {
-            credential_id: stored.credential_id.clone(),
-            provider: stored.provider,
-            generation: stored.generation,
-            access_token: input.access_token.map(|value| value.to_string()),
-            refresh_token: input.refresh_token.map(|value| value.to_string()),
-            id_token: input.id_token.map(|value| value.to_string()),
-            token_type: None,
-            granted_scopes: Vec::new(),
-            issued_at: Some(input.authenticated_at),
-            expires_at: None,
-        });
-        let bundle = bundle_res?;
-        let encoded_res = bundle.encode();
-        let create_res = self.secrets.create_reserved(
-            &handle,
-            encoded_res?,
-            SecretPurpose::ManagedOAuthCredential,
-        );
+        let encoded = match preflight {
+            Some(encoded)
+                if stored.credential_id == new_credential.credential.credential_id
+                    && stored.provider == new_credential.credential.provider
+                    && stored.generation == new_credential.credential.generation =>
+            {
+                encoded
+            }
+            _ => encode_for(&stored)?,
+        };
+        let create_res =
+            self.secrets
+                .create_reserved(&handle, encoded, SecretPurpose::ManagedOAuthCredential);
         match create_res {
             Ok(_) => {}
             Err(error) if error.code() == SecretErrorCode::AlreadyExists => {}
@@ -1716,6 +1733,9 @@ where
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         let path = self.opencode_auth_path();
         let observed = opencode::observe_auth_store(&path);
+        if let Some(error) = observed.storage_error {
+            return Err(map_opencode_error(error));
+        }
         if observed.revision != expected_revision {
             return Err(ManagedAuthErrorDto::from_core(ManagedAuthCoreError::Stale));
         }
@@ -2278,13 +2298,15 @@ fn provider_summary(
         !connections.iter().any(|connection| {
             connection.consumer == *consumer
                 && connection.provider == Some(provider)
-                && connection.reason_codes.iter().any(|reason| {
-                    matches!(
-                        reason,
-                        ManagedAuthReasonCode::NativeProjectionUnavailable
-                            | ManagedAuthReasonCode::ObserverUnavailable
-                    )
-                })
+                && ((connection.consumer == ManagedAuthConsumer::Opencode
+                    && connection.auth_status == ManagedAuthConnectionState::Unavailable)
+                    || connection.reason_codes.iter().any(|reason| {
+                        matches!(
+                            reason,
+                            ManagedAuthReasonCode::NativeProjectionUnavailable
+                                | ManagedAuthReasonCode::ObserverUnavailable
+                        )
+                    }))
         })
     });
     let vault_ready = !fail.secret_unavailable && !fail.migration_blocked;
@@ -2496,7 +2518,7 @@ fn projection_from_bundle(
 }
 
 fn map_opencode_error(error: opencode::OpencodeAuthError) -> ManagedAuthErrorDto {
-    ManagedAuthErrorDto::from_core(ManagedAuthCoreError::from(error))
+    ManagedAuthErrorDto::with_reason(error.reason_code())
 }
 
 #[cfg(test)]
@@ -3600,9 +3622,7 @@ mod tests {
             .expect("preview");
         assert_eq!(preview.write_targets.len(), 1);
         assert!(preview.write_targets[0].path.ends_with("auth.json"));
-        assert!(preview.write_targets[0]
-            .backup_path
-            .ends_with("auth.json.fyagent.backup"));
+        assert!(preview.write_targets[0].backup_path.is_none());
         assert!(!dir.path().join("opencode-data").join("auth.json").exists());
         let result = service
             .apply_connection_action(&request, Some(&preview.preview_id))

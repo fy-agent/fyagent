@@ -588,3 +588,26 @@ fn codex_handoff_does_not_overwrite_a_grant_that_cannot_be_saved_losslessly() {
     assert!(std::fs::read(&auth).unwrap() == original);
     assert!(!f.service.config_dir.join("codex-handoff-v1.json").exists());
 }
+
+#[test]
+fn codex_handoff_first_login_must_not_drop_id_token_or_leave_a_provisioning_row() {
+    let f = Switch::new();
+    let mut input = native_input("third", RefreshOwner::Fyagent);
+    let payload = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "chatgpt_account_id": "third", "email": "test@example.com", "padding":"x".repeat(1260)
+        })
+        .to_string(),
+    );
+    let token = format!("e30.{payload}.sig");
+    input.access_token = Some(Zeroizing::new(token.clone()));
+    input.id_token = Some(Zeroizing::new(token));
+    assert!(matches!(
+        f.service.provision_legacy_credential(input),
+        Err(ManagedAuthCoreError::CredentialTooLarge)
+    ));
+    assert_eq!(
+        f.service.repository.list_all_credentials().unwrap().len(),
+        2
+    );
+}

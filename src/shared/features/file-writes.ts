@@ -25,6 +25,22 @@ export function parseFileWriteTarget(value: unknown): FileWriteTarget {
   return result.data;
 }
 
+// Auth projections may contain rotating grants. Only this boundary can
+// explicitly report that no ordinary backup will be produced.
+const authWriteTargetSchema = z.strictObject({
+  path: displayPath,
+  backupPath: z.nullable(displayPath),
+  exists: z.boolean(),
+});
+
+export type AuthWriteTarget = z.infer<typeof authWriteTargetSchema>;
+
+export function parseAuthWriteTarget(value: unknown): AuthWriteTarget {
+  const result = authWriteTargetSchema.safeParse(value);
+  if (!result.success) throw new Error("无法确认登录文件位置");
+  return result.data;
+}
+
 export function parseFileDisplayPath(value: unknown): string {
   const result = displayPath.safeParse(value);
   if (!result.success) throw new Error("无法确认配置文件位置");

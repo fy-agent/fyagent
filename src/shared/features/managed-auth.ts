@@ -1,7 +1,7 @@
 import {
   parseFileDisplayPath,
-  parseFileWriteTarget,
-  type FileWriteTarget,
+  parseAuthWriteTarget,
+  type AuthWriteTarget,
 } from "./file-writes";
 
 export const MANAGED_AUTH_CONTRACT_VERSION = 1 as const;
@@ -100,6 +100,11 @@ export type ManagedAuthCredentialManager =
 export const MANAGED_AUTH_REASON_CODES = [
   "native_only",
   "observer_unavailable",
+  "opencode_store_busy",
+  "opencode_store_read_only",
+  "opencode_store_unsupported",
+  "opencode_store_corrupt",
+  "opencode_store_ambiguous",
   "operation_conflict",
   "requires_reauth",
   "migration_blocked",
@@ -288,7 +293,7 @@ export interface ManagedAuthConnectionActionPreview {
   expectedRevision: string;
   action: ManagedAuthConnectionAction;
   accountId: string | null;
-  writeTargets: FileWriteTarget[];
+  writeTargets: AuthWriteTarget[];
   preservedPaths: string[];
   canApply: boolean;
   reasonCodes: ManagedAuthReasonCode[];
@@ -968,7 +973,7 @@ export function parseManagedAuthConnectionPreview(
     typeof value.canApply !== "boolean"
   )
     dataError();
-  const writeTargets = value.writeTargets.map(parseFileWriteTarget);
+  const writeTargets = value.writeTargets.map(parseAuthWriteTarget);
   const preservedPaths = value.preservedPaths.map(parseFileDisplayPath);
   if (
     new Set(writeTargets.map((target) => target.path)).size !==
