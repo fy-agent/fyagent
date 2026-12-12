@@ -767,9 +767,9 @@ fn parse_provider_draft_app(app: &str) -> Result<AppType, String> {
 #[tauri::command]
 pub async fn preview_batch_provider_setup(
     request: crate::services::provider::BatchProviderPreviewRequest,
-) -> Result<crate::services::provider::BatchProviderPreviewResult, String> {
+) -> Result<crate::services::provider::BatchPreview, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        crate::services::provider::preview_batch_provider_setup(request)
+        crate::services::provider::batch_setup::issue_preview(request)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -787,16 +787,28 @@ pub async fn apply_batch_provider_setup(
             .ok_or_else(|| "应用状态尚未就绪".to_string())?;
         if write
             .as_ref()
-            .is_some_and(|w| w.expected_revision != "unversioned" || w.preview_id != w.operation_id)
+            .is_some_and(|w| w.expected_revision != "unversioned")
         {
             return Err("invalid_request".to_owned());
+        }
+        let preview_id = write.as_ref().map_or("", |w| w.preview_id.as_str());
+        if preview_id.is_empty() {
+            return crate::services::provider::batch_setup::apply_preview(
+                state.inner(),
+                request,
+                "",
+            );
         }
         let native = zeroize::Zeroizing::new(
             serde_json::to_vec(&(&request.api_key, &request.targets))
                 .map_err(|_| "invalid_request".to_owned())?,
         );
         execute_once(write.as_ref(), "batch", native.as_slice(), || {
-            crate::services::provider::apply_batch_provider_setup(state.inner(), request)
+            crate::services::provider::batch_setup::apply_preview(
+                state.inner(),
+                request,
+                preview_id,
+            )
         })
         .map_err(|failure| failure.reason.to_owned())?
     })

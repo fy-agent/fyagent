@@ -372,7 +372,9 @@ fn config_write_failure_restores_models_preimage() {
         plan_digest: preview.plan_digest,
     })
     .expect_err("config write failure is reported");
-    assert!(err.to_string().contains("models.yml was restored"));
+    assert!(
+        matches!(err, AppError::IoContext { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied)
+    );
     assert_eq!(
         fs::read_to_string(&paths.models_path).unwrap(),
         models_original
@@ -404,7 +406,7 @@ fn config_write_failure_preserves_external_models_edit() {
         plan_digest: preview.plan_digest,
     })
     .expect_err("external rollback conflict is reported");
-    assert!(err.to_string().contains("external changes were preserved"));
+    assert!(matches!(err, AppError::IoContext { .. }));
     assert_eq!(fs::read(&paths.models_path).unwrap(), external);
 }
 
@@ -779,7 +781,7 @@ fn config_write_failure_with_external_models_edit_preserves_recoverable_snapshot
         plan_digest: preview.plan_digest,
     })
     .expect_err("external rollback conflict is reported");
-    assert!(err.to_string().contains("external changes were preserved"));
+    assert!(matches!(err, AppError::IoContext { .. }));
     assert_eq!(fs::read(&files.models_path).unwrap(), external);
 
     let recovered: Vec<_> = crate::services::change_snapshot::list(None)
@@ -812,4 +814,49 @@ fn config_write_failure_with_external_models_edit_preserves_recoverable_snapshot
     .unwrap();
     assert_eq!(undone.status, "undone");
     assert_eq!(fs::read(&files.models_path).unwrap(), models_original);
+}
+
+#[test]
+#[serial]
+fn review_second_backup_failure_keeps_previous_models_recovery() {
+    let _env = test_support::TestOmpEnv::new();
+    let paths = paths();
+    fs::create_dir_all(&paths.agent_dir).unwrap();
+    fs::write(&paths.models_path, b"providers: {}\n").unwrap();
+    fs::write(&paths.config_path, b"model: original\n").unwrap();
+    let plan = plan_from_read(
+        &read_omp_config().unwrap(),
+        example_provider_patch(),
+        Some("fyagent-example/model-from-provider".into()),
+    );
+    let preview = preview_omp_save(&plan).unwrap();
+    apply_omp_save(&OmpApplyConfirmation {
+        plan_id: preview.plan_id,
+        plan_digest: preview.plan_digest,
+    })
+    .unwrap();
+    assert!(crate::config::verified_file_recovery(&paths.models_path)
+        .unwrap()
+        .is_some());
+    let backup = crate::config::rolling_backup_path(&paths.config_path);
+    if backup.exists() {
+        fs::remove_file(&backup).unwrap();
+    }
+    fs::create_dir(&backup).unwrap();
+    let mut patch = example_provider_patch();
+    patch.id = "fyagent-second".into();
+    let plan = plan_from_read(
+        &read_omp_config().unwrap(),
+        patch,
+        Some("fyagent-second/model-from-provider".into()),
+    );
+    let preview = preview_omp_save(&plan).unwrap();
+    assert!(apply_omp_save(&OmpApplyConfirmation {
+        plan_id: preview.plan_id,
+        plan_digest: preview.plan_digest
+    })
+    .is_err());
+    assert!(crate::config::verified_file_recovery(&paths.models_path)
+        .unwrap()
+        .is_some());
 }

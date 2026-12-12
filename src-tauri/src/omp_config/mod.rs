@@ -727,7 +727,12 @@ fn apply_omp_inner(
             })
             .collect(),
     )?;
-    apply_prepared_save(&prepared, &mut draft, receipt)?;
+    if let Err(error) = apply_prepared_save(&prepared, &mut draft, receipt) {
+        if matches!(receipt.outcome, Outcome::Unknown | Outcome::RollbackFailed) {
+            receipt.snapshot_id = Some(draft.staged_id());
+        }
+        return Err(error);
+    }
     receipt.stage = Stage::Snapshot;
     receipt.outcome = Outcome::Unknown;
     let snapshot = draft.commit_expected(serde_json::Value::Null, &expected)?;
@@ -876,12 +881,16 @@ fn apply_prepared_save(
         ensure_omp_parent_dir(&prepared.config_before.path)?;
     }
 
+    // The managed writer alone owns rotation. Check both prerequisites before
+    // changing either YAML so a bad second sidecar keeps the last valid undo.
     receipt.stage = Stage::Backup;
-    if prepared.models_changed {
-        write_backup_if_existing(&prepared.models_before)?;
-    }
-    if prepared.config_changed {
-        write_backup_if_existing(&prepared.config_before)?;
+    for (changed, path) in [
+        (prepared.models_changed, &prepared.models_before.path),
+        (prepared.config_changed, &prepared.config_before.path),
+    ] {
+        if changed {
+            crate::config::read_user_file(&crate::config::rolling_backup_path(path))?;
+        }
     }
 
     receipt.stage = Stage::Write;
@@ -962,14 +971,7 @@ fn apply_prepared_save(
             } else if prepared.models_changed {
                 receipt.outcome = Outcome::RollbackVerified;
             }
-            if restored {
-                return Err(AppError::Config(format!(
-                    "omp config.yml write failed; models.yml was restored. Please reread and preview again: {write_error}"
-                )));
-            }
-            return Err(AppError::Config(format!(
-                "omp config.yml write failed; models.yml changed before rollback, so external changes were preserved. Please reread before saving again: {write_error}"
-            )));
+            return Err(write_error);
         }
     }
 
@@ -1486,8 +1488,16 @@ pub(crate) fn apply_omp_provider_direct(
     patch: OmpProviderPatch,
     default_model: Option<String>,
     expected_revisions: Option<(String, String)>,
-) -> Result<(OmpSaveResult, OmpRollbackCheckpoint), AppError> {
-    let current = read_omp_config()?;
+) -> Result<(OmpSaveResult, OmpRollbackCheckpoint), Box<TargetReceipt>> {
+    let before_write = |error| {
+        Box::new(TargetReceipt::from_error(
+            "omp",
+            Stage::Readback,
+            &error,
+            Outcome::NotWritten,
+        ))
+    };
+    let current = read_omp_config().map_err(before_write)?;
     let (expected_models_revision, expected_config_revision) =
         expected_revisions.unwrap_or_else(|| {
             (
@@ -1500,15 +1510,16 @@ pub(crate) fn apply_omp_provider_direct(
         default_model,
         expected_models_revision,
         expected_config_revision,
-    })?;
-    apply_omp_tracked(
+    })
+    .map_err(before_write)?;
+    let (saved, receipt) = apply_omp_tracked(
         &OmpApplyConfirmation {
             plan_id: preview.plan_id,
             plan_digest: preview.plan_digest,
         },
         None,
-    )
-    .0
+    );
+    saved.map_err(|_| Box::new(receipt))
 }
 
 // ── File utilities ──────────────────────────────────────────────────────────
@@ -1607,14 +1618,6 @@ fn ensure_content_hash(path: &Path, expected: &str) -> Result<(), AppError> {
     }
 }
 
-fn write_backup_if_existing(snapshot: &FileSnapshot) -> Result<(), AppError> {
-    if snapshot.existed {
-        let backup = crate::config::rolling_backup_path(&snapshot.path);
-        crate::config::write_backup_file(&backup, &snapshot.bytes)?;
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy)]
 enum OmpWriteTarget {
     Models,
@@ -1637,7 +1640,7 @@ fn write_private_maybe_fault(
                 OmpWriteFault::ConfigBeforeWrite => {
                     return Err(AppError::IoContext {
                         context: "injected omp config write failure".to_string(),
-                        source: std::io::Error::other("injected failure"),
+                        source: std::io::ErrorKind::PermissionDenied.into(),
                     });
                 }
                 OmpWriteFault::ConfigBeforeWriteWithExternalModels(external) => {
