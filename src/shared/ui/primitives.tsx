@@ -7,7 +7,7 @@ import {
 import { classNames } from "../design-system/classNames";
 import { PressableButton } from "./Button";
 import type { DialogOriginRef } from "./dialogOrigin";
-import { CheckboxPrimitive, SwitchPrimitive, TooltipPrimitive } from "./vendor";
+import { SwitchPrimitive, TooltipPrimitive } from "./vendor";
 
 export function Tooltip({
   label,
@@ -97,32 +97,11 @@ export function Switch({
   );
 }
 
-export function Checkbox({
-  checked,
-  onCheckedChange,
-  label,
-  disabled,
-}: {
-  checked: boolean;
-  onCheckedChange: (checked: boolean) => void;
-  label: string;
-  disabled?: boolean;
-}) {
-  return (
-    <CheckboxPrimitive.Root
-      asChild
-      className="fy-control-checkbox"
-      checked={checked}
-      onCheckedChange={(value) => onCheckedChange(value === true)}
-      aria-label={label}
-      disabled={disabled}
-    >
-      <PressableButton>
-        <CheckboxPrimitive.Indicator>✓</CheckboxPrimitive.Indicator>
-      </PressableButton>
-    </CheckboxPrimitive.Root>
-  );
-}
+export {
+  Checkbox,
+  type CheckboxCheckedState,
+  type CheckboxProps,
+} from "./Checkbox";
 
 export function InlineNotice({
   children,

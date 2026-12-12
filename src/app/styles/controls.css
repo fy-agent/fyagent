@@ -218,19 +218,58 @@
   transform: translateX(18px);
 }
 .fy-control-checkbox {
-  display: grid;
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: inline-grid;
   place-items: center;
+  flex: 0 0 auto;
   width: 18px;
   height: 18px;
+  margin: 0;
   padding: 0;
-  border: 1px solid var(--fy-border-strong);
-  border-radius: var(--fy-radius-compact);
+  border: 1.5px solid var(--fy-border-strong);
+  border-radius: var(--fy-radius-checkbox);
   color: var(--fy-accent-ink);
-  background: var(--fy-glass-interactive);
+  background: var(--fy-surface-input);
+  cursor: pointer;
+  vertical-align: middle;
+  transition:
+    background-color var(--fy-motion-control) var(--fy-motion-ease),
+    border-color var(--fy-motion-control) var(--fy-motion-ease);
 }
-.fy-control-checkbox[data-state="checked"] {
+.fy-control-checkbox:hover:not(:disabled) {
+  border-color: var(--fy-selected-border);
+}
+.fy-control-checkbox:checked,
+.fy-control-checkbox[data-state="checked"],
+.fy-control-checkbox:indeterminate,
+.fy-control-checkbox[data-state="indeterminate"] {
   border-color: var(--fy-accent);
   background: var(--fy-accent);
+}
+.fy-control-checkbox:checked::after,
+.fy-control-checkbox[data-state="checked"]::after {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border: solid var(--fy-accent-ink);
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+.fy-control-checkbox:indeterminate::after,
+.fy-control-checkbox[data-state="indeterminate"]::after {
+  content: "";
+  width: 10px;
+  height: 2px;
+  border: 0;
+  border-radius: var(--fy-radius-separator);
+  background: var(--fy-accent-ink);
+  transform: none;
+}
+.fy-control-checkbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 .fy-control-notice {
   padding: 10px 12px;
@@ -414,6 +453,10 @@
   .fy-control-select {
     border-color: ButtonText;
   }
+  .fy-control-checkbox {
+    appearance: auto;
+    -webkit-appearance: auto;
+  }
 }
 .fy-control-dialog-comfortable {
   width: min(720px, calc(100vw - 32px));
@@ -542,7 +585,8 @@
   .fy-control-spinner {
     animation-duration: var(--fy-motion-spinner-reduced);
   }
-  .fy-control-switch-thumb {
+  .fy-control-switch-thumb,
+  .fy-control-checkbox {
     transition: none;
   }
 }
