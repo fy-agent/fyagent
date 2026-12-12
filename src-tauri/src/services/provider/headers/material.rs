@@ -218,6 +218,7 @@ mod tests {
         };
         let a = Admission {
             operation: "op1",
+            stamp: "first",
             preview: "preview1",
             provider: "provider-a",
             owner: "route-a",

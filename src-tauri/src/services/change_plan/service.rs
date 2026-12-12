@@ -384,6 +384,12 @@ impl ChangePlanService {
         {
             return Err(HeaderCode::Stale.into());
         }
+        if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)
+            .map_err(|_| HeaderCode::Unknown)?
+        {
+            approval.check_replay(state, &context, plan_id)?;
+            return Ok(existing);
+        }
         let provider = clone_upsert_draft(plan_id)
             .map_err(|_| HeaderCode::Storage)?
             .ok_or(HeaderCode::PreviewExpired)?;
@@ -392,7 +398,7 @@ impl ChangePlanService {
             .as_ref()
             .and_then(|m| m.native_header_plan.as_ref())
             .ok_or(HeaderCode::Stale)?;
-        let _approval = plan.authorize(state, &provider, approval, context)?;
+        let _approval = plan.authorize(plan_id, state, &provider, approval, context)?;
         run().map_err(|_| HeaderCode::Unknown.into())
     }
 
@@ -4474,6 +4480,14 @@ mod tests {
         assert_eq!(summary["version"], 1);
         assert_eq!(summary["rules"][1]["source"]["kind"], "credential");
         assert!(!summary.to_string().contains(canary));
+        assert_eq!(
+            apply(canary, true).unwrap().kind,
+            ChangeApplyOutcomeKind::IdempotentReplay
+        );
+        assert_eq!(
+            apply("different", true).unwrap_err().code,
+            HeaderCode::Stale
+        );
         let bad =
             HeaderContext::new("restored".into(), None).with_verifier(|_| Ok("restored".into()));
         assert!(headers::summary(&state, &bad, QUICK_SETUP_CODEX_PROVIDER_ID).is_err());
