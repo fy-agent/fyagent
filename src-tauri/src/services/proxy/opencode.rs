@@ -80,25 +80,32 @@ fn selected_model(provider: &Provider) -> Result<&str, String> {
         .get("models")
         .and_then(Value::as_object)
         .filter(|models| models.len() == 1)
-        .ok_or("OpenCode subscription model unavailable")?;
+        .ok_or(CONFLICT)?;
     models
         .keys()
         .next()
         .map(String::as_str)
-        .ok_or_else(|| "OpenCode subscription model unavailable".into())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| CONFLICT.into())
 }
 
 fn projected_provider(provider: &Provider, proxy_url: &str) -> Result<Value, String> {
     if !provider.uses_subscription_proxy()
         || provider.settings_config.get("npm").and_then(Value::as_str) != Some("@ai-sdk/openai")
     {
-        return Err("OpenCode subscription provider unavailable".into());
+        return Err(CONFLICT.into());
     }
     selected_model(provider)?;
     let mut projected = provider.settings_config.clone();
-    projected["options"]["baseURL"] =
-        json!(format!("{}/opencode/v1", proxy_url.trim_end_matches('/')));
-    projected["options"]["apiKey"] = json!(PROXY_TOKEN_PLACEHOLDER);
+    let options = projected
+        .get_mut("options")
+        .and_then(Value::as_object_mut)
+        .ok_or(CONFLICT)?;
+    options.insert(
+        "baseURL".into(),
+        json!(format!("{}/opencode/v1", proxy_url.trim_end_matches('/'))),
+    );
+    options.insert("apiKey".into(), json!(PROXY_TOKEN_PLACEHOLDER));
     Ok(projected)
 }
 

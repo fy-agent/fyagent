@@ -259,3 +259,15 @@ fn proof_is_bound_to_the_selected_file_and_rejects_ambiguous_entries() {
         }
     });
 }
+
+#[test]
+fn unproven_slots_and_invalid_saved_options_are_not_admitted() {
+    let mut stored = provider(FIRST);
+    stored.settings_config["options"] = json!("malformed");
+    assert!(projected_provider(&stored, LOCAL).is_err());
+    let mut config = json!({"provider": {"user": {"models":{}}}});
+    assert!(delta::validate_slots(&config, None).is_ok());
+    config["provider"][FIRST] = json!({});
+    assert!(delta::validate_slots(&config, None).is_err());
+    assert!(delta::validate_slots(&json!({"model":format!("{FIRST}/chosen")}), None).is_err());
+}
