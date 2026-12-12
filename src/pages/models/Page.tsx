@@ -57,6 +57,12 @@ const ModelHealthDialog = lazy(() =>
   })),
 );
 
+const CredentialVaultDialog = lazy(() =>
+  import("./CredentialVaultDialog").then((mod) => ({
+    default: mod.CredentialVaultDialog,
+  })),
+);
+
 const TARGET_LABELS: Record<ModelTarget, string> = {
   qoderwork: "QoderWork CN",
   trae: "TRAE Work CN",
@@ -169,9 +175,13 @@ export function ModelsPage() {
   const healthButtonOriginRef = useRef<HTMLElement | null>(null);
   const [configPackOpen, setConfigPackOpen] = useState(false);
   const configPackOriginRef = useRef<HTMLElement | null>(null);
+  const [vaultDialogOpen, setVaultDialogOpen] = useState(false);
+  const [vaultDialogSession, setVaultDialogSession] = useState(0);
+  const vaultButtonOriginRef = useRef<HTMLElement | null>(null);
   const batchWideTriggerRef = useRef<HTMLButtonElement | null>(null);
   const healthWideTriggerRef = useRef<HTMLButtonElement | null>(null);
   const configPackWideTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const vaultWideTriggerRef = useRef<HTMLButtonElement | null>(null);
   const compactLayout = useCompactFeatureLayout();
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -277,6 +287,9 @@ export function ModelsPage() {
     configPackOriginRef.current = compactLayout
       ? moreMenuTriggerRef.current
       : configPackWideTriggerRef.current;
+    vaultButtonOriginRef.current = compactLayout
+      ? moreMenuTriggerRef.current
+      : vaultWideTriggerRef.current;
   }, [compactLayout]);
 
   useEffect(() => {
@@ -325,6 +338,12 @@ export function ModelsPage() {
   const openConfigPack = (origin: HTMLElement | null) => {
     configPackOriginRef.current = origin;
     setConfigPackOpen(true);
+  };
+
+  const openVaultDialog = (origin: HTMLElement | null) => {
+    vaultButtonOriginRef.current = origin;
+    setVaultDialogSession((prev) => prev + 1);
+    setVaultDialogOpen(true);
   };
 
   const selectTarget = (candidate: ModelTarget) => {
@@ -449,6 +468,21 @@ export function ModelsPage() {
                 >
                   导入 / 导出连接
                 </button>
+                <button
+                  ref={(node) => {
+                    moreMenuItemRefs.current[3] = node;
+                  }}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className="fy-models-more-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openVaultDialog(moreMenuTriggerRef.current);
+                  }}
+                >
+                  加密凭据仓
+                </button>
               </div>
             ) : null}
           </div>
@@ -472,6 +506,12 @@ export function ModelsPage() {
               onClick={(e) => openConfigPack(e.currentTarget)}
             >
               导入 / 导出连接
+            </Button>
+            <Button
+              ref={vaultWideTriggerRef}
+              onClick={(e) => openVaultDialog(e.currentTarget)}
+            >
+              加密凭据仓
             </Button>
           </div>
         )}
@@ -542,6 +582,16 @@ export function ModelsPage() {
               setBatchDrawerSeed((prev) => ({ key: prev.key + 1, draft }));
               setBatchDrawerOpen(true);
             }}
+          />
+        </Suspense>
+      ) : null}
+      {vaultDialogOpen ? (
+        <Suspense fallback={null}>
+          <CredentialVaultDialog
+            key={vaultDialogSession}
+            open={vaultDialogOpen}
+            originRef={vaultButtonOriginRef}
+            onOpenChange={setVaultDialogOpen}
           />
         </Suspense>
       ) : null}

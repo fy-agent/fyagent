@@ -115,6 +115,7 @@ import type { AgentAuthPort } from "./agent-auth";
 import type { ManagedAuthPort } from "./managed-auth";
 import type { ChangePlansPort } from "./change-plans";
 import type { ChangeSnapshotsPort } from "./change-snapshots";
+import type { CredentialVaultPort } from "./credential-vault";
 import type { GrokToolingPort } from "./grok-tooling";
 import type { OmpModelsPort } from "./omp";
 import type { UsageQuotaPort } from "./usage-quota";
@@ -397,6 +398,7 @@ export interface FeaturePorts {
   usageQuota: UsageQuotaPort;
   appUpdater: import("./app-updater").AppUpdaterPort;
   configPack: import("./config-pack").ConfigPackPort;
+  credentialVault: CredentialVaultPort;
   databaseRecovery: import("./database-recovery").DatabaseRecoveryPort;
   catalog: AgentCatalogPort;
   agentAuth: AgentAuthPort;

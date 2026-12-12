@@ -227,6 +227,10 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       saveExport: rejectNativeOnly,
       cancel: rejectNativeOnly,
     },
+    credentialVault: {
+      status: rejectNativeOnly,
+      perform: rejectNativeOnly,
+    },
     databaseRecovery: {
       list: rejectNativeOnly,
       restore: rejectNativeOnly,
