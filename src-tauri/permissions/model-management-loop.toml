@@ -11,6 +11,8 @@ commands.allow = [
   "probe_saved_model",
   "get_provider_header_summary",
   "retry_provider_headers",
+  "get_credential_vault_status",
+  "manage_credential_vault",
   "probe_codex_draft",
   "get_codex_reload_status",
   "get_model_health_overview",

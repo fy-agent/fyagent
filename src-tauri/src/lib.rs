@@ -1833,6 +1833,7 @@ pub fn run() {
             // 将同一个实例注入到全局状态，避免重复创建导致的不一致
             app.manage(commands::ConfigPackState::default());
             app_state.app_updater.attach(app.handle());
+            crate::services::secret::lifecycle::install(app.handle(), &app_state.db);
             app.manage(app_state);
             // The webview may have signalled readiness while native setup was running.
             if with_activation_inbox(|inbox| inbox.renderer_ready) {
@@ -2279,6 +2280,8 @@ pub fn run() {
             commands::probe_saved_model,
             commands::get_provider_header_summary,
             commands::retry_provider_headers,
+            commands::get_credential_vault_status,
+            commands::manage_credential_vault,
             commands::probe_codex_draft,
             commands::get_codex_reload_status,
             // ours: endpoint speed test + custom endpoint management
@@ -2702,6 +2705,9 @@ pub fn run() {
         // macOS ⌘Q、Dock「退出」、注销关机只发 Exit，回调返回后进程就结束。
         // 重启交给 Tauri 默认流程；普通系统退出同步限时恢复直连并停止服务。
         if matches!(event, RunEvent::Exit) {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.db.credential_stores.lock_all();
+            }
             if !RESTART_REQUESTED.load(Ordering::SeqCst) {
                 cleanup_before_system_exit(app_handle);
             }

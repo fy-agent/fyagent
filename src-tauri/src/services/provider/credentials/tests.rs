@@ -1876,3 +1876,57 @@ fn local_save_never_bypasses_locked_or_denied_native_or_enrolls_usage_secrets() 
     assert_eq!(db.credential_stores.local.status().unwrap().entries, 0);
     assert!(db.provider_credential_records().unwrap().is_empty());
 }
+
+#[test]
+fn verified_local_provider_migration_requires_live_ownership_and_survives_resume() {
+    let (db, backend) = database();
+    let p = unlocked_local_fixture(&db);
+    backend.set_mode(MemoryFailureMode::Unavailable);
+    db.save_provider("codex", &p).unwrap();
+    let vault = &db.credential_stores.local;
+    let before = vault.status().unwrap();
+    let op = uuid::Uuid::new_v4().to_string();
+    let migrate = || ProviderCredentials::migrate_to_native(&db, &p.id, &op, before.revision);
+    assert!(migrate().is_err());
+    assert_eq!(vault.status().unwrap().entries, 1);
+    backend.set_mode(MemoryFailureMode::Healthy);
+    migrate().unwrap();
+    assert_eq!(vault.status().unwrap().entries, 0);
+    let saved = db.get_provider_by_id(&p.id, "codex").unwrap().unwrap();
+    let record = ProviderCredentials::record(&db, &saved).unwrap();
+    assert!(record.storage.is_none());
+    assert!(backend.contains(record.handle.secret_ref()));
+    vault.lock();
+    assert_eq!(
+        ProviderCredentials::resolve(&db, "codex", &saved)
+            .unwrap()
+            .settings_config["auth"]["OPENAI_API_KEY"],
+        CANARY
+    );
+    assert!(migrate().is_err());
+}
+
+#[test]
+fn wrapped_provider_creation_survives_readback_and_does_not_use_native_api_slot() {
+    let (db, backend) = database();
+    let mut p = fixture();
+    p.meta.get_or_insert_with(Default::default).native_storage =
+        Some(crate::provider::ProviderStorageIntent::Wrapped {
+            revision: 0,
+            plaintext_confirmed: true,
+        });
+    db.save_provider("codex", &p).unwrap();
+    let saved = db.get_provider_by_id(&p.id, "codex").unwrap().unwrap();
+    let record = ProviderCredentials::record(&db, &saved).unwrap();
+    assert!(matches!(
+        record.storage,
+        Some(crate::database::CredentialStorage::Wrapped(_))
+    ));
+    assert!(!backend.contains(record.handle.secret_ref()));
+    assert_eq!(
+        ProviderCredentials::resolve(&db, "codex", &saved)
+            .unwrap()
+            .settings_config["auth"]["OPENAI_API_KEY"],
+        CANARY
+    );
+}

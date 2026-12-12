@@ -96,6 +96,7 @@ fn parse_opencode_models(output: &str) -> Vec<OpenCodeModelRef> {
 pub(crate) async fn fetch_models_for_config(
     state: tauri::State<'_, crate::store::AppState>,
     request_header_draft: Option<HeaderDraft>,
+    use_session: Option<bool>,
     base_url: String,
     api_key: String,
     is_full_url: Option<bool>,
@@ -104,6 +105,14 @@ pub(crate) async fn fetch_models_for_config(
     api_format: Option<String>,
     request_headers: Option<BTreeMap<String, String>>,
 ) -> Result<Vec<FetchedModel>, String> {
+    let api_key = if use_session.unwrap_or(false) {
+        if !api_key.is_empty() || models_url.is_some() {
+            return Err("invalid_input".into());
+        }
+        state.db.credential_stores.session_key(&base_url)?
+    } else {
+        zeroize::Zeroizing::new(api_key)
+    };
     crate::services::provider_api::ensure_generic_api_allowed(&base_url, &api_key)
         .map_err(|error| error.to_string())?;
     if let Some(url) = &models_url {

@@ -2,6 +2,7 @@ mod adapter;
 mod domain;
 mod projection;
 mod sanitize;
+pub(crate) use sanitize::{is_safe_opaque_id, sanitize_display_name};
 mod service;
 
 #[allow(unused_imports)]
