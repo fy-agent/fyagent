@@ -764,6 +764,7 @@ describe("Models page", () => {
   it("selects the editable OpenCode provider by exact id in a mixed configuration", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    let currentRevision = "r1";
     ports.opencodeModels.getSnapshot = vi.fn(async () => ({
       providers: [
         {
@@ -779,16 +780,19 @@ describe("Models page", () => {
           editable: true,
         },
       ],
-      revision: "r1",
+      revision: currentRevision,
       ...TEST_OPENCODE_SNAPSHOT_META,
     }));
-    ports.opencodeModels.saveModels = vi.fn(async () => ({
-      state: "saved" as const,
-      revision: "r2",
-      modelCount: 2,
-      createdEntries: 1,
-      updatedEntries: 0,
-    }));
+    ports.opencodeModels.saveModels = vi.fn(async () => {
+      currentRevision = "r2";
+      return {
+        state: "saved" as const,
+        revision: "r2",
+        modelCount: 2,
+        createdEntries: 1,
+        updatedEntries: 0,
+      };
+    });
     renderPage(ports, "opencode");
     await waitFor(() =>
       expect(screen.getByLabelText("供应商")).toHaveValue(
@@ -838,22 +842,26 @@ describe("Models page", () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     const secret = "OPENCODE-UI-SECRET-SENTINEL-814";
+    let openCodeRevision = "revision-1";
     ports.opencodeModels.getSnapshot = vi.fn(async () => ({
       providers: [],
-      revision: "revision-1",
+      revision: openCodeRevision,
       ...TEST_OPENCODE_SNAPSHOT_META,
     }));
     ports.opencodeModels.fetchProviderModels = vi.fn(async () => ({
       models: [{ id: "gpt-4o", ownedBy: "openai" }],
       truncated: false,
     }));
-    ports.opencodeModels.saveModels = vi.fn(async () => ({
-      state: "saved" as const,
-      revision: "revision-2",
-      modelCount: 1,
-      createdEntries: 1,
-      updatedEntries: 0,
-    }));
+    ports.opencodeModels.saveModels = vi.fn(async () => {
+      openCodeRevision = "revision-2";
+      return {
+        state: "saved" as const,
+        revision: "revision-2",
+        modelCount: 1,
+        createdEntries: 1,
+        updatedEntries: 0,
+      };
+    });
     localStorage.clear();
     sessionStorage.clear();
     renderPage(ports, "opencode");
@@ -918,9 +926,10 @@ describe("Models page", () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     const secret = "CLAUDE-UI-SECRET-SENTINEL-814";
+    let claudeCurrentId = "";
     ports.providers.getSummary = vi.fn(async () => ({
       providers: {},
-      currentId: "",
+      currentId: claudeCurrentId,
       writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
     }));
     ports.providers.fetchModels = vi.fn(async () => [
@@ -928,15 +937,18 @@ describe("Models page", () => {
     ]);
     stubClaudePreview(ports);
     ports.providers.applyQuickSetupWithResult = vi.fn();
-    ports.providers.applyClaudeQuickSetupPreview = vi.fn(async () => ({
-      contractVersion: 1 as const,
-      overall: "applied" as const,
-      providerState: "applied" as const,
-      files: [
-        { target: "claude_settings" as const, state: "applied" as const },
-        { target: "claude_mcp" as const, state: "unchanged" as const },
-      ],
-    }));
+    ports.providers.applyClaudeQuickSetupPreview = vi.fn(async () => {
+      claudeCurrentId = QUICK_SETUP_PROVIDER_IDS.claude;
+      return {
+        contractVersion: 1 as const,
+        overall: "applied" as const,
+        providerState: "applied" as const,
+        files: [
+          { target: "claude_settings" as const, state: "applied" as const },
+          { target: "claude_mcp" as const, state: "unchanged" as const },
+        ],
+      };
+    });
     renderPage(ports, "claude");
 
     await screen.findByRole("heading", { name: "Claude Code" });
@@ -1309,7 +1321,7 @@ describe("Models page", () => {
       ),
     ).toBeVisible();
     expect(document.body).not.toHaveTextContent("权威状态");
-    expect(screen.getByLabelText("API Key")).toHaveValue("");
+    expect(screen.getByLabelText("API Key")).toHaveValue("conflict-secret");
     expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
   });
 
@@ -1963,7 +1975,7 @@ describe("Models page", () => {
     expect(ports.providers.applyClaudeQuickSetupPreview).toHaveBeenCalledWith({
       previewId: CLAUDE_PREVIEW_ID,
     });
-    expect(screen.getByLabelText("API Key")).toHaveValue("");
+    expect(screen.getByLabelText("API Key")).toHaveValue("claude-secret");
     expect(document.body).not.toHaveTextContent("claude-secret");
     expect(ports.providers.getSummary).toHaveBeenCalledTimes(2);
     expect(
@@ -2011,7 +2023,7 @@ describe("Models page", () => {
 
     await screen.findByText("无法确认当前设置");
     expect(document.body).not.toHaveTextContent("partial-secret");
-    expect(screen.getByLabelText("API Key")).toHaveValue("");
+    expect(screen.getByLabelText("API Key")).toHaveValue("partial-secret");
     expect(ports.providers.applyQuickSetupWithResult).not.toHaveBeenCalled();
     expect(ports.changePlans.applyChangePlan).toHaveBeenCalledTimes(1);
     const blockedButton = screen.getByRole("button", {
@@ -2099,7 +2111,7 @@ describe("Models page", () => {
     expect(
       screen.queryByRole("button", { name: "暂时无法确认当前设置" }),
     ).toBeNull();
-    expect(screen.getByLabelText("API Key")).toHaveValue("");
+    expect(screen.getByLabelText("API Key")).toHaveValue("restored-secret");
     expect(
       within(screen.getByTestId("models-commit")).getByText("待保存"),
     ).toBeVisible();
@@ -2178,7 +2190,7 @@ describe("Models page", () => {
     expect(
       screen.queryByText("模型设置已保存并设为当前配置"),
     ).not.toBeInTheDocument();
-    expect(screen.getByLabelText("API Key")).toHaveValue("");
+    expect(screen.getByLabelText("API Key")).toHaveValue("unconfirmed-secret");
   });
 
   it("clears unsaved WorkBuddy fields when the target panel unmounts", async () => {
@@ -2846,7 +2858,7 @@ describe("production API presets", () => {
       .calls[1]?.[2] as WriteRequest;
     expect(retryWrite.operationId).not.toBe(firstWrite.operationId);
 
-    // 3. Editing form starts a new operationId; rollback_failed blocks writes and clears API key
+    // 3. Editing form starts a new operationId; rollback_failed blocks writes while preserving API key
     await user.type(screen.getByLabelText("模型 ID"), "-next");
     await user.click(
       screen.getByRole("button", { name: "保存并设为当前配置" }),
@@ -2856,7 +2868,7 @@ describe("production API presets", () => {
     const thirdWrite = vi.mocked(ports.providers.applyQuickSetupWithResult).mock
       .calls[2]?.[2] as WriteRequest;
     expect(thirdWrite.operationId).not.toBe(retryWrite.operationId);
-    expect(screen.getByLabelText("API Key")).toHaveValue("");
+    expect(screen.getByLabelText("API Key")).toHaveValue("grok-retry-secret-1");
     expect(document.body.textContent).not.toContain("grok-retry-secret-1");
     expect(
       screen.getByRole("button", { name: "暂时无法确认当前设置" }),

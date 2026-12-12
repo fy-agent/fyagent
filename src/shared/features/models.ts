@@ -418,6 +418,8 @@ export function classifyBatchSetupCommandError(
 
 export const SAVED_MODEL_PROBE_CATEGORIES = [
   "ok",
+  "remote_unauthorized",
+  "remote_forbidden",
   "invalid_key",
   "quota_exhausted",
   "endpoint_or_model_mismatch",

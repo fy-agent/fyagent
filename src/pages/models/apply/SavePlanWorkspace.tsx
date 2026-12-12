@@ -1,4 +1,7 @@
-import type { SaveReconciliation } from "../../../shared/features/change-plans-ui/view-model";
+import type {
+  CredentialErrorActionKind,
+  SaveReconciliation,
+} from "../../../shared/features/change-plans-ui/view-model";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
@@ -22,7 +25,8 @@ export interface SavePlanWorkspaceProps<Request> {
   canApply?: boolean;
   initialJob?: ChangeJobSnapshot | null;
   onApplyStart?: () => void;
-  onApplyError?: () => void;
+  onApplyError?: (code?: ChangePlanErrorCode) => void;
+  onCredentialAction?: (kind: CredentialErrorActionKind) => void;
   writeTargets?: readonly FileWriteTarget[];
   request: Request | null;
   plan: ChangePlan | null;
@@ -39,6 +43,7 @@ export function SavePlanWorkspace<Request>({
   initialJob = null,
   onApplyStart,
   onApplyError,
+  onCredentialAction,
   writeTargets,
   request,
   plan,
@@ -154,7 +159,7 @@ export function SavePlanWorkspace<Request>({
       const outcome = await ports.changePlans.applyChangePlan(input);
       if (requestRevision.current !== revision) return;
       if (outcome.kind === "rejected") {
-        onApplyError?.();
+        onApplyError?.(outcome.errorCode);
         setError({ code: outcome.errorCode });
         return;
       }
@@ -169,8 +174,9 @@ export function SavePlanWorkspace<Request>({
       notifyTerminal(refreshed);
     } catch (cause) {
       if (requestRevision.current === revision) {
-        onApplyError?.();
-        setError({ code: changePlanErrorCode(cause) });
+        const code = changePlanErrorCode(cause);
+        onApplyError?.(code);
+        setError({ code });
       }
     } finally {
       finish(revision);
@@ -203,6 +209,7 @@ export function SavePlanWorkspace<Request>({
           error={displayError}
           onConfirm={applyPlan}
           onRegenerate={() => void createPlan()}
+          onCredentialAction={onCredentialAction}
           onClose={() => {
             requestRevision.current += 1;
             busyRef.current = false;
