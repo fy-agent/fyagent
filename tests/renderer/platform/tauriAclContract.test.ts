@@ -1,16 +1,15 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 
-import { parse as parseToml } from "smol-toml";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import {
+  auditTauriHandlerPermissionClosure,
+  loadRepositoryTauriAclInput,
+  type TauriAclAudit,
+} from "../../architecture/support/tauriAcl";
 
 const root = process.cwd();
-
-type PermissionEntry = {
-  identifier: string;
-  commands: { allow: string[]; deny?: string[] };
-};
 
 function listTypeScriptFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true })
@@ -63,68 +62,29 @@ function rendererInvokeCommands(): {
   return { commands, dynamicInvokes };
 }
 
+function loadAclAudit(): TauriAclAudit {
+  const input = loadRepositoryTauriAclInput(root);
+  expect(input.capabilityJson.windows).toEqual(["main"]);
+  expect(input.capabilityJson.remote).toBeUndefined();
+  const audit = auditTauriHandlerPermissionClosure(input);
+  expect(audit.duplicatePermissionIdentifiers).toEqual([]);
+  expect(audit.unresolvedCapabilityPermissions).toEqual([]);
+  expect(audit.allowDenyConflicts).toEqual([]);
+  expect(audit.duplicateHandlers).toEqual([]);
+  expect(audit.overlappingActiveCommands).toEqual([]);
+  return audit;
+}
+
 function registeredCommands(): Set<string> {
-  const source = readFileSync(join(root, "src-tauri/src/lib.rs"), "utf8");
-  const handler = source.slice(
-    source.indexOf(".invoke_handler(tauri::generate_handler!["),
-  );
-  const commands = new Set(
-    [...handler.matchAll(/^\s*commands::([A-Za-z0-9_]+),/gm)].map(
-      (match) => match[1],
-    ),
-  );
-  if (/^\s*update_tray_menu,/m.test(handler)) commands.add("update_tray_menu");
-  return commands;
+  return new Set(loadAclAudit().registeredHandlers);
 }
 
 function activeAclPermissions(): Map<string, Set<string>> {
-  const capability = JSON.parse(
-    readFileSync(join(root, "src-tauri/capabilities/default.json"), "utf8"),
-  ) as {
-    windows: string[];
-    remote?: unknown;
-    permissions: string[];
-  };
-  expect(capability.windows).toEqual(["main"]);
-  expect(capability.remote).toBeUndefined();
-
-  const activeAppPermissions = new Set(
-    capability.permissions.filter((identifier) => !identifier.includes(":")),
-  );
-  const definitions = new Map<string, PermissionEntry>();
-  const permissionsDirectory = join(root, "src-tauri/permissions");
-  for (const file of readdirSync(permissionsDirectory).filter((name) =>
-    name.endsWith(".toml"),
-  )) {
-    const manifest = parseToml(
-      readFileSync(join(permissionsDirectory, file), "utf8"),
-    ) as { permission?: PermissionEntry[] };
-    for (const permission of manifest.permission ?? []) {
-      expect(definitions.has(permission.identifier)).toBe(false);
-      definitions.set(permission.identifier, permission);
-    }
-  }
-
-  const perPermission = new Map<string, Set<string>>();
-  for (const identifier of activeAppPermissions) {
-    const permission = definitions.get(identifier);
-    expect(permission, `missing app permission ${identifier}`).toBeDefined();
-    const commands = new Set<string>();
-    for (const command of permission?.commands.allow ?? [])
-      commands.add(command);
-    for (const command of permission?.commands.deny ?? [])
-      commands.delete(command);
-    perPermission.set(identifier, commands);
-  }
-  return perPermission;
+  return loadAclAudit().activePermissionsById;
 }
 
 function activeAclCommands(): Set<string> {
-  const allowed = new Set<string>();
-  for (const commands of activeAclPermissions().values()) {
-    for (const command of commands) allowed.add(command);
-  }
-  return allowed;
+  return loadAclAudit().activeAllowedCommands;
 }
 
 describe("Native ACL contract", () => {
