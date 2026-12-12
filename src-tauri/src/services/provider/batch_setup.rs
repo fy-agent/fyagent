@@ -6,6 +6,7 @@
 //! with pre-write backup, readback verification, and independent per-target
 //! rollback so a failure on one client never corrupts other succeeded clients.
 
+use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,7 @@ pub enum BatchTargetStatus {
 pub struct BatchTargetOutcome {
     pub target: BatchSetupTargetId,
     pub status: BatchTargetStatus,
+    pub receipt: TargetReceipt,
     pub message: String,
     pub paths: Vec<String>,
 }
@@ -382,12 +384,19 @@ fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOut
             return BatchTargetOutcome {
                 target: BatchSetupTargetId::Workbuddy,
                 status: BatchTargetStatus::Failed,
-                message: "无法读取 WorkBuddy 当前状态，未改动配置文件".to_string(),
+                receipt: TargetReceipt::failure(
+                    spec.target.as_str(),
+                    Stage::Readback,
+                    "readback_failed",
+                    Outcome::NotWritten,
+                ),
+                message: "无法读取 WorkBuddy 当前状态，本次未写入".to_string(),
                 paths: Vec::new(),
             };
         }
     };
     let paths = vec![status.path.clone()];
+    let before = status.revision.clone().unwrap_or_else(|| "missing".into());
     let mut req = SaveWorkBuddyModelsRequest {
         base_url: spec.base_url.trim().to_string(),
         api_key: api_key.to_string(),
@@ -407,7 +416,11 @@ fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOut
         other => other,
     };
     match outcome {
-        Ok(SaveWorkBuddyModelsOutcome::Saved { .. }) => {
+        Ok(SaveWorkBuddyModelsOutcome::Saved {
+            revision,
+            snapshot_id,
+            ..
+        }) => {
             let verified = futures::executor::block_on(get_workbuddy_model_ids())
                 .map(|readback| readback.ids.iter().any(|id| id == spec.model_id.trim()))
                 .unwrap_or(false);
@@ -415,6 +428,8 @@ fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOut
                 BatchTargetOutcome {
                     target: BatchSetupTargetId::Workbuddy,
                     status: BatchTargetStatus::Applied,
+                    receipt: TargetReceipt::confirmed("workbuddy", snapshot_id)
+                        .revisions(before, Some(revision)),
                     message: "已写入并生效".to_string(),
                     paths,
                 }
@@ -422,6 +437,12 @@ fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOut
                 BatchTargetOutcome {
                     target: BatchSetupTargetId::Workbuddy,
                     status: BatchTargetStatus::Failed,
+                    receipt: TargetReceipt::failure(
+                        "workbuddy",
+                        Stage::Readback,
+                        "readback_failed",
+                        Outcome::Unknown,
+                    ),
                     message: "写入后未检测到目标模型".to_string(),
                     paths,
                 }
@@ -430,13 +451,25 @@ fn apply_workbuddy(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOut
         Ok(SaveWorkBuddyModelsOutcome::ConcurrentModification) => BatchTargetOutcome {
             target: BatchSetupTargetId::Workbuddy,
             status: BatchTargetStatus::Failed,
+            receipt: TargetReceipt::failure(
+                spec.target.as_str(),
+                Stage::Write,
+                "external_change",
+                Outcome::NotWritten,
+            ),
             message: "检测到外部并发修改，已放弃覆盖以保护原文件".to_string(),
             paths,
         },
         _ => BatchTargetOutcome {
             target: BatchSetupTargetId::Workbuddy,
             status: BatchTargetStatus::Failed,
-            message: "WorkBuddy 配置写入失败，已保留原文件".to_string(),
+            receipt: TargetReceipt::failure(
+                spec.target.as_str(),
+                Stage::Write,
+                "write_failed",
+                Outcome::Unknown,
+            ),
+            message: "WorkBuddy 配置未确认，请重新检查".to_string(),
             paths,
         },
     }
@@ -457,22 +490,30 @@ fn apply_codex_or_grok(
             return BatchTargetOutcome {
                 target: spec.target,
                 status: BatchTargetStatus::Failed,
+                receipt: TargetReceipt::failure(
+                    spec.target.as_str(),
+                    Stage::PathPolicy,
+                    "invalid_request",
+                    Outcome::NotWritten,
+                ),
                 message: msg,
                 paths,
             };
         }
     };
     match ProviderService::apply_legacy_quick_setup(state, app_type, provider) {
-        Ok(_) => BatchTargetOutcome {
+        Ok(saved) => BatchTargetOutcome {
             target: spec.target,
             status: BatchTargetStatus::Applied,
+            receipt: TargetReceipt::confirmed(spec.target.as_str(), saved.snapshot_id),
             message: "已写入并激活当前方案".to_string(),
             paths,
         },
-        Err(_) => BatchTargetOutcome {
+        Err(error) => BatchTargetOutcome {
             target: spec.target,
             status: BatchTargetStatus::Failed,
-            message: "写入失败，已自动回滚至原配置".to_string(),
+            receipt: error.receipt(spec.target.as_str()),
+            message: "本次配置未完成，请查看保存结果".to_string(),
             paths,
         },
     }
@@ -492,6 +533,12 @@ fn apply_claude(
             return BatchTargetOutcome {
                 target: BatchSetupTargetId::Claude,
                 status: BatchTargetStatus::Failed,
+                receipt: TargetReceipt::failure(
+                    spec.target.as_str(),
+                    Stage::PathPolicy,
+                    "invalid_request",
+                    Outcome::NotWritten,
+                ),
                 message: msg,
                 paths,
             };
@@ -503,7 +550,13 @@ fn apply_claude(
             return BatchTargetOutcome {
                 target: BatchSetupTargetId::Claude,
                 status: BatchTargetStatus::Failed,
-                message: "无法生成 Claude 配置写入投影，原文件未改动".to_string(),
+                receipt: TargetReceipt::failure(
+                    spec.target.as_str(),
+                    Stage::Readback,
+                    "readback_failed",
+                    Outcome::NotWritten,
+                ),
+                message: "无法预览 Claude 配置，本次未写入".to_string(),
                 paths,
             };
         }
@@ -518,6 +571,7 @@ fn apply_claude(
         BatchTargetOutcome {
             target: BatchSetupTargetId::Claude,
             status: BatchTargetStatus::Applied,
+            receipt: TargetReceipt::confirmed("claude", None),
             message: "已写入 Claude 配置并生效".to_string(),
             paths,
         }
@@ -525,7 +579,33 @@ fn apply_claude(
         BatchTargetOutcome {
             target: BatchSetupTargetId::Claude,
             status: BatchTargetStatus::Failed,
-            message: "Claude 配置写入未完成，已自动回滚".to_string(),
+            receipt: match outcome.overall {
+                ClaudeOverall::Stale => TargetReceipt::failure(
+                    "claude",
+                    Stage::Write,
+                    "external_change",
+                    Outcome::NotWritten,
+                ),
+                ClaudeOverall::RolledBack => TargetReceipt::failure(
+                    "claude",
+                    Stage::Write,
+                    "write_failed",
+                    Outcome::RollbackVerified,
+                ),
+                ClaudeOverall::Partial => TargetReceipt::failure(
+                    "claude",
+                    Stage::Rollback,
+                    "rollback_failed",
+                    Outcome::RollbackFailed,
+                ),
+                _ => TargetReceipt::failure(
+                    "claude",
+                    Stage::Readback,
+                    "readback_failed",
+                    Outcome::Unknown,
+                ),
+            },
+            message: "Claude 配置未完成，请查看保存结果".to_string(),
             paths,
         }
     }
@@ -538,6 +618,12 @@ fn apply_opencode(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutc
             return BatchTargetOutcome {
                 target: BatchSetupTargetId::Opencode,
                 status: BatchTargetStatus::Failed,
+                receipt: TargetReceipt::failure(
+                    spec.target.as_str(),
+                    Stage::Readback,
+                    "readback_failed",
+                    Outcome::NotWritten,
+                ),
                 message: "无法读取 OpenCode 配置文件，已跳过写入".to_string(),
                 paths: Vec::new(),
             };
@@ -558,6 +644,10 @@ fn apply_opencode(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutc
     } else {
         Some(preferred_slug.to_string())
     };
+    let before = snapshot
+        .revision
+        .clone()
+        .unwrap_or_else(|| "missing".into());
     let mut req = SaveOpenCodeModelsRequest {
         provider_id: existing_editable_id,
         provider_name: spec.provider_name.trim().to_string(),
@@ -577,22 +667,45 @@ fn apply_opencode(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTargetOutc
             other => other,
         };
     match outcome {
-        Ok(SaveOpenCodeModelsOutcome::Saved { .. }) => BatchTargetOutcome {
+        Ok(SaveOpenCodeModelsOutcome::Saved {
+            revision,
+            snapshot_id,
+            ..
+        }) => BatchTargetOutcome {
             target: BatchSetupTargetId::Opencode,
             status: BatchTargetStatus::Applied,
+            receipt: TargetReceipt::confirmed("opencode", snapshot_id)
+                .revisions(before, Some(revision)),
             message: "已写入 OpenCode 配置并同步密钥".to_string(),
             paths,
         },
         Ok(SaveOpenCodeModelsOutcome::ConcurrentModification) => BatchTargetOutcome {
             target: BatchSetupTargetId::Opencode,
             status: BatchTargetStatus::Failed,
+            receipt: TargetReceipt::failure(
+                spec.target.as_str(),
+                Stage::Write,
+                "external_change",
+                Outcome::NotWritten,
+            ),
             message: "检测到外部并发修改，未覆盖文件".to_string(),
             paths,
         },
         _ => BatchTargetOutcome {
             target: BatchSetupTargetId::Opencode,
             status: BatchTargetStatus::Failed,
-            message: "OpenCode 配置写入失败，已保留原文件".to_string(),
+            receipt: outcome
+                .err()
+                .and_then(|error| error.receipt.map(|r| *r))
+                .unwrap_or_else(|| {
+                    TargetReceipt::failure(
+                        spec.target.as_str(),
+                        Stage::Write,
+                        "write_failed",
+                        Outcome::Unknown,
+                    )
+                }),
+            message: "OpenCode 配置未完成，请查看保存结果".to_string(),
             paths,
         },
     }
@@ -604,6 +717,21 @@ pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTarg
         .as_ref()
         .map(|r| vec![r.models_path.clone(), r.config_path.clone()])
         .unwrap_or_default();
+    let Some(current) = read_before else {
+        return BatchTargetOutcome {
+            target: spec.target,
+            status: BatchTargetStatus::Failed,
+            receipt: TargetReceipt::failure(
+                spec.target.as_str(),
+                Stage::Readback,
+                "readback_failed",
+                Outcome::NotWritten,
+            ),
+            message: "无法读取 omp 配置，请检查文件权限".into(),
+            paths,
+        };
+    };
+    let before = format!("{}|{}", current.models_revision, current.config_revision);
     let omp_api = match spec.protocol {
         Some(ApiProtocol::Responses) => "openai-responses",
         _ => "openai-completions",
@@ -613,9 +741,7 @@ pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTarg
         .map(|id| OmpModelInput { id, name: None })
         .collect::<Vec<_>>();
     let raw_id = spec.provider_id.trim();
-    let already_exists = omp_config::read_omp_config()
-        .map(|cfg| cfg.providers.iter().any(|p| p.id == raw_id))
-        .unwrap_or(false);
+    let already_exists = current.providers.iter().any(|p| p.id == raw_id);
     let omp_id = if raw_id.starts_with("fyagent-") || already_exists {
         raw_id.to_string()
     } else {
@@ -630,8 +756,11 @@ pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTarg
         models,
     };
     let default_selector = format!("{}/{}", patch.id, spec.model_id.trim());
-    match omp_config::apply_omp_provider_direct(patch.clone(), Some(default_selector.clone()), None)
-    {
+    match omp_config::apply_omp_provider_direct(
+        patch.clone(),
+        Some(default_selector.clone()),
+        Some((current.models_revision, current.config_revision)),
+    ) {
         Ok((saved, checkpoint)) => {
             let verified = omp_config::read_omp_config()
                 .map(|after| {
@@ -643,23 +772,45 @@ pub(crate) fn apply_omp(spec: &BatchSetupTargetSpec, api_key: &str) -> BatchTarg
                 BatchTargetOutcome {
                     target: BatchSetupTargetId::Omp,
                     status: BatchTargetStatus::Applied,
+                    receipt: TargetReceipt::confirmed("omp", saved.snapshot_id).revisions(
+                        before,
+                        Some(format!(
+                            "{}|{}",
+                            saved.models_revision, saved.config_revision
+                        )),
+                    ),
                     message: "已更新 omp 模型与默认配置".to_string(),
                     paths: vec![saved.models_path, saved.config_path],
                 }
             } else {
-                let _ = checkpoint.rollback();
+                let restored = checkpoint.rollback().is_ok();
                 BatchTargetOutcome {
                     target: BatchSetupTargetId::Omp,
                     status: BatchTargetStatus::Failed,
-                    message: "omp 配置校验未通过，已恢复原文件".to_string(),
+                    receipt: TargetReceipt::failure(
+                        "omp",
+                        Stage::Rollback,
+                        if restored {
+                            "readback_failed"
+                        } else {
+                            "rollback_failed"
+                        },
+                        if restored {
+                            Outcome::RollbackVerified
+                        } else {
+                            Outcome::RollbackFailed
+                        },
+                    ),
+                    message: "omp 配置校验未通过，请检查恢复结果".to_string(),
                     paths,
                 }
             }
         }
-        Err(_) => BatchTargetOutcome {
+        Err(error) => BatchTargetOutcome {
             target: BatchSetupTargetId::Omp,
             status: BatchTargetStatus::Failed,
-            message: "omp 配置写入失败，原 YAML 文件未改动".to_string(),
+            receipt: TargetReceipt::from_error("omp", Stage::Write, &error, Outcome::Unknown),
+            message: "omp 配置未确认，请重新检查".to_string(),
             paths,
         },
     }

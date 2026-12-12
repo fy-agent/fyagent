@@ -179,7 +179,7 @@ pub(crate) fn read_user_file(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
     read_file(path, MAX_FILE_BYTES)
 }
 
-pub(super) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
+pub(crate) fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
     validate_user_file_path(path)?;
     let directory = path
         .parent()

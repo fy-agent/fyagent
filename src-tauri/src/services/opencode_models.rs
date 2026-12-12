@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::change_snapshot::{transaction_lock, SnapshotDraft};
+use super::change_snapshot::{
+    receipts::{execute_once, Outcome, Stage, TargetReceipt, WriteRequest},
+    transaction_lock, SnapshotDraft,
+};
 use super::proxy::ProxyService;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -16,8 +19,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::opencode_config::{
-    lock_opencode_config, read_config_contents, read_opencode_config_bytes,
-    try_get_opencode_config_path, write_opencode_config_value_at_path,
+    lock_opencode_config, read_opencode_config_bytes, try_get_opencode_config_path,
+    write_opencode_config_value_at_path,
 };
 
 const MAX_MODELS: usize = 1_000;
@@ -53,11 +56,35 @@ pub enum OpenCodeModelsErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenCodeModelsErrorDto {
     pub code: OpenCodeModelsErrorCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Box<TargetReceipt>>,
 }
 
 impl OpenCodeModelsErrorDto {
     const fn new(code: OpenCodeModelsErrorCode) -> Self {
-        Self { code }
+        Self {
+            code,
+            receipt: None,
+        }
+    }
+
+    fn with_receipt(code: OpenCodeModelsErrorCode, receipt: TargetReceipt) -> Self {
+        Self {
+            code,
+            receipt: Some(Box::new(receipt)),
+        }
+    }
+
+    fn at(
+        code: OpenCodeModelsErrorCode,
+        stage: Stage,
+        error: &crate::error::AppError,
+        outcome: Outcome,
+    ) -> Self {
+        Self::with_receipt(
+            code,
+            TargetReceipt::from_error("opencode", stage, error, outcome),
+        )
     }
 }
 
@@ -212,7 +239,7 @@ pub(crate) fn snapshot_for_editor(
     let config_path = try_get_opencode_config_path()
         .map_err(|_| OpenCodeModelsErrorDto::new(OpenCodeModelsErrorCode::ConfigUnavailable))?;
     let backup_path = config_path.with_file_name("opencode.json.backup");
-    let bytes = read_config_contents(&config_path)
+    let bytes = crate::config::read_user_file(&config_path)
         .map_err(|_| OpenCodeModelsErrorDto::new(OpenCodeModelsErrorCode::ConfigUnavailable))?;
     let Some(bytes) = bytes else {
         return Ok(OpenCodeModelSnapshot {
@@ -428,6 +455,83 @@ fn editable_provider<'a>(config: &'a Value, id: &str) -> Result<&'a Value, OpenC
         .ok_or_else(|| error(OpenCodeModelsErrorCode::ConfigUnavailable))
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct SaveReply {
+    #[serde(flatten)]
+    pub value: SaveOpenCodeModelsOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<TargetReceipt>,
+}
+
+pub(crate) fn save_with_receipt(
+    request: SaveOpenCodeModelsRequest,
+    write: Option<&WriteRequest>,
+    save: impl FnOnce(
+        SaveOpenCodeModelsRequest,
+    ) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto>,
+) -> Result<SaveReply, OpenCodeModelsErrorDto> {
+    let before = request
+        .expected_revision
+        .clone()
+        .unwrap_or_else(|| "missing".to_owned());
+    let digest = request_digest(
+        &request,
+        &request.selected_model_ids,
+        &request.removed_model_ids,
+    );
+    let token = request.overwrite_token.clone();
+    execute_once(write, "opencode", (digest, token.as_deref()), || {
+        if write.is_some_and(|w| {
+            w.expected_revision != before
+                || w.preview_id != token.as_deref().unwrap_or(&w.operation_id)
+        }) {
+            return Err(OpenCodeModelsErrorDto::with_receipt(
+                OpenCodeModelsErrorCode::InvalidRequest,
+                TargetReceipt::failure(
+                    "opencode",
+                    Stage::PathPolicy,
+                    "invalid_request",
+                    Outcome::NotWritten,
+                ),
+            ));
+        }
+        match save(request) {
+            Ok(value) => {
+                let receipt = match &value {
+                    SaveOpenCodeModelsOutcome::Saved {
+                        revision,
+                        snapshot_id,
+                        ..
+                    } => Some(
+                        TargetReceipt::confirmed("opencode", snapshot_id.clone())
+                            .revisions(before, Some(revision.clone())),
+                    ),
+                    _ => None,
+                };
+                Ok(SaveReply { value, receipt })
+            }
+            Err(mut failure) => {
+                let receipt = failure.receipt.get_or_insert_with(|| {
+                    Box::new(TargetReceipt::failure(
+                        "opencode",
+                        Stage::PathPolicy,
+                        "invalid_request",
+                        Outcome::NotWritten,
+                    ))
+                });
+                receipt.before_revision = before;
+                if receipt.outcome == Outcome::RollbackVerified {
+                    receipt.after_revision = Some(receipt.before_revision.clone());
+                }
+                Err(failure)
+            }
+        }
+    })
+    .map_err(|receipt| {
+        OpenCodeModelsErrorDto::with_receipt(OpenCodeModelsErrorCode::InvalidRequest, receipt)
+    })?
+}
+
 // Only the native service can verify the live binding. Batch setup has
 // no ownership evidence, so it must keep refusing a managed document.
 fn validate_edit_scope(
@@ -467,8 +571,14 @@ pub(crate) fn save_for_editor(
     request: SaveOpenCodeModelsRequest,
     preferred_new_id: Option<&str>,
 ) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto> {
-    let _transaction =
-        transaction_lock().map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
+    let _transaction = transaction_lock().map_err(|e| {
+        OpenCodeModelsErrorDto::at(
+            OpenCodeModelsErrorCode::BackupFailed,
+            Stage::Lock,
+            &e,
+            Outcome::NotWritten,
+        )
+    })?;
     let _guard = lock_opencode_config();
     save_opencode_models_locked(proxy, &request, preferred_new_id)
 }
@@ -508,10 +618,22 @@ fn save_opencode_models_locked(
         .map(|token| consume_overwrite_token(token, request, &selected, &removed))
         .transpose()?;
 
-    let config_path = try_get_opencode_config_path()
-        .map_err(|_| OpenCodeModelsErrorDto::new(OpenCodeModelsErrorCode::ConfigUnavailable))?;
-    let previous_bytes = read_config_contents(&config_path)
-        .map_err(|_| OpenCodeModelsErrorDto::new(OpenCodeModelsErrorCode::ConfigUnavailable))?;
+    let config_path = try_get_opencode_config_path().map_err(|e| {
+        OpenCodeModelsErrorDto::at(
+            OpenCodeModelsErrorCode::ConfigUnavailable,
+            Stage::PathPolicy,
+            &e,
+            Outcome::NotWritten,
+        )
+    })?;
+    let previous_bytes = crate::config::read_user_file(&config_path).map_err(|e| {
+        OpenCodeModelsErrorDto::at(
+            OpenCodeModelsErrorCode::ConfigUnavailable,
+            Stage::Readback,
+            &e,
+            Outcome::NotWritten,
+        )
+    })?;
     let current_revision = previous_bytes.as_deref().map(revision_for);
     if request.expected_revision != current_revision {
         return Ok(SaveOpenCodeModelsOutcome::ConcurrentModification);
@@ -589,42 +711,110 @@ fn save_opencode_models_locked(
         vec!["opencode".into()],
         paths,
     )
-    .map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
-    if read_config_contents(&config_path)
-        .map_err(|_| error(OpenCodeModelsErrorCode::ConfigUnavailable))?
-        != previous_bytes
+    .map_err(|e| {
+        OpenCodeModelsErrorDto::at(
+            OpenCodeModelsErrorCode::BackupFailed,
+            Stage::Snapshot,
+            &e,
+            Outcome::NotWritten,
+        )
+    })?;
+    if crate::config::read_user_file(&config_path).map_err(|e| {
+        OpenCodeModelsErrorDto::at(
+            OpenCodeModelsErrorCode::ConfigUnavailable,
+            Stage::Readback,
+            &e,
+            Outcome::NotWritten,
+        )
+    })? != previous_bytes
     {
         return Ok(SaveOpenCodeModelsOutcome::ConcurrentModification);
     }
     let _scope =
         crate::config::file_restore_scope(vec![(config_path.clone(), previous_hash.clone())])
-            .map_err(|_| error(OpenCodeModelsErrorCode::ConfigUnavailable))?;
+            .map_err(|e| {
+                OpenCodeModelsErrorDto::at(
+                    OpenCodeModelsErrorCode::ConfigUnavailable,
+                    Stage::Lock,
+                    &e,
+                    Outcome::NotWritten,
+                )
+            })?;
     let mut expected = Vec::new();
     if previous_bytes.is_some() {
-        crate::config::backup_existing_file_to(&config_path, &backup_path)
-            .map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
+        crate::config::backup_existing_file_to(&config_path, &backup_path).map_err(|e| {
+            OpenCodeModelsErrorDto::at(
+                OpenCodeModelsErrorCode::BackupFailed,
+                Stage::Backup,
+                &e,
+                Outcome::NotWritten,
+            )
+        })?;
         expected.push((backup_path, previous_hash));
     }
     let written = match write_opencode_config_value_at_path(&config_path, &config) {
         Ok(bytes) => bytes,
-        Err(_) => {
-            draft
-                .rollback_expected(&expected)
-                .map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
-            return Err(error(OpenCodeModelsErrorCode::WriteFailed));
+        Err(primary) => {
+            draft.rollback_expected(&expected).map_err(|e| {
+                OpenCodeModelsErrorDto::at(
+                    OpenCodeModelsErrorCode::BackupFailed,
+                    Stage::Rollback,
+                    &e,
+                    Outcome::RollbackFailed,
+                )
+            })?;
+            let outcome = if crate::config::read_user_file(&config_path)
+                .is_ok_and(|bytes| bytes == previous_bytes)
+            {
+                if expected.is_empty() {
+                    Outcome::NotWritten
+                } else {
+                    Outcome::RollbackVerified
+                }
+            } else {
+                Outcome::Unknown
+            };
+            return Err(OpenCodeModelsErrorDto::at(
+                OpenCodeModelsErrorCode::WriteFailed,
+                Stage::Write,
+                &primary,
+                outcome,
+            ));
         }
     };
     expected.push((
         config_path.clone(),
         Some(format!("{:x}", Sha256::digest(&written))),
     ));
-    let snapshot = draft
-        .commit_expected(Value::Null, &expected)
-        .map_err(|_| error(OpenCodeModelsErrorCode::BackupFailed))?;
-    let reread = read_config_contents(&config_path)
-        .map_err(|_| error(OpenCodeModelsErrorCode::WriteFailed))?
+    let snapshot = draft.commit_expected(Value::Null, &expected).map_err(|e| {
+        OpenCodeModelsErrorDto::at(
+            OpenCodeModelsErrorCode::BackupFailed,
+            Stage::Snapshot,
+            &e,
+            Outcome::Unknown,
+        )
+    })?;
+    let reread = crate::config::read_user_file(&config_path)
+        .map_err(|e| {
+            OpenCodeModelsErrorDto::at(
+                OpenCodeModelsErrorCode::WriteFailed,
+                Stage::Readback,
+                &e,
+                Outcome::Unknown,
+            )
+        })?
         .filter(|bytes| bytes == &written)
-        .ok_or_else(|| error(OpenCodeModelsErrorCode::WriteFailed))?;
+        .ok_or_else(|| {
+            OpenCodeModelsErrorDto::with_receipt(
+                OpenCodeModelsErrorCode::WriteFailed,
+                TargetReceipt::failure(
+                    "opencode",
+                    Stage::Readback,
+                    "external_change",
+                    Outcome::Unknown,
+                ),
+            )
+        })?;
     let model_count = existing_model_ids(&parse_config_object(&reread)?, &provider_id)?.len();
     Ok(SaveOpenCodeModelsOutcome::Saved {
         snapshot_id: snapshot.map(|entry| entry.snapshot_id),

@@ -2,7 +2,7 @@
 
 use crate::services::opencode_models::{
     self, FetchOpenCodeModelsRequest, FetchedModelList, OpenCodeModelSnapshot,
-    OpenCodeModelsErrorDto, SaveOpenCodeModelsOutcome, SaveOpenCodeModelsRequest,
+    OpenCodeModelsErrorDto, SaveOpenCodeModelsRequest, SaveReply,
 };
 use crate::store::AppState;
 use tauri::State;
@@ -26,6 +26,9 @@ pub async fn fetch_opencode_provider_models(
 pub fn save_opencode_models(
     state: State<'_, AppState>,
     request: SaveOpenCodeModelsRequest,
-) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto> {
-    opencode_models::save_for_editor(Some(&state.proxy_service), request, None)
+    write: Option<crate::services::change_snapshot::receipts::WriteRequest>,
+) -> Result<SaveReply, OpenCodeModelsErrorDto> {
+    opencode_models::save_with_receipt(request, write.as_ref(), |request| {
+        opencode_models::save_for_editor(Some(&state.proxy_service), request, None)
+    })
 }
