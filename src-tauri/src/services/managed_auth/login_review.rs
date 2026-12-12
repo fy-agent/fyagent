@@ -32,6 +32,7 @@ pub(super) struct PendingReview {
 pub struct LoginReview {
     pub confirmation_id: String,
     pub member_label: String,
+    pub member_tag: String,
     pub workspace_label: String,
     pub verified_member: bool,
     pub matches_expected: bool,
@@ -61,6 +62,7 @@ fn short_tag(text: &str) -> String {
 impl LoginReview {
     pub(super) fn new(
         login: &str,
+        account: &str,
         workspace: &str,
         verified_member: bool,
         matches_expected: bool,
@@ -69,6 +71,14 @@ impl LoginReview {
         Self {
             confirmation_id: Uuid::new_v4().to_string(),
             member_label: mask_login(login),
+            member_tag: account
+                .chars()
+                .rev()
+                .take(8)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect(),
             workspace_label: short_tag(workspace),
             verified_member,
             matches_expected,

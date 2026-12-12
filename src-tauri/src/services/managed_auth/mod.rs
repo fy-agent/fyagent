@@ -207,6 +207,8 @@ pub struct ManagedAuthProviderSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAuthAccountSummary {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reauth_consumers: Vec<ManagedAuthConsumer>,
     pub account_id: String,
     pub revision: String,
     pub provider: ManagedAuthProvider,

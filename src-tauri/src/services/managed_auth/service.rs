@@ -2030,7 +2030,23 @@ fn account_summary(
         }
         allowed_actions.push(ManagedAuthAccountAction::Remove);
     }
+    let mut reauth_consumers = Vec::new();
+    for item in &siblings {
+        if item.credential.refresh_owner == RefreshOwner::Fyagent {
+            if let Some(
+                consumer @ (ManagedAuthConsumer::FyagentProxy
+                | ManagedAuthConsumer::Codex
+                | ManagedAuthConsumer::Opencode),
+            ) = item.credential.consumer
+            {
+                if !reauth_consumers.contains(&consumer) {
+                    reauth_consumers.push(consumer);
+                }
+            }
+        }
+    }
     ManagedAuthAccountSummary {
+        reauth_consumers,
         account_id: row.identity.identity_id.clone(),
         revision: account_revision(row),
         provider: row.identity.provider,

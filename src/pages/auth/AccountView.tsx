@@ -282,6 +282,9 @@ function AccountDetail({
           <p>
             {managedAuthProviderLabel(account.provider)}
             {account.planSummary ? ` · ${account.planSummary}` : ""}
+            {account.provider !== "github_copilot"
+              ? ` · 成员标识 ${account.accountId.slice(-8)}`
+              : ""}
           </p>
         </div>
       </header>

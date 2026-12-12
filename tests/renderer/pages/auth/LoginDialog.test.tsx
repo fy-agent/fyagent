@@ -788,6 +788,7 @@ it.each([true, false])(
     const review = {
       confirmationId: "12345678-1234-4abc-8def-123456789012",
       memberLabel: "p•••@example.org",
+      memberTag: "4d3c2b1a",
       workspaceLabel: "a1b2c3d4",
       replacesExisting: false,
       verifiedMember: true,
@@ -805,6 +806,7 @@ it.each([true, false])(
     renderDialog({ controller });
     expect(screen.getByText(/p•••@example.org/u)).toBeVisible();
     expect(screen.getByText(/a1b2c3d4/u)).toBeVisible();
+    expect(screen.getByText(/4d3c2b1a/u)).toBeVisible();
     expect(screen.getByText(/费用归属尚未确认/u)).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "重新打开官方页面" }),
@@ -820,3 +822,28 @@ it.each([true, false])(
     }
   },
 );
+
+it("asks which independent login to renew when a member has two uses", async () => {
+  const user = userEvent.setup();
+  const controller = mockController();
+  const account = managedAuthOverviewFixture().accounts[0];
+  renderDialog({
+    controller,
+    reauthenticateAccount: {
+      ...account,
+      reauthConsumers: ["codex", "fyagent_proxy"],
+    },
+  });
+  expect(screen.getByRole("button", { name: "下一步" })).toBeDisabled();
+  await user.click(screen.getByRole("radio", { name: "Codex" }));
+  await user.click(screen.getByRole("button", { name: "下一步" }));
+  await user.click(screen.getByRole("button", { name: "继续" }));
+  expect(controller.start).toHaveBeenCalledWith(
+    expect.objectContaining({
+      purpose: "reauthenticate",
+      accountId: account.accountId,
+      consumer: "codex",
+    }),
+    expect.anything(),
+  );
+});

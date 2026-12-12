@@ -273,6 +273,7 @@ where
             .is_ok();
         let review = crate::services::managed_auth::login_review::LoginReview::new(
             &identity.login,
+            &account,
             &identity.subject,
             true,
             matches,
@@ -303,7 +304,8 @@ where
                     desired_status: CredentialStatus::Ready,
                     refresh_owner: RefreshOwner::Fyagent,
                     authenticated_at: chrono::Utc::now().timestamp(),
-                    make_default: true,
+                    // Saving a login never authorizes changing the default billing identity.
+                    make_default: false,
                 },
             )
         })

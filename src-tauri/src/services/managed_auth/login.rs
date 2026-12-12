@@ -651,6 +651,17 @@ where
             identity.tenant = format!("unverified-v2:{}", uuid::Uuid::new_v4());
         }
         let (purpose, consumer) = purpose_for_login(request);
+        if grant.access_token.trim().is_empty()
+            || (purpose == CredentialPurpose::CodexNative
+                && [grant.refresh_token.as_deref(), grant.id_token.as_deref()]
+                    .into_iter()
+                    .any(|value| value.is_none_or(|v| v.trim().is_empty())))
+        {
+            return Err((
+                ManagedAuthLoginStage::Failed,
+                ManagedAuthReasonCode::InvalidResponse,
+            ));
+        }
         let account =
             super::core::stable_identity_id(request.provider, &identity.subject, &identity.tenant);
         let target = self.login_target(request, &account, purpose, consumer)?;
@@ -659,6 +670,7 @@ where
             .is_ok();
         let review = crate::services::managed_auth::login_review::LoginReview::new(
             &identity.login,
+            &account,
             &identity.subject,
             verified,
             matches,
@@ -689,7 +701,8 @@ where
                     desired_status: CredentialStatus::Ready,
                     refresh_owner: RefreshOwner::Fyagent,
                     authenticated_at: chrono::Utc::now().timestamp(),
-                    make_default: true,
+                    // Saving a login never authorizes changing the default billing identity.
+                    make_default: false,
                 },
             )
         });

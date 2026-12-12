@@ -207,6 +207,7 @@ export interface ManagedAuthProviderSummary {
 }
 
 export interface ManagedAuthAccountSummary {
+  reauthConsumers?: ManagedAuthConsumer[];
   accountId: string;
   revision: string;
   provider: ManagedAuthProvider;
@@ -244,6 +245,7 @@ export interface ManagedAuthConnectionSummary {
 export interface LoginReview {
   confirmationId: string;
   memberLabel: string;
+  memberTag: string;
   workspaceLabel: string;
   replacesExisting: boolean;
   verifiedMember: boolean;
@@ -551,6 +553,9 @@ function parseAccount(value: unknown): ManagedAuthAccountSummary {
   if (
     !isRecord(value) ||
     !hasExactKeys(value, [
+      ...(Object.prototype.hasOwnProperty.call(value, "reauthConsumers")
+        ? ["reauthConsumers"]
+        : []),
       "accountId",
       "revision",
       "provider",
@@ -575,6 +580,14 @@ function parseAccount(value: unknown): ManagedAuthAccountSummary {
     dataError();
   }
   return {
+    ...(Object.prototype.hasOwnProperty.call(value, "reauthConsumers")
+      ? {
+          reauthConsumers: parseUniqueEnumList(
+            value.reauthConsumers,
+            MANAGED_AUTH_CONSUMERS,
+          ),
+        }
+      : {}),
     accountId: parseAccountId(value.accountId),
     revision: parseRevision(value.revision),
     provider: value.provider,
@@ -710,11 +723,14 @@ function parseLoginReview(value: unknown): LoginReview {
     !hasExactKeys(value, [
       "confirmationId",
       "memberLabel",
+      "memberTag",
       "workspaceLabel",
       "verifiedMember",
       "matchesExpected",
       "replacesExisting",
     ]) ||
+    typeof value.memberTag !== "string" ||
+    !/^[0-9a-f]{8}$/u.test(value.memberTag) ||
     typeof value.memberLabel !== "string" ||
     !/^(?:账号 [0-9a-f]{8}|[\p{L}\p{N}]•••@[a-zA-Z0-9.-]{1,100})$/u.test(
       value.memberLabel,
@@ -730,6 +746,7 @@ function parseLoginReview(value: unknown): LoginReview {
   return {
     confirmationId: parseSessionId(value.confirmationId),
     memberLabel: value.memberLabel,
+    memberTag: value.memberTag,
     workspaceLabel: value.workspaceLabel,
     verifiedMember: value.verifiedMember,
     matchesExpected: value.matchesExpected,

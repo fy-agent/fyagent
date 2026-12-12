@@ -323,6 +323,7 @@ it("admits only a masked, challenge-bound login review after the device flow", (
   const review = {
     confirmationId: "12345678-1234-4abc-8def-123456789012",
     memberLabel: "p•••@example.org",
+    memberTag: "4d3c2b1a",
     workspaceLabel: "a1b2c3d4",
     replacesExisting: false,
     verifiedMember: true,

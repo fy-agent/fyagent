@@ -134,6 +134,9 @@ export function LoginDialog({
     providersLoading,
     providersError,
   });
+  const [reauthChoice, setReauthChoice] = useState<ManagedAuthConsumer | null>(
+    null,
+  );
   const [copied, setCopied] = useState(false);
   const [retryingGeneration, setRetryingGeneration] = useState<number | null>(
     null,
@@ -159,6 +162,7 @@ export function LoginDialog({
       setDraft(nextDraft);
       setEffectiveProviders(providers);
       setPropSyncGeneration(nextDraft.draftGeneration);
+      setReauthChoice(null);
       setCopied(false);
       setRetryingGeneration(null);
       setRetryProvidersError(null);
@@ -255,7 +259,15 @@ export function LoginDialog({
     : draft.saveOnly
       ? "save_only"
       : "connect_consumer";
+  const reauthOptions = reauthenticateAccount?.reauthConsumers ?? [];
+  const reauthTarget =
+    reauthOptions.length === 1
+      ? reauthOptions[0]
+      : reauthChoice && reauthOptions.includes(reauthChoice)
+        ? reauthChoice
+        : null;
   const canContinueFromUse =
+    (reauthOptions.length === 0 || reauthTarget !== null) &&
     draft.provider !== null &&
     selectedProvider?.available === true &&
     selectedProvider.loginMethods.includes(draft.method) &&
@@ -317,7 +329,11 @@ export function LoginDialog({
   const startLogin = async () => {
     if (!draft.provider || !canContinueFromUse || controller.submitting) return;
     const selectedConsumer =
-      purpose === "connect_consumer" ? draft.consumer : null;
+      purpose === "connect_consumer"
+        ? draft.consumer
+        : purpose === "reauthenticate"
+          ? reauthTarget
+          : null;
     const expectedAccountId =
       purpose === "reauthenticate"
         ? (reauthenticateAccount?.accountId ?? null)
@@ -631,7 +647,9 @@ export function LoginDialog({
       title={
         reauthenticateAccount
           ? `重新登录 ${reauthenticateAccount.login}`
-          : "添加官方账号"
+          : session?.purpose === "reauthenticate"
+            ? "重新登录原账号"
+            : "添加官方账号"
       }
       actions={actions}
       size="comfortable"
@@ -659,7 +677,10 @@ export function LoginDialog({
           </div>
           {session.review ? (
             <section aria-label="核对登录身份">
-              <p>登录成员　{session.review.memberLabel}</p>
+              <p>
+                登录成员　{session.review.memberLabel} · 成员标识{" "}
+                {session.review.memberTag}
+              </p>
               {session.provider === "openai" ? (
                 <p>工作区标识　{session.review.workspaceLabel}</p>
               ) : (
@@ -833,9 +854,27 @@ export function LoginDialog({
             </InlineNotice>
           ) : null}
           {reauthenticateAccount ? (
-            <InlineNotice>
-              将更新此账号的登录凭据。使用独立登录的其他软件不受影响。
-            </InlineNotice>
+            <>
+              <InlineNotice>
+                将更新此账号的登录凭据。使用独立登录的其他软件不受影响。
+              </InlineNotice>
+              {reauthOptions.length > 1 ? (
+                <fieldset>
+                  <legend>选择要重新登录的用途</legend>
+                  {reauthOptions.map((consumer) => (
+                    <label key={consumer}>
+                      <input
+                        type="radio"
+                        name="reauth-consumer"
+                        checked={reauthTarget === consumer}
+                        onChange={() => setReauthChoice(consumer)}
+                      />
+                      {managedAuthConsumerLabel(consumer)}
+                    </label>
+                  ))}
+                </fieldset>
+              ) : null}
+            </>
           ) : (
             <fieldset>
               <legend>这次登录用于</legend>
@@ -920,6 +959,9 @@ export function LoginDialog({
         <div className="fy-auth-login-confirmation">
           <ProviderMark provider={draft.provider} size="detail" />
           <div>
+            {reauthTarget ? (
+              <p>更新 {managedAuthConsumerLabel(reauthTarget)} 的登录</p>
+            ) : null}
             <h3>
               即将打开 {managedAuthProviderLabel(draft.provider)} 官方登录页
             </h3>

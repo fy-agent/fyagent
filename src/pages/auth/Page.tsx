@@ -288,7 +288,11 @@ export function AuthPage() {
         (snapshot.purpose === "reauthenticate"
           ? (loginAccountRef.current?.accountId ?? null)
           : null);
-      if (expectedAccountId !== null && targetAccountId !== expectedAccountId) {
+      if (
+        (intent.consumer !== null && intent.consumer !== snapshot.consumer) ||
+        (snapshot.purpose === "reauthenticate" && expectedAccountId === null) ||
+        (expectedAccountId !== null && targetAccountId !== expectedAccountId)
+      ) {
         setVerificationState({
           status: "pending_verification",
           accountId: targetAccountId,
@@ -440,13 +444,40 @@ export function AuthPage() {
   const resumeLoginSession = loginController.resume;
   const hasTrackedSession = loginController.snapshot !== null;
 
+  const bindResumedIntent = useCallback(
+    (active: ManagedAuthLoginSessionSnapshot) => {
+      postLoginIntentRef.current = {
+        purpose: active.purpose,
+        provider: active.provider,
+        consumer: active.consumer,
+        expectedAccountId:
+          active.purpose === "reauthenticate" ? active.accountId : null,
+        confirmConnectionOnComplete: false,
+      };
+      setLoginAccount(
+        active.purpose === "reauthenticate"
+          ? (overviewQuery.data?.accounts.find(
+              (item) => item.accountId === active.accountId,
+            ) ?? null)
+          : null,
+      );
+    },
+    [overviewQuery.data?.accounts],
+  );
+
   // Adopt an active backend session from overview ONLY when no session is
   // currently tracked so cached overview snapshots never regress live polling
   // or method switches.
   useEffect(() => {
     if (!resumableSession || hasTrackedSession) return;
+    bindResumedIntent(resumableSession);
     resumeLoginSession(resumableSession);
-  }, [hasTrackedSession, resumableSession, resumeLoginSession]);
+  }, [
+    bindResumedIntent,
+    hasTrackedSession,
+    resumableSession,
+    resumeLoginSession,
+  ]);
 
   const updateRoute = useCallback(
     (updates: Record<string, string | null>) => {
@@ -569,16 +600,7 @@ export function AuthPage() {
       loginOpenNonceRef.current += 1;
       loginOpenRef.current = true;
       if (loginController.snapshot?.sessionId !== activeSession.sessionId) {
-        postLoginIntentRef.current = {
-          purpose: activeSession.purpose,
-          provider: activeSession.provider,
-          consumer: activeSession.consumer,
-          expectedAccountId:
-            activeSession.purpose === "reauthenticate"
-              ? activeSession.accountId
-              : null,
-          confirmConnectionOnComplete: false,
-        };
+        bindResumedIntent(activeSession);
       }
       loginController.resume(activeSession);
       void loginController.refreshSession(activeSession.sessionId);
