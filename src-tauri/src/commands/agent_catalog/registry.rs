@@ -47,7 +47,7 @@ pub(super) struct Distribution {
 mod tests {
     use super::super::*;
     use super::*;
-    use crate::agent_install::lifecycle_policy::{default_surface, lifecycle_policy};
+    use crate::agent_install::{default_surface, directory_lifecycle};
     use serde_json::{json, Value};
     use std::collections::HashSet;
 
@@ -58,7 +58,7 @@ mod tests {
                 .iter()
                 .any(|cap| cap.id == id && cap.mode == AgentCapabilityMode::Direct)
         };
-        let policy = lifecycle_policy(entry.id, default_surface(entry.id)).unwrap();
+        let policy = directory_lifecycle(entry.id, default_surface(entry.id)).unwrap();
         let mut row = serde_json::to_value(entry.distribution).unwrap();
         row["agentId"] = json!(entry.id);
         row["variantId"] = json!(entry.variant_id);

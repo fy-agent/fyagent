@@ -9,7 +9,7 @@ mod diagnostics;
 mod fetch;
 mod inventory;
 mod jobs;
-pub(crate) mod lifecycle_policy;
+mod lifecycle_policy;
 mod macos;
 mod preflight;
 mod sources;
@@ -28,6 +28,8 @@ pub use auth_sessions::{
 };
 pub use inventory::{inventory_for, AgentInstallationInventoryStore};
 pub use jobs::AgentActionJobStore;
+#[cfg(test)]
+pub(crate) use lifecycle_policy::{default_surface, lifecycle_policy as directory_lifecycle};
 #[cfg(target_os = "macos")]
 pub(crate) use preflight::directory_writable;
 pub(crate) use preflight::{display_user_path, existing_directory};
