@@ -632,8 +632,8 @@ export function SessionsPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [visible, hasOpenDialog, handleOpenExport, handleOpenImport]);
 
-  const toggleSelectSession = (stableKey: string, e: MouseEvent) => {
-    e.stopPropagation();
+  const toggleSelectSession = (stableKey: string, e?: MouseEvent) => {
+    e?.stopPropagation();
     setSelectedKeys((prev) => {
       const next = new Set(prev);
       if (next.has(stableKey)) {
@@ -1118,7 +1118,7 @@ export function SessionsPage() {
         <div className="fy-browser-native-blocker" role="status">
           <div className="fy-blocker-card">
             <DesktopIcon size={44} weight="duotone" />
-            <h2>会话跨设备恢复需在桌面端运行</h2>
+            <h1>会话跨设备恢复需在桌面端运行</h1>
             <p>
               请在 FyAgent 桌面客户端打开会话中心，读取本机会话并创建恢复包。
             </p>
@@ -1132,7 +1132,7 @@ export function SessionsPage() {
     <div ref={pageRef} className="fy-sessions-page" data-testid="sessions-page">
       <header className="fy-sessions-topbar">
         <div className="fy-sessions-breadcrumb">
-          <span>会话中心</span>
+          <h1 className="fy-sessions-title">会话中心</h1>
           <span>/</span>
           <span className="fy-crumb-current">跨设备会话恢复与浏览</span>
         </div>

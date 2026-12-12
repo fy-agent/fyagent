@@ -143,6 +143,8 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await managedAuth()).cancelLogin(...args),
       reopenLogin: async (...args) =>
         (await managedAuth()).reopenLogin(...args),
+      confirmLogin: async (...args) =>
+        (await managedAuth()).confirmLogin(...args),
       switchLoginMethod: async (...args) =>
         (await managedAuth()).switchLoginMethod(...args),
       setDefaultAccount: async (...args) =>
@@ -176,6 +178,10 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await changePlans()).listRecoverableChangeJobs(),
     },
     changeSnapshots: {
+      previewLegacyCleanup: async () =>
+        (await changeSnapshots()).previewLegacyCleanup(),
+      confirmLegacyCleanup: async (id) =>
+        (await changeSnapshots()).confirmLegacyCleanup(id),
       list: async (limit) => (await changeSnapshots()).list(limit),
       undo: async (snapshotId, forceOverwriteExternal, expectedConflictPaths) =>
         (await changeSnapshots()).undo(

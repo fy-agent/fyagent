@@ -45,10 +45,10 @@ export function RemoveAccountDialog({
     <Dialog
       originRef={originRef}
       open={account !== null}
+      dismissible={!pending}
       initialFocusRef={cancelRef}
       onOpenChange={(next) => !next && !pending && onCancel()}
       title={account ? `移除 ${account.login}？` : "移除账号"}
-      description="将删除 FyAgent 保存的账号凭证及其连接记录。其他软件的认证和配置文件保持不变；重新使用此账号需要再次登录。"
       actions={
         <>
           <Button ref={cancelRef} disabled={pending} onClick={onCancel}>
@@ -64,6 +64,10 @@ export function RemoveAccountDialog({
         </>
       }
     >
+      <p className="fy-control-dialog-body-description">
+        将删除 FyAgent
+        保存的账号凭证及其连接记录。其他软件的认证和配置文件保持不变；重新使用此账号需要再次登录。
+      </p>
       {loading ? (
         <div className="fy-auth-dialog-loading">
           <Spinner label="正在检查账号影响" />

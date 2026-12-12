@@ -1,3 +1,6 @@
+use crate::services::change_snapshot::receipts::{
+    execute_once, Outcome, Stage, TargetReceipt, WithReceipt, WriteRequest,
+};
 use indexmap::IndexMap;
 use tauri::{Emitter, Manager, State};
 
@@ -472,15 +475,32 @@ impl ProviderQuickSetupRequest {
     }
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderQuickSetupCommandError {
     code: QuickSetupApplyFailureCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<Box<TargetReceipt>>,
 }
 
 impl ProviderQuickSetupCommandError {
     fn new(code: QuickSetupApplyFailureCode) -> Self {
-        Self { code }
+        Self {
+            code,
+            receipt: None,
+        }
+    }
+
+    fn with_receipt(receipt: TargetReceipt) -> Self {
+        let code = if matches!(receipt.outcome, Outcome::Unknown | Outcome::RollbackFailed) {
+            QuickSetupApplyFailureCode::RollbackPartialStateUnknown
+        } else {
+            QuickSetupApplyFailureCode::ApplyFailedRolledBack
+        };
+        Self {
+            code,
+            receipt: Some(Box::new(receipt)),
+        }
     }
 }
 
@@ -747,9 +767,9 @@ fn parse_provider_draft_app(app: &str) -> Result<AppType, String> {
 #[tauri::command]
 pub async fn preview_batch_provider_setup(
     request: crate::services::provider::BatchProviderPreviewRequest,
-) -> Result<crate::services::provider::BatchProviderPreviewResult, String> {
+) -> Result<crate::services::provider::BatchPreview, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        crate::services::provider::preview_batch_provider_setup(request)
+        crate::services::provider::batch_setup::issue_preview(request)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -759,12 +779,38 @@ pub async fn preview_batch_provider_setup(
 pub async fn apply_batch_provider_setup(
     app_handle: tauri::AppHandle,
     request: crate::services::provider::BatchProviderApplyRequest,
+    write: Option<WriteRequest>,
 ) -> Result<crate::services::provider::BatchProviderApplyResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle
             .try_state::<AppState>()
             .ok_or_else(|| "应用状态尚未就绪".to_string())?;
-        crate::services::provider::apply_batch_provider_setup(state.inner(), request)
+        if write
+            .as_ref()
+            .is_some_and(|w| w.expected_revision != "unversioned")
+        {
+            return Err("invalid_request".to_owned());
+        }
+        let preview_id = write.as_ref().map_or("", |w| w.preview_id.as_str());
+        if preview_id.is_empty() {
+            return crate::services::provider::batch_setup::apply_preview(
+                state.inner(),
+                request,
+                "",
+            );
+        }
+        let native = zeroize::Zeroizing::new(
+            serde_json::to_vec(&(&request.api_key, &request.targets))
+                .map_err(|_| "invalid_request".to_owned())?,
+        );
+        execute_once(write.as_ref(), "batch", native.as_slice(), || {
+            crate::services::provider::batch_setup::apply_preview(
+                state.inner(),
+                request,
+                preview_id,
+            )
+        })
+        .map_err(|failure| failure.reason.to_owned())?
     })
     .await
     .map_err(|e| e.to_string())?
@@ -930,31 +976,76 @@ pub async fn apply_provider_quick_setup_with_result(
     app_handle: tauri::AppHandle,
     app: String,
     request: ProviderQuickSetupRequest,
-) -> Result<ProviderMutationResult<SwitchResult>, ProviderQuickSetupCommandError> {
+    write: Option<WriteRequest>,
+) -> Result<WithReceipt<ProviderMutationResult<SwitchResult>>, ProviderQuickSetupCommandError> {
     let app_type = parse_provider_draft_app(&app).map_err(|_| {
-        ProviderQuickSetupCommandError::new(QuickSetupApplyFailureCode::ApplyFailedRolledBack)
+        ProviderQuickSetupCommandError::with_receipt(TargetReceipt::failure(
+            "provider",
+            Stage::PathPolicy,
+            "invalid_request",
+            Outcome::NotWritten,
+        ))
     })?;
-    if app_type == AppType::Claude {
-        return Err(ProviderQuickSetupCommandError::new(
-            QuickSetupApplyFailureCode::ApplyFailedRolledBack,
-        ));
+    let target = match app_type {
+        AppType::Codex => "codex",
+        AppType::GrokBuild => "grokbuild",
+        _ => "provider",
+    };
+    let invalid = move || {
+        ProviderQuickSetupCommandError::with_receipt(TargetReceipt::failure(
+            target,
+            Stage::PathPolicy,
+            "invalid_request",
+            Outcome::NotWritten,
+        ))
+    };
+    if app_type == AppType::Claude
+        || write
+            .as_ref()
+            .is_some_and(|w| w.expected_revision != "unversioned" || w.preview_id != w.operation_id)
+    {
+        return Err(invalid());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.try_state::<AppState>().ok_or_else(|| {
-            ProviderQuickSetupCommandError::new(QuickSetupApplyFailureCode::ApplyFailedRolledBack)
+            ProviderQuickSetupCommandError::with_receipt(TargetReceipt::failure(
+                target,
+                Stage::Lock,
+                "lock_unavailable",
+                Outcome::NotWritten,
+            ))
         })?;
-        let provider = request.into_provider(&app_type)?;
-        ProviderService::apply_legacy_quick_setup(state.inner(), app_type, provider).map_err(
-            |error| {
-                log::error!("Provider quick setup failed: {error}");
-                ProviderQuickSetupCommandError::new(error.code)
-            },
-        )
+        let native = zeroize::Zeroizing::new(
+            serde_json::to_vec(&(
+                &request.name,
+                &request.base_url,
+                &request.api_key,
+                &request.model_id,
+                &request.protocol,
+                &request.codex_features,
+            ))
+            .map_err(|_| invalid())?,
+        );
+        execute_once(write.as_ref(), target, native.as_slice(), || {
+            let provider = request.into_provider(&app_type).map_err(|_| invalid())?;
+            let value =
+                ProviderService::apply_legacy_quick_setup(state.inner(), app_type, provider)
+                    .map_err(|failure| {
+                        ProviderQuickSetupCommandError::with_receipt(failure.receipt(target))
+                    })?;
+            let receipt = TargetReceipt::confirmed(target, value.snapshot_id.clone());
+            Ok(WithReceipt { value, receipt })
+        })
+        .map_err(ProviderQuickSetupCommandError::with_receipt)?
     })
     .await
-    .map_err(|error| {
-        log::error!("Provider quick setup worker failed: {error}");
-        ProviderQuickSetupCommandError::new(QuickSetupApplyFailureCode::RollbackPartialStateUnknown)
+    .map_err(|_| {
+        ProviderQuickSetupCommandError::with_receipt(TargetReceipt::failure(
+            target,
+            Stage::Readback,
+            "worker_failed",
+            Outcome::Unknown,
+        ))
     })?
 }
 

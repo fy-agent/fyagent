@@ -1085,11 +1085,17 @@ fn parse_jwt_claims(token: &str) -> Option<XaiTokenClaims> {
 }
 
 fn extract_identity_from_tokens(tokens: &OAuthTokenResponse) -> Option<(String, Option<String>)> {
-    let claims = tokens
-        .id_token
-        .as_deref()
-        .and_then(parse_jwt_claims)
-        .or_else(|| parse_jwt_claims(&tokens.access_token))?;
+    let id = tokens.id_token.as_deref().and_then(parse_jwt_claims);
+    let access = parse_jwt_claims(&tokens.access_token);
+    if let (Some(a), Some(b)) = (
+        id.as_ref().and_then(|c| c.sub.as_deref()),
+        access.as_ref().and_then(|c| c.sub.as_deref()),
+    ) {
+        if a.trim() != b.trim() {
+            return None;
+        }
+    }
+    let claims = id.or(access)?;
     let account_id = claims.sub?.trim().to_string();
     if account_id.is_empty() {
         return None;

@@ -135,7 +135,9 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         }
         let document =
             CodexChatGptAuthDocument::try_from_live_bytes(&bytes).ok_or(Reason::RequiresReauth)?;
-        if !document.identity_matches(&row.identity.provider_subject) {
+        if !document.identity_matches(&row.identity.provider_subject)
+            || document.member() != codex::verified_member(&row.identity.provider_tenant)
+        {
             return Err(Reason::IdentityMismatch);
         }
         let previous = self.checked_codex_bundle(current)?;
@@ -231,8 +233,12 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             return Err(STALE);
         }
         let subject = &selected.identity.provider_subject;
-        let delta =
-            codex::plan_codex_managed_auth_delta(&live, subject).map_err(|e| e.reason_code())?;
+        let delta = codex::plan_codex_managed_auth_delta(
+            &live,
+            subject,
+            codex::verified_member(&selected.identity.provider_tenant),
+        )
+        .map_err(|e| e.reason_code())?;
         let rows = self
             .repository
             .list_all_credentials()
@@ -240,6 +246,11 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         let target = Lineage::new(&selected.credential).resolve(&rows)?;
         if target.identity.identity_id != selected.identity.identity_id
             || target.identity.provider_subject != *subject
+            || target.identity.provider_tenant != selected.identity.provider_tenant
+            || target
+                .identity
+                .provider_tenant
+                .starts_with("unverified-v2:")
         {
             return Err(STALE);
         }
@@ -252,6 +263,12 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 let mut candidates = rows.iter().filter(|r| {
                     r.credential.purpose == CredentialPurpose::CodexNative
                         && r.identity.provider_subject == account
+                        && !r.identity.provider_tenant.starts_with("unverified-v2:")
+                        && codex::auth_matches_account(
+                            &live.auth_state,
+                            account,
+                            codex::verified_member(&r.identity.provider_tenant),
+                        )
                         && r.credential.consumer == Some(ManagedAuthConsumer::Codex)
                 });
                 let row = candidates.next().ok_or(STALE)?;
@@ -304,6 +321,9 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         // not silently initiate a network refresh on a stale or native grant.
         let bundle = self.checked_codex_bundle(&target.credential)?;
         let document = codex::materialize_from_bundle(&bundle, subject)?;
+        if document.member() != codex::verified_member(&target.identity.provider_tenant) {
+            return Err(Reason::IdentityMismatch);
+        }
         let bytes = Zeroizing::new(
             document
                 .serialize_bytes()
@@ -505,14 +525,26 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         let projected = live.auth_revision.as_ref() == Some(&intent.after_auth)
             && live.config_revision == intent.after_config
             && live.provider_route.is_official()
-            && codex::auth_matches_account(&live.auth_state, &incoming.identity.provider_subject);
+            && codex::auth_matches_account(
+                &live.auth_state,
+                &incoming.identity.provider_subject,
+                codex::verified_member(&incoming.identity.provider_tenant),
+            );
         let unchanged = recovery
             && live.auth_revision == intent.before_auth
             && (intent.before_auth.is_some()
                 || matches!(live.auth_state, codex::CodexNativeAuthState::Missing))
             && live.connection_revision() == intent.before
-            && codex::live_chatgpt_account_id(&live.auth_state)
-                == outgoing.map(|s| s.identity.provider_subject.as_str());
+            && outgoing.map_or_else(
+                || codex::live_chatgpt_account_id(&live.auth_state).is_none(),
+                |row| {
+                    codex::auth_matches_account(
+                        &live.auth_state,
+                        &row.identity.provider_subject,
+                        codex::verified_member(&row.identity.provider_tenant),
+                    )
+                },
+            );
         if !projected && !unchanged {
             return Err(STALE);
         }

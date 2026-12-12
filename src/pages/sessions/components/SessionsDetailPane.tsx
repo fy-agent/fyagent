@@ -144,11 +144,11 @@ export function SessionsDetailPane({
           <div className="fy-sessions-detail-header">
             <div className="fy-detail-top-row">
               <div className="fy-detail-title-group">
-                <h1 className="fy-detail-title">
+                <h2 className="fy-detail-title">
                   恢复记录：
                   {PROVIDER_LABELS[activeAttempt.targetProviderId] ??
                     activeAttempt.targetProviderId}
-                </h1>
+                </h2>
                 <div className="fy-detail-meta-tags">
                   <span className="fy-session-item-provider-tag">
                     {PROVIDER_LABELS[activeAttempt.targetProviderId] ??
@@ -242,11 +242,11 @@ export function SessionsDetailPane({
           <div className="fy-sessions-detail-header">
             <div className="fy-detail-top-row">
               <div className="fy-detail-title-group">
-                <h1 className="fy-detail-title">
+                <h2 className="fy-detail-title">
                   {selectedSession.title ||
                     selectedSession.summary ||
                     "未命名会话"}
-                </h1>
+                </h2>
                 <div className="fy-detail-meta-tags">
                   <span className="fy-session-item-provider-tag">
                     {PROVIDER_LABELS[selectedSession.providerId] ??

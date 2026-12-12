@@ -2,12 +2,11 @@ import type { MouseEvent } from "react";
 import { Link } from "react-router-dom";
 import { BookOpenIcon } from "@phosphor-icons/react/dist/csr/BookOpen";
 import { ChatsCircleIcon } from "@phosphor-icons/react/dist/csr/ChatsCircle";
-import { CheckSquareIcon } from "@phosphor-icons/react/dist/csr/CheckSquare";
 import { ClockCounterClockwiseIcon } from "@phosphor-icons/react/dist/csr/ClockCounterClockwise";
-import { SquareIcon } from "@phosphor-icons/react/dist/csr/Square";
 
 import { Button } from "../../../shared/ui/Button";
 import { FeatureSearch } from "../../../shared/ui/FeatureSearch";
+import { Checkbox } from "../../../shared/ui/primitives";
 import {
   getSessionStableKey,
   parseMigrationError,
@@ -35,7 +34,7 @@ export interface SessionsMasterPaneProps {
   activeStableKey: string | null;
   onSelectSessionKey: (key: string) => void;
   selectedKeys: Set<string>;
-  onToggleSelectSession: (key: string, event: MouseEvent) => void;
+  onToggleSelectSession: (key: string, event?: MouseEvent) => void;
   onSelectAllFiltered: () => void;
   onClearSelection: () => void;
   attempts: RestoreAttempt[];
@@ -228,6 +227,7 @@ export function SessionsMasterPane({
                     className={`fy-session-item-card ${isSelected ? "selected" : ""}`}
                     onClick={() => onSelectSessionKey(stableKey)}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
                         onSelectSessionKey(stableKey);
@@ -242,22 +242,19 @@ export function SessionsMasterPane({
                           gap: "6px",
                         }}
                       >
-                        <button
-                          type="button"
-                          className="fy-checkbox-btn"
-                          aria-label={isChecked ? "取消勾选" : "勾选以导出"}
-                          onClick={(e) => onToggleSelectSession(stableKey, e)}
-                        >
-                          {isChecked ? (
-                            <CheckSquareIcon
-                              size={16}
-                              weight="fill"
-                              color="var(--fy-brand-blue)"
-                            />
-                          ) : (
-                            <SquareIcon size={16} />
-                          )}
-                        </button>
+                        <Checkbox
+                          checked={isChecked}
+                          label={isChecked ? "取消勾选" : "勾选以导出"}
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.stopPropagation();
+                            }
+                          }}
+                          onCheckedChange={() =>
+                            onToggleSelectSession(stableKey)
+                          }
+                        />
                         <span className="fy-session-item-provider-tag">
                           {PROVIDER_LABELS[s.providerId] ?? s.providerId}
                         </span>

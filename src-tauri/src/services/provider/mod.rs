@@ -29,8 +29,8 @@ mod universal;
 mod usage;
 
 pub use batch_setup::{
-    apply_batch_provider_setup, preview_batch_provider_setup, BatchProviderApplyRequest,
-    BatchProviderApplyResult, BatchProviderPreviewRequest, BatchProviderPreviewResult,
+    BatchPreview, BatchProviderApplyRequest, BatchProviderApplyResult, BatchProviderPreviewRequest,
+    BatchProviderPreviewResult,
 };
 pub use claude_write_projection::{
     ClaudeQuickSetupApplyRequest, ClaudeQuickSetupOutcome, ClaudeQuickSetupPreview,
@@ -300,6 +300,7 @@ impl EditorSaveKind {
 
 /// Provider business logic service
 pub struct ProviderService;
+use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
 
 const QUICK_SETUP_CLAUDE_PROVIDER_ID: &str = "fyagent-v2-quick-setup-claude";
 pub(crate) const QUICK_SETUP_CODEX_PROVIDER_ID: &str = "fyagent-v2-quick-setup-codex";
@@ -326,18 +327,46 @@ pub enum QuickSetupApplyFailureCode {
 #[derive(Debug)]
 pub struct QuickSetupApplyError {
     pub code: QuickSetupApplyFailureCode,
+    snapshot_id: Option<String>,
+    stage: Stage,
+    reason: &'static str,
+    outcome: Outcome,
 }
 
 impl QuickSetupApplyError {
-    fn rolled_back(_error: impl fmt::Display) -> Self {
+    fn invalid_input() -> Self {
         Self {
+            snapshot_id: None,
             code: QuickSetupApplyFailureCode::ApplyFailedRolledBack,
+            stage: Stage::PathPolicy,
+            reason: "invalid_request",
+            outcome: Outcome::NotWritten,
         }
     }
 
-    fn state_unknown(_primary: impl fmt::Display, _rollback_errors: &[String]) -> Self {
+    fn at(stage: Stage, error: AppError, outcome: Outcome) -> Self {
+        let receipt = TargetReceipt::from_error("", stage, &error, outcome);
         Self {
-            code: QuickSetupApplyFailureCode::RollbackPartialStateUnknown,
+            snapshot_id: None,
+            code: if matches!(receipt.outcome, Outcome::Unknown | Outcome::RollbackFailed) {
+                QuickSetupApplyFailureCode::RollbackPartialStateUnknown
+            } else {
+                QuickSetupApplyFailureCode::ApplyFailedRolledBack
+            },
+            stage: receipt.stage,
+            reason: receipt.reason,
+            outcome: receipt.outcome,
+        }
+    }
+
+    fn before_write(error: AppError) -> Self {
+        Self::at(Stage::PathPolicy, error, Outcome::NotWritten)
+    }
+
+    pub(crate) fn receipt(&self, target: &str) -> TargetReceipt {
+        TargetReceipt {
+            snapshot_id: self.snapshot_id.clone(),
+            ..TargetReceipt::failure(target, self.stage, self.reason, self.outcome)
         }
     }
 }
@@ -383,7 +412,7 @@ fn percent_decode_url_segment(segment: &str) -> Option<String> {
 }
 
 /// Result of a provider switch operation, including any non-fatal warnings
-#[derive(Debug, serde::Serialize, Default)]
+#[derive(Debug, Clone, serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SwitchResult {
     pub warnings: Vec<String>,
@@ -430,11 +459,7 @@ struct QuickSetupFileSnapshot {
 
 impl QuickSetupFileSnapshot {
     fn capture(path: PathBuf) -> Result<Self, AppError> {
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(AppError::io(&path, error)),
-        };
+        let bytes = crate::config::read_user_file(&path)?;
         Ok(Self { path, bytes })
     }
 
@@ -449,7 +474,11 @@ impl QuickSetupFileSnapshot {
     }
 
     fn restore(&self) -> Result<(), AppError> {
-        crate::config::restore_file_preimage(&self.path, self.bytes.as_deref())
+        self.restore_owned()?;
+        if !self.matches_current()? {
+            return Err(AppError::Config("config_recovery_required".into()));
+        }
+        Ok(())
     }
 
     fn matches_current(&self) -> Result<bool, AppError> {
@@ -1040,6 +1069,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quick_setup_rollback_preserves_edit_after_owned_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"original").unwrap();
+        let snapshot = QuickSetupFileSnapshot::capture(path.clone()).unwrap();
+        let _scope = crate::config::file_mutation_scope();
+        crate::config::atomic_write(&path, b"managed").unwrap();
+        fs::write(&path, b"external").unwrap();
+        let result = snapshot.restore();
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert!(result.is_err());
     }
 
     #[test]
@@ -6640,9 +6683,7 @@ impl ProviderService {
             app_type,
             AppType::Claude | AppType::Codex | AppType::GrokBuild
         ) {
-            return Err(QuickSetupApplyError::rolled_back(
-                "Provider quick setup supports only claude, codex, or grokbuild",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         let reserved_id = match app_type {
             AppType::Claude => QUICK_SETUP_CLAUDE_PROVIDER_ID,
@@ -6651,17 +6692,15 @@ impl ProviderService {
             _ => unreachable!("quick setup app allowlist was checked above"),
         };
         if provider.id != reserved_id {
-            return Err(QuickSetupApplyError::rolled_back(
-                "Provider quick setup uses an invalid reserved ID",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         Self::reject_quick_setup_secret_collisions(&app_type, &provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         Self::validate_quick_setup_base_url(&app_type, &provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
 
         let _transaction = crate::services::change_snapshot::transaction_lock()
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(|e| QuickSetupApplyError::at(Stage::Lock, e, Outcome::NotWritten))?;
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(app_type.as_str()));
         let _scope = crate::config::file_mutation_scope();
@@ -6674,7 +6713,7 @@ impl ProviderService {
             &[&provider.id],
             false,
         )
-        .map_err(QuickSetupApplyError::rolled_back)?;
+        .map_err(|e| QuickSetupApplyError::at(Stage::Snapshot, e, Outcome::NotWritten))?;
         let mut result = match Self::apply_quick_setup_locked(state, app_type, provider) {
             Ok(result) => result,
             Err(error) => {
@@ -6684,9 +6723,17 @@ impl ProviderService {
                 return Err(error);
             }
         };
-        result.snapshot_id = snapshot
-            .finish(state)
-            .map_err(|e| QuickSetupApplyError::state_unknown(e, &[]))?;
+        let staged_id = snapshot.staged_id();
+        result.snapshot_id = snapshot.finish(state).map_err(|error| {
+            if matches!(&error, AppError::Config(code) if code == "snapshot_observation_failed") {
+                let mut failure =
+                    QuickSetupApplyError::at(Stage::Readback, error, Outcome::Unknown);
+                failure.snapshot_id = Some(staged_id);
+                failure
+            } else {
+                QuickSetupApplyError::at(Stage::Snapshot, error, Outcome::Unknown)
+            }
+        })?;
         Ok(result)
     }
 
@@ -6698,9 +6745,7 @@ impl ProviderService {
         provider: Provider,
     ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
         if app_type == AppType::Claude {
-            return Err(QuickSetupApplyError::rolled_back(
-                "Claude requires native preview consent",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         Self::apply_quick_setup(state, app_type, provider)
     }
@@ -6725,9 +6770,7 @@ impl ProviderService {
             futures::executor::block_on(state.proxy_service.lock_managed_activation(&app_type))
         });
         if app_type == AppType::OpenCode {
-            return Err(QuickSetupApplyError::rolled_back(
-                "OpenCode requires revisioned managed binding",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         Self::apply_provider_activation_transaction_locked(state, app_type, provider)
     }
@@ -6751,43 +6794,43 @@ impl ProviderService {
         claude_projection: Option<&claude_write_projection::ClaudeWriteProjection>,
     ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
         provider = ProviderCredentials::merge_edit(&state.db, app_type.as_str(), &provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         let _file_scope = crate::config::file_mutation_scope();
         let existing_provider = state
             .db
             .get_provider_by_id(&provider.id, app_type.as_str())
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         let local_current = crate::settings::get_current_provider(&app_type);
         let db_current = state
             .db
             .get_current_provider(app_type.as_str())
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         let mut live_snapshots = match claude_projection {
             Some(projection) => projection.snapshots(),
             None => {
-                snapshot_quick_setup_live(&app_type).map_err(QuickSetupApplyError::rolled_back)?
+                snapshot_quick_setup_live(&app_type).map_err(QuickSetupApplyError::before_write)?
             }
         };
         let live_before = matches!(app_type, AppType::Codex)
             .then(read_codex_live_config_bytes)
             .transpose()
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         let backup_before =
             futures::executor::block_on(state.db.get_live_backup(app_type.as_str()))
-                .map_err(QuickSetupApplyError::rolled_back)?;
+                .map_err(QuickSetupApplyError::before_write)?;
 
         Self::normalize_provider_if_claude(&app_type, &mut provider);
         Self::validate_provider_settings(&app_type, &provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         if matches!(app_type, AppType::Codex) {
             crate::codex_config::prepare_codex_provider_features_for_save(
                 &mut provider,
                 existing_provider.is_none(),
             )
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         }
         normalize_provider_common_config_for_storage(state.db.as_ref(), &app_type, &mut provider)
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(QuickSetupApplyError::before_write)?;
         Self::normalize_usage_script_credential_overrides(&app_type, &mut provider);
         if let Some(existing) = &existing_provider {
             // The provider DAO intentionally preserves this queue bit on an
@@ -6802,9 +6845,7 @@ impl ProviderService {
                 || (app_type == AppType::Codex
                     && !Self::managed_proxy_codex_shape_is_valid(&provider)))
         {
-            return Err(QuickSetupApplyError::rolled_back(
-                "Managed subscription account is unavailable",
-            ));
+            return Err(QuickSetupApplyError::invalid_input());
         }
         let managed_runtime = managed_subscription
             .then(|| {
@@ -6815,7 +6856,9 @@ impl ProviderService {
                 )
             })
             .transpose()
-            .map_err(QuickSetupApplyError::rolled_back)?;
+            .map_err(|e| {
+                QuickSetupApplyError::at(Stage::Snapshot, AppError::Message(e), Outcome::NotWritten)
+            })?;
         let has_live_backup = backup_before.is_some();
         let live_taken_over = state
             .proxy_service
@@ -6827,15 +6870,16 @@ impl ProviderService {
             && !managed_subscription
             && !should_prepare_takeover
             && !McpService::get_all_servers(state)
-                .map_err(QuickSetupApplyError::rolled_back)?
+                .map_err(QuickSetupApplyError::before_write)?
                 .is_empty()
         {
             live_snapshots.push(
                 QuickSetupFileSnapshot::capture(crate::config::get_claude_mcp_path())
-                    .map_err(QuickSetupApplyError::rolled_back)?,
+                    .map_err(QuickSetupApplyError::before_write)?,
             );
         }
 
+        let mut stage = Stage::Write;
         let mutation = (|| -> Result<(SwitchResult, Option<Vec<u8>>), AppError> {
             if managed_subscription {
                 futures::executor::block_on(
@@ -6845,6 +6889,7 @@ impl ProviderService {
                 )
                 .map_err(AppError::Message)?;
             } else if should_prepare_takeover {
+                stage = Stage::Backup;
                 futures::executor::block_on(
                     state.proxy_service.update_live_backup_from_provider_inner(
                         app_type.as_str(),
@@ -6854,6 +6899,7 @@ impl ProviderService {
                 )
                 .map_err(|error| AppError::Message(format!("更新 Live 备份失败: {error}")))?;
 
+                stage = Stage::Write;
                 if matches!(app_type, AppType::Claude) {
                     if let Some(projection) = claude_projection {
                         projection.write_settings()?;
@@ -6888,7 +6934,9 @@ impl ProviderService {
             // Observe final Codex bytes before logical commit or any runtime
             // projection. A failed observation therefore enters the same
             // compensation path without changing current/provider/router/MCP.
+            stage = Stage::Readback;
             let _precommit_live_observation = read_quick_setup_live_after(&app_type)?;
+            stage = Stage::Write;
 
             // Commit the exact normalized request provider only after every
             // fallible live/backup preparation and observation has succeeded.
@@ -6915,6 +6963,7 @@ impl ProviderService {
             // imported SQLite triggers. Success is authoritative only after
             // rereading both the complete Provider row and DB current marker
             // after those trigger-sensitive statements have finished.
+            stage = Stage::Readback;
             let persisted = state
                 .db
                 .get_provider_by_id(&provider.id, app_type.as_str())?
@@ -6985,17 +7034,12 @@ impl ProviderService {
                 }
                 if owns_live {
                     let mut files_restored = true;
-                    for snapshot in live_snapshots.iter().filter(|snapshot| {
+                    for snapshot in live_snapshots.iter().rev().filter(|snapshot| {
                         !(managed_subscription
                             && app_type == AppType::Codex
                             && snapshot.path == crate::codex_config::get_codex_auth_path())
                     }) {
-                        let restored = if managed_subscription || app_type == AppType::Claude {
-                            snapshot.restore_owned()
-                        } else {
-                            snapshot.restore()
-                        };
-                        if let Err(error) = restored {
+                        if let Err(error) = snapshot.restore() {
                             files_restored = false;
                             rollback_errors.push(format!("restore live file: {error}"));
                         }
@@ -7101,11 +7145,16 @@ impl ProviderService {
                     }
                 }
                 return if rollback_errors.is_empty() {
-                    Err(QuickSetupApplyError::rolled_back(primary))
-                } else {
-                    Err(QuickSetupApplyError::state_unknown(
+                    Err(QuickSetupApplyError::at(
+                        stage,
                         primary,
-                        &rollback_errors,
+                        Outcome::RollbackVerified,
+                    ))
+                } else {
+                    Err(QuickSetupApplyError::at(
+                        Stage::Rollback,
+                        primary,
+                        Outcome::RollbackFailed,
                     ))
                 };
             }

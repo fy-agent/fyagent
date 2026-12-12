@@ -237,8 +237,13 @@ pub(crate) fn live_chatgpt_account_id(state: &CodexNativeAuthState) -> Option<&s
     }
 }
 
-pub(crate) fn auth_matches_account(state: &CodexNativeAuthState, provider_subject: &str) -> bool {
-    live_chatgpt_account_id(state) == Some(provider_subject)
+pub(crate) fn auth_matches_account(
+    state: &CodexNativeAuthState,
+    provider_subject: &str,
+    expected_member: Option<&str>,
+) -> bool {
+    matches!(state, CodexNativeAuthState::ChatGptKnown {account_id,member,..}
+        if account_id==provider_subject && member.as_deref()==expected_member)
 }
 
 /// Build a ChatGPT auth document from a SecretRef bundle when tokens are complete.

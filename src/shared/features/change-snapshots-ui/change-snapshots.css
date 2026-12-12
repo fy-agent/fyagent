@@ -216,6 +216,17 @@ body:has([role="dialog"]:not([aria-label="变更历史与备份恢复"]))
   font-size: var(--fy-font-caption);
 }
 
+.fy-change-history-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 120px;
+  padding: 20px 16px;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-control);
+}
+
 .fy-change-history-list {
   display: grid;
   gap: 10px;

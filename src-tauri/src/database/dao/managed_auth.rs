@@ -268,6 +268,44 @@ impl Database {
         Ok(updated == 1)
     }
 
+    /// A fresh login uses a different vault item. Publish its handle and
+    /// generation in the same statement without ever replacing the old item.
+    pub(crate) fn managed_auth_publish_login(
+        &self,
+        current: &CredentialRecord,
+        next: &SecretHandle,
+        authenticated_at: i64,
+    ) -> Result<bool, AppError> {
+        let generation = i64::try_from(current.generation)
+            .ok()
+            .filter(|g| *g < i64::MAX)
+            .ok_or_else(|| AppError::Database("managed auth generation overflow".to_owned()))?;
+        let conn = lock_conn!(self.conn);
+        let updated = conn
+            .execute(
+                "UPDATE managed_auth_credentials
+             SET secret_ref=?1,secret_version=?2,generation=generation+1,status='ready',
+                 access_expires_at=NULL,authenticated_at=?3,refreshed_at=?4,updated_at=?4
+             WHERE credential_id=?5 AND identity_id=?6 AND generation=?7 AND refresh_owner=?8
+                AND status=?9 AND secret_ref=?10 AND secret_version=?11",
+                params![
+                    next.secret_ref().as_str(),
+                    next.version().as_str(),
+                    authenticated_at,
+                    chrono::Utc::now().timestamp(),
+                    current.credential_id,
+                    current.identity_id,
+                    generation,
+                    current.refresh_owner.as_str(),
+                    current.status.as_str(),
+                    current.secret_handle.secret_ref().as_str(),
+                    current.secret_handle.version().as_str()
+                ],
+            )
+            .map_err(|e| database_error("publish verified login", e))?;
+        Ok(updated == 1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn managed_auth_update_secret_cas(
         &self,

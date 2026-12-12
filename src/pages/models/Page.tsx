@@ -3,12 +3,14 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import type { ProviderApiFormFill } from "../../shared/features/controls/ProviderApiFields";
 import { getAgentBrand, type AgentIconId } from "../../shared/assets/agents";
+import { useCompactFeatureLayout } from "../../shared/features/responsive";
 import {
   isOfficialOnlyModelTarget,
   type ProviderAppId,
@@ -150,6 +152,16 @@ export function ModelsPage() {
   const batchButtonOriginRef = useRef<HTMLElement | null>(null);
   const [healthDialogOpen, setHealthDialogOpen] = useState(false);
   const healthButtonOriginRef = useRef<HTMLElement | null>(null);
+  const [configPackOpen, setConfigPackOpen] = useState(false);
+  const configPackOriginRef = useRef<HTMLElement | null>(null);
+  const batchWideTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const healthWideTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const configPackWideTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const compactLayout = useCompactFeatureLayout();
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [importedForm, setImportedForm] = useState<{
     app: "claude" | "codex";
     sequence: number;
@@ -189,39 +201,258 @@ export function ModelsPage() {
     setBlockedProviderWrites((current) => ({ ...current, [app]: false }));
   };
 
+  if (!compactLayout && moreMenuOpen) {
+    setMoreMenuOpen(false);
+  }
+
+  useLayoutEffect(() => {
+    batchButtonOriginRef.current = compactLayout
+      ? moreMenuTriggerRef.current
+      : batchWideTriggerRef.current;
+    healthButtonOriginRef.current = compactLayout
+      ? moreMenuTriggerRef.current
+      : healthWideTriggerRef.current;
+    configPackOriginRef.current = compactLayout
+      ? moreMenuTriggerRef.current
+      : configPackWideTriggerRef.current;
+  }, [compactLayout]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!moreMenuRef.current?.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const handleFocusIn = (event: FocusEvent) => {
+      if (!moreMenuRef.current?.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMoreMenuOpen(false);
+        moreMenuTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("focusin", handleFocusIn);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("focusin", handleFocusIn);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [moreMenuOpen]);
+
+  const openBatchDrawer = (origin: HTMLElement | null) => {
+    batchButtonOriginRef.current = origin;
+    setBatchDrawerSeed((prev) => ({
+      key: prev.key + 1,
+      draft: null,
+    }));
+    setBatchDrawerOpen(true);
+  };
+
+  const openHealthDialog = (origin: HTMLElement | null) => {
+    healthButtonOriginRef.current = origin;
+    setHealthDialogOpen(true);
+  };
+
+  const openConfigPack = (origin: HTMLElement | null) => {
+    configPackOriginRef.current = origin;
+    setConfigPackOpen(true);
+  };
+
+  const selectTarget = (candidate: ModelTarget) => {
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.set("target", candidate);
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
   return (
     <div
       className="fy-feature-page fy-split-page fy-catalog-page fy-models-page"
       data-testid="models-page"
+      data-compact-layout={compactLayout ? "true" : "false"}
       aria-label="模型"
     >
       <header className="fy-models-page-heading">
         <h1>模型管理</h1>
-        <div className="fy-models-heading-actions">
-          <Button
-            className="fy-control-button-primary"
-            onClick={(e) => {
-              batchButtonOriginRef.current = e.currentTarget;
-              setBatchDrawerSeed((prev) => ({
-                key: prev.key + 1,
-                draft: null,
-              }));
-              setBatchDrawerOpen(true);
-            }}
-          >
-            一键配置主流大模型
-          </Button>
-          <Button
-            onClick={(e) => {
-              healthButtonOriginRef.current = e.currentTarget;
-              setHealthDialogOpen(true);
-            }}
-          >
-            全端体检与克隆
-          </Button>
-          <ConfigPackButton onFillModelForm={fillImportedForm} />
-        </div>
+        {compactLayout ? (
+          <div className="fy-models-more-menu-wrap" ref={moreMenuRef}>
+            <Button
+              ref={moreMenuTriggerRef}
+              className="fy-models-more-trigger"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              aria-controls="models-more-actions-menu"
+              onClick={() => setMoreMenuOpen((prev) => !prev)}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  setMoreMenuOpen(true);
+                  window.requestAnimationFrame(() => {
+                    moreMenuItemRefs.current[0]?.focus();
+                  });
+                }
+              }}
+            >
+              更多 ▾
+            </Button>
+            {moreMenuOpen ? (
+              <div
+                id="models-more-actions-menu"
+                role="menu"
+                aria-label="模型管理更多工具"
+                className="fy-models-more-menu"
+                onKeyDown={(event) => {
+                  const items = moreMenuItemRefs.current.filter(
+                    (node): node is HTMLButtonElement => node !== null,
+                  );
+                  if (items.length === 0) return;
+                  const currentIndex = items.indexOf(
+                    document.activeElement as HTMLButtonElement,
+                  );
+                  if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    items[
+                      (currentIndex + 1 + items.length) % items.length
+                    ]?.focus();
+                  } else if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    items[
+                      (currentIndex - 1 + items.length) % items.length
+                    ]?.focus();
+                  } else if (event.key === "Home") {
+                    event.preventDefault();
+                    items[0]?.focus();
+                  } else if (event.key === "End") {
+                    event.preventDefault();
+                    items[items.length - 1]?.focus();
+                  } else if (event.key === "Tab") {
+                    moreMenuTriggerRef.current?.focus();
+                    setMoreMenuOpen(false);
+                  }
+                }}
+              >
+                <button
+                  ref={(node) => {
+                    moreMenuItemRefs.current[0] = node;
+                  }}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className="fy-models-more-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openBatchDrawer(moreMenuTriggerRef.current);
+                  }}
+                >
+                  一键配置主流大模型
+                </button>
+                <button
+                  ref={(node) => {
+                    moreMenuItemRefs.current[1] = node;
+                  }}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className="fy-models-more-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openHealthDialog(moreMenuTriggerRef.current);
+                  }}
+                >
+                  全端体检与克隆
+                </button>
+                <button
+                  ref={(node) => {
+                    moreMenuItemRefs.current[2] = node;
+                  }}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className="fy-models-more-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    openConfigPack(moreMenuTriggerRef.current);
+                  }}
+                >
+                  导入 / 导出连接
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="fy-models-heading-actions">
+            <Button
+              ref={batchWideTriggerRef}
+              className="fy-control-button-primary"
+              onClick={(e) => openBatchDrawer(e.currentTarget)}
+            >
+              一键配置主流大模型
+            </Button>
+            <Button
+              ref={healthWideTriggerRef}
+              onClick={(e) => openHealthDialog(e.currentTarget)}
+            >
+              全端体检与克隆
+            </Button>
+            <Button
+              ref={configPackWideTriggerRef}
+              onClick={(e) => openConfigPack(e.currentTarget)}
+            >
+              导入 / 导出连接
+            </Button>
+          </div>
+        )}
       </header>
+      <ConfigPackButton
+        hideTrigger
+        open={configPackOpen}
+        onOpenChange={setConfigPackOpen}
+        originRef={configPackOriginRef}
+        onFillModelForm={fillImportedForm}
+      />
+      {compactLayout ? (
+        <div
+          className="fy-models-compact-target-bar"
+          data-testid="models-compact-target-bar"
+        >
+          <label
+            className="fy-models-compact-target-label"
+            htmlFor="models-compact-target-select"
+          >
+            选择应用
+          </label>
+          <select
+            id="models-compact-target-select"
+            aria-label="选择应用"
+            className="fy-control-select fy-models-compact-target-select"
+            value={target}
+            onChange={(event) => {
+              const nextTarget = parseExplicitModelTarget(event.target.value);
+              if (nextTarget) selectTarget(nextTarget);
+            }}
+          >
+            {targets.map((candidate) => (
+              <option key={candidate} value={candidate}>
+                {TARGET_LABELS[candidate]}
+                {isOfficialOnlyModelTarget(candidate)
+                  ? "（仅支持官方模型）"
+                  : ""}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
       {batchDrawerOpen ? (
         <Suspense fallback={null}>
           <PresetBatchDrawer
@@ -260,16 +491,7 @@ export function ModelsPage() {
                   muted={officialOnly}
                   selected={candidate === target}
                   testId={`model-target-${candidate}`}
-                  onSelect={() =>
-                    setSearchParams(
-                      (current) => {
-                        const next = new URLSearchParams(current);
-                        next.set("target", candidate);
-                        return next;
-                      },
-                      { replace: true },
-                    )
-                  }
+                  onSelect={() => selectTarget(candidate)}
                 />
               );
             })}

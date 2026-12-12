@@ -56,6 +56,13 @@ export function createManagedAuthPort(): ManagedAuthPort {
           sessionId: assertManagedAuthSessionId(sessionId),
         }),
       ),
+    confirmLogin: async (sessionId, confirmationId) =>
+      parseManagedAuthLoginSession(
+        await invoke<unknown>("managed_auth_confirm_login", {
+          sessionId: assertManagedAuthSessionId(sessionId),
+          confirmationId: assertManagedAuthSessionId(confirmationId),
+        }),
+      ),
     switchLoginMethod: async (sessionId, method) =>
       parseManagedAuthLoginSession(
         await invoke<unknown>("managed_auth_switch_login_method", {

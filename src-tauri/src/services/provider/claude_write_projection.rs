@@ -85,7 +85,7 @@ pub struct ClaudeFileOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeQuickSetupOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
-    snapshot_id: Option<String>,
+    pub(super) snapshot_id: Option<String>,
     contract_version: u8,
     pub(crate) overall: ClaudeOverall,
     provider_state: ClaudeProviderState,

@@ -7,6 +7,30 @@ use crate::store::AppState;
 use tauri::{AppHandle, Manager};
 
 #[tauri::command]
+pub(crate) async fn preview_legacy_snapshot_cleanup(
+) -> Result<change_snapshot::LegacyCleanupPreview, String> {
+    tauri::async_runtime::spawn_blocking(change_snapshot::preview_legacy_cleanup)
+        .await
+        .map_err(|_| "无法检查旧版变更记录，请稍后重试".to_owned())?
+        .map_err(|_| "无法读取本机变更历史，请检查应用数据目录".to_owned())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub(crate) async fn confirm_legacy_snapshot_cleanup(
+    preview_id: String,
+) -> Result<change_snapshot::LegacyCleanupReceipt, String> {
+    if uuid::Uuid::parse_str(&preview_id).is_err() {
+        return Err("请重新检查旧版变更记录".to_owned());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        change_snapshot::confirm_legacy_cleanup(&preview_id)
+    })
+    .await
+    .map_err(|_| "暂时无法确认清理结果，请重新检查".to_owned())?
+    .map_err(|_| "清理结果待核对，请重新检查本机变更历史".to_owned())
+}
+
+#[tauri::command]
 pub(crate) async fn list_change_snapshots(
     limit: Option<usize>,
 ) -> Result<Vec<ChangeSnapshotSummary>, String> {

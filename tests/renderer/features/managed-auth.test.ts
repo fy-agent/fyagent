@@ -120,6 +120,22 @@ describe("managed auth wire contract", () => {
     );
   });
 
+  it.each(["saving_account", "verifying"] as const)(
+    "does not advertise cancellation while committing %s",
+    (stage) => {
+      const session = deviceLoginSessionFixture({
+        stage,
+        purpose: "reauthenticate",
+        accountId: OPENAI_ACCOUNT_ID,
+        canCancel: false,
+      });
+      expect(parseManagedAuthLoginSession(session).canCancel).toBe(false);
+      expect(() =>
+        parseManagedAuthLoginSession({ ...session, canCancel: true }),
+      ).toThrow();
+    },
+  );
+
   it("accepts device-code sessions but never exposes browser callback material", () => {
     expect(
       parseManagedAuthLoginSession(deviceLoginSessionFixture()),
@@ -301,4 +317,36 @@ describe("managed auth wire contract", () => {
       parseManagedAuthCommandError({ reasonCode: "secret_unavailable" }),
     ).toBe(null);
   });
+});
+
+it("admits only a masked, challenge-bound login review after the device flow", () => {
+  const review = {
+    confirmationId: "12345678-1234-4abc-8def-123456789012",
+    memberLabel: "p•••@example.org",
+    memberTag: "4d3c2b1a",
+    workspaceLabel: "a1b2c3d4",
+    replacesExisting: false,
+    verifiedMember: true,
+    matchesExpected: true,
+  };
+  const value = {
+    ...deviceLoginSessionFixture({
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+    }),
+    stage: "awaiting_confirmation",
+    review,
+  };
+  expect(parseManagedAuthLoginSession(value)).toEqual(value);
+  for (const invalid of [
+    { ...value, userCode: "ABCD-EFGH" },
+    { ...value, review: undefined },
+    { ...value, canSwitchToDeviceCode: true },
+    { ...value, review: { ...review, memberLabel: "person@example.org" } },
+    { ...value, stage: "awaiting_user" },
+    { ...value, review: { ...review, accessToken: "synthetic" } },
+  ]) {
+    expect(() => parseManagedAuthLoginSession(invalid)).toThrow();
+  }
 });

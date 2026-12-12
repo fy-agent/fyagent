@@ -314,6 +314,9 @@ impl Capture {
     pub(crate) fn preserve_staged(&mut self) {
         self.draft.preserve_staged();
     }
+    pub(crate) fn staged_id(&self) -> String {
+        self.draft.staged_id()
+    }
     pub(crate) fn finish(self, state: &AppState) -> Result<Option<String>, AppError> {
         self.complete(state, true)
     }
@@ -346,6 +349,10 @@ impl Capture {
         // of whether another receipt or the business database is readable.
         let observed_rows = match receipt_error {
             Some(error) => Err(error),
+            #[cfg(test)]
+            None if FAIL_ROWS_AFTER_WRITE.replace(false) => {
+                Err(AppError::Config("injected_postwrite_read_failure".into()))
+            }
             None => state.db.capture_provider_rows(&self.app, &self.scope),
         };
         let rows = match observed_rows {
@@ -356,7 +363,7 @@ impl Capture {
                     self.draft.checkpoint_file(path, hash.as_deref())?;
                 }
                 return if publish {
-                    Ok(Some(self.draft.staged_id()))
+                    Err(AppError::Config("snapshot_observation_failed".into()))
                 } else {
                     Err(error)
                 };
@@ -664,6 +671,11 @@ impl SnapshotDomain for ProviderDomain<'_> {
         }
         self.apply(&p, &p.rows.before, &rows, &p.before, &dev)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_ROWS_AFTER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

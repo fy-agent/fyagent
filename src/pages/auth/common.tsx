@@ -1,11 +1,18 @@
 import { GithubLogoIcon } from "@phosphor-icons/react/dist/csr/GithubLogo";
 import { useRef, type ReactNode } from "react";
 
+import {
+  getAgentBrand,
+  type AgentBrandAsset,
+} from "../../shared/assets/agents";
+import fyagentMarkUrl from "../../shared/assets/fyagent-y-mark-transparent-128.png";
 import { resolveModelVendorIcon } from "../../shared/assets/models";
 import type {
+  ManagedAuthConsumer,
   ManagedAuthProvider,
   ManagedAuthReasonCode,
 } from "../../shared/features/managed-auth";
+import { BrandIconFrame } from "../../shared/ui/catalog";
 import { SelectionLens } from "../../shared/ui/SelectionLens";
 import { usePressFeedback } from "../../shared/ui/usePressFeedback";
 import { Badge } from "../../shared/ui/primitives";
@@ -15,6 +22,43 @@ import {
   uniqueManagedAuthReasonCopies,
   type AuthTone,
 } from "./presentation";
+
+const FYAGENT_PROXY_BRAND: AgentBrandAsset = {
+  iconUrl: fyagentMarkUrl,
+  list: {
+    opticalScale: 0.9,
+    background: "transparent",
+    corner: "none",
+  },
+  detail: {
+    opticalScale: 0.9,
+    background: "transparent",
+    corner: "none",
+  },
+};
+
+function consumerBrandAsset(consumer: ManagedAuthConsumer): AgentBrandAsset {
+  switch (consumer) {
+    case "codex":
+      return getAgentBrand("codex");
+    case "grokbuild":
+      return getAgentBrand("grokbuild");
+    case "opencode":
+      return getAgentBrand("opencode");
+    case "fyagent_proxy":
+      return FYAGENT_PROXY_BRAND;
+  }
+}
+
+export function ConsumerBrandMark({
+  consumer,
+  size = "list",
+}: {
+  consumer: ManagedAuthConsumer;
+  size?: "list" | "detail";
+}) {
+  return <BrandIconFrame asset={consumerBrandAsset(consumer)} size={size} />;
+}
 
 export function ProviderMark({
   provider,

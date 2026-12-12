@@ -115,7 +115,9 @@ test("long copy remains inside a 320px detail container independently of window 
   await openRendererPage(page, "/models?target=codex");
   const panel = page.getByRole("region", { name: "Codex 模型配置" });
   await expect(panel).toBeVisible();
-  await expect(panel.locator(".fy-models-status-item strong").first()).toBeVisible();
+  await expect(
+    panel.locator(".fy-models-status-item strong").first(),
+  ).toBeVisible();
   await expect(panel.locator(".fy-models-source-entry")).toBeVisible();
   await panel.evaluate((element) => {
     element.style.width = "320px";
@@ -188,7 +190,7 @@ test("glass has blurred backing, readable fallback and fixed reachable actions",
     await glass.evaluate(
       (element) => getComputedStyle(element).backgroundColor,
     ),
-  ).toBe("rgba(237, 246, 253, 0.74)");
+  ).toBe("rgb(244, 249, 253)");
   await expect(glass.locator(".fy-glass-rim")).toHaveCount(1);
   expect(
     await glass

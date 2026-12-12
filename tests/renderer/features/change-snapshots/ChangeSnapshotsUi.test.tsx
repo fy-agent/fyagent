@@ -819,3 +819,66 @@ describe("ChangeSnapshots deferred port and atomic batch assignment", () => {
     ]);
   });
 });
+
+it("cleans legacy records only after a local preview and a separate confirmation", async () => {
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  const preview = {
+    previewId: SNAPSHOT_A,
+    legacySnapshots: 3,
+    affectedFiles: 4,
+    bytes: 1024,
+    pendingCleanup: false,
+  };
+  ports.changeSnapshots.previewLegacyCleanup = vi.fn(async () => preview);
+  const confirm = vi.fn(async () => ({
+    status: "stale" as const,
+    removedSnapshots: 0,
+    removedFiles: 0,
+  }));
+  ports.changeSnapshots.confirmLegacyCleanup = confirm;
+  const { LegacyCleanup } = await import(
+    "@/shared/features/change-snapshots-ui/LegacyCleanup"
+  );
+  render(
+    <FeatureProvider ports={ports}>
+      <LegacyCleanup onChange={vi.fn()} disabled={false} />
+    </FeatureProvider>,
+  );
+  expect(confirm).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "检查旧版记录" }));
+  expect(await screen.findByText(/3 条旧版记录/u)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "取消" }));
+  expect(confirm).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "检查旧版记录" }));
+  await user.click(await screen.findByRole("button", { name: "确认清理" }));
+  expect(confirm).toHaveBeenCalledExactlyOnceWith(SNAPSHOT_A);
+  expect(await screen.findByText(/请重新检查/u)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "确认清理" })).toBeNull();
+});
+
+it("rejects bad tickets and discards untrusted cleanup responses", async () => {
+  const { createTauriFeaturePorts } = await import(
+    "@/shared/platform/tauri/features"
+  );
+  const port = createTauriFeaturePorts().changeSnapshots;
+  await expect(port.confirmLegacyCleanup("../other")).rejects.toThrow();
+  expect(invoke).not.toHaveBeenCalled();
+  invoke.mockResolvedValueOnce({
+    previewId: SNAPSHOT_A,
+    legacySnapshots: -1,
+    affectedFiles: 4,
+    bytes: 1,
+    pendingCleanup: false,
+  });
+  await expect(port.previewLegacyCleanup()).rejects.toThrow();
+  invoke.mockResolvedValueOnce({
+    status: "ok",
+    removedSnapshots: 1,
+    removedFiles: 1,
+  });
+  await expect(port.confirmLegacyCleanup(SNAPSHOT_A)).rejects.toThrow();
+  expect(invoke).toHaveBeenLastCalledWith("confirm_legacy_snapshot_cleanup", {
+    previewId: SNAPSHOT_A,
+  });
+});

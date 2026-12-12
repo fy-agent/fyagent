@@ -20,7 +20,10 @@ import {
   useAssignmentTargetInstallStates,
   useMcpServers,
 } from "../../shared/features/queries";
-import { useWideFeatureLayout } from "../../shared/features/responsive";
+import {
+  useCompactFeatureLayout,
+  useWideFeatureLayout,
+} from "../../shared/features/responsive";
 import {
   MCP_TARGET_IDS,
   MCP_TARGETS,
@@ -85,6 +88,7 @@ export function McpPage({
   const queryClient = useQueryClient();
   const { ports, notify, installTarget, setInstallTarget } = useFeatures();
   const wideLayout = useWideFeatureLayout();
+  const compactLayout = useCompactFeatureLayout();
   const query = useMcpServers();
   const servers = useMemo(() => Object.values(query.data ?? {}), [query.data]);
   const [tab, setTab] = useState<"installed" | "discovery">("installed");
@@ -492,6 +496,7 @@ export function McpPage({
     <div
       className="fy-feature-page fy-split-page fy-mcp-page"
       data-testid="mcp-page"
+      data-compact-layout={compactLayout ? "true" : "false"}
       aria-label="MCP"
     >
       <header className="fy-feature-header">
@@ -845,6 +850,7 @@ export function McpPage({
               <SplitPanes
                 {...DETAIL_PANE_SIZING}
                 separatorLabels={INSTALLED_SPLIT_LABELS}
+                forceStacked={compactLayout}
               >
                 <section
                   className="fy-feature-panel fy-feature-list-panel"

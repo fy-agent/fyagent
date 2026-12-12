@@ -312,6 +312,46 @@ where
         self.provision_legacy_credential_locked(input)
     }
 
+    /// Revalidate the exact credential that was shown in the login review.
+    /// A refresh, deletion or replacement invalidates that confirmation.
+    pub(super) fn provision_confirmed_grant(
+        &self,
+        expected: Option<&CredentialRecord>,
+        input: LegacyCredentialInput,
+    ) -> Result<CredentialRecord, ManagedAuthCoreError> {
+        let id = stable_credential_id(
+            input.provider,
+            input.purpose,
+            input.consumer,
+            &input.legacy_account_id,
+        );
+        let lock = self.refresh.lock_for(&id);
+        let _guard = lock.blocking_lock();
+        match (expected, self.repository.get_credential(&id)?) {
+            (None, None) => self.provision_legacy_credential_locked(input),
+            (Some(old), Some(now))
+                if old.credential_id == now.credential_id
+                    && old.secret_handle == now.secret_handle
+                    && old.generation == now.generation
+                    && now.identity_id
+                        == stable_identity_id(
+                            input.provider,
+                            &input.provider_subject,
+                            &input.provider_tenant,
+                        )
+                    && old.status == now.status
+                    && matches!(
+                        now.status,
+                        CredentialStatus::Ready | CredentialStatus::RequiresReauth
+                    )
+                    && old.refresh_owner == now.refresh_owner =>
+            {
+                self.replace_fresh_fyagent_grant_locked(now, input)
+            }
+            _ => Err(ManagedAuthCoreError::Stale),
+        }
+    }
+
     pub(crate) fn recover_credentials(&self) -> Result<(), ManagedAuthCoreError> {
         let recoverable = self.repository.list_recoverable_credentials()?;
         for credential in recoverable {
@@ -817,7 +857,12 @@ where
                 CredentialStatus::Ready | CredentialStatus::RequiresReauth
             )
         {
-            return self.replace_fresh_fyagent_proxy_grant_locked(stored, input);
+            if stored.purpose != CredentialPurpose::ProxyUpstream
+                || stored.consumer != Some(ManagedAuthConsumer::FyagentProxy)
+            {
+                return Err(ManagedAuthCoreError::Conflict);
+            }
+            return self.replace_fresh_fyagent_grant_locked(stored, input);
         }
         let handle = stored.secret_handle.clone();
         let encoded = match preflight {
@@ -968,23 +1013,6 @@ where
         expected_owner: RefreshOwner,
         bundle: ManagedAuthSecretBundle,
     ) -> Result<bool, ManagedAuthCoreError> {
-        self.replace_bundle_cas_locked_with(
-            credential_id,
-            expected_generation,
-            expected_owner,
-            bundle,
-            None,
-        )
-    }
-
-    fn replace_bundle_cas_locked_with(
-        &self,
-        credential_id: &str,
-        expected_generation: u64,
-        expected_owner: RefreshOwner,
-        bundle: ManagedAuthSecretBundle,
-        authenticated_at: Option<i64>,
-    ) -> Result<bool, ManagedAuthCoreError> {
         let current = self
             .repository
             .get_credential(credential_id)?
@@ -1013,7 +1041,7 @@ where
             access_expires_at,
             CredentialStatus::Ready,
             chrono::Utc::now().timestamp(),
-            authenticated_at,
+            None,
         )?;
         if !updated {
             let _ = self.recover_one(
@@ -1027,7 +1055,7 @@ where
         Ok(true)
     }
 
-    fn replace_fresh_fyagent_proxy_grant_locked(
+    fn replace_fresh_fyagent_grant_locked(
         &self,
         current: CredentialRecord,
         input: LegacyCredentialInput,
@@ -1037,8 +1065,12 @@ where
             || current.provider != input.provider
             || current.purpose != input.purpose
             || current.consumer != input.consumer
-            || current.purpose != CredentialPurpose::ProxyUpstream
-            || current.consumer != Some(ManagedAuthConsumer::FyagentProxy)
+            || current.identity_id
+                != stable_identity_id(
+                    input.provider,
+                    &input.provider_subject,
+                    &input.provider_tenant,
+                )
         {
             return Err(ManagedAuthCoreError::Conflict);
         }
@@ -1061,22 +1093,45 @@ where
             issued_at: Some(authenticated_at),
             expires_at: None,
         })?;
-        if !self.replace_bundle_cas_locked_with(
-            &current.credential_id,
-            current.generation,
-            RefreshOwner::Fyagent,
-            bundle,
-            Some(authenticated_at),
-        )? {
+        if input.purpose == CredentialPurpose::CodexNative {
+            bundle.require_lossless_encoding()?;
+        }
+        let next = self.secrets.reserve();
+        self.secrets.create_reserved(
+            &next,
+            bundle.encode()?,
+            SecretPurpose::ManagedOAuthCredential,
+        )?;
+        let staged = self.readback_bundle(&next);
+        if !staged.as_ref().is_ok_and(|value| {
+            value.credential_id() == current.credential_id
+                && value.provider() == current.provider
+                && value.generation() == next_generation
+        }) {
+            let _ = self.secrets.delete(&next);
+            return Err(ManagedAuthCoreError::SecretMissing);
+        }
+        // A failed acknowledgement may still have published the new handle.
+        // Never remove it until a fresh read proves it is not referenced.
+        let published = self
+            .repository
+            .publish_login(&current, &next, authenticated_at);
+        let committed = self.repository.get_credential(&current.credential_id)?;
+        let Some(committed) = committed.filter(|row| row.secret_handle == next) else {
+            self.secrets.delete(&next)?;
+            published?;
+            return Err(ManagedAuthCoreError::Stale);
+        };
+        if committed.generation != next_generation
+            || committed.refresh_owner != RefreshOwner::Fyagent
+        {
             return Err(ManagedAuthCoreError::Stale);
         }
-        let committed = self
-            .repository
-            .get_credential(&current.credential_id)?
-            .ok_or(ManagedAuthCoreError::NotFound)?;
-        let readback = self.readback_bundle(&committed.secret_handle)?;
-        if !bundle_matches_credential(&readback, &committed) {
-            return Err(ManagedAuthCoreError::SecretMissing);
+        if let Err(error) = self.secrets.delete(&current.secret_handle) {
+            if error.code() != SecretErrorCode::Missing {
+                self.set_fail_closed(true, true);
+                return Err(error.into());
+            }
         }
         if input.make_default && input.desired_status == CredentialStatus::Ready {
             let _ = self.repository.set_default(
@@ -1978,7 +2033,23 @@ fn account_summary(
         }
         allowed_actions.push(ManagedAuthAccountAction::Remove);
     }
+    let mut reauth_consumers = Vec::new();
+    for item in &siblings {
+        if item.credential.refresh_owner == RefreshOwner::Fyagent {
+            if let Some(
+                consumer @ (ManagedAuthConsumer::FyagentProxy
+                | ManagedAuthConsumer::Codex
+                | ManagedAuthConsumer::Opencode),
+            ) = item.credential.consumer
+            {
+                if !reauth_consumers.contains(&consumer) {
+                    reauth_consumers.push(consumer);
+                }
+            }
+        }
+    }
     ManagedAuthAccountSummary {
+        reauth_consumers,
         account_id: row.identity.identity_id.clone(),
         revision: account_revision(row),
         provider: row.identity.provider,

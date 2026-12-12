@@ -8,6 +8,7 @@
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+  padding-bottom: 8px;
 }
 
 .fy-uq-num {
@@ -162,6 +163,36 @@
   color: var(--fy-text-secondary);
 }
 
+.fy-uq-no-log-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: var(--fy-radius-item);
+  border: 1px solid var(--fy-border);
+  background: var(--fy-surface-raised);
+}
+
+.fy-uq-no-log-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fy-uq-no-log-desc {
+  margin: 0;
+  font-size: var(--fy-font-control);
+  line-height: var(--fy-line-body);
+  color: var(--fy-text-secondary);
+}
+
+.fy-uq-no-log-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
 /* ─── KPI Grid ────────────────────────────────────────────────────── */
 
 .fy-uq-kpi-grid {
@@ -236,21 +267,23 @@
 
 .fy-uq-token-split {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 8px;
+  grid-template-columns: repeat(auto-fit, minmax(116px, 1fr));
+  gap: 6px 12px;
   margin-top: 2px;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--fy-divider);
   font-size: 11px;
 }
 
 .fy-uq-split-cell {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 4px;
+  gap: 2px 8px;
   min-width: 0;
   color: var(--fy-text);
+  overflow-wrap: anywhere;
 }
 
 .fy-uq-split-label {
@@ -428,25 +461,46 @@
   grid-auto-columns: minmax(0, 1fr);
   align-items: end;
   gap: 6px;
-  height: 152px;
-  padding: 10px 6px 4px;
+  min-height: 172px;
+  height: auto;
+  padding: 12px 8px 10px;
   border-radius: var(--fy-radius-control);
   background: var(--fy-surface-inset);
   border: 1px solid var(--fy-divider);
 }
 
 .fy-uq-chart[data-density="compact"] {
-  gap: 3px;
+  gap: 2px;
+  padding: 12px 10px 10px;
+}
+
+.fy-uq-chart[data-density="compact"] .fy-uq-bar-col {
+  padding-inline: 0;
+  overflow: visible;
+}
+
+.fy-uq-chart[data-density="compact"]
+  .fy-uq-bar-col:first-child
+  .fy-uq-bar-label {
+  align-self: flex-start;
+}
+
+.fy-uq-chart[data-density="compact"]
+  .fy-uq-bar-col:last-child
+  .fy-uq-bar-label {
+  align-self: flex-end;
 }
 
 .fy-uq-bar-col {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  justify-content: flex-end;
+  gap: 8px;
+  min-height: 148px;
   height: 100%;
   min-width: 0;
-  padding: 2px 1px;
+  padding: 4px 2px;
   border: 1px solid transparent;
   border-radius: var(--fy-radius-compact);
   background: transparent;
@@ -469,11 +523,20 @@
   color: var(--fy-accent-text);
 }
 
+.fy-uq-bar-col.is-unavailable.is-selected {
+  background: var(--fy-surface-soft);
+  border-color: var(--fy-border-strong);
+  border-style: dashed;
+  color: var(--fy-text-secondary);
+}
+
 .fy-uq-bar-track {
   position: relative;
   width: 100%;
   max-width: 28px;
-  flex: 1 1 auto;
+  height: 112px;
+  flex: 0 0 112px;
+  min-height: 0;
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -521,14 +584,18 @@
 }
 
 .fy-uq-bar-label {
-  font-size: 10.5px;
-  line-height: 1;
+  display: block;
+  font-size: 11px;
+  line-height: 1.3;
+  padding-bottom: 1px;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .fy-uq-bar-label.is-hidden {
   visibility: hidden;
+  width: 0;
+  overflow: hidden;
 }
 
 .fy-uq-chart-legend {
@@ -1027,7 +1094,7 @@
   }
 }
 
-@container fy-dialog (max-width: 740px) {
+@container fy-dialog (max-width: 820px) {
   .fy-uq-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1036,7 +1103,7 @@
   }
 }
 
-@container fy-dialog (max-width: 460px) {
+@container fy-dialog (max-width: 480px) {
   .fy-uq-kpi-grid {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -887,10 +887,8 @@ impl Database {
             [],
         )?;
 
-        // 清空并重新插入模型定价
-        conn.execute("DELETE FROM model_pricing", [])
-            .map_err(|e| AppError::Database(format!("清空模型定价失败: {e}")))?;
-        Self::seed_model_pricing(conn)?;
+        // Preserve existing prices. Startup seeds built-ins only after every
+        // migration has succeeded, including upgrades through both v2 and v9.
 
         // 重构 skills 表（添加 app_type 字段）
         Self::migrate_skills_table(conn)?;
@@ -1385,42 +1383,13 @@ impl Database {
         )
         .map_err(|e| AppError::Database(format!("创建 session_log_sync 表失败: {e}")))?;
 
-        // 3. 修正国产模型定价：之前误将 CNY 值存为 USD 字段，统一转换为 USD
-        if Self::table_exists(conn, "model_pricing")? {
-            let pricing_fixes: &[(&str, &str, &str, &str, &str)] = &[
-                ("deepseek-v3.2", "0.28", "0.42", "0.028", "0"),
-                ("deepseek-v3.1", "0.55", "1.67", "0.055", "0"),
-                ("deepseek-v3", "0.28", "1.11", "0.028", "0"),
-                ("doubao-seed-code", "0.17", "1.11", "0.02", "0"),
-                ("kimi-k2-thinking", "0.55", "2.20", "0.10", "0"),
-                ("kimi-k2-0905", "0.55", "2.20", "0.10", "0"),
-                ("kimi-k2-turbo", "1.11", "8.06", "0.14", "0"),
-                ("minimax-m2.1", "0.27", "0.95", "0.03", "0"),
-                ("minimax-m2.1-lightning", "0.27", "2.33", "0.03", "0"),
-                ("minimax-m2", "0.27", "0.95", "0.03", "0"),
-                ("glm-4.7", "0.39", "1.75", "0.04", "0"),
-                ("glm-4.6", "0.28", "1.11", "0.03", "0"),
-                ("mimo-v2-flash", "0.09", "0.29", "0.009", "0"),
-            ];
-            for (model_id, input, output, cache_read, cache_creation) in pricing_fixes {
-                conn.execute(
-                    "UPDATE model_pricing SET
-                        input_cost_per_million = ?2,
-                        output_cost_per_million = ?3,
-                        cache_read_cost_per_million = ?4,
-                        cache_creation_cost_per_million = ?5
-                     WHERE model_id = ?1",
-                    rusqlite::params![model_id, input, output, cache_read, cache_creation],
-                )
-                .map_err(|e| AppError::Database(format!("更新模型 {model_id} 定价失败: {e}")))?;
-            }
-        }
-
-        log::info!("v7 -> v8 迁移完成：data_source 列、session_log_sync 表、修正 13 个模型定价");
+        // These legacy rows did not record whether the user edited a price.
+        // Only repair exact, recognized old tuples in repair_current_model_pricing.
+        log::info!("v7 -> v8 迁移完成：data_source 列、session_log_sync 表");
         Ok(())
     }
 
-    /// v8 → v9: 全面补充模型定价（清空 + 重新 seed）
+    /// v8 → v9 retains existing data. Startup fills any missing built-ins.
     fn migrate_v8_to_v9(conn: &Connection) -> Result<(), AppError> {
         conn.execute(
             "CREATE TABLE IF NOT EXISTS model_pricing (
@@ -1432,10 +1401,6 @@ impl Database {
             [],
         )
         .map_err(|e| AppError::Database(format!("创建 model_pricing 表失败: {e}")))?;
-        conn.execute("DELETE FROM model_pricing", [])
-            .map_err(|e| AppError::Database(format!("清空模型定价失败: {e}")))?;
-        Self::seed_model_pricing(conn)?;
-        log::info!("v8 -> v9 迁移完成：已刷新全部模型定价数据");
         Ok(())
     }
 
@@ -5138,4 +5103,29 @@ mod tests {
         assert_eq!(fingerprint, None, "存量行的尾部指纹必须为 NULL");
         Ok(())
     }
+}
+
+#[test]
+fn pricing_migrations_leave_custom_rows_for_one_initialization() {
+    let conn = Connection::open_in_memory().unwrap();
+    Database::create_tables_on_conn(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO model_pricing VALUES('custom-model','custom','9.99','4.99','0','0')",
+        [],
+    )
+    .unwrap();
+    Database::migrate_v8_to_v9(&conn).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM model_pricing", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    Database::ensure_model_pricing_seeded_on_conn(&conn).unwrap();
+    let price: String = conn
+        .query_row(
+            "SELECT input_cost_per_million FROM model_pricing WHERE model_id='custom-model'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(price, "9.99");
 }
