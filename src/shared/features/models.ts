@@ -1,4 +1,5 @@
 import type { FileWriteTarget } from "./file-writes";
+import type { HeaderDraft } from "./provider-headers";
 import type { TargetReceipt } from "./write-receipts";
 import type {
   ApiConfigTarget,
@@ -487,6 +488,19 @@ export interface CloneModelConfigRequest {
 
 export interface ApiKeyRotationPreviewRequest {
   targets: BatchSetupTargetId[];
+}
+
+export interface FetchModelsOptions {
+  readonly requestHeaders?: Readonly<Record<string, string>>;
+  readonly requestHeaderDraft?: HeaderDraft;
+}
+
+export interface CodexDraftProbeRequest {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly modelId: string;
+  readonly protocol: Extract<ApiProtocol, "responses" | "chat">;
+  readonly requestHeaderDraft: HeaderDraft;
 }
 
 export interface ApiKeyRotationApplyRequest {

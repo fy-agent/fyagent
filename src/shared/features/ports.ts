@@ -116,7 +116,9 @@ import type { ManagedAuthPort } from "./managed-auth";
 import type { ChangePlansPort } from "./change-plans";
 import type { ChangeSnapshotsPort } from "./change-snapshots";
 import type { GrokToolingPort } from "./grok-tooling";
+import type { CodexDraftProbeRequest, FetchModelsOptions } from "./models";
 import type { OmpModelsPort } from "./omp";
+import type { HeaderDraft, HeaderSummary } from "./provider-headers";
 import type { UsageQuotaPort } from "./usage-quota";
 import type { WriteRequest } from "./write-receipts";
 
@@ -238,8 +240,14 @@ export interface ProvidersPort {
     request: SaveCustomGatewayTemplateRequest,
   ): Promise<CustomGatewayTemplate>;
   deleteCustomGatewayTemplate(id: string): Promise<boolean>;
+  getProviderHeaderSummary(providerId: string): Promise<HeaderSummary>;
+  retryProviderHeaders(): Promise<HeaderSummary>;
+  probeCodexDraft(
+    request: CodexDraftProbeRequest,
+  ): Promise<SavedModelProbeResult>;
   probeSavedModel(
     request: SavedModelProbeRequest,
+    requestHeaderDraft?: HeaderDraft,
   ): Promise<SavedModelProbeResult>;
   getSummary(app: ProviderAppId): Promise<ProviderSummaryQueryData>;
   getProxyRestorePreview(
@@ -251,7 +259,11 @@ export interface ProvidersPort {
     app: ProviderAppId,
     write?: WriteRequest,
   ): Promise<ProviderMutationResult<ProviderSwitchResult>>;
-  fetchModels(baseUrl: string, apiKey: string): Promise<FetchedModelRef[]>;
+  fetchModels(
+    baseUrl: string,
+    apiKey: string,
+    options?: FetchModelsOptions,
+  ): Promise<FetchedModelRef[]>;
   checkReachability(baseUrl: string): Promise<ReachabilityResult>;
   checkModel(request: ModelProbeRequest): Promise<ModelProbeResult>;
   getModelProbeStatus(requestId: string): Promise<ModelProbeSnapshot>;
