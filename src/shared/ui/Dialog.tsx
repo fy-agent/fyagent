@@ -8,6 +8,7 @@ import {
   type RefObject,
   type MouseEventHandler,
 } from "react";
+import { XIcon } from "@phosphor-icons/react/dist/csr/X";
 import { classNames } from "../design-system/classNames";
 import { Button } from "./Button";
 import { FrostedSurface } from "./GlassMaterial";
@@ -46,6 +47,8 @@ export interface DialogProps {
   /** Only reviewed non-credential presentation can opt in. Interaction is
    * revoked immediately; original content may fade for at most 80ms. */
   exitContent?: "clear" | "fade";
+  /** Disables the fixed header close button while an operation cannot be dismissed. */
+  dismissible?: boolean;
 }
 
 export function Dialog(props: DialogProps) {
@@ -89,6 +92,7 @@ function DialogLayer({
   originRef,
   presentationKey,
   exitContent = "clear",
+  dismissible = true,
 }: DialogProps) {
   const [present, safeToRemove] = usePresence();
   const reduce = useReducedMotion();
@@ -292,16 +296,37 @@ function DialogLayer({
     freezeContentResize,
   ]);
 
+  const resolveInitialFocusTarget = useCallback(
+    (root: HTMLElement | null): HTMLElement | null => {
+      if (
+        initialFocusRef?.current &&
+        !initialFocusRef.current.matches(":disabled")
+      ) {
+        return initialFocusRef.current;
+      }
+      if (!root) return null;
+      const focusableSelector =
+        'input:not(:disabled), textarea:not(:disabled), select:not(:disabled), button:not(:disabled), [tabindex="0"]';
+      const content = root.querySelector<HTMLElement>(
+        ".fy-control-dialog-content",
+      );
+      const actions = root.querySelector<HTMLElement>(
+        ".fy-control-dialog-actions",
+      );
+      return (
+        content?.querySelector<HTMLElement>(focusableSelector) ??
+        actions?.querySelector<HTMLElement>(focusableSelector) ??
+        root.querySelector<HTMLElement>(focusableSelector)
+      );
+    },
+    [initialFocusRef],
+  );
+
   useLayoutEffect(() => {
     const root = contentRef.current;
     if (!interactive || !root || document.activeElement !== root) return;
-    const target =
-      initialFocusRef?.current ??
-      root.querySelector<HTMLElement>(
-        'input:not(:disabled), textarea:not(:disabled), select:not(:disabled), button:not(:disabled), [tabindex="0"]',
-      );
-    target?.focus({ preventScroll: true });
-  }, [interactive, initialFocusRef]);
+    resolveInitialFocusTarget(root)?.focus({ preventScroll: true });
+  }, [interactive, resolveInitialFocusTarget]);
 
   return (
     <DialogPrimitive.Root
@@ -361,12 +386,12 @@ function DialogLayer({
             if (nativeAnimation && !reduce) {
               event.preventDefault();
               contentRef.current?.focus({ preventScroll: true });
-            } else if (
-              initialFocusRef?.current &&
-              !initialFocusRef.current.matches(":disabled")
-            ) {
-              event.preventDefault();
-              initialFocusRef.current.focus();
+            } else {
+              const target = resolveInitialFocusTarget(contentRef.current);
+              if (target) {
+                event.preventDefault();
+                target.focus({ preventScroll: true });
+              }
             }
           }}
           onCloseAutoFocus={(event) => {
@@ -433,11 +458,8 @@ function DialogLayer({
             className="fy-dialog-foreground"
             {...(!interactive ? { inert: "", "aria-hidden": true } : {})}
           >
-            <div
-              className="fy-control-dialog-content"
-              ref={bodyPresentationRef}
-            >
-              <header className="fy-control-dialog-header">
+            <header className="fy-control-dialog-header">
+              <div className="fy-control-dialog-heading">
                 <DialogPrimitive.Title className="fy-control-dialog-title">
                   {title}
                 </DialogPrimitive.Title>
@@ -446,7 +468,23 @@ function DialogLayer({
                     {description}
                   </DialogPrimitive.Description>
                 )}
-              </header>
+              </div>
+              <button
+                type="button"
+                className="fy-control-dialog-close"
+                aria-label="关闭窗口"
+                disabled={!dismissible}
+                onClick={() => {
+                  if (present && dismissible) onOpenChange(false);
+                }}
+              >
+                <XIcon size={16} aria-hidden="true" />
+              </button>
+            </header>
+            <div
+              className="fy-control-dialog-content"
+              ref={bodyPresentationRef}
+            >
               {keepBody && children != null && (
                 <div className="fy-control-dialog-body">{children}</div>
               )}
@@ -490,6 +528,7 @@ export function ConfirmDialog({
       open={open}
       originRef={originRef}
       initialFocusRef={cancelRef}
+      dismissible={!pending}
       onOpenChange={(next) => !next && !pending && onCancel()}
       title={title}
       description={description}

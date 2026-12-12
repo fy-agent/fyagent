@@ -510,8 +510,57 @@
 .fy-control-dialog-content:last-child {
   padding-bottom: 20px;
 }
+.fy-control-dialog-content:empty {
+  flex: 0 0 0;
+  padding: 0;
+  overflow: hidden;
+}
 .fy-control-dialog-header {
-  padding: 20px 24px 0;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 14px 24px;
+  border-bottom: 1px solid var(--fy-divider);
+  background: var(--fy-dialog-surface);
+}
+.fy-dialog-foreground:not(:has(.fy-control-dialog-body))
+  .fy-control-dialog-header {
+  border-bottom: 0;
+  padding-bottom: 16px;
+}
+.fy-control-dialog-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.fy-control-dialog-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  margin-top: -2px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--fy-radius-control);
+  background: transparent;
+  color: var(--fy-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color var(--fy-motion-control) var(--fy-motion-ease),
+    border-color var(--fy-motion-control) var(--fy-motion-ease),
+    color var(--fy-motion-control) var(--fy-motion-ease);
+}
+.fy-control-dialog-close:hover:not(:disabled) {
+  border-color: var(--fy-border);
+  background: var(--fy-surface-hover);
+  color: var(--fy-text);
+}
+.fy-control-dialog-close:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 .fy-control-dialog-title {
   margin: 0;

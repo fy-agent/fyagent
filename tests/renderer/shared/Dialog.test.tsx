@@ -324,4 +324,65 @@ describe("shared desktop dialog", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("pins header and close button outside the scrolling content region without stealing initial focus", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+
+    render(
+      <Dialog
+        originRef={undefined}
+        open
+        title="长内容弹窗"
+        description="标题与关闭按钮必须保持固定"
+        onOpenChange={onOpenChange}
+        actions={<Button onClick={() => onOpenChange(false)}>确定</Button>}
+      >
+        <input aria-label="首项输入" />
+        <div style={{ height: 1200 }}>长正文内容</div>
+      </Dialog>,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "长内容弹窗" });
+    const header = dialog.querySelector(".fy-control-dialog-header");
+    const scrollRegion = dialog.querySelector(".fy-control-dialog-content");
+    const body = dialog.querySelector(".fy-control-dialog-body");
+    const closeBtn = screen.getByRole("button", { name: "关闭窗口" });
+
+    expect(header).not.toBeNull();
+    expect(scrollRegion).not.toBeNull();
+    expect(body).not.toBeNull();
+    expect(scrollRegion!.contains(header)).toBe(false);
+    expect(header!.contains(closeBtn)).toBe(true);
+    expect(scrollRegion!.contains(body)).toBe(true);
+
+    // Initial focus must land on body control, not the header close button.
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "首项输入" })).toHaveFocus(),
+    );
+
+    await user.click(closeBtn);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("disables the fixed header close button while ConfirmDialog is pending", async () => {
+    const user = userEvent.setup();
+    const onCancel = vi.fn();
+
+    render(
+      <ConfirmDialog
+        open
+        pending
+        title="处理中确认"
+        description="提交过程中禁止关闭"
+        onCancel={onCancel}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    const closeBtn = screen.getByRole("button", { name: "关闭窗口" });
+    expect(closeBtn).toBeDisabled();
+    await user.click(closeBtn);
+    expect(onCancel).not.toHaveBeenCalled();
+  });
 });
