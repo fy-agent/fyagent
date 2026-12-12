@@ -174,3 +174,19 @@ fn resolve_three_sources_without_leaking_references_and_stop_on_target_change() 
         HeaderCode::UnsupportedClient
     );
 }
+
+#[test]
+fn public_inline_shape_is_a_narrow_allowlist() {
+    assert!(public_provider_headers(
+        &json!({"x-team-id":"team-a","x-openai-actor-authorization":"local-image-extension"})
+    ));
+    for value in [
+        json!({"Authorization":"fixture"}),
+        json!({"x-gateway-secret":"fixture"}),
+        json!({"x-team-id":"sk-like"}),
+        json!({"X-team-id":"team-a","x-team-id":"other"}),
+        json!({"X-Test":{"refId":"hc_unregistered"}}),
+    ] {
+        assert!(!public_provider_headers(&value));
+    }
+}

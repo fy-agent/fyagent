@@ -476,3 +476,25 @@ pub(crate) use store::{
 mod plan;
 pub(crate) use plan::{guard_direct, HeaderApply, HeaderCommit};
 pub use plan::{HeaderPlan, HeaderPreview, Projection};
+
+pub(super) fn public_provider_headers(value: &serde_json::Value) -> bool {
+    let Some(values) = value.as_object() else {
+        return false;
+    };
+    let mut seen = HashSet::new();
+    values.len() <= MAX_ROWS
+        && values.iter().all(|(key, value)| {
+            let Some(raw) = value.as_str() else {
+                return false;
+            };
+            let Ok(name) = parse_name(key) else {
+                return false;
+            };
+            if !seen.insert(name.clone()) || validate_value(raw).is_err() {
+                return false;
+            }
+            (name.as_str() == crate::codex_config::CODEX_IMAGE_EXTENSION_HEADER
+                && raw == crate::codex_config::CODEX_IMAGE_EXTENSION_VALUE)
+                || public_literal(name.as_str(), raw)
+        })
+}

@@ -46,6 +46,7 @@ pub(crate) struct HeaderApply {
 }
 
 struct Active {
+    stamp: String,
     thread: ThreadId,
     context: HeaderContext,
     approval: HeaderApply,
@@ -325,12 +326,14 @@ impl HeaderPlan {
     }
     pub(crate) fn authorize(
         self: &Arc<Self>,
+        plan_id: &str,
         state: &AppState,
         provider: &Provider,
         approval: HeaderApply,
         context: HeaderContext,
     ) -> Result<AuthorizationGuard, HeaderError> {
         let active = Active {
+            stamp: approval.public_stamp(plan_id),
             thread: std::thread::current().id(),
             approval,
             context,
@@ -365,6 +368,7 @@ pub(crate) struct HeaderCommit {
     provider: String,
     owner: String,
     operation: String,
+    stamp: String,
     preview: HeaderPreview,
     pub(crate) projection: Arc<Projection>,
     rows: Vec<Row>,
@@ -388,6 +392,7 @@ impl HeaderCommit {
             provider: provider.id.clone(),
             owner: inspection.owner,
             operation: active.approval.operation_id.clone(),
+            stamp: active.stamp.clone(),
             preview: plan.preview.clone(),
             projection: Arc::new(inspection.projection),
             rows: Vec::new(),
@@ -407,6 +412,7 @@ impl HeaderCommit {
     ) -> Result<(), HeaderError> {
         let a = Admission {
             operation: &self.operation,
+            stamp: &self.stamp,
             preview: &self.preview.preview_id,
             provider: &self.provider,
             owner: &self.owner,
@@ -470,6 +476,7 @@ impl HeaderCommit {
         }
         let a = Admission {
             operation: &self.operation,
+            stamp: &self.stamp,
             preview: &self.preview.preview_id,
             provider: &self.provider,
             owner: &self.owner,
@@ -503,4 +510,111 @@ pub(crate) fn guard_direct(provider: &Provider) -> Result<(), HeaderError> {
         }
     }
     Ok(())
+}
+
+impl HeaderApply {
+    // Bind public intent only. Sensitive literals are checked against their
+    // still-active authoritative credential, never an exported value hash.
+    fn public_stamp(&self, plan_id: &str) -> String {
+        let mut fields = vec![
+            plan_id.to_owned(),
+            self.draft.target.clone(),
+            self.preview_id.clone(),
+            format!("{}", self.external_redirect_risk_confirmed),
+            self.plaintext_confirmed_ids.len().to_string(),
+        ];
+        fields.extend(self.plaintext_confirmed_ids.iter().cloned());
+        fields.push(
+            match self.draft.credential_store {
+                HeaderStoreKind::Native => "native",
+                HeaderStoreKind::LocalVault => "localVault",
+            }
+            .to_owned(),
+        );
+        fields.push(self.draft.rules.len().to_string());
+        for row in &self.draft.rules {
+            fields.extend([
+                row.id.clone(),
+                row.name.clone(),
+                row.user_marked_sensitive.to_string(),
+            ]);
+            match &row.source {
+                HeaderSourceInput::Literal { .. } => fields.push("literal".into()),
+                HeaderSourceInput::Credential { ref_id } => {
+                    fields.extend(["credential".into(), ref_id.clone()])
+                }
+                HeaderSourceInput::Env { variable } => {
+                    fields.extend(["env".into(), variable.clone()])
+                }
+            }
+        }
+        for grant in &self.draft.authorized_for_origin {
+            fields.extend([grant.id.clone(), grant.origin.clone()]);
+        }
+        store::fingerprint(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+    pub(crate) fn check_replay(
+        &self,
+        state: &AppState,
+        context: &HeaderContext,
+        plan_id: &str,
+    ) -> Result<(), HeaderError> {
+        let store = Store::open(false)?.ok_or(HeaderCode::Stale)?;
+        let provider = &self.draft.provider_id;
+        let owner = context.owner(&state.db, provider)?;
+        let set = store::check_set(&state.db, Some(&store.ledger), provider, &owner)?
+            .ok_or(HeaderCode::Stale)?;
+        let stamp = self.public_stamp(plan_id);
+        let a = Admission {
+            operation: &self.operation_id,
+            preview: &self.preview_id,
+            provider,
+            owner: &owner,
+            origin: &set.origin,
+            expected: self.draft.expected_version,
+            stamp: &stamp,
+        };
+        if Some(set.version) != a.expected.checked_add(1) || !store.ledger.applied(&a)? {
+            return Err(HeaderCode::Stale.into());
+        }
+        for input in &self.draft.rules {
+            let HeaderSourceInput::Literal { value } = &input.source else {
+                continue;
+            };
+            if input
+                .name
+                .eq_ignore_ascii_case(crate::codex_config::CODEX_IMAGE_EXTENSION_HEADER)
+            {
+                if value.as_str() != crate::codex_config::CODEX_IMAGE_EXTENSION_VALUE {
+                    return Err(HeaderCode::Stale.into());
+                }
+                continue;
+            }
+            let row = set
+                .rows
+                .iter()
+                .find(|r| r.id == input.id && r.name == input.name)
+                .ok_or(HeaderCode::Stale)?;
+            let stored = if row.source == "literal" {
+                Zeroizing::new(row.argument.clone())
+            } else {
+                context.credentials(&state.db).resolve(
+                    &store.ledger,
+                    provider,
+                    &set,
+                    &row.id,
+                    &row.name.to_ascii_lowercase(),
+                    &row.argument,
+                )?
+            };
+            use subtle::ConstantTimeEq;
+            if !bool::from(stored.as_bytes().ct_eq(value.as_bytes())) {
+                return Err(HeaderCode::Stale.into());
+            }
+        }
+        if context.owner(&state.db, provider)? != owner {
+            return Err(HeaderCode::Stale.into());
+        }
+        Ok(())
+    }
 }
