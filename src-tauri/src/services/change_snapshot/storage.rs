@@ -9,8 +9,6 @@ pub(super) fn directory() -> PathBuf {
         static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         ROOT.get_or_init(|| tempfile::tempdir().expect("private test history"))
             .path()
-            .canonicalize()
-            .expect("canonical test directory")
             .join("change-snapshots")
     }
     #[cfg(not(test))]
@@ -83,6 +81,7 @@ mod windows_private;
 pub(super) struct Lease {
     directory: PathBuf,
     _file: fs::File,
+    parent: config::Parent,
 }
 
 impl Lease {
@@ -114,7 +113,11 @@ pub(super) fn lease_busy(source: &std::io::Error) -> bool {
 }
 
 pub(super) fn lease(directory: &Path) -> Result<Lease, AppError> {
+    let original = directory;
+    let directory = &config::resolved_parent(directory)?;
     prepare_directory(directory, true)?;
+    let parent = config::Parent::open(original, false)?;
+    parent.verify(directory)?;
     let path = directory.join("writer.lock");
     check_file(&path)?;
     let mut options = OpenOptions::new();
@@ -138,8 +141,10 @@ pub(super) fn lease(directory: &Path) -> Result<Lease, AppError> {
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(|e| AppError::io(&path, e.into()))?;
     }
+    parent.verify(original)?;
     Ok(Lease {
-        directory: directory.to_path_buf(),
+        directory: original.to_path_buf(),
+        parent,
         _file: file,
     })
 }
@@ -284,18 +289,59 @@ fn has_fyagent_sqlite_header(path: &Path) -> Result<bool, AppError> {
         && user_version == 1)
 }
 
-fn open_inner(directory: &Path, create: bool) -> Result<Option<Connection>, OpenError> {
+// This guard is declared before the SQLite connection, so the connection
+// and all open handles have been closed by the time cleanup is attempted.
+struct NewPrimary<'a> {
+    lease: &'a Lease,
+    path: PathBuf,
+    id: config::Identity,
+}
+
+impl Drop for NewPrimary<'_> {
+    fn drop(&mut self) {
+        let parent = &self.lease.parent;
+        if parent.verify(&self.lease.directory).is_err()
+            || parent.identity(&self.path).ok() != Some(Some(self.id))
+            || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file() && m.len() == 0)
+            || SIDECAR_NAMES
+                .iter()
+                .any(|name| !matches!(parent.identity(&parent.resolved.join(name)), Ok(None)))
+        {
+            return;
+        }
+        parent.remove_if_matches(&self.path, self.id);
+    }
+}
+
+fn open_inner(directory: &Path, writer: Option<&Lease>) -> Result<Option<Connection>, OpenError> {
+    if let Some(lease) = writer {
+        lease.parent.verify(directory)?;
+    }
+    let create = writer.is_some();
+    let directory = &config::resolved_parent(directory)?;
     let path = directory.join("history.sqlite3");
     check_file(&path)?;
-    if !path.try_exists().map_err(|e| AppError::io(&path, e))? && !create {
+    let exists = path.try_exists().map_err(|e| AppError::io(&path, e))?;
+    // Reject orphaned sidecars before create_new. Even a failed open must
+    // not change the recovery evidence left by another process.
+    for name in SIDECAR_NAMES {
+        let sidecar = directory.join(name);
+        check_file(&sidecar)?;
+        if !exists
+            && sidecar
+                .try_exists()
+                .map_err(|e| AppError::io(&sidecar, e))?
+        {
+            return Err(error("snapshot_unrecognized_store").into());
+        }
+    }
+    if !exists && !create {
         return Ok(None);
     }
-    prepare_directory(directory, create)?;
-    // SQLite may open these itself, including during crash recovery.
-    for name in SIDECAR_NAMES {
-        check_file(&directory.join(name))?;
-    }
-    if create {
+    prepare_directory(directory, false)?;
+    let mut created = None;
+    if let Some(lease) = writer {
+        lease.parent.verify(directory)?;
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(target_os = "macos")]
@@ -304,7 +350,14 @@ fn open_inner(directory: &Path, create: bool) -> Result<Option<Connection>, Open
             options.mode(0o600);
         }
         match options.open(&path) {
-            Ok(_) => {}
+            Ok(file) => {
+                let id = config::Identity::of(&file).map_err(|e| AppError::io(&path, e))?;
+                created = Some(NewPrimary {
+                    lease,
+                    path: path.clone(),
+                    id,
+                });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(AppError::io(&path, e).into()),
         }
@@ -330,6 +383,17 @@ fn open_inner(directory: &Path, create: bool) -> Result<Option<Connection>, Open
             return Ok(None);
         }
     }
+    if !fresh && !has_fyagent_sqlite_header(&path)? {
+        return Err(error("snapshot_unrecognized_store").into());
+    }
+    if let Some(lease) = writer {
+        lease.parent.verify(directory)?;
+        if let Some(new) = created.as_ref() {
+            if lease.parent.identity(&path)? != Some(new.id) {
+                return Err(error("snapshot_unrecognized_store").into());
+            }
+        }
+    }
     let flags = if create {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     } else {
@@ -351,7 +415,8 @@ fn open_inner(directory: &Path, create: bool) -> Result<Option<Connection>, Open
                 path TEXT NOT NULL, preimage BLOB, posthash TEXT, PRIMARY KEY(id,path)
             ); COMMIT;")
             .map_err(|err| map_sqlite_open_error(directory, create, err))?;
-    } else {
+    }
+    {
         let id: i32 = conn
             .pragma_query_value(None, "application_id", |r| r.get(0))
             .map_err(|err| map_sqlite_open_error(directory, create, err))?;
@@ -366,11 +431,12 @@ fn open_inner(directory: &Path, create: bool) -> Result<Option<Connection>, Open
         conn.execute_batch("PRAGMA secure_delete=ON")
             .map_err(|err| map_sqlite_open_error(directory, create, err))?;
     }
+    drop(created);
     Ok(Some(conn))
 }
 
-fn open(directory: &Path, create: bool) -> Result<Option<Connection>, AppError> {
-    match open_inner(directory, create) {
+fn open(lease: &Lease) -> Result<Option<Connection>, AppError> {
+    match open_inner(&lease.directory, Some(lease)) {
         Ok(conn) => Ok(conn),
         Err(OpenError::App(err)) => Err(err),
         Err(OpenError::NeedsJournalRecovery(err)) => Err(AppError::from(err)),
@@ -387,7 +453,7 @@ fn recover_hot_journal(directory: &Path) -> Result<(), AppError> {
         return Err(error("snapshot_unrecognized_store"));
     }
     let lease = lease(directory)?;
-    let conn = open(&lease.directory, true)?.ok_or_else(|| error("snapshot_store_missing"))?;
+    let conn = open(&lease)?.ok_or_else(|| error("snapshot_store_missing"))?;
     let _: i64 = conn.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
     drop(conn);
     drop(lease);
@@ -395,12 +461,12 @@ fn recover_hot_journal(directory: &Path) -> Result<(), AppError> {
 }
 
 pub(super) fn reader(directory: &Path) -> Result<Option<Connection>, AppError> {
-    match open_inner(directory, false) {
+    match open_inner(directory, None) {
         Ok(conn) => Ok(conn),
         Err(OpenError::App(err)) => Err(err),
         Err(OpenError::NeedsJournalRecovery(sqlite_err)) => {
             recover_hot_journal(directory)?;
-            match open_inner(directory, false) {
+            match open_inner(directory, None) {
                 Ok(conn) => Ok(conn),
                 Err(OpenError::App(err)) => Err(err),
                 Err(OpenError::NeedsJournalRecovery(_)) => Err(AppError::from(sqlite_err)),
@@ -410,7 +476,7 @@ pub(super) fn reader(directory: &Path) -> Result<Option<Connection>, AppError> {
 }
 
 pub(super) fn writer(lease: &Lease) -> Result<Connection, AppError> {
-    let conn = open(&lease.directory, true)?.ok_or_else(|| error("snapshot_store_missing"))?;
+    let conn = open(lease)?.ok_or_else(|| error("snapshot_store_missing"))?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     Ok(conn)
 }
@@ -434,4 +500,120 @@ pub(super) fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeSnapsho
         can_undo: undone_at.is_none(),
         undone_at,
     })
+}
+
+#[test]
+fn orphaned_history_sidecars_block_read_and_creation() {
+    for name in SIDECAR_NAMES {
+        for create in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap().join("history");
+            prepare_directory(&root, true).unwrap();
+            let journal = root.join(name);
+            fs::write(&journal, b"evidence").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let writer = create.then(|| lease(&root).unwrap());
+            assert!(
+                open_inner(&root, writer.as_ref()).is_err(),
+                "{name}/{create}"
+            );
+            assert!(!root.join("history.sqlite3").exists());
+            assert_eq!(fs::read(journal).unwrap(), b"evidence");
+        }
+    }
+}
+
+#[test]
+fn failed_creation_only_discards_our_empty_file_without_sidecars() {
+    for scenario in [
+        "empty",
+        "moved",
+        "written",
+        "history.sqlite3-journal",
+        "history.sqlite3-wal",
+        "history.sqlite3-shm",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("history");
+        let writer = lease(&root).unwrap();
+        let path = writer.parent.resolved.join("history.sqlite3");
+        let file = fs::File::create_new(&path).unwrap();
+        let guard = NewPrimary {
+            lease: &writer,
+            path: path.clone(),
+            id: config::Identity::of(&file).unwrap(),
+        };
+        drop(file);
+        match scenario {
+            "empty" => (),
+            "moved" => {
+                fs::rename(&path, root.join("original")).unwrap();
+                fs::File::create_new(&path).unwrap();
+            }
+            "written" => fs::write(&path, b"foreign").unwrap(),
+            name => fs::write(root.join(name), b"preserve").unwrap(),
+        }
+        drop(guard);
+        assert_eq!(path.exists(), scenario != "empty", "{scenario}");
+        if scenario.starts_with("history.") {
+            assert_eq!(fs::read(root.join(scenario)).unwrap(), b"preserve");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn leased_store_resolves_alias_and_refuses_swapped_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("private");
+    let alias = root.join("home");
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let dir = alias.join("history");
+    let first = lease(&dir).unwrap();
+    assert!(lease(&target.join("history")).is_err());
+    let conn = writer(&first).unwrap();
+    conn.execute_batch("COMMIT").unwrap();
+    drop(conn);
+    assert!(reader(&dir).unwrap().is_some());
+    fs::rename(&dir, target.join("moved")).unwrap();
+    prepare_directory(&dir, true).unwrap();
+    assert!(writer(&first).is_err());
+    assert!(!dir.join("history.sqlite3").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn existing_empty_primary_with_any_sidecar_is_preserved() {
+    use std::os::unix::fs::OpenOptionsExt;
+    for name in SIDECAR_NAMES {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("history");
+        let guard = lease(&dir).unwrap();
+        let path = dir.join("history.sqlite3");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let journal = dir.join(name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&journal)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"preserve").unwrap();
+        drop(file);
+        assert!(reader(&dir).is_err());
+        assert!(writer(&guard).is_err());
+        assert_eq!(fs::metadata(path).unwrap().len(), 0);
+        assert_eq!(fs::read(journal).unwrap(), b"preserve");
+    }
 }

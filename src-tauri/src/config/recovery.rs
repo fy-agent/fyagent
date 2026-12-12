@@ -4,7 +4,9 @@
 //! control data. Its hashes never cross IPC. Checked compensation detects stale
 //! ownership but provides no cross-process or file/database transaction.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(target_os = "windows")]
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -128,7 +130,7 @@ fn path_digest(path: &Path) -> String {
     format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(super) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
@@ -163,56 +165,60 @@ pub(crate) fn validate_user_file_path(path: &Path) -> Result<(), AppError> {
     {
         return Err(failure("config_file_path_invalid"));
     }
-    #[cfg(target_os = "macos")]
-    let home_dir = super::get_home_dir();
-    #[cfg(target_os = "macos")]
-    let home = Some(home_dir.as_path());
-    #[cfg(target_os = "windows")]
-    let home = crate::windows_runtime::interactive_user_context().map(|ctx| ctx.user_profile());
-    let root = home.filter(|home| path.starts_with(home));
-    let parents: Vec<_> = path
-        .ancestors()
-        .skip(1)
-        .take_while(|dir| dir.is_absolute() && root.is_none_or(|home| dir.starts_with(home)))
-        .collect();
-    for dir in parents.into_iter().rev() {
-        match fs::symlink_metadata(dir) {
-            Ok(metadata) if is_link(&metadata) || !metadata.is_dir() => {
-                return Err(failure("config_directory_not_regular"));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(AppError::io(dir, error)),
-        }
-    }
+    super::resolved_parent(
+        path.parent()
+            .ok_or_else(|| failure("config_file_path_invalid"))?,
+    )?;
     validate_file_leaf(path)
 }
 
 pub(crate) fn read_user_file(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
-    validate_user_file_path(path)?;
     read_file(path, MAX_FILE_BYTES)
 }
 
 fn read_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, AppError> {
-    validate_file_leaf(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
+    validate_user_file_path(path)?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| failure("config_file_path_invalid"))?;
+    let parent = match super::Parent::open(directory, false) {
+        Ok(parent) => parent,
+        Err(AppError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(identity) = parent.identity(path)? else {
+        return Ok(None);
+    };
     #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
+    let file = {
+        use rustix::fs::{openat, Mode, OFlags};
+        fs::File::from(
+            openat(
+                &parent.handle,
+                path.file_name()
+                    .ok_or_else(|| failure("config_file_path_invalid"))?,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| AppError::io(path, e.into()))?,
+        )
+    };
     #[cfg(target_os = "windows")]
-    {
+    let file = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(AppError::io(path, error)),
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| AppError::io(path, e))?
     };
+    if super::Identity::of(&file).map_err(|e| AppError::io(path, e))? != identity {
+        return Err(failure("config_external_change"));
+    }
+    parent.verify(directory)?;
     let metadata = file.metadata().map_err(|error| AppError::io(path, error))?;
     if !metadata.is_file() || is_link(&metadata) || metadata.len() > limit {
         return Err(failure("config_file_size_or_type_invalid"));
@@ -266,6 +272,20 @@ pub(super) fn write_with(
     if bytes.is_some_and(|bytes| bytes.len() as u64 > MAX_FILE_BYTES) {
         return Err(failure("config_file_size_or_type_invalid"));
     }
+    let directory = path
+        .parent()
+        .ok_or_else(|| failure("config_file_path_invalid"))?;
+    let parent = super::Parent::open(directory, bytes.is_some());
+    let parent = match parent {
+        Ok(parent) => parent,
+        Err(AppError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound && bytes.is_none() =>
+        {
+            return Ok(())
+        }
+        Err(error) => return Err(error),
+    };
+    let original = parent.identity(path)?;
     let before = Zeroizing::new(read_file(path, MAX_FILE_BYTES)?);
     RESTORE_EXPECTED.with(|state| {
         if let Some(expected) = state.borrow().as_ref() {
@@ -283,6 +303,7 @@ pub(super) fn write_with(
     let old_backup = Zeroizing::new(read_file(&backup, MAX_FILE_BYTES)?);
     let old_marker = read_file(&marker, MAX_RECORD_BYTES)?;
     let restore_history = || -> Result<(), AppError> {
+        parent.verify(directory)?;
         replace(&backup, old_backup.as_deref(), true)?;
         replace(&marker, old_marker.as_deref(), true)
     };
@@ -314,6 +335,7 @@ pub(super) fn write_with(
     });
     record.postimage_sha256 = digest(bytes);
     let encoded = serde_json::to_vec(&record).map_err(|_| failure("config_recovery_invalid"))?;
+    parent.verify(directory)?;
     // Every prerequisite is durable before the first primary-file mutation.
     if let Err(error) = (if keeps_preimage {
         Ok(())
@@ -325,11 +347,15 @@ pub(super) fn write_with(
         restore_history()?;
         return Err(error);
     }
-    if Zeroizing::new(read_file(path, MAX_FILE_BYTES)?).as_deref() != before.as_deref() {
+    parent.verify(directory)?;
+    if parent.identity(path)? != original
+        || Zeroizing::new(read_file(path, MAX_FILE_BYTES)?).as_deref() != before.as_deref()
+    {
         restore_history()?;
         return Err(failure("config_external_change"));
     }
     let result = apply(path, bytes);
+    parent.verify(directory)?;
     let after = read_file(path, MAX_FILE_BYTES).map(Zeroizing::new);
     if result.is_ok() && after.as_ref().is_ok_and(|after| after.as_deref() == bytes) {
         RESTORE_EXPECTED.with(|state| {
@@ -766,5 +792,52 @@ mod tests {
         assert!(write(&path, Some(b"next"), true).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read(unrelated).unwrap(), b"do not touch");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn trusted_parent_alias_allows_regular_managed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("managed");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("alias")).unwrap();
+        let file = root.join("alias").join("config.json");
+        fs::write(&file, b"original").unwrap();
+        assert_eq!(
+            read_user_file(&file).unwrap().as_deref(),
+            Some(b"original".as_slice())
+        );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn alias_escape_loop_writable_target_and_leaf_are_rejected() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        fs::create_dir(&home).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let external = outside.join("config.json");
+        fs::write(&external, b"external").unwrap();
+        symlink(&outside, home.join("escape")).unwrap();
+        symlink("loop", home.join("loop")).unwrap();
+        let open = home.join("shared");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&open, home.join("unsafe")).unwrap();
+        symlink(&external, home.join("leaf")).unwrap();
+        for relative in [
+            "escape/config.json",
+            "loop/config.json",
+            "unsafe/config.json",
+            "leaf",
+        ] {
+            let file = home.join(relative);
+            assert!(read_user_file(&file).is_err(), "{relative}");
+            assert!(write(&file, Some(b"ours"), false).is_err(), "{relative}");
+        }
+        assert_eq!(fs::read(external).unwrap(), b"external");
+        assert!(fs::read_dir(open).unwrap().next().is_none());
     }
 }
