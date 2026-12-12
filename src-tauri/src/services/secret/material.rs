@@ -27,6 +27,8 @@ impl SecretMaterial {
         if !matches!(
             purpose,
             SecretPurpose::CodexApiKey
+                | SecretPurpose::CustomHeaderSecret
+                | SecretPurpose::NativeWrappingKey
                 | SecretPurpose::ManagedOAuthCredential
                 | SecretPurpose::SnapshotEncryptionKey
                 | SecretPurpose::AuthorizationFence

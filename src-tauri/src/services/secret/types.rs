@@ -157,6 +157,8 @@ impl SecretHandle {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SecretPurpose {
     CodexApiKey,
+    CustomHeaderSecret,
+    NativeWrappingKey,
     ManagedOAuthCredential,
     SnapshotEncryptionKey,
     AuthorizationFence,
