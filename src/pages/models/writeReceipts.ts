@@ -1,5 +1,6 @@
 import type {
   BatchSetupCommandErrorCode,
+  BatchSetupTargetId,
   BatchTargetOutcome,
   ProviderAppId,
 } from "../../shared/features/models";
@@ -17,13 +18,28 @@ export type NonConfirmedReceiptOutcome = Exclude<
   "confirmed"
 >;
 
+export type BlockedModelTargetId = BatchSetupTargetId;
+
+export interface BlockedWriteRecord {
+  readonly target: BlockedModelTargetId;
+  readonly outcome: "rollback_failed" | "unknown";
+  readonly stage?: TargetReceiptStage;
+  readonly reason?: string;
+  readonly beforeRevision?: string;
+  readonly paths?: readonly string[];
+  readonly undoEpochAtBlock?: number;
+}
+
+export type BlockedWriteMap = Partial<
+  Record<BlockedModelTargetId, BlockedWriteRecord>
+>;
+
 export interface WriteOutcomeView {
   readonly outcome: NonConfirmedReceiptOutcome;
   readonly badgeLabel: string;
   readonly badgeTone: "neutral" | "accent" | "warning";
   readonly notice: Notice;
-  readonly canRetrySameSubmit: boolean;
-  readonly requiresFreshPreview: boolean;
+  readonly canRetryFresh: boolean;
   readonly requiresRecheck: boolean;
   readonly blocksWrites: boolean;
   readonly keepDraftAndCredentials: boolean;
@@ -45,7 +61,7 @@ export interface BatchTargetOutcomeView {
 export interface BatchCommandErrorView {
   readonly tone: "error" | "warning";
   readonly message: string;
-  readonly canRetrySameSubmit: boolean;
+  readonly canRetryFresh: boolean;
   readonly blocksWrites: boolean;
 }
 
@@ -104,12 +120,15 @@ export function buildBatchSetupWriteRequest(): WriteRequest {
   });
 }
 
-function describeReasonDetail(
-  outcome: NonConfirmedReceiptOutcome,
+function describeNotWrittenReason(
   stage: TargetReceiptStage | undefined,
   reason: string | undefined,
 ): string {
   switch (reason) {
+    case "batch_stopped":
+      return "因同一批次中其他应用写入失败，已停止本次处理，当前应用未写入。";
+    case "no_change":
+      return "配置内容未发生变化，本次未写入。";
     case "external_change":
       return "检测到配置文件在保存前已被外部修改，本次未写入。请先重新读取最新配置后再提交。";
     case "lock_unavailable":
@@ -121,67 +140,111 @@ function describeReasonDetail(
     case "path_rejected":
       return "目标路径未通过安全检查（例如包含不受信任的符号链接或非普通文件），本次未写入。请检查配置目录设置后重试。";
     case "permission_denied":
-      return outcome === "rollback_verified"
-        ? "没有写入配置目录或文件的权限，已恢复写入前的原配置。草稿已保留，请检查权限后重试。"
-        : "没有读写配置目录或文件的权限，本次未写入。草稿已保留，请检查权限后重试。";
+      return "没有读写配置目录或文件的权限，本次未写入。草稿已保留，请检查权限后重试。";
     case "storage_full":
-      return outcome === "rollback_verified"
-        ? "磁盘空间不足，已恢复写入前的原配置。草稿已保留，请清理空间后重试。"
-        : "磁盘空间不足，本次未写入。草稿已保留，请清理空间后重试。";
+      return "磁盘空间不足，本次未写入。草稿已保留，请清理空间后重试。";
     case "snapshot_unrecognized_store":
       return "历史快照存储格式异常，为保障安全本次未写入。请先检查应用数据目录后重试。";
     case "snapshot_failed":
-      return outcome === "unknown"
-        ? "写入后记录变更快照失败，当前配置状态待确认。请先重新检查配置，勿直接重复提交。"
-        : "写入前创建变更快照失败，本次未写入。草稿已保留，请检查目录权限与空间后重试。";
+      return "写入前创建变更快照失败，本次未写入。草稿已保留，请检查目录权限与空间后重试。";
     case "backup_failed":
       return "写入前创建原文件备份失败，本次未写入。草稿已保留，请检查配置目录权限与空间后重试。";
-    case "readback_failed":
-      return "保存后核验文件内容失败，当前配置状态待确认。请先重新检查配置，勿直接重复提交。";
-    case "worker_failed":
-      return "后台保存任务异常中断，当前配置状态待确认。请先重新检查配置，勿直接重复提交。";
-    case "rollback_failed":
-      return "写入失败后未能完整恢复原配置，原有内容或外部改动可能已保留。已暂停继续保存，请先检查受影响文件后再继续。";
     case "write_failed":
-      if (outcome === "rollback_verified") {
-        return "写入配置文件失败，已验证恢复写入前的原配置。草稿已保留，可在检查目录权限与空间后重试。";
-      }
-      if (outcome === "rollback_failed") {
-        return "写入配置文件失败，且恢复原配置未完成。已暂停继续保存，请先检查受影响文件。";
-      }
-      if (outcome === "not_written") {
-        return "写入前检查未通过，本次未写入。草稿已保留，请检查目录权限与空间后重试。";
-      }
-      return "写入过程中出现异常，当前配置状态待确认。请先重新检查配置，勿直接重复提交。";
+      return "写入前检查未通过，本次未写入。草稿已保留，请检查目录权限与空间后重试。";
     default:
       break;
   }
-
-  if (outcome === "not_written") {
-    if (stage === "Lock") {
+  switch (stage) {
+    case "Lock":
       return "配置文件正被其他操作占用，本次未写入。草稿已保留，请稍后重试。";
-    }
-    if (stage === "PathPolicy") {
+    case "PathPolicy":
       return "目标路径或参数检查未通过，本次未写入。草稿已保留，请检查设置后重试。";
-    }
-    if (stage === "Snapshot") {
+    case "Snapshot":
       return "创建变更快照失败，本次未写入。草稿已保留，请检查目录权限后重试。";
-    }
-    if (stage === "Backup") {
+    case "Backup":
       return "备份原文件失败，本次未写入。草稿已保留，请检查目录权限后重试。";
-    }
-    return "本次未写入配置。草稿已保留，请检查设置后重试。";
+    default:
+      return "本次未写入配置。草稿已保留，请检查设置后重试。";
   }
+}
 
-  if (outcome === "rollback_verified") {
-    return "写入过程中发生异常，已验证恢复写入前的原配置。草稿已保留，可在检查后重试。";
+function describeRollbackVerifiedReason(reason: string | undefined): string {
+  switch (reason) {
+    case "batch_stopped":
+      return "因同一批次中其他应用写入失败，系统已按逆序撤销本次改动并验证恢复原配置。";
+    case "no_change":
+      return "当前应用未产生实质改动，原有配置已保持一致。";
+    case "external_change":
+      return "保存过程中检测到外部变更，系统已撤销本次改动并验证恢复原配置。请重新读取最新配置后再提交。";
+    case "permission_denied":
+      return "没有写入配置目录或文件的权限，已验证恢复写入前的原配置。草稿已保留，请检查权限后重试。";
+    case "storage_full":
+      return "磁盘空间不足，已验证恢复写入前的原配置。草稿已保留，请清理空间后重试。";
+    case "write_failed":
+      return "写入配置文件失败，已验证恢复写入前的原配置。草稿已保留，可在检查目录权限与空间后重试。";
+    default:
+      return "写入过程中发生异常，已验证恢复写入前的原配置。草稿已保留，可在检查后重试。";
   }
+}
 
-  if (outcome === "rollback_failed") {
-    return "写入失败后未能完整恢复原配置，原有内容或外部改动可能已保留。已暂停继续保存，请先检查受影响文件后再继续。";
+function describeRollbackFailedReason(reason: string | undefined): string {
+  switch (reason) {
+    case "external_change":
+      return "写入失败后尝试恢复原配置时检测到外部修改，为避免覆盖外部改动未完成恢复。已暂停继续保存，请先检查受影响文件或进入恢复处理。";
+    case "batch_stopped":
+      return "批量任务中止并尝试撤销已写入项时未能完整恢复原配置。已暂停继续保存，请先检查受影响文件或进入恢复处理。";
+    case "permission_denied":
+      return "写入失败后因目录或文件权限不足未能完整恢复原配置。已暂停继续保存，请先检查权限与受影响文件。";
+    case "storage_full":
+      return "写入失败后因磁盘空间不足未能完整恢复原配置。已暂停继续保存，请先清理空间并检查受影响文件。";
+    default:
+      return "写入失败后未能完整恢复原配置，原有内容或外部改动可能已保留。已暂停继续保存，请先检查受影响文件或进入恢复处理。";
   }
+}
 
+function describeUnknownReason(
+  stage: TargetReceiptStage | undefined,
+  reason: string | undefined,
+): string {
+  switch (reason) {
+    case "reconciliation_required":
+      return "先前提交的结果无法从当前进程中找回（可能因应用重启或记录已清理），必须先重新检查当前配置以核对实际状态，勿直接重复提交。";
+    case "external_change":
+      return "保存后的核验阶段检测到外部变更，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
+    case "readback_failed":
+      return "保存后核验文件内容失败，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
+    case "worker_failed":
+      return "后台保存任务异常中断，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
+    case "snapshot_failed":
+      return "写入后记录变更快照未完成，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
+    case "batch_stopped":
+      return "批量任务中止后的状态核验未完成，当前配置状态待确认。已暂停继续保存，请先重新检查受影响文件。";
+    case "lock_unavailable":
+      return "保存过程中锁定状态异常，当前配置状态待确认。已暂停继续保存，请先重新检查。";
+    default:
+      break;
+  }
+  if (stage === "Readback") {
+    return "保存后核验文件内容失败，当前配置状态待确认。为避免覆盖现有配置已暂停继续保存，请先重新检查。";
+  }
   return "本次保存结果待确认，为避免覆盖现有配置已暂停继续保存。请先重新检查当前配置，确认后再决定是否重新提交。";
+}
+
+function describeReasonDetail(
+  outcome: NonConfirmedReceiptOutcome,
+  stage: TargetReceiptStage | undefined,
+  reason: string | undefined,
+): string {
+  switch (outcome) {
+    case "not_written":
+      return describeNotWrittenReason(stage, reason);
+    case "rollback_verified":
+      return describeRollbackVerifiedReason(reason);
+    case "rollback_failed":
+      return describeRollbackFailedReason(reason);
+    case "unknown":
+      return describeUnknownReason(stage, reason);
+  }
 }
 
 export function describeReceiptOutcome(
@@ -202,10 +265,8 @@ export function describeReceiptOutcome(
 
   if (outcome === "not_written") {
     const isExternalChange = reason === "external_change";
-    const needsFresh =
-      isExternalChange ||
-      reason === "operation_conflict" ||
-      reason === "invalid_request";
+    const needsRecheckFirst =
+      isExternalChange || reason === "operation_conflict";
     return {
       outcome,
       badgeLabel: "本次未写入",
@@ -220,9 +281,8 @@ export function describeReceiptOutcome(
           : `本次未写入 ${options.targetLabel} 配置`,
         description: describeReasonDetail(outcome, stage, reason),
       },
-      canRetrySameSubmit: !needsFresh,
-      requiresFreshPreview: needsFresh,
-      requiresRecheck: isExternalChange || reason === "operation_conflict",
+      canRetryFresh: !needsRecheckFirst && reason !== "invalid_request",
+      requiresRecheck: needsRecheckFirst,
       blocksWrites: false,
       keepDraftAndCredentials: true,
       ...(stageLabel ? { stageLabel } : {}),
@@ -240,9 +300,8 @@ export function describeReceiptOutcome(
         title: "未能保存设置，已恢复原配置",
         description: describeReasonDetail(outcome, stage, reason),
       },
-      canRetrySameSubmit: true,
-      requiresFreshPreview: false,
-      requiresRecheck: false,
+      canRetryFresh: true,
+      requiresRecheck: reason === "external_change",
       blocksWrites: false,
       keepDraftAndCredentials: true,
       ...(stageLabel ? { stageLabel } : {}),
@@ -260,8 +319,7 @@ export function describeReceiptOutcome(
         title: "保存失败，且恢复原配置未完成",
         description: describeReasonDetail(outcome, stage, reason),
       },
-      canRetrySameSubmit: false,
-      requiresFreshPreview: true,
+      canRetryFresh: false,
       requiresRecheck: true,
       blocksWrites: true,
       keepDraftAndCredentials: false,
@@ -279,8 +337,7 @@ export function describeReceiptOutcome(
       title: "无法确认当前设置",
       description: describeReasonDetail("unknown", stage, reason),
     },
-    canRetrySameSubmit: false,
-    requiresFreshPreview: true,
+    canRetryFresh: false,
     requiresRecheck: true,
     blocksWrites: true,
     keepDraftAndCredentials: false,
@@ -295,6 +352,23 @@ export function describeBatchTargetOutcome(
   const receipt = outcome.receipt;
   if (receipt) {
     const stageLabel = formatReceiptStageLabel(receipt.stage);
+    // Guard against contradictory status + receipt combinations
+    if (
+      (outcome.status === "failed" && receipt.outcome === "confirmed") ||
+      (outcome.status === "applied" && receipt.outcome !== "confirmed")
+    ) {
+      return {
+        confirmed: false,
+        effectiveOutcome: "unknown",
+        badgeLabel: "结果待确认",
+        badgeTone: "warning",
+        summary:
+          "返回结果与写入状态不一致，当前无法确认实际配置。已暂停继续写入，请先重新检查。",
+        ...(stageLabel ? { stageLabel } : {}),
+        canRetry: false,
+        blocksRetry: true,
+      };
+    }
     if (receipt.outcome === "confirmed") {
       return {
         confirmed: true,
@@ -391,6 +465,75 @@ export function describeBatchTargetOutcome(
   };
 }
 
+/**
+ * Ensures every requested target has a deterministic outcome entry.
+ * Missing or duplicate entries are synthesized as `unknown` so an empty
+ * or truncated response can never be mistaken for all-confirmed success.
+ */
+export function reconcileBatchOutcomes(
+  requestedTargets: readonly BatchSetupTargetId[],
+  rawOutcomes: readonly BatchTargetOutcome[],
+): BatchTargetOutcome[] {
+  const byTarget = new Map<BatchSetupTargetId, BatchTargetOutcome>();
+  const duplicateTargets = new Set<BatchSetupTargetId>();
+  for (const entry of rawOutcomes) {
+    if (byTarget.has(entry.target)) {
+      duplicateTargets.add(entry.target);
+    } else {
+      byTarget.set(entry.target, entry);
+    }
+  }
+  return requestedTargets.map((target) => {
+    const existing = byTarget.get(target);
+    if (!existing || duplicateTargets.has(target)) {
+      return {
+        target,
+        status: "failed",
+        message: "",
+        paths: existing?.paths ?? [],
+        receipt: {
+          targetId: target,
+          stage: "Readback",
+          reason: "readback_failed",
+          outcome: "unknown",
+          beforeRevision: "unversioned",
+        },
+      };
+    }
+    return existing;
+  });
+}
+
+/**
+ * Merges newly received batch outcomes into previous outcomes by target ID,
+ * preserving unresolved/blocked targets that were not part of a partial retry.
+ */
+export function mergeBatchOutcomes(
+  previous: readonly BatchTargetOutcome[] | null,
+  incoming: readonly BatchTargetOutcome[],
+): BatchTargetOutcome[] {
+  if (!previous || previous.length === 0) {
+    return [...incoming];
+  }
+  const incomingMap = new Map<BatchSetupTargetId, BatchTargetOutcome>(
+    incoming.map((item) => [item.target, item]),
+  );
+  const merged: BatchTargetOutcome[] = [];
+  const seen = new Set<BatchSetupTargetId>();
+  for (const prev of previous) {
+    const updated = incomingMap.get(prev.target);
+    merged.push(updated ?? prev);
+    seen.add(prev.target);
+  }
+  for (const item of incoming) {
+    if (!seen.has(item.target)) {
+      merged.push(item);
+      seen.add(item.target);
+    }
+  }
+  return merged;
+}
+
 export function describeBatchCommandError(
   code: BatchSetupCommandErrorCode,
 ): BatchCommandErrorView {
@@ -398,15 +541,15 @@ export function describeBatchCommandError(
     case "lock_unavailable":
       return {
         tone: "warning",
-        message: "配置文件正被其他操作占用，本次未写入。请稍后重试。",
-        canRetrySameSubmit: true,
+        message: "配置文件正被其他操作占用，本次未写入。请稍后重新预览并重试。",
+        canRetryFresh: true,
         blocksWrites: false,
       };
     case "invalid_request":
       return {
         tone: "error",
         message: "提交的配置参数无效，本次未写入。请检查输入后重新预览。",
-        canRetrySameSubmit: false,
+        canRetryFresh: false,
         blocksWrites: false,
       };
     case "operation_conflict":
@@ -414,16 +557,24 @@ export function describeBatchCommandError(
         tone: "warning",
         message:
           "本次提交内容与先前操作不一致，本次未写入。请重新检查后再提交。",
-        canRetrySameSubmit: false,
+        canRetryFresh: false,
         blocksWrites: false,
+      };
+    case "reconciliation_required":
+      return {
+        tone: "error",
+        message:
+          "先前批量提交的结果无法从当前进程找回（可能因重启或记录已清理），已暂停继续写入。请先逐端重新检查实际配置后再决定是否提交。",
+        canRetryFresh: false,
+        blocksWrites: true,
       };
     case "worker_failed":
     case "unknown":
       return {
         tone: "error",
         message:
-          "批量保存结果待确认，为避免覆盖现有配置已暂停继续写入。请先重新检查各端配置后再决定是否重新提交。",
-        canRetrySameSubmit: false,
+          "批量保存结果待确认，为避免覆盖现有配置已暂停继续写入。请先逐端重新检查配置后再决定是否重新提交。",
+        canRetryFresh: false,
         blocksWrites: true,
       };
   }

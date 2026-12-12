@@ -1097,14 +1097,19 @@ function parseBatchPreviewResult(value: unknown): BatchProviderPreviewResult {
   return { items };
 }
 
-function parseBatchApplyResult(value: unknown): BatchProviderApplyResult {
+function parseBatchApplyResult(
+  value: unknown,
+  expectedTargets?: readonly (typeof BATCH_SETUP_TARGET_IDS)[number][],
+): BatchProviderApplyResult {
   if (
     !isRecord(value) ||
     !hasExactKeys(value, ["outcomes"]) ||
-    !Array.isArray(value.outcomes)
+    !Array.isArray(value.outcomes) ||
+    value.outcomes.length === 0
   ) {
     throw new Error("Batch provider apply result is unavailable");
   }
+  const seenTargets = new Set<string>();
   const outcomes = value.outcomes.map((item) => {
     if (
       !isRecord(item) ||
@@ -1116,10 +1121,12 @@ function parseBatchApplyResult(value: unknown): BatchProviderApplyResult {
       !isOneOf(item.target, BATCH_SETUP_TARGET_IDS) ||
       !isOneOf(item.status, ["applied", "failed"] as const) ||
       typeof item.message !== "string" ||
-      !isStringArray(item.paths)
+      !isStringArray(item.paths) ||
+      seenTargets.has(item.target)
     ) {
       throw new Error("Batch provider apply result is unavailable");
     }
+    seenTargets.add(item.target);
     let receipt: ReturnType<typeof parseTargetReceipt> | undefined;
     if (item.receipt !== undefined) {
       try {
@@ -1127,7 +1134,10 @@ function parseBatchApplyResult(value: unknown): BatchProviderApplyResult {
       } catch {
         throw new Error("Batch provider apply result is unavailable");
       }
-      if (item.status === "applied" && receipt.outcome !== "confirmed") {
+      if (
+        (item.status === "applied" && receipt.outcome !== "confirmed") ||
+        (item.status === "failed" && receipt.outcome === "confirmed")
+      ) {
         throw new Error("Batch provider apply result is unavailable");
       }
     }
@@ -1139,6 +1149,15 @@ function parseBatchApplyResult(value: unknown): BatchProviderApplyResult {
       ...(receipt !== undefined ? { receipt } : {}),
     };
   });
+  if (expectedTargets !== undefined) {
+    const expectedSet = new Set(expectedTargets);
+    if (
+      seenTargets.size !== expectedSet.size ||
+      expectedTargets.some((target) => !seenTargets.has(target))
+    ) {
+      throw new Error("Batch provider apply result is unavailable");
+    }
+  }
   return { outcomes };
 }
 
@@ -1253,7 +1272,10 @@ export function createModelFeaturePorts(): Pick<
               ? { request: checkedRequest, write: checkedWrite }
               : { request: checkedRequest },
           );
-          return parseBatchApplyResult(raw);
+          return parseBatchApplyResult(
+            raw,
+            checkedRequest.targets.map((item) => item.target),
+          );
         } catch (error) {
           if (
             error instanceof Error &&
@@ -1277,6 +1299,7 @@ export function createModelFeaturePorts(): Pick<
       applyCloneModelConfig: async (request: CloneModelConfigRequest) =>
         parseBatchApplyResult(
           await invoke<unknown>("apply_clone_model_config", { request }),
+          request.destinationTargets,
         ),
       previewApiKeyRotation: async (request: ApiKeyRotationPreviewRequest) =>
         parseBatchPreviewResult(
@@ -1285,6 +1308,7 @@ export function createModelFeaturePorts(): Pick<
       applyApiKeyRotation: async (request: ApiKeyRotationApplyRequest) =>
         parseBatchApplyResult(
           await invoke<unknown>("apply_api_key_rotation", { request }),
+          request.targets,
         ),
       listCustomGatewayTemplates: async () =>
         parseCustomGatewayTemplates(

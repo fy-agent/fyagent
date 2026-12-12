@@ -378,6 +378,7 @@ export const BATCH_SETUP_COMMAND_ERROR_CODES = [
   "operation_conflict",
   "lock_unavailable",
   "worker_failed",
+  "reconciliation_required",
   "unknown",
 ] as const;
 export type BatchSetupCommandErrorCode =
@@ -407,6 +408,7 @@ export function classifyBatchSetupCommandError(
     case "operation_conflict":
     case "lock_unavailable":
     case "worker_failed":
+    case "reconciliation_required":
       return raw;
     default:
       return "unknown";

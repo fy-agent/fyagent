@@ -481,7 +481,7 @@ describe("OpenCode saved provider model refresh", () => {
     expect(getUndoToastsSnapshot()).toEqual([]);
   });
 
-  it("reuses WriteRequest on retryable not_written/rollback_verified receipts while preserving draft and API key, and rotates operationId after edits", async () => {
+  it("starts a fresh operationId on manual retry after not_written/rollback_verified receipts while preserving draft and API key", async () => {
     const user = userEvent.setup();
     const ports = setupPorts();
     const notWrittenReceipt: TargetReceipt = {
@@ -544,15 +544,15 @@ describe("OpenCode saved provider model refresh", () => {
       .calls[0]?.[1] as WriteRequest;
     const retryWrite = vi.mocked(ports.opencodeModels.saveModels).mock
       .calls[1]?.[1] as WriteRequest;
-    expect(retryWrite).toEqual(firstWrite);
+    expect(retryWrite.operationId).not.toBe(firstWrite.operationId);
 
-    // Editing starts a new operation
+    // Editing also starts a fresh operation
     await user.type(screen.getByLabelText("自定义模型 ID"), "grok-4.8");
     await save(user);
     expect(await screen.findByText("OpenCode 模型配置已保存")).toBeVisible();
     const afterEditWrite = vi.mocked(ports.opencodeModels.saveModels).mock
       .calls[2]?.[1] as WriteRequest;
-    expect(afterEditWrite.operationId).not.toBe(firstWrite.operationId);
+    expect(afterEditWrite.operationId).not.toBe(retryWrite.operationId);
   });
 
   it("blocks writes without blind retry on rollback_failed and unknown receipts and hides raw errors", async () => {

@@ -85,16 +85,18 @@ import {
   changePlanErrorCode,
   isActiveJobStatus,
 } from "../../shared/features/change-plans-ui/changePlanErrors";
-import {
-  extractTargetReceipt,
-  type WriteRequest,
-} from "../../shared/features/write-receipts";
+import { extractTargetReceipt } from "../../shared/features/write-receipts";
 import { addUniqueModelIds } from "./workBuddyModels";
 import {
   buildProviderQuickSetupWriteRequest,
   describeReceiptOutcome,
+  type BlockedWriteRecord,
   type WriteOutcomeView,
 } from "./writeReceipts";
+import {
+  reconcileTargetAuthority,
+  type TargetReconciliationResult,
+} from "./writeReconcile";
 
 const ProviderModesPanel = lazy(() =>
   import("./ProviderModesPanel").then((module) => ({
@@ -139,6 +141,7 @@ export function ProviderPanel({
   app,
   active,
   writesBlocked,
+  blockedRecord,
   onBlockWrites,
   onRecoverWrites,
   initialForm,
@@ -146,7 +149,11 @@ export function ProviderPanel({
   app: ProviderAppId;
   active: boolean;
   writesBlocked: boolean;
-  onBlockWrites: (app: ProviderAppId) => void;
+  blockedRecord?: BlockedWriteRecord;
+  onBlockWrites: (
+    app: ProviderAppId,
+    record?: Omit<BlockedWriteRecord, "target">,
+  ) => void;
   onRecoverWrites: (app: ProviderAppId) => void;
   initialForm?: ProviderApiFormFill;
 }) {
@@ -244,18 +251,11 @@ export function ProviderPanel({
     message?: string;
   } | null>(null);
   const writeLock = useRef(false);
-  const pendingDirectWriteRef = useRef<{
-    revision: number;
-    write: WriteRequest;
-  } | null>(null);
   const [directOutcomeView, setDirectOutcomeView] =
     useState<WriteOutcomeView | null>(null);
   const [showDirectDetails, setShowDirectDetails] = useState(false);
-  const [retryableDirectSave, setRetryableDirectSave] = useState<{
-    request: ProviderQuickSetupRequest;
-    revision: number;
-    write: WriteRequest;
-  } | null>(null);
+  const [recheckFeedback, setRecheckFeedback] =
+    useState<TargetReconciliationResult | null>(null);
   const [claudeOutcome, setClaudeOutcome] =
     useState<ClaudeQuickSetupOutcome | null>(null);
   const previewGeneration = useRef(0);
@@ -315,10 +315,10 @@ export function ProviderPanel({
     websockets !== committedSnapshot.websockets;
 
   const clearPendingDirectWrite = () => {
-    pendingDirectWriteRef.current = null;
-    setRetryableDirectSave(null);
-    setDirectOutcomeView(null);
-    setShowDirectDetails(false);
+    if (!writesBlocked) {
+      setDirectOutcomeView(null);
+      setShowDirectDetails(false);
+    }
   };
 
   const setApiKey = (value: string) => {
@@ -669,10 +669,58 @@ export function ProviderPanel({
     }
   };
 
+  const handleRecheckDirect = async () => {
+    if (busy) return;
+    setBusy(true);
+    setRecheckFeedback(null);
+    try {
+      const result = await reconcileTargetAuthority(
+        ports,
+        queryClient,
+        app,
+        blockedRecord,
+      );
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        writeLock.current = false;
+        onRecoverWrites(app);
+        setDirectOutcomeView(null);
+        setShowDirectDetails(false);
+        setNotice(null);
+      } else {
+        setRecheckFeedback(result);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleConfirmDivergentDirect = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const reread = await summaryQuery.refetch();
+      if (!mountedRef.current) return;
+      if (
+        !reread.isError &&
+        reread.data &&
+        reread.data.live?.state !== "unreadable"
+      ) {
+        writeLock.current = false;
+        onRecoverWrites(app);
+        setRecheckFeedback(null);
+        setDirectOutcomeView(null);
+        setShowDirectDetails(false);
+        setNotice(null);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
   const submit = async (
     request: ProviderQuickSetupRequest,
     submittedRevision: number,
-    reusedWrite?: WriteRequest,
   ) => {
     if (writeLock.current || writesBlocked) return;
     writeLock.current = true;
@@ -681,6 +729,7 @@ export function ProviderPanel({
     setNotice(null);
     setDirectOutcomeView(null);
     setShowDirectDetails(false);
+    setRecheckFeedback(null);
     setWarningCodes([]);
     if (app === "codex") {
       submittedRevisionRef.current = submittedRevision;
@@ -807,15 +856,8 @@ export function ProviderPanel({
     let authorityRereadAttempted = false;
     let keepWriteLock = false;
     let shouldClearApiKey = false;
-    const directWrite =
-      reusedWrite ??
-      (pendingDirectWriteRef.current?.revision === submittedRevision
-        ? pendingDirectWriteRef.current.write
-        : buildProviderQuickSetupWriteRequest(app));
-    pendingDirectWriteRef.current = {
-      revision: submittedRevision,
-      write: directWrite,
-    };
+    // Always mint a fresh operationId for each new or retried user submission
+    const directWrite = buildProviderQuickSetupWriteRequest(app);
     try {
       const applyResult = await ports.providers.applyQuickSetupWithResult(
         request,
@@ -829,20 +871,18 @@ export function ProviderPanel({
         shouldClearApiKey = !view.keepDraftAndCredentials;
         if (view.blocksWrites) {
           keepWriteLock = true;
-          pendingDirectWriteRef.current = null;
-          onBlockWrites(app);
-          if (mountedRef.current) setRetryableDirectSave(null);
-        } else if (view.canRetrySameSubmit) {
-          if (mountedRef.current) {
-            setRetryableDirectSave({
-              request,
-              revision: submittedRevision,
-              write: directWrite,
-            });
-          }
-        } else {
-          pendingDirectWriteRef.current = null;
-          if (mountedRef.current) setRetryableDirectSave(null);
+          onBlockWrites(app, {
+            outcome:
+              view.outcome === "rollback_failed"
+                ? "rollback_failed"
+                : "unknown",
+            stage: applyResult.receipt.stage,
+            reason: applyResult.receipt.reason,
+            beforeRevision: applyResult.receipt.beforeRevision,
+            paths: (summaryQuery.data?.writeTargets ?? []).map(
+              (item) => item.path,
+            ),
+          });
         }
         if (mountedRef.current) {
           setDirectOutcomeView(view);
@@ -852,7 +892,6 @@ export function ProviderPanel({
         return;
       }
       shouldClearApiKey = true;
-      pendingDirectWriteRef.current = null;
       markFirstUseGuideCompleted(queryClient, ports);
       if (isChangeSnapshotId(applyResult.snapshotId)) {
         notifyUndoableChange({
@@ -862,7 +901,6 @@ export function ProviderPanel({
         });
       }
       if (!mountedRef.current) return;
-      setRetryableDirectSave(null);
       setDirectOutcomeView(null);
       draftCommit.commitRevision(submittedRevision);
       if (submittedSnapshotRef.current) {
@@ -919,24 +957,16 @@ export function ProviderPanel({
       shouldClearApiKey = !view.keepDraftAndCredentials;
       if (view.blocksWrites) {
         keepWriteLock = true;
-        pendingDirectWriteRef.current = null;
-        onBlockWrites(app);
-        if (mountedRef.current) setRetryableDirectSave(null);
-      } else if (view.canRetrySameSubmit) {
-        pendingDirectWriteRef.current = {
-          revision: submittedRevision,
-          write: directWrite,
-        };
-        if (mountedRef.current) {
-          setRetryableDirectSave({
-            request,
-            revision: submittedRevision,
-            write: directWrite,
-          });
-        }
-      } else {
-        pendingDirectWriteRef.current = null;
-        if (mountedRef.current) setRetryableDirectSave(null);
+        onBlockWrites(app, {
+          outcome:
+            view.outcome === "rollback_failed" ? "rollback_failed" : "unknown",
+          ...(receipt?.stage ? { stage: receipt.stage } : {}),
+          ...(receipt?.reason ? { reason: receipt.reason } : {}),
+          beforeRevision: receipt?.beforeRevision ?? "unversioned",
+          paths: (summaryQuery.data?.writeTargets ?? []).map(
+            (item) => item.path,
+          ),
+        });
       }
       if (mountedRef.current) {
         setDirectOutcomeView(view);
@@ -1558,26 +1588,18 @@ export function ProviderPanel({
                   >
                     {showDirectDetails ? "收起设置信息" : "检查设置"}
                   </Button>
-                  {directOutcomeView.canRetrySameSubmit &&
-                  retryableDirectSave &&
-                  !writesBlocked ? (
+                  {directOutcomeView.canRetryFresh && !writesBlocked ? (
                     <Button
                       className="fy-control-button-primary"
                       disabled={busy}
-                      onClick={() =>
-                        void submit(
-                          retryableDirectSave.request,
-                          retryableDirectSave.revision,
-                          retryableDirectSave.write,
-                        )
-                      }
+                      onClick={requestSave}
                     >
                       重试
                     </Button>
                   ) : (
                     <Button
                       disabled={busy}
-                      onClick={() => void summaryQuery.refetch()}
+                      onClick={() => void handleRecheckDirect()}
                     >
                       重新检查
                     </Button>
@@ -1591,17 +1613,11 @@ export function ProviderPanel({
                   >
                     {showDirectDetails ? "收起详情" : "查看详情"}
                   </Button>
-                  {retryableDirectSave && !writesBlocked ? (
+                  {!writesBlocked ? (
                     <Button
                       className="fy-control-button-primary"
                       disabled={busy}
-                      onClick={() =>
-                        void submit(
-                          retryableDirectSave.request,
-                          retryableDirectSave.revision,
-                          retryableDirectSave.write,
-                        )
-                      }
+                      onClick={requestSave}
                     >
                       重试
                     </Button>
@@ -1618,7 +1634,7 @@ export function ProviderPanel({
                   <Button
                     className="fy-control-button-primary"
                     disabled={busy}
-                    onClick={() => void summaryQuery.refetch()}
+                    onClick={() => void handleRecheckDirect()}
                   >
                     重新检查
                   </Button>
@@ -1627,12 +1643,27 @@ export function ProviderPanel({
                 <Button
                   className="fy-control-button-primary"
                   disabled={busy}
-                  onClick={() => void summaryQuery.refetch()}
+                  onClick={() => void handleRecheckDirect()}
                 >
                   重新检查
                 </Button>
               )}
             </div>
+            {recheckFeedback && !recheckFeedback.ok ? (
+              <InlineNotice tone="warning">
+                <p>{recheckFeedback.message}</p>
+                {recheckFeedback.requiresExplicitConfirm ? (
+                  <div className="fy-models-actions">
+                    <Button
+                      disabled={busy}
+                      onClick={() => void handleConfirmDivergentDirect()}
+                    >
+                      我已核对文件，解除限制
+                    </Button>
+                  </div>
+                ) : null}
+              </InlineNotice>
+            ) : null}
             {showDirectDetails ? (
               <InlineNotice tone="info">
                 {directOutcomeView.stageLabel

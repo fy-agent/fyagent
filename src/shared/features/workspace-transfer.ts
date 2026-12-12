@@ -25,8 +25,26 @@ export class WorkspacePackExportError extends Error {
   }
 }
 
+function extractPathBasename(filePath: string): string {
+  const trimmed = filePath.trim().replace(/[\\/]+$/u, "");
+  const separatorIndex = Math.max(
+    trimmed.lastIndexOf("/"),
+    trimmed.lastIndexOf("\\"),
+  );
+  return separatorIndex >= 0 ? trimmed.slice(separatorIndex + 1) : trimmed;
+}
+
+/**
+ * Aligns with Rust `Path::extension()` semantics:
+ * a dotfile named exactly `.fyagent-pack` has no stem before the leading dot,
+ * so `Path::extension()` returns `None` and Rust appends `.fyagent-pack`.
+ */
 export function hasWorkspacePackExtension(filePath: string): boolean {
-  return filePath.trim().toLowerCase().endsWith(WORKSPACE_PACK_EXTENSION);
+  const base = extractPathBasename(filePath);
+  if (!base.toLowerCase().endsWith(WORKSPACE_PACK_EXTENSION)) {
+    return false;
+  }
+  return base.length > WORKSPACE_PACK_EXTENSION.length;
 }
 
 export function ensureWorkspacePackExtension(filePath: string): string {
@@ -35,6 +53,11 @@ export function ensureWorkspacePackExtension(filePath: string): string {
   return hasWorkspacePackExtension(trimmed)
     ? trimmed
     : `${trimmed}${WORKSPACE_PACK_EXTENSION}`;
+}
+
+export function normalizeExportPathKey(filePath: string): string {
+  const canonical = ensureWorkspacePackExtension(filePath).replace(/\\/gu, "/");
+  return /^[A-Za-z]:\//u.test(canonical) ? canonical.toLowerCase() : canonical;
 }
 
 export function normalizeWorkspacePackDefaultName(defaultName: string): string {
@@ -48,15 +71,78 @@ export function normalizeWorkspacePackDefaultName(defaultName: string): string {
     hasControl ||
     trimmed.includes("/") ||
     trimmed.includes("\\") ||
-    trimmed.includes(":")
+    trimmed.includes(":") ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.toLowerCase() === WORKSPACE_PACK_EXTENSION
   ) {
     return `fyagent-workspace${WORKSPACE_PACK_EXTENSION}`;
   }
   const withExt = ensureWorkspacePackExtension(trimmed);
-  if (withExt.length > 200) {
+  if (withExt.length > 200 || !hasWorkspacePackExtension(withExt)) {
     return `fyagent-workspace${WORKSPACE_PACK_EXTENSION}`;
   }
   return withExt;
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function parseWorkspacePackExportOutcome(
+  value: unknown,
+): WorkspacePackExportOutcome | null {
+  if (!isPlainRecord(value)) return null;
+  if (
+    typeof value.path !== "string" ||
+    value.path.trim().length === 0 ||
+    typeof value.packId !== "string" ||
+    value.packId.trim().length === 0 ||
+    !isNonNegativeSafeInteger(value.compressedBytes) ||
+    !isNonNegativeSafeInteger(value.uncompressedBytes) ||
+    typeof value.fileSha256 !== "string" ||
+    value.fileSha256.trim().length === 0 ||
+    typeof value.hasEncryptedSecrets !== "boolean" ||
+    !isPlainRecord(value.counts) ||
+    !Array.isArray(value.warnings) ||
+    !value.warnings.every((item) => typeof item === "string")
+  ) {
+    return null;
+  }
+  const counts = value.counts;
+  if (
+    !isNonNegativeSafeInteger(counts.models) ||
+    !isNonNegativeSafeInteger(counts.customTemplates) ||
+    !isNonNegativeSafeInteger(counts.mcpServers) ||
+    !isNonNegativeSafeInteger(counts.prompts) ||
+    !isNonNegativeSafeInteger(counts.skills) ||
+    !isNonNegativeSafeInteger(counts.sessionsIncluded) ||
+    !isNonNegativeSafeInteger(counts.sessionsExcluded)
+  ) {
+    return null;
+  }
+  return {
+    path: value.path,
+    packId: value.packId,
+    compressedBytes: value.compressedBytes,
+    uncompressedBytes: value.uncompressedBytes,
+    fileSha256: value.fileSha256,
+    hasEncryptedSecrets: value.hasEncryptedSecrets,
+    counts: {
+      models: counts.models,
+      customTemplates: counts.customTemplates,
+      mcpServers: counts.mcpServers,
+      prompts: counts.prompts,
+      skills: counts.skills,
+      sessionsIncluded: counts.sessionsIncluded,
+      sessionsExcluded: counts.sessionsExcluded,
+    },
+    warnings: value.warnings,
+  };
 }
 
 export function classifyWorkspacePackExportError(error: unknown): {

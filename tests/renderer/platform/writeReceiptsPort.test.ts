@@ -466,6 +466,65 @@ describe("#500 native write-receipt and export port contracts", () => {
         "Batch provider apply result is unavailable",
       );
 
+      // Inconsistent status: failed paired with confirmed receipt is rejected
+      invoke.mockResolvedValueOnce({
+        outcomes: [
+          {
+            target: "omp",
+            status: "failed",
+            message: "failed",
+            paths: ["~/.omp/agent/models.yml"],
+            receipt,
+          },
+        ],
+      });
+      await expect(port.applyBatchSetup(batchReq, write)).rejects.toThrow(
+        "Batch provider apply result is unavailable",
+      );
+
+      // Empty outcomes or missing requested target is rejected
+      invoke.mockResolvedValueOnce({ outcomes: [] });
+      await expect(port.applyBatchSetup(batchReq, write)).rejects.toThrow(
+        "Batch provider apply result is unavailable",
+      );
+
+      const twoTargetReq = {
+        apiKey: "batch-secret-key",
+        targets: [
+          batchReq.targets[0]!,
+          {
+            target: "codex" as const,
+            providerId: "fyagent-demo",
+            providerName: "Demo",
+            baseUrl: "https://example.invalid/v1",
+            modelId: "model-a",
+          },
+        ],
+      };
+      invoke.mockResolvedValueOnce({
+        outcomes: [
+          {
+            target: "omp",
+            status: "applied",
+            message: "ok",
+            paths: ["~/.omp/agent/models.yml"],
+            receipt,
+          },
+        ],
+      });
+      await expect(port.applyBatchSetup(twoTargetReq, write)).rejects.toThrow(
+        "Batch provider apply result is unavailable",
+      );
+
+      // Command-level reconciliation_required string becomes closed code
+      invoke.mockRejectedValueOnce("reconciliation_required");
+      await expect(port.applyBatchSetup(batchReq, write)).rejects.toMatchObject(
+        {
+          name: "BatchSetupCommandError",
+          code: "reconciliation_required",
+        },
+      );
+
       // Command-level replay/state string errors become closed BatchSetupCommandError without leaking raw text
       invoke.mockRejectedValueOnce("operation_conflict");
       await expect(port.applyBatchSetup(batchReq, write)).rejects.toMatchObject(
@@ -515,6 +574,21 @@ describe("#500 native write-receipt and export port contracts", () => {
         "pick_workspace_pack_export_path",
         { defaultName: "my-backup.fyagent-pack" },
       );
+
+      // Dotfile ".fyagent-pack" has no stem in Rust Path::extension(), falls back to valid filename
+      invoke.mockResolvedValueOnce("/tmp/fyagent-workspace.fyagent-pack");
+      await port.pickExportPath(".fyagent-pack");
+      expect(invoke).toHaveBeenLastCalledWith(
+        "pick_workspace_pack_export_path",
+        { defaultName: "fyagent-workspace.fyagent-pack" },
+      );
+
+      // Truncated outcome with only { path } must be rejected as workspace_pack_export_unknown
+      invoke.mockResolvedValueOnce({ path: "/tmp/a.fyagent-pack" });
+      await expect(port.exportPack(exportReq)).rejects.toMatchObject({
+        name: "WorkspacePackExportError",
+        code: "workspace_pack_export_unknown",
+      });
 
       invoke.mockRejectedValueOnce(
         "workspace_pack_overwrite_confirmation_required",

@@ -15,10 +15,7 @@ import type {
 import { CatalogDetail } from "../../shared/ui/catalog";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
-import {
-  extractTargetReceipt,
-  type WriteRequest,
-} from "../../shared/features/write-receipts";
+import { extractTargetReceipt } from "../../shared/features/write-receipts";
 import {
   Badge,
   InlineNotice,
@@ -55,8 +52,13 @@ import {
 import {
   buildOpenCodeWriteRequest,
   describeReceiptOutcome,
+  type BlockedWriteRecord,
   type WriteOutcomeView,
 } from "./writeReceipts";
+import {
+  reconcileTargetAuthority,
+  type TargetReconciliationResult,
+} from "./writeReconcile";
 
 const EMPTY_MODEL_IDS: readonly string[] = [];
 
@@ -71,11 +73,15 @@ type NoticeField =
 export function OpenCodeModelsPanel({
   active,
   writesBlocked,
+  blockedRecord,
   onBlockWrites,
+  onRecoverWrites,
 }: {
   active: boolean;
   writesBlocked: boolean;
-  onBlockWrites: () => void;
+  blockedRecord?: BlockedWriteRecord;
+  onBlockWrites: (record?: Omit<BlockedWriteRecord, "target">) => void;
+  onRecoverWrites?: () => void;
 }) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
@@ -114,18 +120,8 @@ export function OpenCodeModelsPanel({
   const [saveOutcomeView, setSaveOutcomeView] =
     useState<WriteOutcomeView | null>(null);
   const [showSaveDetails, setShowSaveDetails] = useState(false);
-  const [retryableSave, setRetryableSave] = useState<{
-    request: OpenCodeSaveModelsRequest;
-    write: WriteRequest;
-    submittedRevision: number;
-    key: string;
-    target: string;
-    snapshotRevision: string | null;
-  } | null>(null);
-  const pendingSaveWriteRef = useRef<{
-    key: string;
-    write: WriteRequest;
-  } | null>(null);
+  const [recheckFeedback, setRecheckFeedback] =
+    useState<TargetReconciliationResult | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const deleteOriginRef = useRef<HTMLElement | null>(null);
   const writeLock = useRef(false);
@@ -165,12 +161,6 @@ export function OpenCodeModelsPanel({
     fetchedModels.revision === snapshotRevision
       ? fetchedModels
       : null;
-  const currentRetryableSave =
-    retryableSave &&
-    retryableSave.target === selectedTarget &&
-    retryableSave.snapshotRevision === snapshotRevision
-      ? retryableSave
-      : null;
   const candidateIds = (currentFetchedModels?.ids ?? []).filter(
     (id) => !modelIds.includes(id),
   );
@@ -195,10 +185,10 @@ export function OpenCodeModelsPanel({
   };
 
   const clearPendingSaveWrite = () => {
-    pendingSaveWriteRef.current = null;
-    setRetryableSave(null);
-    setSaveOutcomeView(null);
-    setShowSaveDetails(false);
+    if (!writesBlocked) {
+      setSaveOutcomeView(null);
+      setShowSaveDetails(false);
+    }
   };
 
   const setApiKey = (value: string) => {
@@ -222,7 +212,6 @@ export function OpenCodeModelsPanel({
 
   useEffect(() => {
     fetchEpoch.current += 1;
-    pendingSaveWriteRef.current = null;
   }, [active, selectedTarget, snapshotRevision]);
 
   const applyProviderSelection = (target: string) => {
@@ -253,6 +242,49 @@ export function OpenCodeModelsPanel({
       return !result.isError && result.data !== undefined;
     } catch {
       return false;
+    }
+  };
+
+  const handleRecheckBlocked = async () => {
+    if (writeLock.current || busy !== null) return;
+    setBusy("fetch");
+    setRecheckFeedback(null);
+    try {
+      const result = await reconcileTargetAuthority(
+        ports,
+        queryClient,
+        "opencode",
+        blockedRecord,
+      );
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        onRecoverWrites?.();
+        setSaveOutcomeView(null);
+        setShowSaveDetails(false);
+        dismiss("save");
+      } else {
+        setRecheckFeedback(result);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(null);
+    }
+  };
+
+  const handleConfirmDivergentOpenCode = async () => {
+    if (writeLock.current || busy !== null) return;
+    setBusy("fetch");
+    try {
+      const ok = await refreshAuthoritativeState();
+      if (!mountedRef.current) return;
+      if (ok) {
+        onRecoverWrites?.();
+        setRecheckFeedback(null);
+        setSaveOutcomeView(null);
+        setShowSaveDetails(false);
+        dismiss("save");
+      }
+    } finally {
+      if (mountedRef.current) setBusy(null);
     }
   };
 
@@ -409,8 +441,6 @@ export function OpenCodeModelsPanel({
   const saveRequest = async (
     request: OpenCodeSaveModelsRequest,
     submittedRevision: number,
-    submitKey: string,
-    reusedWrite?: WriteRequest,
   ) => {
     if (readOnlyProvider || writeLock.current || apiWritesBlocked) return;
     writeLock.current = true;
@@ -418,18 +448,13 @@ export function OpenCodeModelsPanel({
     clear();
     setSaveOutcomeView(null);
     setShowSaveDetails(false);
+    setRecheckFeedback(null);
     let saved = false;
     let shouldClearApiKey = false;
     let rereadNotice: { confirmed: Notice; unconfirmed: Notice } | null = null;
-    const initialWrite =
-      reusedWrite ??
-      (pendingSaveWriteRef.current?.key === submitKey
-        ? pendingSaveWriteRef.current.write
-        : buildOpenCodeWriteRequest(request));
-    pendingSaveWriteRef.current = { key: submitKey, write: initialWrite };
-    let activeRequest = request;
-    let activeWrite = initialWrite;
-    let activeSubmitKey = submitKey;
+    // Always mint a fresh WriteRequest (new operationId) for each new or retried user submit
+    // because Rust caches both Ok and Err outcomes per operationId.
+    const initialWrite = buildOpenCodeWriteRequest(request);
     try {
       let result = await ports.opencodeModels.saveModels(request, initialWrite);
       if (
@@ -442,13 +467,6 @@ export function OpenCodeModelsPanel({
           overwriteToken: result.token,
         };
         const overwriteWrite = buildOpenCodeWriteRequest(overwriteRequest);
-        activeRequest = overwriteRequest;
-        activeWrite = overwriteWrite;
-        activeSubmitKey = `${submitKey}:overwrite:${result.token}`;
-        pendingSaveWriteRef.current = {
-          key: activeSubmitKey,
-          write: overwriteWrite,
-        };
         result = await ports.opencodeModels.saveModels(
           overwriteRequest,
           overwriteWrite,
@@ -464,9 +482,16 @@ export function OpenCodeModelsPanel({
         });
         shouldClearApiKey = !view.keepDraftAndCredentials;
         if (view.blocksWrites) {
-          pendingSaveWriteRef.current = null;
-          setRetryableSave(null);
-          onBlockWrites();
+          onBlockWrites({
+            outcome:
+              view.outcome === "rollback_failed"
+                ? "rollback_failed"
+                : "unknown",
+            stage: result.receipt.stage,
+            reason: result.receipt.reason,
+            beforeRevision: result.receipt.beforeRevision,
+            paths: writeTargets.map((item) => item.path),
+          });
         }
         if (mountedRef.current) {
           setSaveOutcomeView(view);
@@ -486,8 +511,6 @@ export function OpenCodeModelsPanel({
         case "saved":
           saved = true;
           shouldClearApiKey = true;
-          pendingSaveWriteRef.current = null;
-          setRetryableSave(null);
           rereadNotice = {
             confirmed: {
               tone: "info",
@@ -502,8 +525,6 @@ export function OpenCodeModelsPanel({
           };
           break;
         case "concurrent_modification":
-          pendingSaveWriteRef.current = null;
-          setRetryableSave(null);
           rereadNotice = {
             confirmed: {
               tone: "warning",
@@ -518,8 +539,6 @@ export function OpenCodeModelsPanel({
           };
           break;
         case "overwrite_confirmation_required":
-          pendingSaveWriteRef.current = null;
-          setRetryableSave(null);
           rereadNotice = {
             confirmed: {
               tone: "error",
@@ -541,9 +560,7 @@ export function OpenCodeModelsPanel({
         code === "OPENCODE_OVERWRITE_TOKEN_EXPIRED" ||
         code === "OPENCODE_OVERWRITE_TOKEN_INVALID"
       ) {
-        pendingSaveWriteRef.current = null;
         if (mountedRef.current) {
-          setRetryableSave(null);
           rereadNotice = {
             confirmed: {
               tone: "error",
@@ -563,31 +580,17 @@ export function OpenCodeModelsPanel({
         });
         shouldClearApiKey = !view.keepDraftAndCredentials;
         if (view.blocksWrites) {
-          pendingSaveWriteRef.current = null;
-          onBlockWrites();
-          if (mountedRef.current) {
-            setRetryableSave(null);
-          }
-        } else if (view.canRetrySameSubmit) {
-          pendingSaveWriteRef.current = {
-            key: activeSubmitKey,
-            write: activeWrite,
-          };
-          if (mountedRef.current) {
-            setRetryableSave({
-              request: activeRequest,
-              write: activeWrite,
-              submittedRevision,
-              key: activeSubmitKey,
-              target: selectedTarget,
-              snapshotRevision: activeRequest.expectedRevision,
-            });
-          }
-        } else {
-          pendingSaveWriteRef.current = null;
-          if (mountedRef.current) {
-            setRetryableSave(null);
-          }
+          onBlockWrites({
+            outcome:
+              view.outcome === "rollback_failed"
+                ? "rollback_failed"
+                : "unknown",
+            ...(receipt?.stage ? { stage: receipt.stage } : {}),
+            ...(receipt?.reason ? { reason: receipt.reason } : {}),
+            beforeRevision:
+              receipt?.beforeRevision ?? request.expectedRevision ?? "missing",
+            paths: writeTargets.map((item) => item.path),
+          });
         }
         if (mountedRef.current) {
           setSaveOutcomeView(view);
@@ -613,7 +616,13 @@ export function OpenCodeModelsPanel({
             if (request.providerId !== null) setBaseUrl("");
           }
         } else {
-          onBlockWrites();
+          onBlockWrites({
+            outcome: "unknown",
+            stage: "Readback",
+            reason: "readback_failed",
+            beforeRevision: request.expectedRevision ?? "missing",
+            paths: writeTargets.map((item) => item.path),
+          });
         }
       }
       if (mountedRef.current && rereadNotice) {
@@ -644,10 +653,9 @@ export function OpenCodeModelsPanel({
     }
     const revision = draftCommit.captureRevision();
     const request = buildSaveRequest(draftIds);
-    const submitKey = `${revision}:${snapshot.revision ?? "missing"}:${selectedTarget}:${draftIds.join("\0")}`;
     setDraftModelIds(draftIds);
     setManualDraft("");
-    void saveRequest(request, revision, submitKey);
+    void saveRequest(request, revision);
   };
 
   const deleteExistingModel = async (modelId: string) => {
@@ -773,27 +781,18 @@ export function OpenCodeModelsPanel({
                 >
                   {showSaveDetails ? "收起设置信息" : "检查设置"}
                 </Button>
-                {saveOutcomeView.canRetrySameSubmit &&
-                currentRetryableSave &&
-                !apiWritesBlocked ? (
+                {saveOutcomeView.canRetryFresh && !apiWritesBlocked ? (
                   <Button
                     className="fy-control-button-primary"
                     disabled={busy !== null}
-                    onClick={() =>
-                      void saveRequest(
-                        currentRetryableSave.request,
-                        currentRetryableSave.submittedRevision,
-                        currentRetryableSave.key,
-                        currentRetryableSave.write,
-                      )
-                    }
+                    onClick={startSave}
                   >
                     重试
                   </Button>
                 ) : (
                   <Button
                     disabled={busy !== null}
-                    onClick={() => void refreshAuthoritativeState()}
+                    onClick={() => void handleRecheckBlocked()}
                   >
                     重新检查
                   </Button>
@@ -807,18 +806,11 @@ export function OpenCodeModelsPanel({
                 >
                   {showSaveDetails ? "收起详情" : "查看详情"}
                 </Button>
-                {currentRetryableSave && !apiWritesBlocked ? (
+                {!apiWritesBlocked ? (
                   <Button
                     className="fy-control-button-primary"
                     disabled={busy !== null}
-                    onClick={() =>
-                      void saveRequest(
-                        currentRetryableSave.request,
-                        currentRetryableSave.submittedRevision,
-                        currentRetryableSave.key,
-                        currentRetryableSave.write,
-                      )
-                    }
+                    onClick={startSave}
                   >
                     重试
                   </Button>
@@ -835,7 +827,7 @@ export function OpenCodeModelsPanel({
                 <Button
                   className="fy-control-button-primary"
                   disabled={busy !== null}
-                  onClick={() => void refreshAuthoritativeState()}
+                  onClick={() => void handleRecheckBlocked()}
                 >
                   重新检查
                 </Button>
@@ -844,12 +836,27 @@ export function OpenCodeModelsPanel({
               <Button
                 className="fy-control-button-primary"
                 disabled={busy !== null}
-                onClick={() => void refreshAuthoritativeState()}
+                onClick={() => void handleRecheckBlocked()}
               >
                 重新检查
               </Button>
             )}
           </div>
+          {recheckFeedback && !recheckFeedback.ok ? (
+            <InlineNotice tone="warning">
+              <p>{recheckFeedback.message}</p>
+              {recheckFeedback.requiresExplicitConfirm ? (
+                <div className="fy-models-actions">
+                  <Button
+                    disabled={busy !== null}
+                    onClick={() => void handleConfirmDivergentOpenCode()}
+                  >
+                    我已核对文件，解除限制
+                  </Button>
+                </div>
+              ) : null}
+            </InlineNotice>
+          ) : null}
           {showSaveDetails && snapshotQuery.data ? (
             <InlineNotice tone="info">
               {saveOutcomeView.stageLabel
@@ -862,7 +869,22 @@ export function OpenCodeModelsPanel({
       )}
       {writesBlocked && (
         <InlineNotice tone="warning">
-          当前设置状态待核对，已暂停修改。请重新打开模型页面后检查配置。
+          当前设置状态待核对，已暂停修改。
+          {onRecoverWrites ? (
+            <>
+              请点击“重新检查”核对最新配置。
+              <div className="fy-models-actions">
+                <Button
+                  disabled={busy !== null}
+                  onClick={() => void handleRecheckBlocked()}
+                >
+                  重新检查
+                </Button>
+              </div>
+            </>
+          ) : (
+            "请重新打开模型页面后检查配置。"
+          )}
         </InlineNotice>
       )}
 

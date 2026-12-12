@@ -34,6 +34,9 @@ export const TARGET_RECEIPT_REASONS = [
   "permission_denied",
   "storage_full",
   "worker_failed",
+  "batch_stopped",
+  "no_change",
+  "reconciliation_required",
 ] as const;
 export type KnownTargetReceiptReason = (typeof TARGET_RECEIPT_REASONS)[number];
 

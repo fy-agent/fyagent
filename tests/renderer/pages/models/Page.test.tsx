@@ -2836,7 +2836,7 @@ describe("production API presets", () => {
     expect(screen.queryByText("未能保存设置，已恢复原配置")).toBeNull();
     expect(screen.getByLabelText("API Key")).toHaveValue("grok-retry-secret-1");
 
-    // 2. Clicking 重试 reuses the exact same WriteRequest
+    // 2. Clicking 重试 mints a fresh operationId instead of replaying cached failure
     await user.click(screen.getByRole("button", { name: "重试" }));
     expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
     expect(screen.getByLabelText("API Key")).toHaveValue("grok-retry-secret-1");
@@ -2844,7 +2844,7 @@ describe("production API presets", () => {
       .calls[0]?.[2] as WriteRequest;
     const retryWrite = vi.mocked(ports.providers.applyQuickSetupWithResult).mock
       .calls[1]?.[2] as WriteRequest;
-    expect(retryWrite).toEqual(firstWrite);
+    expect(retryWrite.operationId).not.toBe(firstWrite.operationId);
 
     // 3. Editing form starts a new operationId; rollback_failed blocks writes and clears API key
     await user.type(screen.getByLabelText("模型 ID"), "-next");
@@ -2855,7 +2855,7 @@ describe("production API presets", () => {
     expect(screen.getByText("保存失败，且恢复原配置未完成")).toBeVisible();
     const thirdWrite = vi.mocked(ports.providers.applyQuickSetupWithResult).mock
       .calls[2]?.[2] as WriteRequest;
-    expect(thirdWrite.operationId).not.toBe(firstWrite.operationId);
+    expect(thirdWrite.operationId).not.toBe(retryWrite.operationId);
     expect(screen.getByLabelText("API Key")).toHaveValue("");
     expect(document.body.textContent).not.toContain("grok-retry-secret-1");
     expect(

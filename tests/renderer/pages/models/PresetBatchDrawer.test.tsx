@@ -137,7 +137,7 @@ describe("PresetBatchDrawer", () => {
     expect(subsetRetryWrite.operationId).not.toBe(firstBatchWrite.operationId);
   });
 
-  it("distinguishes per-target receipt outcomes, blocks blind retry on rollback_failed/unknown, and reuses WriteRequest on command-level lock_unavailable", async () => {
+  it("distinguishes per-target receipt outcomes, blocks blind retry on rollback_failed/unknown, and re-previews with new operationId on command-level lock_unavailable", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
 
@@ -158,6 +158,19 @@ describe("PresetBatchDrawer", () => {
       .mockRejectedValueOnce(new BatchSetupCommandError("lock_unavailable"))
       .mockResolvedValueOnce({
         outcomes: [
+          {
+            target: "workbuddy",
+            status: "applied" as const,
+            message: "ok",
+            paths: ["~/.workbuddy/models.json"],
+            receipt: {
+              targetId: "workbuddy",
+              stage: "Readback" as const,
+              reason: "confirmed",
+              outcome: "confirmed" as const,
+              beforeRevision: "unversioned",
+            },
+          },
           {
             target: "claude",
             status: "applied" as const,
@@ -234,18 +247,19 @@ describe("PresetBatchDrawer", () => {
     ).toBeVisible();
     expect(document.body.textContent).not.toContain("原文件未改动");
 
-    // 2. Retrying same submit reuses exact WriteRequest
-    await user.click(screen.getByRole("button", { name: "重试写入" }));
+    // 2. Manual retry re-previews and uses a NEW operationId (never replays cached failure)
+    await user.click(screen.getByRole("button", { name: "重新预览并重试" }));
     await screen.findByText("执行结果");
 
+    expect(ports.providers.previewBatchSetup).toHaveBeenCalledTimes(2);
     const firstWrite = vi.mocked(ports.providers.applyBatchSetup).mock
       .calls[0]?.[1] as WriteRequest;
     const secondWrite = vi.mocked(ports.providers.applyBatchSetup).mock
       .calls[1]?.[1] as WriteRequest;
-    expect(secondWrite).toEqual(firstWrite);
+    expect(secondWrite.operationId).not.toBe(firstWrite.operationId);
 
     // 3. Honest per-target badges: confirmed, not_written, rollback_failed, and legacy missing-receipt -> unknown
-    expect(screen.getByText("已生效")).toBeVisible();
+    expect(screen.getAllByText("已生效").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("本次未写入")).toBeVisible();
     expect(screen.getByText("恢复失败")).toBeVisible();
     expect(screen.getByText("结果待确认")).toBeVisible();
@@ -261,7 +275,7 @@ describe("PresetBatchDrawer", () => {
     expect(screen.getByRole("button", { name: "重新检查" })).toBeVisible();
   });
 
-  it("blocks further submits on command-level worker_failed until rechecked", async () => {
+  it("blocks further submits on command-level worker_failed and unlocks only targets whose authoritative reread succeeds", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
 
@@ -279,6 +293,52 @@ describe("PresetBatchDrawer", () => {
     ports.providers.applyBatchSetup = vi
       .fn()
       .mockRejectedValueOnce(new BatchSetupCommandError("worker_failed"));
+    ports.providers.getSummary = vi.fn(async (app) => ({
+      providers: {},
+      currentId: "",
+      writeTargets: [],
+      live: {
+        target: app,
+        state: "missing" as const,
+        exists: false as const,
+        connection: null,
+      },
+    }));
+    ports.workbuddy.getStatus = vi.fn(async () => ({
+      path: "~/.workbuddy/models.json",
+      backupPath: "~/.workbuddy/models.json.backup",
+      exists: true,
+      modelCount: 1,
+      revision: "wb-r1",
+      backupExists: false,
+      format: "objectRoot" as const,
+    }));
+    ports.workbuddy.getModelIds = vi.fn(async () => ({
+      ids: ["m1"],
+      revision: "wb-r1",
+    }));
+    ports.opencodeModels.getSnapshot = vi.fn(async () => ({
+      providers: [],
+      revision: "oc-r1",
+      path: "~/.config/opencode/opencode.json",
+      backupPath: "~/.config/opencode/opencode.json.backup",
+      exists: true,
+    }));
+    // Simulate omp read failing on first recheck, then succeeding on second recheck
+    ports.ompModels.readConfig = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("permission denied"))
+      .mockResolvedValueOnce({
+        profile: "default",
+        modelsPath: "~/.omp/agent/models.yml",
+        configPath: "~/.omp/agent/config.yml",
+        modelsRevision: "rev-m1",
+        configRevision: "rev-c1",
+        providers: [],
+        defaultModel: null,
+        modelsFileStatus: "ok" as const,
+        configFileStatus: "ok" as const,
+      });
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -305,11 +365,24 @@ describe("PresetBatchDrawer", () => {
     expect(await screen.findByText(/批量保存结果待确认/)).toBeVisible();
     expect(document.body.textContent).not.toContain("原文件未改动");
     expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "重试写入" })).toBeNull();
 
+    // First recheck: claude/codex/opencode succeed and unlock, omp fails and stays blocked!
+    await user.click(screen.getByRole("button", { name: "重新检查" }));
+    expect(
+      await screen.findByText(/重新读取该应用配置失败，仍保持写入限制/),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("checkbox", { name: "Oh My Pi (omp)" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "Claude Code" })).toBeEnabled();
+
+    // Second recheck: omp succeeds and unlocks too -> full preview ready again
     await user.click(screen.getByRole("button", { name: "重新检查" }));
     expect(
       await screen.findByRole("button", { name: "预览改动范围" }),
+    ).toBeEnabled();
+    expect(
+      screen.getByRole("checkbox", { name: "Oh My Pi (omp)" }),
     ).toBeEnabled();
   });
 

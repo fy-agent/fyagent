@@ -1,0 +1,209 @@
+import type { QueryClient } from "@tanstack/react-query";
+
+import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
+import type { FeaturePorts } from "../../shared/features/ports";
+import { featureKeys } from "../../shared/features/queries";
+import type {
+  BlockedModelTargetId,
+  BlockedWriteMap,
+  BlockedWriteRecord,
+} from "./writeReceipts";
+
+export interface TargetReconciliationResult {
+  readonly target: BlockedModelTargetId;
+  readonly ok: boolean;
+  readonly divergent?: boolean;
+  readonly requiresExplicitConfirm?: boolean;
+  readonly currentRevision?: string;
+  readonly message: string;
+}
+
+function hasCompletedUndoSinceBlock(
+  record: BlockedWriteRecord | undefined,
+): boolean {
+  if (typeof record?.undoEpochAtBlock !== "number") return false;
+  return getUndoEpochSnapshot() > record.undoEpochAtBlock;
+}
+
+export async function reconcileTargetAuthority(
+  ports: FeaturePorts,
+  queryClient: QueryClient,
+  target: BlockedModelTargetId,
+  record?: BlockedWriteRecord,
+): Promise<TargetReconciliationResult> {
+  const undoCompleted = hasCompletedUndoSinceBlock(record);
+  try {
+    if (target === "claude" || target === "codex" || target === "grokbuild") {
+      const summary = await ports.providers.getSummary(target);
+      queryClient.setQueryData(featureKeys.providerSummary(target), summary);
+      if (summary.live?.state === "unreadable") {
+        return {
+          target,
+          ok: false,
+          message: "当前配置文件无法正常读取，仍保持写入限制，请修复后再检查。",
+        };
+      }
+      if (record?.outcome === "rollback_failed" && !undoCompleted) {
+        return {
+          target,
+          ok: false,
+          divergent: true,
+          requiresExplicitConfirm: true,
+          message:
+            "已读取当前配置，但此前恢复未完成。请先通过变更历史恢复，或核对文件后确认解除限制。",
+        };
+      }
+      return {
+        target,
+        ok: true,
+        message: "已重新读取并核对当前配置，已解除写入限制。",
+      };
+    }
+
+    if (target === "opencode") {
+      const snapshot = await ports.opencodeModels.getSnapshot();
+      if (
+        !snapshot ||
+        typeof snapshot.path !== "string" ||
+        snapshot.path.trim().length === 0
+      ) {
+        return {
+          target,
+          ok: false,
+          message: "未能读取有效的 OpenCode 配置快照，仍保持写入限制。",
+        };
+      }
+      queryClient.setQueryData(featureKeys.openCodeModelSnapshot, snapshot);
+      const currentRevision = snapshot.revision ?? "missing";
+      if (record?.outcome === "rollback_failed") {
+        const matchesBaseline =
+          Boolean(record.beforeRevision) &&
+          record.beforeRevision === currentRevision;
+        if (!matchesBaseline && !undoCompleted) {
+          return {
+            target,
+            ok: false,
+            divergent: true,
+            requiresExplicitConfirm: true,
+            currentRevision,
+            message:
+              "当前 OpenCode 配置文件版本与保存前不一致，此前恢复未完成。请先通过变更历史恢复，或核对文件后确认解除限制。",
+          };
+        }
+      }
+      return {
+        target,
+        ok: true,
+        currentRevision,
+        message: "已重新读取并核对 OpenCode 配置，已解除写入限制。",
+      };
+    }
+
+    if (target === "omp") {
+      const read = await ports.ompModels.readConfig();
+      queryClient.setQueryData(featureKeys.ompConfig, read);
+      if (
+        read.modelsFileStatus === "invalidYaml" ||
+        read.configFileStatus === "invalidYaml" ||
+        read.modelsFileStatus === "legacyJsonOnly"
+      ) {
+        return {
+          target,
+          ok: false,
+          message:
+            "当前 omp 配置文件存在语法错误或未迁移状态，无法解除写入限制。",
+        };
+      }
+      const currentRevision = `${read.modelsRevision}|${read.configRevision}`;
+      if (record?.outcome === "rollback_failed") {
+        const matchesBaseline =
+          Boolean(record.beforeRevision) &&
+          record.beforeRevision === currentRevision;
+        if (!matchesBaseline && !undoCompleted) {
+          return {
+            target,
+            ok: false,
+            divergent: true,
+            requiresExplicitConfirm: true,
+            currentRevision,
+            message:
+              "当前 omp 配置文件版本与保存前不一致，可能存在部分写入或外部修改。请先点击“进入恢复”撤销快照，或核对文件后手动确认解除限制。",
+          };
+        }
+      }
+      return {
+        target,
+        ok: true,
+        currentRevision,
+        message: "已重新读取并核对 omp 配置，已解除写入限制。",
+      };
+    }
+
+    // workbuddy: both status and model IDs queries must succeed and match revision
+    const [status, modelIds] = await Promise.all([
+      ports.workbuddy.getStatus(),
+      ports.workbuddy.getModelIds(),
+    ]);
+    queryClient.setQueryData(featureKeys.workbuddyStatus, status);
+    queryClient.setQueryData(featureKeys.workbuddyModelIds, modelIds);
+    if (status.revision !== modelIds.revision) {
+      return {
+        target,
+        ok: false,
+        message: "WorkBuddy 配置状态与模型列表版本不一致，请稍后重新检查。",
+      };
+    }
+    const currentRevision = status.revision ?? "missing";
+    if (record?.outcome === "rollback_failed") {
+      const matchesBaseline =
+        Boolean(record.beforeRevision) &&
+        record.beforeRevision === currentRevision;
+      if (!matchesBaseline && !undoCompleted) {
+        return {
+          target,
+          ok: false,
+          divergent: true,
+          requiresExplicitConfirm: true,
+          currentRevision,
+          message:
+            "当前 WorkBuddy 配置文件版本与保存前不一致，此前恢复未完成。请核对文件后确认解除限制。",
+        };
+      }
+    }
+    return {
+      target,
+      ok: true,
+      currentRevision,
+      message: "已重新读取并核对 WorkBuddy 配置，已解除写入限制。",
+    };
+  } catch {
+    return {
+      target,
+      ok: false,
+      message: "重新读取该应用配置失败，仍保持写入限制，请检查文件权限后重试。",
+    };
+  }
+}
+
+export async function reconcileBlockedTargets(
+  ports: FeaturePorts,
+  queryClient: QueryClient,
+  targets: readonly BlockedModelTargetId[],
+  blockedMap: BlockedWriteMap,
+): Promise<TargetReconciliationResult[]> {
+  const uniqueTargets = [...new Set(targets)];
+  const results = await Promise.all(
+    uniqueTargets.map((target) =>
+      reconcileTargetAuthority(ports, queryClient, target, blockedMap[target]),
+    ),
+  );
+  await Promise.all([
+    queryClient.invalidateQueries({
+      queryKey: featureKeys.modelHealthOverview,
+    }),
+    queryClient.invalidateQueries({
+      queryKey: featureKeys.codexReloadStatus,
+    }),
+  ]);
+  return results;
+}

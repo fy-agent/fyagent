@@ -238,18 +238,31 @@ describe("ModelHealthDialog", () => {
       async (req: CloneModelConfigRequest) => {
         attempt += 1;
         return {
-          outcomes: req.destinationTargets.map((target) => ({
-            target,
-            status:
-              attempt === 1 && target === "workbuddy"
-                ? ("failed" as const)
-                : ("applied" as const),
-            message:
-              attempt === 1 && target === "workbuddy"
-                ? "写入失败，已自动回滚"
-                : "已克隆并生效",
-            paths: [`~/.config/${target}/config`],
-          })),
+          outcomes: req.destinationTargets.map((target) => {
+            const failed = attempt === 1 && target === "workbuddy";
+            return {
+              target,
+              status: failed ? ("failed" as const) : ("applied" as const),
+              message: failed ? "RAW-CLONE-LEAK" : "已克隆并生效",
+              paths: [`~/.config/${target}/config`],
+              receipt: failed
+                ? {
+                    targetId: target,
+                    stage: "Write" as const,
+                    reason: "write_failed",
+                    outcome: "rollback_verified" as const,
+                    beforeRevision: "unversioned",
+                    afterRevision: "unversioned",
+                  }
+                : {
+                    targetId: target,
+                    stage: "Readback" as const,
+                    reason: "confirmed",
+                    outcome: "confirmed" as const,
+                    beforeRevision: "unversioned",
+                  },
+            };
+          }),
         };
       },
     );
@@ -273,7 +286,8 @@ describe("ModelHealthDialog", () => {
     );
 
     await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
-    expect(await screen.findByText("失败已回滚")).toBeVisible();
+    expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
+    expect(document.body.textContent).not.toContain("RAW-CLONE-LEAK");
 
     await user.click(screen.getByRole("button", { name: "重试失败项 (1)" }));
     await waitFor(() =>
@@ -283,6 +297,7 @@ describe("ModelHealthDialog", () => {
       vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[1][0]
         .destinationTargets,
     ).toEqual(["workbuddy"]);
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(2);
   });
 
   it("pre-selects same-host targets for API key rotation, trims new key, and applies", async () => {
@@ -432,5 +447,57 @@ describe("ModelHealthDialog", () => {
         within(screen.getByTestId("health-row-claude")).queryByText(/接口连通/),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("preserves rotate API key and marks missing targets unknown when rotation returns incomplete outcomes", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    ports.providers.previewApiKeyRotation = vi.fn(
+      async (req: ApiKeyRotationPreviewRequest) => ({
+        items: req.targets.map((target) => ({
+          target,
+          paths: [`~/.config/${target}/config`],
+          baseUrl: "https://api.deepseek.com/v1",
+          modelId: "deepseek-chat",
+          ready: true,
+        })),
+      }),
+    );
+    // Requested 2 targets (claude, codex), only 1 returned
+    ports.providers.applyApiKeyRotation = vi.fn(async () => ({
+      outcomes: [
+        {
+          target: "claude" as const,
+          status: "applied" as const,
+          message: "ok",
+          paths: ["~/.claude/settings.json"],
+          receipt: {
+            targetId: "claude",
+            stage: "Readback" as const,
+            reason: "confirmed",
+            outcome: "confirmed" as const,
+            beforeRevision: "unversioned",
+          },
+        },
+      ],
+    }));
+
+    renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(
+      within(claudeRow).getByRole("button", { name: "轮换 Key" }),
+    );
+    const keyInput = screen.getByPlaceholderText("粘贴新的 API Key");
+    await user.type(keyInput, "sk-keep-on-truncated-outcome");
+    await user.click(screen.getByRole("button", { name: "预览轮换范围" }));
+    await screen.findByText("即将更新密钥的配置文件");
+    await user.click(screen.getByRole("button", { name: "确认一键轮换" }));
+
+    expect(await screen.findByText("结果待确认")).toBeVisible();
+    expect(keyInput).toHaveValue("sk-keep-on-truncated-outcome");
+    expect(screen.getByRole("checkbox", { name: "Codex" })).toBeDisabled();
   });
 });

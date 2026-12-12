@@ -7,7 +7,10 @@ import { PROMPT_APP_IDS } from "../types";
 import {
   classifyWorkspacePackExportError,
   ensureWorkspacePackExtension,
+  hasWorkspacePackExtension,
+  normalizeExportPathKey,
   normalizeWorkspacePackDefaultName,
+  parseWorkspacePackExportOutcome,
   type PackSectionCounts,
   type RemotePathMapping,
   type RemotePushApplyResult,
@@ -383,6 +386,17 @@ export function WorkspaceTransferDialog({
   } | null>(null);
   const [exportPreviewTick, setExportPreviewTick] = useState(0);
   const [exportRun, setExportRun] = useState<ExportRunState>({ kind: "idle" });
+  const [unresolvedExports, setUnresolvedExports] = useState<
+    Record<
+      string,
+      {
+        readonly key: string;
+        readonly targetPath: string;
+        readonly fileName: string;
+        readonly inspectFailed?: boolean;
+      }
+    >
+  >({});
   const [exportInFlight, setExportInFlight] = useState(false);
   const [copyPathState, setCopyPathState] = useState<
     "idle" | "copied" | "failed"
@@ -609,13 +623,18 @@ export function WorkspaceTransferDialog({
     }
   }, [exportRun]);
 
+  const unresolvedExportList = Object.values(unresolvedExports);
+  const hasUnresolvedExports = unresolvedExportList.length > 0;
+
   const updateExportOption = <K extends keyof WorkspacePackExportOptions>(
     key: K,
     value: WorkspacePackExportOptions[K],
   ) => {
     if (exportInFlightRef.current) return;
     setExportOptions((prev) => ({ ...prev, [key]: value }));
-    setExportRun({ kind: "idle" });
+    setExportRun((current) =>
+      current.kind === "unknown" ? current : { kind: "idle" },
+    );
     setCopyPathState("idle");
   };
 
@@ -643,27 +662,35 @@ export function WorkspaceTransferDialog({
     }, 2400);
   };
 
+  const recordUnresolvedExport = (targetPath: string) => {
+    const finalPath = ensureWorkspacePackExtension(targetPath);
+    const key = normalizeExportPathKey(finalPath);
+    const fileName = extractFileName(finalPath);
+    setUnresolvedExports((prev) => ({
+      ...prev,
+      [key]: { key, targetPath: finalPath, fileName },
+    }));
+    setExportRun({ kind: "unknown", targetPath: finalPath, fileName });
+  };
+
   const executeExportToPath = async (
     targetPath: string,
     options: WorkspacePackExportOptions,
     passphrase: string | null,
     runId: number,
+    overwriteConfirmed = false,
   ) => {
     setExportRun({ kind: "exporting" });
     try {
-      const outcome = await ports.workspaceTransfer.exportPack({
+      const rawOutcome = await ports.workspaceTransfer.exportPack({
         targetPath,
         options,
         passphrase,
       });
       if (!mountedRef.current || runId !== exportRunIdRef.current) return;
-      if (typeof outcome?.path !== "string" || !outcome.path.trim()) {
-        const finalPath = ensureWorkspacePackExtension(targetPath);
-        setExportRun({
-          kind: "unknown",
-          targetPath: finalPath,
-          fileName: extractFileName(finalPath),
-        });
+      const outcome = parseWorkspacePackExportOutcome(rawOutcome);
+      if (!outcome) {
+        recordUnresolvedExport(targetPath);
         return;
       }
       setExportRun({ kind: "succeeded", outcome });
@@ -675,6 +702,14 @@ export function WorkspaceTransferDialog({
         classified.code === "workspace_pack_overwrite_confirmation_required"
       ) {
         const finalPath = ensureWorkspacePackExtension(targetPath);
+        if (overwriteConfirmed && hasWorkspacePackExtension(targetPath)) {
+          setExportRun({
+            kind: "failed",
+            message:
+              "目标文件名无法直接覆盖确认，请重新选择带有效文件名的 .fyagent-pack 路径。",
+          });
+          return;
+        }
         setExportRun({
           kind: "confirm_overwrite",
           targetPath: finalPath,
@@ -684,12 +719,7 @@ export function WorkspaceTransferDialog({
         return;
       }
       if (classified.code === "workspace_pack_export_unknown") {
-        const finalPath = ensureWorkspacePackExtension(targetPath);
-        setExportRun({
-          kind: "unknown",
-          targetPath: finalPath,
-          fileName: extractFileName(finalPath),
-        });
+        recordUnresolvedExport(targetPath);
         return;
       }
       setExportRun({
@@ -727,7 +757,25 @@ export function WorkspaceTransferDialog({
         await ports.workspaceTransfer.pickExportPath(defaultFileName);
       if (!mountedRef.current || runId !== exportRunIdRef.current) return;
       if (!targetPath) {
-        setExportRun({ kind: "cancelled" });
+        setExportRun(
+          hasUnresolvedExports
+            ? {
+                kind: "unknown",
+                targetPath: unresolvedExportList[0]!.targetPath,
+                fileName: unresolvedExportList[0]!.fileName,
+              }
+            : { kind: "cancelled" },
+        );
+        return;
+      }
+      const pickedKey = normalizeExportPathKey(targetPath);
+      const existingUnresolved = unresolvedExports[pickedKey];
+      if (existingUnresolved) {
+        setExportRun({
+          kind: "unknown",
+          targetPath: existingUnresolved.targetPath,
+          fileName: existingUnresolved.fileName,
+        });
         return;
       }
       await executeExportToPath(
@@ -735,6 +783,7 @@ export function WorkspaceTransferDialog({
         exportOptions,
         exportOptions.includeApiKeys ? exportPassphrase.trim() : null,
         runId,
+        false,
       );
     } catch {
       if (!mountedRef.current || runId !== exportRunIdRef.current) return;
@@ -767,6 +816,16 @@ export function WorkspaceTransferDialog({
       return;
     }
     const pending = exportRun;
+    const confirmedKey = normalizeExportPathKey(pending.targetPath);
+    const existingUnresolved = unresolvedExports[confirmedKey];
+    if (existingUnresolved) {
+      setExportRun({
+        kind: "unknown",
+        targetPath: existingUnresolved.targetPath,
+        fileName: existingUnresolved.fileName,
+      });
+      return;
+    }
     const runId = ++exportRunIdRef.current;
     exportInFlightRef.current = true;
     setExportInFlight(true);
@@ -776,6 +835,7 @@ export function WorkspaceTransferDialog({
         pending.options,
         pending.options.includeApiKeys ? exportPassphrase.trim() : null,
         runId,
+        true,
       );
     } finally {
       if (runId === exportRunIdRef.current) {
@@ -789,6 +849,7 @@ export function WorkspaceTransferDialog({
 
   const handleInspectExportedPath = async (targetPath: string) => {
     if (importBusy) return;
+    const key = normalizeExportPathKey(targetPath);
     setTab("import");
     const generation = ++importInspectGenerationRef.current;
     setImportBusy("inspecting");
@@ -807,6 +868,17 @@ export function WorkspaceTransferDialog({
       setImportPath(preview.path || targetPath);
       setImportPreview(preview);
       setImportFlags(initialImportFlagsForPreview(preview));
+      setUnresolvedExports((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setExportRun((current) =>
+        current.kind === "unknown" &&
+        normalizeExportPathKey(current.targetPath) === key
+          ? { kind: "idle" }
+          : current,
+      );
     } catch {
       if (generation !== importInspectGenerationRef.current) return;
       setImportPath(null);
@@ -814,12 +886,34 @@ export function WorkspaceTransferDialog({
       setImportError(
         "无法读取或校验目标迁移包，请检查该文件或换位置重新导出。",
       );
+      setUnresolvedExports((prev) => {
+        const existing = prev[key];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [key]: { ...existing, inspectFailed: true },
+        };
+      });
     } finally {
       if (generation === importInspectGenerationRef.current) {
         setImportInspectingPath(null);
         setImportBusy(false);
       }
     }
+  };
+
+  const handleDismissInspectedUnresolved = (key: string) => {
+    setUnresolvedExports((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setExportRun((current) =>
+      current.kind === "unknown" &&
+      normalizeExportPathKey(current.targetPath) === key
+        ? { kind: "idle" }
+        : current,
+    );
   };
 
   const handlePickImportFile = async () => {
@@ -1490,6 +1584,20 @@ export function WorkspaceTransferDialog({
                     >
                       换个位置重新导出
                     </Button>
+                    {unresolvedExports[
+                      normalizeExportPathKey(exportRun.targetPath)
+                    ]?.inspectFailed ? (
+                      <Button
+                        disabled={isExportRunning}
+                        onClick={() =>
+                          handleDismissInspectedUnresolved(
+                            normalizeExportPathKey(exportRun.targetPath),
+                          )
+                        }
+                      >
+                        我已核对损坏文件，解除限制
+                      </Button>
+                    ) : null}
                   </div>
                 </section>
               ) : exportRun.kind === "succeeded" ? (
@@ -1542,6 +1650,28 @@ export function WorkspaceTransferDialog({
                   </InlineNotice>
                 ))
               : null}
+            {hasUnresolvedExports && exportRun.kind !== "unknown" ? (
+              <InlineNotice tone="warning">
+                <div>
+                  <strong>仍有未核对的导出文件：</strong>
+                  <ul>
+                    {unresolvedExportList.map((entry) => (
+                      <li key={entry.key}>
+                        <code>{entry.targetPath}</code>{" "}
+                        <Button
+                          disabled={isExportRunning || Boolean(importBusy)}
+                          onClick={() =>
+                            void handleInspectExportedPath(entry.targetPath)
+                          }
+                        >
+                          检查该迁移包
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </InlineNotice>
+            ) : null}
             {exportRun.kind === "failed" ? (
               <InlineNotice tone="error">{exportRun.message}</InlineNotice>
             ) : null}
@@ -1705,8 +1835,7 @@ export function WorkspaceTransferDialog({
                       setExportPassphrase(e.target.value);
                       if (
                         exportRun.kind === "failed" ||
-                        exportRun.kind === "confirm_overwrite" ||
-                        exportRun.kind === "unknown"
+                        exportRun.kind === "confirm_overwrite"
                       ) {
                         setExportRun({ kind: "idle" });
                       }

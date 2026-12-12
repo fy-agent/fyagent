@@ -4,6 +4,7 @@ import {
   WorkspacePackExportError,
   classifyWorkspacePackExportError,
   normalizeWorkspacePackDefaultName,
+  parseWorkspacePackExportOutcome,
   type RemotePushApplyResult,
   type RemotePushPreviewResult,
   type RemotePushRequest,
@@ -28,15 +29,11 @@ import {
 function validateExportOutcome(
   outcome: WorkspacePackExportOutcome,
 ): WorkspacePackExportOutcome {
-  if (
-    typeof outcome !== "object" ||
-    outcome === null ||
-    typeof outcome.path !== "string" ||
-    outcome.path.trim().length === 0
-  ) {
+  const parsed = parseWorkspacePackExportOutcome(outcome);
+  if (!parsed) {
     throw new WorkspacePackExportError("workspace_pack_export_unknown");
   }
-  return outcome;
+  return parsed;
 }
 
 export function createWorkspaceTransferPort(): WorkspaceTransferPort {

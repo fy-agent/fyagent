@@ -41,20 +41,21 @@ function emptyOmpRead(overrides: Partial<OmpConfigRead> = {}): OmpConfigRead {
 
 function renderPanel(read: OmpConfigRead = emptyOmpRead()) {
   const ports = createBrowserFeaturePorts();
-  ports.ompModels.readConfig = vi.fn(async () => read);
+  let currentRead = read;
+  let lastPreviewProvider: OmpSavePreview["provider"] | null = null;
+  let lastPreviewDefaultModel: string | null = null;
+  let planCounter = 0;
+
+  ports.ompModels.readConfig = vi.fn(async () => currentRead);
   ports.ompModels.discoverCli = vi.fn(async () => ({
     detected: true,
     version: "18.12.5",
     executablePath: "~/.bun/bin/omp",
   }));
   ports.ompModels.previewSave = vi.fn(
-    async (req: OmpSaveRequest): Promise<OmpSavePreview> => ({
-      planId: "omp-plan:1",
-      planDigest: "digest-1",
-      profile: "default",
-      modelsPath: "~/.omp/agent/models.yml",
-      configPath: "~/.omp/agent/config.yml",
-      provider: {
+    async (req: OmpSaveRequest): Promise<OmpSavePreview> => {
+      planCounter += 1;
+      const provider = {
         id: req.provider.id,
         baseUrl: req.provider.baseUrl,
         api: req.provider.api,
@@ -65,19 +66,24 @@ function renderPanel(read: OmpConfigRead = emptyOmpRead()) {
           id: m.id,
           name: m.name ?? null,
         })),
-      },
-      defaultModel: req.defaultModel ?? null,
-      changedFiles: req.defaultModel ? ["models", "config"] : ["models"],
-      warnings: [],
-    }),
+      };
+      lastPreviewProvider = provider;
+      lastPreviewDefaultModel = req.defaultModel ?? null;
+      return {
+        planId: `omp-plan:${planCounter}`,
+        planDigest: `digest-${planCounter}`,
+        profile: "default",
+        modelsPath: "~/.omp/agent/models.yml",
+        configPath: "~/.omp/agent/config.yml",
+        provider,
+        defaultModel: req.defaultModel ?? null,
+        changedFiles: req.defaultModel ? ["models", "config"] : ["models"],
+        warnings: [],
+      };
+    },
   );
-  ports.ompModels.applySave = vi.fn(async () => ({
-    snapshotId: OMP_SNAPSHOT_ID,
-    modelsPath: "~/.omp/agent/models.yml",
-    configPath: "~/.omp/agent/config.yml",
-    modelsRevision: "rev-models-2",
-    configRevision: "rev-config-2",
-    provider: {
+  ports.ompModels.applySave = vi.fn(async () => {
+    const provider = lastPreviewProvider ?? {
       id: "fyagent-deepseek",
       baseUrl: "https://api.deepseek.com/v1",
       api: "openai-completions",
@@ -85,11 +91,33 @@ function renderPanel(read: OmpConfigRead = emptyOmpRead()) {
       hasApiKey: true,
       hasCommandKey: false,
       models: [{ id: "deepseek-chat", name: null }],
-    },
-    defaultModel: "fyagent-deepseek/deepseek-chat",
-    modelsWritten: true,
-    configWritten: true,
-  }));
+    };
+    const defaultModel =
+      lastPreviewDefaultModel ?? "fyagent-deepseek/deepseek-chat";
+    currentRead = {
+      ...currentRead,
+      modelsRevision: "rev-models-2",
+      configRevision: "rev-config-2",
+      modelsFileStatus: "ok",
+      configFileStatus: "ok",
+      providers: [
+        ...currentRead.providers.filter((item) => item.id !== provider.id),
+        provider,
+      ],
+      defaultModel,
+    };
+    return {
+      snapshotId: OMP_SNAPSHOT_ID,
+      modelsPath: "~/.omp/agent/models.yml",
+      configPath: "~/.omp/agent/config.yml",
+      modelsRevision: "rev-models-2",
+      configRevision: "rev-config-2",
+      provider,
+      defaultModel,
+      modelsWritten: true,
+      configWritten: true,
+    };
+  });
 
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -103,7 +131,12 @@ function renderPanel(read: OmpConfigRead = emptyOmpRead()) {
       </QueryClientProvider>
     </MemoryRouter>,
   );
-  return { ports };
+  return {
+    ports,
+    setCurrentRead: (next: OmpConfigRead) => {
+      currentRead = next;
+    },
+  };
 }
 
 describe("OmpModelsPanel", () => {
@@ -215,9 +248,9 @@ describe("OmpModelsPanel", () => {
     );
   });
 
-  it("honestly displays not_written and rollback_verified outcomes, preserves drafts, reuses WriteRequest on retry, and starts a new operation after edits", async () => {
+  it("honestly displays not_written and rollback_verified outcomes, preserves drafts, re-previews with a new operationId on manual retry", async () => {
     const user = userEvent.setup();
-    const { ports } = renderPanel(
+    const { ports, setCurrentRead } = renderPanel(
       emptyOmpRead({
         modelsRevision: "missing",
         configRevision: "missing",
@@ -245,24 +278,39 @@ describe("OmpModelsPanel", () => {
       .mockRejectedValueOnce(
         new OmpPortError("unknown", rollbackVerifiedReceipt),
       )
-      .mockResolvedValueOnce({
-        snapshotId: OMP_SNAPSHOT_ID,
-        modelsPath: "~/.omp/agent/models.yml",
-        configPath: "~/.omp/agent/config.yml",
-        modelsRevision: "rev-models-2",
-        configRevision: "rev-config-2",
-        provider: {
+      .mockImplementationOnce(async () => {
+        const provider = {
           id: "fyagent-retry",
           baseUrl: "https://api.deepseek.com/v1",
           api: "openai-completions",
           auth: "apiKey",
           hasApiKey: true,
           hasCommandKey: false,
-          models: [{ id: "deepseek-chat", name: null }],
-        },
-        defaultModel: null,
-        modelsWritten: true,
-        configWritten: false,
+          models: [
+            { id: "deepseek-chat", name: null },
+            { id: "deepseek-reasoner", name: null },
+          ],
+        };
+        setCurrentRead(
+          emptyOmpRead({
+            modelsRevision: "rev-models-2",
+            configRevision: "rev-config-2",
+            modelsFileStatus: "ok",
+            configFileStatus: "ok",
+            providers: [provider],
+          }),
+        );
+        return {
+          snapshotId: OMP_SNAPSHOT_ID,
+          modelsPath: "~/.omp/agent/models.yml",
+          configPath: "~/.omp/agent/config.yml",
+          modelsRevision: "rev-models-2",
+          configRevision: "rev-config-2",
+          provider,
+          defaultModel: null,
+          modelsWritten: true,
+          configWritten: false,
+        };
       });
 
     const idInput = await screen.findByPlaceholderText("例如 fyagent-deepseek");
@@ -281,7 +329,7 @@ describe("OmpModelsPanel", () => {
       "deepseek-chat{enter}",
     );
 
-    // 1. not_written -> honest copy, draft preserved, retry reuses exact WriteRequest
+    // 1. not_written -> honest copy, draft preserved, manual retry re-previews and mints a fresh operationId
     await user.click(screen.getByRole("button", { name: "保存并应用" }));
     expect(await screen.findByText("本次未写入")).toBeVisible();
     expect(document.body.textContent).not.toContain("原文件已保持不变");
@@ -291,13 +339,15 @@ describe("OmpModelsPanel", () => {
     expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
     expect(await screen.findByText("未能保存设置，已恢复原配置")).toBeVisible();
 
+    expect(ports.ompModels.previewSave).toHaveBeenCalledTimes(2);
     const firstWrite = vi.mocked(ports.ompModels.applySave).mock
       .calls[0]?.[1] as WriteRequest;
     const retryWrite = vi.mocked(ports.ompModels.applySave).mock
       .calls[1]?.[1] as WriteRequest;
-    expect(retryWrite).toEqual(firstWrite);
+    expect(retryWrite.operationId).not.toBe(firstWrite.operationId);
+    expect(retryWrite.previewId).toBe("omp-plan:2");
 
-    // 2. User edits draft -> starts a new operationId on next save
+    // 2. User edits draft -> starts another fresh preview & operationId on next save
     await user.type(
       screen.getByPlaceholderText(/输入模型 ID/),
       "deepseek-reasoner{enter}",
@@ -306,7 +356,7 @@ describe("OmpModelsPanel", () => {
     expect(await screen.findByText("已写入 omp 配置文件")).toBeVisible();
     const afterEditWrite = vi.mocked(ports.ompModels.applySave).mock
       .calls[2]?.[1] as WriteRequest;
-    expect(afterEditWrite.operationId).not.toBe(firstWrite.operationId);
+    expect(afterEditWrite.operationId).not.toBe(retryWrite.operationId);
   });
 
   it("blocks blind retries on rollback_failed and unknown outcomes until rechecked without leaking raw error text", async () => {
