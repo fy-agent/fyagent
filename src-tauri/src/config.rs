@@ -515,6 +515,8 @@ pub struct StagedWrite {
     parent: Parent,
     original: Option<Identity>,
     temporary: Identity,
+    original_hash: Option<String>,
+    temporary_hash: Option<String>,
 }
 impl StagedWrite {
     pub fn tmp_path(&self) -> &Path {
@@ -524,7 +526,9 @@ impl StagedWrite {
     fn verify(&self) -> Result<(), AppError> {
         self.parent
             .verify(self.path.parent().ok_or_else(invalid_path)?)?;
-        if self.parent.identity(&self.path)? != self.original
+        if pinned_digest(&self.parent, &self.tmp)? != self.temporary_hash
+            || pinned_digest(&self.parent, &self.path)? != self.original_hash
+            || self.parent.identity(&self.path)? != self.original
             || self.parent.identity(&self.tmp)? != Some(self.temporary)
         {
             return Err(AppError::Config("config_external_change".into()));
@@ -537,6 +541,8 @@ impl StagedWrite {
     }
 
     fn rename(&self) -> Result<(), AppError> {
+        #[cfg(test)]
+        recovery::edit_before_publication(&self.path);
         self.verify()?;
         rename_staged(&self.tmp, &self.path, &self.parent)
     }
@@ -585,7 +591,7 @@ impl StagedWrite {
     fn commit_managed(&self) -> Result<(), AppError> {
         self.verify()?;
         let bytes = zeroize::Zeroizing::new(read_user_file(&self.tmp)?.ok_or_else(invalid_path)?);
-        recovery::write_with(&self.path, Some(&bytes), |_, _| self.publish())?;
+        recovery::write_with(&self.path, Some(&bytes), |_, _, _, _, _| self.publish())?;
         // A no-op recovery write intentionally leaves its preimage unchanged.
         self.cleanup();
         Ok(())
@@ -612,6 +618,8 @@ pub(crate) fn commit_staged(tmp: &Path, path: &Path) -> Result<(), AppError> {
         path: path.to_path_buf(),
         original: parent.identity(path)?,
         temporary: parent.identity(tmp)?.ok_or_else(invalid_path)?,
+        original_hash: pinned_digest(&parent, path)?,
+        temporary_hash: pinned_digest(&parent, tmp)?,
         parent,
     }
     .commit_managed()
@@ -631,6 +639,24 @@ pub(crate) fn stage_write(
     validate_user_file_path(path)?;
     let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, true)?;
     let original = parent.identity(path)?;
+    let hash = pinned_digest(&parent, path)?;
+    stage_at(path, data, private, parent, original, hash)
+}
+
+fn pinned_digest(parent: &Parent, path: &Path) -> Result<Option<String>, AppError> {
+    let bytes = zeroize::Zeroizing::new(recovery::read_at(parent, path, 100 * 1024 * 1024)?);
+    Ok(recovery::digest(bytes.as_deref()))
+}
+
+fn stage_at(
+    path: &Path,
+    data: &[u8],
+    private: bool,
+    parent: Parent,
+    original: Option<Identity>,
+    original_hash: Option<String>,
+) -> Result<StagedWrite, AppError> {
+    parent.verify(path.parent().ok_or_else(invalid_path)?)?;
     let file_name = path
         .file_name()
         .ok_or_else(|| AppError::Config("无效的文件名".to_string()))?
@@ -688,6 +714,8 @@ pub(crate) fn stage_write(
         tmp,
         path: path.to_path_buf(),
         original,
+        original_hash,
+        temporary_hash: recovery::digest(Some(data)),
         temporary,
         parent,
     };

@@ -221,17 +221,50 @@ impl Parent {
         }
     }
 
-    pub(crate) fn remove_if_matches(&self, path: &Path, expected: Identity) {
-        if self.identity(path).ok() != Some(Some(expected)) {
-            return;
+    pub(crate) fn remove_checked(&self, path: &Path, expected: Identity) -> Result<(), AppError> {
+        if self.identity(path)? != Some(expected) {
+            return Err(AppError::Config("config_external_change".into()));
         }
+        let name = path.file_name().ok_or_else(rejected)?;
         #[cfg(target_os = "macos")]
-        if let Some(name) = path.file_name() {
-            let _ = rustix::fs::unlinkat(&self.handle, name, rustix::fs::AtFlags::empty());
+        {
+            rustix::fs::unlinkat(&self.handle, name, rustix::fs::AtFlags::empty())
+                .map_err(|e| AppError::io(path, e.into()))?;
+            self.handle.sync_all().map_err(|e| AppError::io(path, e))?;
         }
         #[cfg(target_os = "windows")]
-        if self.verify(&self.resolved).is_ok() {
-            let _ = fs::remove_file(path);
+        {
+            use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            };
+            let file = fs::OpenOptions::new()
+                .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.resolved.join(name))
+                .map_err(|e| AppError::io(path, e))?;
+            if Identity::of(&file).map_err(|e| AppError::io(path, e))? != expected {
+                return Err(AppError::Config("config_external_change".into()));
+            }
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: the live handle and correctly sized structure outlive the call.
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    std::ptr::from_ref(&disposition).cast(),
+                    std::mem::size_of_val(&disposition) as u32,
+                )
+            } == 0
+            {
+                return Err(AppError::io(path, std::io::Error::last_os_error()));
+            }
         }
+        Ok(())
+    }
+
+    pub(crate) fn remove_if_matches(&self, path: &Path, expected: Identity) {
+        let _ = self.remove_checked(path, expected);
     }
 }
