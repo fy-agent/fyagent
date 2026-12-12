@@ -1,5 +1,6 @@
 //! Shared in-process delivery boundary. Only native adapters hold payloads,
 //! runtime handles and authority. A renderer never submits evidence.
+mod deadline;
 pub mod graph;
 
 use crate::database::dao::delivery::Journal;
@@ -119,11 +120,11 @@ impl Prepared {
 
 /// Implementations must re-check target and grant atomically at the actual
 /// mutation boundary. Inspection and preparation never dispatch a request.
-pub trait DeliveryAdapter {
+pub trait DeliveryAdapter: Clone + Send + 'static {
     fn inspect(&self, action: &Action) -> Result<Inspection, DeliveryError>;
     fn prepare(&self, action: &Action) -> Result<(), DeliveryError>;
     /// Return Unknown for any ambiguity after the dispatch boundary.
-    fn deliver(&mut self, action: &Action) -> Evidence;
+    fn deliver(&mut self, action: &Action, deadline: std::time::Instant) -> Evidence;
     /// Read only. Never send, paste, change focus or materialize a new request.
     fn query_receipt(&self, action: &Action) -> Option<Evidence>;
 }
@@ -162,7 +163,12 @@ impl Action {
         Ok(caps)
     }
 
-    fn receipt(&self, caps: &Capabilities, evidence: Evidence) -> Receipt {
+    fn receipt(
+        &self,
+        has_receipt: bool,
+        evidence: Evidence,
+        authority: &dyn ReceiptAuthority,
+    ) -> Receipt {
         if evidence.action != *self {
             return Receipt::OutcomeUnknown;
         }
@@ -174,26 +180,47 @@ impl Action {
             (ActionKind::Configuration, Proof::Loaded(r)) if r == self.draft_revision => {
                 Receipt::Adopted
             }
-            (ActionKind::Task, Proof::TargetAccepted) if caps.has_receipt && caps.can_send => {
-                Receipt::Delivered
-            }
-            (ActionKind::Task, Proof::TerminalArtifact(id)) if caps.has_receipt && !id.is_nil() => {
+            (ActionKind::Task, Proof::TargetAccepted) if has_receipt => Receipt::Delivered,
+            (ActionKind::Task, Proof::TerminalArtifact(id))
+                if has_receipt
+                    && !id.is_nil()
+                    && authority.artifact(id).is_some_and(|a| {
+                        a.verified
+                            && a.artifact.id == id
+                            && a.project_id == self.project_id
+                            && a.source_action == self.idempotency_key
+                            && !a.location_ref.is_nil()
+                            && a.content_digest != [0; 32]
+                    }) =>
+            {
                 Receipt::Completed
             }
-            (ActionKind::Task, Proof::UserConfirmed) => Receipt::Completed,
+
             _ => Receipt::OutcomeUnknown,
         }
     }
 }
 
+/// Resolved from local project and approval state, independently from the
+/// sending adapter. History access must not require the old target to be live.
+pub trait ReceiptAuthority: Send {
+    fn authorize_read(&self, action: &Action) -> Result<(), DeliveryError>;
+    fn artifact(&self, id: Uuid) -> Option<graph::Artifact>;
+    fn consume_user_confirmation(&mut self, action: &Action) -> bool;
+}
+
 pub struct DeliveryService {
     journal: Journal,
+    authority: Box<dyn ReceiptAuthority>,
+    timeout: std::time::Duration,
 }
 
 impl DeliveryService {
-    pub fn open() -> Result<Self, DeliveryError> {
+    pub fn open(authority: Box<dyn ReceiptAuthority>) -> Result<Self, DeliveryError> {
         Ok(Self {
             journal: Journal::open(&crate::config::get_app_config_dir())?,
+            authority,
+            timeout: std::time::Duration::from_secs(8),
         })
     }
 
@@ -228,13 +255,19 @@ impl DeliveryService {
         if caps != prepared.capabilities {
             return Err(DeliveryError::Conflict);
         }
-        if !caps.can_send && action.kind == ActionKind::Task {
+        if !caps.can_send {
             return Err(DeliveryError::Unsupported);
         }
-        if !self.journal.claim(&action)? {
+        if !self.journal.claim(&action, caps.has_receipt)? {
             return self.query_receipt(adapter, &action);
         }
-        let receipt = action.receipt(&caps, adapter.deliver(&action));
+        let mut worker = adapter.clone();
+        let command = action.clone();
+        let Some(evidence) = deadline::run(self.timeout, move |end| worker.deliver(&command, end))
+        else {
+            return Ok(Receipt::OutcomeUnknown);
+        };
+        let receipt = action.receipt(caps.has_receipt, evidence, self.authority.as_ref());
         // A failed local acknowledgement after dispatch must never look retryable.
         Ok(self
             .journal
@@ -247,19 +280,41 @@ impl DeliveryService {
         adapter: &impl DeliveryAdapter,
         action: &Action,
     ) -> Result<Receipt, DeliveryError> {
+        self.authority.authorize_read(action)?;
         let current = self.journal.read(action)?.ok_or(DeliveryError::NotFound)?;
-        let caps = self.inspect(adapter, action)?;
         if matches!(
             current,
             Receipt::Adopted | Receipt::Completed | Receipt::Failed
-        ) || !caps.has_receipt
+        ) || !self.journal.can_query(action)?
         {
             return Ok(current);
         }
-        match adapter.query_receipt(action) {
-            Some(evidence) => self.journal.record(action, action.receipt(&caps, evidence)),
+        let worker = adapter.clone();
+        let original = action.clone();
+        let reply = deadline::run(self.timeout, move |_| worker.query_receipt(&original)).flatten();
+        self.authority.authorize_read(action)?;
+        match reply {
+            Some(evidence) => self.journal.record(
+                action,
+                action.receipt(true, evidence, self.authority.as_ref()),
+            ),
             None => Ok(current),
         }
+    }
+
+    pub fn confirm_completion(&mut self, action: &Action) -> Result<Receipt, DeliveryError> {
+        self.authority.authorize_read(action)?;
+        let current = self.journal.read(action)?.ok_or(DeliveryError::NotFound)?;
+        if action.kind != ActionKind::Task {
+            return Err(DeliveryError::Unsupported);
+        }
+        if !matches!(current, Receipt::OutcomeUnknown | Receipt::Delivered) {
+            return Ok(current);
+        }
+        if !self.authority.consume_user_confirmation(action) {
+            return Err(DeliveryError::Revoked);
+        }
+        self.journal.record(action, Receipt::Completed)
     }
 }
 

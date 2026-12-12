@@ -1,5 +1,8 @@
 use super::*;
-use std::cell::Cell;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use tempfile::TempDir;
 
 fn fixture() -> Action {
@@ -19,25 +22,28 @@ fn fixture() -> Action {
     }
 }
 
+#[derive(Clone)]
 struct Target {
     current: Action,
     caps: Capabilities,
-    calls: usize,
-    reads: Cell<usize>,
+    calls: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
     proof: Proof,
     reply: Option<Proof>,
     foreign: bool,
+    delay: std::time::Duration,
 }
 
 impl Target {
     fn new(action: &Action) -> Self {
         Self {
             current: action.clone(),
-            calls: 0,
-            reads: Cell::new(0),
+            calls: Arc::default(),
+            reads: Arc::default(),
             proof: Proof::Unknown,
             reply: None,
             foreign: false,
+            delay: std::time::Duration::ZERO,
             caps: Capabilities {
                 can_send: true,
                 has_receipt: true,
@@ -69,19 +75,69 @@ impl DeliveryAdapter for Target {
     fn prepare(&self, _: &Action) -> Result<(), DeliveryError> {
         Ok(())
     }
-    fn deliver(&mut self, _: &Action) -> Evidence {
-        self.calls += 1;
+    fn deliver(&mut self, _: &Action, expires: std::time::Instant) -> Evidence {
+        assert!(std::time::Instant::now() < expires);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
         self.evidence(self.proof)
     }
-    fn query_receipt(&self, _: &Action) -> Option<Evidence> {
-        self.reads.set(self.reads.get() + 1);
-        self.reply.map(|proof| self.evidence(proof))
+    fn query_receipt(&self, original: &Action) -> Option<Evidence> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.reply.map(|proof| {
+            if self.foreign {
+                self.evidence(proof)
+            } else {
+                Evidence {
+                    action: original.clone(),
+                    proof,
+                }
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+struct LocalAuthority {
+    result: Option<graph::Artifact>,
+    approved: Option<Action>,
+    revoked: bool,
+}
+
+impl ReceiptAuthority for LocalAuthority {
+    fn authorize_read(&self, _: &Action) -> Result<(), DeliveryError> {
+        if self.revoked {
+            Err(DeliveryError::Revoked)
+        } else {
+            Ok(())
+        }
+    }
+    fn artifact(&self, id: Uuid) -> Option<graph::Artifact> {
+        self.result.filter(|r| r.artifact.id == id)
+    }
+    fn consume_user_confirmation(&mut self, a: &Action) -> bool {
+        self.approved.take().as_ref() == Some(a)
+    }
+}
+
+fn verified_artifact(a: &Action) -> graph::Artifact {
+    graph::Artifact {
+        artifact: graph::RevisionRef {
+            id: Uuid::new_v4(),
+            revision: NonZeroU64::new(1).unwrap(),
+        },
+        project_id: a.project_id,
+        source_action: a.idempotency_key,
+        location_ref: Uuid::new_v4(),
+        content_digest: [8; 32],
+        verified: true,
     }
 }
 
 fn open(home: &TempDir) -> DeliveryService {
     DeliveryService {
         journal: Journal::open(home.path()).unwrap(),
+        authority: Box::<LocalAuthority>::default(),
+        timeout: std::time::Duration::from_millis(100),
     }
 }
 
@@ -113,13 +169,18 @@ fn lost_ack_reopens_only_the_original_receipt_without_dedup_support() {
         service.query_receipt(&target, &action),
         Ok(Receipt::Delivered)
     );
-    target.reply = Some(Proof::TerminalArtifact(Uuid::new_v4()));
+    let artifact = verified_artifact(&action);
+    service.authority = Box::new(LocalAuthority {
+        result: Some(artifact),
+        ..Default::default()
+    });
+    target.reply = Some(Proof::TerminalArtifact(artifact.artifact.id));
     assert_eq!(
         service.query_receipt(&target, &action),
         Ok(Receipt::Completed)
     );
-    assert_eq!(target.calls, 1);
-    assert_eq!(target.reads.get(), 4);
+    assert_eq!(target.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(target.reads.load(Ordering::SeqCst), 4);
 }
 
 #[test]
@@ -148,14 +209,14 @@ fn recheck_focus_grant_capabilities_and_canonical_binding_before_dispatch() {
         service.deliver(&mut target, ready),
         Err(DeliveryError::Conflict)
     );
-    assert_eq!(target.calls, 0);
+    assert_eq!(target.calls.load(Ordering::SeqCst), 0);
     target.caps.can_send = false;
     let draft = service.prepare(&target, &action).unwrap();
     assert_eq!(
         service.deliver(&mut target, draft),
         Err(DeliveryError::Unsupported)
     );
-    assert_eq!(target.calls, 0);
+    assert_eq!(target.calls.load(Ordering::SeqCst), 0);
     target.caps.can_send = true;
     target.proof = Proof::TargetAccepted;
     let ready = service.prepare(&target, &action).unwrap();
@@ -167,14 +228,14 @@ fn recheck_focus_grant_capabilities_and_canonical_binding_before_dispatch() {
         service.query_receipt(&target, &action),
         Ok(Receipt::OutcomeUnknown)
     );
-    assert_eq!(target.reads.get(), 0);
+    assert_eq!(target.reads.load(Ordering::SeqCst), 0);
     target.current.draft_id = Uuid::new_v4();
     let changed = service.prepare(&target, &target.current).unwrap();
     assert_eq!(
         service.deliver(&mut target, changed),
         Err(DeliveryError::Conflict)
     );
-    assert_eq!(target.calls, 1);
+    assert_eq!(target.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -214,8 +275,8 @@ fn interrupted_claim_reopens_unknown_and_takes_no_second_dispatch() {
     let mut target = Target::new(&action);
     let mut first = open(&home);
     let mut other = open(&home);
-    assert!(first.journal.claim(&action).unwrap());
-    assert!(!other.journal.claim(&action).unwrap());
+    assert!(first.journal.claim(&action, true).unwrap());
+    assert!(!other.journal.claim(&action, true).unwrap());
     drop(first);
     drop(other);
     let mut recovered = open(&home);
@@ -224,7 +285,7 @@ fn interrupted_claim_reopens_unknown_and_takes_no_second_dispatch() {
         recovered.deliver(&mut target, pending),
         Ok(Receipt::OutcomeUnknown)
     );
-    assert_eq!(target.calls, 0);
+    assert_eq!(target.calls.load(Ordering::SeqCst), 0);
     target.reply = Some(Proof::Rejected);
     assert_eq!(
         recovered.query_receipt(&target, &action),
@@ -254,8 +315,17 @@ fn reached_target_is_not_a_proof_of_completion_and_empty_evidence_is_ignored() {
     target.reply = Some(Proof::UserConfirmed);
     assert_eq!(
         service.query_receipt(&target, &action),
-        Ok(Receipt::Completed)
+        Ok(Receipt::Delivered)
     );
+    assert_eq!(
+        service.confirm_completion(&action),
+        Err(DeliveryError::Revoked)
+    );
+    service.authority = Box::new(LocalAuthority {
+        approved: Some(action.clone()),
+        ..Default::default()
+    });
+    assert_eq!(service.confirm_completion(&action), Ok(Receipt::Completed));
 }
 
 #[test]
@@ -364,4 +434,183 @@ fn missing_database_with_hot_journal_does_not_reinitialize_claims() {
     std::fs::write(&db, []).unwrap();
     assert!(Journal::open(home.path()).is_err());
     assert_eq!(std::fs::read(hot).unwrap(), b"fixture");
+}
+
+#[test]
+fn prior_receipts_survive_focus_and_revision_changes() {
+    let home = TempDir::new().unwrap();
+    let mut service = open(&home);
+    let a = fixture();
+    let mut t = Target::new(&a);
+    t.proof = Proof::Rejected;
+    let p = service.prepare(&t, &a).unwrap();
+    assert_eq!(service.deliver(&mut t, p), Ok(Receipt::Failed));
+    t.current.target_lock.revision = NonZeroU64::new(13);
+    assert_eq!(service.query_receipt(&t, &a), Ok(Receipt::Failed));
+}
+
+#[test]
+fn unindexed_artifact_never_proves_completion() {
+    let home = TempDir::new().unwrap();
+    let mut service = open(&home);
+    let a = fixture();
+    let mut t = Target::new(&a);
+    t.proof = Proof::TerminalArtifact(Uuid::new_v4());
+    let p = service.prepare(&t, &a).unwrap();
+    assert_eq!(service.deliver(&mut t, p), Ok(Receipt::OutcomeUnknown));
+}
+
+#[test]
+fn configuration_without_send_permission_cannot_change_target() {
+    let home = TempDir::new().unwrap();
+    let mut service = open(&home);
+    let mut a = fixture();
+    a.kind = ActionKind::Configuration;
+    let mut t = Target::new(&a);
+    t.caps.can_send = false;
+    t.proof = Proof::Loaded(a.draft_revision);
+    let p = service.prepare(&t, &a).unwrap();
+    assert_eq!(service.deliver(&mut t, p), Err(DeliveryError::Unsupported));
+    assert_eq!(t.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn losing_a_closed_database_is_not_a_new_installation() {
+    let home = TempDir::new().unwrap();
+    let a = fixture();
+    let mut service = open(&home);
+    assert!(service.journal.claim(&a, true).unwrap());
+    drop(service);
+    std::fs::remove_file(home.path().join("delivery-v1.sqlite3")).unwrap();
+    assert!(Journal::open(home.path()).is_err());
+}
+
+#[test]
+fn hung_adapter_cannot_block_caller_or_release_dispatch_key() {
+    let home = TempDir::new().unwrap();
+    let mut service = open(&home);
+    let a = fixture();
+    let mut t = Target::new(&a);
+    t.proof = Proof::TargetAccepted;
+    t.delay = std::time::Duration::from_millis(400);
+    let p = service.prepare(&t, &a).unwrap();
+    let start = std::time::Instant::now();
+    let result = service.deliver(&mut t, p);
+    assert!(start.elapsed() < std::time::Duration::from_millis(300));
+    assert_eq!(result, Ok(Receipt::OutcomeUnknown));
+    assert!(!service.journal.claim(&a, true).unwrap());
+}
+
+#[test]
+fn adapter_cannot_confirm_on_behalf_of_the_user() {
+    let home = TempDir::new().unwrap();
+    let mut service = open(&home);
+    let a = fixture();
+    let mut t = Target::new(&a);
+    t.caps.has_receipt = false;
+    t.proof = Proof::UserConfirmed;
+    let p = service.prepare(&t, &a).unwrap();
+    assert_eq!(service.deliver(&mut t, p), Ok(Receipt::OutcomeUnknown));
+}
+
+#[test]
+fn only_local_verified_artifacts_from_the_original_action_complete_a_task() {
+    let home = TempDir::new().unwrap();
+    let mut service = open(&home);
+    let a = fixture();
+    let mut target = Target::new(&a);
+    let ready = service.prepare(&target, &a).unwrap();
+    service.deliver(&mut target, ready).unwrap();
+    let proof = verified_artifact(&a);
+    target.reply = Some(Proof::TerminalArtifact(proof.artifact.id));
+    for invalid in [
+        graph::Artifact {
+            verified: false,
+            ..proof
+        },
+        graph::Artifact {
+            project_id: Uuid::new_v4(),
+            ..proof
+        },
+        graph::Artifact {
+            source_action: Uuid::new_v4(),
+            ..proof
+        },
+        graph::Artifact {
+            content_digest: [0; 32],
+            ..proof
+        },
+    ] {
+        service.authority = Box::new(LocalAuthority {
+            result: Some(invalid),
+            ..Default::default()
+        });
+        assert_eq!(
+            service.query_receipt(&target, &a),
+            Ok(Receipt::OutcomeUnknown)
+        );
+    }
+    service.authority = Box::new(LocalAuthority {
+        result: Some(proof),
+        ..Default::default()
+    });
+    assert_eq!(service.query_receipt(&target, &a), Ok(Receipt::Completed));
+    service.authority = Box::new(LocalAuthority {
+        revoked: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        service.query_receipt(&target, &a),
+        Err(DeliveryError::Revoked)
+    );
+}
+
+#[test]
+fn explicit_confirmation_after_loss_does_not_need_a_live_target() {
+    let home = TempDir::new().unwrap();
+    let mut service = open(&home);
+    let a = fixture();
+    let mut target = Target::new(&a);
+    target.caps.has_receipt = false;
+    let ready = service.prepare(&target, &a).unwrap();
+    assert_eq!(
+        service.deliver(&mut target, ready),
+        Ok(Receipt::OutcomeUnknown)
+    );
+    drop(service);
+    let mut service = open(&home);
+    service.authority = Box::new(LocalAuthority {
+        approved: Some(a.clone()),
+        ..Default::default()
+    });
+    assert_eq!(service.confirm_completion(&a), Ok(Receipt::Completed));
+    assert_eq!(target.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn receipt_lookup_is_bound_to_the_original_action_after_the_target_moves() {
+    let home = TempDir::new().unwrap();
+    let mut service = open(&home);
+    let a = fixture();
+    let mut target = Target::new(&a);
+    let ready = service.prepare(&target, &a).unwrap();
+    service.deliver(&mut target, ready).unwrap();
+    target.current.target_lock.revision = NonZeroU64::new(13);
+    target.reply = Some(Proof::TargetAccepted);
+    assert_eq!(service.query_receipt(&target, &a), Ok(Receipt::Delivered));
+    assert_eq!(target.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn replacing_the_journal_with_another_valid_database_blocks_new_requests() {
+    let first = TempDir::new().unwrap();
+    let second = TempDir::new().unwrap();
+    drop(open(&first));
+    drop(open(&second));
+    std::fs::copy(
+        second.path().join("delivery-v1.sqlite3"),
+        first.path().join("delivery-v1.sqlite3"),
+    )
+    .unwrap();
+    assert!(Journal::open(first.path()).is_err());
 }
