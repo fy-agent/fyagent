@@ -406,6 +406,8 @@ pub struct ManagedAuthConnectionActionPreview {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAuthMutationResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) removal: Option<service::removal::RemovalReceipt>,
     pub contract_version: u8,
     pub operation_id: String,
     pub outcome: ManagedAuthMutationOutcome,

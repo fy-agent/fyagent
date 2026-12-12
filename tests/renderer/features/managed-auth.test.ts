@@ -163,6 +163,28 @@ describe("managed auth wire contract", () => {
       accountId: OPENAI_ACCOUNT_ID,
       canApply: true,
     });
+    const removal = {
+      refresh: "completed",
+      connections: "completed",
+      nativeSignOut: "not_requested",
+      local: "completed",
+      serverRevocation: "unsupported",
+    };
+    expect(
+      parseManagedAuthMutationResult({ ...mutationResultFixture(), removal }),
+    ).toMatchObject({ removal });
+    for (const invalid of [
+      { ...removal, accessToken: "must-never-render" },
+      { ...removal, serverRevocation: "revoked" },
+      { ...removal, local: "unknown" },
+    ]) {
+      expect(() =>
+        parseManagedAuthMutationResult({
+          ...mutationResultFixture(),
+          removal: invalid,
+        }),
+      ).toThrow();
+    }
     expect(
       parseManagedAuthMutationResult(mutationResultFixture()),
     ).toMatchObject({

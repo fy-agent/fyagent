@@ -329,7 +329,16 @@ export interface ManagedAuthAccountRemovalPreview {
   reasonCodes: ManagedAuthReasonCode[];
 }
 
+export interface ManagedAuthRemovalReceipt {
+  refresh: "completed" | "unknown";
+  connections: "completed" | "unknown" | "not_started";
+  nativeSignOut: "not_requested";
+  local: "completed" | "unknown" | "not_started";
+  serverRevocation: "unsupported";
+}
+
 export interface ManagedAuthMutationResult {
+  removal?: ManagedAuthRemovalReceipt;
   contractVersion: typeof MANAGED_AUTH_CONTRACT_VERSION;
   operationId: string;
   outcome: ManagedAuthMutationOutcome;
@@ -1082,6 +1091,42 @@ export function parseManagedAuthConnectionPreview(
   };
 }
 
+function parseRemovalReceipt(
+  value: unknown,
+  outcome: ManagedAuthMutationOutcome,
+): ManagedAuthRemovalReceipt {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, [
+      "refresh",
+      "connections",
+      "nativeSignOut",
+      "local",
+      "serverRevocation",
+    ]) ||
+    !isOneOf(value.refresh, ["completed", "unknown"] as const) ||
+    !isOneOf(value.connections, [
+      "completed",
+      "unknown",
+      "not_started",
+    ] as const) ||
+    !isOneOf(value.local, ["completed", "unknown", "not_started"] as const) ||
+    value.nativeSignOut !== "not_requested" ||
+    value.serverRevocation !== "unsupported" ||
+    (value.refresh === "completed") !== (value.connections !== "not_started") ||
+    (value.connections === "completed") !== (value.local !== "not_started") ||
+    (outcome === "completed") !== (value.local === "completed")
+  )
+    dataError();
+  return {
+    refresh: value.refresh,
+    connections: value.connections,
+    nativeSignOut: value.nativeSignOut,
+    local: value.local,
+    serverRevocation: value.serverRevocation,
+  };
+}
+
 export function parseManagedAuthMutationResult(
   value: unknown,
 ): ManagedAuthMutationResult {
@@ -1093,6 +1138,7 @@ export function parseManagedAuthMutationResult(
       "outcome",
       "overview",
       "pendingRestartConsumers",
+      ...("removal" in value ? ["removal"] : []),
       "reasonCode",
     ]) ||
     value.contractVersion !== MANAGED_AUTH_CONTRACT_VERSION ||
@@ -1122,6 +1168,9 @@ export function parseManagedAuthMutationResult(
     outcome: value.outcome,
     overview: parseManagedAuthOverview(value.overview),
     pendingRestartConsumers,
+    ...("removal" in value
+      ? { removal: parseRemovalReceipt(value.removal, value.outcome) }
+      : {}),
     reasonCode: value.reasonCode,
   };
 }

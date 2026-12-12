@@ -247,12 +247,28 @@ fn new_generation_during_http_is_not_used_as_a_fallback() {
             .unwrap();
             // Simulate an authoritative external generation change while the
             // exchange is in flight; normal callers use the same lock.
+            let next = credential.secret_handle.rotate();
+            service
+                .secrets
+                .replace_reserved(
+                    &credential.secret_handle,
+                    &next,
+                    bundle.encode().unwrap(),
+                    SecretPurpose::ManagedOAuthCredential,
+                )
+                .unwrap();
             assert!(service
-                .replace_bundle_cas_locked(
+                .repository
+                .update_secret_cas(
                     &credential.credential_id,
                     credential.generation,
                     RefreshOwner::Fyagent,
-                    bundle,
+                    credential.generation + 1,
+                    next.version(),
+                    None,
+                    CredentialStatus::Ready,
+                    chrono::Utc::now().timestamp(),
+                    None,
                 )
                 .unwrap());
             Ok(grant("stale-access"))
@@ -317,4 +333,136 @@ fn current_status_revocation_is_checked_before_cached_access_can_escape() {
             .await;
         assert!(matches!(result, Err(ManagedAuthCoreError::Conflict)));
     });
+}
+
+// Re-create a stale business database and even put its old credential bytes
+// back. The independent OS authority store must still refuse the stale grant.
+fn restore_old_grant(deleted: bool, copy_authority: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let original = ManagedAuthService::new(
+        Arc::new(Database::memory().unwrap()),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    let credential = original.provision_legacy_credential(input()).unwrap();
+    let row = original
+        .repository
+        .list_all_credentials()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let backup = Database::memory().unwrap();
+    backup
+        .managed_auth_begin_provisioning(&NewCredential {
+            identity: row.identity,
+            credential: row.credential,
+        })
+        .unwrap();
+    let bytes = original
+        .readback_bundle(&credential.secret_handle)
+        .unwrap()
+        .encode()
+        .unwrap();
+    if deleted {
+        original.remove_credential_record(&credential).unwrap();
+    } else if copy_authority {
+        let _ = runtime().block_on(original.resolve_credential_access_with(
+            credential.clone(),
+            None,
+            |_, _| async { Err(ProxyRefreshFailure::Terminal) },
+        ));
+    }
+    let restored = ManagedAuthService::new(
+        Arc::new(backup),
+        SecretService::new(if copy_authority {
+            vault
+        } else {
+            MemorySecretBackend::new()
+        }),
+        dir.path().into(),
+    );
+    if deleted || !copy_authority {
+        restored
+            .secrets
+            .create_reserved(
+                &credential.secret_handle,
+                bytes,
+                SecretPurpose::ManagedOAuthCredential,
+            )
+            .unwrap();
+    }
+    restored.recover_credentials().unwrap();
+    let sent = AtomicUsize::new(0);
+    let result = runtime().block_on(restored.resolve_credential_access_with(
+        credential,
+        None,
+        |_, _| async {
+            sent.fetch_add(1, Ordering::SeqCst);
+            Ok(grant("stale"))
+        },
+    ));
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+    assert!(result.is_err());
+}
+
+#[test]
+fn rollback_fence_refuses_restored_deleted_grant() {
+    restore_old_grant(true, true);
+}
+
+#[test]
+fn rollback_fence_refuses_restored_terminal_grant() {
+    restore_old_grant(false, true);
+}
+
+#[test]
+fn rollback_fence_refuses_grant_with_missing_authority() {
+    restore_old_grant(false, false);
+}
+
+#[test]
+fn rollback_fence_aborted_exchange_cannot_replay_on_restart() {
+    let (service, credential, _dir) = fixture();
+    runtime().block_on(async {
+        let (entered, started) = tokio::sync::oneshot::channel();
+        {
+            let attempt =
+                service.resolve_credential_access_with(credential.clone(), None, |_, _| async {
+                    entered.send(()).unwrap();
+                    std::future::pending().await
+                });
+            tokio::select! {
+                _ = started => {}
+                _ = attempt => panic!("unexpected completion"),
+            }
+        }
+        let result = service
+            .resolve_credential_access_with(credential, None, |_, _| async {
+                panic!("must not resend after an ambiguous network outcome")
+            })
+            .await;
+        assert!(result.is_err());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_publication_directory_refuses_exchange_before_network() {
+    use std::os::unix::fs::PermissionsExt;
+    let (service, credential, dir) = fixture();
+    let original = std::fs::metadata(dir.path()).unwrap().permissions();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let sent = AtomicUsize::new(0);
+    let result = runtime().block_on(service.resolve_credential_access_with(
+        credential,
+        None,
+        |_, _| async {
+            sent.fetch_add(1, Ordering::SeqCst);
+            Ok(grant("must-not-send"))
+        },
+    ));
+    std::fs::set_permissions(dir.path(), original).unwrap();
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+    assert!(result.is_err());
 }

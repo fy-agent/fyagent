@@ -226,6 +226,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         needs_restart: impl Fn() -> bool,
     ) -> Result<CodexProjectionOutcome, Reason> {
         let _operation = self.guard_codex_mutation()?;
+        let _authority = self.authority_lock().map_err(|e| e.reason_code())?;
         let path = self.codex_intent_path();
         let home = self.codex_home();
         let live = codex::observe_codex_home(&home);
@@ -254,6 +255,8 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         {
             return Err(STALE);
         }
+        fence::require(&self.secrets, &target.credential, GrantState::Active)
+            .map_err(|e| e.reason_code())?;
         let target_lock = self.refresh.lock_for(&target.credential.credential_id);
         let _incoming = target_lock
             .try_lock()
@@ -280,6 +283,10 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 Ok(row)
             })
             .transpose()?;
+        if let Some(row) = source {
+            fence::require(&self.secrets, &row.credential, GrantState::Active)
+                .map_err(|e| e.reason_code())?;
+        }
         let binding = self
             .repository
             .list_connections()
@@ -365,6 +372,16 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         if fs::read(&path).map_err(|_| UNKNOWN)? != encoded {
             return Err(UNKNOWN);
         }
+        // Persist the exact pre-handoff lineage, independent of the journal
+        // and SQLite. A restored intent cannot thaw a newer grant.
+        for c in std::iter::once(&target.credential).chain(outgoing) {
+            self.publish_grant_state(
+                c,
+                GrantState::Active,
+                GrantState::Transferring(intent.operation),
+            )
+            .map_err(|e| e.reason_code())?;
+        }
         let mut freeze = vec![(&target.credential, RefreshOwner::Unavailable)];
         if let Some(old) = outgoing {
             freeze.push((old, RefreshOwner::Unavailable));
@@ -431,6 +448,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             return Ok(());
         }
         let _operation = self.lock_codex_handoff()?;
+        let _authority = self.authority_lock().map_err(|e| e.reason_code())?;
         let file = File::open(path).map_err(|_| UNKNOWN)?;
         if !file.metadata().map_err(|_| UNKNOWN)?.is_file() {
             return Err(STALE);
@@ -555,6 +573,30 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         };
         let done = incoming.credential.refresh_owner == to
             && outgoing.is_none_or(|row| row.credential.refresh_owner == from);
+        let pending = GrantState::Transferring(intent.operation);
+        let mut transitions = Vec::new();
+        for (row, old, prior, final_owner) in
+            std::iter::once((incoming, &intent.incoming, RefreshOwner::Fyagent, to)).chain(
+                outgoing
+                    .zip(intent.outgoing.as_ref())
+                    .map(|(r, l)| (r, l, RefreshOwner::CodexNative, from)),
+            )
+        {
+            let mut previous = row.credential.clone();
+            previous.refresh_owner = prior;
+            previous.generation = old.generation;
+            previous.secret_handle = SecretHandle::new(
+                previous.secret_handle.secret_ref().clone(),
+                SecretVersion::parse(&old.version).map_err(|_| STALE)?,
+            );
+            let mut resolved = row.credential.clone();
+            resolved.refresh_owner = final_owner;
+            if done && fence::require(&self.secrets, &resolved, GrantState::Active).is_ok() {
+                continue;
+            }
+            fence::require(&self.secrets, &previous, pending).map_err(|_| STALE)?;
+            transitions.push((previous, resolved));
+        }
         if !done {
             if incoming.credential.refresh_owner != RefreshOwner::Unavailable
                 || outgoing.is_some_and(|r| r.credential.refresh_owner != RefreshOwner::Unavailable)
@@ -571,6 +613,16 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             self.repository
                 .transition_codex_owners(&changes, binding.as_ref())
                 .map_err(|e| e.reason_code())?;
+        }
+        for (prior, resolved) in transitions {
+            fence::advance(
+                &self.secrets,
+                &resolved,
+                Some((&prior, pending)),
+                GrantState::Active,
+                false,
+            )
+            .map_err(|e| e.reason_code())?;
         }
         fs::remove_file(self.codex_intent_path()).map_err(|_| UNKNOWN)
     }

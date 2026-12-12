@@ -610,7 +610,20 @@ pub(crate) async fn refresh_oauth_grant_at(
         let invalid_grant = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .is_some_and(|value| {
-                value.get("error").and_then(serde_json::Value::as_str) == Some("invalid_grant")
+                matches!(
+                    value
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| value
+                            .pointer("/error/code")
+                            .and_then(serde_json::Value::as_str)),
+                    Some(
+                        "invalid_grant"
+                            | "refresh_token_reused"
+                            | "refresh_token_expired"
+                            | "refresh_token_invalidated"
+                    )
+                )
             });
         return Err(if invalid_grant {
             OpenAiOAuthError::RefreshTokenInvalid
@@ -762,6 +775,9 @@ mod tests {
     async fn refresh_http_distinguishes_invalid_grant_from_transient_failures() {
         for (status, body, terminal) in [
             (400, r#"{"error":"invalid_grant"}"#, true),
+            (400, r#"{"error":"refresh_token_reused"}"#, true),
+            (400, r#"{"error":{"code":"refresh_token_reused"}}"#, true),
+            (403, r#"{"error":"TOS_VIOLATION"}"#, true),
             (400, r#"{"error":"invalid_request"}"#, false),
             (400, "invalid JSON", false),
             (401, "invalid JSON", true),
