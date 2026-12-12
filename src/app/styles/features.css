@@ -381,6 +381,64 @@
   height: 20px;
   object-fit: contain;
 }
+:root[data-theme="dark"] .fy-feature-assignment-icon[data-monochrome="true"] {
+  padding: 2px;
+  border-radius: var(--fy-radius-checkbox);
+  background: var(--fy-brand-badge-surface);
+  box-shadow: inset 0 0 0 1px var(--fy-brand-badge-border);
+}
+:root[data-theme="dark"]
+  :is(
+    [data-agent-id="codex"],
+    [data-agent-id="grokbuild"],
+    [data-agent-id="opencode"],
+    [data-testid="model-target-codex"],
+    [data-testid="model-target-grokbuild"],
+    [data-testid="model-target-opencode"],
+    [aria-label="Codex 配置"],
+    [aria-label="Grok Build 配置"],
+    [aria-label="OpenCode 配置"]
+  )
+  .fy-catalog-brand-frame,
+:root[data-theme="dark"]
+  .fy-catalog-brand-frame:has(
+    > img[src*="codex"],
+    > img[src*="grokbuild"],
+    > img[src*="opencode"],
+    > img[src*="OpenAI"],
+    > img[src*="Grok"],
+    > img[src*="211E1E"]
+  ) {
+  border-radius: var(--fy-radius-brand);
+  background: var(--fy-brand-badge-surface);
+  box-shadow: inset 0 0 0 1px var(--fy-brand-badge-border);
+}
+:root[data-theme="dark"]
+  :is(
+    [data-agent-id="codex"],
+    [data-agent-id="grokbuild"],
+    [data-agent-id="opencode"],
+    [data-testid="model-target-codex"],
+    [data-testid="model-target-grokbuild"],
+    [data-testid="model-target-opencode"],
+    [aria-label="Codex 配置"],
+    [aria-label="Grok Build 配置"],
+    [aria-label="OpenCode 配置"]
+  )
+  .fy-catalog-brand-frame
+  .fy-catalog-brand-artwork,
+:root[data-theme="dark"]
+  .fy-catalog-brand-frame:has(
+    > img[src*="codex"],
+    > img[src*="grokbuild"],
+    > img[src*="opencode"],
+    > img[src*="OpenAI"],
+    > img[src*="Grok"],
+    > img[src*="211E1E"]
+  )
+  .fy-catalog-brand-artwork {
+  transform: scale(calc(var(--fy-catalog-optical-scale, 0.9) * 0.84));
+}
 .fy-feature-target-picker {
   display: grid;
   gap: 4px;

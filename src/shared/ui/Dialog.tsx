@@ -120,6 +120,7 @@ function DialogLayer({
   const originRetargetRef = useRef<(() => void) | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const restoreFrameRef = useRef<number | null>(null);
+  const pointerDismissRef = useRef(false);
   // A true→false→true cycle must not reuse an already-settled boolean key.
   const phase = useMemo(
     () => ({ present, reduce, mountVersion }),
@@ -327,6 +328,7 @@ function DialogLayer({
           )}
           {...(!description ? { "aria-describedby": undefined } : {})}
           onPointerDownCapture={(event) => {
+            pointerDismissRef.current = true;
             if (!interactive) {
               event.preventDefault();
               event.stopPropagation();
@@ -339,12 +341,14 @@ function DialogLayer({
             }
           }}
           onKeyDownCapture={(event) => {
+            pointerDismissRef.current = false;
             if (!interactive && event.key !== "Tab" && event.key !== "Escape") {
               event.preventDefault();
               event.stopPropagation();
             }
           }}
           onOpenAutoFocus={(event) => {
+            pointerDismissRef.current = false;
             if (restoreFrameRef.current !== null)
               window.cancelAnimationFrame(restoreFrameRef.current);
             const focused =
@@ -369,6 +373,7 @@ function DialogLayer({
             event.preventDefault();
             const origin = restoreFocusRef.current;
             const focusAtClose = document.activeElement;
+            const suppressFocusRing = pointerDismissRef.current;
             if (restoreFrameRef.current !== null)
               window.cancelAnimationFrame(restoreFrameRef.current);
             restoreFrameRef.current = window.requestAnimationFrame(() => {
@@ -400,6 +405,16 @@ function DialogLayer({
               );
               if (Array.from(dialogs).some((dialog) => !dialog.contains(node)))
                 return;
+              if (suppressFocusRing) {
+                node.dataset.fyPointerReturn = "true";
+                const clear = () => {
+                  delete node.dataset.fyPointerReturn;
+                  node.removeEventListener("blur", clear);
+                  node.removeEventListener("keydown", clear);
+                };
+                node.addEventListener("blur", clear, { once: true });
+                node.addEventListener("keydown", clear, { once: true });
+              }
               node.focus({ preventScroll: true });
             });
           }}

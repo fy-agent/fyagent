@@ -56,6 +56,24 @@
   min-height: 100%;
 }
 
+.fy-models-config-panel:has(> .fy-models-commit-heading) {
+  padding-top: 0;
+}
+
+.fy-models-config-panel
+  :is(
+    .fy-models-section,
+    .fy-models-existing,
+    .fy-models-draft,
+    .fy-control-field,
+    .fy-control-input,
+    .fy-control-select,
+    .fy-control-textarea,
+    .fy-models-feedback
+  ) {
+  scroll-margin-top: 96px;
+}
+
 .fy-models-config-heading {
   display: flex;
   flex-wrap: wrap;
@@ -68,13 +86,14 @@
   position: sticky;
   top: 0;
   z-index: 4;
-  margin: -14px -14px 0;
+  margin: 0 -14px 0;
   padding: 14px;
-  border-bottom: 1px solid var(--fy-border);
+  border-bottom: 1px solid var(--fy-border-strong);
   border-radius: var(--fy-radius-panel) var(--fy-radius-panel) 0 0;
-  background: var(--fy-surface);
-  backdrop-filter: blur(16px) saturate(1.12);
-  -webkit-backdrop-filter: blur(16px) saturate(1.12);
+  background: var(--fy-surface-opaque);
+  box-shadow: 0 4px 12px rgba(15, 36, 56, 0.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .fy-models-commit-heading[data-pending="true"] {
@@ -504,8 +523,13 @@
   width: 14px;
   height: 14px;
   flex: 0 0 auto;
-  border-radius: var(--fy-radius-compact);
+  border-radius: var(--fy-radius-checkbox);
   object-fit: contain;
+}
+
+:root[data-theme="dark"] .fy-models-chip-icon {
+  padding: 1px;
+  background: var(--fy-brand-badge-surface);
 }
 
 .fy-models-chip-select {
