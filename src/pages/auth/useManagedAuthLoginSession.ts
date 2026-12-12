@@ -20,8 +20,7 @@ function requestFromSnapshot(
   return {
     provider: snapshot.provider,
     purpose: snapshot.purpose,
-    consumer:
-      snapshot.purpose === "connect_consumer" ? snapshot.consumer : null,
+    consumer: snapshot.purpose === "save_only" ? null : snapshot.consumer,
     method: snapshot.method,
     accountId:
       snapshot.purpose === "reauthenticate" ? snapshot.accountId : null,
@@ -186,6 +185,7 @@ export function useManagedAuthLoginSession({
     const pollSeq = operationSeqRef.current;
 
     const poll = async () => {
+      if (disposed || pollSeq !== operationSeqRef.current) return;
       await fetchSessionOnce(polledSessionId);
       if (
         !disposed &&
@@ -310,6 +310,10 @@ export function useManagedAuthLoginSession({
         if (opSeq !== operationSeqRef.current) {
           return null;
         }
+        // A visibility read issued while the action was in flight still
+        // describes the previous login method.
+        ++readSeqRef.current;
+        inFlightReadRef.current = null;
         acceptSnapshot(next, opSeq);
         return next;
       } catch (cause) {

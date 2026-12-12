@@ -755,15 +755,19 @@ export function parseManagedAuthLoginSession(
     "expired",
   ];
   const terminal = terminalStages.includes(value.stage);
+  const cancellable =
+    !terminal &&
+    value.stage !== "saving_account" &&
+    value.stage !== "verifying";
   const retryStages: ManagedAuthLoginStage[] = ["failed", "expired"];
   if (
     value.terminal !== terminal ||
-    value.canCancel === terminal ||
+    value.canCancel !== cancellable ||
     value.canRetry !== retryStages.includes(value.stage) ||
     value.canSwitchToDeviceCode !==
       (value.provider === "openai" &&
         value.method === "browser_loopback" &&
-        !terminal) ||
+        cancellable) ||
     (value.method === "browser_loopback" &&
       (userCode !== null || verificationUri !== null || expiresAt !== null)) ||
     (value.method === "device_code" &&

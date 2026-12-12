@@ -453,6 +453,43 @@ describe("LoginDialog (#497 regressions)", () => {
     expect(g2Dialog).toHaveTextContent("xAI 设备码账号");
   });
 
+  it("honors current provider withdrawals after switching draft providers", async () => {
+    const user = userEvent.setup();
+    const overview = managedAuthOverviewFixture();
+    const ports = createBrowserFeaturePorts();
+    const controller = mockController();
+    const view = (disabled: boolean) => (
+      <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+        <FeatureProvider ports={ports}>
+          <LoginDialog
+            open
+            providers={
+              disabled
+                ? overview.providers.map((p) => ({
+                    ...p,
+                    available: false,
+                    loginMethods: [],
+                  }))
+                : overview.providers
+            }
+            connections={overview.connections}
+            initialConsumer={null}
+            reauthenticateAccount={null}
+            controller={controller}
+            onOpenChange={vi.fn()}
+            onFinished={vi.fn()}
+          />
+        </FeatureProvider>
+      </TooltipProvider>
+    );
+    const { rerender } = render(view(false));
+    await user.click(screen.getByRole("button", { name: /xAI/ }));
+    rerender(view(true));
+    const next = screen.queryByRole("button", { name: "下一步" });
+    if (next) expect(next).toBeDisabled();
+    expect(controller.start).not.toHaveBeenCalled();
+  });
+
   it("AC-3: shows pending-verification notice and retry action when completed overview readback is unconfirmed", async () => {
     const user = userEvent.setup();
     const onRetryVerification = vi.fn();

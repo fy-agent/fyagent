@@ -433,6 +433,12 @@ struct DevicePollSuccess {
 #[derive(Debug, Clone, Default, Deserialize)]
 struct IdTokenClaims {
     #[serde(default)]
+    sub: Option<String>,
+    #[serde(default)]
+    chatgpt_user_id: Option<String>,
+    #[serde(default)]
+    organization_id: Option<String>,
+    #[serde(default)]
     chatgpt_account_id: Option<String>,
     #[serde(default)]
     email: Option<String>,
@@ -450,6 +456,12 @@ struct OrgClaim {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct OpenAiAuthClaim {
+    #[serde(default)]
+    chatgpt_user_id: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    organization_id: Option<String>,
     #[serde(default)]
     chatgpt_account_id: Option<String>,
 }
@@ -620,22 +632,56 @@ pub(crate) fn extract_identity(
 ) -> Result<OpenAiIdentity, OpenAiOAuthError> {
     let id_claims = grant.id_token.as_deref().and_then(parse_jwt_claims);
     let access_claims = parse_jwt_claims(&grant.access_token);
-    let id_subject = id_claims.as_ref().and_then(stable_subject);
-    let access_subject = access_claims.as_ref().and_then(stable_subject);
-    let subject = match (id_subject, access_subject) {
-        (Some(left), Some(right)) if left != right => {
-            return Err(OpenAiOAuthError::ParseError);
-        }
-        (Some(subject), _) | (_, Some(subject)) => subject,
-        _ => {
-            return Err(OpenAiOAuthError::ParseError);
-        }
+    let claims = || id_claims.iter().chain(access_claims.iter());
+    let subject = unique_claim(claims().flat_map(|c| {
+        [
+            c.chatgpt_account_id.as_deref(),
+            c.openai_auth
+                .as_ref()
+                .and_then(|auth| auth.chatgpt_account_id.as_deref()),
+        ]
+    }))?
+    .ok_or(OpenAiOAuthError::ParseError)?;
+    let member = unique_claim(claims().flat_map(|c| {
+        [
+            c.chatgpt_user_id.as_deref(),
+            c.openai_auth
+                .as_ref()
+                .and_then(|auth| auth.chatgpt_user_id.as_deref()),
+            c.openai_auth
+                .as_ref()
+                .and_then(|auth| auth.user_id.as_deref()),
+        ]
+    }))?;
+    // The account ID routes requests to a workspace, not to a human.
+    // Never use email or array position as member evidence.
+    let member = match member {
+        Some(id) => Some(("member", id)),
+        None => unique_claim(claims().map(|c| c.sub.as_deref()))?.map(|id| ("sub", id)),
     };
-    let tenant = id_claims
-        .as_ref()
-        .and_then(stable_tenant)
-        .or_else(|| access_claims.as_ref().and_then(stable_tenant))
-        .unwrap_or_default();
+    let org = unique_claim(claims().flat_map(|c| {
+        [
+            c.organization_id.as_deref(),
+            c.openai_auth
+                .as_ref()
+                .and_then(|auth| auth.organization_id.as_deref()),
+        ]
+    }))?;
+    let tenant = if let Some((kind, member)) = member {
+        let key = serde_json::to_vec(&(kind, member, &subject, org))
+            .map_err(|_| OpenAiOAuthError::ParseError)?;
+        format!("member-v2:{:x}", Sha256::digest(key))
+    } else {
+        // Only for decoding existing native documents. Admission of a fresh
+        // account requires a verified member, checked separately at login.
+        org.or_else(|| {
+            claims().find_map(|c| match c.organizations.as_slice() {
+                [single] => single.id.clone().filter(|s| !s.starts_with("member-v2:")),
+                _ => None,
+            })
+        })
+        .unwrap_or_default()
+    };
     let login = id_claims
         .as_ref()
         .and_then(|claims| claims.email.clone())
@@ -649,25 +695,24 @@ pub(crate) fn extract_identity(
     })
 }
 
-fn stable_subject(claims: &IdTokenClaims) -> Option<String> {
-    let top = claims.chatgpt_account_id.clone();
-    let nested = claims
-        .openai_auth
-        .as_ref()
-        .and_then(|auth| auth.chatgpt_account_id.clone());
-    match (top, nested) {
-        (Some(left), Some(right)) if left != right => None,
-        (Some(subject), _) | (_, Some(subject)) => Some(subject),
-        _ => None,
+fn unique_claim<'a>(
+    values: impl Iterator<Item = Option<&'a str>>,
+) -> Result<Option<String>, OpenAiOAuthError> {
+    let mut found = None;
+    for value in values.flatten() {
+        if value.is_empty()
+            || value.len() > 512
+            || value
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            || value.starts_with("member-v2:")
+            || found.is_some_and(|prior| prior != value)
+        {
+            return Err(OpenAiOAuthError::ParseError);
+        }
+        found = Some(value);
     }
-}
-
-fn stable_tenant(claims: &IdTokenClaims) -> Option<String> {
-    claims
-        .organizations
-        .first()
-        .and_then(|org| org.id.clone())
-        .filter(|value| !value.is_empty())
+    Ok(found.map(str::to_owned))
 }
 
 fn parse_jwt_claims(token: &str) -> Option<IdTokenClaims> {

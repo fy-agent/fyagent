@@ -291,6 +291,60 @@ describe("useManagedAuthLoginSession", () => {
     expect(result.current.snapshot?.terminal).toBe(true);
   });
 
+  it("does not let a scheduled browser poll run during a switch to device code", async () => {
+    vi.useFakeTimers();
+    const browser = deviceLoginSessionFixture({
+      method: "browser_loopback",
+      canSwitchToDeviceCode: true,
+      userCode: null,
+      verificationUri: null,
+      expiresAt: null,
+    });
+    const device = deviceLoginSessionFixture();
+    let finishSwitch!: (s: typeof device) => void;
+    let finishRead!: (s: typeof browser) => void;
+    const late = new Promise<typeof browser>((r) => {
+      finishRead = r;
+    });
+    const change = new Promise<typeof device>((r) => {
+      finishSwitch = r;
+    });
+    const port = loginPort({
+      startLogin: vi.fn(async () => browser),
+      getLoginSession: vi.fn(() => late),
+      switchLoginMethod: vi.fn(() => change),
+    });
+    const { result } = renderHook(() =>
+      useManagedAuthLoginSession({ port, active: true }),
+    );
+    await act(async () => {
+      await result.current.start({
+        ...deviceLoginRequest,
+        method: "browser_loopback",
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(999);
+    });
+    let changed!: Promise<unknown>;
+    act(() => {
+      changed = result.current.switchMethod("device_code");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    await act(async () => {
+      finishSwitch(device);
+      await changed;
+    });
+    await act(async () => {
+      finishRead(browser);
+      await late;
+    });
+    expect(result.current.snapshot?.method).toBe("device_code");
+    expect(port.getLoginSession).not.toHaveBeenCalled();
+  });
+
   it("AC-3: discards an older in-flight reopen response that settles after switchMethod returned device_code", async () => {
     let resolveLateReopen!: (
       value: ReturnType<typeof deviceLoginSessionFixture>,

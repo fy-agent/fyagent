@@ -120,6 +120,22 @@ describe("managed auth wire contract", () => {
     );
   });
 
+  it.each(["saving_account", "verifying"] as const)(
+    "does not advertise cancellation while committing %s",
+    (stage) => {
+      const session = deviceLoginSessionFixture({
+        stage,
+        purpose: "reauthenticate",
+        accountId: OPENAI_ACCOUNT_ID,
+        canCancel: false,
+      });
+      expect(parseManagedAuthLoginSession(session).canCancel).toBe(false);
+      expect(() =>
+        parseManagedAuthLoginSession({ ...session, canCancel: true }),
+      ).toThrow();
+    },
+  );
+
   it("accepts device-code sessions but never exposes browser callback material", () => {
     expect(
       parseManagedAuthLoginSession(deviceLoginSessionFixture()),

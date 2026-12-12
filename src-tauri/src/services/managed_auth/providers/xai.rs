@@ -259,10 +259,16 @@ where
                 ManagedAuthReasonCode::Cancelled,
             ));
         }
-        self.set_stage(handle, ManagedAuthLoginStage::SavingAccount, None)?;
         let identity = extract_xai_identity(&tokens).map_err(map_xai_reason)?;
         let refresh_token = required_refresh_token(&tokens).map_err(map_xai_reason)?;
         let (purpose, consumer) = purpose_for_xai_login(request);
+        let account = crate::services::managed_auth::core::stable_identity_id(
+            request.provider,
+            &identity.subject,
+            &identity.tenant,
+        );
+        self.check_login_target(request, &account, purpose, consumer)?;
+        self.set_stage(handle, ManagedAuthLoginStage::SavingAccount, None)?;
         let admitted = tokio::task::block_in_place(|| {
             self.provision_legacy_credential(LegacyCredentialInput {
                 migration_id: None,

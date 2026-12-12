@@ -592,6 +592,36 @@ where
         }
     }
 
+    pub(super) fn check_login_target(
+        &self,
+        request: &StartManagedAuthLoginRequest,
+        account: &str,
+        purpose: CredentialPurpose,
+        consumer: Option<ManagedAuthConsumer>,
+    ) -> Result<(), (ManagedAuthLoginStage, ManagedAuthReasonCode)> {
+        if request.purpose != ManagedAuthLoginPurpose::Reauthenticate {
+            return Ok(());
+        }
+        let mismatch = (
+            ManagedAuthLoginStage::Failed,
+            ManagedAuthReasonCode::IdentityMismatch,
+        );
+        if request.account_id.as_deref() != Some(account) {
+            return Err(mismatch);
+        }
+        let existing = self
+            .credentials_for_account(account)
+            .map_err(|_| mismatch)?;
+        if !existing.iter().any(|row| {
+            row.credential.provider == request.provider
+                && row.credential.purpose == purpose
+                && row.credential.consumer == consumer
+        }) {
+            return Err(mismatch);
+        }
+        Ok(())
+    }
+
     async fn save_grant(
         &self,
         request: &StartManagedAuthLoginRequest,
@@ -604,17 +634,20 @@ where
                 ManagedAuthReasonCode::Cancelled,
             ));
         }
-        self.set_stage(handle, ManagedAuthLoginStage::SavingAccount, None)?;
         let identity_res = extract_identity(&grant);
         let identity = identity_res.map_err(map_openai_reason)?;
         let (purpose, consumer) = purpose_for_login(request);
+        let account =
+            super::core::stable_identity_id(request.provider, &identity.subject, &identity.tenant);
+        self.check_login_target(request, &account, purpose, consumer)?;
+        self.set_stage(handle, ManagedAuthLoginStage::SavingAccount, None)?;
         let provision_res = tokio::task::block_in_place(|| {
             self.provision_legacy_credential(LegacyCredentialInput {
                 migration_id: None,
                 provider: ManagedAuthProvider::Openai,
                 purpose,
                 consumer,
-                legacy_account_id: format!("{}:{}", purpose.as_str(), identity.subject),
+                legacy_account_id: format!("{}:{}", purpose.as_str(), account),
                 provider_subject: identity.subject.clone(),
                 provider_tenant: identity.tenant.clone(),
                 login: identity.login.clone(),
@@ -786,6 +819,10 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
     use tempfile::tempdir;
+
+    mod guard_tests {
+        include!("login_guard_tests.rs");
+    }
 
     fn jwt(payload: &str) -> String {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);

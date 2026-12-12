@@ -132,7 +132,7 @@ impl LoginSessionStore {
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
-        if record.snapshot.terminal {
+        if !record.snapshot.can_cancel {
             return Ok(record.snapshot.clone());
         }
         let _ = record.cancel.send(true);
@@ -156,6 +156,11 @@ impl LoginSessionStore {
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
+        if !record.snapshot.can_switch_to_device_code {
+            return Err(ManagedAuthErrorDto::from_reason(
+                ManagedAuthReasonCode::OperationConflict,
+            ));
+        }
         let _ = record.cancel.send(true);
         record.generation = record.generation.saturating_add(1);
         record
@@ -177,7 +182,7 @@ impl LoginSessionStore {
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
-        if record.generation != expected_generation {
+        if record.snapshot.terminal || record.generation != expected_generation {
             return Err(ManagedAuthErrorDto::from_reason(
                 ManagedAuthReasonCode::OperationConflict,
             ));
@@ -208,7 +213,7 @@ impl LoginSessionStore {
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(ManagedAuthErrorDto::invalid_request)?;
-        if record.generation != expected_generation {
+        if record.snapshot.terminal || record.generation != expected_generation {
             return Err(ManagedAuthErrorDto::from_reason(
                 ManagedAuthReasonCode::OperationConflict,
             ));
@@ -232,7 +237,7 @@ impl LoginSessionStore {
                 snapshot,
                 stage,
                 reason_code,
-                account_id.clone(),
+                account_id.clone().or_else(|| snapshot.account_id.clone()),
                 connection_id.clone(),
             );
         })
@@ -359,14 +364,21 @@ fn apply_stage(
 fn rebuild_flags(mut snapshot: ManagedAuthLoginSessionSnapshot) -> ManagedAuthLoginSessionSnapshot {
     let terminal = is_terminal(snapshot.stage);
     snapshot.terminal = terminal;
-    snapshot.can_cancel = !terminal;
+    // Entering SavingAccount is a serialized commitment point. Before it,
+    // cancellation invalidates the worker generation. Afterwards only the
+    // actual persistence result may terminate this session.
+    snapshot.can_cancel = !terminal
+        && !matches!(
+            snapshot.stage,
+            ManagedAuthLoginStage::SavingAccount | ManagedAuthLoginStage::Verifying
+        );
     snapshot.can_retry = matches!(
         snapshot.stage,
         ManagedAuthLoginStage::Failed | ManagedAuthLoginStage::Expired
     );
     snapshot.can_switch_to_device_code = snapshot.provider == ManagedAuthProvider::Openai
         && snapshot.method == ManagedAuthLoginMethod::BrowserLoopback
-        && !terminal;
+        && snapshot.can_cancel;
     if snapshot.method == ManagedAuthLoginMethod::BrowserLoopback {
         snapshot.user_code = None;
         snapshot.verification_uri = None;

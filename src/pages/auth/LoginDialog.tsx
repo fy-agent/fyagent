@@ -149,8 +149,7 @@ export function LoginDialog({
   // Reset draft synchronously before paint on open/close/entry-change when no
   // backend session exists so reopened dialogs never flash stale choices or
   // retain a stuck retry-pending flag from an older generation. Reconcile
-  // incoming provider prop updates ONLY while propSyncGeneration still matches
-  // the current draftGeneration (never after a g1 -> g2 provider switch).
+  // incoming capabilities after Page has discarded stale retry responses.
   if (prevOpen !== open || (open && prevEntryKey !== entryKey)) {
     setPrevOpen(open);
     setPrevEntryKey(entryKey);
@@ -277,6 +276,7 @@ export function LoginDialog({
     draftGenerationRef.current = updated.draftGeneration;
     onDraftGenerationChange?.(updated.draftGeneration);
     setDraft(updated);
+    setPropSyncGeneration(updated.draftGeneration);
     setRetryingGeneration(null);
     setRetryProvidersError(null);
     invalidateDraft?.(updated.draftGeneration);
