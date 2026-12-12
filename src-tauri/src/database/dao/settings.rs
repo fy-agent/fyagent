@@ -7,6 +7,44 @@ use crate::error::AppError;
 use rusqlite::params;
 
 impl Database {
+    pub(crate) const ROUTE_INCARNATION: &'static str = "native_route_incarnation_v1";
+
+    fn read_route_incarnation(conn: &rusqlite::Connection) -> Result<String, AppError> {
+        use rusqlite::OptionalExtension;
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [Self::ROUTE_INCARNATION],
+                |row| row.get(0),
+            )
+            .optional()?;
+        current
+            .filter(|s| {
+                uuid::Uuid::parse_str(s).is_ok_and(|id| {
+                    id.get_version() == Some(uuid::Version::Random)
+                        && id.get_variant() == uuid::Variant::RFC4122
+                        && id.to_string() == *s
+                })
+            })
+            .ok_or_else(|| AppError::Database("route_incarnation_unavailable".into()))
+    }
+
+    /// Probes, dispatch and previews must not silently claim a missing binding.
+    pub(crate) fn route_incarnation(&self) -> Result<String, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::read_route_incarnation(&conn)
+    }
+
+    /// Called only when the user explicitly configures a route.
+    pub(crate) fn ensure_route_incarnation(&self) -> Result<String, AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+            [Self::ROUTE_INCARNATION, &uuid::Uuid::new_v4().to_string()],
+        )?;
+        Self::read_route_incarnation(&conn)
+    }
+
     const LEGACY_COMMON_CONFIG_MIGRATED_KEY: &'static str = "common_config_legacy_migrated_v1";
 
     fn config_snippet_cleared_key(app_type: &str) -> String {
@@ -47,6 +85,9 @@ impl Database {
 
     /// 设置值
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
+        if key == Self::ROUTE_INCARNATION {
+            return Err(AppError::Database("route_incarnation_reserved".into()));
+        }
         let conn = lock_conn!(self.conn);
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",

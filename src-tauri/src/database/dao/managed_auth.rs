@@ -556,6 +556,12 @@ impl Database {
         &self,
     ) -> Result<Vec<CredentialWithIdentity>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::managed_auth_overview_on_conn(&conn)
+    }
+
+    pub(in crate::database) fn managed_auth_overview_on_conn(
+        conn: &Connection,
+    ) -> Result<Vec<CredentialWithIdentity>, AppError> {
         let mut statement = conn
             .prepare(
                 "SELECT

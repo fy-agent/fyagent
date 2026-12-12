@@ -113,9 +113,13 @@ impl RestoreTracker {
         self.update(|outcome| outcome.publication = RestorePublication::Committed);
     }
 
+    pub(crate) fn reauthentication_warning(&self) {
+        self.update(|outcome| outcome.warnings.push("reauthenticationRequired".into()));
+    }
+
     pub(crate) fn retention_warning(&self) {
         self.update(|outcome| {
-            if outcome.warnings.is_empty() {
+            if !outcome.warnings.iter().any(|v| v == "retentionFailed") {
                 outcome.warnings.push("retentionFailed".into());
             }
         });

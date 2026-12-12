@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tempfile::{Builder, NamedTempFile};
 
+mod authorization;
 pub(crate) mod recovery_outcome;
 use recovery_outcome::{DatabaseRestoreOutcome, RestorePhase, RestoreTracker};
 
@@ -188,15 +189,14 @@ impl Database {
     pub fn export_sql_string(&self) -> Result<String, AppError> {
         let snapshot = self.snapshot_to_memory()?;
         Self::sanitize_provider_export(&snapshot)?;
-        Self::dump_sql(
-            &snapshot,
-            &[
-                "provider_credentials",
-                "proxy_live_backup",
-                "session_restore_attempts",
-                "usage_source_sync",
-            ],
-        )
+        let mut excluded = vec![
+            "provider_credentials",
+            "proxy_live_backup",
+            "session_restore_attempts",
+            "usage_source_sync",
+        ];
+        excluded.extend_from_slice(authorization::LOCAL);
+        Self::dump_sql(&snapshot, &excluded)
     }
 
     // Ordinary SQL exports are portable configuration, unlike private binary
@@ -236,8 +236,8 @@ impl Database {
         conn.execute("DELETE FROM profiles", [])
             .map_err(|_| AppError::Database("provider_export_failed".into()))?;
         conn.execute(
-            "DELETE FROM settings WHERE key IN ('universal_providers', 'proxy_access_key') OR key LIKE 'common_config_%'",
-            [],
+            "DELETE FROM settings WHERE key IN ('universal_providers', 'proxy_access_key', ?1) OR key LIKE 'common_config_%'",
+            [Self::ROUTE_INCARNATION],
         )
         .map_err(|_| AppError::Database("provider_export_failed".into()))?;
         for (id, app, name, settings, meta, notes, website) in rows {
@@ -674,12 +674,13 @@ impl Database {
     ) -> Result<(), AppError> {
         let mut main_conn = lock_conn!(self.conn);
         Self::replace_from_candidate_preserving_receipts_locked(&mut main_conn, candidate)
+            .map(|_| ())
     }
 
     fn replace_from_candidate_preserving_receipts_locked(
         main_conn: &mut Connection,
         candidate: &Connection,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         // Rotation uses this same connection lock; restore never revives a backed-up LAN key.
         let local_key: Option<String> = main_conn
             .query_row(
@@ -706,9 +707,17 @@ impl Database {
         // A foreign scan cannot establish readability of logs on this machine.
         // Re-observe after replacement, against the new DB and local filesystem.
         candidate.execute("DELETE FROM usage_source_sync", [])?;
+        let reauthenticate = authorization::retain_local(main_conn, candidate)?;
+        // Stored request headers live outside this backup. A restored route,
+        // even on the original machine, must never adopt their old binding.
+        candidate.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            [Self::ROUTE_INCARNATION, &uuid::Uuid::new_v4().to_string()],
+        )?;
         let backup =
             Backup::new(candidate, main_conn).map_err(|e| AppError::Database(e.to_string()))?;
-        Self::complete_backup(&backup, "替换数据库")
+        Self::complete_backup(&backup, "替换数据库")?;
+        Ok(reauthenticate)
     }
 
     fn restore_tables(
@@ -1743,8 +1752,12 @@ impl Database {
         tracker.begin_publish();
         #[cfg(test)]
         recovery_test_checkpoint(RestorePhase::Publish);
-        Self::replace_from_candidate_preserving_receipts_locked(&mut main_conn, &candidate)?;
+        let reauthenticate =
+            Self::replace_from_candidate_preserving_receipts_locked(&mut main_conn, &candidate)?;
         tracker.committed();
+        if reauthenticate {
+            tracker.reauthentication_warning();
+        }
         drop(main_conn);
 
         tracker.phase(RestorePhase::Readback);
@@ -4203,7 +4216,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn sql_roundtrips_managed_auth_metadata_without_token_columns() -> Result<(), AppError> {
+    fn sql_excludes_login_rows_and_preserves_local_metadata_on_restore() -> Result<(), AppError> {
         let _test_home = TestHomeGuard::new();
         fn insert_managed_auth(db: &Database, suffix: &str) -> Result<(), AppError> {
             let conn = crate::database::lock_conn!(db.conn);
@@ -4266,7 +4279,9 @@ mod tests {
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!(exported_counts, (1, 1, 1));
+        assert_eq!(exported_counts, (0, 0, 0));
+        assert!(!sql.contains("legacy-remote"));
+        assert!(!sql.contains("person@example.com"));
 
         let local = Database::memory()?;
         insert_managed_auth(&local, "local")?;
@@ -4281,7 +4296,7 @@ mod tests {
         )?;
         assert_eq!(
             preserved,
-            ("person@example.com".into(), "legacy-remote".into())
+            ("person@example.com".into(), "legacy-local".into())
         );
         Ok(())
     }
