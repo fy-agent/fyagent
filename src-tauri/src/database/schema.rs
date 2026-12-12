@@ -20,6 +20,7 @@ impl Database {
             provider_id TEXT NOT NULL,
             secret_ref TEXT NOT NULL UNIQUE,
             secret_version TEXT NOT NULL,
+            storage_binding TEXT,
             status TEXT NOT NULL CHECK(status IN ('pending','ready','revoked','deleted'))
         ); CREATE INDEX IF NOT EXISTS idx_provider_credentials_provider ON provider_credentials(provider_id);")
             .map_err(|_| AppError::Database("provider_credential_schema_failed".into()))
@@ -677,6 +678,16 @@ impl Database {
                             )?;
                         }
                         Self::set_user_version(conn, 29)?;
+                    }
+                    29 => {
+                        Self::create_provider_credential_tables_on_conn(conn)?;
+                        Self::add_column_if_missing(
+                            conn,
+                            "provider_credentials",
+                            "storage_binding",
+                            "TEXT",
+                        )?;
+                        Self::set_user_version(conn, 30)?;
                     }
                     _ => {
                         return Err(AppError::Database(format!(
@@ -4270,6 +4281,34 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_credential_storage_preserves_legacy_native_refs_on_upgrade() -> Result<(), AppError>
+    {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        let fresh = Database::has_column(&conn, "provider_credentials", "storage_binding")?;
+        conn.execute_batch(
+            "DROP TABLE provider_credentials;
+            CREATE TABLE provider_credentials(
+                credential_id TEXT PRIMARY KEY,provider_id TEXT NOT NULL,
+                secret_ref TEXT NOT NULL UNIQUE,secret_version TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','ready','revoked','deleted')));
+            INSERT INTO provider_credentials VALUES('id','provider','ref','version','ready');
+            PRAGMA user_version=29;",
+        )?;
+        Database::apply_schema_migrations_on_conn(&conn)?;
+        assert!(Database::has_column(
+            &conn,
+            "provider_credentials",
+            "storage_binding"
+        )?);
+        assert!(fresh);
+        let kept=conn.query_row("SELECT COUNT(*) FROM provider_credentials WHERE storage_binding IS NULL AND secret_ref='ref' AND secret_version='version' AND status='ready'",[],|row|row.get::<_,i64>(0))?;
+        assert_eq!(kept, 1);
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        Ok(())
+    }
+
     #[test]
     fn provider_credentials_v24_fresh_predecessor_and_failed_migration() {
         let db = super::Database::memory().unwrap();
