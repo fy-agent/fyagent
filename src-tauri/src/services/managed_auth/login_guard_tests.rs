@@ -285,7 +285,9 @@ async fn saving_or_reauthenticating_a_second_account_never_redirects_default_req
         account_id: None,
         ..reauthentication()
     };
-    for _ in 0..2 {
+    for attempt in 0..2 {
+        let mut grant = token_json();
+        grant["refresh_token"] = serde_json::json!(format!("synthetic-grant-{attempt}"));
         let (snapshot, handle) = service
             .login_sessions
             .create(
@@ -301,11 +303,7 @@ async fn saving_or_reauthenticating_a_second_account_never_redirects_default_req
         let worker = service.clone();
         let task = tokio::spawn(async move {
             worker
-                .save_grant(
-                    &request,
-                    &handle,
-                    serde_json::from_value(token_json()).unwrap(),
-                )
+                .save_grant(&request, &handle, serde_json::from_value(grant).unwrap())
                 .await
         });
         let done = wait_terminal(&service, &snapshot.session_id).await;

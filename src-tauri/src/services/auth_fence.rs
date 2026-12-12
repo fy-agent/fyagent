@@ -22,6 +22,11 @@ pub(crate) struct SecurityStamp {
 pub(crate) enum State {
     Active,
     Exchanging(Uuid),
+    Cooling {
+        retry_at: i64,
+        attempts: u8,
+        server: bool,
+    },
     Suspended,
     Deleted,
     Transferring(Uuid),
@@ -127,16 +132,25 @@ pub(crate) fn require<B: SecretBackend>(
     credential: &CredentialRecord,
     state: State,
 ) -> Result<(), Error> {
+    if read_state(store, credential)? != state {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+pub(crate) fn read_state<B: SecretBackend>(
+    store: &SecretService<B>,
+    credential: &CredentialRecord,
+) -> Result<State, Error> {
     let mark =
         load::<_, Anchor>(store, &slot(&credential.credential_id))?.ok_or(Error::Conflict)?;
     if mark.installation != current_in(store)?.installation
         || mark.epoch == 0
         || mark.fingerprint != binding(credential)
-        || mark.state != state
     {
         return Err(Error::Conflict);
     }
-    Ok(())
+    Ok(mark.state)
 }
 
 /// Caller holds the installer-wide authorization lock for the full CAS and
@@ -172,4 +186,42 @@ pub(crate) fn advance<B: SecretBackend>(
         state,
     };
     publish(store, &key, &mark, old.is_some())
+}
+
+/// Keep a one-way claim for each distinct rotating grant outside exports and
+/// SQLite. Never use an account ID alone to recognize a native token rotation:
+/// two sign-ins by the same member can have different authorized consumers.
+/// This marker contains neither the token nor a portable issuer identifier.
+pub(crate) fn claim_rotation<B: SecretBackend>(
+    store: &SecretService<B>,
+    token: &str,
+    version: &SecretVersion,
+) -> Result<(), Error> {
+    let key = rotation_slot(token);
+    let version: [u8; 32] = Sha256::digest(version.as_str().as_bytes()).into();
+    match load::<_, [u8; 32]>(store, &key)? {
+        None => publish(store, &key, &version, false),
+        Some(previous) if previous == version => Ok(()),
+        Some(_) => Err(Error::Conflict),
+    }
+}
+
+fn rotation_slot(token: &str) -> SecretHandle {
+    let mut digest = Sha256::new();
+    digest.update(b"fyagent/rotation-claim/v1\0");
+    digest.update(token.as_bytes());
+    SecretHandle::new(
+        SecretRef::authority(&digest.finalize().into()),
+        SecretVersion::generate(),
+    )
+}
+
+pub(crate) fn refuse_claimed<B: SecretBackend>(
+    store: &SecretService<B>,
+    token: &str,
+) -> Result<(), Error> {
+    if load::<_, [u8; 32]>(store, &rotation_slot(token))?.is_some() {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }

@@ -32,6 +32,10 @@ pub(crate) enum OpenAiOAuthError {
     TokenFetchFailed,
     #[error("refresh token is no longer valid")]
     RefreshTokenInvalid,
+    #[error("refresh request was not sent")]
+    RefreshNotSent,
+    #[error("refresh rate limited")]
+    RefreshRateLimited(i64),
     #[error("network request failed")]
     NetworkError,
     #[error("identity or token payload is invalid")]
@@ -578,27 +582,31 @@ pub(crate) async fn refresh_oauth_grant_at(
     endpoints: &OpenAiOAuthEndpoints,
     refresh_token: &str,
 ) -> Result<OpenAiTokenGrant, OpenAiOAuthError> {
-    let response = send_bounded(
-        http_client::get()
-            .post(&endpoints.token_url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("User-Agent", CODEX_USER_AGENT)
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token),
-                ("client_id", endpoints.client_id.as_str()),
-                ("scope", "openid profile email"),
-            ]),
+    use crate::services::managed_auth::refresh_transport::{post, SendFailure};
+    let response = post(
+        &endpoints.token_url,
+        CODEX_USER_AGENT,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", endpoints.client_id.as_str()),
+            ("scope", "openid profile email"),
+        ],
     )
-    .await?;
+    .await
+    .map_err(|err| match err {
+        SendFailure::NotSent => OpenAiOAuthError::RefreshNotSent,
+        SendFailure::RateLimited(until) => OpenAiOAuthError::RefreshRateLimited(until),
+        SendFailure::Unknown => OpenAiOAuthError::NetworkError,
+    })?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(OpenAiOAuthError::RefreshTokenInvalid);
     }
     if status == reqwest::StatusCode::BAD_REQUEST {
         // RFC 6749 §5.2 uses HTTP 400 for invalid_grant. Only the closed
-        // machine-readable code can revoke a session; malformed responses,
-        // throttling and server errors remain retryable. Never retain/log the
+        // machine-readable code can revoke a session. An ambiguous response
+        // cannot authorize another exchange. Never retain or log the
         // response body, which may contain credentials in diagnostics.
         let body = tokio::time::timeout(
             OAUTH_HTTP_TIMEOUT,
@@ -634,10 +642,14 @@ pub(crate) async fn refresh_oauth_grant_at(
     if !status.is_success() {
         return Err(OpenAiOAuthError::TokenFetchFailed);
     }
-    response
-        .json()
-        .await
-        .map_err(|_| OpenAiOAuthError::ParseError)
+    let body = zeroize::Zeroizing::new(
+        crate::proxy::hyper_client::ProxyResponse::Reqwest(response)
+            .bytes_with_limit(64 * 1024)
+            .await
+            .map_err(|_| OpenAiOAuthError::ParseError)?
+            .to_vec(),
+    );
+    serde_json::from_slice(&body).map_err(|_| OpenAiOAuthError::ParseError)
 }
 
 pub(crate) fn extract_identity(
@@ -769,6 +781,37 @@ async fn send_bounded(
 mod tests {
     use super::*;
     use sha2::Digest;
+
+    #[tokio::test]
+    async fn refresh_post_must_not_follow_redirects_or_repeat_the_grant() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let hops = Arc::new(AtomicUsize::new(0));
+        let seen = hops.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/token",
+                axum::routing::post(|| async { axum::response::Redirect::temporary("/elsewhere") }),
+            )
+            .route(
+                "/elsewhere",
+                axum::routing::post(move || async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::BAD_REQUEST
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut endpoints = OpenAiOAuthEndpoints::production();
+        endpoints.token_url = format!("http://{address}/token");
+        let result = refresh_oauth_grant_at(&endpoints, "synthetic-refresh").await;
+        server.abort();
+        assert!(result.is_err());
+        assert_eq!(hops.load(Ordering::SeqCst), 0);
+    }
 
     #[tokio::test]
     #[serial_test::serial]

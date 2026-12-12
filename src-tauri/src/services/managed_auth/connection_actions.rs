@@ -29,6 +29,7 @@ pub(super) struct ConnectionActionPreviews {
 struct PreparedAction {
     request: ManagedAuthConnectionActionRequest,
     paths: Vec<PathBuf>,
+    target_revision: Option<String>,
     expires_at: Instant,
 }
 
@@ -37,6 +38,7 @@ impl ConnectionActionPreviews {
         &self,
         request: &ManagedAuthConnectionActionRequest,
         paths: Vec<PathBuf>,
+        target_revision: Option<String>,
     ) -> Result<String, ManagedAuthErrorDto> {
         let mut entries = self.entries.lock().map_err(|_| conflict())?;
         let now = Instant::now();
@@ -52,6 +54,7 @@ impl ConnectionActionPreviews {
             PreparedAction {
                 request: request.clone(),
                 paths,
+                target_revision,
                 expires_at: now + PREVIEW_LIFETIME,
             },
         );
@@ -100,7 +103,7 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
         if !requires_confirmation(request.action) {
             return Err(ManagedAuthErrorDto::invalid_request());
         }
-        let connection = self.observe_connection_action(request)?;
+        let (connection, target_revision) = self.observe_connection_action(request)?;
         let (paths, preserved) = self.connection_action_paths(&connection, request.action)?;
         let write_targets = paths
             .iter()
@@ -136,7 +139,9 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
         // Bind all resolved paths, including explicitly preserved config paths.
         // A changed override cannot redirect an already-confirmed operation.
         let bound_paths = paths.into_iter().chain(preserved.iter().cloned()).collect();
-        let preview_id = self.connection_previews.issue(request, bound_paths)?;
+        let preview_id = self
+            .connection_previews
+            .issue(request, bound_paths, target_revision)?;
         Ok(ManagedAuthConnectionActionPreview {
             contract_version: MANAGED_AUTH_CONTRACT_VERSION,
             preview_id,
@@ -160,24 +165,36 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
         preview_id: Option<&str>,
     ) -> Result<ManagedAuthMutationResult, ManagedAuthErrorDto> {
         request.validate()?;
-        if requires_confirmation(request.action) {
+        let target = if requires_confirmation(request.action) {
             let preview_id = preview_id.ok_or_else(ManagedAuthErrorDto::invalid_request)?;
             let prepared = self.connection_previews.consume(preview_id, request)?;
-            let connection = self.observe_connection_action(request)?;
+            let (connection, current) = self.observe_connection_action(request)?;
+            if prepared.target_revision != current {
+                return Err(stale());
+            }
             let (paths, preserved) = self.connection_action_paths(&connection, request.action)?;
             if prepared.paths != paths.into_iter().chain(preserved).collect::<Vec<_>>() {
                 return Err(stale());
             }
+            current
         } else {
-            self.observe_connection_action(request)?;
-        }
-        self.apply_prepared_connection_action(request)
+            let (connection, _) = self.observe_connection_action(request)?;
+            if connection.consumer == ManagedAuthConsumer::FyagentProxy
+                && request.action == ManagedAuthConnectionAction::Refresh
+            {
+                return self
+                    .resume_local_refresh(request)
+                    .map_err(ManagedAuthErrorDto::from_core);
+            }
+            None
+        };
+        self.apply_prepared_connection_action(request, target.as_deref())
     }
 
     fn observe_connection_action(
         &self,
         request: &ManagedAuthConnectionActionRequest,
-    ) -> Result<ManagedAuthConnectionSummary, ManagedAuthErrorDto> {
+    ) -> Result<(ManagedAuthConnectionSummary, Option<String>), ManagedAuthErrorDto> {
         let overview = self.overview();
         let connection = overview
             .connections
@@ -191,7 +208,7 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
                 ManagedAuthReasonCode::ExternalChangeDetected,
             ));
         }
-        if let Some(account_id) = request.account_id.as_deref() {
+        let target = if let Some(account_id) = request.account_id.as_deref() {
             let account = overview
                 .accounts
                 .iter()
@@ -217,27 +234,29 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
             let rows = self
                 .credentials_for_account(account_id)
                 .map_err(ManagedAuthErrorDto::from_core)?;
-            if !rows.iter().any(|row| {
+            let mut matches = rows.iter().filter(|row| {
                 row.credential.purpose == purpose
                     && row.credential.status == CredentialStatus::Ready
                     && Some(row.credential.provider) == connection.provider
                     && (connection.consumer != ManagedAuthConsumer::Opencode
-                        || !matches!(
-                            row.credential.refresh_owner,
-                            RefreshOwner::CodexNative | RefreshOwner::GrokNative
-                        ))
-            }) {
-                return Err(ManagedAuthErrorDto::with_reason(
-                    ManagedAuthReasonCode::ProviderNotSupported,
-                ));
+                        || row.credential.refresh_owner == RefreshOwner::Fyagent)
+            });
+            let selected = matches.next().ok_or_else(|| {
+                ManagedAuthErrorDto::with_reason(ManagedAuthReasonCode::ProviderNotSupported)
+            })?;
+            if matches.next().is_some() {
+                return Err(conflict());
             }
-        }
+            Some(super::service::account_revision(selected))
+        } else {
+            None
+        };
         if !connection.allowed_actions.contains(&request.action) {
             return Err(ManagedAuthErrorDto::with_reason(
                 ManagedAuthReasonCode::NativeProjectionUnavailable,
             ));
         }
-        Ok(connection)
+        Ok((connection, target))
     }
 
     fn connection_action_paths(
@@ -327,11 +346,11 @@ mod tests {
         let store = ConnectionActionPreviews::default();
         let request = request();
         let id = store
-            .issue(&request, vec![PathBuf::from("/fixture/auth.json")])
+            .issue(&request, vec![PathBuf::from("/fixture/auth.json")], None)
             .unwrap();
         assert!(store.consume(&id, &request).is_ok());
         assert!(store.consume(&id, &request).is_err());
-        let id = store.issue(&request, Vec::new()).unwrap();
+        let id = store.issue(&request, Vec::new(), None).unwrap();
         let mut changed = request.clone();
         changed.account_id = Some(format!("ma1:{}", "d".repeat(32)));
         assert!(store.consume(&id, &changed).is_err());
@@ -346,11 +365,11 @@ mod tests {
                 ..request.clone()
             },
         ] {
-            let id = store.issue(&request, Vec::new()).unwrap();
+            let id = store.issue(&request, Vec::new(), None).unwrap();
             assert!(store.consume(&id, &changed).is_err());
             assert!(store.consume(&id, &request).is_err());
         }
-        let id = store.issue(&request, Vec::new()).unwrap();
+        let id = store.issue(&request, Vec::new(), None).unwrap();
         store
             .entries
             .lock()
@@ -365,9 +384,9 @@ mod tests {
     fn fresh_preview_supersedes_same_connection_without_unbounded_growth() {
         let store = ConnectionActionPreviews::default();
         let request = request();
-        let old = store.issue(&request, Vec::new()).unwrap();
+        let old = store.issue(&request, Vec::new(), None).unwrap();
         for _ in 0..100 {
-            store.issue(&request, Vec::new()).unwrap();
+            store.issue(&request, Vec::new(), None).unwrap();
         }
         assert_eq!(store.entries.lock().unwrap().len(), 1);
         assert!(store.consume(&old, &request).is_err());

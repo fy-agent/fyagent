@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
@@ -41,6 +40,10 @@ pub enum XaiOAuthError {
     TokenFetchFailed(String),
     #[error("Refresh Token 失效或已过期，请重新登录 xAI")]
     RefreshTokenInvalid,
+    #[error("未能连接服务，请稍后重试")]
+    RefreshNotSent,
+    #[error("服务请求过于频繁，请稍后重试")]
+    RefreshRateLimited(i64),
     #[error("账号需要重新登录: {0}")]
     ReauthRequired(String),
     #[error("网络错误: {0}")]
@@ -258,11 +261,22 @@ pub struct XaiOAuthManager {
     discovered_endpoints: Arc<RwLock<Option<XaiOAuthEndpoints>>>,
     mutation_lock: Arc<Mutex<()>>,
     storage_path: PathBuf,
-    json_store_sealed: AtomicBool,
+    json_store_sealed: bool,
 }
 
 impl XaiOAuthManager {
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::with_store_policy(data_dir, false)
+    }
+
+    // Decide before loading any account, cache or binding. A sealed source
+    // must never become a fallback after a restore, even for one request.
+    pub(crate) fn with_store_policy(data_dir: PathBuf, sealed: bool) -> Self {
+        let backup = data_dir.join("xai_oauth_auth.json.managed-auth-v1.bak");
+        let json_store_sealed = sealed
+            || backup
+                .try_exists()
+                .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotADirectory);
         let manager = Self {
             accounts: Arc::new(RwLock::new(HashMap::new())),
             default_account_id: Arc::new(RwLock::new(None)),
@@ -272,17 +286,16 @@ impl XaiOAuthManager {
             discovered_endpoints: Arc::new(RwLock::new(None)),
             mutation_lock: Arc::new(Mutex::new(())),
             storage_path: data_dir.join("xai_oauth_auth.json"),
-            json_store_sealed: AtomicBool::new(false),
+            json_store_sealed,
         };
+        if json_store_sealed {
+            return manager;
+        }
 
         if manager.load_from_disk_sync().is_err() {
             log::warn!("[XaiOAuth] 加载存储失败: auth storage error");
         }
         manager
-    }
-
-    pub fn seal_json_store(&self) {
-        self.json_store_sealed.store(true, Ordering::SeqCst);
     }
 
     pub async fn start_device_flow(&self) -> Result<GitHubDeviceCodeResponse, XaiOAuthError> {
@@ -504,7 +517,9 @@ impl XaiOAuthManager {
     pub(crate) async fn refresh_oauth_grant(
         refresh_token: &str,
     ) -> Result<OAuthTokenResponse, XaiOAuthError> {
-        let endpoints = discover_xai_endpoints().await?;
+        let endpoints = discover_xai_endpoints()
+            .await
+            .map_err(|_| XaiOAuthError::RefreshNotSent)?;
         refresh_xai_grant(&endpoints.token_endpoint, refresh_token, true).await
     }
 
@@ -626,7 +641,7 @@ impl XaiOAuthManager {
         accounts: HashMap<String, XaiAccountData>,
         default_account_id: Option<String>,
     ) -> Result<(), XaiOAuthError> {
-        if self.json_store_sealed.load(Ordering::SeqCst) {
+        if self.json_store_sealed {
             log::info!("[XaiOAuth] vault owns credentials; skipping plaintext store write");
             *self.accounts.write().await = accounts;
             *self.default_account_id.write().await = default_account_id;
@@ -995,17 +1010,23 @@ async fn refresh_xai_grant(
     refresh_token: &str,
     managed_proxy_policy: bool,
 ) -> Result<OAuthTokenResponse, XaiOAuthError> {
-    let response = crate::proxy::http_client::get()
-        .post(token_endpoint)
-        .header("User-Agent", XAI_USER_AGENT)
-        .form(&[
+    use crate::services::managed_auth::refresh_transport::{post, SendFailure};
+    let response = post(
+        token_endpoint,
+        XAI_USER_AGENT,
+        &[
             ("grant_type", "refresh_token"),
             ("client_id", XAI_CLIENT_ID),
             ("refresh_token", refresh_token),
             ("scope", XAI_SCOPE),
-        ])
-        .send()
-        .await?;
+        ],
+    )
+    .await
+    .map_err(|err| match err {
+        SendFailure::NotSent => XaiOAuthError::RefreshNotSent,
+        SendFailure::RateLimited(until) => XaiOAuthError::RefreshRateLimited(until),
+        SendFailure::Unknown => XaiOAuthError::NetworkError("登录状态需要重新确认".into()),
+    })?;
     let status = response.status();
     let value_result = read_json_response(response).await;
     if if managed_proxy_policy {
@@ -1044,10 +1065,13 @@ fn managed_proxy_refresh_is_terminal(
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
     ) || (status == reqwest::StatusCode::BAD_REQUEST
         && matches!(
-            value
-                .and_then(|body| body.get("error"))
-                .and_then(serde_json::Value::as_str),
-            Some("invalid_grant" | "invalid_token")
+            value.and_then(|body| body
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| body
+                    .pointer("/error/code")
+                    .and_then(serde_json::Value::as_str))),
+            Some("invalid_grant" | "invalid_token" | "refresh_token_reused")
         ))
 }
 
@@ -1171,6 +1195,21 @@ fn format_oauth_error(status: reqwest::StatusCode, value: &serde_json::Value) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sealed_legacy_source_cannot_serve_reintroduced_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = XaiOAuthManager::new(dir.path().into());
+        writer
+            .add_account_internal("account".into(), None, "fixture".into(), None, None)
+            .await
+            .unwrap();
+        let live = XaiOAuthManager::new(dir.path().into());
+        assert_eq!(live.list_accounts().await.len(), 1);
+        let restored = XaiOAuthManager::with_store_policy(dir.path().into(), true);
+        assert!(restored.list_accounts().await.is_empty());
+        assert!(restored.default_account_id().await.is_none());
+    }
 
     #[test]
     fn managed_proxy_refresh_never_revokes_on_transient_or_malformed_errors() {

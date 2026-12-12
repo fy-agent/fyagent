@@ -53,6 +53,10 @@ const reasonCopies: Record<ManagedAuthReasonCode, string> = {
     "无法识别登录数据。请在 OpenCode 中检查账号后再刷新。",
   opencode_store_ambiguous:
     "无法确定要使用的登录记录。请先在 OpenCode 中确认账号。",
+  refresh_outcome_unknown:
+    "还无法确认上次续期的结果，已暂停重试。请先核对账号，必要时重新登录。",
+  refresh_paused: "未能连接服务，稍后会再试。网络恢复后也可以解除本地暂停。",
+  refresh_rate_limited: "服务暂时限制了请求频率，请稍后再试。",
   operation_conflict: "已有账号操作正在进行，请先完成或取消。",
   requires_reauth: "登录凭据已失效，需要重新登录。",
   migration_blocked: "旧账号数据尚未完成安全迁移。",
@@ -592,7 +596,9 @@ export function connectionActionLabel(
         ? "恢复第三方模型来源"
         : "断开";
     case "refresh":
-      return "刷新状态";
+      return connection?.reasonCodes?.includes("refresh_paused")
+        ? "解除本地暂停"
+        : "刷新状态";
     case "restart":
       return "立即重启";
     case "open_consumer":

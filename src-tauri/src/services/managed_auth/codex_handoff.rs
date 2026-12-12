@@ -245,7 +245,8 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .list_all_credentials()
             .map_err(|_| UNKNOWN)?;
         let target = Lineage::new(&selected.credential).resolve(&rows)?;
-        if target.identity.identity_id != selected.identity.identity_id
+        if account_revision(target) != account_revision(selected)
+            || target.identity.identity_id != selected.identity.identity_id
             || target.identity.provider_subject != *subject
             || target.identity.provider_tenant != selected.identity.provider_tenant
             || target
@@ -355,6 +356,11 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             generation: bundle.generation(),
             version: SecretVersion::generate().as_str().into(),
         });
+        if let (Some(bundle), Some(next)) = (&rotation, &next) {
+            let token = bundle.refresh_token().ok_or(STALE)?;
+            let version = SecretVersion::parse(&next.version).map_err(|_| STALE)?;
+            fence::claim_rotation(&self.secrets, token, &version).map_err(|_| STALE)?;
+        }
         let intent = Intent {
             operation: uuid::Uuid::new_v4(),
             home: target::identity(&home)?,

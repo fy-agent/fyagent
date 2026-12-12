@@ -293,7 +293,9 @@ fn new_generation_during_http_is_not_used_as_a_fallback() {
 fn relogin_with_same_account_and_generation_rejects_queued_old_request() {
     let (service, credential, _dir) = fixture();
     service.remove_credential_record(&credential).unwrap();
-    let replacement = service.provision_legacy_credential(input()).unwrap();
+    let mut fresh = input();
+    fresh.refresh_token = Some(Zeroizing::new("synthetic-relogin".into()));
+    let replacement = service.provision_legacy_credential(fresh).unwrap();
     assert_eq!(replacement.credential_id, credential.credential_id);
     assert_eq!(replacement.generation, credential.generation);
     assert_ne!(
@@ -465,4 +467,160 @@ fn read_only_publication_directory_refuses_exchange_before_network() {
     std::fs::set_permissions(dir.path(), original).unwrap();
     assert_eq!(sent.load(Ordering::SeqCst), 0);
     assert!(result.is_err());
+}
+
+#[test]
+fn unsent_refresh_backs_off_across_restart_before_issuing_another_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let make_service = || {
+        ManagedAuthService::new(
+            db.clone(),
+            SecretService::new(backend.clone()),
+            dir.path().into(),
+        )
+    };
+    let first = make_service();
+    let credential = first.provision_legacy_credential(input()).unwrap();
+    let attempts = AtomicUsize::new(0);
+    runtime().block_on(async {
+        for service in [first, make_service()] {
+            let result = service
+                .resolve_credential_access_with(credential.clone(), None, |_, _| async {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(ProxyRefreshFailure::Retriable)
+                })
+                .await;
+            assert!(result.is_err());
+        }
+    });
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn apparent_ready_grant_with_unknown_outcome_cannot_be_default_or_present_as_connected() {
+    let (service, credential, _dir) = fixture();
+    let overview = || {
+        service
+            .observe_overview_inner_with_proxy_observer(|_, _, _| Some(true))
+            .unwrap()
+    };
+    let old = overview().accounts.remove(0);
+    let result = runtime().block_on(service.resolve_credential_access_with(
+        credential,
+        None,
+        |_, _| async { Err(ProxyRefreshFailure::Unknown) },
+    ));
+    assert!(result.is_err());
+    let current = overview();
+    assert_ne!(current.accounts[0].health, ManagedAuthHealth::Ready);
+    assert!(current.accounts[0]
+        .reason_codes
+        .contains(&ManagedAuthReasonCode::RefreshOutcomeUnknown));
+    assert!(current
+        .connections
+        .iter()
+        .filter(|c| c.consumer == ManagedAuthConsumer::FyagentProxy)
+        .all(|c| c.auth_status != ManagedAuthConnectionState::Connected));
+    assert!(service
+        .set_default_account(&old.account_id, &old.revision)
+        .is_err());
+}
+
+#[test]
+fn server_retry_after_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let make_service = || {
+        ManagedAuthService::new(
+            db.clone(),
+            SecretService::new(backend.clone()),
+            dir.path().into(),
+        )
+    };
+    let first = make_service();
+    let credential = first.provision_legacy_credential(input()).unwrap();
+    let until = chrono::Utc::now().timestamp() + 3600;
+    runtime().block_on(async {
+        let result = first
+            .resolve_credential_access_with(credential.clone(), None, |_, _| async {
+                Err(ProxyRefreshFailure::RateLimited(until))
+            })
+            .await;
+        assert!(result.is_err());
+        let restarted = make_service();
+        assert!(
+            matches!(fence::read_state(&restarted.secrets, &credential).unwrap(),
+            GrantState::Cooling { retry_at, server: true, .. } if retry_at == until)
+        );
+        assert!(restarted
+            .resolve_credential_access_with(credential, None, |_, _| async {
+                panic!("server still asks us to wait")
+            })
+            .await
+            .is_err());
+    });
+}
+
+#[test]
+fn manual_resume_only_clears_local_backoff_for_the_reviewed_attempt() {
+    let (service, credential, _dir) = fixture();
+    let pause = GrantState::Cooling {
+        retry_at: chrono::Utc::now().timestamp() + 3600,
+        attempts: 2,
+        server: false,
+    };
+    service
+        .publish_grant_state(&credential, GrantState::Active, pause)
+        .unwrap();
+    let connection = service
+        .overview()
+        .connections
+        .into_iter()
+        .find(|c| c.consumer == ManagedAuthConsumer::FyagentProxy)
+        .unwrap();
+    assert!(connection
+        .reason_codes
+        .contains(&ManagedAuthReasonCode::RefreshPaused));
+    let request = ManagedAuthConnectionActionRequest {
+        connection_id: connection.connection_id,
+        expected_revision: connection.revision,
+        action: ManagedAuthConnectionAction::Refresh,
+        account_id: None,
+    };
+    service.apply_connection_action(&request, None).unwrap();
+    fence::require(&service.secrets, &credential, GrantState::Active).unwrap();
+    let limited = GrantState::Cooling {
+        retry_at: chrono::Utc::now().timestamp() + 3600,
+        attempts: 0,
+        server: true,
+    };
+    service
+        .publish_grant_state(&credential, GrantState::Active, limited)
+        .unwrap();
+    assert!(service.apply_connection_action(&request, None).is_err());
+    fence::require(&service.secrets, &credential, limited).unwrap();
+}
+
+#[test]
+fn an_old_token_is_not_a_fresh_login_after_deletion() {
+    let (service, credential, _dir) = fixture();
+    service.remove_credential_record(&credential).unwrap();
+    assert!(service.provision_legacy_credential(input()).is_err());
+    assert!(service
+        .repository
+        .list_all_credentials()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_rotating_grant_is_not_shareable_between_consumers() {
+    let (service, _credential, _dir) = fixture();
+    let mut duplicate = input();
+    duplicate.purpose = CredentialPurpose::OpencodeProvider;
+    duplicate.consumer = Some(ManagedAuthConsumer::Opencode);
+    assert!(service.provision_legacy_credential(duplicate).is_err());
 }

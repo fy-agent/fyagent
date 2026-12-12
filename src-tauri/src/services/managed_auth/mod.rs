@@ -17,6 +17,7 @@ mod login_review;
 mod login_sessions;
 mod migration;
 pub(crate) mod providers;
+pub(crate) mod refresh_transport;
 mod repository;
 mod secret_bundle;
 mod service;
@@ -147,6 +148,9 @@ pub enum ManagedAuthReasonCode {
     OpencodeStoreCorrupt,
     OpencodeStoreAmbiguous,
     OperationConflict,
+    RefreshOutcomeUnknown,
+    RefreshPaused,
+    RefreshRateLimited,
     RequiresReauth,
     MigrationBlocked,
     SecretUnavailable,

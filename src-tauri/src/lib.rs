@@ -1334,7 +1334,33 @@ pub fn run() {
                 }
             }
 
-            let app_state = AppState::new(db);
+            let app_config_dir = crate::config::get_app_config_dir();
+            let managed_auth = {
+                use crate::services::managed_auth::ManagedAuthService;
+                use crate::services::secret::{NativeSecretBackend, SecretService};
+                let db = db.clone();
+                let service = Arc::new(ManagedAuthService::new(
+                    db,
+                    SecretService::new(NativeSecretBackend::new()),
+                    app_config_dir.clone(),
+                ));
+                if let Err(error) = service.startup() {
+                    log::warn!("[ManagedAuth] startup failed closed: {error}");
+                }
+                app.manage(commands::ManagedAuthState(service.clone()));
+                log::info!("✓ ManagedAuthService initialized");
+                service
+            };
+
+            let codex_oauth_manager = Arc::new(
+                crate::proxy::providers::codex_oauth_auth::CodexOAuthManager::with_store_policy(
+                    app_config_dir.clone(),
+                    managed_auth.legacy_store_sealed(crate::services::managed_auth::CODEX_MIGRATION_ID),
+                ),
+            );
+            let app_state = AppState::new_with_codex_oauth_manager(db, codex_oauth_manager.clone());
+            managed_auth.attach_app_handle(app.handle().clone());
+            app.manage(commands::CodexOAuthState(codex_oauth_manager.clone()));
             crate::mode::operation::recover_on_startup(&app_state.db);
 
             // 设置 AppHandle 用于代理故障转移时的 UI 更新
@@ -1839,24 +1865,7 @@ pub fn run() {
             app.manage(services::qoderwork::QoderHooksState::new());
             app.manage(services::traework::TraeEndpointProbeState::default());
 
-            let app_config_dir = crate::config::get_app_config_dir();
-            let managed_auth = {
-                use crate::services::managed_auth::ManagedAuthService;
-                use crate::services::secret::{NativeSecretBackend, SecretService};
-                let db = app.state::<AppState>().db.clone();
-                let service = Arc::new(ManagedAuthService::new(
-                    db,
-                    SecretService::new(NativeSecretBackend::new()),
-                    app_config_dir.clone(),
-                ));
-                service.attach_app_handle(app.handle().clone());
-                if let Err(error) = service.startup() {
-                    log::warn!("[ManagedAuth] startup failed closed: {error}");
-                }
-                app.manage(commands::ManagedAuthState(service.clone()));
-                log::info!("✓ ManagedAuthService initialized");
-                service
-            };
+            codex_oauth_manager.remap_provider_bindings();
 
             // 初始化 CopilotAuthManager
             {
@@ -1865,27 +1874,11 @@ pub fn run() {
                 use commands::CopilotAuthState;
                 use tokio::sync::RwLock;
 
-                let copilot_auth_manager = CopilotAuthManager::new(app_config_dir.clone());
-                if managed_auth.legacy_store_sealed(COPILOT_MIGRATION_ID) {
-                    copilot_auth_manager.seal_json_store();
-                }
+                let copilot_auth_manager = CopilotAuthManager::with_store_policy(
+                    app_config_dir.clone(), managed_auth.legacy_store_sealed(COPILOT_MIGRATION_ID),
+                );
                 app.manage(CopilotAuthState(Arc::new(RwLock::new(copilot_auth_manager))));
                 log::info!("✓ CopilotAuthManager initialized");
-            }
-
-            // 初始化 CodexOAuthManager (ChatGPT Plus/Pro 反代)
-            {
-                use crate::proxy::providers::codex_oauth_auth::CodexOAuthManager;
-                use crate::services::managed_auth::CODEX_MIGRATION_ID;
-                use commands::CodexOAuthState;
-
-                let codex_oauth_manager = CodexOAuthManager::new(app_config_dir.clone());
-                if managed_auth.legacy_store_sealed(CODEX_MIGRATION_ID) {
-                    codex_oauth_manager.seal_json_store();
-                }
-                codex_oauth_manager.remap_provider_bindings();
-                app.manage(CodexOAuthState(Arc::new(codex_oauth_manager)));
-                log::info!("✓ CodexOAuthManager initialized");
             }
 
             // 初始化 xAI OAuthManager (Grok API 反代)
@@ -1895,10 +1888,9 @@ pub fn run() {
                 use commands::XaiOAuthState;
                 use tokio::sync::RwLock;
 
-                let xai_oauth_manager = XaiOAuthManager::new(app_config_dir);
-                if managed_auth.legacy_store_sealed(XAI_MIGRATION_ID) {
-                    xai_oauth_manager.seal_json_store();
-                }
+                let xai_oauth_manager = XaiOAuthManager::with_store_policy(
+                    app_config_dir, managed_auth.legacy_store_sealed(XAI_MIGRATION_ID),
+                );
                 app.manage(XaiOAuthState(Arc::new(RwLock::new(xai_oauth_manager))));
                 log::info!("✓ XaiOAuthManager initialized");
             }
