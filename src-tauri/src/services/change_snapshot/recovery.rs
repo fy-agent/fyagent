@@ -10,7 +10,7 @@ use rusqlite::Connection;
 
 pub(super) fn has_staged(db: &Connection) -> Result<bool, AppError> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM history WHERE published IN (0,2)
+        "SELECT EXISTS(SELECT 1 FROM history WHERE published IN (0,2,-4)
           OR (published IN (1,-3) AND CASE WHEN json_valid(domain) THEN COALESCE(json_extract(domain,'$.snapshotVersion'),0)<>2 ELSE 1 END))",
         [],
         |r| r.get(0),
@@ -34,6 +34,7 @@ pub(super) fn recover_orphans(db: &Connection) -> Result<(), AppError> {
     // Keep these rows outside ordinary retention until explicitly inspected.
     db.execute("UPDATE history SET published=-4 WHERE published IN (0,1,2,-3)
         AND CASE WHEN json_valid(domain) THEN COALESCE(json_extract(domain,'$.snapshotVersion'),0)<>2 ELSE 1 END",[])?;
+    legacy_inspection::inspect_batch(db)?;
     let mut stmt = db.prepare("SELECT id,domain FROM history WHERE published=0")?;
     let stages: Vec<(String, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?

@@ -10,7 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
+mod legacy_cleanup;
+mod legacy_inspection;
 mod private_image;
+pub(crate) use legacy_cleanup::{
+    confirm_legacy_cleanup, preview_legacy_cleanup, LegacyCleanupPreview, LegacyCleanupReceipt,
+};
 pub(crate) mod receipts;
 mod recovery;
 mod storage;
@@ -553,7 +558,7 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
         }
     }
     let sql = format!(
-        "SELECT {},published,domain FROM history WHERE published IN (1,-3,-4) ORDER BY seq DESC LIMIT ?",
+        "SELECT {},published,domain FROM history WHERE published IN (1,-3,-4,-5) ORDER BY seq DESC LIMIT ?",
         storage::COLUMNS
     );
     let mut stmt = db.prepare(&sql)?;
@@ -561,7 +566,7 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
         let mut item = storage::summary(row)?;
         let published = row.get::<_, i64>(7)?;
         item.can_undo &= published == 1 && private_image::available(&row.get::<_, String>(8)?);
-        if published == -4 {
+        if matches!(published, -4 | -5) {
             item.summary = "旧版变更已隔离，不能直接撤销".to_owned();
             item.affected_paths.clear();
         }
