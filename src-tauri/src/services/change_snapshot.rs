@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 mod legacy_cleanup;
 mod legacy_inspection;
+mod operation_journal;
 mod private_image;
 pub(crate) use legacy_cleanup::{
     confirm_legacy_cleanup, preview_legacy_cleanup, LegacyCleanupPreview, LegacyCleanupReceipt,

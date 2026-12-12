@@ -449,59 +449,73 @@ pub(crate) fn save_with_receipt(
         .expected_revision
         .clone()
         .unwrap_or_else(|| "missing".to_owned());
-    let digest = request_digest(
-        &request,
-        &request.selected_model_ids,
-        &request.removed_model_ids,
+    // The overwrite HMAC rotates with the process. A durable operation
+    // binds the original typed payload using the local history key.
+    let digest = zeroize::Zeroizing::new(
+        serde_json::to_vec(&(
+            &request.provider_id,
+            &request.provider_name,
+            &request.base_url,
+            &request.api_key,
+            &request.selected_model_ids,
+            &request.removed_model_ids,
+            &request.expected_revision,
+        ))
+        .map_err(|_| error(OpenCodeModelsErrorCode::InvalidRequest))?,
     );
     let token = request.overwrite_token.clone();
-    execute_once(write, "opencode", (digest, token.as_deref()), || {
-        if write.is_some_and(|w| {
-            w.expected_revision != before
-                || w.preview_id != token.as_deref().unwrap_or(&w.operation_id)
-        }) {
-            return Err(OpenCodeModelsErrorDto::with_receipt(
-                OpenCodeModelsErrorCode::InvalidRequest,
-                TargetReceipt::failure(
-                    "opencode",
-                    Stage::PathPolicy,
-                    "invalid_request",
-                    Outcome::NotWritten,
-                ),
-            ));
-        }
-        match save(request) {
-            Ok(value) => {
-                let receipt = match &value {
-                    SaveOpenCodeModelsOutcome::Saved {
-                        revision,
-                        snapshot_id,
-                        ..
-                    } => Some(
-                        TargetReceipt::confirmed("opencode", snapshot_id.clone())
-                            .revisions(before, Some(revision.clone())),
-                    ),
-                    _ => None,
-                };
-                Ok(SaveReply { value, receipt })
-            }
-            Err(mut failure) => {
-                let receipt = failure.receipt.get_or_insert_with(|| {
-                    Box::new(TargetReceipt::failure(
+    execute_once(
+        write,
+        "opencode",
+        (digest.as_slice(), token.as_deref()),
+        || {
+            if write.is_some_and(|w| {
+                w.expected_revision != before
+                    || w.preview_id != token.as_deref().unwrap_or(&w.operation_id)
+            }) {
+                return Err(OpenCodeModelsErrorDto::with_receipt(
+                    OpenCodeModelsErrorCode::InvalidRequest,
+                    TargetReceipt::failure(
                         "opencode",
                         Stage::PathPolicy,
                         "invalid_request",
                         Outcome::NotWritten,
-                    ))
-                });
-                receipt.before_revision = before;
-                if receipt.outcome == Outcome::RollbackVerified {
-                    receipt.after_revision = Some(receipt.before_revision.clone());
-                }
-                Err(failure)
+                    ),
+                ));
             }
-        }
-    })
+            match save(request) {
+                Ok(value) => {
+                    let receipt = match &value {
+                        SaveOpenCodeModelsOutcome::Saved {
+                            revision,
+                            snapshot_id,
+                            ..
+                        } => Some(
+                            TargetReceipt::confirmed("opencode", snapshot_id.clone())
+                                .revisions(before, Some(revision.clone())),
+                        ),
+                        _ => None,
+                    };
+                    Ok(SaveReply { value, receipt })
+                }
+                Err(mut failure) => {
+                    let receipt = failure.receipt.get_or_insert_with(|| {
+                        Box::new(TargetReceipt::failure(
+                            "opencode",
+                            Stage::PathPolicy,
+                            "invalid_request",
+                            Outcome::NotWritten,
+                        ))
+                    });
+                    receipt.before_revision = before;
+                    if receipt.outcome == Outcome::RollbackVerified {
+                        receipt.after_revision = Some(receipt.before_revision.clone());
+                    }
+                    Err(failure)
+                }
+            }
+        },
+    )
     .map_err(|receipt| {
         OpenCodeModelsErrorDto::with_receipt(OpenCodeModelsErrorCode::InvalidRequest, receipt)
     })?

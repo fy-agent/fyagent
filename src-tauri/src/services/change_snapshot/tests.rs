@@ -734,3 +734,14 @@ fn snapshot_v2_missing_key_fails_closed_and_leaves_live_target_untouched() {
     assert_eq!(fs::read(&path).unwrap(), b"after");
     assert!(SnapshotDraft::capture_at(history, "save", "s", vec![], vec![path]).is_err());
 }
+
+#[test]
+#[serial_test::serial]
+fn cleanup_entrypoints_reject_unknown_tickets_without_deleting_anything() {
+    let before: LegacyCleanupPreview = preview_legacy_cleanup().unwrap();
+    let result: LegacyCleanupReceipt = confirm_legacy_cleanup("unissued-ticket").unwrap();
+    assert_eq!(result.status, "stale");
+    let after = preview_legacy_cleanup().unwrap();
+    assert_eq!(before.legacy_snapshots, after.legacy_snapshots);
+    assert_eq!(before.affected_files, after.affected_files);
+}

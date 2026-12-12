@@ -39,7 +39,7 @@ fn quarantined() -> AppError {
     error("snapshot_quarantined")
 }
 
-pub(super) struct Cipher(LessSafeKey);
+pub(super) struct Cipher(LessSafeKey, ring::hmac::Key);
 impl Cipher {
     pub(super) fn create_or_load(db: &rusqlite::Connection) -> Result<Self, AppError> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS image_key(slot INTEGER PRIMARY KEY CHECK(slot=1),handle TEXT NOT NULL)")?;
@@ -77,6 +77,10 @@ impl Cipher {
         Self::read(&handle)
     }
 
+    pub(super) fn operation_binding(&self, digest: &[u8; 32]) -> Vec<u8> {
+        ring::hmac::sign(&self.1, digest).as_ref().to_vec()
+    }
+
     pub(super) fn load(db: &rusqlite::Connection) -> Result<Self, AppError> {
         let value: String = db
             .query_row("SELECT handle FROM image_key WHERE slot=1", [], |row| {
@@ -97,9 +101,12 @@ impl Cipher {
                             .decode(value.strip_prefix(KEY_PREFIX).ok_or_else(unavailable)?)
                             .map_err(|_| unavailable())?,
                     );
+                    let master = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &raw);
+                    let key = ring::hmac::sign(&master, b"fyagent-snapshot-v2/operation-binding");
+                    let operation_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_ref());
                     UnboundKey::new(&AES_256_GCM, &raw)
                         .map(LessSafeKey::new)
-                        .map(Self)
+                        .map(|cipher| Self(cipher, operation_key))
                         .map_err(|_| unavailable())
                 }),
             )
