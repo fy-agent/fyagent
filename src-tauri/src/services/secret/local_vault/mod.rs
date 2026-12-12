@@ -385,6 +385,18 @@ impl LocalEncryptedVaultBackend {
         expected_revision: u64,
         material: SecretMaterial,
     ) -> Result<VaultBinding, VaultError> {
+        self.create_with_admission(operation_id, expected_revision, material, |_| Ok(()))
+    }
+
+    /// The owner records the generated identity in a short, independent
+    /// transaction before encrypted publication. No SQL guard crosses I/O.
+    pub(crate) fn create_with_admission(
+        &self,
+        operation_id: &str,
+        expected_revision: u64,
+        material: SecretMaterial,
+        admit: impl FnOnce(&VaultBinding) -> Result<(), VaultError>,
+    ) -> Result<VaultBinding, VaultError> {
         AllowedPurpose::try_from(material.purpose())?;
         let mut s = self.state();
         let mut txn = self.transaction(&mut s)?;
@@ -392,6 +404,7 @@ impl LocalEncryptedVaultBackend {
         let key = s.key()?;
         let mut doc = txn.document.take().ok_or(VaultError::Missing)?;
         let binding = doc.add(key, &material)?;
+        admit(&binding)?;
         let actual = Self::publish(&mut txn, operation_id, doc, key)?.get(key, &binding)?;
         if !actual.ct_eq_slice(material.as_bytes()) {
             return Err(VaultError::Integrity);

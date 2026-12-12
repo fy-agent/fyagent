@@ -257,3 +257,20 @@ fn exclusive_lease_and_stale_reset_prevent_interleaving() {
     );
     assert_eq!(reads(&backend, &key), Ok(true));
 }
+
+#[test]
+fn admission_fails_before_any_encrypted_entry_is_published() {
+    let (_temp, backend) = opened();
+    let before = fs::read(backend.root.join("vault.json")).unwrap();
+    let mut generated = None;
+    let result = backend.create_with_admission(&operation(), 1, material(HEADER), |binding| {
+        generated = Some(binding.clone());
+        Err(VaultError::Storage)
+    });
+    assert_eq!(result, Err(VaultError::Storage));
+    assert_eq!(fs::read(backend.root.join("vault.json")).unwrap(), before);
+    assert_eq!(
+        reads(&backend, &generated.unwrap()),
+        Err(VaultError::Missing)
+    );
+}
