@@ -120,6 +120,42 @@ pub(crate) async fn fetch_models_resolved(
     execute_discovery(base_url, &candidates, &headers).await
 }
 
+/// A loopback request stays on the machine. Redirects are separately
+/// restricted to the original scheme, parsed host and effective port.
+fn is_loopback_endpoint(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn discovery_client(
+    base_url: &str,
+    redirects: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder().redirect(redirects);
+    let builder = if is_loopback_endpoint(base_url) {
+        builder.no_proxy()
+    } else {
+        crate::proxy::http_client::apply_installer_proxy(builder)
+            .map_err(|_| "The configured proxy could not be used".to_string())?
+    };
+    builder
+        .build()
+        .map_err(|_| "The model request client could not be created".to_string())
+}
+
 async fn execute_discovery(
     base_url: &str,
     candidates: &[String],
@@ -128,11 +164,7 @@ async fn execute_discovery(
     for url in candidates {
         managed::require_origin(base_url, url).map_err(|e| e.safe_code())?;
     }
-    let builder = reqwest::Client::builder().redirect(managed::same_origin_redirects());
-    let client = crate::proxy::http_client::apply_installer_proxy(builder)
-        .map_err(|_| "The configured proxy could not be used".to_string())?
-        .build()
-        .map_err(|_| "The model request client could not be created".to_string())?;
+    let client = discovery_client(base_url, managed::same_origin_redirects())?;
     execute_model_fetch(&client, candidates, headers).await
 }
 
@@ -152,11 +184,7 @@ pub(crate) async fn fetch_models_without_redirects(
     } else {
         build_model_fetch_headers(api_key, None, None, None)?
     };
-    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    let client = crate::proxy::http_client::apply_installer_proxy(builder)
-        .map_err(|_| "The configured proxy could not be used".to_string())?
-        .build()
-        .map_err(|_| "The model request client could not be created".to_string())?;
+    let client = discovery_client(base_url, reqwest::redirect::Policy::none())?;
     execute_model_fetch(&client, &candidates, &headers).await
 }
 
@@ -806,6 +834,30 @@ mod tests {
 mod review_502 {
     use super::*;
     #[test]
+    fn local_discovery_requires_a_parsed_loopback_host() {
+        for url in [
+            "http://127.0.0.1:8900/v1",
+            "http://127.0.0.2/v1",
+            "http://LOCALHOST:9000",
+            "https://[::1]/v1",
+        ] {
+            assert!(is_loopback_endpoint(url));
+        }
+        for url in [
+            "http://127.0.0.1.example.invalid",
+            "https://localhost.example.invalid/v1",
+            "https://sub.localhost/v1",
+            "https://localhost@external.invalid",
+            "https://external.invalid/localhost",
+            "http://[::2]/v1",
+            "https://192.168.1.1/v1",
+            "file://localhost/path",
+            "invalid",
+        ] {
+            assert!(!is_loopback_endpoint(url));
+        }
+    }
+    #[test]
     fn refuses_reserved_names_and_duplicates() {
         for pairs in [
             vec![("Host", "x")],
@@ -828,17 +880,38 @@ mod review_502 {
     async fn foreign_redirect_does_not_receive_header() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+        async fn request(stream: &mut tokio::net::TcpStream) -> String {
+            let mut bytes = Vec::new();
+            while !bytes.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0 && bytes.len() < 8192);
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(bytes).unwrap().to_ascii_lowercase()
+        }
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", first.local_addr().unwrap());
         let response=format!("HTTP/1.1 302 Found\r\nLocation: http://{}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",second.local_addr().unwrap());
         let sender = tokio::spawn(async move {
-            let (mut socket, _) = first.accept().await.unwrap();
-            let mut bytes = [0u8; 4096];
-            let n = socket.read(&mut bytes).await.unwrap();
-            assert!(String::from_utf8_lossy(&bytes[..n])
-                .to_lowercase()
-                .contains("x-gateway-auth: synthetic-inert"));
+            // Same-origin first hop must still be followed. A second 302
+            // changing only the port must stop before contacting the peer.
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), first.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(request(&mut socket).await.contains("get /v1/models "));
+            socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /same-origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            drop(socket);
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), first.accept())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let request = request(&mut socket).await;
+            assert!(request.contains("get /same-origin "));
+            assert!(request.contains("x-gateway-auth: synthetic-inert"));
             socket.write_all(response.as_bytes()).await.unwrap();
         });
         let recipient = tokio::spawn(async move {
@@ -853,9 +926,7 @@ mod review_502 {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                 .await
                 .unwrap();
-            String::from_utf8_lossy(&bytes[..n])
-                .to_lowercase()
-                .contains("x-gateway-auth:")
+            n > 0
         });
         let map = BTreeMap::from([("X-Gateway-Auth".to_owned(), "synthetic-inert".to_owned())]);
         let _ = fetch_models(
@@ -871,7 +942,7 @@ mod review_502 {
         sender.await.unwrap();
         assert!(
             !recipient.await.unwrap(),
-            "custom header reached a second loopback origin"
+            "unexpected request to second loopback origin"
         );
     }
 }
