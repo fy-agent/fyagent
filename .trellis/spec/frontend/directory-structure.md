@@ -7,27 +7,7 @@ there is no alternative application, generation-prefixed root or offline HTML
 generator. Vite serves development/automated fixtures over loopback HTTP and
 builds the ordinary multi-chunk application into `dist`.
 
-```text
-src/
-  index.html, main.tsx        application entry and composition
-  app/                       router, persistent outlet, errors and global styles
-  pages/<route>/             eight product routes and route-local panels/state
-  widgets/app-shell/         top bar, navigation and window chrome
-  shared/
-    assets/, config/, design-system/
-    ui/                      pure visual controls, dialog and resize adapters
-    features/                product contracts, queries and feature-aware controls
-    platform/                browser/native adapters; Tauri imports only in tauri/
-    codex-desktop/           current installer panel and hook
-  domain/                    React/Tauri-independent parsing and serialization
-  dev/                       development-only component lab
-tests/
-  renderer/                  production page, port, component and contract tests
-  browser/                   Chromium/WebKit interaction and production profiling
-  domain/                    retained pure configuration/security behavior
-  architecture/, shared/    ownership and portable domain contracts
-  desktop-acceptance/        explicitly mock-only native acceptance fixtures
-```
+Key owners: `src/app/` (router, persistent outlet, error boundary), `src/pages/<route>/` (eight product routes), `src/widgets/app-shell/` (chrome and navigation), `src/shared/{ui,features,platform,codex-desktop}/` (visual controls, feature contracts/queries, browser/Tauri adapters, installer UI), `src/domain/` (React/Tauri-free parsing and serialization), and `src/dev/` (dev-only component lab). Test roots split into `tests/renderer/`, `tests/browser/`, `tests/domain/`, `tests/architecture/`, and `tests/desktop-acceptance/` (explicitly mock-only native acceptance fixtures).
 
 `domain/codex-desktop` owns portable installer DTOs/parsers/version logic, not
 the UI in `shared/codex-desktop`. Configuration presets and serialization rules
@@ -55,19 +35,9 @@ facts; executable JSONL context references must point to the current contract.
 
 ## Verification and failure behavior
 
-Root `tsconfig.json` and `eslint.config.mjs`, plus `config/vitest.config.ts`, serve the current
-renderer. Vitest projects separate renderer, portable contracts and local
-host-integration setup, not product generations. Browser/performance configs are separate by purpose;
-performance is serial and never concurrent with the full compile gate.
+Root configuration placement (`config/` vs root `tsconfig.json` and `eslint.config.mjs`) is mechanically enforced by `tests/architecture/rootGovernance.test.ts` (see [Repository Layout](../backend/repository-layout.md)). Vitest projects separate renderer, portable contracts and local host-integration setup; browser/performance configs remain separate by purpose, and performance runs serially and never concurrent with the full compile gate.
 
-Explicit build/test/graph/PostCSS configurations live in `config/`. Public
-commands keep one entry and use built-in `--config`; the root does not contain
-forwarding copies. [Repository Layout](../backend/repository-layout.md) owns
-root exceptions, configuration-relative paths and the executable inventory.
-
-Run `mise run typecheck`, `mise run lint`, `mise run test:unit`,
-`mise run test:browser` and `mise run build:renderer`; the standard full gate is
-`mise run check`. Root `test:unit` includes the product renderer. A move that
+The standard full gate is `mise run check` (fast focused checks: `mise run typecheck`, `mise run lint`, `mise run test:unit`); browser suites (`mise run test:browser`) and production bundle verification (`mise run build:renderer`) run as separate tasks outside `mise run check`. A move that
 leaves unresolvable imports, an unscanned source role, stale job filters or an
 invalid context reference fails the migration, even when one page still boots.
 

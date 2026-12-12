@@ -25,22 +25,12 @@ new implementation. Domain files do not import this facade back from UI.
 
 ## 3. Dependency and state contracts
 
-- `app` composes pages/widgets/shared/dev; `main.tsx` composes application startup.
-- `pages` imports the same route, shared and domain, not widgets/app/dev.
-- `widgets` imports shared and sibling widgets, not pages/app/dev.
-- `shared` imports shared/domain, not pages/widgets/app/dev.
-- `domain` imports only domain or runtime-neutral dependencies. It has no React,
-  Tauri, notification, renderer-cache or UI-lifetime ownership.
+- Allowed layer imports are: `app -> pages / widgets / shared / domain / dev`, `pages -> pages / shared / domain` (stay within the same route by convention), `widgets -> widgets / shared`, `shared -> shared / domain`, and `domain -> domain` (no React, Tauri, or UI runtime). Layer direction, retired-root bans, `shared/features/types.ts` named-facade rules, `@tauri-apps/*` import confinement to `shared/platform/tauri/**`, global `__TAURI*__` escape bans, and single-owner motion (`shared/ui/motion.ts`), glass (`shared/ui/GlassMaterial.tsx`), and resize (`react-resizable-panels` -> `shared/ui/split/vendor.ts`, keeping pane code out of chrome barrels) adapters are enforced by `eslint.config.mjs`, `config/dependency-cruiser.cjs`, `tests/renderer/app/architecture.test.ts`, and `tests/architecture/agentFrontendGuardrails.test.ts`.
 - `shared/ui` does not import feature/platform runtime. Feature-aware controls
   such as CopyablePath and ExternalLinkButton belong to
   `shared/features/controls`.
-- Tauri package imports, native command literals and boundary decoding live in
-  `shared/platform/tauri/**`. The root facade composes ports; capability-owned
-  modules validate payloads and parse native responses. ACL tests scan the
-  entire adapter tree, not just the facade.
-- Motion and glass dependencies have reviewed shared owners; the resize library
-  has its own `shared/ui/split/vendor.ts` owner so chrome does not eagerly load
-  pane implementation through a ubiquitous vendor barrel.
+- Inside `shared/platform/tauri/**`, the root facade composes ports while capability-owned
+  modules validate payloads and parse native responses.
 - Preserve native command names, DTO/schema versions, persisted provider IDs,
   one-shot startup readiness, cancellation and authoritative rereads during
   moves. An in-memory query namespace may change as one transaction; use the

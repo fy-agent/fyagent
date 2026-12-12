@@ -37,10 +37,7 @@ is still `document.hidden`. Do not gate startup authority on document visibility
 or RAF; this would reintroduce a hidden-window startup deadlock. Route visibility
 is a different lifecycle boundary and continues to gate nonvisible pages.
 
-Use shared key factories for reads and mutation invalidation, including prefixes.
-The current in-memory namespace is `fyagent`, owned by `featureKeys` in
-`shared/features/queries.ts`; consumers use that factory rather than literals.
-Persisted provider identifiers,
+Use the shared `featureKeys` factory in `shared/features/queries.ts` (current in-memory cache namespace: `fyagent`) for reads and prefix invalidation; inline `queryKey` array literals are guarded by `eslint.config.mjs` with a bidirectional 15-item ratchet in `tests/architecture/agentFrontendGuardrails.test.ts` (12 legacy inline keys across `modelsDev.ts`, `sessions/Page.tsx`, and `useAppVersion.ts`, plus 3 factory prefix spreads in `queries.ts`). Persisted provider identifiers,
 native jobs and wire versions are not renamed with the cache namespace.
 Wait for authoritative rereads where the feature requires them; a successful
 mutation promise alone does not prove the effective configuration changed.
@@ -78,8 +75,7 @@ Query/store for animation convenience.
 
 Run unit and browser gates. `tests/renderer/app/route-render-isolation.test.tsx`,
 router-shell, PersistentSurface and persistent-search tests prove hidden-route
-isolation. Frontend-ready tests retain native-hidden startup coverage. Feature
-tests cover dirty navigation, secret clearing, failed rereads and exact keys.
+isolation. Frontend-ready tests retain native-hidden startup coverage. Feature tests cover dirty navigation, secret clearing, failed rereads and exact keys.
 
 ## 7. Wrong vs Correct
 
