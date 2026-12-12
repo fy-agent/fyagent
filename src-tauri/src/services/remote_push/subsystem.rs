@@ -209,7 +209,7 @@ pub fn list_wsl_distros() -> WslEnvironmentStatus {
         available: false,
         distros: Vec::new(),
         message: Some(
-            "WSL 同步仅在 Windows 电脑可用；在 macOS 上请使用「打包迁移包」或「推送到 SSH 远端」。"
+            "WSL 同步仅适用于 Windows。请在 macOS 上使用「导出迁移包」或「推送到 SSH 远端」。"
                 .to_string(),
         ),
     }
@@ -460,4 +460,12 @@ mod tests {
         assert!(script.contains("chmod 600"));
         assert!(!script.contains("sk-wsl-secret"));
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn review501_macos_subsystem_names_available_alternatives() {
+    let status = list_wsl_distros();
+    assert!(!status.supported && !status.available && status.distros.is_empty());
+    assert!(status.message.unwrap().contains("导出迁移包"));
 }

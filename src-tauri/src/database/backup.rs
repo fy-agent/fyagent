@@ -1065,6 +1065,51 @@ impl Database {
         Ok(())
     }
 
+    // Bind the already-verified SQLite image to the final recovery point.
+    // A different healthy database can pass integrity_check and schema version.
+    // Hash incrementally: a live database can exceed the config-file size limit.
+    fn safety_image(path: &Path) -> Result<(crate::config::Identity, [u8; 32]), AppError> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let invalid = || AppError::Database("database_safety_backup_invalid".into());
+        let directory = path.parent().ok_or_else(invalid)?;
+        Self::validate_backup_directory(directory)?;
+        let parent = crate::config::Parent::open(directory, false)?;
+        let identity = parent.identity(path)?.ok_or_else(invalid)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let mut file = options.open(path).map_err(|e| AppError::io(path, e))?;
+        if crate::config::Identity::of(&file).map_err(|e| AppError::io(path, e))? != identity {
+            return Err(invalid());
+        }
+        let mut digest = Sha256::new();
+        let mut buffer = zeroize::Zeroizing::new(vec![0u8; 64 * 1024]);
+        loop {
+            let n = file.read(&mut buffer).map_err(|e| AppError::io(path, e))?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+        }
+        parent.verify(directory)?;
+        if parent.identity(path)? != Some(identity) {
+            return Err(invalid());
+        }
+        Ok((identity, digest.finalize().into()))
+    }
+
     fn verify_binary_snapshot(path: &Path, expected_version: i32) -> Result<(), AppError> {
         #[cfg(test)]
         recovery_test_fault(RecoveryTestFault::SafetyVerification)?;
@@ -1674,14 +1719,21 @@ impl Database {
 
         tracker.phase(RestorePhase::SafetyBackup);
         let mut main_conn = lock_conn!(self.conn);
+        let mut expected_image = None;
         let safety_backup = Self::backup_database_file_from_conn_with_hook(
             &lifecycle,
             &main_conn,
             &[backup_path.as_path()],
-            |_, _| Ok(()),
+            |temp_path, _| {
+                expected_image = Some(Self::safety_image(temp_path)?);
+                Ok(())
+            },
         )?
         .ok_or_else(|| AppError::Database("database_safety_backup_missing".into()))?;
         before_replace(Some(&safety_backup))?;
+        if Some(Self::safety_image(&safety_backup)?) != expected_image {
+            return Err(AppError::Database("database_safety_backup_invalid".into()));
+        }
         let safety_filename = safety_backup
             .file_name()
             .and_then(|name| name.to_str())

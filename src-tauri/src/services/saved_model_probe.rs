@@ -33,6 +33,8 @@ const DEFAULT_USER_AGENT: &str = concat!("FyAgent/", env!("CARGO_PKG_VERSION"));
 pub enum SavedModelProbeCategory {
     Ok,
     InvalidKey,
+    RemoteUnauthorized,
+    RemoteForbidden,
     QuotaExhausted,
     EndpointOrModelMismatch,
     NetworkUnreachable,
@@ -86,9 +88,13 @@ type ProbeVerdict = (SavedModelProbeCategory, &'static str);
 
 fn classify_http_failure(status: u16) -> ProbeVerdict {
     match status {
-        401 | 403 => (
-            SavedModelProbeCategory::InvalidKey,
-            "鉴权失败：API Key 无效、已过期或无该模型权限",
+        401 => (
+            SavedModelProbeCategory::RemoteUnauthorized,
+            "服务未接受当前凭据，请检查凭据后重试",
+        ),
+        403 => (
+            SavedModelProbeCategory::RemoteForbidden,
+            "服务拒绝访问，请检查账号或模型权限",
         ),
         402 | 429 => (
             SavedModelProbeCategory::QuotaExhausted,
@@ -677,12 +683,15 @@ fn classify_error_envelope(body: &Value) -> ProbeVerdict {
         {
             return classify_http_failure(429);
         }
+        if ["forbidden", "permission denied", "permission error"]
+            .iter()
+            .any(|hint| text.contains(hint))
+        {
+            return classify_http_failure(403);
+        }
         if [
             "authentication",
             "unauthorized",
-            "forbidden",
-            "permission denied",
-            "permission error",
             "invalid api key",
             "incorrect api key",
             "invalid key",
@@ -968,11 +977,13 @@ mod tests {
 
     #[test]
     fn classifies_wrapped_errors_without_exposing_gateway_text() {
-        use SavedModelProbeCategory::{EndpointOrModelMismatch, InvalidKey, QuotaExhausted};
+        use SavedModelProbeCategory::{
+            EndpointOrModelMismatch, QuotaExhausted, RemoteForbidden, RemoteUnauthorized,
+        };
         for (body, category) in [
             (
                 json!({"error":{"type":"authentication_error","message":"invalid api key sk-private"}}),
-                InvalidKey,
+                RemoteUnauthorized,
             ),
             (
                 json!({"error":{"code":"insufficient_quota"}}),
@@ -984,9 +995,9 @@ mod tests {
             ),
             (
                 json!({"success":false,"code":401,"message":"bad key"}),
-                InvalidKey,
+                RemoteUnauthorized,
             ),
-            (json!({"code":"403","msg":"sk-private"}), InvalidKey),
+            (json!({"code":"403","msg":"sk-private"}), RemoteForbidden),
             (json!({"code":429,"message":"sk-private"}), QuotaExhausted),
             (
                 json!({"code":404,"msg":"<html>sk-private</html>"}),
@@ -994,7 +1005,7 @@ mod tests {
             ),
             (
                 json!({"choices":[{}],"error":"invalid_api_key sk-private"}),
-                InvalidKey,
+                RemoteUnauthorized,
             ),
             (
                 json!({"choices":[{}],"success":false}),
@@ -1159,14 +1170,31 @@ mod tests {
     }
 
     #[test]
+    fn review501_remote_denials_are_distinct_and_preserve_transport_status() {
+        let reports = [401, 403].map(|status| {
+            let failure = finish_probe(classify_http_failure(status), Some(status), 42);
+            let dto = serde_json::to_value(failure).unwrap();
+            assert_eq!(dto["httpStatus"], status);
+            assert_eq!(dto["verificationStage"], "configured_only");
+            assert_eq!(dto["ok"], false);
+            dto["category"].clone()
+        });
+        assert_eq!(
+            json!(reports),
+            json!(["remote_unauthorized", "remote_forbidden"])
+        );
+        assert!(serde_json::from_value::<SavedModelProbeCategory>(json!("invalid_key")).is_ok());
+    }
+
+    #[test]
     fn classifies_non_success_http_statuses() {
         assert_eq!(
             classify_http_failure(401).0,
-            SavedModelProbeCategory::InvalidKey
+            SavedModelProbeCategory::RemoteUnauthorized
         );
         assert_eq!(
             classify_http_failure(403).0,
-            SavedModelProbeCategory::InvalidKey
+            SavedModelProbeCategory::RemoteForbidden
         );
         assert_eq!(
             classify_http_failure(402).0,

@@ -272,7 +272,7 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
             .expect("save custom codex setting");
     }
 
-    // 5. Simulate gateway rotating API key: old probe must now fail with InvalidKey (401).
+    // 5. Simulate gateway rotating API key: old probe must now fail with RemoteUnauthorized (401).
     *active_key.lock().unwrap() = "sk-rotated-e2e-key".to_string();
     let stale_probe = probe_saved_model(
         &state,
@@ -285,7 +285,10 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
     .await
     .expect("probe with stale key");
     assert!(!stale_probe.ok);
-    assert_eq!(stale_probe.category, SavedModelProbeCategory::InvalidKey);
+    assert_eq!(
+        stale_probe.category,
+        SavedModelProbeCategory::RemoteUnauthorized
+    );
     assert_eq!(stale_probe.http_status, Some(401));
 
     // 6. One-click key rotation across Codex, OpenCode, omp restores 200 OK everywhere
@@ -1876,4 +1879,42 @@ fn review_dialog_selection_binds_old_bytes_absence_and_final_name() {
         .publish(b"pack")
         .unwrap();
     assert!(super::selected_destination(&file, &file).is_err());
+}
+
+#[test]
+#[serial_test::serial]
+fn review501_including_credentials_rejects_missing_or_wrong_passphrase() {
+    let home = IsolatedHomeGuard::new("fyagent-pack-required-");
+    let source = AppState::new(Arc::new(Database::memory().unwrap()));
+    let row = mcp_row(
+        "fixture",
+        json!({"command":"fixture","env":{"TOKEN":"canary-env-448"}}),
+    );
+    McpService::upsert_server(&source, row).unwrap();
+    let path = home.path().join("credentials.fyagent-pack");
+    let export = |passphrase: Option<&str>| {
+        export_workspace_pack(
+            &source,
+            WorkspacePackExportRequest {
+                target_path: path.to_string_lossy().into_owned(),
+                options: mcp_export_options(true),
+                passphrase: passphrase.map(str::to_owned),
+            },
+        )
+    };
+    for missing in [None, Some("   "), Some("short")] {
+        assert!(export(missing).is_err());
+        assert!(!path.exists());
+    }
+    let outcome = export(Some("fixture-passphrase")).unwrap();
+    assert!(outcome.has_encrypted_secrets);
+    assert_no_mcp_canaries(&fs::read(&path).unwrap());
+    let inspect = |passphrase: &str| {
+        inspect_workspace_pack(WorkspacePackInspectRequest {
+            path: outcome.path.clone(),
+            passphrase: Some(passphrase.into()),
+        })
+    };
+    assert!(inspect("other-passphrase").is_err());
+    assert!(!inspect("fixture-passphrase").unwrap().secrets_locked);
 }
