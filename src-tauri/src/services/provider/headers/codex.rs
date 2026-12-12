@@ -187,7 +187,11 @@ pub(super) fn projected(
     Ok((Zeroizing::new(document.to_string()), changes))
 }
 
-pub(super) fn verify(config: &str, desired: &ResolvedHeaders) -> Result<(), HeaderError> {
+pub(super) fn verify<'a>(
+    config: &str,
+    desired: &ResolvedHeaders,
+    previous: impl Iterator<Item = &'a str>,
+) -> Result<(), HeaderError> {
     let (id, base) = endpoint(config)?;
     require_origin(&desired.origin, &base)?;
     let doc = parse(config)?;
@@ -197,6 +201,16 @@ pub(super) fn verify(config: &str, desired: &ResolvedHeaders) -> Result<(), Head
             .and_then(Item::as_table_like)
             .ok_or(HeaderCode::Unknown)?,
     )?;
+    for old in previous {
+        if !desired
+            .rows
+            .iter()
+            .any(|row| row.name.as_str().eq_ignore_ascii_case(old))
+            && actual.contains_key(&old.to_ascii_lowercase())
+        {
+            return Err(HeaderCode::Unknown.into());
+        }
+    }
     for row in &desired.rows {
         let item = actual.get(row.name.as_str()).ok_or(HeaderCode::Unknown)?;
         let expected = row.variable.as_deref().unwrap_or(&row.value);
@@ -250,7 +264,7 @@ opaque = true
         }];
         let rows = rules();
         let (text, changes) = projected(LIVE, LIVE, &old, &rows).unwrap();
-        verify(&text, &rows).unwrap();
+        verify(&text, &rows, std::iter::empty()).unwrap();
         assert!(
             !text.contains("hc_synthetic")
                 && !text.contains("synthetic-env")
