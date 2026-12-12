@@ -97,7 +97,14 @@ export function CustomHeadersSection({
   onRetryCredentials,
 }: CustomHeadersSectionProps) {
   const sectionId = useId();
-  const [userExpanded, setUserExpanded] = useState(false);
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const [prevForceExpanded, setPrevForceExpanded] = useState(forceExpanded);
+  if (forceExpanded !== prevForceExpanded) {
+    setPrevForceExpanded(forceExpanded);
+    if (forceExpanded) {
+      setUserExpanded(true);
+    }
+  }
 
   const originState = getOriginAuthorizationState(
     rows,
@@ -123,7 +130,7 @@ export function CustomHeadersSection({
   const hasSensitiveRows = rows.some(isRowSensitive);
 
   const expanded =
-    userExpanded || forceExpanded || hasRowIssues || loadState === "error";
+    userExpanded ?? (forceExpanded || hasRowIssues || loadState === "error");
 
   const loadErrorView = loadError ? describeHeaderError(loadError) : null;
   const maxReached = rows.length >= MAX_HEADER_RULES;
@@ -141,7 +148,7 @@ export function CustomHeadersSection({
           className="fy-headers-toggle"
           aria-expanded={expanded}
           aria-controls={`${sectionId}-body`}
-          onClick={() => setUserExpanded((current) => !current)}
+          onClick={() => setUserExpanded(!expanded)}
         >
           <span id={`${sectionId}-heading`} className="fy-headers-title">
             高级选项 · 自定义请求头
@@ -203,7 +210,10 @@ export function CustomHeadersSection({
                     <div className="fy-models-actions">
                       <Button
                         disabled={disabled || retryingCredentials}
-                        onClick={onReload}
+                        onClick={() => {
+                          setUserExpanded(true);
+                          onReload();
+                        }}
                       >
                         重新读取
                       </Button>
@@ -211,7 +221,10 @@ export function CustomHeadersSection({
                         <Button
                           className="fy-control-button-primary"
                           disabled={disabled || retryingCredentials}
-                          onClick={onRetryCredentials}
+                          onClick={() => {
+                            setUserExpanded(true);
+                            onRetryCredentials();
+                          }}
                         >
                           {retryingCredentials ? "重试中…" : "重试凭据读取"}
                         </Button>
@@ -592,14 +605,20 @@ export function CustomHeadersSection({
                       ? `最多支持 ${String(MAX_HEADER_RULES)} 条自定义请求头`
                       : undefined
                   }
-                  onClick={onAddRow}
+                  onClick={() => {
+                    setUserExpanded(true);
+                    onAddRow();
+                  }}
                 >
                   添加请求头
                 </Button>
                 {hasLockedOrUnavailable ? (
                   <Button
                     disabled={disabled || retryingCredentials}
-                    onClick={onRetryCredentials}
+                    onClick={() => {
+                      setUserExpanded(true);
+                      onRetryCredentials();
+                    }}
                   >
                     {retryingCredentials ? "重试中…" : "重试凭据读取"}
                   </Button>
