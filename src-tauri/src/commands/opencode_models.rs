@@ -2,7 +2,7 @@
 
 use crate::services::opencode_models::{
     self, FetchOpenCodeModelsRequest, FetchedModelList, OpenCodeModelSnapshot,
-    OpenCodeModelsErrorDto, SaveOpenCodeModelsOutcome, SaveOpenCodeModelsRequest,
+    OpenCodeModelsErrorDto, SaveOpenCodeModelsRequest, SaveReply,
 };
 
 #[tauri::command(rename_all = "camelCase")]
@@ -20,6 +20,11 @@ pub async fn fetch_opencode_provider_models(
 #[tauri::command(rename_all = "camelCase")]
 pub fn save_opencode_models(
     request: SaveOpenCodeModelsRequest,
-) -> Result<SaveOpenCodeModelsOutcome, OpenCodeModelsErrorDto> {
-    opencode_models::save_opencode_models(request)
+    write: Option<crate::services::change_snapshot::receipts::WriteRequest>,
+) -> Result<SaveReply, OpenCodeModelsErrorDto> {
+    opencode_models::save_with_receipt(
+        request,
+        write.as_ref(),
+        opencode_models::save_opencode_models,
+    )
 }
