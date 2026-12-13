@@ -224,7 +224,9 @@ function describeSelectionRowState(
     }
     if (current === false) {
       return {
-        label: enabled ? "当前：未预配置（待保存）" : "当前：未预配置（无需更改）",
+        label: enabled
+          ? "当前：未预配置（待保存）"
+          : "当前：未预配置（无需更改）",
         tone: "neutral",
       };
     }
@@ -343,7 +345,7 @@ export function BulkAssignmentDialog({
     ReadonlyMap<string, BulkAssignmentSelectionSignature>
   >(() => new Map());
   const [search, setSearch] = useState("");
-  const [target, setTarget] = useState<SkillTargetId>(initialTarget);
+  const [target, setTarget] = useState<SkillTargetId | null>(null);
   const [enabled, setEnabled] = useState(true);
   const [showUninstalledTargets, setShowUninstalledTargets] = useState(false);
   const [preconfigureConsentGen, setPreconfigureConsentGen] = useState<
@@ -376,7 +378,11 @@ export function BulkAssignmentDialog({
   const locked = busy || running || verifying;
   const hasUninstalledTargets = targetPartition.uninstalled.length > 0;
   const hasPrimaryTargets = targetPartition.primary.length > 0;
-  const activeTarget: SkillTargetId = target;
+  const activeTarget: SkillTargetId =
+    target ??
+    targetPartition.installed[0]?.id ??
+    targetPartition.primary[0]?.id ??
+    SKILL_TARGETS[0].id;
   const effectiveShowUninstalledTargets =
     showUninstalledTargets ||
     !hasPrimaryTargets ||
@@ -389,7 +395,10 @@ export function BulkAssignmentDialog({
   const isTargetUnknown = activeTargetInstallState === "unknown";
 
   const handleSelectTarget = (nextTarget: SkillTargetId) => {
-    if (nextTarget === target) return;
+    if (nextTarget === activeTarget) {
+      setTarget(nextTarget);
+      return;
+    }
     setTarget(nextTarget);
     setSelected(new Map());
     setPreconfigureConsentGen(null);
@@ -728,7 +737,10 @@ export function BulkAssignmentDialog({
         plan: planToExecute,
         execute: onExecute,
         onTrackerUpdate: (tracker) => {
-          if (mountedRef.current && executionEpochRef.current === executionEpoch) {
+          if (
+            mountedRef.current &&
+            executionEpochRef.current === executionEpoch
+          ) {
             setResultTracker(tracker);
           }
         },
@@ -959,7 +971,9 @@ export function BulkAssignmentDialog({
               `${lockPlan.operationId ?? ""}\u0000${entry.id}`,
             );
             if (!lock) continue;
-            if (Object.prototype.hasOwnProperty.call(currentInFlight, lock.key)) {
+            if (
+              Object.prototype.hasOwnProperty.call(currentInFlight, lock.key)
+            ) {
               locksToRetain.push(lock);
               verifiedByItemId.set(entry.id, {
                 id: entry.id,
@@ -1047,7 +1061,10 @@ export function BulkAssignmentDialog({
         }
 
         // Read-only probe for in-flight operations never unlocks keys still executing in memory.
-        for (const { plan: inFlightPlan, pendingIds: inFlightIds } of inFlightBatches) {
+        for (const {
+          plan: inFlightPlan,
+          pendingIds: inFlightIds,
+        } of inFlightBatches) {
           await onVerifyPending(inFlightPlan, inFlightIds);
           if (executionEpochRef.current !== verifyEpoch) {
             return;
@@ -1138,7 +1155,10 @@ export function BulkAssignmentDialog({
       if (activeTargetLockedIds.has(entry.id)) continue;
       const live = resolvedItems.unambiguousById.get(entry.id);
       if (live) {
-        nextSelected.set(entry.id, createBulkAssignmentSelectionSignature(live));
+        nextSelected.set(
+          entry.id,
+          createBulkAssignmentSelectionSignature(live),
+        );
       }
     }
     setSelected(nextSelected);
@@ -1304,6 +1324,7 @@ export function BulkAssignmentDialog({
                       !resolvedItems.conflictedIds.has(item.id),
                   );
                   if (eligibleChosen.length === 0) return;
+                  setTarget(activeTarget);
                   executionEpochRef.current += 1;
                   setPlan({
                     target: activeTarget,
@@ -1483,10 +1504,7 @@ export function BulkAssignmentDialog({
             </InlineNotice>
           ) : null}
 
-          {!hasExecuted &&
-          !running &&
-          !isPlanStale &&
-          isPlanTargetUnknown ? (
+          {!hasExecuted && !running && !isPlanStale && isPlanTargetUnknown ? (
             <InlineNotice tone="warning">
               当前目标软件的安装状态未知，仅允许预览，不可确认执行。请等待状态明确后返回重新预览。
             </InlineNotice>
@@ -1602,13 +1620,17 @@ export function BulkAssignmentDialog({
           </div>
 
           {!hasExecuted && isPreviewOnly ? (
-            <InlineNotice tone="info">当前只能预览，尚未更改分配。</InlineNotice>
+            <InlineNotice tone="info">
+              当前只能预览，尚未更改分配。
+            </InlineNotice>
           ) : null}
         </div>
       ) : (
         <div style={{ display: "grid", gap: "var(--fy-space-md)" }}>
           {isPreviewOnly ? (
-            <InlineNotice tone="info">当前只能预览，尚未更改分配。</InlineNotice>
+            <InlineNotice tone="info">
+              当前只能预览，尚未更改分配。
+            </InlineNotice>
           ) : null}
           <div className="fy-feature-form-grid">
             <label className="fy-control-field">
@@ -1858,7 +1880,8 @@ export function BulkAssignmentDialog({
               </Button>
               <Button
                 disabled={locked || !selectableVisible.length}
-                onClick={() =>
+                onClick={() => {
+                  setTarget(activeTarget);
                   setSelected((current) => {
                     const next = new Map(current);
                     for (const item of selectableVisible) {
@@ -1868,8 +1891,8 @@ export function BulkAssignmentDialog({
                       );
                     }
                     return next;
-                  })
-                }
+                  });
+                }}
               >
                 选择筛选结果
               </Button>
@@ -1898,7 +1921,8 @@ export function BulkAssignmentDialog({
               );
               const isRowDisabled =
                 isLockedInFlight || isLockedPending || isDuplicateConflict;
-              const isChecked = !isRowDisabled && effectiveSelected.has(item.id);
+              const isChecked =
+                !isRowDisabled && effectiveSelected.has(item.id);
               const checkboxLabel = isDuplicateName
                 ? `选择 ${displayName} (${item.id})`
                 : `选择 ${displayName}`;
@@ -1947,6 +1971,7 @@ export function BulkAssignmentDialog({
                       disabled={locked || isRowDisabled}
                       onCheckedChange={(checked) => {
                         if (isRowDisabled) return;
+                        setTarget(activeTarget);
                         setSelected((current) => {
                           const next = new Map(current);
                           if (checked) {

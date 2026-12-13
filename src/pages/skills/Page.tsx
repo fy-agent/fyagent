@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 
 import { classNames } from "../../shared/design-system/classNames";
 import {
@@ -39,6 +39,7 @@ import {
 } from "../../shared/ui/primitives";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
+import { useBulkAssignmentActions } from "../../shared/features/controls/useAssignmentActions";
 import {
   resolvePendingMatrixChanges,
   ResourceAssignmentMatrix,
@@ -221,14 +222,14 @@ export function SkillsPage() {
   const convergedId = convergeSelection(filtered, selectedId);
   const selected = filtered.find((skill) => skill.id === convergedId) ?? null;
 
-  const refreshAll = async () => {
+  const refreshAll = useCallback(async () => {
     await Promise.all([
       ...invalidations.map((queryKey) =>
         queryClient.invalidateQueries({ queryKey }),
       ),
       ...(updatesQuery.data === undefined ? [] : [updatesQuery.refetch()]),
     ]);
-  };
+  }, [queryClient, updatesQuery]);
   const write = async (
     title: string,
     operation: () => Promise<void>,
@@ -315,18 +316,40 @@ export function SkillsPage() {
         );
       }
     });
-  const bulkItem = (skill: InstalledSkill): BulkAssignmentItem => ({
-    id: skill.id,
-    name: skill.name,
-    apps: skill.apps,
-    identity: skillMatrixIdentity(skill),
-    // Native first assignment adopts observed entries: path/hash/times become SSOT metadata.
-    allowAdoption: skill.contentHash == null,
-    readbackIdentity: skillReadbackIdentity(skill),
-    // These observation-only fields are supplied by the I17 command wrapper.
-    readOnly: (skill as InstalledSkill & { readOnly?: boolean }).readOnly,
-    readOnlyTargets: (skill as InstalledSkill & { readOnlyTargets?: string[] })
-      .readOnlyTargets,
+  const bulkItem = useCallback(
+    (skill: InstalledSkill): BulkAssignmentItem => ({
+      id: skill.id,
+      name: skill.name,
+      apps: skill.apps,
+      identity: skillMatrixIdentity(skill),
+      // Native first assignment adopts observed entries: path/hash/times become SSOT metadata.
+      allowAdoption: skill.contentHash == null,
+      readbackIdentity: skillReadbackIdentity(skill),
+      sourceLabel: isMarketSkill(skill)
+        ? "Skill 市场"
+        : skill.repoOwner && skill.repoName
+          ? "GitHub 仓库"
+          : "本地导入",
+      // These observation-only fields are supplied by the I17 command wrapper.
+      readOnly: (skill as InstalledSkill & { readOnly?: boolean }).readOnly,
+      readOnlyTargets: (
+        skill as InstalledSkill & { readOnlyTargets?: string[] }
+      ).readOnlyTargets,
+    }),
+    [],
+  );
+  const readBulkSkillItems = useCallback(
+    async () => (await ports.skills.getInstalled()).map(bulkItem),
+    [bulkItem, ports.skills],
+  );
+  const bulkActions = useBulkAssignmentActions({
+    kind: "Skills",
+    assignTargetId: "skill.bulk",
+    ports,
+    writeLockRef: writeLock,
+    setBusy,
+    readItems: readBulkSkillItems,
+    refresh: refreshAll,
   });
   const applyMatrixChanges = async (
     changes: readonly ResourceMatrixChange[],
@@ -830,6 +853,9 @@ export function SkillsPage() {
             items={installed.map(bulkItem)}
             targetInstallStates={targetInstallStates}
             onClose={() => setBulkOpen(false)}
+            onExecute={bulkActions.onExecute}
+            onVerifyPending={bulkActions.onVerifyPending}
+            onRefresh={bulkActions.onRefresh}
           />
         )}
       </AnimatePresence>

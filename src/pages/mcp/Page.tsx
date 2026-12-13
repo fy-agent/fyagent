@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 
 import { classNames } from "../../shared/design-system/classNames";
 import {
@@ -36,6 +36,7 @@ import { AnimatePresence } from "../../shared/ui/motion";
 import { useDialogState } from "../../shared/ui/useDialogState";
 import { ConfirmDialog, Dialog } from "../../shared/ui/Dialog";
 import {
+  Badge,
   Checkbox,
   EmptyState,
   InlineNotice,
@@ -44,6 +45,11 @@ import {
 } from "../../shared/ui/primitives";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
+import {
+  assignmentTargetLabel,
+  useBulkAssignmentActions,
+  useSingleMcpAssignmentAction,
+} from "../../shared/features/controls/useAssignmentActions";
 import {
   resolvePendingMatrixChanges,
   ResourceAssignmentMatrix,
@@ -92,7 +98,7 @@ export function McpPage({
   const [search, setSearch] = useState("");
   const [bulkOpen, setBulkOpen] = useState(false);
   const targetInstallStates = useAssignmentTargetInstallStates(
-    bulkOpen || (tab === "installed" && layoutMode === "matrix"),
+    bulkOpen || tab === "installed",
   );
   const matrixTargets = useMemo<ResourceMatrixTarget[]>(
     () =>
@@ -171,8 +177,10 @@ export function McpPage({
   }, [search, servers]);
   const convergedId = convergeSelection(filtered, selectedId);
   const selected = filtered.find((server) => server.id === convergedId) ?? null;
-  const refresh = () =>
-    queryClient.invalidateQueries({ queryKey: featureKeys.mcp });
+  const refresh = useCallback(
+    () => queryClient.invalidateQueries({ queryKey: featureKeys.mcp }),
+    [queryClient],
+  );
   const write = async (
     title: string,
     operation: () => Promise<void>,
@@ -208,33 +216,90 @@ export function McpPage({
       writeLock.current = false;
     }
   };
-  const noteWorkBuddyTrust = (serverIds: readonly string[]) => {
+  const noteWorkBuddyTrust = useCallback((serverIds: readonly string[]) => {
     if (serverIds.length === 0) return;
     setWorkbuddyTrustServerIds((current) => [
       ...new Set([...current, ...serverIds]),
     ]);
-  };
-  const toggle = (server: McpServer, app: McpTargetId, enabled: boolean) =>
-    write(
-      "分配已更新",
-      async () => {
-        await ports.mcp.toggleApp(server.id, app, enabled);
-        const observed = (await ports.mcp.getAll())[server.id];
-        if (observed?.apps[app] !== enabled)
-          throw new UserFacingError(
-            "分配未确认，可能存在部分写入。请刷新后重试。",
-          );
+  }, []);
+  const bulkItem = useCallback(
+    (server: McpServer): BulkAssignmentItem => ({
+      id: server.id,
+      name: server.name,
+      apps: server.apps,
+      identity: mcpMatrixIdentity(server),
+      sourceLabel: transportOf(server) === "stdio" ? "本地" : "远程",
+    }),
+    [],
+  );
+  const readBulkMcpItems = useCallback(
+    async () => Object.values(await ports.mcp.getAll()).map(bulkItem),
+    [bulkItem, ports.mcp],
+  );
+  const handleBulkConfirmedActive = useCallback(
+    (
+      confirmedIds: readonly string[],
+      plan: {
+        target: McpTargetId;
+        enabled: boolean;
+        preconfigureOnly?: boolean;
       },
-      () => {
-        if (app === "workbuddy" && enabled) noteWorkBuddyTrust([server.id]);
-      },
-    );
-  const bulkItem = (server: McpServer): BulkAssignmentItem => ({
-    id: server.id,
-    name: server.name,
-    apps: server.apps,
-    identity: mcpMatrixIdentity(server),
+    ) => {
+      if (
+        plan.target === "workbuddy" &&
+        plan.enabled &&
+        !plan.preconfigureOnly
+      ) {
+        noteWorkBuddyTrust(confirmedIds);
+      }
+    },
+    [noteWorkBuddyTrust],
+  );
+  const bulkActions = useBulkAssignmentActions({
+    kind: "MCP",
+    assignTargetId: "mcp.bulk",
+    ports,
+    writeLockRef: writeLock,
+    setBusy,
+    readItems: readBulkMcpItems,
+    refresh,
+    onConfirmedActiveItems: handleBulkConfirmedActive,
   });
+  const handleSingleWorkBuddyConfirmed = useCallback(
+    (serverId: string) => noteWorkBuddyTrust([serverId]),
+    [noteWorkBuddyTrust],
+  );
+  const singleToggle = useSingleMcpAssignmentAction({
+    ports,
+    writeLockRef: writeLock,
+    setBusy,
+    readItems: readBulkMcpItems,
+    toBulkItem: bulkItem,
+    refresh,
+    onWorkBuddyConfirmed: handleSingleWorkBuddyConfirmed,
+  });
+  const toggle = (server: McpServer, app: McpTargetId, enabled: boolean) => {
+    void singleToggle.toggleSingleMcp(server, app, enabled);
+  };
+  const selectedPendingLocks = selected
+    ? singleToggle.getPendingLocksForServer(selected.id)
+    : [];
+  const selectedInFlightLocks = selected
+    ? singleToggle.getInFlightLocksForServer(selected.id)
+    : [];
+  const selectedLockedTargets = selected
+    ? singleToggle.getLockedTargetsForServer(selected.id)
+    : [];
+  const selectedFeedback = selected
+    ? (singleToggle.feedbackByServer[selected.id] ?? null)
+    : null;
+  const selectedPreconfiguredTargets = selected
+    ? MCP_TARGETS.filter(
+        (target) =>
+          Boolean(selected.apps[target.id]) &&
+          targetInstallStates[target.id] === false,
+      )
+    : [];
   const applyMatrixChanges = async (
     changes: readonly ResourceMatrixChange[],
   ): Promise<ResourceMatrixApplyOutcome> => {
@@ -588,6 +653,9 @@ export function McpPage({
             items={servers.map(bulkItem)}
             targetInstallStates={targetInstallStates}
             onClose={() => setBulkOpen(false)}
+            onExecute={bulkActions.onExecute}
+            onVerifyPending={bulkActions.onVerifyPending}
+            onRefresh={bulkActions.onRefresh}
           />
         )}
       </AnimatePresence>
@@ -762,6 +830,69 @@ export function McpPage({
                 项未提交草稿，切回「分配矩阵」可继续核对或应用。
               </InlineNotice>
             ) : null}
+            {layoutMode === "detail" &&
+            selected &&
+            (selectedPendingLocks.length > 0 ||
+              selectedInFlightLocks.length > 0) ? (
+              <InlineNotice tone="warning">
+                <div className="fy-mcp-trust-banner-row">
+                  <span>
+                    {selectedPendingLocks.length > 0
+                      ? `${selected.name}（${selectedPendingLocks.map((lock) => assignmentTargetLabel(lock.target)).join("、")}）：${
+                          selectedPendingLocks.some(
+                            (lock) =>
+                              lock.reason === "submitted_readback_failed",
+                          )
+                            ? "已提交，待核对（已收到提交记录但读回状态失败）"
+                            : "结果待核对（未收到最终状态返回）"
+                        }，已锁定禁止重复写入，请先执行只读核对。`
+                      : `${selected.name} 仍有操作正在后台执行，已锁定禁止重复提交。`}
+                  </span>
+                  {selectedPendingLocks.length > 0 ? (
+                    <Button
+                      type="button"
+                      disabled={busy || singleToggle.verifyingPending}
+                      onClick={() =>
+                        void singleToggle.verifyPendingForServer(
+                          selected.id,
+                          servers.map(bulkItem),
+                        )
+                      }
+                    >
+                      {singleToggle.verifyingPending ? "核对中…" : "刷新核对"}
+                    </Button>
+                  ) : null}
+                </div>
+              </InlineNotice>
+            ) : null}
+            {layoutMode === "detail" && selectedFeedback ? (
+              <InlineNotice tone={selectedFeedback.tone}>
+                {selectedFeedback.badge ? (
+                  <div className="fy-feature-card-meta">
+                    <Badge tone="neutral">{selectedFeedback.badge}</Badge>
+                    <span>{selectedFeedback.text}</span>
+                  </div>
+                ) : (
+                  selectedFeedback.text
+                )}
+              </InlineNotice>
+            ) : null}
+            {layoutMode === "detail" &&
+            selected &&
+            selectedPreconfiguredTargets.length > 0 &&
+            selectedFeedback?.badge !== "已保存预配置（未安装）" ? (
+              <InlineNotice tone="info">
+                <div className="fy-feature-card-meta">
+                  <Badge tone="neutral">已保存预配置（未安装）</Badge>
+                  <span>
+                    {selectedPreconfiguredTargets
+                      .map((target) => target.label)
+                      .join("、")}
+                    ：仅写入管理库，未创建外部软件目录，待软件安装后生效。
+                  </span>
+                </div>
+              </InlineNotice>
+            ) : null}
             {layoutMode === "matrix" ? (
               <TooltipProvider delayDuration={250} skipDelayDuration={100}>
                 <ResourceAssignmentMatrix
@@ -838,6 +969,7 @@ export function McpPage({
                       dialogOriginRef={dialogOriginRef}
                       apps={selected.apps}
                       disabled={busy}
+                      disabledTargets={selectedLockedTargets}
                       labelSuffix="MCP 分配"
                       onToggle={(app, enabled) =>
                         toggle(selected, app, enabled)
@@ -935,6 +1067,57 @@ export function McpPage({
           />
         )}
       </AnimatePresence>
+      <Dialog
+        open={singleToggle.preconfigurePrompt !== null}
+        originRef={dialogOriginRef}
+        onOpenChange={(open) => {
+          if (!open && !busy) singleToggle.cancelPreconfigurePrompt();
+        }}
+        title="为未安装软件预配置 MCP"
+        description="该软件尚未安装，提交前不会保存任何更改；确认后仅保存预配置到管理库，不创建外部软件目录，待软件安装后生效。"
+        actions={
+          <>
+            <Button
+              disabled={busy}
+              onClick={singleToggle.cancelPreconfigurePrompt}
+            >
+              取消
+            </Button>
+            <Button
+              className="fy-control-button-primary"
+              disabled={busy || !singleToggle.preconfigureConsent}
+              onClick={() => void singleToggle.confirmPreconfigurePrompt()}
+            >
+              确认保存预配置
+            </Button>
+          </>
+        }
+      >
+        {singleToggle.preconfigurePrompt ? (
+          <div style={{ display: "grid", gap: "var(--fy-space-sm)" }}>
+            <div className="fy-feature-card-meta">
+              <Badge tone="neutral">未安装（仅预配置）</Badge>
+              <span>
+                {singleToggle.preconfigurePrompt.server.name} ·{" "}
+                {assignmentTargetLabel(singleToggle.preconfigurePrompt.app)}（
+                {singleToggle.preconfigurePrompt.enabled ? "启用" : "停用"}）
+              </span>
+            </div>
+            <label
+              className="fy-feature-check"
+              style={{ cursor: busy ? "not-allowed" : "pointer" }}
+            >
+              <Checkbox
+                label="仅保存预配置"
+                checked={singleToggle.preconfigureConsent}
+                disabled={busy}
+                onCheckedChange={singleToggle.setPreconfigureConsent}
+              />
+              <span>仅保存预配置（确认不创建外部目录，待安装后生效）</span>
+            </label>
+          </div>
+        ) : null}
+      </Dialog>
       <ConfirmDialog
         originRef={dialogOriginRef}
         open={deleteTarget !== null}
