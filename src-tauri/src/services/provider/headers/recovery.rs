@@ -172,9 +172,15 @@ mod tests {
     use crate::services::secret::{MemorySecretBackend, SecretService};
 
     #[test]
+    #[serial_test::serial]
     fn reopen_distinguishes_unpublished_interrupted_and_verified_writes() {
+        // The proof includes the live Codex path. Keep the same test home across
+        // journal reopen and readback, including when other tests change theirs.
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().canonicalize().unwrap().join("headers.sqlite3");
+        let home = dir.path().canonicalize().unwrap();
+        let _home = config::TestHomeGuard::set(&home);
+        assert!(crate::codex_config::get_codex_config_path().starts_with(&home));
+        let db = home.join("headers.sqlite3");
         std::fs::File::create(&db).unwrap();
         let mut ledger = Ledger::open(&db, true).unwrap();
         let native: material::Native = SecretService::new(Box::new(MemorySecretBackend::new()));
@@ -271,8 +277,12 @@ mod tests {
             })
             .is_err());
         // Simulate the last authoritative readback of a verified publication.
-        let proof = proof("bound-provider", &rows).unwrap();
-        ledger.verified(&a, &proof).unwrap();
+        let verified = proof("bound-provider", &rows).unwrap();
+        {
+            let _other_home = config::TestHomeGuard::set(&home.join("other"));
+            assert_ne!(verified, proof("bound-provider", &rows).unwrap());
+        }
+        ledger.verified(&a, &verified).unwrap();
         drop(ledger);
         ledger = Ledger::open(&db, true).unwrap();
         let live="model_provider='gw'\n[model_providers.gw]\nbase_url='https://gateway.invalid/v1'\n[model_providers.gw.http_headers]\nX-Gateway-Auth='synthetic-only'\n";
