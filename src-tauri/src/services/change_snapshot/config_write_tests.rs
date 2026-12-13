@@ -1462,7 +1462,10 @@ fn crud508_boundary_assignment_issued_before_keep_must_be_previewed_again() {
 #[serial_test::serial]
 fn crud508_boundary_missing_review_index_never_downgrades_staged_config() {
     use super::super::{as_user, storage};
-    for sql in ["DELETE FROM config_reviews", "DROP TABLE config_reviews"] {
+    for sql in [
+        "DELETE FROM config_reviews",
+        "DROP TABLE config_reviews; ALTER TABLE config_heads DROP COLUMN pending",
+    ] {
         let (_home, state) = setup();
         let request = upsert(prompt("interrupted", true));
         let id = stop_config_write(&state, request.clone());
@@ -1478,6 +1481,21 @@ fn crud508_boundary_missing_review_index_never_downgrades_staged_config() {
         assert_eq!(entry.interrupted, Some(true));
         assert!(!entry.can_undo);
         assert!(undo(&id, true, None, &ManagedSnapshotDomain(&state)).is_err());
-        assert!(preview_user_config_write(&state, request).is_err());
+        assert!(preview_user_config_write(&state, request.clone()).is_err());
+        accept_stopped(&state, &id);
+        assert!(preview_user_config_write(&state, request).is_ok());
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_unrelated_excluded_draft_has_proven_ownership() {
+    let (_home, state) = setup();
+    let earlier = changed(&state, upsert(prompt("earlier", false)));
+    let mut other = prompt("other", false);
+    other.content = "refresh_token=PRIVATE-SENTINEL".into();
+    let receipt = apply(&state, upsert(other));
+    assert_eq!(receipt.state, ItemState::Confirmed);
+    assert!(receipt.snapshot_id.is_none());
+    restore(&state, &earlier);
 }

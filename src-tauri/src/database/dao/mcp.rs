@@ -256,6 +256,39 @@ impl Database {
         Ok(image)
     }
 
+    // Resolve only the sealed locator under one read transaction. Missing
+    // servers can still have source metadata or disabled target preferences.
+    pub(crate) fn review_mcp_image(
+        &self,
+        matches: impl Fn(&str) -> bool,
+        preferences: &[String],
+    ) -> Result<McpImage, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let mut find = tx.prepare(
+            "SELECT id FROM mcp_servers UNION SELECT substr(key,length(?1)+1) FROM settings
+             WHERE substr(key,1,length(?1))=?1",
+        )?;
+        let mut ids = find.query([MCP_SOURCE_PREFIX])?;
+        while let Some(row) = ids.next()? {
+            let id: String = row.get(0)?;
+            if matches(&id) {
+                return read_mcp_image(&tx, &id);
+            }
+        }
+        let mut orphaned = BTreeMap::new();
+        let mut read = tx.prepare("SELECT value FROM settings WHERE key=?1")?;
+        for key in preferences {
+            if !key.starts_with("assignment_pref_v1:") {
+                return Err(AppError::Config("snapshot_image_invalid".into()));
+            }
+            if let Some(value) = read.query_row([key], |r| r.get(0)).optional()? {
+                orphaned.insert(key.clone(), value);
+            }
+        }
+        Ok(McpImage(None, None, orphaned))
+    }
+
     // A delete also removes import provenance. Restore both under one
     // compare-and-swap, so a same-ID reimport cannot inherit a stale source.
     pub(crate) fn swap_mcp_image(

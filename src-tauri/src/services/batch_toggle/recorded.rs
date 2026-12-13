@@ -122,9 +122,19 @@ impl Request {
         view: &Observation,
         preview_id: String,
     ) -> Result<WriteRequest, AppError> {
+        let database = change_snapshot::business_database_identity(&state.db)?;
+        let revisions = if self.skill() {
+            None
+        } else {
+            Some(change_snapshot::mcp_revisions(
+                &database,
+                self.operations.iter().map(|cell| cell.id.as_str()),
+            )?)
+        };
         let expected_revision = proof((
-            "assignment-state/v1",
-            change_snapshot::business_database_identity(&state.db)?,
+            "assignment-state/v2",
+            database,
+            revisions,
             state.db.get_setting(Database::ROUTE_INCARNATION)?,
             view,
         ))?;

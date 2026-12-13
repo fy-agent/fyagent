@@ -65,11 +65,23 @@ fn current(db: &Connection, cipher: &Cipher, slot: &[u8]) -> Result<Option<Strin
 }
 
 fn save(db: &Connection, cipher: &Cipher, slot: &[u8], head: Head) -> Result<(), AppError> {
-    let value = serde_json::to_value(head).map_err(|_| invalid())?;
+    let value = serde_json::to_value(&head).map_err(|_| invalid())?;
     let sealed = cipher.domain(&scope(slot), &value, true)?;
+    if !has_index(db)? {
+        db.execute_batch("ALTER TABLE config_heads ADD COLUMN pending TEXT")?;
+    }
     db.execute(
-        "INSERT INTO config_heads(slot,state) VALUES(?,?) ON CONFLICT(slot) DO UPDATE SET state=excluded.state",
-        params![slot, sealed],
+        "INSERT INTO config_heads(slot,state,pending) VALUES(?,?,?)
+         ON CONFLICT(slot) DO UPDATE SET state=excluded.state, pending=excluded.pending",
+        params![
+            slot,
+            sealed,
+            if head.staged {
+                head.snapshot.as_str()
+            } else {
+                ""
+            }
+        ],
     )?;
     Ok(())
 }
@@ -120,6 +132,24 @@ pub(crate) fn pending_mcp_heads<'a>(
             }
         }
         Ok(blocked)
+    })
+}
+
+// Bind assignment tickets to the same per-server generation as the editor.
+// A retained interruption consumes a generation even if no bytes changed.
+pub(crate) fn mcp_revisions<'a>(
+    database: &str,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<std::collections::BTreeMap<&'a str, String>, AppError> {
+    with_heads(|db, cipher| {
+        let mut revisions = std::collections::BTreeMap::new();
+        for id in ids.into_iter().collect::<std::collections::BTreeSet<_>>() {
+            let key = cipher.operation_binding(&slot(database, "mcp", id)?);
+            if let Some(previous) = current(db, cipher, &key)? {
+                revisions.insert(id, previous);
+            }
+        }
+        Ok(revisions)
     })
 }
 
@@ -178,7 +208,7 @@ impl Checkpoint {
                 snapshot TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,
                 slot BLOB NOT NULL UNIQUE, evidence TEXT NOT NULL)",
         )?;
-        let sealed = cipher.domain(&review_scope(snapshot, &slot), &self.evidence, true)?;
+        let sealed = seal_review(cipher, snapshot, &slot, &self.evidence)?;
         db.execute(
             "INSERT INTO config_reviews(snapshot,slot,evidence) VALUES(?,?,?)",
             params![snapshot, slot, sealed],
@@ -212,7 +242,12 @@ impl Checkpoint {
             }
             None => head.operation = None,
         }
-        clear_review(db, snapshot, &slot)?;
+        if published == Some(false) {
+            remember_owner(db, cipher, snapshot, &slot, &self.evidence)?;
+        }
+        if clear_review(db, snapshot, &slot)? != 1 {
+            return Err(invalid());
+        }
         save(db, cipher, &slot, head)
     }
 }
@@ -221,33 +256,136 @@ fn review_scope(snapshot: &str, slot: &[u8]) -> String {
     format!("config-review/v1/{snapshot}/{:x}", Sha256::digest(slot))
 }
 
-pub(super) fn review_predicate(db: &Connection) -> Result<&'static str, AppError> {
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='config_reviews')",
+fn seal_review(
+    cipher: &Cipher,
+    snapshot: &str,
+    slot: &[u8],
+    value: &serde_json::Value,
+) -> Result<String, AppError> {
+    let scope = review_scope(snapshot, slot);
+    let sealed = cipher.domain(&scope, value, true)?;
+    if cipher.open_domain(&scope, &sealed)? != *value {
+        return Err(invalid());
+    }
+    Ok(sealed)
+}
+
+fn has_table(db: &Connection, name: &str) -> Result<bool, AppError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+fn has_index(db: &Connection) -> Result<bool, AppError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('config_heads') WHERE name='pending')",
         [],
         |r| r.get(0),
-    )?;
-    Ok(if exists {
-        "EXISTS(SELECT 1 FROM config_reviews r WHERE r.snapshot=history.id)"
+    )?)
+}
+
+// The signed head is authoritative even if a review row is missing. Older
+// heads have no search hint. Read those once per scan, never treat an absent
+// hint as a completed operation. New settled heads use the empty string.
+fn pending(db: &Connection) -> Result<std::collections::BTreeMap<String, Vec<u8>>, AppError> {
+    let mut found = std::collections::BTreeMap::new();
+    if !has_table(db, "config_heads")? {
+        return Ok(found);
+    }
+    let mut query = db.prepare(if has_index(db)? {
+        "SELECT slot FROM config_heads WHERE pending IS NOT ''"
     } else {
-        "0"
-    })
+        "SELECT slot FROM config_heads"
+    })?;
+    let mut slots = query.query([])?;
+    let mut cipher = None;
+    while let Some(row) = slots.next()? {
+        let slot: Vec<u8> = row.get(0)?;
+        let cipher = match &cipher {
+            Some(cipher) => cipher,
+            None => cipher.insert(Cipher::load(db)?),
+        };
+        let head = read(db, cipher, &slot)?.ok_or_else(invalid)?;
+        if head.staged && found.insert(head.snapshot, slot).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn review_ids(db: &Connection) -> Result<String, AppError> {
+    let mut ids = pending(db)?
+        .into_keys()
+        .collect::<std::collections::BTreeSet<_>>();
+    if has_table(db, "config_reviews")? {
+        let mut stmt = db.prepare("SELECT snapshot FROM config_reviews")?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(row?);
+        }
+    }
+    serde_json::to_string(&ids).map_err(|_| invalid())
 }
 
 pub(super) fn requires_review(db: &Connection, snapshot: &str) -> Result<bool, AppError> {
-    let query = format!("SELECT {} FROM history WHERE id=?", review_predicate(db)?);
-    Ok(db.query_row(&query, [snapshot], |r| r.get(0))?)
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM json_each(?1) WHERE value=?2)",
+        params![review_ids(db)?, snapshot],
+        |r| r.get(0),
+    )?)
 }
 
-fn clear_review(db: &Connection, snapshot: &str, slot: &[u8]) -> Result<(), AppError> {
-    if db.execute(
+fn clear_review(db: &Connection, snapshot: &str, slot: &[u8]) -> Result<usize, AppError> {
+    if !has_table(db, "config_reviews")? {
+        return Ok(0);
+    }
+    Ok(db.execute(
         "DELETE FROM config_reviews WHERE snapshot=? AND slot=?",
         params![snapshot, slot],
-    )? != 1
-    {
-        return Err(invalid());
-    }
+    )?)
+}
+
+fn remember_owner(
+    db: &Connection,
+    cipher: &Cipher,
+    snapshot: &str,
+    slot: &[u8],
+    evidence: &serde_json::Value,
+) -> Result<(), AppError> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS config_ownership(
+        snapshot TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,
+        slot BLOB NOT NULL, evidence TEXT NOT NULL)",
+    )?;
+    db.execute(
+        "INSERT INTO config_ownership(snapshot,slot,evidence) VALUES(?,?,?)",
+        params![
+            snapshot,
+            slot,
+            seal_review(cipher, snapshot, slot, evidence)?
+        ],
+    )?;
     Ok(())
+}
+
+pub(super) fn owner_data(
+    db: &Connection,
+    cipher: &Cipher,
+    snapshot: &str,
+) -> Result<Option<serde_json::Value>, AppError> {
+    if !has_table(db, "config_ownership")? {
+        return Ok(None);
+    }
+    let data: Option<(Vec<u8>, String)> = db
+        .query_row(
+            "SELECT slot,evidence FROM config_ownership WHERE snapshot=?",
+            [snapshot],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    data.map(|(slot, encoded)| cipher.open_domain(&review_scope(snapshot, &slot), &encoded))
+        .transpose()
 }
 
 // Only promoted orphan records are reviewable. A live writer keeps its
@@ -256,26 +394,51 @@ pub(super) fn review_data(
     db: &Connection,
     cipher: &Cipher,
     snapshot: &str,
-) -> Result<serde_json::Value, AppError> {
-    let (slot, encoded): (Vec<u8>, String) = db.query_row(
-        "SELECT r.slot,r.evidence FROM config_reviews r JOIN history h ON r.snapshot=h.id
-         WHERE r.snapshot=? AND h.published=1 AND h.undone IS NULL",
-        [snapshot],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let head = read(db, cipher, &slot)?.ok_or_else(invalid)?;
-    if !head.staged || head.snapshot != snapshot {
-        return Err(invalid());
-    }
-    cipher.open_domain(&review_scope(snapshot, &slot), &encoded)
-}
-
-pub(super) fn keep(db: &Connection, cipher: &Cipher, snapshot: &str) -> Result<(), AppError> {
-    let slot: Vec<u8> = db.query_row(
-        "SELECT slot FROM config_reviews WHERE snapshot=?",
+) -> Result<Option<serde_json::Value>, AppError> {
+    let slot = pending(db)?.remove(snapshot).ok_or_else(invalid)?;
+    let live: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history WHERE id=? AND published=1 AND undone IS NULL)",
         [snapshot],
         |r| r.get(0),
     )?;
+    if !live {
+        return Err(invalid());
+    }
+    if !has_table(db, "config_reviews")? {
+        return Ok(None);
+    }
+    let encoded: Option<String> = db
+        .query_row(
+            "SELECT evidence FROM config_reviews WHERE snapshot=? AND slot=?",
+            params![snapshot, slot],
+            |r| r.get(0),
+        )
+        .optional()?;
+    encoded
+        .map(|value| cipher.open_domain(&review_scope(snapshot, &slot), &value))
+        .transpose()
+}
+
+pub(super) fn matches_slot(
+    db: &Connection,
+    cipher: &Cipher,
+    snapshot: &str,
+    database: &str,
+    domain: &str,
+    key: &str,
+) -> Result<bool, AppError> {
+    let expected = cipher.operation_binding(&slot(database, domain, key)?);
+    Ok(pending(db)?.get(snapshot) == Some(&expected))
+}
+
+pub(super) fn keep(
+    db: &Connection,
+    cipher: &Cipher,
+    snapshot: &str,
+    evidence: &serde_json::Value,
+) -> Result<(), AppError> {
+    let slot = pending(db)?.remove(snapshot).ok_or_else(invalid)?;
+    remember_owner(db, cipher, snapshot, &slot, evidence)?;
     let mut head = read(db, cipher, &slot)?.ok_or_else(invalid)?;
     if !head.staged || head.snapshot != snapshot {
         return Err(invalid());

@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 pub(crate) mod byok;
 mod config_head;
-pub(crate) use config_head::pending_mcp_heads;
+pub(crate) use config_head::{mcp_revisions, pending_mcp_heads};
 pub(crate) mod config_write;
 mod file_changes;
 mod legacy_cleanup;
@@ -704,7 +704,7 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
             Err(err) => return Err(err),
         }
     }
-    let interrupted = config_head::review_predicate(&db)?;
+    let interrupted = "history.id IN (SELECT value FROM json_each(?2))";
     // Outstanding reviews survive turnover of the ordinary timeline. Small
     // callers asking only for the newest entry still get exactly that.
     let sql = format!(
@@ -716,23 +716,29 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
     );
     let mut stmt = db.prepare(&sql)?;
     let mut files = file_changes::reader(&db)?;
-    let rows = stmt.query_map([limit.unwrap_or(30).min(30) as i64], |row| {
-        let mut item = storage::summary(row)?;
-        let published = row.get::<_, i64>(7)?;
-        let available = published == 1 && private_image::available(&row.get::<_, String>(8)?);
-        item.interrupted = row.get::<_, bool>(9)?.then_some(true);
-        item.can_undo &= available && item.interrupted.is_none();
-        if published == 1 {
-            if let Some(files) = files.as_mut() {
-                item.file_changes = file_changes::list(files, &item)?;
+    let rows = stmt.query_map(
+        params![
+            limit.unwrap_or(30).min(30) as i64,
+            config_head::review_ids(&db)?
+        ],
+        |row| {
+            let mut item = storage::summary(row)?;
+            let published = row.get::<_, i64>(7)?;
+            let available = published == 1 && private_image::available(&row.get::<_, String>(8)?);
+            item.interrupted = row.get::<_, bool>(9)?.then_some(true);
+            item.can_undo &= available && item.interrupted.is_none();
+            if published == 1 {
+                if let Some(files) = files.as_mut() {
+                    item.file_changes = file_changes::list(files, &item)?;
+                }
             }
-        }
-        if matches!(published, -4 | -5) {
-            item.summary = "旧版变更已隔离，不能直接撤销".to_owned();
-            item.affected_paths.clear();
-        }
-        Ok(item)
-    })?;
+            if matches!(published, -4 | -5) {
+                item.summary = "旧版变更已隔离，不能直接撤销".to_owned();
+                item.affected_paths.clear();
+            }
+            Ok(item)
+        },
+    )?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 

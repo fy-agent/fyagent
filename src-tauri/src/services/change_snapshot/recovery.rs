@@ -18,13 +18,11 @@ pub(super) fn has_staged(db: &Connection) -> Result<bool, AppError> {
 }
 
 pub(super) fn trim_history(db: &Connection) -> Result<(), AppError> {
-    let protected = config_head::review_predicate(db)?;
     db.execute(
-        &format!(
-            "DELETE FROM history WHERE published IN (1,-3) AND NOT ({protected}) AND seq NOT IN
-        (SELECT seq FROM history WHERE published IN (1,-3) ORDER BY seq DESC LIMIT 30)"
-        ),
-        [],
+        "DELETE FROM history WHERE published IN (1,-3)
+         AND id NOT IN (SELECT value FROM json_each(?1))
+         AND seq NOT IN (SELECT seq FROM history WHERE published IN (1,-3) ORDER BY seq DESC LIMIT 30)",
+         [config_head::review_ids(db)?],
     )?;
     Ok(())
 }
@@ -38,6 +36,13 @@ pub(super) fn recover_orphans(db: &Connection) -> Result<(), AppError> {
     db.execute("UPDATE history SET published=-4 WHERE published IN (0,1,2,-3)
         AND CASE WHEN json_valid(domain) THEN COALESCE(json_extract(domain,'$.snapshotVersion'),0)<>2 ELSE 1 END",[])?;
     legacy_inspection::inspect_batch(db)?;
+    // These five writers cannot mutate before the checkpoint moves the
+    // capture to state 2. A crash during validation owns no user bytes.
+    db.execute(
+        "DELETE FROM history WHERE published=0 AND action IN
+         ('mcp.upsert','mcp.delete','prompt.upsert','prompt.enable','prompt.delete')",
+        [],
+    )?;
     let mut stmt = db.prepare("SELECT id,domain FROM history WHERE published=0")?;
     let stages: Vec<(String, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?

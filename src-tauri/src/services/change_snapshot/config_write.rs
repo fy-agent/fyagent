@@ -1030,8 +1030,7 @@ pub(super) fn newer_owner(
                 _ => return Err(invalid()),
             }
         } else {
-            // An excluded authorization image cannot prove independent rows.
-            true
+            review::overlaps(db, cipher, &row.get::<_, String>(0)?, &original)?
         };
         if overlap {
             return Ok(Some(config::display_user_path(&PathBuf::from(
