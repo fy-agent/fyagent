@@ -1053,9 +1053,16 @@ impl ChangePlanService {
             false,
         )
         .map_err(|_| ChangePlanErrorCode::Internal)?;
-        if let Some(preview) = &stored.public.request_header_preview {
+        // Approval is process-local. The persisted plan intentionally omits
+        // the preview, which exists only on the authorized provider draft.
+        if let Some(header_plan) = observed
+            .target
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.native_header_plan.as_ref())
+        {
             snapshot
-                .bind_headers(&observed.target.id, preview.expected_version)
+                .bind_headers(&observed.target.id, header_plan.preview.expected_version)
                 .map_err(|_| ChangePlanErrorCode::Internal)?;
         }
         let writer_result = adapter.managed_write();
