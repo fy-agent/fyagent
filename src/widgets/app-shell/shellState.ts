@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -140,13 +141,16 @@ export function useShellController(): ShellContextValue {
     [syncDisconnectedReturnTargets],
   );
 
-  const [prevShellMode, setPrevShellMode] = useState(shellMode);
-  if (prevShellMode !== shellMode) {
-    setPrevShellMode(shellMode);
-    if (shellMode !== "compact-menu" && activeDialog === "compact-nav") {
-      setActiveDialog(null);
-    }
-  }
+  // Tie the menu to compact mode. Updating state during render can lose the
+  // next media-query notification when the window returns to its original size.
+  useLayoutEffect(() => {
+    if (shellMode !== "compact-menu") return;
+    return () => {
+      setActiveDialog((current) =>
+        current === "compact-nav" ? null : current,
+      );
+    };
+  }, [shellMode]);
 
   useEffect(() => {
     const preferredAnchor =

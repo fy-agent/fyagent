@@ -9,6 +9,50 @@ import {
 import { installRichTauriFeatureFixture } from "./support/features";
 
 test.describe("Issue #509 3-navigation shell, responsive modes, safe #515 palette and AC-B4 legacy routes", () => {
+  test("AC-B2: both footer controls fit and remain keyboard reachable after 900 → 1232 → 900", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await installRichTauriFeatureFixture(page);
+    const health = monitorPageHealth(page);
+    await page.setViewportSize({ width: 900, height: 600 });
+    await openRendererPage(page, "/mcp");
+    const nav = page.getByTestId("side-navigation");
+    await expect(nav).toHaveAttribute("data-shell-mode", "icon-rail");
+    await page.setViewportSize({ width: 1232, height: 700 });
+    await expect(nav).toHaveAttribute("data-shell-mode", "wide");
+    await page.setViewportSize({ width: 900, height: 600 });
+    await expect(nav).toHaveAttribute("data-shell-mode", "icon-rail");
+
+    const rail = (await nav.boundingBox())!;
+    expect(rail.width).toBe(56);
+    const safety = nav.getByRole("button", { name: "系统与安全" });
+    const theme = nav.getByTestId("theme-toggle");
+    for (const control of [safety, theme]) {
+      const box = (await control.boundingBox())!;
+      expect(box.width).toBeGreaterThanOrEqual(36);
+      expect(box.height).toBe(box.width);
+      expect(box.x).toBeGreaterThanOrEqual(rail.x);
+      expect(box.x + box.width).toBeLessThanOrEqual(rail.x + rail.width);
+      expect(box.y + box.height).toBeLessThanOrEqual(rail.y + rail.height);
+      expect(
+        await control.evaluate((el) => {
+          const b = el.getBoundingClientRect();
+          return el.contains(
+            document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2),
+          );
+        }),
+      ).toBe(true);
+    }
+    await safety.focus();
+    await page.keyboard.press("Tab");
+    await expect(theme).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(safety).toBeFocused();
+    await expectNoHorizontalOverflow(page);
+    await expectHealthyPage(page, health);
+  });
+
   test("AC-B2 & AC-B3: wide (1280x800) -> icon-rail (900x600) -> 200% compact-menu (450x300/450x760) with overlay drawer scroll, fixed footer, Esc focus return and draft preservation", async ({
     page,
   }) => {
