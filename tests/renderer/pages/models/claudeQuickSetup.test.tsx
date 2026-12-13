@@ -55,8 +55,23 @@ const applied: ClaudeQuickSetupOutcome = {
 };
 function setup(configure?: (ports: FeaturePorts) => void) {
   const ports = createBrowserFeaturePorts();
+  const id = "fyagent-v2-quick-setup-claude";
+  let reads = 0;
   ports.providers.getSummary = vi.fn(async () => ({
-    providers: {},
+    providers:
+      ++reads > 1
+        ? {
+            [id]: {
+              id: id,
+              name: "Fixture",
+              connection: {
+                baseUrl: "https://claude.example.test",
+                modelId: "fixture-model",
+                protocol: "anthropic" as const,
+              },
+            },
+          }
+        : {},
     currentId: "fyagent-v2-quick-setup-claude",
     writeTargets: [],
   }));
@@ -309,7 +324,9 @@ describe("Claude Models native silent snapshot apply", () => {
       throw new Error("reread failed");
     });
     await save(user);
-    await screen.findByText("模型设置已保存并设为当前配置");
+    await screen.findByText("模型设置已保存，待确认");
+    expect(screen.getByLabelText("API Key")).toHaveValue("private-fixture-key");
+    expect(getUndoToastsSnapshot()).toEqual([]);
     await screen.findByText("暂时无法读取当前配置，请稍后重试。");
     await waitFor(() =>
       expect(

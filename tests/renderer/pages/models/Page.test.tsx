@@ -997,7 +997,19 @@ describe("Models page", () => {
     const secret = "CLAUDE-UI-SECRET-SENTINEL-814";
     let claudeCurrentId = "";
     ports.providers.getSummary = vi.fn(async () => ({
-      providers: {},
+      providers: claudeCurrentId
+        ? {
+            [claudeCurrentId]: {
+              id: claudeCurrentId,
+              name: "Fixture",
+              connection: {
+                baseUrl: "https://claude.example.test/v1",
+                modelId: "claude-sonnet-4",
+                protocol: "anthropic" as const,
+              },
+            },
+          }
+        : {},
       currentId: claudeCurrentId,
       writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
     }));
@@ -1825,7 +1837,20 @@ describe("Models page", () => {
     const ports = createBrowserFeaturePorts();
     let currentProviderId = "current-codex";
     ports.providers.getSummary = vi.fn(async () => ({
-      providers: {},
+      providers:
+        currentProviderId === QUICK_SETUP_PROVIDER_IDS.codex
+          ? {
+              [currentProviderId]: {
+                id: currentProviderId,
+                name: "Fixture",
+                connection: {
+                  baseUrl: "https://codex.example/v1",
+                  modelId: "gpt-5",
+                  protocol: "responses" as const,
+                },
+              },
+            }
+          : {},
       currentId: currentProviderId,
       writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
     }));
@@ -2219,8 +2244,22 @@ describe("Models page", () => {
   it("surfaces only a generic partial warning from an atomic apply", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    let reads = 0;
     ports.providers.getSummary = vi.fn(async () => ({
-      providers: {},
+      providers:
+        ++reads > 1
+          ? {
+              [QUICK_SETUP_PROVIDER_IDS.codex]: {
+                id: QUICK_SETUP_PROVIDER_IDS.codex,
+                name: "Fixture",
+                connection: {
+                  baseUrl: "https://partial.example/v1",
+                  modelId: "gpt-partial",
+                  protocol: "responses" as const,
+                },
+              },
+            }
+          : {},
       currentId: QUICK_SETUP_PROVIDER_IDS.codex,
       writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
     }));
@@ -2741,7 +2780,11 @@ describe("production API presets", () => {
             [currentId]: {
               id: currentId,
               name: "FyAgent Codex",
-              modelId: "gpt-5.4",
+              connection: {
+                baseUrl: "https://api.deepseek.com/v1",
+                modelId: "gpt-5.4",
+                protocol: "responses" as const,
+              },
             },
           }
         : {},
@@ -2833,7 +2876,19 @@ describe("production API presets", () => {
     const snapshotId = "33333333-3333-4333-8333-333333333301";
     let currentId = "";
     ports.providers.getSummary = vi.fn(async () => ({
-      providers: {},
+      providers: currentId
+        ? {
+            [currentId]: {
+              id: currentId,
+              name: "Fixture",
+              connection: {
+                baseUrl: "https://grok.example/v1",
+                modelId: "grok-4",
+                protocol: "responses" as const,
+              },
+            },
+          }
+        : {},
       currentId,
       writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
     }));

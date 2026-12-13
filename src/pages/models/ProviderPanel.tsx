@@ -53,6 +53,7 @@ import type {
   ModelWriteTarget,
   ProviderAppId,
   ProviderQuickSetupRequest,
+  ProviderSummaryQueryData,
 } from "../../shared/features/types";
 import {
   parseHeaderError,
@@ -147,6 +148,24 @@ const WARNING_COPY: Record<CodexProviderMutationWarning, string> = {
   CODEX_WEBSOCKET_PROXY_MAY_BE_UNSUPPORTED:
     "当前网络代理可能影响连接，请确认后使用。",
 };
+
+// Reusing a quick-setup ID does not prove that our revision is active.
+// Compare only the public fields, using the same trimming as the writer.
+function confirmsSubmittedConnection(
+  summary: ProviderSummaryQueryData | undefined,
+  id: string,
+  submitted: { baseUrl: string; modelId: string; protocol: ApiProtocol } | null,
+): boolean {
+  const provider = summary?.providers[id];
+  return (
+    submitted !== null &&
+    summary?.currentId === id &&
+    provider?.id === id &&
+    provider.connection?.baseUrl === submitted.baseUrl.trim() &&
+    provider.connection.modelId === submitted.modelId.trim() &&
+    provider.connection.protocol === submitted.protocol
+  );
+}
 
 function sanitizeWarningCodes(
   ...groups: ReadonlyArray<readonly string[] | undefined>
@@ -1232,12 +1251,13 @@ export function ProviderPanel({
       }
       const rereadData =
         refreshed !== null && !refreshed.isError ? refreshed.data : undefined;
-      const rereadSucceeded = rereadData !== undefined;
-      const activeIdConfirmed =
-        rereadSucceeded && rereadData.currentId === providerId;
+      const connectionConfirmed = confirmsSubmittedConnection(
+        rereadData,
+        providerId,
+        submittedSnapshotRef.current,
+      );
       if (
-        ((outcome.overall === "applied" &&
-          (!rereadSucceeded || activeIdConfirmed)) ||
+        ((outcome.overall === "applied" && connectionConfirmed) ||
           outcome.overall === "partial") &&
         isChangeSnapshotId(outcome.snapshotId)
       ) {
@@ -1252,7 +1272,7 @@ export function ProviderPanel({
       if (
         outcome.overall === "applied" &&
         outcome.providerState === "applied" &&
-        activeIdConfirmed &&
+        connectionConfirmed &&
         currentScopeKey() === submittedScopeKey &&
         draftCommit.isCurrentRevision(revision)
       ) {
@@ -1264,19 +1284,18 @@ export function ProviderPanel({
         clearApiKey();
       }
       const notices: Record<ClaudeQuickSetupOutcome["overall"], Notice> = {
-        applied:
-          rereadSucceeded && !activeIdConfirmed
-            ? {
-                tone: "warning",
-                title: "模型设置已保存，待确认",
-                description: "请刷新状态后确认当前配置。",
-              }
-            : {
-                tone: "info",
-                title: "模型设置已保存并设为当前配置",
-                description:
-                  "两个文件的结果已分别确认。请在 Claude 中刷新或新建会话后查看更改。",
-              },
+        applied: !connectionConfirmed
+          ? {
+              tone: "warning",
+              title: "模型设置已保存，待确认",
+              description: "请刷新状态后确认当前配置。",
+            }
+          : {
+              tone: "info",
+              title: "模型设置已保存并设为当前配置",
+              description:
+                "两个文件的结果已分别确认。请在 Claude 中刷新或新建会话后查看更改。",
+            },
         partial: {
           tone: "warning",
           title: "模型条目已保存，部分文件未完成",
@@ -1623,11 +1642,12 @@ export function ProviderPanel({
       } finally {
         authorityRereadAttempted = true;
       }
-      const activeIdConfirmed =
-        refreshed !== null &&
-        !refreshed.isError &&
-        refreshed.data?.currentId === providerId;
-      if (activeIdConfirmed && isChangeSnapshotId(applyResult.snapshotId)) {
+      const connectionConfirmed = confirmsSubmittedConnection(
+        refreshed && !refreshed.isError ? refreshed.data : undefined,
+        providerId,
+        submittedSnapshotRef.current,
+      );
+      if (connectionConfirmed && isChangeSnapshotId(applyResult.snapshotId)) {
         notifyUndoableChange({
           snapshotId: applyResult.snapshotId,
           summary: `保存 ${formatSnapshotAppLabel(app)} 模型配置`,
@@ -1639,7 +1659,7 @@ export function ProviderPanel({
       const warnings = sanitizeWarningCodes(applyResult.warningCodes);
       setWarningCodes(warnings);
       const hasPartialWarning = applyResult.value.warnings.length > 0;
-      if (!activeIdConfirmed) {
+      if (!connectionConfirmed) {
         setNotice({
           tone: "warning",
           title: "模型设置已保存，待确认",
@@ -1860,10 +1880,11 @@ export function ProviderPanel({
           refreshed = null;
         }
         if (!mountedRef.current) return;
-        const activeIdConfirmed =
-          refreshed !== null &&
-          !refreshed.isError &&
-          refreshed.data?.currentId === providerId;
+        const connectionConfirmed = confirmsSubmittedConnection(
+          refreshed && !refreshed.isError ? refreshed.data : undefined,
+          providerId,
+          submittedSnapshotRef.current,
+        );
         const liveDescription = job.liveConfigChanged
           ? "重启或新建会话后即可使用新的设置。"
           : "请在应用中刷新或新建会话后查看更改。";
@@ -1890,7 +1911,7 @@ export function ProviderPanel({
         }
         if (!applied) return;
         markFirstUseGuideCompleted(queryClient, ports);
-        if (!activeIdConfirmed) {
+        if (!connectionConfirmed) {
           setNotice({
             tone: "warning",
             title: "模型设置已保存，待确认",
