@@ -295,6 +295,21 @@ fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
 /// Forwarded requests can contain arbitrarily named credential headers.
 /// Neither reqwest's built-in cross-host list nor stripping Authorization
 /// alone is sufficient. Keep a separate pool that never follows redirects.
+pub(crate) fn forwarding_client_for(_target: &str) -> Result<Client, String> {
+    // The loopback failure fixture must never transit the machine's HTTP proxy.
+    #[cfg(test)]
+    if _target.starts_with("http://127.0.0.1:") && get_current_proxy_url().is_none() {
+        return Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| "test_loopback_client".to_owned());
+    }
+    forwarding_client()
+}
+
 pub(crate) fn forwarding_client() -> Result<Client, String> {
     type Pool = std::sync::Mutex<Option<(Option<String>, Client)>>;
     static POOL: Pool = std::sync::Mutex::new(None);

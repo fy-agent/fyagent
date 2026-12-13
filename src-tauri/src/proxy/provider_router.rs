@@ -88,6 +88,13 @@ impl ProviderRouter {
         Ok(vec![primary])
     }
 
+    pub(super) async fn backup_available(&self, id: &str) -> bool {
+        self.get_or_create_circuit_breaker(&format!("codex:{id}"))
+            .await
+            .is_available()
+            .await
+    }
+
     /// 请求执行前获取熔断器“放行许可”
     ///
     /// - Closed：直接放行

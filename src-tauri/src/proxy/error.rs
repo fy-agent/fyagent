@@ -32,6 +32,9 @@ pub enum ProxyError {
     #[error("请求转发失败: {0}")]
     ForwardFailed(String),
 
+    #[error("上游连接未建立，请检查网络和来源地址。")]
+    NotSent([u8; 32]),
+
     #[error("无可用的Provider")]
     NoAvailableProvider,
 
@@ -109,7 +112,9 @@ impl ProxyError {
             Self::UpstreamError { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
             }
-            Self::ForwardFailed(_) | Self::ResponseBodyTooLarge(_) => StatusCode::BAD_GATEWAY,
+            Self::NotSent(_) | Self::ForwardFailed(_) | Self::ResponseBodyTooLarge(_) => {
+                StatusCode::BAD_GATEWAY
+            }
             Self::ConfigError(_) | Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Self::TransformError(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Timeout(_) | Self::StreamIdleTimeout(_) => StatusCode::GATEWAY_TIMEOUT,

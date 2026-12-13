@@ -29,6 +29,7 @@ use crate::commands::{CodexOAuthState, CopilotAuthState, ManagedAuthState, XaiOA
 use crate::proxy::providers::codex_oauth_auth::CodexOAuthManager;
 use crate::proxy::providers::copilot_auth::CopilotAuthManager;
 use crate::proxy::providers::xai_oauth_auth::XaiOAuthManager;
+use crate::services::change_snapshot::byok;
 use crate::services::managed_auth::{AccessMaterial, ManagedAuthCoreError, ManagedAuthProvider};
 use crate::{
     app_config::AppType,
@@ -761,6 +762,166 @@ impl RequestForwarder {
         })
     }
 
+    // Only called once and only from the first unmodified attempt. No legacy
+    // queue, automatic route persistence, transport fallback or rectification.
+    async fn try_authorized_backup(
+        &self,
+        ticket: &byok::Ticket,
+        primary: &Provider,
+        primary_half_open: bool,
+        body: &Value,
+    ) -> Option<Result<ForwardResult, ForwardError>> {
+        if !self.router.backup_available(&ticket.backup_id).await {
+            return None;
+        }
+        let permit = self
+            .router
+            .allow_provider_request(&ticket.backup_id, "codex")
+            .await;
+        if !permit.allowed {
+            return None;
+        }
+        let Some(grant) = byok::charge(&self.router.db, primary, ticket) else {
+            self.router
+                .release_permit_neutral(&ticket.backup_id, "codex", permit.used_half_open_permit)
+                .await;
+            return None;
+        };
+        let (reply, outcome) = self.send_backup(&grant, body).await;
+        // A failed acknowledgement leaves the on-disk Unknown and blocks any
+        // further debit for this authorization. Never send again to settle it.
+        if byok::finish(&grant.id, outcome).is_err() {
+            log::warn!("备用请求的结果尚待核对");
+        }
+        let _ = self
+            .router
+            .record_result(
+                &primary.id,
+                "codex",
+                primary_half_open,
+                false,
+                Some("连接未建立".into()),
+            )
+            .await;
+        self.status.write().await.failover_count += 1;
+        let backup = grant.provider;
+        Some(match reply {
+            Ok(response) => {
+                self.record_success_result(&backup.id, "codex", permit.used_half_open_permit)
+                    .await;
+                let mut status = self.status.write().await;
+                status.success_requests += 1;
+                status.last_error = None;
+                refresh_success_rate(&mut status);
+                Ok(ForwardResult {
+                    response,
+                    provider: backup,
+                    claude_api_format: None,
+                    outbound_model: body["model"].as_str().map(str::to_owned),
+                    connection_guard: None,
+                })
+            }
+            Err(error) => {
+                self.record_provider_failure(
+                    &backup,
+                    "codex",
+                    permit.used_half_open_permit,
+                    &error,
+                    summarize_proxy_error(&error),
+                )
+                .await;
+                self.record_failed_request(summarize_proxy_error(&error))
+                    .await;
+                Err(ForwardError {
+                    error,
+                    provider: Some(backup),
+                })
+            }
+        })
+    }
+
+    async fn send_backup(
+        &self,
+        grant: &byok::Grant,
+        body: &Value,
+    ) -> (Result<ProxyResponse, ProxyError>, byok::Outcome) {
+        use byok::Outcome;
+        let status = self.status.read().await;
+        if let Ok(ip) = status.address.parse() {
+            if let Err(e) = check_upstream_listener(&grant.url, SocketAddr::new(ip, status.port)) {
+                return (Err(e), Outcome::NotSent);
+            }
+        }
+        drop(status);
+        let invalid = || {
+            (
+                Err(ProxyError::InvalidRequest("备用来源不可用".into())),
+                Outcome::NotSent,
+            )
+        };
+        let Some(key) = grant
+            .provider
+            .settings_config
+            .pointer("/auth/OPENAI_API_KEY")
+            .and_then(Value::as_str)
+        else {
+            return invalid();
+        };
+        if !self.router.allows_source("codex", &grant.provider) {
+            return invalid();
+        }
+        let Ok(client) = super::http_client::forwarding_client_for(&grant.url) else {
+            return invalid();
+        };
+        // Construct the wire payload from the closed set instead of forwarding
+        // inbound headers, session identifiers, credentials, or caller URLs.
+        let mut request = client
+            .post(&grant.url)
+            .bearer_auth(key)
+            .json(&serde_json::json!({
+                "model":body["model"],"input":body["input"],"store":false
+            }));
+        if !self.non_streaming_timeout.is_zero() {
+            request = request.timeout(self.non_streaming_timeout);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let mapped = map_reqwest_send_error(error);
+                let outcome = if matches!(mapped, ProxyError::NotSent(_)) {
+                    Outcome::NotSent
+                } else {
+                    Outcome::Unknown
+                };
+                return (Err(mapped), outcome);
+            }
+        };
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let outcome = if (400..500).contains(&status) && status != 408 {
+                Outcome::Rejected
+            } else {
+                Outcome::Unknown
+            };
+            return (
+                Err(ProxyError::UpstreamError { status, body: None }),
+                outcome,
+            );
+        }
+        let status = response.status();
+        let headers = response.headers().clone();
+        match ProxyResponse::Reqwest(response)
+            .bytes_with_limit(MAX_RESPONSE_BODY_BYTES)
+            .await
+        {
+            Ok(bytes) => (
+                Ok(ProxyResponse::buffered(status, headers, bytes)),
+                Outcome::Received,
+            ),
+            Err(e) => (Err(e), Outcome::Unknown),
+        }
+    }
+
     /// 实际转发逻辑（不包含客户端维度的入口/出口计数）
     ///
     /// # Arguments
@@ -867,6 +1028,20 @@ impl RequestForwarder {
             // 新「正在尝试哪个 provider」的展示字段。
             self.note_attempt(provider).await;
 
+            let authority = if *app_type == AppType::Codex
+                && self.routing_state_enabled()
+                && !self.workbuddy_subscription
+                && method == http::Method::POST
+                && matches!(endpoint, "/responses" | "/v1/responses")
+                && self.current_provider_id_at_start == provider.id
+                && !is_streaming_request(endpoint, &body, &headers)
+                && !headers.contains_key(http::header::CONTENT_ENCODING)
+                && super::http_client::get_current_proxy_url().is_none()
+            {
+                byok::ticket(&self.router.db, provider, &body)
+            } else {
+                None
+            };
             // 转发请求（每个 Provider 只尝试一次，重试由客户端控制）
             match self
                 .forward(
@@ -887,6 +1062,23 @@ impl RequestForwarder {
                         .await);
                 }
                 Err(mut e) => {
+                    if let (ProxyError::NotSent(destination), Some(ticket)) =
+                        (&e, authority.as_ref())
+                    {
+                        if ticket.destination == *destination {
+                            if let Some(reply) = self
+                                .try_authorized_backup(
+                                    ticket,
+                                    provider,
+                                    used_half_open_permit,
+                                    &body,
+                                )
+                                .await
+                            {
+                                return reply;
+                            }
+                        }
+                    }
                     // 检测是否需要触发整流器（仅 Claude/ClaudeAuth 供应商）
                     let provider_type = ProviderType::from_app_type_and_config(app_type, provider);
                     let is_anthropic_provider = matches!(
@@ -2844,7 +3036,7 @@ impl RequestForwarder {
             log::debug!(
                 "[Forwarder] Using pooled reqwest client (preserve_exact_header_case={preserve_exact_header_case}, socks_proxy={is_socks_proxy})"
             );
-            let client = super::http_client::forwarding_client()
+            let client = super::http_client::forwarding_client_for(&url)
                 .map_err(|_| ProxyError::InvalidRequest("proxy_client_unavailable".into()))?;
             let mut request = client.request(method.clone(), &url);
             if request_is_streaming {
@@ -3380,7 +3572,7 @@ impl RequestForwarder {
         match error {
             // Retryable is a health classification only, never permission to resend.
             ProxyError::Timeout(_) => ErrorCategory::Retryable,
-            ProxyError::ForwardFailed(_) => ErrorCategory::Retryable,
+            ProxyError::NotSent(_) | ProxyError::ForwardFailed(_) => ErrorCategory::Retryable,
             ProxyError::ProviderUnhealthy(_) => ErrorCategory::Retryable,
             // 上游 HTTP 错误：按状态码分桶。
             //
@@ -4257,6 +4449,24 @@ fn map_reqwest_send_error(error: reqwest::Error) -> ProxyError {
     if error.is_timeout() {
         ProxyError::Timeout(format!("上游请求超时: {}", error.without_url()))
     } else if error.is_connect() {
+        // Only an OS-level refusal before HTTP can issue a ticket. Never
+        // infer a pre-send phase from status codes, displays, or a timeout.
+        if let Some(url) = error.url() {
+            let mut source = std::error::Error::source(&error);
+            while let Some(cause) = source {
+                if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                    if matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::HostUnreachable
+                            | std::io::ErrorKind::NetworkUnreachable
+                    ) {
+                        return ProxyError::NotSent(Sha256::digest(url.as_str().as_bytes()).into());
+                    }
+                }
+                source = cause.source();
+            }
+        }
         ProxyError::ForwardFailed(format!("上游连接失败: {}", error.without_url()))
     } else {
         ProxyError::ForwardFailed(format!("上游请求发送失败: {}", error.without_url()))

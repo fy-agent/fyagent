@@ -220,7 +220,8 @@ fn source(db: &Database, id: &str) -> Option<Candidate> {
         || stored.meta.as_ref().is_some_and(|m| {
             m.auth_binding.is_some()
                 || m.is_full_url == Some(true)
-                || m.local_proxy_request_overrides.is_some() || m.endpoint_auto_select == Some(true)
+                || m.local_proxy_request_overrides.is_some()
+                || m.endpoint_auto_select == Some(true)
                 || m.api_key_field.is_some()
                 || m.api_format
                     .as_deref()
@@ -414,6 +415,7 @@ pub(crate) fn update(db: &Database, request: Update) -> Result<Overview, AppErro
 }
 
 pub(crate) struct Ticket {
+    pub(crate) destination: [u8; 32],
     version: String,
     pub(crate) backup_id: String,
 }
@@ -447,6 +449,7 @@ pub(crate) fn ticket(db: &Database, primary: &Provider, body: &Value) -> Option<
         return None;
     }
     Some(Ticket {
+        destination: Sha256::digest(a.url.as_bytes()).into(),
         version: state.version.clone()?,
         backup_id: policy.backup.id.clone(),
     })
