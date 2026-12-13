@@ -11,6 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { executeBatchAssignmentWithSnapshot } from "@/shared/features/bulk-assignment";
@@ -27,6 +28,7 @@ import {
 } from "@/shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import { AppShell } from "@/widgets/app-shell/AppShell";
 import { TopBar } from "@/widgets/app-shell/TopBar";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -79,7 +81,8 @@ afterEach(() => {
 
 describe("UndoToastRegion", () => {
   it("shows toast, pauses 10s countdown on hover, focus and document.hidden, and auto-dismisses when resumed", () => {
-    vi.useFakeTimers();
+    // Only the toast deadline is simulated. Dialog focus returns on a real animation frame.
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const ports = createBrowserFeaturePorts();
 
     render(
@@ -445,7 +448,7 @@ describe("UndoToastRegion", () => {
   });
 
   it("pauses all undo toast countdowns while ChangeHistoryDialog has an open conflict modal", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const ports = createBrowserFeaturePorts();
     const conflictSnapshot = makeSnapshot({
       snapshotId: SNAPSHOT_B,
@@ -663,17 +666,29 @@ describe("ChangeHistoryDialog and shell integration", () => {
     ).toBeVisible();
   });
 
-  it("opens ChangeHistoryDialog directly from the TopBar 变更历史 trigger", async () => {
+  it("opens ChangeHistoryDialog from the main navigation's 系统与安全 drawer", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    const router = createMemoryRouter(
+      [{ path: "/workbench", element: <AppShell /> }],
+      {
+        initialEntries: ["/workbench"],
+      },
+    );
 
     render(
       <FeatureProvider ports={ports}>
-        <TopBar />
+        <RouterProvider router={router} />
       </FeatureProvider>,
     );
 
-    await user.click(screen.getByTestId("change-history-trigger"));
+    const nav = screen.getByRole("navigation", { name: "主导航" });
+    const safety = within(nav).getByRole("button", { name: "系统与安全" });
+    await user.click(safety);
+    const drawer = await screen.findByRole("dialog", { name: "系统与安全" });
+    const history = within(drawer).getByRole("button", { name: "变更历史" });
+    expect(history).toBe(screen.getByTestId("change-history-trigger"));
+    await user.click(history);
     await act(async () => {
       await vi.dynamicImportSettled();
     });
@@ -682,6 +697,13 @@ describe("ChangeHistoryDialog and shell integration", () => {
       name: "变更历史与备份恢复",
     });
     expect(dialog).toBeVisible();
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("button", { name: "关闭" }),
+      ).toHaveFocus(),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(safety).toHaveFocus());
   });
 
   it("formats both singular and plural skill batch assignment action types and keeps undo toasts stacked above dialogs without blocking clicks", () => {

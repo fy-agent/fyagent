@@ -292,6 +292,7 @@ export function FirstUseGuide({
   const originRef = useRef<HTMLElement | null>(null);
   const rewriteOriginRef = useRef<HTMLElement | null>(null);
   const clearDraftOriginRef = useRef<HTMLElement | null>(null);
+  const methodsOriginRef = useRef<HTMLElement | null>(null);
   const mountedRef = useRef(true);
   const visibleRef = useRef(visible);
   const windowFocusedRef = useRef(true);
@@ -2598,6 +2599,7 @@ export function FirstUseGuide({
             {inWorkbench && taskScope && !taskDelivery && visible && (
               <MethodsDialog
                 key={taskScope}
+                originRef={methodsOriginRef}
                 scope={taskScope}
                 port={ports.workbenchMethods}
                 draft={draft}

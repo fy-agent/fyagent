@@ -5,15 +5,18 @@ import type {
 } from "../../../shared/features/workbench-methods";
 import { Button } from "../../../shared/ui/Button";
 import { Dialog, ConfirmDialog } from "../../../shared/ui/Dialog";
+import type { DialogOriginRef } from "../../../shared/ui/dialogOrigin";
 import { WorkbenchMethods } from "./WorkbenchMethods";
 
 export function MethodsDialog({
+  originRef,
   scope,
   port,
   draft,
   disabled,
   onApply,
 }: {
+  originRef?: DialogOriginRef;
   scope: string;
   port: WorkbenchMethodsPort;
   draft: string;
@@ -24,7 +27,8 @@ export function MethodsDialog({
     current: null as HTMLButtonElement | null,
     revealOnReturn: true,
   }));
-  const origin = useRef<HTMLButtonElement>(null);
+  const internalOriginRef = useRef<HTMLElement | null>(null);
+  const origin = originRef ?? internalOriginRef;
   const [open, setOpen] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [discard, setDiscard] = useState(false);
@@ -45,7 +49,11 @@ export function MethodsDialog({
   };
   return (
     <>
-      <Button ref={origin} disabled={disabled} onClick={() => setOpen(true)}>
+      <Button
+        dialogOriginRef={origin}
+        disabled={disabled}
+        onClick={() => setOpen(true)}
+      >
         工作方法与指令
       </Button>
       <Dialog

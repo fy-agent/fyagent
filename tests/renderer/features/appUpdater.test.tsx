@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode, useRef } from "react";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -12,6 +13,7 @@ import UpdateSection from "@/shared/features/app-updater-ui/UpdateSection";
 import { FeatureProvider } from "@/shared/features/provider";
 import type { FeatureSettings } from "@/shared/features/settings";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import { AppShell } from "@/widgets/app-shell/AppShell";
 import { TopBar } from "@/widgets/app-shell/TopBar";
 
 const { invoke, listen } = vi.hoisted(() => ({
@@ -97,13 +99,17 @@ function fixture(initial: Snapshot) {
     return true;
   });
 
-  const mount = async () => {
+  const mount = async (
+    content = (
+      <>
+        <TopBar />
+        <Card />
+      </>
+    ),
+  ) => {
     const view = render(
       <StrictMode>
-        <FeatureProvider ports={ports}>
-          <TopBar />
-          <Card />
-        </FeatureProvider>
+        <FeatureProvider ports={ports}>{content}</FeatureProvider>
       </StrictMode>,
     );
     await waitFor(() => expect(native.getState).toHaveBeenCalled());
@@ -130,7 +136,8 @@ function deferred<T>() {
   return { promise, resolve };
 }
 const button = (name: string) => screen.getByRole("button", { name });
-const badge = "关于 FyAgent（发现新版本 v1.2.0）";
+const badge = "新版本 v1.2.0";
+const aboutBadge = "关于 FyAgent（发现新版本 v1.2.0）";
 const openSettings = (user: ReturnType<typeof userEvent.setup>) =>
   user.click(screen.getByRole("button", { name: /更新源与缓存设置/u }));
 
@@ -168,30 +175,71 @@ describe("application update card and shell", () => {
         releaseNotes: "- 一项更新\n- " + untrusted,
       }),
     );
-    const view = await f.mount();
-    await f.user.tab();
-    expect(screen.getByTestId("theme-toggle")).toHaveFocus();
-    expect(button(badge).querySelector(".fy-about-update-dot")).toHaveAttribute(
-      "aria-hidden",
-      "true",
+    const router = createMemoryRouter(
+      [{ path: "/workbench", element: <AppShell /> }],
+      {
+        initialEntries: ["/workbench"],
+      },
     );
-    expect(screen.getByText(/68\.4 MB.*gh-proxy\.com/u)).toBeVisible();
-    const notes = screen.getByRole("region", { name: "新版特性摘要" });
+    const view = await f.mount(<RouterProvider router={router} />);
+    const update = await screen.findByRole("button", { name: badge });
+    expect(update.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    await f.user.tab();
+    expect(screen.getByTestId("project-switcher")).toHaveFocus();
+    await f.user.tab();
+    expect(screen.getByTestId("command-palette-trigger")).toHaveFocus();
+    await f.user.tab();
+    expect(update).toHaveFocus();
+    await f.user.keyboard(" ");
+    const about = await screen.findByRole("dialog", { name: "关于 FyAgent" });
+    expect(
+      await within(about).findByText(/68\.4 MB.*gh-proxy\.com/u),
+    ).toBeVisible();
+    const notes = within(about).getByRole("region", { name: "新版特性摘要" });
     expect(within(notes).getByText(untrusted)).toBeVisible();
     expect(notes.querySelector("img")).toBeNull();
     f.emit(snapshot({ ...release, status: "readyToInstall" }));
-    expect(button(badge)).toBeVisible();
     expect(button("退出并覆盖安装")).toBeVisible();
+    await f.user.keyboard("{Escape}");
+    await waitFor(() => expect(update).toHaveFocus());
+    expect(button(badge)).toBeVisible();
+
+    const nav = within(screen.getByRole("navigation", { name: "主导航" }));
+    const safety = nav.getByRole("button", { name: "系统与安全" });
+    for (const control of [
+      nav.getByRole("link", { name: "工作台" }),
+      nav.getByRole("link", { name: "资料与记忆" }),
+      nav.getByRole("link", { name: "连接与能力" }),
+      safety,
+      nav.getByTestId("theme-toggle"),
+    ]) {
+      await f.user.tab();
+      expect(control).toHaveFocus();
+    }
+    await f.user.tab({ shift: true });
+    expect(safety).toHaveFocus();
+    await f.user.keyboard(" ");
+    const drawer = await screen.findByRole("dialog", { name: "系统与安全" });
+    expect(within(drawer).getByText(badge)).toBeVisible();
+    expect(button(aboutBadge)).toBeVisible();
+    await f.user.click(button(aboutBadge));
+    expect(
+      await screen.findByRole("button", { name: "退出并覆盖安装" }),
+    ).toBeVisible();
     f.emit(snapshot({ ...release, status: "available", requestRevision: 11 }));
     f.native.skipVersion.mockResolvedValue(
       snapshot({ requestRevision: 12, skippedVersion: "1.2.0" }),
     );
     await f.user.click(button("跳过此版本"));
     expect(f.native.skipVersion).toHaveBeenCalledExactlyOnceWith("1.2.0");
-    expect(
-      button("关于 FyAgent").querySelector(".fy-about-update-dot"),
-    ).toBeNull();
     expect(button("检查更新")).toBeVisible();
+    await f.user.keyboard("{Escape}");
+    await waitFor(() => expect(safety).toHaveFocus());
+    expect(screen.queryByRole("button", { name: badge })).toBeNull();
+    await f.user.click(safety);
+    const reopened = await screen.findByRole("dialog", { name: "系统与安全" });
+    expect(within(reopened).queryByText(badge)).toBeNull();
+    expect(button("关于 FyAgent")).toBeVisible();
     expect(f.native.subscribe).toHaveBeenCalledTimes(1);
     view.unmount();
     expect(f.stop).toHaveBeenCalledTimes(1);
