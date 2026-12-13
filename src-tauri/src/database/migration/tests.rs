@@ -140,17 +140,19 @@ fn migration504_aborted_import_leaves_no_live_database_that_blocks_retry() {
         "an empty live file masks the pending import on restart"
     );
     assert!(std::fs::read(&path).unwrap() == original);
-    assert!(Database::import_on_first_open(dir).unwrap());
+    let receipt = Database::import_on_first_open(dir).unwrap().unwrap();
+    assert!(!receipt.source_changed);
     assert!(!path.exists());
     assert!(std::fs::read(path.with_extension("json.migrated")).unwrap() == original);
-    let db = Database::init_with_provider_secrets(Box::new(
-        crate::services::secret::MemorySecretBackend::new(),
-    ))
+    let db = Database::init_with_import(
+        Box::new(crate::services::secret::MemorySecretBackend::new()),
+        Some(&receipt),
+    )
     .unwrap();
     assert!(db.get_all_providers("codex").unwrap()["q"].in_failover_queue);
     assert!(db.get_all_mcp_servers().unwrap()["tools"].apps.opencode);
     drop(db);
-    assert!(!Database::import_on_first_open(dir).unwrap());
+    assert!(Database::import_on_first_open(dir).unwrap().is_none());
 }
 
 #[test]
@@ -185,10 +187,10 @@ fn migration504_protects_source_archive_and_intervening_database() {
     .is_err());
     assert_eq!(std::fs::read(&live).unwrap(), b"concurrent");
     std::fs::remove_file(&live).unwrap();
-    assert!(Database::import_on_first_open(dir).unwrap());
+    assert!(Database::import_on_first_open(dir).unwrap().is_some());
     assert_eq!(std::fs::read(&archive).unwrap(), b"older archive");
     assert!(std::fs::read(&path).unwrap() == changed);
-    assert!(!Database::import_on_first_open(dir).unwrap());
+    assert!(Database::import_on_first_open(dir).unwrap().is_none());
 }
 
 #[test]
@@ -230,7 +232,7 @@ fn migration504_user_removed_all_repositories_stays_empty_after_startup_seed_and
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(&path, br#"{"version":2,"skills":{"skills":{},"repos":[]}}"#).unwrap();
-    assert!(Database::import_on_first_open(dir).unwrap());
+    assert!(Database::import_on_first_open(dir).unwrap().is_some());
     for _ in 0..2 {
         let db = Database::init_with_provider_secrets(Box::new(
             crate::services::secret::MemorySecretBackend::new(),
@@ -267,7 +269,7 @@ fn migration504_external_skill_store_appearance_or_changed_opt_in_stops_publicat
     std::fs::remove_file(&secondary).unwrap();
     assert!(external_edit(false).is_err());
     assert!(!dir.join("fyagent.db").exists());
-    assert!(Database::import_on_first_open(dir).unwrap());
+    assert!(Database::import_on_first_open(dir).unwrap().is_some());
     let db = Database::init_with_provider_secrets(Box::new(
         crate::services::secret::MemorySecretBackend::new(),
     ))
@@ -304,7 +306,7 @@ fn check_published_database_change(replace: bool) {
     std::fs::write(&path, changed).unwrap();
     let started = Database::init_with_import(
         Box::new(crate::services::secret::MemorySecretBackend::new()),
-        publication,
+        publication.as_ref(),
     );
     assert!(
         started.is_err(),

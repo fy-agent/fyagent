@@ -209,40 +209,54 @@ impl Database {
         self.save_provider_record(app, provider)
     }
 
-    #[cfg(test)]
-    fn init_with_import(
-        backend: Box<dyn crate::services::secret::SecretBackend>,
-        _published: bool,
+    pub(crate) fn init_after_import(
+        publication: Option<&migration::Publication>,
     ) -> Result<Self, AppError> {
-        Self::init_with_provider_secrets(backend)
+        Self::init_with_import(
+            Box::new(crate::services::secret::NativeSecretBackend::new()),
+            publication,
+        )
     }
 
     fn init_with_provider_secrets(
         backend: Box<dyn crate::services::secret::SecretBackend>,
     ) -> Result<Self, AppError> {
+        Self::init_with_import(backend, None)
+    }
+
+    fn init_with_import(
+        backend: Box<dyn crate::services::secret::SecretBackend>,
+        publication: Option<&migration::Publication>,
+    ) -> Result<Self, AppError> {
         let db_path = get_app_config_dir().join("fyagent.db");
 
-        // 确保父目录存在
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-        }
-
-        #[cfg(target_os = "macos")]
-        let db_exists = match create_database_file(&db_path) {
-            Ok(()) => false,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                restrict_database_file(&db_path)?;
-                true
+        let (db_exists, conn) = if let Some(published) = publication {
+            (true, published.open(&db_path)?)
+        } else {
+            // 确保父目录存在
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
             }
-            Err(e) => return Err(AppError::io(&db_path, e)),
-        };
-        #[cfg(windows)]
-        let db_exists = db_path.exists();
 
-        #[cfg(target_os = "macos")]
-        let conn = open_existing_database(&db_path, OpenFlags::default())?;
-        #[cfg(windows)]
-        let conn = Connection::open(&db_path).map_err(|e| AppError::Database(e.to_string()))?;
+            #[cfg(target_os = "macos")]
+            let db_exists = match create_database_file(&db_path) {
+                Ok(()) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    restrict_database_file(&db_path)?;
+                    true
+                }
+                Err(e) => return Err(AppError::io(&db_path, e)),
+            };
+            #[cfg(windows)]
+            let db_exists = db_path.exists();
+
+            #[cfg(target_os = "macos")]
+            let conn = open_existing_database(&db_path, OpenFlags::default())?;
+            #[cfg(windows)]
+            let conn = Connection::open(&db_path).map_err(|e| AppError::Database(e.to_string()))?;
+
+            (db_exists, conn)
+        };
 
         // 启用外键约束
         conn.execute("PRAGMA foreign_keys = ON;", [])

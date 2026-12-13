@@ -1221,13 +1221,20 @@ pub fn run() {
 
             // Publish only a complete, verified migration before Database::init
             // can create a new file. Never continue with defaults on failure.
-            loop {
+            let publication = loop {
                 match crate::database::Database::import_on_first_open(&app_config_dir) {
-                    Ok(imported) => {
-                        if imported {
-                            crate::init_status::set_migration_success();
+                    Ok(receipt) => {
+                        if let Some(published) = &receipt {
+                            if published.source_changed {
+                                let changed = crate::error::AppError::Conflict("legacy_changed_after_publish".into());
+                                if !show_migration_error_dialog(app.handle(), &changed) {
+                                    std::process::exit(1);
+                                }
+                            } else {
+                                crate::init_status::set_migration_success();
+                            }
                         }
-                        break;
+                        break receipt;
                     }
                     Err(e) => {
                         log::error!("旧配置导入未完成，已停止初始化。");
@@ -1236,7 +1243,7 @@ pub fn run() {
                         }
                     }
                 }
-            }
+            };
 
             // Only absent local data admits the guide. Inaccessible paths and
             // legacy JSON migrations are existing/unknown installs, not new ones.
@@ -1249,7 +1256,7 @@ pub fn run() {
             let mut db_init_attempts = 0;
             let db = loop {
                 db_init_attempts += 1;
-                match crate::database::Database::init() {
+                match crate::database::Database::init_after_import(publication.as_ref()) {
                     Ok(db) => break Arc::new(db),
                     Err(e) => {
                         log::error!("Failed to init database: {e}");

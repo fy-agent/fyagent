@@ -8,6 +8,7 @@ use crate::error::AppError;
 use rusqlite::{params, Connection};
 
 mod startup;
+pub(super) use startup::Publication;
 
 impl Database {
     /// 从 MultiAppConfig 迁移数据到数据库
