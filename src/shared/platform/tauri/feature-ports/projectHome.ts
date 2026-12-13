@@ -955,7 +955,7 @@ export function createProjectHomePort(): ProjectHomePort {
 
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("open_workbench_outcome", {
+        raw = await invoke<unknown>("read_workbench_outcome", {
           request: {
             projectId,
             itemId,

@@ -511,7 +511,7 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     write("select_workbench_project", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("remove_workbench_index", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("save_workbench_next_step", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
-    read_only("open_workbench_outcome"),
+    read_only("read_workbench_outcome"),
     write("export_workbench_history", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
     // Authoring state is local to the device and has its own checked undo.
     // Never replay a model dispatch or restore a capability via config undo.

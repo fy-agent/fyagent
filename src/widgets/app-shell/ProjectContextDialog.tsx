@@ -1,3 +1,4 @@
+import { Link, useInRouterContext } from "react-router-dom";
 import { useRef } from "react";
 
 import { Button } from "../../shared/ui/Button";
@@ -17,6 +18,7 @@ export function ProjectContextDialog({
   originRef: DialogOriginRef;
   projects: readonly ProjectContextOption[];
 }) {
+  const canNavigate = useInRouterContext();
   const closeRef = useRef<HTMLButtonElement>(null);
   return (
     <Dialog
@@ -25,11 +27,21 @@ export function ProjectContextDialog({
       originRef={originRef}
       initialFocusRef={closeRef}
       title="当前工作区范围"
-      description="当前管理本机默认环境，后续版本将支持多项目工作区切换。"
+      description="在工作台的「项目」中查看或切换项目。"
       actions={
-        <Button ref={closeRef} onClick={() => onOpenChange(false)}>
-          关闭
-        </Button>
+        <>
+          {canNavigate && (
+            <Link
+              to="/workbench?view=projects"
+              onClick={() => onOpenChange(false)}
+            >
+              管理项目
+            </Link>
+          )}
+          <Button ref={closeRef} onClick={() => onOpenChange(false)}>
+            关闭
+          </Button>
+        </>
       }
     >
       <div className="fy-project-context-list">

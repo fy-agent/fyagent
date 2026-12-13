@@ -583,3 +583,14 @@ describe("ProjectHome native integration: onView, real saveNextStep, and read-on
     expect(within(resumeRegion).queryByText(/已保存/)).toBeNull();
   });
 });
+
+it("protects typed input while editing and permits switching once the draft is verified", async () => {
+  const { port } = createFullMockPort(makeViewA());
+  const { rerender } = render(<ProjectHome port={port} protectDraft />);
+  const switcher = await screen.findByRole("button", { name: "发布校验" });
+  expect(switcher).toBeDisabled();
+  expect(screen.getByRole("button", { name: "新建项目" })).toBeDisabled();
+  expect(screen.getByText(/先保存.*草稿/)).toBeVisible();
+  rerender(<ProjectHome port={port} />);
+  expect(switcher).toBeEnabled();
+});

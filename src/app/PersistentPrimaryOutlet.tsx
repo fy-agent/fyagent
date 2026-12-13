@@ -1,5 +1,5 @@
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { memo, Suspense, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useState, type ReactNode } from "react";
 
 import {
   navigationItems,
@@ -16,12 +16,17 @@ import {
   agentReturnDescriptorFromSearch,
   appendAgentReturnToPath,
 } from "../shared/features/agent-navigation";
+import { useFirstUseGuideState } from "../shared/features/queries";
 import { useFrontendReady } from "../shared/platform/useFrontendReady";
 import { Button } from "../shared/ui/Button";
 import { PersistentSurface } from "../shared/ui/PersistentSurface";
 import { usePrimaryNavigationOrigin } from "../shared/ui/PrimaryBlocker";
 import { InlineNotice } from "../shared/ui/primitives";
 import { primaryPages } from "./primaryPages";
+
+const WorkbenchHome = lazy(async () => ({
+  default: (await import("../pages/agents/WorkbenchHome")).WorkbenchHome,
+}));
 
 const CommittedPrimaryPage = memo(function CommittedPrimaryPage({
   id,
@@ -69,6 +74,7 @@ function WorkspaceSubNav({
   activePageId: PageId;
 }) {
   const primaryNavId = resolvePrimaryNavId(pathname);
+  const guide = useFirstUseGuideState(pathname === "/workbench");
   const captureOrigin = usePrimaryNavigationOrigin();
 
   const agentReturnDescriptor =
@@ -89,6 +95,44 @@ function WorkspaceSubNav({
       ? appendAgentReturnToPath(targetPath, agentReturnDescriptor)
       : targetPath;
   };
+
+  if (primaryNavId === "workbench") {
+    const requested = new URLSearchParams(search).get("view");
+    const section =
+      pathname === "/workbench/sessions"
+        ? "sessions"
+        : requested === "projects" || requested === "task"
+          ? requested
+          : guide.isPending
+            ? null
+            : guide.data === "pending"
+              ? "task"
+              : "projects";
+    return (
+      <nav className="fy-workspace-subnav" aria-label="工作台分区">
+        <div className="fy-workspace-subnav-primary">
+          {[
+            ["projects", "项目", "/workbench?view=projects"],
+            ["task", "处理文字", "/workbench?view=task"],
+            ["sessions", "会话", "/workbench/sessions"],
+          ].map(([id, label, to]) => (
+            <Link
+              key={id}
+              to={to}
+              className="fy-workspace-subnav-link"
+              aria-current={section === id ? "page" : undefined}
+              onClick={(event) => {
+                if (!event.defaultPrevented && event.button === 0)
+                  captureOrigin(event.currentTarget, to);
+              }}
+            >
+              {label}
+            </Link>
+          ))}
+        </div>
+      </nav>
+    );
+  }
 
   if (primaryNavId === "knowledge") {
     return (
@@ -237,11 +281,14 @@ export function PersistentPrimaryOutlet() {
   const fallbackReason =
     pathname === "/workbench" ? parseRouteFallbackReason(search) : null;
 
+  const home = pathname === "/workbench";
+  const [mountedHome, setMountedHome] = useState(home);
+  if (home && !mountedHome) setMountedHome(true);
   const [mountedPages, setMountedPages] = useState<ReadonlySet<PageId>>(
-    () => new Set([activePageId ?? "sessions"]),
+    () => new Set<PageId>(home ? [] : [activePageId ?? "sessions"]),
   );
 
-  if (activePageId && !mountedPages.has(activePageId)) {
+  if (!home && activePageId && !mountedPages.has(activePageId)) {
     setMountedPages((current) => withPageId(current, activePageId));
   }
 
@@ -278,12 +325,21 @@ export function PersistentPrimaryOutlet() {
         activePageId={activePageId}
       />
       <div className="fy-workspace-stage">
+        {mountedHome && (
+          <PersistentSurface key="workbench-home" active={home}>
+            {lazyPage(<WorkbenchHome />)}
+          </PersistentSurface>
+        )}
         {navigationItems
           .filter(
-            (item) => mountedPages.has(item.id) || item.id === activePageId,
+            (item) =>
+              mountedPages.has(item.id) || (!home && item.id === activePageId),
           )
           .map((item) => (
-            <PersistentSurface key={item.id} active={item.id === activePageId}>
+            <PersistentSurface
+              key={item.id}
+              active={!home && item.id === activePageId}
+            >
               {lazyPage(<CommittedPrimaryPage id={item.id} />)}
             </PersistentSurface>
           ))}

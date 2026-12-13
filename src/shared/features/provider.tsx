@@ -41,6 +41,41 @@ interface ExternalOpenContextValue {
   openingUrl: string | null;
 }
 
+// Track only editor identities. Draft text stays in the editor that owns it.
+const EditingContext = createContext(false);
+const ReportEditingContext = createContext<
+  ((owner: string, active: boolean) => void) | null
+>(null);
+export function useProjectEditing() {
+  return useContext(EditingContext);
+}
+export function useReportProjectEditing(owner: string, active: boolean) {
+  const report = useContext(ReportEditingContext);
+  useEffect(() => {
+    if (!report || !active) return;
+    report(owner, true);
+    return () => report(owner, false);
+  }, [owner, active, report]);
+}
+function ProjectEditingProvider({ children }: { children: ReactNode }) {
+  const [owners, setOwners] = useState<readonly string[]>([]);
+  const report = useCallback((owner: string, active: boolean) => {
+    setOwners((ids) =>
+      active
+        ? ids.includes(owner)
+          ? ids
+          : [...ids, owner]
+        : ids.filter((id) => id !== owner),
+    );
+  }, []);
+  return (
+    <ReportEditingContext.Provider value={report}>
+      <EditingContext.Provider value={owners.length > 0}>
+        {children}
+      </EditingContext.Provider>
+    </ReportEditingContext.Provider>
+  );
+}
 const FeatureContext = createContext<FeatureContextValue | null>(null);
 const ExternalOpenContext = createContext<ExternalOpenContextValue | null>(
   null,
@@ -140,7 +175,7 @@ export function FeatureProvider({
       <FeatureContext.Provider value={value}>
         <ExternalOpenContext.Provider value={openValue}>
           <AppUpdaterContext.Provider value={updater}>
-            {children}
+            <ProjectEditingProvider>{children}</ProjectEditingProvider>
           </AppUpdaterContext.Provider>
           <ToastViewport messages={toasts} />
         </ExternalOpenContext.Provider>
@@ -165,4 +200,27 @@ export function useOpenExternal(): ExternalOpenContextValue {
   if (!context)
     throw new Error("useOpenExternal must be used within FeatureProvider");
   return context;
+}
+
+// Only override the task transport. The query client, local notifications
+// and native authority continue to belong to the original feature provider.
+export function ProjectTaskScope({
+  scope,
+  children,
+}: {
+  scope: string | null;
+  children: ReactNode;
+}) {
+  const features = useFeatures();
+  const value = useMemo(() => {
+    const task = features.ports.workbenchTask;
+    if (!scope) return features;
+    return {
+      ...features,
+      ports: { ...features.ports, workbenchTask: task.forProject(scope) },
+    };
+  }, [features, scope]);
+  return (
+    <FeatureContext.Provider value={value}>{children}</FeatureContext.Provider>
+  );
 }

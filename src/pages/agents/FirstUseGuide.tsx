@@ -10,7 +10,10 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 
-import { useFeatures } from "../../shared/features/provider";
+import {
+  useFeatures,
+  useReportProjectEditing,
+} from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
 import type {
   AgentCatalogEntry,
@@ -94,6 +97,8 @@ export type FirstUseGuideConfigureHandler = (
 ) => void;
 
 export interface FirstUseGuideProps {
+  inWorkbench?: boolean;
+  revisit?: boolean;
   entries: readonly AgentCatalogEntry[];
   onConfigure?: FirstUseGuideConfigureHandler;
   /** Optional delivery port override for isolated component tests. */
@@ -248,11 +253,13 @@ function applyRangeEdit(
 
 export function FirstUseGuide({
   entries,
+  inWorkbench = false,
+  revisit = false,
   onConfigure,
   taskDelivery,
   draftStorage,
   metricsSink,
-  renderSelectionRewrite,
+  renderSelectionRewrite: SelectionSlot,
   networkMonitor = browserFirstUseNetworkMonitor,
   clock = defaultFirstUseClock,
 }: FirstUseGuideProps) {
@@ -311,6 +318,7 @@ export function FirstUseGuide({
   const [awaitingInstallReturn, setAwaitingInstallReturn] = useState(false);
 
   const [draft, setDraft] = useState("");
+  const [savedText, setSavedText] = useState("");
   const [hasSavedDraft, setHasSavedDraft] = useState(false);
   const [draftBusy, setDraftBusy] = useState(false);
   const [draftReadState, setDraftReadState] =
@@ -409,6 +417,10 @@ export function FirstUseGuide({
     [updatePendingConfirmation],
   );
 
+  useReportProjectEditing(
+    guideId,
+    draftBusy || submitting || (draft !== savedText && draft.length > 0),
+  );
   const isPending = dismissal === "pending" || checkingAgentId !== null;
   const phase: FirstUseProbePhase =
     probeSnapshot === null
@@ -586,6 +598,7 @@ export function FirstUseGuide({
             snapshot.content.length > 0
           ) {
             draftRef.current = snapshot.content;
+            setSavedText(snapshot.content);
             setDraft(snapshot.content);
           }
           if (snapshot?.preferredAgentId) {
@@ -630,6 +643,7 @@ export function FirstUseGuide({
         setDraftNeedsReload(false);
         if (snapshot && !draftDirtyRef.current && snapshot.content.length > 0) {
           draftRef.current = snapshot.content;
+          setSavedText(snapshot.content);
           setDraft(snapshot.content);
         }
       } catch (error: unknown) {
@@ -882,6 +896,7 @@ export function FirstUseGuide({
       if (snapshot !== null) {
         draftDirtyRef.current = false;
         draftRef.current = snapshot.content;
+        setSavedText(snapshot.content);
         setDraft(snapshot.content);
         setSelection(null);
         updatePendingConfirmation(null);
@@ -957,6 +972,7 @@ export function FirstUseGuide({
           });
           return;
         }
+        setSavedText(payload.content);
         setHasSavedDraft(true);
         setDraftNeedsReload(false);
         setDraftNotice({
@@ -984,6 +1000,7 @@ export function FirstUseGuide({
         });
         return;
       }
+      setSavedText(payload.content);
       draftRevisionRef.current = saved.revision;
       setHasSavedDraft(true);
       setDraftNeedsReload(false);
@@ -1076,6 +1093,7 @@ export function FirstUseGuide({
         setHasSavedDraft(false);
         setDraftNeedsReload(false);
         updateClearDraftSnapshot(null);
+        setSavedText("");
         if (draftRef.current === target.draftText) {
           draftDirtyRef.current = false;
           draftRef.current = "";
@@ -1106,6 +1124,7 @@ export function FirstUseGuide({
         });
         return;
       }
+      setSavedText("");
       draftRevisionRef.current = cleared.revision;
       setHasSavedDraft(false);
       setDraftNeedsReload(false);
@@ -1584,6 +1603,7 @@ export function FirstUseGuide({
   const handleApplyRangeReplacement = useCallback(
     (range: CanvasTextSelectionRange, replacementText: string) => {
       if (range.surface === "draft_editor") {
+        draftDirtyRef.current = true;
         setDraft((current) =>
           applyRangeEdit(current, range.start, range.end, replacementText),
         );
@@ -1656,12 +1676,12 @@ export function FirstUseGuide({
         <div className="fy-first-use-title-group">
           <div className="fy-first-use-title-row">
             <h1 ref={headingRef} tabIndex={-1}>
-              直接开始你的第一件任务
+              {revisit ? "处理文字" : "直接开始你的第一件任务"}
             </h1>
             <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
           </div>
           <p className="fy-first-use-subtitle">
-            先写下你想处理的内容；FyAgent 只读探测本机 AI
+            先写下你想处理的内容。FyAgent 只读探测本机 AI
             软件与配置，未经确认不会修改现有设置。
           </p>
         </div>
@@ -1685,9 +1705,17 @@ export function FirstUseGuide({
           <Button
             className="fy-first-use-skip"
             disabled={isPending || !visible}
-            onClick={() => void dismiss("/workbench")}
+            onClick={() =>
+              revisit
+                ? navigate("/workbench?view=projects")
+                : void dismiss("/workbench")
+            }
           >
-            {dismissal === "pending" ? "正在保存…" : "跳过，进入工作台"}
+            {dismissal === "pending"
+              ? "正在保存…"
+              : revisit
+                ? "返回项目"
+                : "跳过，进入工作台"}
           </Button>
         </div>
       </header>
@@ -1889,12 +1917,12 @@ export function FirstUseGuide({
         />
 
         {/* Explicit React slot boundary for isolated selection-rewrite tests */}
-        {renderSelectionRewrite ? (
+        {SelectionSlot ? (
           <div
             className="fy-first-use-selection-slot"
             data-slot="selection-rewrite-boundary"
           >
-            {renderSelectionRewrite(selectionRewriteProps)}
+            <SelectionSlot {...selectionRewriteProps} />
           </div>
         ) : null}
 
@@ -2171,7 +2199,13 @@ export function FirstUseGuide({
         <div className="fy-first-use-completion">
           <Button
             disabled={isPending || !visible}
-            onClick={() => void dismiss()}
+            onClick={() =>
+              revisit
+                ? navigate("/connections/software")
+                : void dismiss(
+                    inWorkbench ? "/connections/software" : undefined,
+                  )
+            }
           >
             {dismissal === "pending" ? "正在保存…" : "查看全部软件"}
           </Button>

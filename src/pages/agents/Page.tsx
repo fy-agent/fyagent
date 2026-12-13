@@ -1,6 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import { useActiveProject } from "../../shared/features/active-project";
+import { ProjectTaskScope } from "../../shared/features/provider";
 import { PRODUCT_DIRECTORY } from "../../shared/features/directory";
 import { appendAgentReturnToPath } from "../../shared/features/agent-navigation";
 import {
@@ -60,6 +62,8 @@ export function AgentsPage() {
   const rewriteOriginRef = useRef<HTMLElement | null>(null);
   const guideWasShown = useRef(false);
   const [rewriteOpen, setRewriteOpen] = useState(false);
+  const project = useActiveProject(visible && (showGuide || rewriteOpen));
+  const scope = project.data?.scope ?? null;
   useFrontendReady(
     !catalogQuery.isPending &&
       !guideLoading &&
@@ -166,16 +170,22 @@ export function AgentsPage() {
             </EmptyState>
           }
         >
-          <FirstUseGuide
-            entries={entries}
-            onConfigure={({ agentId, intent }) =>
-              setSearchParams(
-                intent === "keep"
-                  ? { target: agentId, section: "models", intent: "keep" }
-                  : { setup: agentId },
-              )
-            }
-          />
+          {project.isPending ? (
+            <Spinner label="正在读取本机环境" />
+          ) : (
+            <ProjectTaskScope key={scope ?? "unbound"} scope={scope}>
+              <FirstUseGuide
+                entries={entries}
+                onConfigure={({ agentId, intent }) =>
+                  setSearchParams(
+                    intent === "keep"
+                      ? { target: agentId, section: "models", intent: "keep" }
+                      : { setup: agentId },
+                  )
+                }
+              />
+            </ProjectTaskScope>
+          )}
         </Suspense>
       ) : showDirectory ? (
         <>
@@ -219,11 +229,17 @@ export function AgentsPage() {
               </div>
             </section>
           ) : null}
-          <SelectionRewriteDrawer
-            open={rewriteOpen}
-            onOpenChange={setRewriteOpen}
-            originRef={rewriteOriginRef}
-          />
+          {rewriteOpen && project.isPending ? (
+            <Spinner label="正在读取本机环境" />
+          ) : (
+            <ProjectTaskScope key={scope ?? "unbound"} scope={scope}>
+              <SelectionRewriteDrawer
+                open={rewriteOpen}
+                onOpenChange={setRewriteOpen}
+                originRef={rewriteOriginRef}
+              />
+            </ProjectTaskScope>
+          )}
         </>
       ) : catalogEntry && directoryEntry ? (
         <AgentConfiguration

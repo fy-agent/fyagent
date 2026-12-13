@@ -64,6 +64,7 @@ import "./ProjectHome.css";
 export interface ProjectHomeProps {
   port: ProjectHomePort;
   active?: boolean;
+  protectDraft?: boolean;
   onView?: (view: ProjectHomeView) => void;
   onSeatSettings?: (agentId: AgentCatalogId) => void;
   onHandoff?: (projectId: string, seatId: string) => void;
@@ -195,6 +196,7 @@ export function ProjectHome(props: ProjectHomeProps) {
 function ProjectHomeWorkspace({
   port,
   active = true,
+  protectDraft = false,
   onView,
   onSeatSettings,
   onHandoff,
@@ -676,6 +678,7 @@ function ProjectHomeWorkspace({
   }, [active, hasOpenDialog, isSwitching, searchInputId]);
 
   const handleSelectProject = async (projectId: string) => {
+    if (protectDraft) return;
     if (
       isCreatingRef.current ||
       isRemovingRef.current ||
@@ -729,6 +732,7 @@ function ProjectHomeWorkspace({
 
   const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (protectDraft) return;
     if (
       isCreatingRef.current ||
       isRemovingRef.current ||
@@ -1515,6 +1519,11 @@ function ProjectHomeWorkspace({
 
         {view && (projects.length > 0 || current) ? (
           <>
+            {protectDraft && (
+              <InlineNotice tone="warning">
+                切换或新建项目前，请先保存正在编辑的草稿，或等当前操作完成。
+              </InlineNotice>
+            )}
             <header className="fy-project-home-topbar">
               <nav className="fy-project-home-switcher" aria-label="切换项目">
                 {projects.map((project) => {
@@ -1524,7 +1533,12 @@ function ProjectHomeWorkspace({
                       key={project.id}
                       className="fy-project-home-project-btn"
                       aria-current={isCurrent ? "true" : undefined}
-                      disabled={isCreating || isRemoving || isSavingNextStep}
+                      disabled={
+                        protectDraft ||
+                        isCreating ||
+                        isRemoving ||
+                        isSavingNextStep
+                      }
                       onClick={() => void handleSelectProject(project.id)}
                     >
                       {project.name}
@@ -1532,7 +1546,7 @@ function ProjectHomeWorkspace({
                   );
                 })}
                 <Button
-                  disabled={isMutationLocked}
+                  disabled={protectDraft || isMutationLocked}
                   onClick={() => {
                     setShowCreateForm((open) => !open);
                     setCreateError(null);

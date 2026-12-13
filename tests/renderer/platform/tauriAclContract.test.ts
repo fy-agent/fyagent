@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(248);
+    expect(renderer.commands.size).toBe(256);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -143,8 +143,16 @@ describe("Native ACL contract", () => {
       "preview_ssh_config_push",
       "apply_ssh_config_push",
       "probe_saved_model",
+      "read_workbench_project",
+      "create_workbench_project",
+      "select_workbench_project",
+      "remove_workbench_index",
+      "save_workbench_next_step",
+      "read_workbench_outcome",
+      "export_workbench_history",
       "get_workbench_source",
       "submit_workbench_task",
+      "get_workbench_result",
       "get_workbench_draft",
       "save_workbench_draft",
       "clear_workbench_draft",
@@ -255,10 +263,22 @@ describe("Native ACL contract", () => {
       ]),
     );
 
+    expect(permissions.get("allow-workbench-project")).toEqual(
+      new Set([
+        "read_workbench_project",
+        "create_workbench_project",
+        "select_workbench_project",
+        "remove_workbench_index",
+        "save_workbench_next_step",
+        "read_workbench_outcome",
+        "export_workbench_history",
+      ]),
+    );
     expect(permissions.get("allow-workbench-task")).toEqual(
       new Set([
         "get_workbench_source",
         "submit_workbench_task",
+        "get_workbench_result",
         "get_workbench_draft",
         "save_workbench_draft",
         "clear_workbench_draft",

@@ -1,5 +1,6 @@
 import { lazy, Suspense } from "react";
 
+import { useActiveProject } from "../../shared/features/active-project";
 import { classNames } from "../../shared/design-system/classNames";
 import { UndoToastRegion } from "../../shared/features/change-snapshots-ui/UndoToastRegion";
 import { shouldShowMacOverlayDragStrip } from "../../shared/platform";
@@ -15,6 +16,7 @@ const CodexReloadBanner = lazy(() => import("./CodexReloadBanner"));
 
 function AppShellFrame() {
   const macosOverlay = shouldShowMacOverlayDragStrip();
+  const { data: project } = useActiveProject(false);
   const shell = useOptionalShellContext();
   const shellMode = shell?.shellMode ?? "wide";
 
@@ -28,7 +30,21 @@ function AppShellFrame() {
       data-testid="app-shell"
       data-shell-mode={shellMode}
     >
-      <TopBar />
+      <TopBar
+        projects={
+          project
+            ? [
+                {
+                  id: project.id,
+                  label: project.name,
+                  summary:
+                    "当前项目的草稿和成果保存在本机。软件配置仍由本机共享。",
+                  active: true,
+                },
+              ]
+            : undefined
+        }
+      />
       <Suspense fallback={null}>
         <CodexReloadBanner />
       </Suspense>

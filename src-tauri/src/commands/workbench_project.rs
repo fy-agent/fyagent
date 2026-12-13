@@ -78,7 +78,7 @@ pub(crate) async fn save_workbench_next_step(
 }
 
 #[tauri::command]
-pub(crate) async fn open_workbench_outcome(
+pub(crate) async fn read_workbench_outcome(
     window: Window,
     request: projects::Index,
 ) -> Result<Value> {

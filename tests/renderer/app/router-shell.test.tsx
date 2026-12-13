@@ -29,7 +29,7 @@ vi.mock("@samasante/liquid-glass", () => ({
 }));
 
 const canonicalNavigationContract = [
-  { path: "/workbench", primaryLabel: "工作台", pageTestId: "sessions-page" },
+  { path: "/workbench", primaryLabel: "工作台", pageTestId: "workbench-home" },
   {
     path: "/workbench/sessions",
     primaryLabel: "工作台",

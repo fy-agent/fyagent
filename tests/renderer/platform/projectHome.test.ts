@@ -277,7 +277,7 @@ describe("createProjectHomePort (native Tauri port)", () => {
       itemId: ITEM_A1_ID,
       outputText: "<script>alert(1)</script>\n正文第二行",
     });
-    expect(invoke).toHaveBeenLastCalledWith("open_workbench_outcome", {
+    expect(invoke).toHaveBeenLastCalledWith("read_workbench_outcome", {
       request: {
         projectId: PROJ_A_ID,
         itemId: ITEM_A1_ID,

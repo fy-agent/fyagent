@@ -346,7 +346,7 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
   it("opens System & Safety drawer from bottom-left nav and returns focus on Escape", async () => {
     const user = userEvent.setup();
     renderApp(["/workbench"]);
-    await screen.findByTestId("sessions-page");
+    await screen.findByTestId("workbench-home");
 
     const trigger = screen.getByRole("button", { name: "系统与安全" });
     await user.click(trigger);
@@ -514,7 +514,7 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
       from: "/workbench/",
       pathname: "/workbench",
       search: "",
-      pageTestId: "sessions-page",
+      pageTestId: "workbench-home",
     },
   ])(
     "normalizes trailing-slash, mixed-case, and section-prefix bookmark $from to $pathname without blank screens or writes",
@@ -572,7 +572,7 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
     vi.spyOn(featureFactory, "createFeaturePorts").mockReturnValue(ports);
 
     const { router, view } = renderApp(["/workbench"]);
-    await screen.findByTestId("sessions-page");
+    await screen.findByTestId("workbench-home");
 
     const legacyTargets = [
       {
@@ -670,7 +670,7 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
     });
     try {
       const { router, view } = renderApp(["/workbench"]);
-      await screen.findByTestId("sessions-page");
+      await screen.findByTestId("workbench-home");
       const trigger = screen.getByTestId("compact-nav-menu-trigger");
       trigger.focus();
       await user.keyboard("{Enter}");
@@ -705,7 +705,7 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
     );
     try {
       const { router, view } = renderApp(["/workbench"]);
-      await screen.findByTestId("sessions-page");
+      await screen.findByTestId("workbench-home");
 
       const menuBtn = screen.getByTestId("compact-nav-menu-trigger");
       await user.click(menuBtn);
@@ -750,7 +750,7 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
     );
     try {
       const { view } = renderApp(["/workbench"]);
-      await screen.findByTestId("sessions-page");
+      await screen.findByTestId("workbench-home");
 
       await user.click(screen.getByTestId("system-safety-trigger"));
       await screen.findByRole("dialog", { name: "系统与安全" });
@@ -783,7 +783,7 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
   it("resets CommandPalette query and alert when toggled closed via Cmd/Ctrl+K, respects IME composition, and scrolls active option into view", async () => {
     const user = userEvent.setup();
     const { router, view } = renderApp(["/workbench"]);
-    await screen.findByTestId("sessions-page");
+    await screen.findByTestId("workbench-home");
 
     const scrollSpy = vi.fn();
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
@@ -846,7 +846,7 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
     persistTheme("light");
 
     const { view } = renderApp(["/workbench"]);
-    await screen.findByTestId("sessions-page");
+    await screen.findByTestId("workbench-home");
 
     const safetyTrigger = screen.getByTestId("system-safety-trigger");
     expect(safetyTrigger).toHaveAttribute("aria-expanded", "false");

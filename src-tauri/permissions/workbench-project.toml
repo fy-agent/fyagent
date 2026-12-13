@@ -7,6 +7,6 @@ commands.allow = [
   "select_workbench_project",
   "remove_workbench_index",
   "save_workbench_next_step",
-  "open_workbench_outcome",
+  "read_workbench_outcome",
   "export_workbench_history",
 ]

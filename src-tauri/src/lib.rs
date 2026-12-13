@@ -2422,7 +2422,7 @@ pub fn run() {
             commands::select_workbench_project,
             commands::remove_workbench_index,
             commands::save_workbench_next_step,
-            commands::open_workbench_outcome,
+            commands::read_workbench_outcome,
             commands::export_workbench_history,
             commands::get_workbench_source,
             commands::submit_workbench_task,
