@@ -53,6 +53,11 @@ declare global {
   interface Window {
     __FYAGENT_FEATURE_FIXTURE__: {
       calls: FeatureFixtureCall[];
+      assignments: {
+        skills: InstalledSkill[];
+        servers: McpServersMap;
+        failNextCommit?: boolean;
+      };
       releaseProviderWrite: () => void;
       releaseAgentAuth: () => void;
     };
@@ -215,7 +220,11 @@ export async function installRichTauriFeatureFixture(
       )
         throw Error("Unmatched fixture preview");
     };
-    function recordWrite(write: WriteRequest, changes: boolean[]) {
+    function recordWrite(
+      write: WriteRequest,
+      changes: boolean[],
+      failed = false,
+    ) {
       const { operationId, targetId, requestDigest, previewId } = write;
       const snapshotId = changes.includes(true)
         ? crypto.randomUUID()
@@ -229,13 +238,13 @@ export async function installRichTauriFeatureFixture(
         confirmedNetChangedCount: changes.filter(Boolean).length,
         pendingVerificationCount: 0,
         conflictCount: 0,
-        failedCount: 0,
+        failedCount: failed ? changes.length : 0,
         ...(snapshotId ? { snapshotId } : {}),
-        state: snapshotId ? "confirmed" : "unchanged",
+        state: failed ? "failed" : snapshotId ? "confirmed" : "unchanged",
         items: changes.map((committed, index) => ({
           index,
           committed,
-          state: committed ? "confirmed" : "unchanged",
+          state: failed ? "failed" : committed ? "confirmed" : "unchanged",
           ...(committed ? { snapshotId } : {}),
         })),
       };
@@ -255,15 +264,20 @@ export async function installRichTauriFeatureFixture(
       )
         throw Error("Invalid fixture assignment");
       const seen = new Set<string>();
+      const { skills, servers } =
+        window.__FYAGENT_FEATURE_FIXTURE__.assignments;
       return operations.map(({ id, target, enabled, expectedIdentity }) => {
         const row =
           targetId === "skill.bulk"
             ? skills.find((s) => s.id === id)
-            : mcpServers[id];
+            : servers[id];
         const cell = JSON.stringify([id, target]);
         if (
           !row ||
           row.id !== id ||
+          (!preconfigureOnly &&
+            Array.isArray(row.readOnlyTargets) &&
+            row.readOnlyTargets.includes(target)) ||
           seen.has(cell) ||
           typeof enabled !== "boolean" ||
           !Object.prototype.hasOwnProperty.call(mcpAssignments([]), target) ||
@@ -271,6 +285,9 @@ export async function installRichTauriFeatureFixture(
             ...row,
             apps: undefined,
             preconfiguredTargets: undefined,
+            ...(targetId === "skill.bulk"
+              ? { readOnly: undefined, readOnlyTargets: undefined }
+              : {}),
           }) !== JSON.stringify(expectedIdentity)
         )
           throw Error("Stale fixture resource");
@@ -1384,6 +1401,7 @@ export async function installRichTauriFeatureFixture(
 
     window.__FYAGENT_FEATURE_FIXTURE__ = {
       calls,
+      assignments: { skills, servers: mcpServers },
       releaseProviderWrite,
       releaseAgentAuth: () => {
         agentAuthHeld = false;
@@ -2619,7 +2637,11 @@ export async function installRichTauriFeatureFixture(
             )
               throw Error("Unexpected assignment ticket");
             await consumePreview(write, request, rows);
+            const assignments = window.__FYAGENT_FEATURE_FIXTURE__.assignments;
+            const failed = assignments.failNextCommit === true;
+            assignments.failNextCommit = false;
             const changes = operations.map(({ target, enabled }, i) => {
+              if (failed) return false;
               const row = rows[i];
               if (assignmentValue(row, target, preconfigureOnly) === enabled)
                 return false;
@@ -2633,7 +2655,7 @@ export async function installRichTauriFeatureFixture(
               } else row.apps[target] = enabled;
               return true;
             });
-            const receipt = recordWrite(write, changes);
+            const receipt = recordWrite(write, changes, failed);
             inbox.set(operationId, {
               operationId,
               targetId,
@@ -2645,7 +2667,11 @@ export async function installRichTauriFeatureFixture(
               })),
               changedIndices: changes.flatMap((yes, i) => (yes ? [i] : [])),
               missingCount: 0,
-              state: receipt.snapshotId ? "confirmed" : "unchanged",
+              state: failed
+                ? "failed"
+                : receipt.snapshotId
+                  ? "confirmed"
+                  : "unchanged",
               snapshotId: receipt.snapshotId ?? null,
             });
             return receipt;

@@ -1,7 +1,13 @@
+import type { BatchToggleOperation } from "../../src/shared/features/change-snapshots";
+import type { McpServersMap } from "../../src/shared/features/mcp";
+import type { InstalledSkill } from "../../src/shared/features/skills";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { installRichTauriFeatureFixture } from "./support/features";
+import {
+  expectSingleAssignment,
+  installRichTauriFeatureFixture,
+} from "./support/features";
 import {
   expectHealthyPage,
   expectNoHorizontalOverflow,
@@ -9,7 +15,13 @@ import {
   openRendererPage,
 } from "./support";
 
-type Scenario = "skills" | "mcp" | "linked" | "sessions";
+type Scenario =
+  | "skills"
+  | "mcp"
+  | "mismatch"
+  | "uncommitted"
+  | "linked"
+  | "sessions";
 interface SprintEvent {
   command: string;
   payload: Record<string, unknown>;
@@ -17,9 +29,9 @@ interface SprintEvent {
 }
 interface SprintSnapshot {
   skillIds: string[];
-  skillApps: Record<string, Record<string, boolean>>;
+  skillApps: Record<string, InstalledSkill["apps"]>;
   unmanagedDirectories: string[];
-  mcpApps: Record<string, Record<string, boolean>>;
+  mcpApps: Record<string, McpServersMap[string]["apps"]>;
   events: SprintEvent[];
   attemptStage: string;
   hasAttestation: boolean;
@@ -44,8 +56,10 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
         "claude",
         "opencode",
       ];
-      const apps = (enabled: string[] = []): Record<string, boolean> =>
-        Object.fromEntries(targets.map((id) => [id, enabled.includes(id)]));
+      const apps = (enabled: string[] = []) =>
+        Object.fromEntries(
+          targets.map((id) => [id, enabled.includes(id)]),
+        ) as InstalledSkill["apps"];
       const unmanaged = Array.from({ length: 70 }, (_, index) => ({
         directory: `sprint-directory-${index}`,
         name: index === 69 ? "unique-import-skill" : `sprint-skill-${index}`,
@@ -54,18 +68,7 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
         foundIn: ["claude"],
         readOnly: false,
       }));
-      const skills: Array<{
-        id: string;
-        directory: string;
-        name: string;
-        description: string;
-        apps: Record<string, boolean>;
-        installedAt: number;
-        updatedAt: number;
-        contentHash: string;
-        readOnly: boolean;
-        readOnlyTargets: string[];
-      }> =
+      const skills: InstalledSkill[] =
         scenario === "linked"
           ? [
               {
@@ -83,16 +86,7 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
               },
             ]
           : [];
-      const servers: Record<
-        string,
-        {
-          id: string;
-          name: string;
-          description: string;
-          server: { type: string; command: string };
-          apps: Record<string, boolean>;
-        }
-      > = Object.fromEntries(
+      const servers: McpServersMap = Object.fromEntries(
         ["success", "throw", "mismatch"].map((id) => [
           id,
           {
@@ -104,7 +98,10 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
           },
         ]),
       );
-      const mcpWriteCounts: Record<string, number> = {};
+      // The standard write fixture and our observed snapshots must see the same data.
+      const assignments = { skills, servers };
+      window.__FYAGENT_FEATURE_FIXTURE__.assignments = assignments;
+      let staleRead = false;
       const events: SprintEvent[] = [];
       const attempt = {
         attemptId: "22222222-2222-4222-8222-222222222222",
@@ -160,6 +157,30 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
         return structuredClone(value);
       };
       window.__TAURI_INTERNALS__.invoke = async (command, payload = {}) => {
+        if (
+          [
+            "preview_assignment_write",
+            "apply_assignment_write",
+            "acknowledge_assignment",
+            "get_write_operation_receipt",
+            "list_pending_assignments",
+          ].includes(command)
+        ) {
+          const event: SprintEvent = {
+            command,
+            payload: structuredClone(payload),
+          };
+          events.push(event);
+          if (
+            command === "preview_assignment_write" &&
+            scenario === "uncommitted"
+          )
+            throw Error("Synthetic pre-write refusal");
+          const result = await delegate(command, payload);
+          if (command === "apply_assignment_write" && scenario === "mismatch")
+            staleRead = true;
+          return observed(event, result);
+        }
         const handled = [
           "get_installed_skills",
           "scan_unmanaged_skills",
@@ -197,7 +218,7 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
           case "import_skills_from_apps": {
             const selections = payload.imports as Array<{
               directory: string;
-              apps: Record<string, boolean>;
+              apps: InstalledSkill["apps"];
             }>;
             const imported = selections.map((selection) => {
               const source = unmanaged.find(
@@ -227,100 +248,20 @@ async function installSprintFixture(page: Page, scenario: Scenario) {
             });
             return observed(event, imported);
           }
-          case "toggle_skill_app": {
-            const row = skills.find((skill) => skill.id === payload.id);
-            const target = String(payload.app);
-            if (
-              !row ||
-              !targets.includes(target) ||
-              row.readOnlyTargets.includes(target)
-            )
-              throw new Error("Synthetic target guard refused mutation");
-            row.apps[target] = Boolean(payload.enabled);
-            return true;
+          case "get_mcp_servers": {
+            if (!staleRead) return observed(event, servers);
+            // Only the first page projection is stale. A fresh read must
+            // reconcile its receipt, never submit a compensating write.
+            staleRead = false;
+            const stale = structuredClone(servers);
+            stale.mismatch.apps.codex = false;
+            return observed(event, stale);
           }
-          case "batch_toggle_skill_app": {
-            const operations = Array.isArray(payload.operations)
-              ? (payload.operations as Array<{
-                  id: string;
-                  target: string;
-                  enabled: boolean;
-                }>)
-              : (Array.isArray(payload.ids)
-                  ? (payload.ids as string[])
-                  : []
-                ).map((id) => ({
-                  id,
-                  target: String(payload.target),
-                  enabled: Boolean(payload.enabled),
-                }));
-            let changed = false;
-            for (const op of operations) {
-              const row = skills.find((skill) => skill.id === op.id);
-              const target = String(op.target);
-              const enabled = Boolean(op.enabled);
-              if (
-                !row ||
-                !targets.includes(target) ||
-                row.readOnlyTargets.includes(target)
-              ) {
-                throw new Error("Synthetic target guard refused mutation");
-              }
-              if (row.apps[target] !== enabled) {
-                row.apps[target] = enabled;
-                changed = true;
-              }
-            }
-            return observed(event, {
-              snapshotId: changed
-                ? "11111111-1111-4111-8111-111111111111"
-                : null,
-            });
-          }
-          case "get_mcp_servers":
-            return observed(event, servers);
-          case "toggle_mcp_app": {
-            const id = String(payload.serverId);
-            const row = servers[id];
-            if (!row || !targets.includes(String(payload.app)))
-              throw new Error("Unknown synthetic MCP target");
-            mcpWriteCounts[id] = (mcpWriteCounts[id] ?? 0) + 1;
-            if (id === "throw" && mcpWriteCounts[id] === 1)
-              throw new Error("Synthetic target write failed");
-            if (id === "mismatch" && mcpWriteCounts[id] === 1) return undefined;
-            row.apps[String(payload.app)] = Boolean(payload.enabled);
-            return undefined;
-          }
-          case "batch_toggle_mcp_app": {
-            const ids = Array.isArray(payload.ids)
-              ? (payload.ids as string[])
-              : [];
-            const target = String(payload.target);
-            const enabled = Boolean(payload.enabled);
-            if (!targets.includes(target))
-              throw new Error("Unknown synthetic MCP target");
-            let changed = false;
-            for (const id of ids) {
-              const row = servers[id];
-              if (!row) throw new Error("Unknown synthetic MCP server");
-              mcpWriteCounts[id] = (mcpWriteCounts[id] ?? 0) + 1;
-              if (
-                (id === "throw" || id === "mismatch") &&
-                mcpWriteCounts[id] === 1
-              ) {
-                continue;
-              }
-              if (row.apps[target] !== enabled) {
-                row.apps[target] = enabled;
-                changed = true;
-              }
-            }
-            return observed(event, {
-              snapshotId: changed
-                ? "22222222-2222-4222-8222-222222222222"
-                : null,
-            });
-          }
+          case "toggle_skill_app":
+          case "batch_toggle_skill_app":
+          case "toggle_mcp_app":
+          case "batch_toggle_mcp_app":
+            throw Error("Unexpected legacy assignment write");
           case "list_restore_attempts":
             return observed(event, [attempt]);
           case "get_release_capability_matrix":
@@ -460,24 +401,20 @@ test("Skills imports one of seventy only after preview confirmation, then verifi
   expect(writes(await snapshot(page), "batch_toggle_skill_app")).toHaveLength(
     0,
   );
+  expect(writes(await snapshot(page), "apply_assignment_write")).toHaveLength(
+    0,
+  );
   await bulk.getByRole("button", { name: "确认执行 · 1", exact: true }).click();
   await expect(
     bulk.getByText("完成：分配状态已读回", { exact: true }),
   ).toBeVisible();
+  await expectSingleAssignment(page, "skill.bulk", {
+    id: "local:sprint-directory-69",
+    target: "codex",
+    enabled: true,
+  });
   const finished = await snapshot(page);
-  expect(
-    writes(finished, "batch_toggle_skill_app").map((event) => event.payload),
-  ).toEqual([
-    expect.objectContaining({
-      operations: [
-        expect.objectContaining({
-          id: "local:sprint-directory-69",
-          target: "codex",
-          enabled: true,
-        }),
-      ],
-    }),
-  ]);
+  expect(writes(finished, "batch_toggle_skill_app")).toHaveLength(0);
   expect(finished.skillApps["local:sprint-directory-69"]).toEqual({
     ...imported.skillApps["local:sprint-directory-69"],
     codex: true,
@@ -487,7 +424,7 @@ test("Skills imports one of seventy only after preview confirmation, then verifi
   );
   const finalSkillWrite = finished.events
     .map((event) => event.command)
-    .lastIndexOf("batch_toggle_skill_app");
+    .lastIndexOf("apply_assignment_write");
   expect(
     finished.events
       .slice(finalSkillWrite + 1)
@@ -497,73 +434,94 @@ test("Skills imports one of seventy only after preview confirmation, then verifi
   await expectHealthyPage(page, health);
 });
 
-test("MCP preserves partial results and retries only failures, including a mismatched readback", async ({
-  page,
-}) => {
-  await installSprintFixture(page, "mcp");
-  const health = monitorPageHealth(page);
-  await openRendererPage(page, "/mcp");
+const mcpDone = "完成：分配状态已读回";
+const batchWrites = (s: SprintSnapshot) =>
+  writes(s, "apply_assignment_write").map(({ payload }) => {
+    const { targetId, operations } = payload.request as {
+      targetId: string;
+      operations: BatchToggleOperation[];
+    };
+    expect(targetId).toBe("mcp.bulk");
+    expect(operations.every((op) => op.target === "codex" && op.enabled)).toBe(
+      true,
+    );
+    return operations.map((op) => op.id);
+  });
+
+async function mcpBatch(page: Page) {
   await page.getByRole("button", { name: "批量分配", exact: true }).click();
   const dialog = page.getByRole("dialog", {
     name: "MCP 批量分配",
     exact: true,
   });
-  await expect(
-    dialog.getByRole("button", { name: "预览所选 · 0", exact: true }),
-  ).toBeDisabled();
+  const button = (name: string) =>
+    dialog.getByRole("button", { name, exact: true });
+  await expect(button("预览所选 · 0")).toBeDisabled();
   await dialog
     .getByRole("combobox", { name: "目标软件", exact: true })
     .selectOption("codex");
-  await dialog
-    .getByRole("button", { name: "选择筛选结果", exact: true })
-    .click();
-  await dialog
-    .getByRole("button", { name: "预览所选 · 3", exact: true })
-    .click();
-  expect(writes(await snapshot(page), "batch_toggle_mcp_app")).toHaveLength(0);
-  await dialog
-    .getByRole("button", { name: "确认执行 · 3", exact: true })
-    .click();
+  const submit = async (ids: string[]) => {
+    const before = await snapshot(page);
+    for (const id of ids)
+      await dialog
+        .getByRole("checkbox", { name: "选择 Sprint MCP " + id, exact: true })
+        .click();
+    await button("预览所选 · " + ids.length).click();
+    expect(batchWrites(await snapshot(page))).toEqual(batchWrites(before));
+    expect(writes(await snapshot(page), "batch_toggle_mcp_app")).toHaveLength(
+      0,
+    );
+    await button("确认执行 · " + ids.length).click();
+  };
+  return { button, dialog, submit };
+}
+
+test("MCP preserves a confirmed assignment and retries only the failed transaction after a fresh preview", async ({
+  page,
+}) => {
+  await installSprintFixture(page, "mcp");
+  const health = monitorPageHealth(page);
+  await openRendererPage(page, "/mcp");
+  // Native applies each submitted batch atomically. A completed operation
+  // must stay untouched while the following failed batch is re-previewed.
+  const initial = await mcpBatch(page);
+  await initial.submit(["success"]);
+  await expect(
+    initial.dialog.getByText(mcpDone, { exact: true }),
+  ).toBeVisible();
+  await initial.button("完成").click();
+  await expect(initial.dialog).toHaveCount(0);
+  const { button, dialog, submit } = await mcpBatch(page);
+  await page.evaluate(() => {
+    window.__FYAGENT_FEATURE_FIXTURE__.assignments.failNextCommit = true;
+  });
+  await submit(["throw", "mismatch"]);
   const row = (name: string) =>
     dialog
       .locator("article")
-      .filter({ has: page.getByText(`Sprint MCP ${name}`, { exact: true }) });
-  await expect(
-    row("success").getByText("完成：分配状态已读回", { exact: true }),
-  ).toBeVisible();
+      .filter({ has: page.getByText("Sprint MCP " + name, { exact: true }) });
   await expect(row("throw").getByText(/^失败：/)).toBeVisible();
   await expect(row("mismatch").getByText(/^失败：/)).toBeVisible();
-  await expect(
-    row("mismatch").getByText("完成：分配状态已读回", { exact: true }),
-  ).toHaveCount(0);
+  await expect(dialog.getByText(mcpDone, { exact: true })).toHaveCount(0);
   const first = await snapshot(page);
-  expect(
-    writes(first, "batch_toggle_mcp_app").map((event) => event.payload.ids),
-  ).toEqual([["success", "throw", "mismatch"]]);
+  expect(batchWrites(first)).toEqual([["success"], ["throw", "mismatch"]]);
   expect(first.mcpApps.success.codex).toBe(true);
   expect(first.mcpApps.throw.codex).toBe(false);
   expect(first.mcpApps.mismatch.codex).toBe(false);
-  await dialog
-    .getByRole("button", { name: "选择未完成项重新预览", exact: true })
-    .click();
-  await dialog
-    .getByRole("button", { name: "预览所选 · 2", exact: true })
-    .click();
+  await button("选择未完成项重新预览").click();
+  await button("预览所选 · 2").click();
   await expect(
     dialog.getByText("Sprint MCP success", { exact: true }),
   ).toHaveCount(0);
-  await dialog
-    .getByRole("button", { name: "确认执行 · 2", exact: true })
-    .click();
-  await expect(
-    dialog.getByText("完成：分配状态已读回", { exact: true }),
-  ).toHaveCount(2);
+  expect(batchWrites(await snapshot(page))).toEqual(batchWrites(first));
+  await button("确认执行 · 2").click();
+  await expect(dialog.getByText(mcpDone, { exact: true })).toHaveCount(2);
   const last = await snapshot(page);
-  expect(
-    writes(last, "batch_toggle_mcp_app")
-      .slice(1)
-      .map((event) => event.payload.ids),
-  ).toEqual([["throw", "mismatch"]]);
+  expect(batchWrites(last)).toEqual([
+    ["success"],
+    ["throw", "mismatch"],
+    ["throw", "mismatch"],
+  ]);
   expect(last.mcpApps).toEqual(
     Object.fromEntries(
       Object.entries(first.mcpApps).map(([id, state]) => [
@@ -573,14 +531,84 @@ test("MCP preserves partial results and retries only failures, including a misma
     ),
   );
   const lastWrite = last.events
-    .map((event) => event.command)
-    .lastIndexOf("batch_toggle_mcp_app");
+    .map((e) => e.command)
+    .lastIndexOf("apply_assignment_write");
   expect(
     last.events
       .slice(lastWrite + 1)
-      .some((event) => event.command === "get_mcp_servers"),
+      .some((e) => e.command === "get_mcp_servers"),
   ).toBe(true);
   await captureSprintEvidence(page, "sprint-mcp-retry-900x600.png");
+  await expectHealthyPage(page, health);
+});
+
+test("MCP mismatched readback holds the entire batch until read-only verification", async ({
+  page,
+}) => {
+  await installSprintFixture(page, "mismatch");
+  const health = monitorPageHealth(page);
+  await openRendererPage(page, "/mcp");
+  const { dialog, button, submit } = await mcpBatch(page);
+  const ids = ["success", "throw", "mismatch"];
+  await submit(ids);
+  await expect(button("刷新核对")).toBeVisible();
+  await expect(dialog.getByText(mcpDone, { exact: true })).toHaveCount(0);
+  await expect(
+    dialog.locator("article").filter({ hasText: "待核对" }),
+  ).toHaveCount(3);
+  await expect(button("选择未完成项重新预览")).toHaveCount(0);
+  await expect(page.getByTestId("undo-toast")).toHaveCount(0);
+  const pending = await snapshot(page);
+  expect(batchWrites(pending)).toEqual([ids]);
+  expect(ids.every((id) => pending.mcpApps[id].codex)).toBe(true);
+  const applied = pending.events.findIndex(
+    (e) => e.command === "apply_assignment_write",
+  );
+  expect(
+    pending.events
+      .slice(applied + 1)
+      .find((e) => e.command === "get_mcp_servers")?.observed,
+  ).toMatchObject({
+    success: { apps: { codex: true } },
+    throw: { apps: { codex: true } },
+    mismatch: { apps: { codex: false } },
+  });
+  expect(writes(pending, "acknowledge_assignment")).toHaveLength(0);
+  await button("刷新核对").click();
+  await expect(dialog.getByText(mcpDone, { exact: true })).toHaveCount(3);
+  const verified = await snapshot(page);
+  expect(batchWrites(verified)).toEqual([ids]);
+  expect(writes(verified, "preview_assignment_write")).toHaveLength(1);
+  expect(writes(verified, "get_mcp_servers").at(-1)?.observed).toMatchObject({
+    mismatch: { apps: { codex: true } },
+  });
+  expect(verified.mcpApps).toEqual(pending.mcpApps);
+  expect(writes(verified, "get_mcp_servers").length).toBeGreaterThan(
+    writes(pending, "get_mcp_servers").length,
+  );
+  await expectHealthyPage(page, health);
+});
+
+test("MCP pre-submit refusal never auto-retries or attempts a write", async ({
+  page,
+}) => {
+  await installSprintFixture(page, "uncommitted");
+  const health = monitorPageHealth(page);
+  await openRendererPage(page, "/mcp");
+  const { dialog, button, submit } = await mcpBatch(page);
+  const before = await snapshot(page);
+  await submit(["success", "throw", "mismatch"]);
+  await expect(dialog.getByText(/^未提交：/)).toHaveCount(3);
+  await expect(button("选择未完成项重新预览")).toBeVisible();
+  await expect(page.getByTestId("undo-toast")).toHaveCount(0);
+  await button("关闭").click();
+  await expect(dialog).toHaveCount(0);
+  const failed = await snapshot(page);
+  expect(writes(failed, "preview_assignment_write")).toHaveLength(1);
+  expect(batchWrites(failed)).toEqual([]);
+  expect(writes(failed, "get_write_operation_receipt")).toHaveLength(0);
+  expect(writes(failed, "acknowledge_assignment")).toHaveLength(0);
+  expect(failed.mcpApps).toEqual(before.mcpApps);
   await expectHealthyPage(page, health);
 });
 
@@ -613,14 +641,21 @@ test("linked observation explains protection and keeps the ordinary target writa
   await linkedNotice.scrollIntoViewIfNeeded();
   await expect(linkedNotice).toBeInViewport();
   await captureSprintEvidence(page, "sprint-linked-notice-900x600.png");
-  await ordinary.check();
+  expect(writes(await snapshot(page), "apply_assignment_write")).toHaveLength(
+    0,
+  );
+  await ordinary.click();
   await expect(ordinary).toBeChecked();
   await expect(ordinary).toBeEnabled();
   await expect(linked).toBeDisabled();
+  await expectSingleAssignment(page, "skill.bulk", {
+    id: "local:sprint-linked",
+    target: "codex",
+    enabled: true,
+  });
   const state = await snapshot(page);
-  expect(
-    writes(state, "toggle_skill_app").map((event) => event.payload),
-  ).toEqual([{ id: "local:sprint-linked", app: "codex", enabled: true }]);
+  expect(writes(state, "toggle_skill_app")).toHaveLength(0);
+  expect(state.skillApps["local:sprint-linked"].codex).toBe(true);
   expect(state.skillApps["local:sprint-linked"].claude).toBe(true);
   await expectNoHorizontalOverflow(page);
   await captureSprintEvidence(page, "sprint-linked-observation-900x600.png");
