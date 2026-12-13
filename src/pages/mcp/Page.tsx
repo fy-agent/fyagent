@@ -79,7 +79,12 @@ import {
   type ResourceMatrixItem,
   type ResourceMatrixTarget,
 } from "../../shared/features/controls/ResourceAssignmentMatrix";
-import { createBulkAssignmentOperationId } from "../../shared/features/bulk-assignment";
+import {
+  createBulkAssignmentOperationId,
+  createBulkAssignmentPendingLock,
+  upsertBulkAssignmentPendingLocks,
+  releaseBulkAssignmentPendingLocks,
+} from "../../shared/features/bulk-assignment";
 import {
   isChangeSnapshotId,
   type BatchToggleAssignmentResult,
@@ -98,7 +103,6 @@ import {
   hasMatrixCommitEvidence,
   inspectMatrixReadback,
   isMcpExtendedTargetId,
-  toSettleMatrixCells,
   verifyExtendedMatrixValue,
 } from "./matrixReadback";
 import { sameSavedServer, saveNewServers } from "./saveChecked";
@@ -456,7 +460,8 @@ export function McpPage({
         }
         if (
           change.verifyOnly ||
-          Boolean(current.apps[target]) === change.enabled
+          current.apps[target] === change.enabled ||
+          (!change.enabled && typeof current.apps[target] !== "boolean")
         ) {
           const failure = extendedTarget
             ? await verifyExtendedMatrixValue(
@@ -508,8 +513,24 @@ export function McpPage({
         (op) => isMcpExtendedTargetId(op.target) || admittedPrimary.has(op),
       );
       if (pendingOps.length > 0) {
-        const preWriteLatest = latest;
+        const preWriteApps = new Map(
+          pendingOps.map(
+            ({ change }) =>
+              [change.itemId, { ...latest[change.itemId].apps }] as const,
+          ),
+        );
         const operationId = createBulkAssignmentOperationId();
+        // Keep the original bindings until a lost response is reconciled. A
+        // second read of just the selected cell cannot verify sibling bindings.
+        const locks = pendingOps.map(({ target, change }) => {
+          const item = bulkItem(latest[change.itemId]);
+          return createBulkAssignmentPendingLock(
+            "MCP",
+            { operationId, target, enabled: change.enabled, items: [item] },
+            item,
+            "response_lost",
+          );
+        });
         let writeErrorMessage: string | null = null;
         let uncommitted = false;
         let response: BatchToggleAssignmentResult | undefined;
@@ -548,29 +569,43 @@ export function McpPage({
           }
         }
 
-        const { inspected, hasUntouchedDrift, hasMismatch } =
-          inspectMatrixReadback(pendingOps, preWriteLatest, latest, readbackOk);
+        const inspected = inspectMatrixReadback(
+          pendingOps,
+          preWriteApps,
+          latest,
+          readbackOk,
+        );
         const received = writeErrorMessage === null && readbackOk;
+        const mismatch = inspected.some(
+          (cell) =>
+            !cell.identityValid || !cell.untouchedValid || !cell.flagMatches,
+        );
+        const needsRecovery = !uncommitted && (!received || mismatch);
+        if (needsRecovery) upsertBulkAssignmentPendingLocks(locks);
         const result = uncommitted
           ? null
-          : hasUntouchedDrift
-            ? ("conflict" as const)
-            : await settleMatrix(
-                recovery,
-                "mcp.bulk",
-                operationId,
-                toSettleMatrixCells(pendingOps),
-                response,
-                received,
-                hasMismatch,
-              );
+          : await settleMatrix(
+              recovery,
+              "mcp.bulk",
+              operationId,
+              pendingOps,
+              response,
+              received,
+              mismatch,
+            );
+        if (result === "pending_verification") {
+          upsertBulkAssignmentPendingLocks(locks);
+        } else if (needsRecovery) {
+          releaseBulkAssignmentPendingLocks(
+            locks.map(({ key }) => key),
+            operationId,
+          );
+        }
         const hasCommitEvidence = hasMatrixCommitEvidence(response);
         const snapshotId =
-          result === null
-            ? response?.snapshotId
-            : typeof result === "object" && !result.recovering
-              ? result.snapshotId
-              : null;
+          result && typeof result === "object" && !result.recovering
+            ? result.snapshotId
+            : null;
         const confirmedApps = new Set<McpAuditTargetId>();
         let batchConfirmed = 0;
 
@@ -607,16 +642,14 @@ export function McpPage({
             });
             continue;
           }
-          if (result !== null && !result.changed.has(index)) continue;
+          // The recovery path has already reloaded the page and checked the
+          // original locks. A direct acknowledgement still needs local readback.
           if (
-            result !== null ||
-            (received &&
-              hasCommitEvidence &&
-              observed &&
-              identityValid &&
-              untouchedValid &&
-              flagMatches)
+            result &&
+            (result.recovering ||
+              (observed && identityValid && untouchedValid && flagMatches))
           ) {
+            if (!result.changed.has(index)) continue;
             applied += 1;
             batchConfirmed += 1;
             confirmedApps.add(target);

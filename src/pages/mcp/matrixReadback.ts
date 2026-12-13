@@ -66,14 +66,10 @@ export function untouchedBindingsPreserved(
 
 export function inspectMatrixReadback<T extends MatrixPendingOp>(
   pendingOps: readonly T[],
-  preWriteServers: Readonly<Record<string, McpServer>>,
+  preWriteApps: ReadonlyMap<string, McpServer["apps"]>,
   postWriteServers: Readonly<Record<string, McpServer>>,
   readbackOk: boolean,
-): {
-  readonly inspected: readonly InspectedMatrixOp<T>[];
-  readonly hasUntouchedDrift: boolean;
-  readonly hasMismatch: boolean;
-} {
+): readonly InspectedMatrixOp<T>[] {
   const submittedTargetsByItem = new Map<string, Set<string>>();
   for (const op of pendingOps) {
     const set = submittedTargetsByItem.get(op.change.itemId) ?? new Set();
@@ -92,7 +88,7 @@ export function inspectMatrixReadback<T extends MatrixPendingOp>(
     const untouchedValid =
       observed !== undefined &&
       untouchedBindingsPreserved(
-        preWriteServers[change.itemId]?.apps,
+        preWriteApps.get(change.itemId),
         observed.apps,
         submittedTargetsByItem.get(change.itemId) ?? new Set(),
       );
@@ -107,45 +103,13 @@ export function inspectMatrixReadback<T extends MatrixPendingOp>(
     };
   });
 
-  const hasUntouchedDrift =
-    readbackOk &&
-    inspected.some(
-      ({ observed, untouchedValid }) =>
-        observed !== undefined && !untouchedValid,
-    );
-  const hasMismatch = inspected.some(
-    ({ identityValid, untouchedValid, flagMatches }) =>
-      !identityValid || !untouchedValid || !flagMatches,
-  );
-
-  return { inspected, hasUntouchedDrift, hasMismatch };
+  return inspected;
 }
 
 export function hasMatrixCommitEvidence(
   response: BatchToggleAssignmentResult | undefined,
 ): boolean {
   return isChangeSnapshotId(response?.snapshotId);
-}
-
-/**
- * Adapts 9-target MCP audit cells for `settleMatrix` while `matrixVerification.ts`
- * still types `MatrixCell.target` as `SkillTargetId` on the parallel branch.
- */
-export function toSettleMatrixCells<
-  T extends {
-    readonly target: McpAuditTargetId;
-    readonly change: Pick<ResourceMatrixChange, "itemId" | "enabled">;
-  },
->(
-  ops: readonly T[],
-): ReadonlyArray<{
-  readonly target: SkillTargetId;
-  readonly change: Pick<ResourceMatrixChange, "itemId" | "enabled">;
-}> {
-  return ops.map(({ target, change }) => ({
-    target: target as SkillTargetId,
-    change,
-  }));
 }
 
 export async function verifyExtendedMatrixValue(

@@ -9,6 +9,7 @@ import {
 
 import {
   bulkAssignmentPendingLockKey,
+  fingerprintOpaqueText,
   getBulkAssignmentPendingLocksSnapshot,
   isBulkAssignmentOperationInFlight,
   releaseBulkAssignmentPendingLocks,
@@ -136,6 +137,12 @@ function matches(
     if (Object.keys(lock.baselineApps).length === 0) continue;
     const item = byId.get(lock.itemId);
     if (!item) return false;
+    if (
+      kind === "MCP" &&
+      lock.identityDigest &&
+      fingerprintOpaqueText(item.identity) !== lock.identityDigest
+    )
+      return false;
     const touched = touchedById.get(lock.itemId);
     for (const targetId of baselineTargets) {
       if (touched?.has(targetId)) continue;

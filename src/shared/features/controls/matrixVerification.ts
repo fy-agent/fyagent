@@ -6,7 +6,7 @@ import {
 import type { AssignmentRecovery } from "./useAssignmentRecovery";
 import { assignmentRequest } from "../assignment-request";
 import type { BulkAssignmentItem } from "../bulk-assignment";
-import type { SkillTargetId } from "../directory";
+import type { McpAuditTargetId, SkillTargetId } from "../directory";
 import type { FeaturePorts } from "../ports";
 import type {
   ResourceMatrixChange,
@@ -65,7 +65,7 @@ export async function verifyMatrixValue(
 }
 
 type MatrixCell = {
-  target: SkillTargetId;
+  target: McpAuditTargetId;
   change: Pick<ResourceMatrixChange, "itemId" | "enabled">;
 };
 
@@ -80,8 +80,8 @@ export async function settleMatrix(
   received: boolean,
   mismatch: boolean,
 ) {
-  const recovering = !received || mismatch;
-  let record: PendingAssignment | null;
+  let recovering = !received || mismatch;
+  let record: PendingAssignment | null = null;
   if (recovering) {
     const reviewed = await recovery.recoverMatrix(
       operationId,
@@ -91,7 +91,11 @@ export async function settleMatrix(
     );
     if (reviewed === "pending_verification") return reviewed;
     record = reviewed;
-  } else {
+    // An empty recovery inbox does not establish a commit. For a returned
+    // MCP operation still ask for its exact acknowledgement, never resubmit.
+    if (!record && received && targetId === "mcp.bulk") recovering = false;
+  }
+  if (!recovering) {
     const expected: PendingAssignment = {
       operationId,
       targetId,
@@ -115,12 +119,18 @@ export async function settleMatrix(
       return "conflict" as const;
   }
   if (!record) {
-    // Browser previews without a native ledger use the page's own readback.
-    return response?.changedIndices ? ("conflict" as const) : null;
+    // MCP and its browser preview both record each accepted matrix command.
+    return targetId === "mcp.bulk" || response?.changedIndices
+      ? ("conflict" as const)
+      : null;
   }
   if (record.state !== "confirmed" && record.state !== "unchanged")
     return "conflict" as const;
-  if (response?.changedIndices && record.snapshotId !== response.snapshotId)
+  if (
+    response &&
+    (targetId === "mcp.bulk" || response.changedIndices) &&
+    record.snapshotId !== response.snapshotId
+  )
     return "conflict" as const;
   const changed = new Set<number>();
   for (const index of record.changedIndices) {

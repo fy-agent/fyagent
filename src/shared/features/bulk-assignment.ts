@@ -623,7 +623,7 @@ export function setBulkAssignmentVerifiedResults(
   emitVerifiedResults();
 }
 
-function fingerprintOpaqueText(input: string): string {
+export function fingerprintOpaqueText(input: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b1;
   let h3 = 0x85ebca6b;

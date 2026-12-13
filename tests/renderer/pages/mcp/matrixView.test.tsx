@@ -25,6 +25,37 @@ afterEach(() => {
   resetBulkAssignmentPendingLocks();
 });
 
+// Model the terminal operation receipt separately from the write reply.
+// A matching cell and a snapshot string alone are not a commit.
+function recordMatrixWrite(
+  ports: ReturnType<typeof createBrowserFeaturePorts>,
+  args: Parameters<typeof ports.changeSnapshots.batchToggleMcpApp>[0],
+  snapshotId: string,
+  changed: (id: string) => boolean = () => true,
+) {
+  const operations = (args.operations ?? []).map(({ id, target, enabled }) => ({
+    id,
+    target,
+    enabled,
+  }));
+  ports.changeSnapshots.acknowledgeAssignment = async (id) => {
+    if (!operations.length || id !== args.operationId) return null;
+    return {
+      operationId: id,
+      targetId: "mcp.bulk",
+      preconfigureOnly: false,
+      state: "confirmed",
+      snapshotId,
+      changedIndices: operations.flatMap((op, i) =>
+        changed(op.id) ? [i] : [],
+      ),
+      missingCount: 0,
+      operations,
+    };
+  };
+  return { snapshotId };
+}
+
 function mcpFixture(
   id: string,
   name: string,
@@ -204,7 +235,7 @@ describe("McpPage assignment matrix view", () => {
               (item) => item.id === "bravo" && item.enabled,
             ),
           );
-          return { snapshotId };
+          return recordMatrixWrite(ports, args, snapshotId);
         },
       );
       ports.changeSnapshots.batchToggleMcpApp = write;
@@ -449,7 +480,12 @@ describe("McpPage assignment matrix view", () => {
           },
         };
       }
-      return { snapshotId: SNAPSHOT_ID };
+      return recordMatrixWrite(
+        ports,
+        args,
+        SNAPSHOT_ID,
+        (id) => id !== "filesystem",
+      );
     });
 
     render(
@@ -652,7 +688,11 @@ describe("McpPage assignment matrix view", () => {
         };
       }
       failNextRead = true;
-      return { snapshotId: "44444444-4444-4444-8444-444444444444" };
+      return recordMatrixWrite(
+        ports,
+        args,
+        "44444444-4444-4444-8444-444444444444",
+      );
     });
 
     render(
