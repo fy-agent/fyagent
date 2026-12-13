@@ -612,8 +612,10 @@ describe("WorkbenchMethods 本机资料重绑 (AC-P1)", () => {
   });
 
   it("处理所选资料提交前过期、后端返回 expired/stale/失败，且不污染状态或泄漏原始错误", async () => {
+    const openedAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(openedAt);
     const soonExpiring = makeMemoryItem(1, {
-      expiresAtMs: Date.now() + 50,
+      expiresAtMs: openedAt + 50,
       expired: false,
     });
     const durable = makeMemoryItem(2);
@@ -639,8 +641,9 @@ describe("WorkbenchMethods 本机资料重绑 (AC-P1)", () => {
     const checkboxes = within(dialog).getAllByRole("checkbox");
     await user.click(checkboxes[0]!);
 
-    // Wait past soonExpiring deadline before clicking submit
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    // Expire only after the user actually selected the item, even on slow hosts.
+    expect(checkboxes[0]).toBeChecked();
+    clock.mockReturnValue(openedAt + 80);
     await user.click(
       within(dialog).getByRole("button", { name: "保存绑定为新版本" }),
     );
