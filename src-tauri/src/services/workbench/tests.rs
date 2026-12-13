@@ -56,13 +56,14 @@ async fn server() -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
         let tx=tx.clone();
         async move{
             assert_eq!(headers["authorization"],"Bearer fixture-only-plain-primary");
+            let cr=body["input"]=="cr";
             let refusal=body["input"]=="refuse";
             let broken=body["input"]=="incomplete";
             tx.send(body).unwrap();
             if refusal{return Json(json!({"object":"response","id":"fixture","model":"text-model","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}]}))}
             if broken{return Json(json!({"object":"response","status":"in_progress"}))}
             Json(json!({"object":"response","id":"fixture","model":"text-model","status":"completed",
-             "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"改后"}]}]}))
+             "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":if cr {"第一段\r第二段"} else {"改后"}}]}]}))
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -484,4 +485,98 @@ async fn project511_switch_back_revokes_old_views_and_only_hides_the_index() {
     assert!(seen.try_recv().is_ok());
     assert!(seen.try_recv().is_ok());
     assert!(seen.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn project511_lookup_index_and_recovery_agree_after_crash_before_journal_ack() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let ctx = workspace(&url);
+    let id = Uuid::new_v4();
+    let revision = ctx.source().unwrap().unwrap().selection().revision;
+    ctx.send(
+        main_focus(),
+        id,
+        NonZeroU64::MIN,
+        "only".into(),
+        revision,
+        true,
+    )
+    .unwrap();
+    let path = get_app_config_dir().join("delivery-v1.sqlite3");
+    let db = rusqlite::Connection::open(path).unwrap();
+    let unknown =
+        serde_json::to_string(&crate::services::delivery_contract::Receipt::OutcomeUnknown)
+            .unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE action_receipts SET receipt=?1 WHERE action_key=?2",
+            rusqlite::params![unknown, id.as_bytes().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    let reopened = Workspace::open(ctx.db.clone()).unwrap();
+    assert!(reopened.lookup(id, None).unwrap().is_some());
+    let view = reopened
+        .project(projects::Read { project_id: None })
+        .unwrap();
+    assert_eq!(view["current"]["items"][0]["stage"], "completed");
+    assert_eq!(
+        db.query_row("SELECT receipt FROM action_receipts", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        unknown
+    );
+    assert!(seen.try_recv().is_ok() && seen.try_recv().is_err());
+    db.execute("DELETE FROM action_receipts", []).unwrap();
+    assert!(reopened.lookup(id, None).unwrap().is_none());
+    assert!(!reopened.outcomes().unwrap()[0].completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn task510_rewrite_malformed_line_break_must_not_become_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, _seen) = server().await;
+    let ctx = workspace(&url);
+    let id = Uuid::new_v4();
+    let version = ctx.source().unwrap().unwrap().selection().revision;
+    assert!(matches!(
+        ctx.send(
+            main_focus(),
+            id,
+            NonZeroU64::MIN,
+            "cr".into(),
+            version,
+            true
+        ),
+        Err(PendingVerification)
+    ));
+    assert!(!ctx.outcomes().unwrap()[0].completed);
+}
+
+#[test]
+#[serial_test::serial]
+fn project511_route_rotation_preserves_local_drafts_but_rejects_old_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let a = workspace("https://primary.invalid");
+    let host = Host::default();
+    let draft = FirstDraft {
+        content: "local".into(),
+        preferred_agent_id: None,
+        updated_at_ms: now(),
+    };
+    host.update_draft(&a, None, Some(draft)).unwrap();
+    // Simulate a replacement business database with a fresh route identity
+    // in the same isolated local profile.
+    let b = workspace("https://primary.invalid");
+    assert_eq!(a.id, b.id);
+    assert!(b.verify_scope(None).is_err());
+    assert!(b.verify_scope(a.scope).is_err());
+    assert_eq!(host.draft(&b).unwrap().draft.unwrap().content, "local");
 }
