@@ -363,6 +363,26 @@ pub(crate) struct Pause {
     pub(crate) paused: bool,
 }
 
+fn has_projection(
+    state: &crate::store::AppState,
+    app: &crate::app_config::AppType,
+) -> Result<bool> {
+    let target = app.as_str();
+    Ok(state
+        .db
+        .read_proxy_config_for_app(target)
+        .map_err(|_| BLOCKED)?
+        .is_some_and(|row| row.enabled)
+        || state
+            .db
+            .get_live_backup_sync(target)
+            .map_err(|_| BLOCKED)?
+            .is_some()
+        || state
+            .proxy_service
+            .detect_takeover_in_live_config_for_app(app))
+}
+
 fn cli_binding(
     state: &crate::store::AppState,
     app: &crate::app_config::AppType,
@@ -372,18 +392,10 @@ fn cli_binding(
     let Some(p) = selected_subscription(db, app)? else {
         return Ok(None);
     };
-    let enabled = db.get_proxy_flags_sync(target).0;
-    if !enabled
-        && db
-            .get_live_backup_sync(target)
-            .map_err(|_| BLOCKED)?
-            .is_none()
-        && !state
-            .proxy_service
-            .detect_takeover_in_live_config_for_app(app)
-    {
+    if !has_projection(state, app)? {
         return Ok(None);
     }
+    let enabled = db.get_proxy_flags_sync(target).0;
     let provider = if p.is_xai_oauth() { "xai" } else { "openai" };
     let status = if !allowed(db, target, &p) || !enabled {
         "paused"
@@ -488,7 +500,7 @@ pub(crate) fn disconnect(state: &crate::store::AppState, target: &str) -> Result
     let _guard = super::provider::ProviderService::lock_provider_mutation(state, &app);
     let _activation =
         futures::executor::block_on(state.proxy_service.lock_managed_activation(&app));
-    if selected_subscription(&state.db, &app)?.is_none() {
+    if selected_subscription(&state.db, &app)?.is_none() || !has_projection(state, &app)? {
         return Ok(Disconnect::ABSENT);
     }
     // Consent could have changed while a different activation was committing.

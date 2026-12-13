@@ -397,16 +397,26 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn opencode_reuses_current_snapshot_without_provider_reads() {
-        let _home = TempHome::new();
-        let db = Arc::new(Database::memory().unwrap());
+        use crate::provider::{AuthBinding, AuthBindingSource, ProviderMeta};
+        use crate::services::{
+            experimental_subscriptions::grant_for_test,
+            workbuddy::subscription::plan_tests::Fixture,
+        };
+        let fixture = Fixture::new();
+        let db = fixture.state.db.clone();
         let mut provider = Provider::with_id(
             "snapshot".to_string(),
             "Snapshot".to_string(),
             json!({}),
             None,
         );
-        provider.meta = Some(crate::provider::ProviderMeta {
-            provider_type: Some("codex_oauth".to_string()),
+        provider.meta = Some(ProviderMeta {
+            provider_type: Some("codex_oauth".into()),
+            auth_binding: Some(AuthBinding {
+                source: AuthBindingSource::ManagedAccount,
+                auth_provider: Some("codex_oauth".into()),
+                account_id: Some("subscription-plan".into()),
+            }),
             ..Default::default()
         });
         db.save_provider("opencode", &provider).unwrap();
@@ -423,6 +433,11 @@ mod tests {
             .execute("DROP TABLE providers", [])
             .unwrap();
 
+        assert!(ProviderRouter::new(db.clone())
+            .select_providers_with_current("opencode", Some(snapshot.clone()))
+            .await
+            .is_err());
+        grant_for_test(&db, &fixture.account_id, "opencode");
         let selected = ProviderRouter::new(db)
             .select_providers_with_current("opencode", Some(snapshot.clone()))
             .await

@@ -2181,6 +2181,15 @@ impl ProxyService {
             return Ok(());
         }
 
+        // This older restore action also ends any current subscription. Invalidate
+        // only its target; other applications may share both account and listener.
+        if self
+            .get_current_provider_for_app(&app)?
+            .is_some_and(|p| p.uses_subscription_proxy())
+        {
+            crate::services::experimental_subscriptions::revoke_target(&self.db, app_type_str)
+                .map_err(|_| "暂时无法停止该软件的订阅转发，请重试。".to_owned())?;
+        }
         // 关闭接管：检查 enabled 状态
         let current_config = self
             .db

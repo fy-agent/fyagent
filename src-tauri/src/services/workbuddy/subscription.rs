@@ -43,6 +43,10 @@ pub(crate) struct WorkBuddySubscriptionRecord {
     provider_id: String,
     status: String,
     desired: bool,
+    // A stopped connection may still own a file delta. Never discard its
+    // restoration chain or let another activation bury an unresolved edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restore_pending: bool,
     connected: bool,
     version: u64,
     listen_address: String,
@@ -77,6 +81,7 @@ impl WorkBuddySubscriptionRecord {
         self.schema_version == SCHEMA_VERSION
             && self.route_id == ROUTE_ID
             && self.desired
+            && !self.restore_pending
             && self.connected
             && self.status == STATUS_ACTIVE
             && provider_id_is_closed(&self.provider, &self.provider_id)
@@ -248,6 +253,7 @@ pub(crate) async fn publish_workbuddy_subscription<B: SecretBackend>(
         provider_id,
         status: STATUS_ACTIVE.to_string(),
         desired: true,
+        restore_pending: false,
         connected: false,
         version: 1,
         listen_address: global.listen_address,
@@ -497,8 +503,12 @@ pub(crate) async fn deactivate_workbuddy_subscription(
             .map_err(|_| internal())?
             .ok_or_else(stale)?;
         let mut record = parse_record(&raw)?;
+        if !record.desired && !record.restore_pending {
+            return Ok(None);
+        }
         record.connected = false;
         record.desired = false;
+        record.restore_pending = true;
         record.status = STATUS_INACTIVE.into();
         let replacement = serde_json::to_string(&record).map_err(|_| internal())?;
         if !state
@@ -508,8 +518,22 @@ pub(crate) async fn deactivate_workbuddy_subscription(
         {
             return Err(stale());
         }
-        // A conflict leaves the deactivated record available for a repair retry.
-        (record.snapshot(), restore_offline(state, &record))
+        // Mark complete only after the restored file has been read back.
+        // A crash or conflict leaves the stopped record available for retry.
+        let restored = restore_offline(state, &record).and_then(|()| {
+            record.restore_pending = false;
+            let complete = serde_json::to_string(&record).map_err(|_| recovery_required())?;
+            state
+                .db
+                .compare_exchange_workbuddy_subscription_binding(
+                    Some(&replacement),
+                    Some(&complete),
+                )
+                .map_err(|_| recovery_required())?
+                .then_some(())
+                .ok_or_else(recovery_required)
+        });
+        (record.snapshot(), restored)
     };
     let _activation = state
         .proxy_service
@@ -838,6 +862,12 @@ pub(crate) fn prepare_subscription(
         .get_workbuddy_subscription_binding()
         .map_err(|_| internal())?;
     let previous = previous_raw.as_deref().map(parse_record).transpose()?;
+    if previous
+        .as_ref()
+        .is_some_and(|record| record.restore_pending)
+    {
+        return Err(recovery_required());
+    }
     if previous.as_ref().map(|record| record.version) != request.expected_binding_version {
         return Err(stale());
     }
@@ -867,6 +897,7 @@ pub(crate) fn prepare_subscription(
         ),
         status: STATUS_ACTIVE.to_string(),
         desired: true,
+        restore_pending: false,
         connected: true,
         version: previous
             .as_ref()
@@ -959,7 +990,7 @@ pub(crate) fn binding_state(
     let Some(record) = load_record(&state.db)? else {
         return Ok(None);
     };
-    if !record.desired {
+    if !record.desired && !record.restore_pending {
         return Ok(None);
     }
     let provider = match record.provider.as_str() {
@@ -967,12 +998,15 @@ pub(crate) fn binding_state(
         "xai" => "xai",
         _ => return Err(unavailable()),
     };
-    let status = if !record.is_servable()
+    let status = if record.restore_pending {
+        "unknown"
+    } else if !record.is_servable()
         || !crate::services::experimental_subscriptions::workbuddy_allowed(
             &state.db,
             &record.account_id,
             provider,
-        ) {
+        )
+    {
         "paused"
     } else if futures::executor::block_on(state.proxy_service.is_running())
         && read_subscription_source(state)
