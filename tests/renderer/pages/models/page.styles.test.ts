@@ -13,7 +13,10 @@ const pageSource = readFileSync(
 );
 
 describe("Models management layout", () => {
-  it("reserves space above focused preview headings only with the sticky save bar", () => {
+  it("leaves room for the focused preview outline at high zoom and clears the sticky save bar on larger screens", () => {
+    expect(pageCss).toMatch(
+      /\.fy-models-config-panel\s*:is\(\.fy-apply-header h2, \.fy-apply-summary-header h3\)\s*\{[^}]*scroll-margin-top:\s*var\(--fy-space-md\);/,
+    );
     expect(pageCss).toMatch(
       /@media \(min-width: 541px\) and \(min-height: 421px\)\s*\{\s*@container fy-detail \(min-width: 501px\)\s*\{[^}]*\.fy-models-commit-heading[^}]*\.fy-apply-header h2[^}]*\.fy-apply-summary-header h3[^}]*scroll-margin-top:\s*96px;/,
     );
