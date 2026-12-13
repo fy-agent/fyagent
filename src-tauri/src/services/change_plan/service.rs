@@ -4591,6 +4591,11 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(db.list_recoverable_change_jobs().unwrap().len(), 1);
 
+        let first_review = ChangePlanService::get_job(&state, &mixed.job_id).unwrap();
+        let second_review = ChangePlanService::get_job(&state, &mixed.job_id).unwrap();
+        assert_eq!(first_review.revision, second_review.revision);
+        assert_eq!(first_review.events, second_review.events);
+
         crate::settings::set_current_provider(&AppType::Codex, Some(&target.id)).unwrap();
         write_live_with_common_config(db.as_ref(), &AppType::Codex, &target).unwrap();
         let converged = ChangePlanService::get_job(&state, &mixed.job_id).unwrap();
