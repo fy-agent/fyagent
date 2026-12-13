@@ -1360,7 +1360,7 @@ fn accept_stopped(state: &AppState, id: &str) {
 #[test]
 #[serial_test::serial]
 fn crud508_boundary_capture_without_checkpoint_cannot_offer_undo() {
-    let (_home, _state) = setup();
+    let (_home, state) = setup();
     let path = prompt_file_path(&AppType::Claude).unwrap();
     config::write_text_file(&path, "before").unwrap();
     let mut draft = SnapshotDraft::capture(
@@ -1370,10 +1370,23 @@ fn crud508_boundary_capture_without_checkpoint_cannot_offer_undo() {
         vec![path.clone()],
     )
     .unwrap();
+    let id = draft.staged_id();
     draft.preserve_staged();
     drop(draft);
     config::write_text_file(&path, "external").unwrap();
-    assert!(list(None).unwrap().is_empty());
+    assert!(!list(None).unwrap().iter().any(|row| row.snapshot_id == id));
+    assert!(undo(&id, true, None, &ManagedSnapshotDomain(&state)).is_err());
+    super::super::as_user(|| {
+        use super::super::storage;
+        let db = storage::reader(&storage::directory())?.unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM history WHERE id=?", [&id], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), "external");
 }
 
@@ -1498,4 +1511,110 @@ fn crud508_boundary_unrelated_excluded_draft_has_proven_ownership() {
     assert_eq!(receipt.state, ItemState::Confirmed);
     assert!(receipt.snapshot_id.is_none());
     restore(&state, &earlier);
+}
+
+// Leave the OS lease and transaction guards held when the writer exits.
+// Discard the acknowledgement response in a second process. Only the disk
+// state and synthetic history key can carry over to the final observer.
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_config_review_across_process_exit() {
+    use std::{env, process::Command, sync::Mutex};
+    const PHASE: &str = "FYAGENT_CONFIG_REVIEW_TEST_PHASE";
+    const PREFIX: &str = "fyagent-config-review-";
+    if let Ok(phase) = env::var(PHASE) {
+        let home = PathBuf::from(env::var_os("FYAGENT_TEST_HOME").unwrap());
+        assert_eq!(home.parent(), Some(env::temp_dir().as_path()));
+        assert!(home
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with(PREFIX));
+        assert!(matches!(phase.as_str(), "stage" | "recover" | "observed"));
+        super::super::register_assignment_test_home(&home).unwrap();
+        let _guard = config::TestHomeGuard::set(&home);
+        assert_eq!(config::get_app_config_dir(), home.join(".fyagent"));
+        let dir = config::get_app_config_dir();
+        let mut db = Database::memory().unwrap();
+        let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+        if phase == "stage" {
+            fs::create_dir_all(&dir).unwrap();
+            flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        db.conn = Mutex::new(
+            rusqlite::Connection::open_with_flags(dir.join("fyagent.db"), flags).unwrap(),
+        );
+        if phase == "stage" {
+            db.create_tables().unwrap();
+            db.ensure_route_incarnation().unwrap();
+        }
+        let state = AppState::new(Arc::new(db));
+        let path = prompt_file_path(&AppType::Claude).unwrap();
+        assert!(path.starts_with(&home));
+        let request = upsert(prompt("fixture", true));
+        if phase == "stage" {
+            let ticket = preview_user_config_write(&state, request.clone()).unwrap();
+            fs::write(home.join("ticket"), serde_json::to_vec(&ticket).unwrap()).unwrap();
+            EXIT_AFTER_CONFIG_STAGE.set(true);
+            let _ = request.execute(&state, &ticket);
+            panic!("writer did not reach the durable checkpoint");
+        }
+        let ticket: WriteRequest =
+            serde_json::from_slice(&fs::read(home.join("ticket")).unwrap()).unwrap();
+        let rows = list(None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].can_undo);
+        let id = &rows[0].snapshot_id;
+        if phase == "recover" {
+            assert_eq!(rows[0].interrupted, Some(true));
+            assert!(preview_user_config_write(&state, request.clone()).is_err());
+            assert!(!path.exists());
+            config::write_text_file(&path, "outside").unwrap();
+            let result = preview_interrupted_config(&state, id).unwrap();
+            assert_eq!(result["filesChanged"], true);
+            assert_eq!(result["databaseChanged"], false);
+            keep_interrupted_config(&state, id, result["reviewId"].as_str().unwrap()).unwrap();
+            std::process::exit(87);
+        }
+        assert_eq!(rows[0].interrupted, None);
+        assert!(preview_interrupted_config(&state, id).is_err());
+        assert!(preview_user_config_write(&state, request.clone()).is_ok());
+        assert_eq!(
+            request.execute(&state, &ticket).unwrap().state,
+            ItemState::PendingVerification
+        );
+        assert!(state.db.get_prompts("claude").unwrap().is_empty());
+        assert_eq!(fs::read_to_string(path).unwrap(), "outside");
+        fs::write(home.join("checked"), b"yes").unwrap();
+        return;
+    }
+    let name = concat!(
+        module_path!(),
+        "::crud508_boundary_config_review_across_process_exit"
+    )
+    .split_once("::")
+    .unwrap()
+    .1;
+    let root = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
+    let home = root.path();
+    for (phase, expected) in [("stage", 86), ("recover", 87), ("observed", 0)] {
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .current_dir(home)
+            .env("FYAGENT_TEST_HOME", home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env(PHASE, phase)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{phase}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(fs::read(home.join("checked")).unwrap(), b"yes");
 }

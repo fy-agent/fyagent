@@ -317,6 +317,7 @@ fn rollback_projected(draft: &mut SnapshotDraft, paths: &[PathBuf]) -> Result<()
 
 #[cfg(test)]
 thread_local! {
+    static EXIT_AFTER_CONFIG_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STOP_AFTER_CONFIG_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -780,6 +781,10 @@ impl UserConfigWrite {
         if let Err(err) = draft.stage_recovery(&json!(change)) {
             draft.config = None;
             return Err(err);
+        }
+        #[cfg(test)]
+        if EXIT_AFTER_CONFIG_STAGE.replace(false) {
+            std::process::exit(86);
         }
         #[cfg(test)]
         if STOP_AFTER_CONFIG_STAGE.replace(false) {
