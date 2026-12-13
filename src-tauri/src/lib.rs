@@ -3375,50 +3375,43 @@ fn is_chinese_locale() -> bool {
 
 struct MigrationNotice {
     title: &'static str,
-    message: String,
+    message: &'static str,
     action: &'static str,
     exit: &'static str,
 }
 
 fn migration_notice(e: &crate::error::AppError, zh: bool) -> MigrationNotice {
-    let error = match e {
-                            crate::error::AppError::Config(s) if s.starts_with("同名工具") => s.as_str(),
-                            crate::error::AppError::Conflict(code) if code == "legacy_changed_after_publish" =>
-                                "新数据库已保存，但旧配置在最后一步发生变化。原文件已保留，请核对新改动。重试会使用刚保存的数据库。",
-                            _ => "请检查旧配置是否完整、目录是否可写，以及磁盘空间是否充足。",
-                        };
-    let title = if zh {
-        "配置迁移失败"
-    } else {
-        "Migration Failed"
-    };
-
-    let message = if zh {
-        format!(
-            "从旧版本迁移配置时发生错误：\n\n{error}\n\n\
-            您的数据尚未丢失，旧配置文件仍然保留。\n\
-            建议回退到旧版本 FyAgent 以保护数据。\n\n\
-            点击「重试」重新尝试迁移\n\
-            点击「退出」关闭程序（可回退版本后重新打开）"
-        )
-    } else {
-        format!(
-            "An error occurred while migrating configuration:\n\n{error}\n\n\
-            Your data is NOT lost - the old config file is still preserved.\n\
-            Consider rolling back to an older FyAgent version.\n\n\
-            Click 'Retry' to attempt migration again\n\
-            Click 'Exit' to close the program"
-        )
-    };
-
-    let retry_text = if zh { "重试" } else { "Retry" };
-    let exit_text = if zh { "退出" } else { "Exit" };
-
+    use crate::error::AppError;
+    let exit = if zh { "退出" } else { "Exit" };
+    // The live file is the commit point. Continuing opens it without replaying
+    // the old import, even when archiving the source had to be skipped.
+    if matches!(e, AppError::Conflict(code) if code == "legacy_changed_after_publish") {
+        return MigrationNotice {
+            title: if zh {
+                "请核对旧配置的改动"
+            } else {
+                "Review recent changes"
+            },
+            message: if zh {
+                "新数据库已保存。旧配置随后有变化，最新改动可能没有导入。继续会打开已保存的数据库。请核对旧配置，补上需要的改动。"
+            } else {
+                "The new database was saved. The old configuration changed and the latest edits may be missing. Continue to open the saved database, then review the old configuration and add any missing changes."
+            },
+            action: if zh { "继续" } else { "Continue" },
+            exit,
+        };
+    }
+    let conflict = matches!(e, AppError::Config(s) if s.starts_with("同名工具"));
     MigrationNotice {
-        title,
-        message,
-        action: retry_text,
-        exit: exit_text,
+        title: if zh { "旧配置未能导入" } else { "Could not import settings" },
+        message: match (zh, conflict) {
+            (true, true) => "同名工具的设置或启用状态不一致。请在旧版中核对，给不同的工具改名后重试。",
+            (false, true) => "Tools with the same name have different settings. Review them in the old version, rename distinct tools and retry.",
+            (true, false) => "请检查旧配置是否完整、文件夹是否可写，以及磁盘空间是否充足。处理后重试。",
+            (false, false) => "Check the old configuration, folder permissions and free disk space, then retry.",
+        },
+        action: if zh { "重试" } else { "Retry" },
+        exit,
     }
 }
 
@@ -3426,19 +3419,16 @@ fn show_migration_error_dialog(app: &tauri::AppHandle, e: &crate::error::AppErro
     let MigrationNotice {
         title,
         message,
-        action: retry_text,
-        exit: exit_text,
+        action,
+        exit,
     } = migration_notice(e, is_chinese_locale());
-
-    // 使用 blocking_show 同步等待用户响应
-    // OkCancelCustom: 第一个按钮（重试）返回 true，第二个按钮（退出）返回 false
     app.dialog()
-        .message(&message)
+        .message(message)
         .title(title)
         .kind(MessageDialogKind::Error)
         .buttons(MessageDialogButtons::OkCancelCustom(
-            retry_text.to_string(),
-            exit_text.to_string(),
+            action.to_string(),
+            exit.to_string(),
         ))
         .blocking_show()
 }
