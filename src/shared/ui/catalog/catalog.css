@@ -82,7 +82,12 @@
 
 .fy-catalog-list-item:disabled {
   cursor: not-allowed;
-  opacity: 0.58;
+  color: var(--fy-text-disabled);
+  background: var(--fy-surface-inset);
+}
+
+.fy-catalog-list-item:disabled .fy-catalog-list-copy > span {
+  color: var(--fy-text-disabled);
 }
 
 .fy-catalog-list-item[data-muted="true"]:not([aria-current="true"])

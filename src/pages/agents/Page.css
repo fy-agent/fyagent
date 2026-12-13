@@ -741,7 +741,15 @@
 
 .fy-agent-target-option[data-disabled="true"] {
   cursor: not-allowed;
-  opacity: 0.55;
+  border-color: var(--fy-border-control);
+  background: var(--fy-surface-inset);
+  color: var(--fy-text-disabled);
+}
+
+.fy-agent-target-option[data-disabled="true"]
+  .fy-agent-target-option-copy
+  small {
+  color: var(--fy-text-disabled);
 }
 
 .fy-agent-target-option input {

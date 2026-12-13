@@ -39,7 +39,7 @@ details:not([open]) > .fy-agent-source-links {
   font-size: 13px;
   color: var(--fy-text);
   background: var(--fy-surface-raised);
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-compact);
   text-decoration: none;
   transition:

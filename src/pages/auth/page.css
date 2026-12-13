@@ -473,7 +473,13 @@
 
 .fy-auth-login-options button:disabled {
   cursor: not-allowed;
-  opacity: 0.55;
+  border-color: var(--fy-border-control);
+  color: var(--fy-text-disabled);
+  background: var(--fy-surface-inset);
+}
+
+.fy-auth-login-options button:disabled small {
+  color: var(--fy-text-disabled);
 }
 
 .fy-auth-login-options button > span:last-child,

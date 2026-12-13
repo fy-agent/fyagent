@@ -159,7 +159,9 @@
 }
 
 .fy-matrix-draft-remove:disabled {
-  opacity: 0.5;
+  opacity: 1;
+  color: var(--fy-text-secondary);
+  background: var(--fy-surface-subtle);
   cursor: not-allowed;
 }
 

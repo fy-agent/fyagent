@@ -37,7 +37,7 @@
   text-align: start;
   color: var(--fy-text);
   background: var(--fy-surface-inset);
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-panel);
   cursor: pointer;
 }
@@ -173,7 +173,7 @@
   text-align: start;
   color: var(--fy-text);
   background: var(--fy-surface-inset);
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-panel);
   cursor: pointer;
 }

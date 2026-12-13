@@ -459,7 +459,7 @@
   cursor: pointer;
 }
 .fy-feature-target-option[aria-checked="true"] {
-  border-color: var(--fy-border);
+  border-color: var(--fy-border-control);
   background: var(--fy-surface-soft);
 }
 .fy-feature-inline-assignment {

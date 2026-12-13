@@ -251,6 +251,12 @@
     --fy-border: var(--fy-border-control);
     --fy-divider: var(--fy-border-control);
   }
+
+  :root[data-theme="dark"] {
+    --fy-border-subtle: var(--fy-border-control);
+    --fy-border: var(--fy-border-control);
+    --fy-divider: var(--fy-border-control);
+  }
 }
 
 @media (prefers-reduced-transparency: reduce) {

@@ -610,7 +610,8 @@
 
 .fy-models-chip-remove:disabled {
   cursor: not-allowed;
-  opacity: 0.45;
+  color: var(--fy-text-disabled);
+  background: var(--fy-surface-inset);
 }
 
 .fy-models-manual-row {
@@ -923,7 +924,7 @@
   display: grid;
   gap: 4px;
   padding: 8px 10px;
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-item);
   background: var(--fy-surface-soft);
   color: var(--fy-text);

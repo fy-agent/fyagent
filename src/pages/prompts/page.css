@@ -88,7 +88,8 @@
 
 .fy-prompts-app-pill:disabled {
   cursor: not-allowed;
-  opacity: 0.55;
+  color: var(--fy-text-disabled);
+  background: var(--fy-surface-inset);
 }
 
 .fy-prompts-app-pill-icon {
@@ -110,8 +111,7 @@
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border: 1px solid
-    color-mix(in srgb, var(--fy-selected-border) 55%, transparent);
+  border: 1px solid var(--fy-border-control);
   border-radius: var(--fy-radius-pill);
   font-size: 11px;
   font-weight: 700;
@@ -121,6 +121,7 @@
 }
 
 .fy-prompts-app-pill-count[data-active-count="true"] {
+  border-color: var(--fy-selected-border);
   color: var(--fy-accent-text);
   background: var(--fy-selected);
 }

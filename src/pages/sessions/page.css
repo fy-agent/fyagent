@@ -140,7 +140,9 @@
 }
 
 .fy-provider-chip.disabled {
-  opacity: 0.45;
+  border-color: var(--fy-border-control);
+  background: var(--fy-surface-inset);
+  color: var(--fy-text-disabled);
   cursor: not-allowed;
 }
 
@@ -216,7 +218,7 @@
 
 .fy-session-item-card:hover {
   background: var(--fy-surface-hover);
-  border-color: var(--fy-border);
+  border-color: var(--fy-border-control);
 }
 
 .fy-session-item-card.selected {
@@ -1155,7 +1157,7 @@
   align-items: flex-start;
   padding: 12px 14px;
   border-radius: var(--fy-radius-control);
-  border: 1px solid var(--fy-border);
+  border: 1px solid var(--fy-border-control);
   background: var(--fy-surface-raised);
   cursor: pointer;
   gap: 12px;

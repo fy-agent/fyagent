@@ -28,8 +28,6 @@ body:has([role="dialog"]:not([aria-label="变更历史与备份恢复"]))
   box-shadow:
     inset 0 1px 0 var(--fy-highlight),
     var(--fy-glass-shadow);
-  backdrop-filter: blur(18px) saturate(1.2);
-  -webkit-backdrop-filter: blur(18px) saturate(1.2);
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
   transition:
@@ -121,13 +119,14 @@ body:has([role="dialog"]:not([aria-label="变更历史与备份恢复"]))
 .fy-undo-toast-close:hover:not(:disabled),
 .fy-undo-toast-close:focus-visible {
   color: var(--fy-text);
-  border-color: var(--fy-border);
+  border-color: var(--fy-border-control);
   background: var(--fy-surface-hover);
 }
 
 .fy-undo-toast-close:disabled {
   cursor: not-allowed;
-  opacity: 0.45;
+  color: var(--fy-text-disabled);
+  background: var(--fy-surface-inset);
 }
 
 .fy-undo-toast-footer {

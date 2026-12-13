@@ -73,21 +73,24 @@
   border: 1px solid var(--fy-border-strong);
   border-radius: var(--fy-radius-pill);
   color: var(--fy-text-secondary);
-  background: var(--fy-control);
+  background: var(--fy-surface-subtle);
 }
 
 .fy-apply-status[data-tone="success"] {
-  border-color: color-mix(in srgb, var(--fy-success) 48%, transparent);
-  color: var(--fy-success);
+  border-color: var(--fy-status-ok);
+  background: var(--fy-status-ok-bg);
+  color: var(--fy-status-ok);
 }
 
 .fy-apply-status[data-tone="warning"] {
-  border-color: color-mix(in srgb, var(--fy-warning) 48%, transparent);
-  color: var(--fy-warning);
+  border-color: var(--fy-warning-border);
+  background: var(--fy-warning-soft);
+  color: var(--fy-warning-text);
 }
 
 .fy-apply-status[data-tone="danger"] {
-  border-color: color-mix(in srgb, var(--fy-danger-text) 48%, transparent);
+  border-color: var(--fy-danger-border);
+  background: var(--fy-danger-surface);
   color: var(--fy-danger-text);
 }
 
@@ -123,8 +126,6 @@
   box-shadow:
     inset 0 1px 0 var(--fy-highlight),
     var(--fy-shadow-control);
-  backdrop-filter: blur(18px) saturate(1.04);
-  -webkit-backdrop-filter: blur(18px) saturate(1.04);
 }
 
 .fy-apply-pane h3 {
@@ -161,7 +162,7 @@
   padding: 10px 12px;
   border: 1px solid var(--fy-border);
   border-radius: var(--fy-radius-control);
-  background: var(--fy-control);
+  background: var(--fy-surface-inset);
 }
 
 .fy-apply-plan-details dt,
@@ -184,7 +185,7 @@
   padding: 10px 12px;
   border: 1px solid var(--fy-border);
   border-radius: var(--fy-radius-control);
-  background: var(--fy-control);
+  background: var(--fy-surface-inset);
 }
 
 .fy-apply-step > span:last-child {
@@ -270,7 +271,7 @@
   border: 1px solid var(--fy-border);
   border-radius: var(--fy-radius-control);
   color: var(--fy-text-secondary);
-  background: var(--fy-control);
+  background: var(--fy-surface-inset);
 }
 
 .fy-apply-actions {
