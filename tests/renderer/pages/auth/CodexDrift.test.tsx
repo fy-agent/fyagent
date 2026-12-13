@@ -120,8 +120,12 @@ describe("Codex external login changes", () => {
     expect(button("采用外部登录")).toBeEnabled();
     expect(button("重新应用所选账号")).toBeEnabled();
     expect(screen.queryByRole("button", { name: "确认" })).toBeNull();
+    expect(cancel).toHaveFocus();
     await user.click(cancel);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /软件连接/ })).toHaveFocus(),
+    );
     expect(preview).toHaveBeenCalledTimes(2);
     expect(apply).not.toHaveBeenCalled();
   });
@@ -204,6 +208,9 @@ describe("Codex external login changes", () => {
     );
     expect(result).not.toHaveTextContent(/计费|账单|已导入|已连接/);
     expect(screen.queryByRole("button", { name: "采用外部登录" })).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /软件连接/ })).toHaveFocus(),
+    );
     const detail = screen.getByRole("region", { name: "Codex 连接详情" });
     expect(detail).toHaveTextContent("当前登录仅保留在 Codex 中");
     expect(detail).not.toHaveTextContent(

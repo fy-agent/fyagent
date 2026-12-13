@@ -31,7 +31,12 @@ import {
   useManagedAuthAccountQuota,
   useManagedAuthOverview,
 } from "../../shared/features/queries";
-import { FeatureTabPanel, FeatureTabs } from "../../shared/ui/FeatureTabs";
+import {
+  FeatureTabPanel,
+  FeatureTabs,
+  featureTabTriggerId,
+} from "../../shared/ui/FeatureTabs";
+import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import { usePersistentSearchParams } from "../../shared/ui/usePersistentSearchParams";
 import { Button } from "../../shared/ui/Button";
 import { useDialogState } from "../../shared/ui/useDialogState";
@@ -135,7 +140,7 @@ function consumerForAgent(value: string | null): ManagedAuthConsumer | null {
 export function AuthPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const dialogOriginRef = useRef<HTMLElement | null>(null);
+  const dialogOriginRef: DialogOriginRef = useRef<HTMLElement | null>(null);
   const sourceSetupOriginRef = useRef<HTMLElement | null>(null);
   const sourceSetupTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [sourceSetupOpen, setSourceSetupOpen] = useState(false);
@@ -319,6 +324,21 @@ export function AuthPage() {
     preferredAccountId?: string | null;
     driftReview?: "reading" | "ready" | "failed";
   }>(null);
+
+  // The refreshed slot may no longer offer the original switch button.
+  // Dialog prefers a surviving trigger and handles late focus changes itself.
+  useEffect(() => {
+    if (
+      !connectionAction ||
+      (!connectionAction.driftReview &&
+        !isCodexDriftAction(connectionAction.action))
+    )
+      return;
+    dialogOriginRef.returnTarget = document.getElementById(
+      featureTabTriggerId("managed-auth-views", view),
+    );
+    dialogOriginRef.revealOnReturn = true;
+  }, [connectionAction, dialogOriginRef, view]);
 
   const refetchOverview = overviewQuery.refetch;
   const invalidateRequestSources = useCallback(() => {
