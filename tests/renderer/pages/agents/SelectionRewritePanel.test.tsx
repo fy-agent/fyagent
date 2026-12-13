@@ -143,7 +143,7 @@ describe("工作台划词改写", () => {
     const value = vi.spyOn(body, "value", "get");
     const start = vi.spyOn(body, "selectionStart", "get");
     const end = vi.spyOn(body, "selectionEnd", "get");
-    // Limit reads to the handler. React reconciles the controlled value after act.
+    // Check both the handler and React's synchronous commit of the feedback.
     act(() => {
       trigger.click();
       expect(value).not.toHaveBeenCalled();
@@ -152,6 +152,7 @@ describe("工作台划词改写", () => {
         expect(end).not.toHaveBeenCalled();
       }
     });
+    expect(value).not.toHaveBeenCalled();
     expect(screen.getByText(/请在正文框内选中|请结束安全输入/)).toBeVisible();
     for (const fn of [
       port.prepare,
@@ -162,6 +163,77 @@ describe("工作台划词改写", () => {
     ])
       expect(fn).not.toHaveBeenCalled();
   });
+
+  it.each(["预览", "受保护", "指针", "移开焦点", "滚动位置变化"])(
+    "AC-5B 检查后只显示键盘用户仍在等待的结果 · %s",
+    async (mode) => {
+      const port = ports();
+      let finish!: (value: Review) => void;
+      vi.mocked(port.prepare).mockImplementation(
+        () =>
+          new Promise<Review>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const { body } = await open(port);
+      select(body);
+      const check = button("检查选区");
+      check.focus();
+      if (mode === "受保护") body.setAttribute("autocomplete", "one-time-code");
+      const previous = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        "scrollIntoView",
+      );
+      const reveal = vi.fn();
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+        configurable: true,
+        value: reveal,
+      });
+      try {
+        fireEvent.click(check, { detail: mode === "指针" ? 1 : 0 });
+        if (mode !== "受保护") {
+          if (mode === "移开焦点") act(() => body.focus());
+          if (mode === "滚动位置变化")
+            vi.spyOn(check, "getBoundingClientRect").mockReturnValue({
+              ...check.getBoundingClientRect(),
+              top: 100,
+            });
+          if (mode === "预览") {
+            expect(check).toHaveAttribute("aria-disabled", "true");
+            expect(check).toBeEnabled();
+            fireEvent.click(check);
+          }
+          reveal.mockClear();
+          await act(async () => finish(review));
+          expect(port.prepare).toHaveBeenCalledTimes(1);
+        }
+        if (mode === "预览" || mode === "受保护") {
+          const expected =
+            mode === "预览"
+              ? screen.getByText("仅发送以下选中文字")
+              : screen.getByText(/请结束安全输入/);
+          expect(reveal).toHaveBeenCalledExactlyOnceWith({
+            block: "nearest",
+            inline: "nearest",
+          });
+          expect(reveal.mock.contexts[0]).toBe(expected);
+          expect(check).toHaveFocus();
+        } else {
+          expect(reveal).not.toHaveBeenCalled();
+          if (mode === "移开焦点") expect(body).toHaveFocus();
+        }
+        expect(port.generate).not.toHaveBeenCalled();
+      } finally {
+        if (previous)
+          Object.defineProperty(
+            HTMLElement.prototype,
+            "scrollIntoView",
+            previous,
+          );
+        else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+      }
+    },
+  );
 
   it("AC-5B 正文获得焦点后只按最近边界显示，不触发选区预览", async () => {
     const port = ports();
@@ -191,6 +263,7 @@ describe("工作台划词改写", () => {
       send.click();
       expect(value).not.toHaveBeenCalled();
     });
+    expect(value).not.toHaveBeenCalled();
     expect(screen.getByText(/请结束安全输入/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "确认发送" })).toBeNull();
     expect(port.generate).not.toHaveBeenCalled();

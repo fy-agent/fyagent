@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
 import { Button } from "../../../shared/ui/Button";
 import { usePersistentVisibility } from "../../../shared/ui/PersistentSurface";
 import { InlineNotice } from "../../../shared/ui/primitives";
@@ -22,6 +30,7 @@ type Verification = {
   revision: number;
 };
 
+const checkingLabel = "正在检查选区…";
 const errors: Record<RewriteError, string> = {
   unsafe_input: "仅支持在此处的普通正文框内改写，请结束安全输入后再试。",
   not_focused: "窗口已切换，请重新选择正文。已有的改写结果仍可复制。",
@@ -105,6 +114,12 @@ export function SelectionRewritePanel({
   const [local, setLocal] = useState<Snapshot | null>(null);
   const [text, setText] = useState("");
   const [permission, setPermission] = useState<Permission | null>(null);
+  const livePermission = useRef(permission);
+  const [keyboardCheck, setKeyboardCheck] = useState(false);
+  const checkOrigin = useRef<{
+    button: HTMLButtonElement;
+    top: number;
+  } | null>(null);
   const [undoText, setUndoText] = useState<string | null>(null);
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
@@ -213,6 +228,7 @@ export function SelectionRewritePanel({
   const blocked =
     !visible || !local || pending || unverified !== null || loadFailed;
   const paused = blocked || Boolean(busy);
+  const holdCheck = !blocked && keyboardCheck && busy === checkingLabel;
   const draft = local?.draft;
   const generated = Boolean(
     permission &&
@@ -222,12 +238,36 @@ export function SelectionRewritePanel({
   );
   const reviewing = permission && !generated;
 
-  const invalidate = () => {
+  useLayoutEffect(() => {
+    livePermission.current = permission;
+  }, [permission]);
+
+  const invalidate = useCallback(() => {
     selectionEpoch.current++;
-    if (permission) setInvalidated(true);
+    if (livePermission.current) setInvalidated(true);
     setPermission(null);
     setUndoText(null);
-  };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!checkOrigin.current || busy) return;
+    const { button, top } = checkOrigin.current;
+    checkOrigin.current = null;
+    if (
+      !visible ||
+      button !== document.activeElement ||
+      Math.abs(button.getBoundingClientRect().top - top) > 1 ||
+      (!reviewing && !notice)
+    )
+      return;
+    // The whole review can be taller than the dialog. Reveal its first line only.
+    button
+      .closest(".fy-selection-rewrite")
+      ?.querySelector<HTMLElement>(
+        notice ? ':scope > [role="status"]' : ":scope > section > strong",
+      )
+      ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  });
 
   const checkedBody = (acknowledging = false) => {
     const body = input.current;
@@ -320,14 +360,20 @@ export function SelectionRewritePanel({
       failure,
     );
   };
-  const prepare = () => {
+  const prepare = (event: MouseEvent<HTMLButtonElement>) => {
     if (!local || paused) return;
+    const button = event.currentTarget;
+    const keyboard = event.detail === 0 && button === document.activeElement;
+    setKeyboardCheck(keyboard);
+    checkOrigin.current = keyboard
+      ? { button, top: button.getBoundingClientRect().top }
+      : null;
     const selected = currentSelection();
     if (!selected) return;
     invalidate();
     const epoch = selectionEpoch.current;
     void run(
-      "正在检查选区…",
+      checkingLabel,
       () =>
         port.prepare({
           text,
@@ -434,6 +480,61 @@ export function SelectionRewritePanel({
     );
   };
 
+  // React reconciles a controlled textarea by reading its DOM value, even on
+  // unrelated notices. Keep the field stable when rejecting unsafe actions.
+  const editor = useMemo(
+    () => (
+      <textarea
+        className="fy-control-textarea"
+        ref={input}
+        value={text}
+        rows={6}
+        autoComplete="off"
+        spellCheck={false}
+        readOnly={paused}
+        placeholder="输入正文，再选中要改写的文字"
+        onFocus={({ currentTarget }) => {
+          if (visible)
+            currentTarget.scrollIntoView?.({
+              block: "nearest",
+              inline: "nearest",
+            });
+        }}
+        onCompositionStart={() => {
+          composing.current = true;
+          invalidate();
+        }}
+        onCompositionEnd={() => {
+          composing.current = false;
+        }}
+        onChange={({ currentTarget }) => {
+          invalidate();
+          // Normal IME editing stays local. Only explicit actions check composition.
+          if (!ordinaryInput(currentTarget, false)) {
+            selectedHere.current = false;
+            setNotice(errors.unsafe_input);
+            return;
+          }
+          setText(currentTarget.value);
+          setNotice("");
+        }}
+        onSelect={({ currentTarget: el }) => {
+          if (paused) return;
+          const selection = livePermission.current;
+          selectedHere.current = ordinaryInput(el, composing.current);
+          if (
+            selection &&
+            (!selectedHere.current ||
+              el.selectionStart !== selection.start ||
+              el.selectionEnd !== selection.end)
+          )
+            invalidate();
+        }}
+      />
+    ),
+    [invalidate, paused, text, visible],
+  );
+
   return (
     <section
       className="fy-selection-rewrite"
@@ -449,56 +550,18 @@ export function SelectionRewritePanel({
     >
       <label className="fy-control-field">
         正文
-        <textarea
-          className="fy-control-textarea"
-          ref={input}
-          value={text}
-          rows={6}
-          autoComplete="off"
-          spellCheck={false}
-          readOnly={paused}
-          placeholder="输入正文，再选中要改写的文字"
-          onFocus={({ currentTarget }) => {
-            if (visible)
-              currentTarget.scrollIntoView?.({
-                block: "nearest",
-                inline: "nearest",
-              });
-          }}
-          onCompositionStart={() => {
-            composing.current = true;
-            invalidate();
-          }}
-          onCompositionEnd={() => {
-            composing.current = false;
-          }}
-          onChange={({ currentTarget }) => {
-            invalidate();
-            // Normal IME editing stays local. Only explicit actions check composition.
-            if (!ordinaryInput(currentTarget, false)) {
-              selectedHere.current = false;
-              setNotice(errors.unsafe_input);
-              return;
-            }
-            setText(currentTarget.value);
-            setNotice("");
-          }}
-          onSelect={({ currentTarget: el }) => {
-            if (paused) return;
-            selectedHere.current = ordinaryInput(el, composing.current);
-            if (
-              permission &&
-              (!selectedHere.current ||
-                el.selectionStart !== permission.start ||
-                el.selectionEnd !== permission.end)
-            )
-              invalidate();
-          }}
-        />
+        {editor}
       </label>
       <p>检查选区时，正文保存在本机。确认发送后，只有选中的文字会交给模型。</p>
       <div className="fy-selection-rewrite-actions">
-        <Button disabled={paused} onClick={prepare}>
+        <Button
+          disabled={paused && !holdCheck}
+          aria-disabled={holdCheck || undefined}
+          onBlur={() => {
+            checkOrigin.current = null;
+          }}
+          onClick={prepare}
+        >
           检查选区
         </Button>
         <Button disabled={paused} onClick={save}>
