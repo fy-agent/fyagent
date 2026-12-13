@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -489,10 +495,13 @@ describe("ProjectHome native integration: onView, real saveNextStep, and read-on
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(
-      await screen.findByText("未能导出本地历史，请稍后重试。"),
+      await screen.findByText(
+        "导出回执无效，无法确认本地历史是否已导出，请先核对目标文件。",
+      ),
     ).toBeVisible();
     expect(screen.queryByText(/\/Users\/secret/)).toBeNull();
     expect(screen.queryByText("本地历史已导出。")).toBeNull();
+    expect(screen.queryByText(/未能导出|请重试|请稍后重试/)).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(await screen.findByText("已取消导出。")).toBeVisible();
@@ -500,6 +509,7 @@ describe("ProjectHome native integration: onView, real saveNextStep, and read-on
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(await screen.findByText("本地历史已导出。")).toBeVisible();
+    expect(screen.queryByText(/导出回执无效/)).toBeNull();
   });
 
   it("clears read-only outcome dialog on revision change or deactivation, rejects oversized >65536 UTF-8 text, and never claims saved on legacy mock without saveNextStep", async () => {
@@ -593,4 +603,507 @@ it("protects typed input while editing and permits switching once the draft is v
   expect(screen.getByText(/先保存.*草稿/)).toBeVisible();
   rerender(<ProjectHome port={port} />);
   expect(switcher).toBeEnabled();
+});
+
+describe("ProjectHome #511 regression suite (switch/create ACK loss, export pending_verification, limits/truncation, pending review callbacks)", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+  });
+
+  it("1. prevents double-click B or B->C during in-flight switch and reconciles dropped-ACK select/create via targetless read() and hide/show without resending or reviving old confirmations", async () => {
+    const user = userEvent.setup();
+    const projCId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const revC1 = "c".repeat(64);
+    const projectsABC = [
+      { id: PROJ_A_ID, name: "首页重构", updatedAtMs: TS },
+      { id: PROJ_B_ID, name: "发布校验", updatedAtMs: TS },
+      { id: projCId, name: "归档验收", updatedAtMs: TS },
+    ];
+    const viewA = makeViewA({ projects: projectsABC });
+    const viewB = makeViewB({ projects: projectsABC });
+    const viewC: ProjectHomeView = {
+      scope: SCOPE_2,
+      projects: projectsABC,
+      current: {
+        id: projCId,
+        name: "归档验收",
+        revision: revC1,
+        seats: [],
+        items: [],
+      },
+    };
+
+    const nativePort = createProjectHomePort();
+    const selectBDeferred = createDeferred<unknown>();
+    invoke
+      .mockResolvedValueOnce(viewA) // initial read
+      .mockImplementationOnce(() => selectBDeferred.promise); // 1st select(B)
+
+    const { rerender } = render(
+      <ProjectHome port={nativePort} active={true} />,
+    );
+    await screen.findByRole("heading", { name: "首页重构" });
+
+    // Click B and immediately fire synchronous B & C clicks in the same tick before re-render -> function-level guard MUST block 2nd select!
+    const btnB = screen.getByRole("button", { name: "发布校验" });
+    const btnC = screen.getByRole("button", { name: "归档验收" });
+    fireEvent.click(btnB);
+    fireEvent.click(btnB);
+    fireEvent.click(btnC);
+    await waitFor(() => {
+      expect(btnB).toBeDisabled();
+      expect(btnC).toBeDisabled();
+      expect(screen.getByRole("button", { name: "首页重构" })).toBeDisabled();
+    });
+    expect(invoke).toHaveBeenCalledTimes(2); // read + select(B) only
+
+    selectBDeferred.resolve(viewB);
+    expect(
+      await screen.findByRole("heading", { name: "发布校验" }),
+    ).toBeVisible();
+
+    // Dropped-ACK select(C): backend persisted C, select rejects -> auto targetless read() reconciles directly to C!
+    invoke
+      .mockRejectedValueOnce(new Error("IPC ACK dropped"))
+      .mockResolvedValueOnce(viewC);
+    await user.click(screen.getByRole("button", { name: "归档验收" }));
+    expect(
+      await screen.findByRole("heading", { name: "归档验收" }),
+    ).toBeVisible();
+    expect(invoke).toHaveBeenLastCalledWith("read_workbench_project", {
+      request: { projectId: null },
+    });
+
+    // Dropped-ACK select(A) AND immediate read() ALSO fails -> manual Refresh and hide->show use targetless read() without auto-resending select!
+    invoke
+      .mockRejectedValueOnce(new Error("IPC ACK dropped"))
+      .mockRejectedValueOnce(new Error("transient read error"))
+      .mockResolvedValueOnce(viewA); // hide -> show targetless reverify succeeds!
+
+    const selectCallsBefore = invoke.mock.calls.filter(
+      ([cmd]) => cmd === "select_workbench_project",
+    ).length;
+
+    await user.click(screen.getByRole("button", { name: "首页重构" }));
+    expect(await screen.findByText(/尚未确认/)).toBeVisible();
+    // Manual Refresh MUST stay enabled so user can recover.
+    expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
+
+    // Hide -> show triggers targetless read(), does NOT resend select_workbench_project!
+    rerender(<ProjectHome port={nativePort} active={false} />);
+    rerender(<ProjectHome port={nativePort} active={true} />);
+    expect(
+      await screen.findByRole("heading", { name: "首页重构" }),
+    ).toBeVisible();
+    expect(invoke).toHaveBeenLastCalledWith("read_workbench_project", {
+      request: { projectId: null },
+    });
+    const selectCallsAfter = invoke.mock.calls.filter(
+      ([cmd]) => cmd === "select_workbench_project",
+    ).length;
+    expect(selectCallsAfter).toBe(selectCallsBefore + 1);
+
+    // Dropped-ACK create("新项目D") + failed immediate read() -> manual Refresh uses targetless read() (never old projectId!) and reconciles!
+    const projDId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const viewD: ProjectHomeView = {
+      scope: SCOPE_2,
+      projects: [
+        ...projectsABC,
+        { id: projDId, name: "新项目D", updatedAtMs: TS },
+      ],
+      current: {
+        id: projDId,
+        name: "新项目D",
+        revision: "d".repeat(64),
+        seats: [],
+        items: [],
+      },
+    };
+    invoke
+      .mockRejectedValueOnce(new Error("create ACK dropped"))
+      .mockRejectedValueOnce(new Error("read failed"))
+      .mockResolvedValueOnce(viewD);
+
+    await user.click(screen.getByRole("button", { name: "新建项目" }));
+    await user.type(screen.getByLabelText("新项目名称"), "新项目D");
+    await user.click(screen.getByRole("button", { name: "创建项目" }));
+    expect(await screen.findByText(/创建结果尚未确认/)).toBeVisible();
+
+    const refreshBtn = screen.getByRole("button", { name: "刷新" });
+    expect(refreshBtn).toBeEnabled();
+    await user.click(refreshBtn);
+    expect(
+      await screen.findByRole("heading", { name: "新项目D" }),
+    ).toBeVisible();
+    expect(invoke).toHaveBeenLastCalledWith("read_workbench_project", {
+      request: { projectId: null },
+    });
+  });
+
+  it("2. preserves unconfirmed export state on pending_verification and dropped ACK, advises checking target file, and only suggests retry when provably not written", async () => {
+    const user = userEvent.setup();
+    const nativePort = createProjectHomePort();
+    const viewA = makeViewA();
+    const viewB = makeViewB();
+
+    invoke.mockResolvedValueOnce(viewA);
+    const { rerender } = render(
+      <ProjectHome port={nativePort} active={true} />,
+    );
+    await screen.findByRole("heading", { name: "首页重构" });
+
+    // A. Native pending_verification -> unconfirmed state, prompts checking target file, NO "未导出" or "请重试"!
+    invoke.mockRejectedValueOnce("pending_verification");
+    await user.click(screen.getByRole("button", { name: "导出本地历史" }));
+    expect(await screen.findByText(/导出结果尚未确认/)).toBeVisible();
+    expect(screen.getByText(/核对目标文件/)).toBeVisible();
+    expect(screen.queryByText(/未导出|未能导出|请重试|请稍后重试/)).toBeNull();
+
+    // Unconfirmed state is PRESERVED across refresh & hide/show!
+    invoke.mockResolvedValueOnce(viewA).mockResolvedValueOnce(viewA);
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("read_workbench_project", {
+        request: { projectId: null },
+      });
+    });
+    expect(screen.getByText(/导出结果尚未确认/)).toBeVisible();
+
+    rerender(<ProjectHome port={nativePort} active={false} />);
+    rerender(<ProjectHome port={nativePort} active={true} />);
+    await waitFor(() => {
+      expect(screen.getByText(/导出结果尚未确认/)).toBeVisible();
+    });
+
+    // B. Confirmed export clears the unconfirmed state!
+    invoke.mockResolvedValueOnce({ projectId: PROJ_A_ID, status: "exported" });
+    await user.click(screen.getByRole("button", { name: "导出本地历史" }));
+    expect(await screen.findByText("本地历史已导出。")).toBeVisible();
+    expect(screen.queryByText(/导出结果尚未确认/)).toBeNull();
+
+    // C. Dropped ACK after submit (arbitrary transport error with secret) -> unconfirmed state, NO secret leak, NO "未导出/请重试"!
+    invoke.mockRejectedValueOnce(
+      new Error("IPC lost /Users/secret/export.json"),
+    );
+    await user.click(screen.getByRole("button", { name: "导出本地历史" }));
+    expect(await screen.findByText(/导出结果尚未确认/)).toBeVisible();
+    expect(screen.queryByText(/\/Users\/secret/)).toBeNull();
+    expect(
+      screen.queryByText(/未导出|未能导出|请重试|请稍后重试|已取消导出/),
+    ).toBeNull();
+
+    // Failed switch back to A preserves Project A's unconfirmed export notice!
+    invoke
+      .mockRejectedValueOnce(new Error("select failed"))
+      .mockResolvedValueOnce(viewA);
+    await user.click(screen.getByRole("button", { name: "发布校验" }));
+    expect(await screen.findByText(/仍停留在当前项目/)).toBeVisible();
+    expect(screen.getByText(/导出结果尚未确认/)).toBeVisible();
+
+    // Switching to Project B clears Project A's unconfirmed export banner!
+    invoke.mockResolvedValueOnce(viewB);
+    await user.click(screen.getByRole("button", { name: "发布校验" }));
+    expect(
+      await screen.findByRole("heading", { name: "发布校验" }),
+    ).toBeVisible();
+    expect(screen.queryByText(/导出结果尚未确认/)).toBeNull();
+
+    // D. Provably not-written native pre-write error ("unsafe_input") -> advises retry without leaking raw error!
+    invoke.mockRejectedValueOnce("unsafe_input");
+    await user.click(screen.getByRole("button", { name: "导出本地历史" }));
+    expect(await screen.findByText(/未写入目标文件.*请稍后重试/)).toBeVisible();
+    expect(screen.queryByText(/unsafe_input/)).toBeNull();
+  });
+
+  it("3. shows historyTruncated notice, validates 80-char control-free project names, enforces 500-project cap, and renders long billingIdentity", async () => {
+    const user = userEvent.setup();
+    const longBilling = `官方订阅账号（${"计费说明".repeat(60)}）`;
+    expect(longBilling.length).toBeGreaterThan(200);
+
+    const viewWithTruncation = {
+      ...makeViewA({
+        current: buildProjectA({
+          seats: [
+            {
+              id: SEAT_A_ID,
+              agentId: "codex",
+              status: "ready",
+              modelLabel: "gpt-5.4",
+              billingIdentity: longBilling,
+            },
+          ],
+        }),
+      }),
+      historyTruncated: true,
+    } as ProjectHomeView;
+
+    const nativePort = createProjectHomePort();
+    invoke.mockResolvedValueOnce(viewWithTruncation).mockResolvedValueOnce({
+      ...viewWithTruncation,
+      historyTruncated: false,
+    });
+    render(<ProjectHome port={nativePort} active={true} />);
+    expect(
+      await screen.findByText("这里只显示最近的记录，导出历史可查看全部。"),
+    ).toBeVisible();
+    expect(
+      screen.getByText(new RegExp(longBilling.slice(0, 40))),
+    ).toBeVisible();
+
+    // When historyTruncated becomes false on refresh, truncation notice disappears.
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByText("这里只显示最近的记录，导出历史可查看全部。"),
+      ).toBeNull();
+    });
+
+    // Client-side validation rejects >80 chars and control characters before IPC.
+    await user.click(screen.getByRole("button", { name: "新建项目" }));
+    const nameInput = screen.getByLabelText("新项目名称");
+    await user.click(nameInput);
+    await user.paste("名".repeat(81));
+    await user.click(screen.getByRole("button", { name: "创建项目" }));
+    expect(await screen.findByText(/最多 80 字/)).toBeVisible();
+    expect(invoke).toHaveBeenCalledTimes(2);
+
+    await user.clear(nameInput);
+    await user.click(nameInput);
+    await user.paste("非法\u0085名称");
+    await user.click(screen.getByRole("button", { name: "创建项目" }));
+    expect(await screen.findByText(/控制字符/)).toBeVisible();
+    expect(invoke).toHaveBeenCalledTimes(2);
+
+    // 500-project cap disables creation and informs user.
+    const fullProjects = Array.from({ length: 500 }, (_, i) => ({
+      id: `${String(i + 1).padStart(8, "0")}-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
+      name: `项目${i + 1}`,
+    }));
+    const fullPort = createFullMockPort({
+      projects: fullProjects,
+      current: buildProjectA({
+        id: fullProjects[0].id,
+        name: fullProjects[0].name,
+      }),
+    });
+    render(<ProjectHome port={fullPort.port} active={true} />);
+    expect(await screen.findByText(/项目数量已达上限.*500/)).toBeVisible();
+    expect(
+      screen.getAllByRole("button", { name: "新建项目" }).at(-1),
+    ).toBeDisabled();
+  });
+
+  it("4. routes unresolved Rust pendingItems to onReviewTask / onReviewRewrite when provided, and falls back to honest locate without misleading file-unopenable copy", async () => {
+    const user = userEvent.setup();
+    const taskReqId = "70000000-0000-4000-8000-000000000001";
+    const rewriteReqId = "70000000-0000-4000-8000-000000000002";
+    const viewWithPending = makeViewA({
+      current: buildProjectA({
+        pendingItems: [
+          {
+            id: taskReqId,
+            title: "核对上次请求的结果",
+            atMs: TS,
+            itemId: taskReqId,
+            agentId: "codex",
+          },
+          {
+            id: rewriteReqId,
+            title: "核对上次请求的结果",
+            atMs: TS + 60_000,
+            itemId: rewriteReqId,
+            agentId: "codex",
+          },
+        ],
+        items: [
+          {
+            id: taskReqId,
+            title: "工作台任务",
+            stage: "unknown",
+            atMs: TS,
+            kind: "result",
+            taskLabel: "工作台任务",
+            agentId: "codex",
+            seatId: SEAT_A_ID,
+            evidenceNote: "暂未核实结果，请先查看服务记录",
+            openable: false,
+          },
+          {
+            id: rewriteReqId,
+            title: "选区改写",
+            stage: "unknown",
+            atMs: TS + 60_000,
+            kind: "result",
+            taskLabel: "选区改写",
+            agentId: "codex",
+            seatId: SEAT_A_ID,
+            evidenceNote: "暂未核实结果，请先查看服务记录",
+            openable: false,
+          },
+        ],
+      }),
+    });
+
+    const onReviewTask = vi.fn();
+    const onReviewRewrite = vi.fn();
+    const { port, openItem } = createFullMockPort(viewWithPending);
+
+    // With both callbacks injected -> both show "核对请求" and route to their respective callback.
+    const { rerender } = render(
+      <ProjectHome
+        port={port}
+        active={true}
+        onReviewTask={onReviewTask}
+        onReviewRewrite={onReviewRewrite}
+      />,
+    );
+    const resumeRegion = await screen.findByRole("region", {
+      name: "跨日续作摘要",
+    });
+    const reviewButtons = within(resumeRegion).getAllByRole("button", {
+      name: /^核对请求/,
+    });
+    expect(reviewButtons).toHaveLength(2);
+
+    await user.click(reviewButtons[0]);
+    expect(onReviewTask).toHaveBeenCalledWith(taskReqId);
+    expect(onReviewRewrite).not.toHaveBeenCalled();
+
+    await user.click(reviewButtons[1]);
+    expect(onReviewRewrite).toHaveBeenCalledWith(rewriteReqId);
+    expect(openItem).not.toHaveBeenCalled();
+    // Never fabricates verified/completed count!
+    expect(screen.getByTestId("project-completed-count")).toHaveTextContent(
+      "0",
+    );
+    expect(within(resumeRegion).queryByText(/已核实|已完成/)).toBeNull();
+    expect(
+      within(screen.getByRole("list", { name: "成果列表" })).queryByText(
+        /已核实|已完成/,
+      ),
+    ).toBeNull();
+
+    // Only onReviewTask injected -> task shows "核对请求", rewrite falls back to locate without calling onReviewTask!
+    onReviewTask.mockClear();
+    onReviewRewrite.mockClear();
+    rerender(
+      <ProjectHome port={port} active={true} onReviewTask={onReviewTask} />,
+    );
+    expect(
+      within(resumeRegion).getAllByRole("button", { name: /^核对请求/ }),
+    ).toHaveLength(1);
+    const partialLocateBtns = within(resumeRegion).getAllByRole("button", {
+      name: /^定位本地记录/,
+    });
+    expect(partialLocateBtns).toHaveLength(1);
+    await user.click(partialLocateBtns[0]);
+    expect(onReviewTask).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText(/文件.*不可.*打开|原文件当前不可直接打开/),
+    ).toBeNull();
+
+    // Only onReviewRewrite injected -> rewrite shows "核对请求", task falls back to locate without calling onReviewRewrite!
+    rerender(
+      <ProjectHome
+        port={port}
+        active={true}
+        onReviewRewrite={onReviewRewrite}
+      />,
+    );
+    const rewriteOnlyBtn = within(resumeRegion).getByRole("button", {
+      name: /^核对请求/,
+    });
+    await user.click(rewriteOnlyBtn);
+    expect(onReviewRewrite).toHaveBeenCalledWith(rewriteReqId);
+
+    // Without callbacks injected -> retains locate action and NEVER shows misleading "文件不可打开" copy!
+    rerender(<ProjectHome port={port} active={true} />);
+    const locateButtons = within(resumeRegion).getAllByRole("button", {
+      name: /^定位本地记录/,
+    });
+    expect(locateButtons).toHaveLength(2);
+    await user.click(locateButtons[0]);
+    expect(openItem).not.toHaveBeenCalled();
+    const locatedRow = screen
+      .getByRole("list", { name: "成果列表" })
+      .querySelector(`li[data-outcome-item-id="${taskReqId}"]`);
+    expect(locatedRow).toHaveAttribute("data-located", "true");
+    expect(
+      screen.queryByText(/文件.*不可.*打开|原文件当前不可直接打开/),
+    ).toBeNull();
+  });
+
+  it("1b. supports empty-state dropped-ACK create recovery via manual Refresh & hide/show without auto-resending, and never revives old delete confirmations on hide/show", async () => {
+    const user = userEvent.setup();
+    const emptyView: ProjectHomeView = {
+      scope: null,
+      projects: [],
+      current: null,
+    };
+    const createdId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    const createdView: ProjectHomeView = {
+      scope: SCOPE_1,
+      projects: [{ id: createdId, name: "首个项目", updatedAtMs: TS }],
+      current: {
+        id: createdId,
+        name: "首个项目",
+        revision: "e".repeat(64),
+        seats: [],
+        items: [
+          {
+            id: ITEM_A1_ID,
+            title: "初始交付",
+            stage: "completed",
+            atMs: TS,
+            fileState: "present",
+            openable: true,
+          },
+        ],
+      },
+    };
+
+    const nativePort = createProjectHomePort();
+    invoke
+      .mockResolvedValueOnce(emptyView) // initial empty read
+      .mockRejectedValueOnce(new Error("create ACK lost")) // create drops ACK
+      .mockRejectedValueOnce(new Error("auto read failed")) // immediate read fails
+      .mockResolvedValueOnce(createdView); // manual Refresh targetless read succeeds!
+
+    const { rerender } = render(
+      <ProjectHome port={nativePort} active={true} />,
+    );
+    expect(await screen.findByText("还没有项目")).toBeVisible();
+
+    await user.type(screen.getByLabelText("新项目名称"), "首个项目");
+    await user.click(screen.getByRole("button", { name: "创建项目" }));
+    expect(await screen.findByText(/创建结果尚未确认/)).toBeVisible();
+
+    // Empty state exposes manual Refresh button -> targetless read() reconciles to created project without resending create!
+    const refreshBtn = screen.getByRole("button", { name: "刷新" });
+    expect(refreshBtn).toBeEnabled();
+    await user.click(refreshBtn);
+    expect(
+      await screen.findByRole("heading", { name: "首个项目" }),
+    ).toBeVisible();
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "create_workbench_project"),
+    ).toHaveLength(1);
+
+    // Open delete confirmation dialog, hide -> show even when reverify returns SAME revision -> old confirmation MUST NOT revive!
+    invoke.mockResolvedValueOnce(createdView);
+    await user.click(
+      screen.getByRole("button", { name: /删除索引：初始交付/ }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "确认删除这条索引？" }),
+    ).toBeVisible();
+
+    rerender(<ProjectHome port={nativePort} active={false} />);
+    rerender(<ProjectHome port={nativePort} active={true} />);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "确认删除这条索引？" }),
+      ).toBeNull();
+    });
+  });
 });

@@ -18,12 +18,17 @@ import {
   countUnknownOutcomes,
   filterProjectOutcomes,
   formatLocalDateTime,
+  hasControlChar,
   hasValidProjectIdentity,
   isProjectHomeCancelledError,
+  isProjectHomeExportNotWrittenError,
+  isProjectHomeInvalidReceiptError,
   localCalendarDayKey,
   parseExportHistoryReceipt,
   parseProjectOutcomeContent,
+  PROJECT_HOME_LIMITS,
   PROJECT_ITEM_KIND_LABELS,
+  PROJECT_NAME_MAX_LENGTH,
   PROJECT_NEXT_STEP_MAX_LENGTH,
   PROJECT_NEXT_STEP_MIN_LENGTH,
   PROJECT_OUTCOME_STAGE_META,
@@ -68,6 +73,8 @@ export interface ProjectHomeProps {
   onView?: (view: ProjectHomeView) => void;
   onSeatSettings?: (agentId: AgentCatalogId) => void;
   onHandoff?: (projectId: string, seatId: string) => void;
+  onReviewTask?: (requestId: string) => void;
+  onReviewRewrite?: (requestId: string) => void;
 }
 
 interface FeedbackMessage {
@@ -106,9 +113,16 @@ interface OutcomeViewerState {
   outputText: string;
 }
 
+interface UnverifiedExportState {
+  projectId: string;
+  kind: "pending_verification" | "invalid_receipt";
+}
+
 type PendingResolution =
   | { kind: "seat"; seat: ProjectSeat }
   | { kind: "open_item"; item: ProjectOutcomeItem }
+  | { kind: "review_task"; item: ProjectOutcomeItem; requestId: string }
+  | { kind: "review_rewrite"; item: ProjectOutcomeItem; requestId: string }
   | { kind: "locate_item"; item: ProjectOutcomeItem }
   | { kind: "unreachable"; label: string; tone: "warning" | "neutral" };
 
@@ -148,6 +162,10 @@ function safeActionError(error: unknown, fallback: string): string {
 function resolvePendingTarget(
   pending: ProjectPendingItem,
   current: ProjectDetail,
+  reviewCallbacks?: {
+    onReviewTask?: (requestId: string) => void;
+    onReviewRewrite?: (requestId: string) => void;
+  },
 ): PendingResolution {
   if (pending.seatId) {
     const seat = current.seats.find((entry) => entry.id === pending.seatId);
@@ -158,6 +176,26 @@ function resolvePendingTarget(
   if (pending.itemId) {
     const item = current.items.find((entry) => entry.id === pending.itemId);
     if (item) {
+      const isCodexOrUnspecified =
+        (pending.agentId === undefined ||
+          pending.agentId === null ||
+          pending.agentId === "codex") &&
+        (item.agentId === undefined ||
+          item.agentId === null ||
+          item.agentId === "codex");
+      if (
+        isCodexOrUnspecified &&
+        item.stage === "unknown" &&
+        item.openable === false &&
+        item.fileState !== "missing"
+      ) {
+        if (item.taskLabel === "工作台任务" && reviewCallbacks?.onReviewTask) {
+          return { kind: "review_task", item, requestId: item.id };
+        }
+        if (item.taskLabel === "选区改写" && reviewCallbacks?.onReviewRewrite) {
+          return { kind: "review_rewrite", item, requestId: item.id };
+        }
+      }
       const canOpen = item.fileState !== "missing" && item.openable !== false;
       return canOpen
         ? { kind: "open_item", item }
@@ -200,6 +238,8 @@ function ProjectHomeWorkspace({
   onView,
   onSeatSettings,
   onHandoff,
+  onReviewTask,
+  onReviewRewrite,
 }: ProjectHomeProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const searchInputId = useId();
@@ -230,6 +270,7 @@ function ProjectHomeWorkspace({
   const isRemovingRef = useRef(false);
   const isSavingNextStepRef = useRef(false);
   const isExportingRef = useRef(false);
+  const needsTargetlessReadRef = useRef(false);
   const activeProjectIdRef = useRef<string | null>(null);
   const currentRevisionRef = useRef<string | null>(null);
   const removeTargetRef = useRef<PendingRemoveTarget | null>(null);
@@ -245,6 +286,9 @@ function ProjectHomeWorkspace({
   const [isRemoving, setIsRemoving] = useState(false);
   const [isSavingNextStep, setIsSavingNextStep] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [needsTargetlessRead, setNeedsTargetlessRead] = useState(false);
+  const [unverifiedExport, setUnverifiedExport] =
+    useState<UnverifiedExportState | null>(null);
   const [openingItemId, setOpeningItemId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
 
@@ -296,6 +340,11 @@ function ProjectHomeWorkspace({
     };
   }, []);
 
+  const updateNeedsTargetlessRead = useCallback((next: boolean) => {
+    needsTargetlessReadRef.current = next;
+    setNeedsTargetlessRead(next);
+  }, []);
+
   const updateRemoveTarget = useCallback((next: PendingRemoveTarget | null) => {
     removeTargetRef.current = next;
     setRemoveTarget(next);
@@ -338,6 +387,7 @@ function ProjectHomeWorkspace({
         prevRevision !== null &&
         nextRevision !== prevRevision;
 
+      updateNeedsTargetlessRead(false);
       activeProjectIdRef.current = nextProjectId;
       currentRevisionRef.current = nextRevision;
 
@@ -351,6 +401,7 @@ function ProjectHomeWorkspace({
         setIsSavingNextStep(false);
         setIsExporting(false);
         setOpeningItemId(null);
+        setUnverifiedExport(null);
         resetProjectScopedUi();
       } else if (nextCurrent) {
         const validAgents = new Set<AgentCatalogId>();
@@ -444,7 +495,12 @@ function ProjectHomeWorkspace({
       setLoading(false);
       onViewRef.current?.(nextView);
     },
-    [resetProjectScopedUi, updateCorrectionEditor, updateRemoveTarget],
+    [
+      resetProjectScopedUi,
+      updateCorrectionEditor,
+      updateNeedsTargetlessRead,
+      updateRemoveTarget,
+    ],
   );
 
   const loadView = useCallback(
@@ -493,7 +549,19 @@ function ProjectHomeWorkspace({
           });
           return;
         }
+        const wasUnverified = needsTargetlessReadRef.current;
+        const prevProjectId = activeProjectIdRef.current;
         applyView(nextView);
+        if (wasUnverified) {
+          setCreateError(null);
+          if (kind === "reverify") {
+            setFeedback(null);
+          }
+          if ((nextView.current?.id ?? null) !== prevProjectId) {
+            setShowCreateForm(false);
+            setNewProjectName("");
+          }
+        }
       } catch (error) {
         if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
         setLoading(false);
@@ -525,6 +593,9 @@ function ProjectHomeWorkspace({
     wasActiveRef.current = active;
     if (!active) {
       openTokenRef.current += 1;
+      if (!isRemovingRef.current) {
+        updateRemoveTarget(null);
+      }
       return;
     }
 
@@ -542,9 +613,14 @@ function ProjectHomeWorkspace({
       !isExportingRef.current &&
       switchingProjectIdRef.current === null
     ) {
-      void loadView(activeProjectIdRef.current ?? undefined, "reverify");
+      void loadView(
+        needsTargetlessReadRef.current
+          ? undefined
+          : (activeProjectIdRef.current ?? undefined),
+        "reverify",
+      );
     }
-  }, [active, loadView]);
+  }, [active, loadView, updateRemoveTarget]);
 
   useEffect(() => {
     if (!locatedItemId || !rootRef.current) return;
@@ -564,9 +640,13 @@ function ProjectHomeWorkspace({
   const projects = view?.projects ?? [];
 
   const isSwitching = switchingProjectId !== null;
-  const isWorkspaceLocked =
+  const isOperationLocked =
     isSwitching || isCreating || isRemoving || isSavingNextStep;
+  const isWorkspaceLocked = isOperationLocked || needsTargetlessRead;
   const isMutationLocked = isWorkspaceLocked || isExporting || isRefreshing;
+  const isRefreshDisabled = isOperationLocked || isExporting || isRefreshing;
+  const isProjectLimitReached =
+    projects.length >= PROJECT_HOME_LIMITS.maxProjects;
 
   const selectedSeat: ProjectSeat | null = useMemo(() => {
     if (!current || !selectedSeatTarget || isWorkspaceLocked) return null;
@@ -578,7 +658,14 @@ function ProjectHomeWorkspace({
   }, [current, isWorkspaceLocked, selectedSeatTarget]);
 
   const activeRemoveTarget = useMemo(() => {
-    if (!current || !removeTarget || isSwitching) return null;
+    if (
+      !active ||
+      !current ||
+      !removeTarget ||
+      isSwitching ||
+      needsTargetlessRead
+    )
+      return null;
     if (
       removeTarget.projectId !== current.id ||
       removeTarget.revision !== current.revision
@@ -589,7 +676,7 @@ function ProjectHomeWorkspace({
       return null;
     }
     return removeTarget;
-  }, [current, isSwitching, removeTarget]);
+  }, [active, current, isSwitching, needsTargetlessRead, removeTarget]);
 
   const activeCorrectionEditor = useMemo(() => {
     if (
@@ -597,7 +684,8 @@ function ProjectHomeWorkspace({
       !correctionEditor ||
       isSwitching ||
       isCreating ||
-      isRemoving
+      isRemoving ||
+      needsTargetlessRead
     ) {
       return null;
     }
@@ -608,7 +696,14 @@ function ProjectHomeWorkspace({
       return null;
     }
     return correctionEditor;
-  }, [correctionEditor, current, isCreating, isRemoving, isSwitching]);
+  }, [
+    correctionEditor,
+    current,
+    isCreating,
+    isRemoving,
+    isSwitching,
+    needsTargetlessRead,
+  ]);
 
   const activeOutcomeViewer = useMemo(() => {
     if (!active || !current || !outcomeViewer || isWorkspaceLocked) return null;
@@ -680,12 +775,15 @@ function ProjectHomeWorkspace({
   const handleSelectProject = async (projectId: string) => {
     if (protectDraft) return;
     if (
+      switchingProjectIdRef.current !== null ||
       isCreatingRef.current ||
       isRemovingRef.current ||
-      isSavingNextStepRef.current
+      isSavingNextStepRef.current ||
+      needsTargetlessReadRef.current
     ) {
       return;
     }
+    const prevProjectId = activeProjectIdRef.current;
     const reqId = ++viewRequestIdRef.current;
     scopeEpochRef.current += 1;
     saveNextStepTokenRef.current += 1;
@@ -718,10 +816,48 @@ function ProjectHomeWorkspace({
       applyView(nextView);
     } catch (error) {
       if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
-      setFeedback({
-        tone: "error",
-        text: safeActionError(error, "未能切换项目，请稍后重试。"),
-      });
+      if (isNativeOnlyError(error)) {
+        setFeedback({
+          tone: "error",
+          text: "此功能仅在 FyAgent 桌面应用中可用。",
+        });
+        return;
+      }
+      try {
+        const readback = await port.read();
+        if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
+        if (readback.current && !hasValidProjectIdentity(readback.current)) {
+          updateNeedsTargetlessRead(true);
+          setFeedback({
+            tone: "warning",
+            text: "切换结果尚未确认，重新核对返回的数据不完整，请点击刷新核对。",
+          });
+          return;
+        }
+        if (verifySelectProjectReadback(readback, projectId)) {
+          applyView(readback);
+          setFeedback({
+            tone: "info",
+            text: "切换回执丢失，已重新核对本地项目并切换到目标项目。",
+          });
+          return;
+        }
+        applyView(readback);
+        setFeedback({
+          tone: "warning",
+          text:
+            readback.current?.id === prevProjectId
+              ? "未能切换到目标项目，已核对本地记录仍停留在当前项目，你可以重试。"
+              : "切换结果未确认，已同步当前本地项目状态，请核对后再试。",
+        });
+      } catch {
+        if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
+        updateNeedsTargetlessRead(true);
+        setFeedback({
+          tone: "error",
+          text: "切换结果尚未确认，且未能重新核对本地项目状态，请点击刷新核对。",
+        });
+      }
     } finally {
       if (mountedRef.current && reqId === viewRequestIdRef.current) {
         switchingProjectIdRef.current = null;
@@ -739,8 +875,15 @@ function ProjectHomeWorkspace({
       isSavingNextStepRef.current ||
       isExportingRef.current ||
       isRefreshingRef.current ||
-      switchingProjectIdRef.current !== null
+      switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current
     ) {
+      return;
+    }
+    if (projects.length >= PROJECT_HOME_LIMITS.maxProjects) {
+      setCreateError(
+        `项目数量已达上限（最多 ${PROJECT_HOME_LIMITS.maxProjects} 个），无法继续新建项目。`,
+      );
       return;
     }
     const trimmed = newProjectName.trim();
@@ -748,13 +891,25 @@ function ProjectHomeWorkspace({
       setCreateError("请输入项目名称。");
       return;
     }
+    if (hasControlChar(newProjectName)) {
+      setCreateError("项目名称不能包含控制字符，请修改后再试。");
+      return;
+    }
+    if (countUnicodeChars(trimmed) > PROJECT_NAME_MAX_LENGTH) {
+      setCreateError(
+        `项目名称最多 ${PROJECT_NAME_MAX_LENGTH} 字，请精简后再试。`,
+      );
+      return;
+    }
 
+    const previousProjectIds = new Set(projects.map((project) => project.id));
     const createToken = ++createTokenRef.current;
-    viewRequestIdRef.current += 1;
+    const reqId = ++viewRequestIdRef.current;
     scopeEpochRef.current += 1;
     openTokenRef.current += 1;
     isCreatingRef.current = true;
     setIsCreating(true);
+    updateRemoveTarget(null);
     setOpeningItemId(null);
     setOutcomeViewer(null);
     setCreateError(null);
@@ -762,7 +917,13 @@ function ProjectHomeWorkspace({
 
     try {
       const nextView = await port.create(trimmed);
-      if (!mountedRef.current || createToken !== createTokenRef.current) return;
+      if (
+        !mountedRef.current ||
+        createToken !== createTokenRef.current ||
+        reqId !== viewRequestIdRef.current
+      ) {
+        return;
+      }
       if (!verifyCreateProjectReadback(nextView, trimmed)) {
         setCreateError("创建回读结果与新建项目不一致，请刷新核对后再试。");
         return;
@@ -772,8 +933,88 @@ function ProjectHomeWorkspace({
       setShowCreateForm(false);
       applyView(nextView);
     } catch (error) {
-      if (!mountedRef.current || createToken !== createTokenRef.current) return;
-      setCreateError(safeActionError(error, "未能创建项目，请稍后重试。"));
+      if (
+        !mountedRef.current ||
+        createToken !== createTokenRef.current ||
+        reqId !== viewRequestIdRef.current
+      ) {
+        return;
+      }
+      if (isNativeOnlyError(error)) {
+        setCreateError("此功能仅在 FyAgent 桌面应用中可用。");
+        return;
+      }
+      try {
+        const readback = await port.read();
+        if (
+          !mountedRef.current ||
+          createToken !== createTokenRef.current ||
+          reqId !== viewRequestIdRef.current
+        ) {
+          return;
+        }
+        if (readback.current && !hasValidProjectIdentity(readback.current)) {
+          updateNeedsTargetlessRead(true);
+          setCreateError(null);
+          setFeedback({
+            tone: "warning",
+            text: "创建结果尚未确认，重新核对返回的数据不完整，请点击刷新核对。",
+          });
+          return;
+        }
+        if (
+          verifyCreateProjectReadback(readback, trimmed) &&
+          readback.current &&
+          !previousProjectIds.has(readback.current.id)
+        ) {
+          resetProjectScopedUi();
+          setNewProjectName("");
+          setShowCreateForm(false);
+          applyView(readback);
+          setFeedback({
+            tone: "info",
+            text: "创建回执丢失，已重新核对本地记录并切换到新建项目。",
+          });
+          return;
+        }
+        if (
+          readback.projects.some(
+            (project) =>
+              !previousProjectIds.has(project.id) &&
+              project.name.trim() === trimmed,
+          )
+        ) {
+          setNewProjectName("");
+          setShowCreateForm(false);
+          setCreateError(null);
+          applyView(readback);
+          setFeedback({
+            tone: "info",
+            text: "创建回执丢失，已重新核对本地记录，新建项目已在列表中。",
+          });
+          return;
+        }
+        applyView(readback);
+        setCreateError(
+          readback.projects.length >= PROJECT_HOME_LIMITS.maxProjects
+            ? `项目数量已达上限（最多 ${PROJECT_HOME_LIMITS.maxProjects} 个），无法继续新建项目。`
+            : "未能创建项目，已核对当前项目列表，请稍后重试。",
+        );
+      } catch {
+        if (
+          !mountedRef.current ||
+          createToken !== createTokenRef.current ||
+          reqId !== viewRequestIdRef.current
+        ) {
+          return;
+        }
+        updateNeedsTargetlessRead(true);
+        setCreateError(null);
+        setFeedback({
+          tone: "error",
+          text: "创建结果尚未确认，且未能重新核对本地项目列表，请点击刷新核对。",
+        });
+      }
     } finally {
       if (mountedRef.current && createToken === createTokenRef.current) {
         isCreatingRef.current = false;
@@ -789,6 +1030,7 @@ function ProjectHomeWorkspace({
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
       switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current ||
       item.fileState === "missing" ||
       item.openable === false
     ) {
@@ -935,7 +1177,8 @@ function ProjectHomeWorkspace({
       isSavingNextStepRef.current ||
       isExportingRef.current ||
       isRefreshingRef.current ||
-      switchingProjectIdRef.current !== null
+      switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current
     ) {
       return;
     }
@@ -955,7 +1198,8 @@ function ProjectHomeWorkspace({
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
       isExportingRef.current ||
-      switchingProjectIdRef.current !== null
+      switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current
     ) {
       return;
     }
@@ -1075,7 +1319,8 @@ function ProjectHomeWorkspace({
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
       isRefreshingRef.current ||
-      switchingProjectIdRef.current !== null
+      switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current
     ) {
       return;
     }
@@ -1103,12 +1348,13 @@ function ProjectHomeWorkspace({
         return;
       }
       if (receiptKind === "invalid") {
-        setFeedback({
-          tone: "error",
-          text: "导出回执无效，无法确认本地历史是否已导出，请核对目标目录后重试。",
+        setUnverifiedExport({
+          projectId: actionProjectId,
+          kind: "invalid_receipt",
         });
         return;
       }
+      setUnverifiedExport(null);
       setFeedback({ tone: "info", text: "本地历史已导出。" });
     } catch (error) {
       if (
@@ -1124,9 +1370,30 @@ function ProjectHomeWorkspace({
         setFeedback({ tone: "info", text: "已取消导出。" });
         return;
       }
-      setFeedback({
-        tone: "error",
-        text: safeActionError(error, "未能导出本地历史，请稍后重试。"),
+      if (isNativeOnlyError(error)) {
+        setFeedback({
+          tone: "error",
+          text: "此功能仅在 FyAgent 桌面应用中可用。",
+        });
+        return;
+      }
+      if (isProjectHomeExportNotWrittenError(error)) {
+        setFeedback({
+          tone: "error",
+          text: "未能导出本地历史，未写入目标文件，请稍后重试。",
+        });
+        return;
+      }
+      if (isProjectHomeInvalidReceiptError(error)) {
+        setUnverifiedExport({
+          projectId: actionProjectId,
+          kind: "invalid_receipt",
+        });
+        return;
+      }
+      setUnverifiedExport({
+        projectId: actionProjectId,
+        kind: "pending_verification",
       });
     } finally {
       if (mountedRef.current && exportToken === exportTokenRef.current) {
@@ -1253,11 +1520,15 @@ function ProjectHomeWorkspace({
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
-      switchingProjectIdRef.current !== null
+      switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current
     ) {
       return;
     }
-    const resolution = resolvePendingTarget(pending, current);
+    const resolution = resolvePendingTarget(pending, current, {
+      onReviewTask,
+      onReviewRewrite,
+    });
     if (resolution.kind === "seat") {
       setSelectedSeatTarget({
         projectId: current.id,
@@ -1269,6 +1540,14 @@ function ProjectHomeWorkspace({
       void handleOpenItem(resolution.item);
       return;
     }
+    if (resolution.kind === "review_task") {
+      onReviewTask?.(resolution.requestId);
+      return;
+    }
+    if (resolution.kind === "review_rewrite") {
+      onReviewRewrite?.(resolution.requestId);
+      return;
+    }
     if (resolution.kind === "locate_item") {
       if (!filteredItems.some((entry) => entry.id === resolution.item.id)) {
         resetFilters();
@@ -1276,7 +1555,12 @@ function ProjectHomeWorkspace({
       setLocatedItemId(resolution.item.id);
       setFeedback({
         tone: "info",
-        text: `已在本地成果列表中定位「${resolution.item.title}」，该条原文件当前不可直接打开。`,
+        text:
+          resolution.item.fileState === "missing"
+            ? `已在本地成果列表中定位「${resolution.item.title}」，原文件已缺失，仅保留本地记录。`
+            : resolution.item.stage === "unknown"
+              ? `已在本地成果列表中定位「${resolution.item.title}」，该条请求结果尚未核实，请先核对服务记录。`
+              : `已在本地成果列表中定位「${resolution.item.title}」，该条记录暂不支持直接查看正文。`,
       });
       return;
     }
@@ -1292,7 +1576,8 @@ function ProjectHomeWorkspace({
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
-      switchingProjectIdRef.current !== null
+      switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current
     ) {
       return;
     }
@@ -1307,7 +1592,8 @@ function ProjectHomeWorkspace({
       isSavingNextStepRef.current ||
       isExportingRef.current ||
       isRefreshingRef.current ||
-      switchingProjectIdRef.current !== null
+      switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current
     ) {
       return;
     }
@@ -1330,7 +1616,8 @@ function ProjectHomeWorkspace({
       isSavingNextStepRef.current ||
       isExportingRef.current ||
       isRefreshingRef.current ||
-      switchingProjectIdRef.current !== null
+      switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current
     ) {
       return;
     }
@@ -1444,7 +1731,7 @@ function ProjectHomeWorkspace({
         <Input
           id={createInputId}
           value={newProjectName}
-          disabled={isMutationLocked}
+          disabled={isMutationLocked || isProjectLimitReached}
           placeholder="例如：首页重构"
           aria-invalid={createError ? "true" : undefined}
           onChange={(event) => {
@@ -1456,7 +1743,7 @@ function ProjectHomeWorkspace({
       <Button
         type="submit"
         className="fy-control-button-primary"
-        disabled={isMutationLocked}
+        disabled={protectDraft || isMutationLocked || isProjectLimitReached}
       >
         {isCreating ? "创建中…" : "创建项目"}
       </Button>
@@ -1493,6 +1780,14 @@ function ProjectHomeWorkspace({
           <InlineNotice tone={feedback.tone}>{feedback.text}</InlineNotice>
         ) : null}
 
+        {current && unverifiedExport?.projectId === current.id ? (
+          <InlineNotice tone="warning">
+            {unverifiedExport.kind === "invalid_receipt"
+              ? "导出回执无效，无法确认本地历史是否已导出，请先核对目标文件。"
+              : "导出结果尚未确认，请先核对目标文件是否已写入。"}
+          </InlineNotice>
+        ) : null}
+
         {!loading && !view ? (
           <EmptyState
             title="暂未读取到项目数据"
@@ -1512,6 +1807,16 @@ function ProjectHomeWorkspace({
           <EmptyState
             title="还没有项目"
             description="创建一个项目后，可以把软件席位、跨日续作摘要与本地成果索引集中管理。"
+            actions={
+              needsTargetlessRead ? (
+                <Button
+                  disabled={isRefreshDisabled}
+                  onClick={() => void loadView(undefined, "refresh")}
+                >
+                  刷新
+                </Button>
+              ) : undefined
+            }
           >
             {renderCreateForm(true)}
           </EmptyState>
@@ -1524,6 +1829,12 @@ function ProjectHomeWorkspace({
                 切换或新建项目前，请先保存正在编辑的草稿，或等当前操作完成。
               </InlineNotice>
             )}
+            {isProjectLimitReached ? (
+              <InlineNotice tone="warning">
+                项目数量已达上限（最多 {PROJECT_HOME_LIMITS.maxProjects}{" "}
+                个），无法继续新建项目。
+              </InlineNotice>
+            ) : null}
             <header className="fy-project-home-topbar">
               <nav className="fy-project-home-switcher" aria-label="切换项目">
                 {projects.map((project) => {
@@ -1535,9 +1846,11 @@ function ProjectHomeWorkspace({
                       aria-current={isCurrent ? "true" : undefined}
                       disabled={
                         protectDraft ||
+                        isSwitching ||
                         isCreating ||
                         isRemoving ||
-                        isSavingNextStep
+                        isSavingNextStep ||
+                        needsTargetlessRead
                       }
                       onClick={() => void handleSelectProject(project.id)}
                     >
@@ -1546,7 +1859,9 @@ function ProjectHomeWorkspace({
                   );
                 })}
                 <Button
-                  disabled={protectDraft || isMutationLocked}
+                  disabled={
+                    protectDraft || isMutationLocked || isProjectLimitReached
+                  }
                   onClick={() => {
                     setShowCreateForm((open) => !open);
                     setCreateError(null);
@@ -1564,8 +1879,8 @@ function ProjectHomeWorkspace({
                   {isExporting ? "导出中…" : "导出本地历史"}
                 </Button>
                 <Button
-                  disabled={isMutationLocked}
-                  onClick={() => void loadView(current?.id, "refresh")}
+                  disabled={isRefreshDisabled}
+                  onClick={() => void loadView(undefined, "refresh")}
                 >
                   刷新
                 </Button>
@@ -1773,12 +2088,22 @@ function ProjectHomeWorkspace({
                             const resolution = resolvePendingTarget(
                               pending,
                               current,
+                              { onReviewTask, onReviewRewrite },
                             );
                             const pendingHint = buildEntryHint(
                               pending.title,
                               pending.atMs,
                               pendingTitleCounts.get(pending.title) ?? 1,
                             );
+                            const pendingActionText =
+                              resolution.kind === "seat"
+                                ? "查看席位"
+                                : resolution.kind === "open_item"
+                                  ? "查看记录"
+                                  : resolution.kind === "review_task" ||
+                                      resolution.kind === "review_rewrite"
+                                    ? "核对请求"
+                                    : "定位本地记录";
                             return (
                               <li
                                 key={pending.id}
@@ -1798,20 +2123,8 @@ function ProjectHomeWorkspace({
                                   </Badge>
                                 ) : (
                                   <Button
-                                    aria-label={
-                                      resolution.kind === "seat"
-                                        ? `查看席位：${pendingHint}`
-                                        : resolution.kind === "open_item"
-                                          ? `查看记录：${pendingHint}`
-                                          : `定位本地记录：${pendingHint}`
-                                    }
-                                    title={
-                                      resolution.kind === "seat"
-                                        ? `查看席位：${pendingHint}`
-                                        : resolution.kind === "open_item"
-                                          ? `查看记录：${pendingHint}`
-                                          : `定位本地记录：${pendingHint}`
-                                    }
+                                    aria-label={`${pendingActionText}：${pendingHint}`}
+                                    title={`${pendingActionText}：${pendingHint}`}
                                     dialogOriginRef={
                                       resolution.kind === "seat"
                                         ? seatOriginRef
@@ -1826,11 +2139,7 @@ function ProjectHomeWorkspace({
                                     }
                                     onClick={() => handlePendingAction(pending)}
                                   >
-                                    {resolution.kind === "seat"
-                                      ? "查看席位"
-                                      : resolution.kind === "open_item"
-                                        ? "查看记录"
-                                        : "定位本地记录"}
+                                    {pendingActionText}
                                   </Button>
                                 )}
                               </li>
@@ -1935,6 +2244,12 @@ function ProjectHomeWorkspace({
                       仅原生直接确认的“已完成”计入完成，删除索引不影响磁盘原文件
                     </span>
                   </div>
+
+                  {view.historyTruncated ? (
+                    <InlineNotice tone="info">
+                      这里只显示最近的记录，导出历史可查看全部。
+                    </InlineNotice>
+                  ) : null}
 
                   <div className="fy-project-home-filters">
                     <FeatureSearch

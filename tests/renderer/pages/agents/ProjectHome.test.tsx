@@ -356,7 +356,7 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
     );
   });
 
-  it("AC-6C: drops stale out-of-order project selection responses so late payloads never overwrite newer selection", async () => {
+  it("AC-6C: blocks re-selecting while a switch is in flight and drops stale late read payloads after switching", async () => {
     const user = userEvent.setup();
     const projectA = buildProjectA();
     const projectB = buildProjectB();
@@ -368,31 +368,51 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
       current: projectA,
     };
 
-    const deferredB = createDeferred<ProjectHomeView>();
-    const deferredA = createDeferred<ProjectHomeView>();
+    const deferredRefreshA = createDeferred<ProjectHomeView>();
+    const deferredSelectB = createDeferred<ProjectHomeView>();
 
-    const { port, select } = createMockPort(initialView);
-    select.mockImplementation((projectId: string) => {
-      if (projectId === "proj-b") return deferredB.promise;
-      return deferredA.promise;
-    });
+    const { port, read, select } = createMockPort(initialView);
+    read
+      .mockResolvedValueOnce(initialView)
+      .mockImplementationOnce(() => deferredRefreshA.promise);
+    select.mockImplementationOnce(() => deferredSelectB.promise);
 
     render(<ProjectHome port={port} active={true} />);
     await screen.findByRole("heading", { name: "首页重构" });
 
-    // Trigger switch to B first, then switch back to A before B resolves.
+    // Start a slow refresh on A, then switch to B before refresh resolves.
+    await user.click(screen.getByRole("button", { name: "刷新" }));
     await user.click(screen.getByRole("button", { name: "发布校验" }));
-    await user.click(screen.getByRole("button", { name: "首页重构" }));
 
-    // Newer request (A with updated revision) resolves first.
-    deferredA.resolve({
+    // While switch to B is in flight, project switcher buttons MUST be disabled so no second select fires.
+    expect(screen.getByRole("button", { name: "发布校验" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "首页重构" })).toBeDisabled();
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(select).toHaveBeenCalledWith("proj-b");
+
+    // Newer switch to B resolves first.
+    deferredSelectB.resolve({
+      projects: initialView.projects,
+      current: projectB,
+    });
+    expect(
+      await screen.findByRole("heading", { name: "发布校验" }),
+    ).toBeVisible();
+    expect(
+      within(screen.getByRole("list", { name: "成果列表" })).getByText(
+        "打包清单复核",
+      ),
+    ).toBeVisible();
+
+    // Older refresh (A) arrives late and must be ignored without overwriting Project B.
+    deferredRefreshA.resolve({
       projects: initialView.projects,
       current: buildProjectA({
         revision: "rev-a-2",
         items: [
           {
             id: "item-newer",
-            title: "最新已核验交付",
+            title: "迟到的甲项目快照",
             stage: "completed",
             atMs: DAY_2_MS,
             fileState: "present",
@@ -401,28 +421,15 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
       }),
     });
 
-    const outcomeListAfterA = await screen.findByRole("list", {
-      name: "成果列表",
-    });
-    expect(
-      await within(outcomeListAfterA).findByText("最新已核验交付"),
-    ).toBeVisible();
-
-    // Older request (B) arrives late and must be ignored.
-    deferredB.resolve({
-      projects: initialView.projects,
-      current: projectB,
-    });
-
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "首页重构" })).toBeVisible();
+      expect(screen.getByRole("heading", { name: "发布校验" })).toBeVisible();
     });
     expect(
       within(screen.getByRole("list", { name: "成果列表" })).getByText(
-        "最新已核验交付",
+        "打包清单复核",
       ),
     ).toBeVisible();
-    expect(screen.queryByText("打包清单复核")).toBeNull();
+    expect(screen.queryByText("迟到的甲项目快照")).toBeNull();
   });
 
   it("AC-6D: supports offline filtering, marks external missing files honestly, and verifies readback before reporting index removal success", async () => {

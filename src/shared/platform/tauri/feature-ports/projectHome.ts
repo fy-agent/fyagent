@@ -6,15 +6,21 @@ import {
 } from "../../../features/directory";
 import {
   countUnicodeChars,
+  hasControlChar,
   isEqualProjectDetail,
   isLowercaseUuid,
   isProjectHomeCancelledError,
+  isProjectHomeExportNotWrittenError,
+  isProjectHomePendingVerificationError,
   isRevisionHex64,
   normalizeProjectNextStep,
   parseProjectOutcomeContent,
   PROJECT_FILE_PRESENCES,
   PROJECT_HOME_CANCELLED_CODE,
+  PROJECT_HOME_INVALID_RECEIPT_CODE,
   PROJECT_HOME_LIMITS,
+  PROJECT_HOME_NOT_WRITTEN_CODE,
+  PROJECT_HOME_PENDING_VERIFICATION_CODE,
   PROJECT_ITEM_KINDS,
   PROJECT_NAME_MAX_LENGTH,
   PROJECT_OUTCOME_STAGES,
@@ -89,6 +95,14 @@ function parseRequiredText(value: unknown, maxChars: number): string {
   return value;
 }
 
+function parseProjectName(value: unknown): string {
+  const name = parseRequiredText(value, PROJECT_HOME_LIMITS.maxNameChars);
+  if (hasControlChar(name)) {
+    throw new Error("Project home payload is invalid");
+  }
+  return name;
+}
+
 function parseOptionalNullableText(
   value: unknown,
   maxChars: number,
@@ -140,7 +154,7 @@ function parseProjectSummary(value: unknown): ProjectSummary {
   ) {
     throw new Error("Project home payload is invalid");
   }
-  const name = parseRequiredText(value.name, PROJECT_HOME_LIMITS.maxNameChars);
+  const name = parseProjectName(value.name);
   const updatedAtMs = parseOptionalNullableTimestamp(value.updatedAtMs);
   return {
     id: value.id,
@@ -182,7 +196,7 @@ function parseProjectSeat(value: unknown): ProjectSeat {
   );
   const billingIdentity = parseOptionalNullableText(
     value.billingIdentity,
-    PROJECT_HOME_LIMITS.maxLabelChars,
+    PROJECT_HOME_LIMITS.maxBillingIdentityChars,
   );
   const memoryScope = parseOptionalNullableText(
     value.memoryScope,
@@ -455,7 +469,7 @@ function parseProjectDetail(
     throw new Error("Project home payload is invalid");
   }
 
-  const name = parseRequiredText(value.name, PROJECT_HOME_LIMITS.maxNameChars);
+  const name = parseProjectName(value.name);
   const listed = projectMap.get(value.id);
   if (!listed || listed.name !== name) {
     throw new Error("Project home payload is invalid");
@@ -530,7 +544,7 @@ function parseNativeProjectHomeView(value: unknown): NativeProjectHomeView {
     !hasRequiredAndOptionalKeys(
       value,
       ["projects", "current", "scope"],
-      ["offline"],
+      ["offline", "historyTruncated"],
     ) ||
     !Array.isArray(value.projects) ||
     value.projects.length > PROJECT_HOME_LIMITS.maxProjects
@@ -549,6 +563,14 @@ function parseNativeProjectHomeView(value: unknown): NativeProjectHomeView {
       throw new Error("Project home payload is invalid");
     }
     offline = value.offline;
+  }
+
+  let historyTruncated: boolean | undefined;
+  if (value.historyTruncated !== undefined) {
+    if (typeof value.historyTruncated !== "boolean") {
+      throw new Error("Project home payload is invalid");
+    }
+    historyTruncated = value.historyTruncated;
   }
 
   const projects: ProjectSummary[] = [];
@@ -572,6 +594,7 @@ function parseNativeProjectHomeView(value: unknown): NativeProjectHomeView {
     current,
     scope,
     ...(offline !== undefined ? { offline } : {}),
+    ...(historyTruncated !== undefined ? { historyTruncated } : {}),
   };
 }
 
@@ -586,7 +609,10 @@ function parseNativeExportReceipt(
     value.projectId !== expectedProjectId ||
     !isOneOf(value.status, EXPORT_HISTORY_STATUSES)
   ) {
-    throw new Error("Project history export receipt is invalid");
+    throw Object.assign(
+      new Error("Project history export receipt is invalid"),
+      { code: PROJECT_HOME_INVALID_RECEIPT_CODE },
+    );
   }
   return {
     projectId: value.projectId,
@@ -598,6 +624,9 @@ function cloneView(view: NativeProjectHomeView): NativeProjectHomeView {
   return {
     scope: view.scope,
     ...(view.offline !== undefined ? { offline: view.offline } : {}),
+    ...(view.historyTruncated !== undefined
+      ? { historyTruncated: view.historyTruncated }
+      : {}),
     projects: view.projects.map((project) => ({ ...project })),
     current: view.current
       ? {
@@ -626,23 +655,13 @@ function cloneView(view: NativeProjectHomeView): NativeProjectHomeView {
   };
 }
 
-function hasControlChar(text: string): boolean {
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function normalizeCreateProjectName(name: string): string {
-  if (typeof name !== "string") {
+  if (typeof name !== "string" || hasControlChar(name)) {
     throw new Error("Project name is invalid");
   }
   const trimmed = name.trim();
   const chars = countUnicodeChars(trimmed);
-  if (chars < 1 || chars > PROJECT_NAME_MAX_LENGTH || hasControlChar(trimmed)) {
+  if (chars < 1 || chars > PROJECT_NAME_MAX_LENGTH) {
     throw new Error("Project name is invalid");
   }
   return trimmed;
@@ -653,6 +672,7 @@ export function createProjectHomePort(): ProjectHomePort {
   let requestSeq = 0;
   let committedViewSeq = 0;
   let latestMutationSeq = 0;
+  let inFlightMutation = false;
 
   return {
     read: async (projectId?: string): Promise<ProjectHomeView> => {
@@ -702,6 +722,14 @@ export function createProjectHomePort(): ProjectHomePort {
       if (!authoritativeView) {
         throw new Error("Project home state is not loaded");
       }
+      if (inFlightMutation) {
+        throw new Error("Project home mutation is already in flight");
+      }
+      if (
+        authoritativeView.projects.length >= PROJECT_HOME_LIMITS.maxProjects
+      ) {
+        throw new Error("Project limit reached");
+      }
       const trimmedName = normalizeCreateProjectName(name);
       const requestId = crypto.randomUUID();
       if (!isLowercaseUuid(requestId)) {
@@ -713,19 +741,24 @@ export function createProjectHomePort(): ProjectHomePort {
       const revision = baseView.current?.revision ?? null;
       const seq = ++requestSeq;
       latestMutationSeq = seq;
+      inFlightMutation = true;
 
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("create_workbench_project", {
-          request: {
-            name: trimmedName,
-            requestId,
-            scope,
-            revision,
-          },
-        });
-      } catch {
-        throw new Error("Project creation failed");
+        try {
+          raw = await invoke<unknown>("create_workbench_project", {
+            request: {
+              name: trimmedName,
+              requestId,
+              scope,
+              revision,
+            },
+          });
+        } catch {
+          throw new Error("Project creation failed");
+        }
+      } finally {
+        inFlightMutation = false;
       }
 
       const parsed = parseNativeProjectHomeView(raw);
@@ -753,6 +786,9 @@ export function createProjectHomePort(): ProjectHomePort {
       if (!authoritativeView) {
         throw new Error("Project home state is not loaded");
       }
+      if (inFlightMutation) {
+        throw new Error("Project home mutation is already in flight");
+      }
       if (
         !isLowercaseUuid(projectId) ||
         !authoritativeView.projects.some((project) => project.id === projectId)
@@ -765,18 +801,23 @@ export function createProjectHomePort(): ProjectHomePort {
       const revision = baseView.current?.revision ?? null;
       const seq = ++requestSeq;
       latestMutationSeq = seq;
+      inFlightMutation = true;
 
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("select_workbench_project", {
-          request: {
-            projectId,
-            scope,
-            revision,
-          },
-        });
-      } catch {
-        throw new Error("Project selection failed");
+        try {
+          raw = await invoke<unknown>("select_workbench_project", {
+            request: {
+              projectId,
+              scope,
+              revision,
+            },
+          });
+        } catch {
+          throw new Error("Project selection failed");
+        }
+      } finally {
+        inFlightMutation = false;
       }
 
       const parsed = parseNativeProjectHomeView(raw);
@@ -808,6 +849,9 @@ export function createProjectHomePort(): ProjectHomePort {
       if (!baseView || !baseCurrent) {
         throw new Error("Project home state is not loaded");
       }
+      if (inFlightMutation) {
+        throw new Error("Project home mutation is already in flight");
+      }
       if (
         !isPlainRecord(request) ||
         !hasExactKeys(request, ["projectId", "itemId", "revision"]) ||
@@ -825,19 +869,24 @@ export function createProjectHomePort(): ProjectHomePort {
       const revision = baseCurrent.revision;
       const seq = ++requestSeq;
       latestMutationSeq = seq;
+      inFlightMutation = true;
 
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("remove_workbench_index", {
-          request: {
-            projectId: request.projectId,
-            itemId: request.itemId,
-            scope,
-            revision,
-          },
-        });
-      } catch {
-        throw new Error("Project index removal failed");
+        try {
+          raw = await invoke<unknown>("remove_workbench_index", {
+            request: {
+              projectId: request.projectId,
+              itemId: request.itemId,
+              scope,
+              revision,
+            },
+          });
+        } catch {
+          throw new Error("Project index removal failed");
+        }
+      } finally {
+        inFlightMutation = false;
       }
 
       const parsed = parseNativeProjectHomeView(raw);
@@ -866,6 +915,9 @@ export function createProjectHomePort(): ProjectHomePort {
       if (!baseView || !baseCurrent) {
         throw new Error("Project home state is not loaded");
       }
+      if (inFlightMutation) {
+        throw new Error("Project home mutation is already in flight");
+      }
       if (
         !isPlainRecord(request) ||
         !hasExactKeys(request, ["projectId", "nextStep", "revision"]) ||
@@ -886,19 +938,24 @@ export function createProjectHomePort(): ProjectHomePort {
       const revision = baseCurrent.revision;
       const seq = ++requestSeq;
       latestMutationSeq = seq;
+      inFlightMutation = true;
 
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("save_workbench_next_step", {
-          request: {
-            projectId: request.projectId,
-            nextStep: trimmedNextStep,
-            scope,
-            revision,
-          },
-        });
-      } catch {
-        throw new Error("Project next step save failed");
+        try {
+          raw = await invoke<unknown>("save_workbench_next_step", {
+            request: {
+              projectId: request.projectId,
+              nextStep: trimmedNextStep,
+              scope,
+              revision,
+            },
+          });
+        } catch {
+          throw new Error("Project next step save failed");
+        }
+      } finally {
+        inFlightMutation = false;
       }
 
       const parsed = parseNativeProjectHomeView(raw);
@@ -983,13 +1040,17 @@ export function createProjectHomePort(): ProjectHomePort {
 
     exportHistory: async (projectId: string): Promise<ProjectExportReceipt> => {
       if (!authoritativeView?.current) {
-        throw new Error("Project home state is not loaded");
+        throw Object.assign(new Error("Project home state is not loaded"), {
+          code: PROJECT_HOME_NOT_WRITTEN_CODE,
+        });
       }
       if (
         !isLowercaseUuid(projectId) ||
         projectId !== authoritativeView.current.id
       ) {
-        throw new Error("Project home request is invalid");
+        throw Object.assign(new Error("Project home request is invalid"), {
+          code: PROJECT_HOME_NOT_WRITTEN_CODE,
+        });
       }
 
       const scope = authoritativeView.scope;
@@ -997,7 +1058,12 @@ export function createProjectHomePort(): ProjectHomePort {
       const capturedMutationSeq = latestMutationSeq;
 
       let raw: unknown;
-      let invokeOutcome: "ok" | "cancelled" | "failed" = "ok";
+      let invokeOutcome:
+        | "ok"
+        | "cancelled"
+        | "pending_verification"
+        | "not_written"
+        | "failed" = "ok";
       try {
         raw = await invoke<unknown>("export_workbench_history", {
           request: {
@@ -1007,32 +1073,52 @@ export function createProjectHomePort(): ProjectHomePort {
           },
         });
       } catch (error) {
-        invokeOutcome = isProjectHomeCancelledError(error)
-          ? "cancelled"
-          : "failed";
+        if (isProjectHomeCancelledError(error)) {
+          invokeOutcome = "cancelled";
+        } else if (isProjectHomePendingVerificationError(error)) {
+          invokeOutcome = "pending_verification";
+        } else if (isProjectHomeExportNotWrittenError(error)) {
+          invokeOutcome = "not_written";
+        } else {
+          invokeOutcome = "failed";
+        }
       }
+      const isStale =
+        latestMutationSeq !== capturedMutationSeq ||
+        authoritativeView?.current?.id !== projectId ||
+        authoritativeView?.current?.revision !== revision;
       if (invokeOutcome !== "ok") {
-        const isStale =
-          latestMutationSeq !== capturedMutationSeq ||
-          authoritativeView?.current?.id !== projectId ||
-          authoritativeView?.current?.revision !== revision;
-        if (!isStale && invokeOutcome === "cancelled") {
+        if (isStale) {
+          throw new Error("Project history export response is stale");
+        }
+        if (invokeOutcome === "cancelled") {
           throw Object.assign(new Error("Project history export cancelled"), {
             code: PROJECT_HOME_CANCELLED_CODE,
           });
         }
+        if (invokeOutcome === "pending_verification") {
+          throw Object.assign(
+            new Error("Project history export pending verification"),
+            {
+              code: PROJECT_HOME_PENDING_VERIFICATION_CODE,
+            },
+          );
+        }
+        if (invokeOutcome === "not_written") {
+          throw Object.assign(
+            new Error("Project history export did not write"),
+            {
+              code: PROJECT_HOME_NOT_WRITTEN_CODE,
+            },
+          );
+        }
         throw new Error("Project history export failed");
       }
 
-      const receipt = parseNativeExportReceipt(raw, projectId);
-      if (
-        latestMutationSeq !== capturedMutationSeq ||
-        authoritativeView?.current?.id !== projectId ||
-        authoritativeView?.current?.revision !== revision
-      ) {
+      if (isStale) {
         throw new Error("Project history export response is stale");
       }
-      return receipt;
+      return parseNativeExportReceipt(raw, projectId);
     },
   };
 }

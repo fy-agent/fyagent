@@ -42,8 +42,13 @@ export const PROJECT_FILE_PRESENCES = [
 export type ProjectFilePresence = (typeof PROJECT_FILE_PRESENCES)[number];
 
 export const PROJECT_HOME_CANCELLED_CODE = "cancelled" as const;
+export const PROJECT_HOME_PENDING_VERIFICATION_CODE =
+  "pending_verification" as const;
+export const PROJECT_HOME_NOT_WRITTEN_CODE = "not_written" as const;
+export const PROJECT_HOME_INVALID_RECEIPT_CODE = "invalid_receipt" as const;
 
-export const PROJECT_NAME_MAX_LENGTH = 200;
+export const PROJECT_NAME_MAX_LENGTH = 80;
+export const PROJECT_BILLING_IDENTITY_MAX_LENGTH = 2048;
 export const PROJECT_NEXT_STEP_MIN_LENGTH = 1;
 export const PROJECT_NEXT_STEP_MAX_LENGTH = 400;
 export const PROJECT_OUTCOME_MAX_UTF8_BYTES = 65536;
@@ -57,6 +62,7 @@ export const PROJECT_HOME_LIMITS = {
   maxPendingCount: 10_000,
   maxNameChars: PROJECT_NAME_MAX_LENGTH,
   maxLabelChars: 200,
+  maxBillingIdentityChars: PROJECT_BILLING_IDENTITY_MAX_LENGTH,
   maxCapabilityChars: 120,
   maxTitleChars: 300,
   maxTaskLabelChars: 200,
@@ -132,6 +138,7 @@ export interface ProjectHomeView {
   current: ProjectDetail | null;
   scope?: string | null;
   offline?: boolean;
+  historyTruncated?: boolean;
 }
 
 export interface RemoveProjectIndexRequest {
@@ -448,6 +455,72 @@ export function isProjectHomeCancelledError(error: unknown): boolean {
   );
 }
 
+const EXPORT_NOT_WRITTEN_CODES = [
+  PROJECT_HOME_NOT_WRITTEN_CODE,
+  "unsafe_input",
+  "stale",
+  "unavailable",
+  "storage",
+] as const;
+
+function matchesExactCode(
+  error: unknown,
+  candidates: readonly string[],
+): boolean {
+  if (typeof error === "string") {
+    const trimmed = error.trim();
+    return candidates.includes(trimmed);
+  }
+  if (error instanceof Error) {
+    const trimmed = error.message.trim();
+    if (candidates.includes(trimmed)) return true;
+  }
+  if (error && typeof error === "object" && !Array.isArray(error)) {
+    const record = error as { code?: unknown; status?: unknown };
+    if (
+      typeof record.code === "string" &&
+      candidates.includes(record.code.trim())
+    ) {
+      return true;
+    }
+    if (
+      typeof record.status === "string" &&
+      candidates.includes(record.status.trim())
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isProjectHomePendingVerificationError(error: unknown): boolean {
+  if (isProjectHomeCancelledError(error)) return false;
+  return matchesExactCode(error, [PROJECT_HOME_PENDING_VERIFICATION_CODE]);
+}
+
+export function isProjectHomeInvalidReceiptError(error: unknown): boolean {
+  if (!error || typeof error !== "object" || Array.isArray(error)) {
+    return false;
+  }
+  const record = error as { code?: unknown };
+  return record.code === PROJECT_HOME_INVALID_RECEIPT_CODE;
+}
+
+/**
+ * True only when the error explicitly proves export failed before writing to
+ * the destination file. Transport drops, unknown errors, and
+ * `pending_verification` must NEVER be treated as provably not written.
+ */
+export function isProjectHomeExportNotWrittenError(error: unknown): boolean {
+  if (
+    isProjectHomeCancelledError(error) ||
+    isProjectHomePendingVerificationError(error)
+  ) {
+    return false;
+  }
+  return matchesExactCode(error, EXPORT_NOT_WRITTEN_CODES);
+}
+
 export function parseExportHistoryReceipt(
   outcome: unknown,
   expectedProjectId: string,
@@ -564,6 +637,17 @@ export function isRevisionHex64(value: unknown): value is string {
 
 export function countUnicodeChars(text: string): number {
   return Array.from(text).length;
+}
+
+/** Matches Unicode general category `Cc` (C0, DEL, C1), identical to Rust `char::is_control`. */
+export function hasControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function utf8ByteLength(text: string): number {

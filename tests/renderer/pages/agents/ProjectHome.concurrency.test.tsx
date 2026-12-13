@@ -468,6 +468,7 @@ describe("ProjectHome concurrency, integrity, and P1/P2 regressions", () => {
     exportARejectDeferred.reject(new Error("late failure from A"));
     await waitFor(() => {
       expect(screen.queryByText("未能导出本地历史，请稍后重试。")).toBeNull();
+      expect(screen.queryByText(/导出结果尚未确认/)).toBeNull();
     });
   });
 
@@ -877,23 +878,33 @@ describe("ProjectHome concurrency, integrity, and P1/P2 regressions", () => {
       .mockRejectedValueOnce(new Error("connection aborted"))
       .mockResolvedValueOnce({ exported: true, projectId: "proj-b" } as never)
       .mockResolvedValueOnce({ status: "failed" } as never)
-      .mockRejectedValueOnce({ code: PROJECT_HOME_CANCELLED_CODE });
+      .mockRejectedValueOnce({ code: PROJECT_HOME_CANCELLED_CODE })
+      .mockRejectedValueOnce({ code: "not_written" });
 
+    // Transport abort / dropped ACK -> unconfirmed state (check target file, NEVER "未能导出...请重试" or "已取消导出")!
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(
-      await screen.findByText("未能导出本地历史，请稍后重试。"),
+      await screen.findByText("导出结果尚未确认，请先核对目标文件是否已写入。"),
     ).toBeVisible();
+    expect(screen.queryByText(/未能导出|未导出|请重试|请稍后重试/)).toBeNull();
     expect(screen.queryByText("已取消导出。")).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
-    expect(await screen.findByText(/导出回执无效/)).toBeVisible();
+    expect(await screen.findByText(/导出回执无效.*核对目标文件/)).toBeVisible();
     expect(screen.queryByText("本地历史已导出。")).toBeNull();
+    expect(screen.queryByText(/请重试|后重试/)).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
-    expect(await screen.findByText(/导出回执无效/)).toBeVisible();
+    expect(await screen.findByText(/导出回执无效.*核对目标文件/)).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "导出本地历史" }));
     expect(await screen.findByText("已取消导出。")).toBeVisible();
+
+    // Only provably not-written export failures advise retrying.
+    await user.click(screen.getByRole("button", { name: "导出本地历史" }));
+    expect(
+      await screen.findByText("未能导出本地历史，未写入目标文件，请稍后重试。"),
+    ).toBeVisible();
 
     // P2-5: SeatDrawer settings button explicitly opens general software settings (not per-seat settings).
     const seatRegion = screen.getByRole("region", { name: "绑定软件席位" });

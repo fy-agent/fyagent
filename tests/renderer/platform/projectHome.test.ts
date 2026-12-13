@@ -912,35 +912,266 @@ describe("createProjectHomePort (native Tauri port)", () => {
       },
     });
 
-    // Also test select(B) followed by select(A) resolving out of order.
+    // Also test late out-of-order read() superseded by select(B), while blocking concurrent select(A) during in-flight select(B).
+    const lateReadDeferred = createDeferred<unknown>();
     const selectBDeferred = createDeferred<unknown>();
-    const selectADeferred = createDeferred<unknown>();
-    const viewARev3 = makeViewA({
-      current: makeProjectA({ revision: "3".repeat(64) }),
-    });
+    const viewB = makeViewB();
 
     invoke
-      .mockImplementationOnce(() => selectBDeferred.promise)
-      .mockImplementationOnce(() => selectADeferred.promise);
+      .mockImplementationOnce(() => lateReadDeferred.promise)
+      .mockImplementationOnce(() => selectBDeferred.promise);
 
-    const sb = port.select(PROJ_B_ID);
-    const sa = port.select(PROJ_A_ID);
+    const lateRead = port.read();
+    const selectB = port.select(PROJ_B_ID);
 
-    selectADeferred.resolve(viewARev3);
-    await expect(sa).resolves.toEqual(viewARev3);
+    // Concurrent second select while select(B) is in flight MUST be rejected before IPC without invalidating select(B).
+    await expect(port.select(PROJ_A_ID)).rejects.toThrow();
 
-    selectBDeferred.resolve(makeViewB());
-    await expect(sb).rejects.toThrow();
+    selectBDeferred.resolve(viewB);
+    await expect(selectB).resolves.toEqual(viewB);
 
-    // Authoritative project is still Project A rev 3.
+    // Older read resolves late after select(B) committed -> MUST reject and MUST NOT overwrite Project B!
+    lateReadDeferred.resolve(viewOld);
+    await expect(lateRead).rejects.toThrow();
+
+    // Authoritative project is Project B (not overwritten by late read of A).
+    invoke.mockResolvedValueOnce({ projectId: PROJ_B_ID, status: "exported" });
+    await port.exportHistory(PROJ_B_ID);
+    expect(invoke).toHaveBeenLastCalledWith("export_workbench_history", {
+      request: {
+        projectId: PROJ_B_ID,
+        scope: SCOPE_2,
+        revision: REV_B1,
+      },
+    });
+  });
+
+  it("blocks concurrent select calls while a switch is in flight and reconciles dropped-ACK select/create via targetless read()", async () => {
+    const port = createProjectHomePort();
+    invoke.mockResolvedValueOnce(makeViewA());
+    await port.read();
+
+    // Double-click B or B then C while select(B) is in flight must reject the 2nd select without IPC or invalidating B.
+    const selectBDeferred = createDeferred<unknown>();
+    invoke.mockImplementationOnce(() => selectBDeferred.promise);
+
+    const firstSelectB = port.select(PROJ_B_ID);
+    await expect(port.select(PROJ_B_ID)).rejects.toThrow();
+    await expect(port.select(PROJ_A_ID)).rejects.toThrow();
+    expect(invoke).toHaveBeenCalledTimes(2); // initial read + first select(B) only
+
+    const viewB = makeViewB();
+    selectBDeferred.resolve(viewB);
+    await expect(firstSelectB).resolves.toEqual(viewB);
+
+    // Dropped-ACK select(A): backend persisted A, IPC rejected; targetless read() reconciles authoritative scope/revision.
+    invoke
+      .mockRejectedValueOnce(new Error("IPC channel dropped"))
+      .mockResolvedValueOnce(
+        makeViewA({ current: makeProjectA({ revision: REV_A2 }) }),
+      );
+    await expect(port.select(PROJ_A_ID)).rejects.toThrow();
+    await expect(port.read()).resolves.toEqual(
+      makeViewA({ current: makeProjectA({ revision: REV_A2 }) }),
+    );
+    expect(invoke).toHaveBeenLastCalledWith("read_workbench_project", {
+      request: { projectId: null },
+    });
+
+    // Subsequent export uses reconciled Project A rev 2.
     invoke.mockResolvedValueOnce({ projectId: PROJ_A_ID, status: "exported" });
     await port.exportHistory(PROJ_A_ID);
     expect(invoke).toHaveBeenLastCalledWith("export_workbench_history", {
       request: {
         projectId: PROJ_A_ID,
         scope: SCOPE_1,
-        revision: "3".repeat(64),
+        revision: REV_A2,
       },
     });
+  });
+
+  it("classifies pending_verification, not_written pre-write codes, and dropped-ACK failures distinctly on exportHistory without leaking secrets", async () => {
+    const port = createProjectHomePort();
+    invoke.mockResolvedValueOnce(makeViewA());
+    await port.read();
+
+    // Native pending_verification string -> sanitized code: "pending_verification"
+    invoke.mockRejectedValueOnce("pending_verification");
+    await expect(port.exportHistory(PROJ_A_ID)).rejects.toMatchObject({
+      code: "pending_verification",
+    });
+
+    // Structured pending_verification with secret path -> sanitized message
+    invoke.mockRejectedValueOnce({
+      code: "pending_verification",
+      message: "/Users/secret/export.json",
+    });
+    try {
+      await port.exportHistory(PROJ_A_ID);
+      expect.fail("expected rejection");
+    } catch (error) {
+      expect((error as { code?: unknown }).code).toBe("pending_verification");
+      expect(String(error)).not.toContain("/Users/secret");
+    }
+
+    // Provably not-written native pre-write codes -> sanitized code: "not_written"
+    for (const preWriteCode of [
+      "unsafe_input",
+      "stale",
+      "unavailable",
+      "storage",
+    ]) {
+      invoke.mockRejectedValueOnce(preWriteCode);
+      await expect(port.exportHistory(PROJ_A_ID)).rejects.toMatchObject({
+        code: "not_written",
+      });
+    }
+
+    // Dropped ACK / arbitrary transport error -> sanitized, NO not_written & NO cancelled code
+    invoke.mockRejectedValueOnce(
+      new Error("connection aborted /Users/secret/x.json"),
+    );
+    try {
+      await port.exportHistory(PROJ_A_ID);
+      expect.fail("expected rejection");
+    } catch (error) {
+      expect((error as { code?: unknown }).code).toBeUndefined();
+      expect(String(error)).not.toContain("/Users/secret");
+    }
+  });
+
+  it("supports 2048-char billingIdentity (distinct from 200-char modelLabel), 80-char control-free project names, optional historyTruncated, and 500-project creation ceiling", async () => {
+    const port = createProjectHomePort();
+
+    // 1. billingIdentity up to 2048 accepted; 2049 rejected; modelLabel 201 still rejected.
+    const longBilling = "计".repeat(2048);
+    const viewLongBilling = makeViewA({
+      current: makeProjectA({
+        seats: [
+          {
+            ...makeProjectA().seats[0],
+            billingIdentity: longBilling,
+          },
+        ],
+      }),
+    });
+    invoke.mockResolvedValueOnce(viewLongBilling);
+    await expect(port.read()).resolves.toEqual(viewLongBilling);
+
+    const portOverBilling = createProjectHomePort();
+    invoke.mockResolvedValueOnce(
+      makeViewA({
+        current: makeProjectA({
+          seats: [
+            {
+              ...makeProjectA().seats[0],
+              billingIdentity: "计".repeat(2049),
+            },
+          ],
+        }),
+      }),
+    );
+    await expect(portOverBilling.read()).rejects.toThrow();
+
+    const portOverModel = createProjectHomePort();
+    invoke.mockResolvedValueOnce(
+      makeViewA({
+        current: makeProjectA({
+          seats: [
+            {
+              ...makeProjectA().seats[0],
+              modelLabel: "m".repeat(201),
+            },
+          ],
+        }),
+      }),
+    );
+    await expect(portOverModel.read()).rejects.toThrow();
+
+    // 2. historyTruncated optional boolean at root level preserved by read() and non-boolean rejected.
+    const truncatedView = {
+      ...makeViewA(),
+      historyTruncated: true,
+    };
+    invoke.mockResolvedValueOnce(truncatedView);
+    await expect(port.read()).resolves.toEqual(truncatedView);
+
+    const portBadTruncated = createProjectHomePort();
+    invoke.mockResolvedValueOnce({
+      ...makeViewA(),
+      historyTruncated: "true",
+    });
+    await expect(portBadTruncated.read()).rejects.toThrow();
+
+    // 3. Project name max 80 Unicode chars (exact 80 accepted, 81 rejected) and no C0/DEL/C1 control chars on create() and read().
+    const exact80Name = "名".repeat(80);
+    const created80View: ProjectHomeView = {
+      scope: SCOPE_1,
+      projects: [
+        ...makeViewA().projects,
+        { id: PROJ_C_ID, name: exact80Name, updatedAtMs: TS_2 },
+      ],
+      current: {
+        id: PROJ_C_ID,
+        name: exact80Name,
+        revision: REV_C1,
+        resume: null,
+        seats: [],
+        items: [],
+      },
+    };
+    invoke.mockResolvedValueOnce(created80View);
+    await expect(port.create(exact80Name)).resolves.toEqual(created80View);
+
+    const callsBeforeNameChecks = invoke.mock.calls.length;
+    await expect(port.create("名".repeat(81))).rejects.toThrow();
+    await expect(port.create("含换行\n项目")).rejects.toThrow();
+    await expect(port.create("\t含制表")).rejects.toThrow();
+    await expect(port.create("含控制\u0085字符")).rejects.toThrow();
+    expect(invoke.mock.calls.length).toBe(callsBeforeNameChecks);
+
+    const portOverNameDto = createProjectHomePort();
+    invoke.mockResolvedValueOnce(
+      makeViewA({
+        projects: [
+          { id: PROJ_A_ID, name: "名".repeat(81) },
+          { id: PROJ_B_ID, name: "发布校验" },
+        ],
+        current: makeProjectA({ name: "名".repeat(81) }),
+      }),
+    );
+    await expect(portOverNameDto.read()).rejects.toThrow();
+
+    const portControlNameDto = createProjectHomePort();
+    invoke.mockResolvedValueOnce(
+      makeViewA({
+        projects: [
+          { id: PROJ_A_ID, name: "首页\u0085重构" },
+          { id: PROJ_B_ID, name: "发布校验" },
+        ],
+        current: makeProjectA({ name: "首页\u0085重构" }),
+      }),
+    );
+    await expect(portControlNameDto.read()).rejects.toThrow();
+
+    // 4. 500 projects limit: read() accepts 500, create() rejects before IPC at 500, audited 2000/500 limits unchanged.
+    expect(PROJECT_HOME_LIMITS.maxProjects).toBe(500);
+    expect(PROJECT_HOME_LIMITS.maxItemsPerProject).toBe(2000);
+    expect(PROJECT_HOME_LIMITS.maxPendingItemsPerProject).toBe(500);
+
+    const maxProjectsList = Array.from({ length: 500 }, (_, i) => ({
+      id: `${String(i + 1).padStart(8, "0")}-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
+      name: `项目${i + 1}`,
+    }));
+    const fullPort = createProjectHomePort();
+    invoke.mockResolvedValueOnce({
+      scope: SCOPE_1,
+      projects: maxProjectsList,
+      current: null,
+    });
+    await fullPort.read();
+    const callsBeforeFullCreate = invoke.mock.calls.length;
+    await expect(fullPort.create("第501个项目")).rejects.toThrow();
+    expect(invoke.mock.calls.length).toBe(callsBeforeFullCreate);
   });
 });
