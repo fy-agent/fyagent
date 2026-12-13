@@ -377,6 +377,7 @@ where
     pub(crate) fn recover_credentials(&self) -> Result<(), ManagedAuthCoreError> {
         {
             let _authority = self.authority_lock()?;
+            self.finish_suspended_codex_detach()?;
             for row in self.repository.list_all_credentials()? {
                 let c = &row.credential;
                 if (matches!(

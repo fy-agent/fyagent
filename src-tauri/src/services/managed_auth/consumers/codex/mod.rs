@@ -128,11 +128,19 @@ pub(crate) fn connection_summary(
         observation.auth_state,
         CodexNativeAuthState::ChatGptKnown { .. } | CodexNativeAuthState::Missing
     );
+    let accepted = native_identity.is_some()
+        && connection.is_some_and(|c| {
+            c.credential_id.is_none() && c.observed_revision.as_deref() == Some(revision.as_str())
+        });
     let auth_status = if frozen {
         reason_codes.push(ManagedAuthReasonCode::OperationConflict);
         ManagedAuthConnectionState::Unavailable
     } else if external {
-        reason_codes.push(ManagedAuthReasonCode::ExternalChangeDetected);
+        reason_codes.push(if accepted {
+            ManagedAuthReasonCode::NativeOnly
+        } else {
+            ManagedAuthReasonCode::ExternalChangeDetected
+        });
         ManagedAuthConnectionState::Disconnected
     } else if pending_restart {
         ManagedAuthConnectionState::PendingRestart
@@ -209,15 +217,8 @@ pub(crate) fn connection_summary(
     if frozen {
         allowed_actions.retain(|action| *action == ManagedAuthConnectionAction::Refresh);
     }
-    let display_account = if external {
-        None
-    } else if live_matches_bound {
-        bound
-    } else {
-        connection
-            .and(bound)
-            .or(ready_saved.filter(|_| bound.is_none()))
-    };
+    // A saved fallback may be selectable, never the observed native identity.
+    let display_account = bound.filter(|_| live_matches_bound && !frozen);
 
     ManagedAuthConnectionSummary {
         connection_id,

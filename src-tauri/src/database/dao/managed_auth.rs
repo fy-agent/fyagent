@@ -1013,10 +1013,37 @@ impl Database {
 // refresh ownership back without a fresh login. The OS fence is suspended
 // before this transaction, so a failed compare never enables a stale grant.
 impl Database {
+    pub(crate) fn managed_auth_retire_uncertain_projection(
+        &self,
+        prior: &CredentialRecord,
+    ) -> Result<bool, AppError> {
+        let conn = lock_conn!(self.conn);
+        let affected = conn
+            .execute(
+                "UPDATE managed_auth_credentials
+                SET refresh_owner='fyagent', status='requires_reauth', updated_at=?1
+             WHERE credential_id=?2 AND identity_id=?3 AND generation=?4 AND secret_ref=?5
+                AND secret_version=?6 AND status='ready' AND refresh_owner='unavailable'
+                AND purpose='codex_native' AND provider='openai' AND consumer='codex'
+                AND NOT EXISTS (SELECT 1 FROM managed_auth_connections WHERE credential_id=?2)",
+                params![
+                    chrono::Utc::now().timestamp(),
+                    prior.credential_id,
+                    prior.identity_id,
+                    prior.generation,
+                    prior.secret_handle.secret_ref().as_str(),
+                    prior.secret_handle.version().as_str()
+                ],
+            )
+            .map_err(|e| database_error("retire uncertain Codex projection", e))?;
+        Ok(affected == 1)
+    }
+
     pub(crate) fn managed_auth_detach_codex(
         &self,
         previous: &CredentialRecord,
         connection: &ConnectionRecord,
+        accepted_revision: Option<&str>,
     ) -> Result<bool, AppError> {
         let mut conn = lock_conn!(self.conn);
         let tx = conn
@@ -1045,11 +1072,11 @@ impl Database {
         }
         if tx.execute(
             "UPDATE managed_auth_connections SET credential_id=NULL,status='disconnected',
-                 pending_restart=0,updated_at=?1
+                 pending_restart=0,updated_at=?1,observed_revision=?7
              WHERE connection_id=?2 AND credential_id=?3 AND consumer='codex' AND provider_slot='openai'
                AND desired_revision=?4 AND observed_revision IS ?5 AND updated_at=?6",
             params![now,connection.connection_id,previous.credential_id,connection.desired_revision,
-                connection.observed_revision,connection.updated_at],
+                connection.observed_revision,connection.updated_at,accepted_revision],
         ).map_err(|e| database_error("detach replaced Codex login", e))? != 1 {
             return Ok(false);
         }

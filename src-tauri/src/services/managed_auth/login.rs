@@ -236,8 +236,11 @@ where
                 }) || request.connection_id
                     == stable_connection_id(ManagedAuthConsumer::Codex, "", "openai");
                 let restored = if is_codex {
-                    restore_unofficial_codex_selector(&self.codex_home())
-                        .map_err(ManagedAuthErrorDto::from_reason)?
+                    restore_unofficial_codex_selector(
+                        &self.codex_home(),
+                        &request.expected_revision,
+                    )
+                    .map_err(ManagedAuthErrorDto::from_reason)?
                 } else {
                     false
                 };

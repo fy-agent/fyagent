@@ -28,6 +28,87 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             })
     }
 
+    // Caller holds the authority lock. The exact suspended native grant
+    // proves a previous detach reached the OS store but not SQLite. Never
+    // trust a returned file or a restored database to undo that suspension.
+    pub(in crate::services::managed_auth) fn finish_suspended_codex_detach(
+        &self,
+    ) -> Result<(), ManagedAuthCoreError> {
+        for binding in self
+            .repository
+            .list_connections()?
+            .into_iter()
+            .filter(|b| b.consumer == ManagedAuthConsumer::Codex && b.provider_slot == "openai")
+        {
+            let Some(id) = binding.credential_id.as_ref() else {
+                continue;
+            };
+            let Some(c) = self.repository.get_credential(id)? else {
+                continue;
+            };
+            if c.refresh_owner == RefreshOwner::CodexNative
+                && c.status == CredentialStatus::Ready
+                && c.purpose == CredentialPurpose::CodexNative
+                && fence::require(&self.secrets, &c, GrantState::Suspended).is_ok()
+                && !self
+                    .repository
+                    .database()
+                    .managed_auth_detach_codex(&c, &binding, None)?
+            {
+                return Err(ManagedAuthCoreError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    // Recovery can only reduce authority. A crash between the OS write
+    // and SQL, or before journal removal, is safe to resume idempotently.
+    pub(super) fn retire_uncertain_projection(
+        &self,
+        intent: &Intent,
+        rows: &[CredentialWithIdentity],
+    ) -> Result<(), Reason> {
+        let c = &rows
+            .iter()
+            .find(|row| {
+                let c = &row.credential;
+                c.credential_id == intent.incoming.id
+                    && c.generation == intent.incoming.generation
+                    && c.secret_handle.version().as_str() == intent.incoming.version
+                    && c.consumer == Some(ManagedAuthConsumer::Codex)
+                    && c.provider == ManagedAuthProvider::Openai
+                    && c.purpose == CredentialPurpose::CodexNative
+            })
+            .ok_or(STALE)?
+            .credential;
+        let mut original = c.clone();
+        original.refresh_owner = RefreshOwner::Fyagent;
+        let pending = GrantState::Transferring(intent.operation);
+        let state = fence::read_state(&self.secrets, &original).map_err(|_| STALE)?;
+        if c.refresh_owner == RefreshOwner::Unavailable && c.status == CredentialStatus::Ready {
+            if state == pending {
+                self.publish_grant_state(&original, pending, GrantState::Suspended)
+                    .map_err(|e| e.reason_code())?;
+            } else if state != GrantState::Suspended {
+                return Err(STALE);
+            }
+            if !self
+                .repository
+                .database()
+                .managed_auth_retire_uncertain_projection(c)
+                .map_err(|_| UNKNOWN)?
+            {
+                return Err(UNKNOWN);
+            }
+        } else if c.refresh_owner != RefreshOwner::Fyagent
+            || c.status != CredentialStatus::RequiresReauth
+            || state != GrantState::Suspended
+        {
+            return Err(STALE);
+        }
+        fs::remove_file(self.codex_intent_path()).map_err(|_| UNKNOWN)
+    }
+
     fn codex_resolution(
         &self,
         request: &ManagedAuthConnectionActionRequest,
@@ -54,6 +135,24 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         {
             return Err(STALE);
         }
+        if let Some(revision) = &live.auth_revision {
+            let bytes = Zeroizing::new(
+                codex::capture_auth_preimage(&codex::auth_path_in(&home))
+                    .map_err(|_| STALE)?
+                    .ok_or(STALE)?,
+            );
+            if codex::revision_for_bytes(&bytes) != *revision {
+                return Err(STALE);
+            }
+            let doc = CodexChatGptAuthDocument::try_from_live_bytes(&bytes).ok_or(STALE)?;
+            if !codex::auth_matches_account(
+                &live.auth_state,
+                doc.account_id().ok_or(STALE)?,
+                doc.member(),
+            ) {
+                return Err(STALE);
+            }
+        }
         let bindings = self.repository.list_connections().map_err(|_| UNKNOWN)?;
         let mut slots = bindings
             .into_iter()
@@ -79,6 +178,18 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                     && r.credential.consumer == Some(ManagedAuthConsumer::Codex)
             })
         };
+        if let codex::CodexNativeAuthState::ChatGptKnown {
+            account_id, member, ..
+        } = &live.auth_state
+        {
+            if candidates().any(|row| {
+                row.identity.provider_subject == *account_id
+                    && (member.is_none()
+                        || codex::verified_member(&row.identity.provider_tenant).is_none())
+            }) {
+                return Err(STALE);
+            }
+        }
         let previous = binding
             .as_ref()
             .and_then(|b| b.credential_id.as_ref())
@@ -233,7 +344,11 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         if !self
             .repository
             .database()
-            .managed_auth_detach_codex(c, binding)
+            .managed_auth_detach_codex(
+                c,
+                binding,
+                resolution.selected.is_none().then_some(expected),
+            )
             .map_err(|_| UNKNOWN)?
         {
             return Err(UNKNOWN);

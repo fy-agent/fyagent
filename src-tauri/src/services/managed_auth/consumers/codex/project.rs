@@ -151,13 +151,25 @@ pub(crate) fn project_under_guard(
 
 pub(crate) fn restore_unofficial_codex_selector(
     codex_home: &Path,
+    expected: &str,
 ) -> Result<bool, ManagedAuthReasonCode> {
+    let _scope = crate::config::file_mutation_scope();
     let config_path = codex_home.join("config.toml");
-    let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let config_text = match std::fs::read_to_string(&config_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Err(ManagedAuthReasonCode::ExternalChangeDetected),
+    };
+    let observed = super::observe_codex_home(codex_home);
+    if !observed.effective_store.allows_native_file_projection()
+        || observed.connection_revision() != expected
+        || super::revision_for_bytes(config_text.as_bytes()) != observed.config_revision
+    {
+        return Err(ManagedAuthReasonCode::ExternalChangeDetected);
+    }
     let Some(next) = uncomment_top_level_model_provider(&config_text) else {
         return Ok(false);
     };
-    let _scope = crate::config::file_mutation_scope();
     crate::config::atomic_write(&config_path, next.as_bytes())
         .map_err(|_| ManagedAuthReasonCode::PartialCompletion)?;
     Ok(true)
@@ -298,11 +310,19 @@ mod tests {
             b"#model_provider = \"OpenAI\"\nmodel = \"gpt\"\n[model_providers.OpenAI]\nbase_url = \"https://example.test/v1\"\n",
         )
         .unwrap();
-        assert!(restore_unofficial_codex_selector(dir.path()).unwrap());
+        assert!(restore_unofficial_codex_selector(
+            dir.path(),
+            &super::super::observe_codex_home(dir.path()).connection_revision()
+        )
+        .unwrap());
         let after = std::fs::read_to_string(&config).unwrap();
         assert!(after.starts_with("model_provider = \"OpenAI\"\n"));
         assert!(after.contains("[model_providers.OpenAI]"));
-        assert!(!restore_unofficial_codex_selector(dir.path()).unwrap());
+        assert!(!restore_unofficial_codex_selector(
+            dir.path(),
+            &super::super::observe_codex_home(dir.path()).connection_revision()
+        )
+        .unwrap());
     }
 
     #[test]

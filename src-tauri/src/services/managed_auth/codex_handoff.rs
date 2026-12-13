@@ -389,7 +389,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             after_auth: codex::revision_for_bytes(&bytes),
             incoming: Lineage::new(&target.credential),
             outgoing: outgoing.map(Lineage::new),
-            external_preimage: resolution.is_some() && live.auth_revision.is_some(),
+            external_preimage: resolution.is_some(),
         };
         if let Some(resolution) = resolution {
             self.detach_replaced_codex(resolution, expected)?;
@@ -547,6 +547,18 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 }
             }
         }
+        // An identical external preimage is not proof that the selected
+        // login was never published: the client could already have used it
+        // and restored the prior file (including the logged-out state).
+        if recovery
+            && intent.external_preimage
+            && intent.outgoing.is_none()
+            && live.auth_revision == intent.before_auth
+            && (live.config_revision == intent.before_config
+                || live.config_revision == intent.after_config)
+        {
+            return self.retire_uncertain_projection(intent, &rows);
+        }
         let incoming = intent.incoming.resolve(&rows)?;
         let outgoing = intent
             .outgoing
@@ -590,10 +602,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 || matches!(live.auth_state, codex::CodexNativeAuthState::Missing))
             && live.connection_revision() == intent.before
             && outgoing.map_or_else(
-                || {
-                    codex::live_chatgpt_account_id(&live.auth_state).is_none()
-                        || intent.external_preimage
-                },
+                || codex::live_chatgpt_account_id(&live.auth_state).is_none(),
                 |row| {
                     codex::auth_matches_account(
                         &live.auth_state,

@@ -229,6 +229,7 @@ impl CodexChatGptAuthDocument {
             return None;
         }
         if value_present(&parsed.openai_api_key)
+            || value_present(&parsed.agent_identity)
             || value_present(&parsed.personal_access_token)
             || value_present(&parsed.bedrock_api_key)
         {
