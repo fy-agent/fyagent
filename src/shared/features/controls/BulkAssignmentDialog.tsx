@@ -491,14 +491,24 @@ export function BulkAssignmentDialog({
     [plan],
   );
 
-  const checkingUnchanged = Boolean(planPreview?.allUnchanged && !hasExecuted);
+  const unchangedPlanEntries = useMemo(
+    () =>
+      planPreview?.entries.filter((entry) => entry.state === "unchanged") ?? [],
+    [planPreview],
+  );
+  const checkingUnchanged = Boolean(
+    planPreview &&
+      !planPreview.hasExecutableChanges &&
+      planPreview.unchangedCount > 0 &&
+      !hasExecuted,
+  );
   const currentPlanItemsDrifted =
     plan !== null &&
     !hasExecuted &&
     !running &&
     (hasBulkAssignmentPlanPreviewDrift(plan.items, resolvedItems) ||
       (checkingUnchanged &&
-        plan.items.some((item) => {
+        unchangedPlanEntries.some(({ item }) => {
           const live = resolvedItems.unambiguousById.get(item.id);
           return (
             !live ||
@@ -642,6 +652,10 @@ export function BulkAssignmentDialog({
     [chosen, activeTarget, enabled, isTargetUninstalled],
   );
 
+  const selectionChecksUnchanged =
+    !selectionPreview.hasExecutableChanges &&
+    selectionPreview.unchangedCount > 0;
+
   const verifyUnchanged = async (
     snapshot: BulkAssignmentPlan,
     epoch: number,
@@ -680,6 +694,12 @@ export function BulkAssignmentDialog({
     !isPlanTargetUnknown &&
     !planHasLockedPendingItem &&
     unchangedVerified === true;
+  const unchangedVerifying =
+    checkingUnchanged &&
+    unchangedVerified === null &&
+    !isPlanTargetUnknown &&
+    !isPlanStale &&
+    !planHasLockedPendingItem;
   const resetPreviewState = (options?: {
     readonly preserveTarget?: SkillTargetId;
     readonly stripLockedFromSelection?: boolean;
@@ -1433,10 +1453,37 @@ export function BulkAssignmentDialog({
                       ? { preconfigureOnly: true }
                       : {}),
                   };
+                  const snapshotPreview = analyzeBulkAssignmentPlan(
+                    snapshot.items,
+                    snapshot.target,
+                    snapshot.enabled,
+                    snapshot.preconfigureOnly,
+                  );
                   setPlan(snapshot);
                   setUnchangedVerified(null);
-                  if (selectionPreview.allUnchanged && !isTargetUnknown) {
-                    void verifyUnchanged(snapshot, executionEpochRef.current);
+                  if (
+                    !snapshotPreview.hasExecutableChanges &&
+                    snapshotPreview.unchangedCount > 0 &&
+                    !isTargetUnknown
+                  ) {
+                    const unchangedIds = new Set(
+                      snapshotPreview.entries
+                        .filter((entry) => entry.state === "unchanged")
+                        .map((entry) => entry.item.id),
+                    );
+                    const unchangedPlan: BulkAssignmentPlan =
+                      unchangedIds.size === snapshot.items.length
+                        ? snapshot
+                        : {
+                            ...snapshot,
+                            items: snapshot.items.filter((item) =>
+                              unchangedIds.has(item.id),
+                            ),
+                          };
+                    void verifyUnchanged(
+                      unchangedPlan,
+                      executionEpochRef.current,
+                    );
                   }
                   setPlanInstallSnapshot({
                     target: activeTarget,
@@ -1583,22 +1630,24 @@ export function BulkAssignmentDialog({
           {!hasExecuted && !planPreview.hasExecutableChanges ? (
             <InlineNotice
               tone={
-                checkingUnchanged && unchangedVerified === false
+                checkingUnchanged && !unchangedMatches && !unchangedVerifying
                   ? "warning"
                   : "info"
               }
             >
-              {planPreview.allUnchanged
+              {checkingUnchanged
                 ? unchangedMatches
-                  ? "已保存的配置相同，无需更改"
-                  : unchangedVerified === null &&
-                      !isPlanTargetUnknown &&
-                      !isPlanStale
+                  ? planPreview.allUnchanged
+                    ? "已保存的配置相同，无需更改"
+                    : planPreview.conflictCount === 0
+                      ? "已保存的配置相同，无需更改；只读项将跳过。"
+                      : "已保存的配置相同，无需更改；其余只读或冲突项已跳过。"
+                  : unchangedVerifying
                     ? "正在核对已保存的配置…"
                     : "无法核对已保存的配置，未做更改。请刷新后重新预览。"
                 : planPreview.allReadOnly
                   ? "所选条目在当前目标上均为只读，无法写入更改。"
-                  : "本次无可执行变更（所选条目均为无需更改或只读），已禁用执行。"}
+                  : "本次无可执行变更（所选条目均为只读或冲突），已禁用执行。"}
             </InlineNotice>
           ) : null}
 
@@ -1669,6 +1718,9 @@ export function BulkAssignmentDialog({
               const showSecondaryId = item.id !== displayName;
               const resultKey = bulkAssignmentResultKey(item.id, plan.target);
               const itemResult = resultTracker?.byKey[resultKey];
+              const previewEntry = planPreview.entries.find(
+                (entry) => entry.item.id === item.id,
+              );
               const statusText = itemResult
                 ? formatResultStatusLabel(
                     itemResult,
@@ -1677,15 +1729,15 @@ export function BulkAssignmentDialog({
                   )
                 : hasExecuted
                   ? "结果待核对：未收到该项状态返回，请先点击「刷新核对」"
-                  : checkingUnchanged && !unchangedMatches
+                  : checkingUnchanged &&
+                      !unchangedMatches &&
+                      previewEntry?.state === "unchanged"
                     ? "管理库记录相同，实际配置待核对"
                     : formatPreviewStatusLabel(
                         item,
                         plan,
                         currentPlanTargetInstallState ?? "compat_unprovided",
-                        planPreview.entries.find(
-                          (entry) => entry.item.id === item.id,
-                        )?.state === "conflict",
+                        previewEntry?.state === "conflict",
                         isPreviewOnly,
                       );
 
@@ -1970,7 +2022,7 @@ export function BulkAssignmentDialog({
                 ? `（含筛选隐藏 ${hiddenSelectedCount} 项）`
                 : ""}
               {" · "}本次将变更 {selectionPreview.netChangeCount} 项 ·{" "}
-              {selectionPreview.allUnchanged ? "待核对" : "无需更改"}{" "}
+              {selectionChecksUnchanged ? "待核对" : "无需更改"}{" "}
               {selectionPreview.unchangedCount} 项
               {selectionPreview.readOnlyCount > 0
                 ? ` · 只读跳过 ${selectionPreview.readOnlyCount} 项`
@@ -2009,9 +2061,13 @@ export function BulkAssignmentDialog({
             <InlineNotice tone="info">
               {selectionPreview.allUnchanged
                 ? "管理库中没有待改动的项目，请预览核对已保存的配置。"
-                : selectionPreview.allReadOnly
-                  ? "所选条目在当前目标上均为只读，无法写入更改。"
-                  : "所选条目均无需更改或为只读，无法执行写入。"}
+                : selectionChecksUnchanged
+                  ? selectionPreview.readOnlyCount > 0
+                    ? "管理库中没有待改动的项目（只读项将跳过），请预览核对已保存的配置。"
+                    : "管理库中没有待改动的项目，请预览核对已保存的配置。"
+                  : selectionPreview.allReadOnly
+                    ? "所选条目在当前目标上均为只读，无法写入更改。"
+                    : "所选条目均为只读或冲突，无法执行写入。"}
             </InlineNotice>
           ) : null}
 
