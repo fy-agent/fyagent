@@ -215,6 +215,9 @@ export function ExperimentalSubscriptionRiskGate({
           此方式属于非官方兼容方案，通过 FyAgent
           本机代理转发订阅请求，不承诺厂商官方支持、永久可用、固定额度或账号免受限制。
         </InlineNotice>
+        <InlineNotice tone="warning">
+          换用其他账号时，点击「确认风险并继续」会立即暂停该软件原账号的订阅转发。取消后续配置也不会自动恢复。要继续使用原账号，请重新选择并确认。
+        </InlineNotice>
         <ul className="fy-models-muted">
           <li>
             后台运行依赖：使用期间请保持 FyAgent

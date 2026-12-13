@@ -367,12 +367,20 @@ impl UserConfigWrite {
                     _ => "修改 MCP 服务配置或启用范围",
                 };
                 for target in McpTargetId::all() {
-                    if row
-                        .0
-                        .iter()
-                        .chain(next.iter())
-                        .any(|s| s.apps.is_enabled_for_target(&target))
-                    {
+                    let enabled = |server: &McpServer| server.apps.is_enabled_for_target(&target);
+                    let previous = row.0.as_ref().is_some_and(enabled);
+                    let desired = next.as_ref().is_some_and(enabled);
+                    if desired && !mcp::target_ready_for_assignment(target)? {
+                        // Keeping a historical library association is not
+                        // permission to recreate an absent client directory.
+                        if previous {
+                            continue;
+                        }
+                        return Err(AppError::Conflict(
+                            "目标软件还未就绪。请先只保存服务，或在分配时选择仅保存预配置。".into(),
+                        ));
+                    }
+                    if previous || desired {
                         targets.push(target);
                         apps.push(target.as_str().to_owned());
                         let path = mcp::live_config_path(target)?;
@@ -571,6 +579,17 @@ impl UserConfigWrite {
         let change = &plan.record;
         let document = json!(change);
         let commit = || {
+            if let Self::McpUpsert { server, .. } = self {
+                for target in &change.targets {
+                    if server.apps.is_enabled_for_target(target)
+                        && !mcp::target_ready_for_assignment(*target)?
+                    {
+                        return Err(AppError::Conflict(
+                            "目标软件的安装状态已变化，请刷新后再试。".into(),
+                        ));
+                    }
+                }
+            }
             // Checkpoint each writer receipt before SQLite can commit. A crash
             // after this commit can be reconciled against the staged hashes.
             for path in &change.paths {

@@ -6,7 +6,10 @@ import {
   isManagedOpenCodeProvider,
   type ModelWriteTarget,
 } from "../../shared/features/models";
-import { ExperimentalSubscriptionBindings } from "../../shared/features/controls/ExperimentalSubscriptionBindings";
+import {
+  ExperimentalSubscriptionBindings,
+  restoreSubscriptionProxy,
+} from "../../shared/features/controls/ExperimentalSubscriptionBindings";
 import { ExperimentalSubscriptionExit } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
@@ -58,7 +61,9 @@ export function OpenCodeSubscriptionRestore({
       onUnconfirmed();
     };
     try {
-      await ports.opencodeModels.restoreManagedProxy();
+      await restoreSubscriptionProxy(queries, "opencode", () =>
+        ports.opencodeModels.restoreManagedProxy(),
+      );
       await Promise.all([
         queries.invalidateQueries({
           queryKey: featureKeys.openCodeModelSnapshot,

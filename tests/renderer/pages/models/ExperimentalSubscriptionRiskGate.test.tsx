@@ -225,7 +225,7 @@ describe("Experimental subscription billing identity helpers and fail-closed ris
     ).toBe("本机转发可用（其他原生登录需重新登录）");
     expect(
       formatExperimentalAccountHealth({ health: "ready", proxyReady: false }),
-    ).toBe("仅原生登录可用，本机转发未就绪");
+    ).toBe("本机转发未就绪");
     expect(
       formatExperimentalAccountHealth({
         health: "ready",
@@ -244,7 +244,7 @@ describe("Experimental subscription billing identity helpers and fail-closed ris
         baseOpenAiAccount({ health: "ready", proxyReady: false }),
         "opt_in_with_consent",
       ),
-    ).toBe("（仅原生登录，本机转发未就绪）");
+    ).toBe("（本机转发未就绪）");
     expect(
       formatExperimentalAccountOptionSuffix(
         baseOpenAiAccount({ billingIdentity: undefined, proxyReady: true }),
@@ -292,7 +292,9 @@ describe("Experimental subscription billing identity helpers and fail-closed ris
       name: "实验性订阅 · 风险确认",
     });
     expect(dialog).toHaveTextContent("工作区与成员标识未识别");
-    expect(dialog).toHaveTextContent(/换用其他账号.*立即暂停.*取消后续配置.*不会自动恢复/);
+    expect(dialog).toHaveTextContent(
+      /换用其他账号.*立即暂停.*取消后续配置.*不会自动恢复/,
+    );
     expect(dialog).toHaveTextContent(/账号与认证/);
     expect(dialog).not.toHaveTextContent("person@example.com");
     expect(within(dialog).getByRole("checkbox")).toBeDisabled();
@@ -322,7 +324,9 @@ describe("Experimental subscription billing identity helpers and fail-closed ris
       </TooltipProvider>,
     );
 
-    expect(dialog).toHaveTextContent("仅原生登录可用，本机转发未就绪");
+    expect(dialog).toHaveTextContent("本机转发未就绪");
+    expect(dialog).toHaveTextContent("稍后刷新");
+    expect(dialog).not.toHaveTextContent(/仅原生登录|仅可用于原生登录/);
     expect(within(dialog).getByRole("checkbox")).toBeDisabled();
     expect(
       within(dialog).getByRole("button", { name: "确认风险并继续" }),

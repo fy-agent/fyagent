@@ -87,7 +87,7 @@ fn installed_skill(id: &str, directory: &str, claude_enabled: bool) -> Installed
     }
 }
 
-fn write_ssot_skill(directory: &str) {
+fn write_ssot_skill(directory: &str) -> std::path::PathBuf {
     let dir = SkillService::get_ssot_dir()
         .expect("resolve skills SSOT dir")
         .join(directory);
@@ -97,6 +97,7 @@ fn write_ssot_skill(directory: &str) {
         format!("---\nname: {directory}\ndescription: Test skill\n---\n"),
     )
     .expect("write SKILL.md");
+    dir.join("SKILL.md")
 }
 
 #[test]
@@ -160,7 +161,17 @@ fn profile_snapshot_apply_roundtrip_restores_configuration() {
         .save_mcp_server(&mcp_server("m2", false))
         .expect("save mcp m2");
 
-    write_ssot_skill("test-skill");
+    // 启用中的复制模式必须已有与 SSOT 一致的投影，缺失副本表示外部漂移。
+    let source = write_ssot_skill("test-skill");
+    let original = fs::read(&source).expect("read original skill");
+    let live_skill = claude_dir.join("skills/test-skill");
+    let live_manifest = live_skill.join("SKILL.md");
+    fs::create_dir_all(&live_skill).expect("create Claude skill directory");
+    fs::copy(&source, &live_manifest).expect("seed Claude skill copy");
+    assert_eq!(
+        fs::read(&live_manifest).expect("read Claude copy"),
+        original
+    );
     state
         .db
         .save_skill(&installed_skill("local:test-skill", "test-skill", true))
@@ -206,6 +217,14 @@ fn profile_snapshot_apply_roundtrip_restores_configuration() {
     McpService::toggle_app(&state, "m2", AppType::Claude, true).expect("enable m2");
     SkillService::toggle_app(&state.db, "local:test-skill", &AppType::Claude, false)
         .expect("disable skill");
+    assert!(matches!(
+        fs::symlink_metadata(&live_skill),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ));
+    assert_eq!(
+        fs::read(&source).expect("read disabled skill source"),
+        original
+    );
     PromptService::enable_prompt(&state, AppType::Claude, "pr2").expect("enable pr2");
 
     // ---- 应用项目 A（Claude 组）：只复原 Claude 侧 ----
@@ -240,6 +259,14 @@ fn profile_snapshot_apply_roundtrip_restores_configuration() {
     assert!(
         skills.get("local:test-skill").expect("skill").apps.claude,
         "skill re-enabled"
+    );
+    assert_eq!(
+        fs::read(&live_manifest).expect("read restored Claude skill"),
+        original
+    );
+    assert_eq!(
+        fs::read(&source).expect("read restored skill source"),
+        original
     );
 
     let prompts = state
@@ -393,7 +420,10 @@ fn shared_profile_sides_are_isolated_and_mergeable() {
 fn profile_apply_reports_dangling_references_and_continues() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
     reset_test_fs();
-    let _home = ensure_test_home();
+    let home = ensure_test_home();
+    let claude_dir = home.join(".claude");
+    fs::create_dir_all(&claude_dir).expect("create Claude configuration directory");
+    fs::write(claude_dir.join("settings.json"), "{}").expect("seed Claude settings");
 
     let state = create_test_state().expect("create test state");
 
@@ -433,6 +463,12 @@ fn profile_apply_reports_dangling_references_and_continues() {
         servers.get("m1").expect("m1").apps.claude,
         "m1 enabled despite warnings"
     );
+    let live: serde_json::Value = serde_json::from_slice(
+        &fs::read(home.join(".claude.json")).expect("read live MCP configuration"),
+    )
+    .expect("parse live MCP configuration");
+    assert_eq!(live["mcpServers"]["m1"], servers["m1"].server);
+    assert!(live["mcpServers"].get("ghost-mcp").is_none());
 
     // best-effort 完成后仍标记为所属分组的当前项目
     assert_eq!(

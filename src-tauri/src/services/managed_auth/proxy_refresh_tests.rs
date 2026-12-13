@@ -1118,3 +1118,18 @@ fn interrupted_first_login_never_loses_the_vault_handle_across_an_empty_restore(
     }
     assert!(interrupted > 0);
 }
+
+impl ManagedAuthService<MemorySecretBackend> {
+    pub(crate) fn simulate_unknown_proxy_exchange(
+        &self,
+        credential: CredentialRecord,
+        rejected: &str,
+    ) {
+        let result = runtime().block_on(self.resolve_credential_access_with(
+            credential,
+            Some(rejected),
+            |_, _| async { Err(ProxyRefreshFailure::Unknown) },
+        ));
+        assert!(result.is_err());
+    }
+}

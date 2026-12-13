@@ -6,7 +6,10 @@ import {
   type PendingAssignment,
 } from "../../../features/change-snapshots";
 
+const MAX_OPERATIONS = 512;
 const uuid = z.string().check(z.refine(isChangeSnapshotId));
+const indexInt = z.int().check(z.minimum(0), z.maximum(MAX_OPERATIONS - 1));
+const missingInt = z.int().check(z.minimum(0), z.maximum(MAX_OPERATIONS));
 const pending = z.strictObject({
   operationId: uuid,
   targetId: z.enum(["mcp.bulk", "mcp.toggle", "skill.bulk"]),
@@ -19,6 +22,8 @@ const pending = z.strictObject({
     "unchanged",
   ]),
   snapshotId: z.nullable(uuid),
+  changedIndices: z.array(indexInt).check(z.maxLength(MAX_OPERATIONS)),
+  missingCount: missingInt,
   operations: z
     .array(
       z.strictObject({
@@ -27,11 +32,58 @@ const pending = z.strictObject({
         enabled: z.boolean(),
       }),
     )
-    .check(z.minLength(1), z.maxLength(512)),
+    .check(z.maxLength(MAX_OPERATIONS)),
 });
 
 function invalid(): never {
   throw new Error("暂时无法核对上一次分配，请刷新后再试");
+}
+
+function parseRow(
+  row: z.infer<typeof pending>,
+  expectedKind?: "mcp" | "skill",
+): PendingAssignment {
+  const isSkill = row.targetId === "skill.bulk";
+  if (expectedKind !== undefined && (expectedKind === "skill") !== isSkill) {
+    invalid();
+  }
+  const total = row.operations.length + row.missingCount;
+  if (
+    total < 1 ||
+    total > MAX_OPERATIONS ||
+    (row.missingCount > 0 && row.state !== "conflict") ||
+    (row.targetId === "mcp.toggle" && total !== 1) ||
+    (row.state === "confirmed") !== (row.snapshotId !== null)
+  ) {
+    invalid();
+  }
+  if (row.state === "confirmed") {
+    if (row.changedIndices.length === 0) invalid();
+    let previous = -1;
+    for (const idx of row.changedIndices) {
+      if (idx <= previous || idx >= row.operations.length) invalid();
+      previous = idx;
+    }
+  } else if (row.changedIndices.length !== 0) {
+    invalid();
+  }
+  const targets = new Set<string>(isSkill ? SKILL_TARGET_IDS : MCP_TARGET_IDS);
+  const cells = new Set<string>();
+  const operations = row.operations.map(({ id, target, enabled }) => {
+    const cell = JSON.stringify([id, target]);
+    if (!id.trim() || !targets.has(target) || cells.has(cell)) invalid();
+    cells.add(cell);
+    return {
+      id,
+      target: target as PendingAssignment["operations"][number]["target"],
+      enabled,
+    };
+  });
+  return {
+    ...row,
+    operations,
+    changedIndices: [...row.changedIndices],
+  };
 }
 
 export async function pendingAssignments(
@@ -43,42 +95,66 @@ export async function pendingAssignments(
     .safeParse(await invoke<unknown>("list_pending_assignments", { kind }));
   if (!result.success) invalid();
   const seen = new Set<string>();
-  const targets = new Set<string>(
-    kind === "mcp" ? MCP_TARGET_IDS : SKILL_TARGET_IDS,
-  );
   return result.data.map((row) => {
-    const cells = new Set<string>();
-    if (
-      seen.has(row.operationId) ||
-      (kind === "skill") !== (row.targetId === "skill.bulk") ||
-      (row.targetId === "mcp.toggle" && row.operations.length !== 1) ||
-      (row.state === "confirmed") !== (row.snapshotId !== null)
-    )
-      invalid();
+    if (seen.has(row.operationId)) invalid();
     seen.add(row.operationId);
-    const operations = row.operations.map(({ id, target, enabled }) => {
-      const cell = JSON.stringify([id, target]);
-      if (!id.trim() || !targets.has(target) || cells.has(cell)) invalid();
-      cells.add(cell);
-      return {
-        id,
-        target: target as PendingAssignment["operations"][number]["target"],
-        enabled,
-      };
-    });
-    return { ...row, operations };
+    return parseRow(row, kind);
   });
 }
+
+const deliveryKey = z.string().check(z.regex(/^[0-9a-f]{64}$/));
+const deliveries = new WeakMap<PendingAssignment, string>();
+const delivered = z.strictObject({
+  operationId: uuid,
+  deliveryId: deliveryKey,
+  delivered: z.literal(true),
+});
 const ack = z.strictObject({
+  deliveryId: deliveryKey,
   operationId: uuid,
   acknowledged: z.literal(true),
+  record: pending,
 });
+
 export async function acknowledgeAssignment(
   operationId: string,
-): Promise<void> {
+): Promise<PendingAssignment> {
   if (!isChangeSnapshotId(operationId)) invalid();
   const result = ack.safeParse(
     await invoke<unknown>("acknowledge_assignment", { operationId }),
   );
-  if (!result.success || result.data.operationId !== operationId) invalid();
+  if (
+    !result.success ||
+    result.data.operationId !== operationId ||
+    result.data.record.operationId !== operationId ||
+    result.data.record.state === "pending_verification"
+  ) {
+    invalid();
+  }
+  const row = parseRow(result.data.record);
+  deliveries.set(row, result.data.deliveryId);
+  return row;
+}
+
+// The native journal stays discoverable until the renderer accepts this
+// exact response. A lost first reply must survive a complete application exit.
+export async function confirmAssignmentDelivery(
+  record: PendingAssignment,
+): Promise<void> {
+  const deliveryId = deliveries.get(record);
+  if (!deliveryId) invalid();
+  const operationId = record.operationId;
+  const result = delivered.safeParse(
+    await invoke<unknown>("acknowledge_assignment", {
+      operationId,
+      deliveryId,
+    }),
+  );
+  if (
+    !result.success ||
+    result.data.operationId !== operationId ||
+    result.data.deliveryId !== deliveryId
+  )
+    invalid();
+  deliveries.delete(record);
 }

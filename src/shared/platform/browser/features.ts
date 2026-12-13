@@ -1,7 +1,9 @@
 import { createIdleUpdaterSnapshot } from "../../features/app-updater-contract";
-import type {
-  ChangeSnapshotsPort,
-  ChangeSnapshotSummary,
+import {
+  isChangeSnapshotId,
+  type ChangeSnapshotsPort,
+  type ChangeSnapshotSummary,
+  type PendingAssignment,
 } from "../../features/change-snapshots";
 import type { FeaturePorts } from "../../features/ports";
 import type { UsageQuotaPort } from "../../features/usage-quota";
@@ -77,6 +79,14 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
     const suffix = previewSequence.toString(16).padStart(12, "0");
     return `11111111-1111-4111-8111-${suffix}`;
   };
+  const recordedOperations = new Map<string, PendingAssignment>();
+  const rememberOperation = (record: PendingAssignment) => {
+    recordedOperations.set(record.operationId, record);
+    if (recordedOperations.size > 128) {
+      const oldest = recordedOperations.keys().next().value;
+      if (oldest !== undefined) recordedOperations.delete(oldest);
+    }
+  };
 
   return {
     previewLegacyCleanup: rejectNativeOnly,
@@ -131,7 +141,19 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
     assign: rejectNativeOnly,
     verifyAssignment: rejectNativeOnly,
     pendingAssignments: async () => [],
-    acknowledgeAssignment: async () => undefined,
+    acknowledgeAssignment: async (operationId) => {
+      if (!isChangeSnapshotId(operationId)) {
+        throw new Error("暂时无法核对上一次分配，请刷新后再试");
+      }
+      const recorded = recordedOperations.get(operationId);
+      if (!recorded) return null;
+      recordedOperations.delete(operationId);
+      return {
+        ...recorded,
+        operations: recorded.operations.map((op) => ({ ...op })),
+        changedIndices: [...recorded.changedIndices],
+      };
+    },
     lookupAssignment: rejectNativeOnly,
     batchToggleSkillApp: async (args) => {
       const ops = args.operations?.length
@@ -159,6 +181,22 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         canUndo: true,
         undoneAt: null,
       });
+      if (isChangeSnapshotId(args.operationId)) {
+        rememberOperation({
+          operationId: args.operationId,
+          targetId: "skill.bulk",
+          operations: ops.map(({ id, target, enabled }) => ({
+            id,
+            target,
+            enabled,
+          })),
+          changedIndices: ops.map((_, index) => index),
+          missingCount: 0,
+          preconfigureOnly: false,
+          state: "confirmed",
+          snapshotId,
+        });
+      }
       return { snapshotId };
     },
     batchToggleMcpApp: async (args) => {
@@ -187,6 +225,22 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         canUndo: true,
         undoneAt: null,
       });
+      if (isChangeSnapshotId(args.operationId)) {
+        rememberOperation({
+          operationId: args.operationId,
+          targetId: "mcp.bulk",
+          operations: ops.map(({ id, target, enabled }) => ({
+            id,
+            target,
+            enabled,
+          })),
+          changedIndices: ops.map((_, index) => index),
+          missingCount: 0,
+          preconfigureOnly: false,
+          state: "confirmed",
+          snapshotId,
+        });
+      }
       return { snapshotId };
     },
   };

@@ -622,7 +622,7 @@ export function formatExperimentalAccountHealth(
   if (proxyReady === false) {
     switch (health) {
       case "ready":
-        return "仅原生登录可用，本机转发未就绪";
+        return "本机转发未就绪";
       case "requires_reauth":
         return "本机转发需要重新登录";
       case "checking":
@@ -665,7 +665,7 @@ export function formatExperimentalAccountOptionSuffix(
   }
   switch (account.health) {
     case "ready":
-      return "（仅原生登录，本机转发未就绪）";
+      return "（本机转发未就绪）";
     case "requires_reauth":
       return "（本机转发需重新登录）";
     case "checking":
@@ -700,7 +700,7 @@ export function formatExperimentalBillingBlockMessage(
     return `此账号当前未就绪本机转发，且暂无法识别${markerName}，不能进入风险确认。下一步：请前往「账号与认证」为本机代理重新登录该账号，并在登录核对页核对${markerName}后返回刷新；${fallback}`;
   }
   if (account.health === "ready") {
-    return `此账号当前仅可用于原生登录，本机转发用途未就绪，不能进入风险确认。下一步：请前往「账号与认证」为本机代理登录该账号，完成后返回刷新订阅账号；${fallback}`;
+    return `此账号的本机转发未就绪，暂不能进入风险确认。请稍后刷新订阅账号。如果仍不可用，请在「账号与认证」检查本机转发状态，${fallback}`;
   }
   if (account.health === "requires_reauth") {
     return `此账号的本机转发登录已过期，暂不能进入风险确认。下一步：请前往「账号与认证」重新登录本机代理用途，完成后返回刷新订阅账号；${fallback}`;

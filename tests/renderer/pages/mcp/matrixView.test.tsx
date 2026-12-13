@@ -9,6 +9,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetBulkAssignmentPendingLocks } from "@/shared/features/bulk-assignment";
 import { McpPage } from "@/pages/mcp/Page";
 import {
   getUndoToastsSnapshot,
@@ -21,6 +22,7 @@ import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 afterEach(() => {
   cleanup();
   resetUndoToastStore();
+  resetBulkAssignmentPendingLocks();
 });
 
 function mcpFixture(
@@ -38,6 +40,318 @@ function mcpFixture(
 }
 
 describe("McpPage assignment matrix view", () => {
+  it.each(["confirmed", "unchanged", "conflict", "recovered", "lost"] as const)(
+    "原生写入后按最终回执逐格计数，确认丢失时不得先发撤销（%s）",
+    async (scenario) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+      const snapshotId = "22222222-2222-4222-8222-222222222222";
+      let written = false;
+      ports.mcp.getAll = vi.fn(async () => ({
+        alpha: mcpFixture("alpha", "Alpha", written ? ["codex"] : []),
+        bravo: mcpFixture("bravo", "Bravo", written ? ["claude"] : []),
+      }));
+      const state =
+        scenario === "recovered" || scenario === "lost"
+          ? "confirmed"
+          : scenario;
+      const row = (operationId: string) => ({
+        operationId,
+        targetId: "mcp.bulk" as const,
+        state,
+        snapshotId: state === "confirmed" ? snapshotId : null,
+        missingCount: 0,
+        preconfigureOnly: false,
+        // ACK 顺序可以与提交相反，只有 Bravo 实际发生了变化。
+        operations: [
+          { id: "bravo", target: "claude" as const, enabled: true },
+          { id: "alpha", target: "codex" as const, enabled: true },
+        ],
+        changedIndices: state === "confirmed" ? [0] : [],
+      });
+      const write = vi.fn<typeof ports.changeSnapshots.batchToggleMcpApp>(
+        async (args) => {
+          written = true;
+          if (scenario === "recovered") {
+            ports.changeSnapshots.pendingAssignments = async () => [
+              row(args.operationId!),
+            ];
+            throw new Error("未收到回执");
+          }
+          return state === "unchanged"
+            ? { snapshotId: null, changedIndices: [] }
+            : {
+                snapshotId,
+                changedIndices: [
+                  args.operations!.findIndex((op) => op.id === "bravo"),
+                ],
+              };
+        },
+      );
+      ports.changeSnapshots.batchToggleMcpApp = write;
+      let loseReply = scenario === "lost";
+      const ack = vi.fn(async (id: string) => {
+        if (loseReply) {
+          loseReply = false;
+          throw new Error("未收到确认");
+        }
+        return row(id);
+      });
+      ports.changeSnapshots.acknowledgeAssignment = ack;
+      render(
+        <FeatureProvider ports={ports}>
+          <McpPage />
+        </FeatureProvider>,
+      );
+      await screen.findByRole("heading", { name: "Alpha" });
+      await user.click(screen.getByRole("button", { name: "分配矩阵" }));
+      const matrix = within(
+        await screen.findByTestId("resource-assignment-matrix"),
+      );
+      for (const name of ["Alpha · Codex", "Bravo · Claude Code"])
+        await user.click(matrix.getByRole("checkbox", { name }));
+      for (const name of ["应用更改 (2)", "确认应用 (2)"])
+        await user.click(matrix.getByRole("button", { name }));
+      await waitFor(() => expect(ack).toHaveBeenCalledTimes(1));
+      if (scenario === "confirmed" || scenario === "recovered") {
+        expect(
+          await matrix.findByText("已完成 1 项 MCP 分配变更。"),
+        ).toBeVisible();
+        expect(getUndoToastsSnapshot()).toEqual([
+          expect.objectContaining({
+            snapshotId,
+            apps: ["claude"],
+            summary: expect.stringContaining(
+              scenario === "recovered" ? "Bravo" : "1 项",
+            ),
+          }),
+        ]);
+      } else {
+        if (scenario === "unchanged")
+          expect(
+            await matrix.findByText(/所选条目已是目标状态，无需更改/),
+          ).toBeVisible();
+        else
+          expect(
+            await matrix.findByRole("list", { name: "变更执行明细" }),
+          ).toBeVisible();
+        expect(getUndoToastsSnapshot()).toEqual([]);
+      }
+      if (scenario === "lost") {
+        expect(
+          matrix.getByRole("checkbox", { name: "Alpha · Codex" }),
+        ).toBeDisabled();
+        await user.click(
+          screen.getByRole("button", { name: "重新读取分配结果" }),
+        );
+        await waitFor(() => expect(ack).toHaveBeenCalledTimes(2));
+        expect(ack.mock.calls[1]).toEqual(ack.mock.calls[0]);
+        await waitFor(() =>
+          expect(
+            matrix.getByRole("checkbox", { name: "Alpha · Codex" }),
+          ).toBeEnabled(),
+        );
+        expect(getUndoToastsSnapshot()).toEqual([
+          expect.objectContaining({ snapshotId, apps: ["claude"] }),
+        ]);
+      }
+      expect(write).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    "mixed",
+    "conflict",
+    "same",
+    "same-off",
+    "unavailable",
+    "uninstalled",
+  ] as const)(
+    "确认前 A 已被外部改为目标值，只核对目标文件，净变化只计入 B（%s）",
+    async (scenario) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      const mixed = scenario === "mixed" || scenario === "conflict";
+      const snapshotId = "22222222-2222-4222-8222-222222222222";
+      mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+      const expected = scenario !== "same-off";
+      let external = !expected;
+      let replaced = false;
+      let bEnabled = false;
+      let rereadB = false;
+      ports.mcp.getAll = vi.fn(async () => {
+        if (bEnabled) rereadB = true;
+        return {
+          alpha: mcpFixture(
+            "alpha",
+            "Alpha",
+            external ? ["codex"] : [],
+            replaced ? "other" : "npx",
+          ),
+          bravo: mcpFixture("bravo", "Bravo", bEnabled ? ["claude"] : []),
+        };
+      });
+      const verify = vi.fn(async () => {
+        if (scenario === "unavailable") throw new Error("PRIVATE-PATH");
+        return scenario !== "conflict";
+      });
+      ports.changeSnapshots.verifyAssignment = verify;
+      const write = vi.fn<typeof ports.changeSnapshots.batchToggleMcpApp>(
+        async (args) => {
+          bEnabled = Boolean(
+            args.operations?.some(
+              (item) => item.id === "bravo" && item.enabled,
+            ),
+          );
+          return { snapshotId };
+        },
+      );
+      ports.changeSnapshots.batchToggleMcpApp = write;
+      render(
+        <FeatureProvider ports={ports}>
+          <McpPage />
+        </FeatureProvider>,
+      );
+      await screen.findByRole("heading", { name: "Alpha" });
+      await user.click(screen.getByRole("button", { name: "分配矩阵" }));
+      const matrix = within(
+        await screen.findByTestId("resource-assignment-matrix"),
+      );
+      await user.click(matrix.getByRole("checkbox", { name: "Alpha · Codex" }));
+      if (mixed)
+        await user.click(
+          matrix.getByRole("checkbox", { name: "Bravo · Claude Code" }),
+        );
+      const count = mixed ? 2 : 1;
+      await user.click(
+        matrix.getByRole("button", { name: `应用更改 (${count})` }),
+      );
+      external = expected;
+      if (scenario === "uninstalled")
+        mockReadiness(ports, { codex: "not_installed" });
+      await user.click(
+        matrix.getByRole("button", { name: `确认应用 (${count})` }),
+      );
+      if (scenario === "uninstalled") {
+        expect(
+          await matrix.findByRole("list", { name: "变更执行明细" }),
+        ).toHaveTextContent("软件未安装");
+        expect(verify).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() =>
+          expect(verify).toHaveBeenCalledExactlyOnceWith("mcp.bulk", {
+            ids: ["alpha"],
+            target: "codex",
+            enabled: expected,
+            expectedIdentities: {
+              alpha: expect.objectContaining({ id: "alpha" }),
+            },
+          }),
+        );
+      }
+      if (mixed) {
+        await waitFor(() =>
+          expect(write).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              operations: [
+                expect.objectContaining({
+                  id: "bravo",
+                  target: "claude",
+                  enabled: true,
+                }),
+              ],
+            }),
+          ),
+        );
+        expect(rereadB).toBe(true);
+        expect(getUndoToastsSnapshot()).toEqual([
+          expect.objectContaining({
+            snapshotId,
+            apps: ["claude"],
+            summary: expect.stringContaining("1 项"),
+          }),
+        ]);
+      } else {
+        expect(write).not.toHaveBeenCalled();
+        expect(getUndoToastsSnapshot()).toEqual([]);
+      }
+      if (
+        scenario === "mixed" ||
+        scenario === "same" ||
+        scenario === "same-off"
+      ) {
+        expect(
+          await matrix.findByText(
+            scenario === "mixed"
+              ? "已完成 1 项 MCP 分配变更。"
+              : /所选条目已是目标状态，无需更改/,
+          ),
+        ).toBeVisible();
+        expect(matrix.queryByTestId("matrix-draft-bar")).toBeNull();
+      } else {
+        const details = await matrix.findByRole("list", {
+          name: "变更执行明细",
+        });
+        expect(details).toHaveTextContent("Alpha · Codex");
+        expect(matrix.getByTestId("matrix-draft-bar")).toHaveTextContent(
+          "待变更 1 项",
+        );
+        if (scenario === "conflict") {
+          expect(details).toHaveTextContent("冲突");
+          expect(matrix.getByText(/已应用 1 项，1 项未完成/)).toBeVisible();
+          // A reverted after the conflict. A read-only retry must never write it back.
+          external = false;
+          await user.click(
+            matrix.getByRole("button", { name: "应用更改 (1)" }),
+          );
+          expect(matrix.getByText("仅核对")).toBeVisible();
+          await user.click(
+            matrix.getByRole("button", { name: "确认应用 (1)" }),
+          );
+          expect(
+            await matrix.findByRole("list", { name: "变更执行明细" }),
+          ).toHaveTextContent("分配状态已变化");
+          expect(matrix.getByTestId("matrix-draft-bar")).toHaveTextContent(
+            "待变更 1 项",
+          );
+          expect(write).toHaveBeenCalledOnce();
+          external = true;
+          verify.mockResolvedValueOnce(true);
+          await user.click(
+            matrix.getByRole("button", { name: "应用更改 (1)" }),
+          );
+          await user.click(
+            matrix.getByRole("button", { name: "确认应用 (1)" }),
+          );
+          expect(
+            await matrix.findByText(/所选条目已是目标状态，无需更改/),
+          ).toBeVisible();
+          expect(matrix.queryByTestId("matrix-draft-bar")).toBeNull();
+          expect(write).toHaveBeenCalledOnce();
+          expect(verify).toHaveBeenCalledTimes(2);
+        }
+        if (scenario === "unavailable") {
+          replaced = true;
+          await user.click(
+            matrix.getByRole("button", { name: "应用更改 (1)" }),
+          );
+          await user.click(
+            matrix.getByRole("button", { name: "确认应用 (1)" }),
+          );
+          expect(
+            await matrix.findByRole("list", { name: "变更执行明细" }),
+          ).toHaveTextContent("已变化");
+          expect(matrix.getByText("待核对")).toBeVisible();
+          expect(write).not.toHaveBeenCalled();
+          expect(verify).toHaveBeenCalledOnce();
+        }
+        expect(document.body).not.toHaveTextContent("PRIVATE-PATH");
+      }
+      expect(matrix.queryByText(/已完成 2 项/)).toBeNull();
+    },
+  );
+
   it("never calls the legacy write port from the bulk preview without receipt verification", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();

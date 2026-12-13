@@ -43,6 +43,10 @@ import {
   AssignmentFeedback,
 } from "../../shared/features/controls/AssignmentTargets";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
+import {
+  settleMatrix,
+  verifyMatrixValue,
+} from "../../shared/features/controls/matrixVerification";
 import { useAssignmentRecovery } from "../../shared/features/controls/useAssignmentRecovery";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
 import {
@@ -65,7 +69,10 @@ import {
   createBulkAssignmentOperationId,
   type BulkAssignmentItem,
 } from "../../shared/features/bulk-assignment";
-import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
+import {
+  isChangeSnapshotId,
+  type BatchToggleAssignmentResult,
+} from "../../shared/features/change-snapshots";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import {
   InstallTargetDialog,
@@ -478,8 +485,18 @@ export function SkillsPage() {
           });
           continue;
         }
-        if (Boolean(current.apps[target]) === change.enabled) {
-          applied += 1;
+        if (
+          change.verifyOnly ||
+          Boolean(current.apps[target]) === change.enabled
+        ) {
+          const failure = await verifyMatrixValue(
+            ports,
+            "skill.bulk",
+            target,
+            change,
+            bulkItem(current),
+          );
+          if (failure) failed.push(failure);
           continue;
         }
         let parsedIdentity: Record<string, unknown> | undefined;
@@ -509,9 +526,9 @@ export function SkillsPage() {
         const operationId = createBulkAssignmentOperationId();
         let writeErrorMessage: string | null = null;
         let uncommitted = false;
-        let snapshotId: string | null = null;
+        let response: BatchToggleAssignmentResult | undefined;
         try {
-          const response = await ports.changeSnapshots.batchToggleSkillApp({
+          response = await ports.changeSnapshots.batchToggleSkillApp({
             operationId,
             operations: pendingOps.map(
               ({ change, target, parsedIdentity }) => ({
@@ -522,7 +539,6 @@ export function SkillsPage() {
               }),
             ),
           });
-          snapshotId = response.snapshotId ?? null;
         } catch (error) {
           uncommitted = Boolean(
             error &&
@@ -569,20 +585,31 @@ export function SkillsPage() {
           ({ change, target, observed, identityValid }) =>
             !identityValid || observed?.apps[target] !== change.enabled,
         );
-        const recoveryState =
-          !uncommitted && (!received || mismatch)
-            ? await recovery.recoverMatrix(
-                operationId,
-                snapshotId,
-                pendingOps,
-                received,
-              )
-            : null;
+        const result = uncommitted
+          ? null
+          : await settleMatrix(
+              recovery,
+              "skill.bulk",
+              operationId,
+              pendingOps,
+              response,
+              received,
+              mismatch,
+            );
+        const snapshotId =
+          result === null
+            ? response?.snapshotId
+            : typeof result === "object" && !result.recovering
+              ? result.snapshotId
+              : null;
         const confirmedApps = new Set<SkillTargetId>();
         let batchConfirmed = 0;
 
-        for (const { change, target, observed, identityValid } of inspected) {
-          if (recoveryState === "pending_verification") {
+        for (const [
+          index,
+          { change, target, observed, identityValid },
+        ] of inspected.entries()) {
+          if (result === "pending_verification") {
             failed.push({
               itemId: change.itemId,
               targetId: target,
@@ -591,17 +618,24 @@ export function SkillsPage() {
             });
             continue;
           }
-          if (recoveryState === "confirmed" || recoveryState === "unchanged") {
-            applied++;
+          if (result === "conflict") {
+            failed.push({
+              itemId: change.itemId,
+              itemName: change.itemName,
+              targetId: target,
+              targetLabel: change.targetLabel,
+              reason: "分配结果与当前配置不一致。请核对后重新预览。",
+              ...(received ? { drifted: true } : {}),
+            });
             continue;
           }
+          if (result !== null && !result.changed.has(index)) continue;
           if (
-            recoveryState === null &&
-            writeErrorMessage === null &&
-            readbackOk &&
-            observed &&
-            identityValid &&
-            Boolean(observed.apps[target]) === change.enabled
+            result !== null ||
+            (received &&
+              observed &&
+              identityValid &&
+              Boolean(observed.apps[target]) === change.enabled)
           ) {
             applied += 1;
             batchConfirmed += 1;
@@ -630,8 +664,6 @@ export function SkillsPage() {
           }
         }
 
-        if (batchConfirmed === pendingOps.length)
-          await recovery.ack(operationId);
         if (isChangeSnapshotId(snapshotId) && batchConfirmed > 0) {
           notifyUndoableChange({
             snapshotId,

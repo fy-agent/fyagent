@@ -1141,7 +1141,7 @@ fn assignment_undo_never_erases_a_newer_toggle_with_identical_bytes() {
 #[serial_test::serial]
 fn review_499_same_value_inspection_does_not_create_a_receipt_or_overlook_drift() {
     use crate::services::{
-        batch_toggle::recorded::{acknowledge, lookup, pending, Request},
+        batch_toggle::recorded::{acknowledge, delivery_id, lookup, pending, Request},
         change_snapshot::receipts::lookup_operation,
     };
     let home = tempfile::tempdir().unwrap();
@@ -1168,10 +1168,15 @@ fn review_499_same_value_inspection_does_not_create_a_receipt_or_overlook_drift(
     let row = pending(&state, "mcp").unwrap().remove(0);
     assert_eq!(row["state"], "confirmed");
     seed(&path, "# edited\n");
-    let ack = serde_json::json!(acknowledge(&state, &receipt.operation_id).unwrap());
+    let ack = serde_json::json!(acknowledge(&state, &receipt.operation_id, None).unwrap());
     assert_eq!(ack["state"], "conflict");
     assert_eq!(ack["changedIndices"], serde_json::json!([]));
     assert!(ack["snapshotId"].is_null());
+    let restarted = AppState::new(state.db.clone());
+    assert_eq!(pending(&restarted, "mcp").unwrap(), vec![ack.clone()]);
+    assert!(acknowledge(&restarted, &receipt.operation_id, Some(&delivery_id(&row))).is_err());
+    assert_eq!(pending(&restarted, "mcp").unwrap(), vec![ack.clone()]);
+    acknowledge(&restarted, &receipt.operation_id, Some(&delivery_id(&ack))).unwrap();
     assert!(pending(&state, "mcp").unwrap().is_empty());
     assert!(!request.verify(&state).unwrap_or(false));
     let conflict = lookup(&state, &receipt.operation_id, false)
@@ -1230,7 +1235,7 @@ fn review_499_recover_when_process_exits_between_publish_and_receipt() {
 #[test]
 #[serial_test::serial]
 fn review_499_matrix_reopens_across_targets_until_readback_acknowledged() {
-    use crate::services::batch_toggle::recorded::{acknowledge, pending, Request};
+    use crate::services::batch_toggle::recorded::{acknowledge, delivery_id, pending, Request};
     let home = tempfile::tempdir().unwrap();
     let _home = HomeGuard::new(home.path());
     let state = state();
@@ -1268,9 +1273,71 @@ fn review_499_matrix_reopens_across_targets_until_readback_acknowledged() {
             {"id":"managed","target":"claude","enabled":true}
         ])
     );
-    acknowledge(&reopened, &request.operation_id).unwrap();
+    let first = acknowledge(&reopened, &request.operation_id, None).unwrap();
+    let restarted = AppState::new(state.db.clone());
+    assert_eq!(pending(&restarted, "mcp").unwrap(), vec![first]);
+    let observed = acknowledge(&reopened, &request.operation_id, None).unwrap();
+    assert!(acknowledge(&reopened, &request.operation_id, Some("wrong")).is_err());
+    acknowledge(
+        &reopened,
+        &request.operation_id,
+        Some(&delivery_id(&observed)),
+    )
+    .unwrap();
     assert!(pending(&reopened, "mcp").unwrap().is_empty());
     assert_eq!(request.execute(&reopened, &ticket).unwrap(), receipt);
     assert!(pending(&reopened, "mcp").unwrap().is_empty());
     assert_eq!(snapshot_ids(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_restart_before_first_mutation_requires_a_new_preview_without_replaying() {
+    use crate::services::{
+        batch_toggle::recorded::{lookup, Request},
+        change_snapshot::receipts::stop_after_reserving_assignment,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# prior\n");
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![operation(Codex, true, None)],
+        preconfigure_only: false,
+    };
+    let ticket = request.preview(&state).unwrap();
+    let history = snapshot_ids();
+    stop_after_reserving_assignment();
+    assert!(request.execute(&state, &ticket).is_err());
+    let restarted = AppState::new(state.db.clone());
+    let current = || {
+        lookup(&restarted, &request.operation_id, true)
+            .unwrap()
+            .unwrap()
+    };
+    let writer = crate::services::change_snapshot::assignment_lease().unwrap();
+    assert_eq!(current()["receipt"]["state"], "pending_verification");
+    drop(writer);
+    assert_eq!(current()["receipt"]["state"], "failed");
+    assert_eq!(current()["receipt"]["failedCount"], 1);
+    assert_eq!(current()["receipt"]["pendingVerificationCount"], 0);
+    let _ = request.execute(&restarted, &ticket);
+    assert_eq!(snapshot_ids(), history);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# prior\n");
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+    // An unreadable or different baseline must never infer a safe retry.
+    seed(&path, "# outside\n");
+    assert_eq!(current()["receipt"]["state"], "pending_verification");
 }

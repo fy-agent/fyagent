@@ -1,4 +1,9 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  skipToken,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useRef, useState, type ReactNode } from "react";
 
 import { Button } from "../../ui/Button";
@@ -18,6 +23,61 @@ export const bindingKeys = {
     ["fyagent", "experimental-exit", target] as const,
 };
 
+// Observe explicit management reads without fetching bindings from a model picker.
+// A paused binding can belong to a different provider on the same target.
+export function useSubscriptionSessionEpoch(
+  key: string,
+  target: ExperimentalSubscriptionTarget,
+  provider: ExperimentalSubscriptionBinding["provider"] | null,
+) {
+  const { data: paused = false } = useQuery({
+    queryKey: bindingKeys.list,
+    queryFn: skipToken,
+    select: (entries: ExperimentalSubscriptionBinding[]) =>
+      entries.some(
+        (item) =>
+          item.target === target &&
+          item.provider === provider &&
+          item.status === "paused",
+      ),
+  });
+  const [session, setSession] = useState({ key, paused, epoch: 0 });
+  if (key !== session.key || paused !== session.paused) {
+    // A new pause retires the old choice. A successful rebind must keep its receipt.
+    setSession({
+      key,
+      paused,
+      epoch: session.epoch + (key !== session.key || paused ? 1 : 0),
+    });
+  }
+  return session.epoch;
+}
+
+function retireConsent(
+  queries: QueryClient,
+  target: ExperimentalSubscriptionTarget,
+) {
+  queries.setQueryData<number>(
+    bindingKeys.session(target),
+    (previous = 0) => previous + 1,
+  );
+}
+
+// Both legacy restore commands may revoke consent even if their response is lost.
+export async function restoreSubscriptionProxy(
+  queries: QueryClient,
+  target: ExperimentalSubscriptionTarget,
+  restore: () => Promise<void>,
+) {
+  retireConsent(queries, target);
+  try {
+    await restore();
+  } finally {
+    void queries.cancelQueries({ queryKey: bindingKeys.list, exact: true });
+    void queries.invalidateQueries({ queryKey: bindingKeys.list, exact: true });
+  }
+}
+
 function describeBinding({
   target,
   provider,
@@ -26,7 +86,7 @@ function describeBinding({
   const label = `${EXPERIMENTAL_TARGET_LABELS[target]} · ${EXPERIMENTAL_PROVIDER_LABELS[provider]}`;
   if (status === "active") return `${label} 已允许本机转发。`;
   if (status === "paused")
-    return `${label} 已被暂停并阻断转发。若要恢复使用，请先重新确认风险。`;
+    return `${label} 已被暂停并阻断转发。请稍后刷新订阅状态。如需重新确认风险，请按模型页的提示操作。`;
   return `${label} 暂时无法确认转发状态。请刷新订阅状态，或直接退出。`;
 }
 
@@ -77,16 +137,13 @@ export function ExperimentalSubscriptionBindings({
     setWarning(undefined);
     try {
       // A lost receipt may still mean the target's consent has been revoked.
+      retireConsent(queries, entry.target);
       const acknowledged = await ports.experimentalSubscriptions
         .pause(entry.target)
         .then(
           (result) => result.paused,
           () => false,
         );
-      queries.setQueryData<number>(
-        bindingKeys.session(entry.target),
-        (previous = 0) => previous + 1,
-      );
       await queries.invalidateQueries({
         queryKey: bindingKeys.list,
         exact: true,

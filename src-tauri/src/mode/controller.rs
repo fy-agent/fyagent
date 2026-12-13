@@ -864,7 +864,11 @@ fn write_direct_for_exit(
 
 /// 没有应用在代理模式、Claude Desktop 也没在用模型映射时，停掉代理服务。
 async fn stop_server_if_unused(state: &AppState) {
+    // Direct-mode exits must not interrupt consumers outside the mode panel.
+    // If the database cannot tell us who still owns the listener, leave it up.
     if current::proxy_flags(PROXY_APPS).contains(&true)
+        || state.db.is_live_takeover_active().await.unwrap_or(true)
+        || crate::services::workbuddy::subscription::needs_listener(&state.db)
         || crate::claude_desktop_config::current_provider_uses_proxy(&state.db)
     {
         return;

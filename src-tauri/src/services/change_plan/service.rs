@@ -289,7 +289,7 @@ impl ChangePlanService {
         {
             if !crate::services::experimental_subscriptions::allowed(&state.db, "codex", &provider)
             {
-                return Err(ChangePlanErrorCode::InvalidTarget);
+                return Err(ChangePlanErrorCode::ManagedBindingUnavailable);
             }
         }
         let adapter = CodexProviderSwitchAdapter::for_plan(state, target_provider_id);

@@ -1132,7 +1132,17 @@ impl SkillAssignmentDomain<'_> {
                         .ok_or_else(|| AppError::Config("Skill 快照无效".into()))?
                         .digest()
                 } else {
-                    path.capture().and_then(|tree| tree.digest())
+                    // A foreign link is a known conflict, never a hash that a
+                    // caller can approve. Do not classify other read failures.
+                    path.capture()
+                        .map_err(|error| {
+                            if error.is::<super::assignment_tree::UnownedProjectionLink>() {
+                                AppError::Conflict(crate::config::display_user_path(&path.bound))
+                            } else {
+                                err(error)
+                            }
+                        })?
+                        .digest()
                 }
                 .map_err(err)?;
                 Ok((path.bound.clone(), Some(hash)))

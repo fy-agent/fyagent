@@ -24,11 +24,14 @@ import {
   releaseBulkAssignmentPendingLocks,
   resolveUndoToastForBulkAssignment,
   runTrackedBulkAssignmentExecution,
+  summarizeBulkAssignmentResults,
   subscribeBulkAssignmentInFlightLocks,
   subscribeBulkAssignmentPendingLocks,
   toAuthoritativeAssignmentStatus,
   upsertBulkAssignmentPendingLocks,
   type BackendOperationReconciliationReceipt,
+  type BatchAssignmentMutationArgs,
+  type BatchAssignmentMutationResponse,
   type BatchAssignmentOutcome,
   type BulkAssignmentInFlightLock,
   type BulkAssignmentItem,
@@ -38,7 +41,11 @@ import {
   type BulkAssignmentResult,
   type PendingVerificationReason,
 } from "../bulk-assignment";
-import { isChangeSnapshotId } from "../change-snapshots";
+import {
+  isChangeSnapshotId,
+  type AssignmentKind,
+  type PendingAssignment,
+} from "../change-snapshots";
 import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
 import {
   PRODUCT_DIRECTORY,
@@ -65,6 +72,11 @@ export interface UseBulkAssignmentActionsOptions {
   ) => void;
 }
 
+export interface MatrixVerification {
+  readonly enabledById: Map<string, boolean>;
+  results?: readonly BulkAssignmentResult[];
+}
+
 export interface BulkAssignmentDialogActions {
   readonly onExecute: (
     plan: BulkAssignmentPlan,
@@ -74,6 +86,7 @@ export interface BulkAssignmentDialogActions {
   readonly onVerifyPending: (
     plan: BulkAssignmentPlan,
     pendingIds: readonly string[],
+    matrix?: MatrixVerification,
   ) => Promise<readonly BulkAssignmentResult[]>;
   readonly onRefresh: () => Promise<void>;
 }
@@ -143,6 +156,188 @@ function formatNamedUndoSummary(
   return `已为 ${targetLabel} ${actionLabel} ${confirmedItems.length} 个 ${kind === "MCP" ? "MCP" : "Skill"}`;
 }
 
+function reconcileWithAcknowledgedRecord(
+  plan: BulkAssignmentPlan,
+  results: readonly BulkAssignmentResult[],
+  record: PendingAssignment,
+): {
+  readonly ok: boolean;
+  readonly results: BulkAssignmentResult[];
+  readonly snapshotId: string | null;
+} {
+  if (
+    record.operationId !== plan.operationId ||
+    record.preconfigureOnly !== Boolean(plan.preconfigureOnly) ||
+    record.state === "pending_verification"
+  ) {
+    return { ok: false, results: [...results], snapshotId: null };
+  }
+  const changedSet = new Set(record.changedIndices);
+  const missingCountInResults = results.filter(
+    (entry) =>
+      !record.operations.some(
+        (op) =>
+          op.id === entry.id &&
+          op.target === plan.target &&
+          op.enabled === plan.enabled,
+      ),
+  ).length;
+  const canResolveMissingAsConflict =
+    record.state === "conflict" &&
+    record.missingCount > 0 &&
+    missingCountInResults <= record.missingCount;
+  if (missingCountInResults > 0 && !canResolveMissingAsConflict) {
+    return { ok: false, results: [...results], snapshotId: null };
+  }
+  const next = results.map((entry): BulkAssignmentResult => {
+    const opIndex = record.operations.findIndex(
+      (op) =>
+        op.id === entry.id &&
+        op.target === plan.target &&
+        op.enabled === plan.enabled,
+    );
+    if (opIndex < 0) {
+      return {
+        id: entry.id,
+        name: entry.name,
+        target: plan.target,
+        status: "conflict",
+      };
+    }
+    const existingAuth = toAuthoritativeAssignmentStatus(entry.status);
+    if (record.state === "conflict" || record.state === "failed") {
+      return {
+        id: entry.id,
+        name: entry.name,
+        target: plan.target,
+        status: record.state,
+      };
+    }
+    if (existingAuth === "conflict" || existingAuth === "failed") {
+      return entry;
+    }
+    if (record.state === "confirmed") {
+      const changed = changedSet.has(opIndex);
+      return {
+        id: entry.id,
+        name: entry.name,
+        target: plan.target,
+        status: changed ? "confirmed" : "unchanged",
+        ...(changed && record.preconfigureOnly
+          ? { preconfiguredOnly: true }
+          : {}),
+      };
+    }
+    return {
+      id: entry.id,
+      name: entry.name,
+      target: plan.target,
+      status: "unchanged",
+    };
+  });
+  return {
+    ok: true,
+    results: next,
+    snapshotId: record.state === "confirmed" ? record.snapshotId : null,
+  };
+}
+
+// A single native transaction has one final receipt. Do not publish provisional
+// callbacks (or release individual locks) before that receipt is reconciled.
+async function executeWithReceipt(
+  plan: BulkAssignmentPlan,
+  targetId: AssignmentKind,
+  readItems: () => Promise<BulkAssignmentItem[]>,
+  assign: (
+    args: BatchAssignmentMutationArgs,
+  ) => Promise<BatchAssignmentMutationResponse>,
+  onResult: (result: BulkAssignmentResult) => void,
+  recovery: AssignmentRecovery | undefined,
+): Promise<BatchAssignmentOutcome> {
+  const submission: { record?: PendingAssignment; received?: boolean } = {};
+  const outcome = await executeBatchAssignmentWithSnapshot(
+    plan,
+    readItems,
+    async (args) => {
+      if (args.operationId) {
+        submission.record = {
+          operationId: args.operationId,
+          targetId,
+          preconfigureOnly: Boolean(args.preconfigureOnly),
+          operations: args.ids.map((id) => ({
+            id,
+            target: args.target,
+            enabled: args.enabled,
+          })),
+          state: "pending_verification",
+          missingCount: 0,
+          changedIndices: [],
+          snapshotId: null,
+        };
+      }
+      const reply = await assign(args);
+      submission.received = reply.operationId === args.operationId;
+      return reply;
+    },
+  );
+  const { record, received } = submission;
+  let final = outcome;
+  if (record && recovery) {
+    const acked = await recovery.afterBatch(outcome, Boolean(received), record);
+    const submitted = new Set(record.operations.map((op) => op.id));
+    const submittedResults = outcome.results.filter((row) =>
+      submitted.has(row.id),
+    );
+    const reconciled =
+      acked?.ok && acked.record
+        ? reconcileWithAcknowledgedRecord(plan, submittedResults, acked.record)
+        : null;
+    const pending =
+      outcome.pendingVerificationCount > 0 ||
+      acked?.ok === false ||
+      reconciled?.ok === false;
+    if (pending || reconciled) {
+      const verified = new Map(
+        reconciled?.results.map((result) => [result.id, result]),
+      );
+      const results = outcome.results.map((row): BulkAssignmentResult => {
+        if (!submitted.has(row.id)) return row;
+        if (!pending) return verified.get(row.id) ?? row;
+        return {
+          id: row.id,
+          name: row.name,
+          target: plan.target,
+          status: "pending_verification",
+          verificationReason:
+            outcome.submittedReadbackFailedCount ||
+            (received && outcome.committedSnapshotId)
+              ? "submitted_readback_failed"
+              : "response_lost",
+        };
+      });
+      const counts = summarizeBulkAssignmentResults(results);
+      const snapshotId = reconciled?.snapshotId ?? null;
+      const canNotifyUndo =
+        !pending &&
+        !plan.preconfigureOnly &&
+        isChangeSnapshotId(snapshotId) &&
+        counts.confirmedNetChangedCount > 0 &&
+        counts.confirmedNetChangedCount <= outcome.submittedCount;
+      final = {
+        ...outcome,
+        ...counts,
+        results,
+        changedCount: counts.confirmedNetChangedCount,
+        committedSnapshotId: pending ? outcome.committedSnapshotId : snapshotId,
+        snapshotId: canNotifyUndo ? snapshotId : null,
+        canNotifyUndo,
+      };
+    }
+  }
+  for (const row of final.results) onResult(row);
+  return final;
+}
+
 export async function resolveFreshTargetInstallState(
   ports: FeaturePorts,
   target: SkillTargetId,
@@ -209,10 +404,10 @@ export function useBulkAssignmentActions({
       setBusy(true);
       let readbackFailed = false;
       let installationChanged = false;
-      let received = false;
       try {
-        const outcome = await executeBatchAssignmentWithSnapshot(
+        const outcome = await executeWithReceipt(
           plan,
+          assignTargetId,
           readItems,
           async (args) => {
             // Re-read after the resource preflight, immediately before submission.
@@ -236,18 +431,13 @@ export function useBulkAssignmentActions({
                 { outcome: "uncommitted" },
               );
             }
-            const reply = await ports.changeSnapshots.assign(
-              assignTargetId,
-              args,
-            );
-            received = reply.operationId === plan.operationId;
-            return reply;
+            return ports.changeSnapshots.assign(assignTargetId, args);
           },
           onResult,
+          recovery,
         );
         if (installationChanged) return "installation_changed" as const;
         readbackFailed = outcome.submittedReadbackFailedCount > 0;
-        await recovery?.afterBatch(outcome, received);
         const toast = resolveUndoToastForBulkAssignment(
           plan,
           outcome,
@@ -303,9 +493,40 @@ export function useBulkAssignmentActions({
     async (
       plan: BulkAssignmentPlan,
       pendingIds: readonly string[],
+      matrix?: MatrixVerification,
     ): Promise<readonly BulkAssignmentResult[]> => {
-      if (plan.operationId && recovery?.owns(plan.operationId))
-        return recovery.verify(plan, pendingIds);
+      if (
+        plan.operationId &&
+        recovery &&
+        (matrix?.results || recovery.owns(plan.operationId))
+      ) {
+        // One native verification settles the entire operation. Keep the
+        // per-direction groups for callbacks such as WorkBuddy enablement.
+        const results =
+          matrix?.results ??
+          (matrix
+            ? await recovery.verify(
+                plan,
+                [...matrix.enabledById.keys()],
+                matrix.enabledById,
+              )
+            : await recovery.verify(plan, pendingIds));
+        if (matrix) matrix.results = results;
+        const verified = matrix
+          ? results.filter(
+              (entry) => matrix.enabledById.get(entry.id) === plan.enabled,
+            )
+          : results;
+        if (!plan.preconfigureOnly) {
+          const confirmedIds = verified
+            .filter((entry) => entry.status === "confirmed")
+            .map((entry) => entry.id);
+          if (confirmedIds.length > 0) {
+            onConfirmedActiveItems?.(confirmedIds, plan);
+          }
+        }
+        return verified;
+      }
       const receiptBox: {
         current: BackendOperationReconciliationReceipt | null;
       } = { current: null };
@@ -318,33 +539,71 @@ export function useBulkAssignmentActions({
         receiptBox.current = receipt;
         return receipt;
       };
-      const verified = await reconcilePendingAssignment(
+      let verified = await reconcilePendingAssignment(
         plan,
         pendingIds,
         readItems,
         lookup,
       );
+      const inFlight = Boolean(
+        plan.operationId && isBulkAssignmentOperationInFlight(plan.operationId),
+      );
+      const allSettled =
+        !inFlight &&
+        Boolean(plan.operationId) &&
+        verified.length === pendingIds.length &&
+        !verified.some((entry) => entry.status === "pending_verification");
+      let ackSnapshotId: string | null | undefined;
+      if (allSettled && plan.operationId && recovery) {
+        const acked = await recovery.ack(plan.operationId);
+        if (!acked.ok) {
+          return verified.map((entry) => ({
+            id: entry.id,
+            name: entry.name,
+            target: plan.target,
+            status: "pending_verification" as const,
+            verificationReason: "response_lost" as const,
+          }));
+        }
+        if (acked.record) {
+          const reconciled = reconcileWithAcknowledgedRecord(
+            plan,
+            verified,
+            acked.record,
+          );
+          if (!reconciled.ok) {
+            return verified.map((entry) => ({
+              id: entry.id,
+              name: entry.name,
+              target: plan.target,
+              status: "pending_verification" as const,
+              verificationReason: "response_lost" as const,
+            }));
+          }
+          verified = reconciled.results;
+          ackSnapshotId = reconciled.snapshotId;
+        }
+      }
       try {
         await refresh();
       } catch {
         /* Preserve reconciled status even if query invalidation fails. */
       }
-      const inFlight = Boolean(
-        plan.operationId && isBulkAssignmentOperationInFlight(plan.operationId),
-      );
       if (!plan.preconfigureOnly && !inFlight) {
         const confirmedItems = verified.filter(
           (entry) => entry.status === "confirmed",
         );
         if (confirmedItems.length > 0) {
           const receipt = receiptBox.current;
-          if (
-            receipt !== null &&
-            receipt.operationId === plan.operationId &&
-            isChangeSnapshotId(receipt.snapshotId)
-          ) {
+          const resolvedSnapshotId =
+            ackSnapshotId !== undefined
+              ? ackSnapshotId
+              : receipt !== null && receipt.operationId === plan.operationId
+                ? receipt.snapshotId
+                : null;
+          if (isChangeSnapshotId(resolvedSnapshotId)) {
             notifyUndoableChange({
-              snapshotId: receipt.snapshotId,
+              snapshotId: resolvedSnapshotId,
               summary: formatNamedUndoSummary(
                 kind,
                 plan.target,
@@ -360,13 +619,6 @@ export function useBulkAssignmentActions({
           );
         }
       }
-      if (
-        !inFlight &&
-        plan.operationId &&
-        verified.length === pendingIds.length &&
-        !verified.some((entry) => entry.status === "pending_verification")
-      )
-        await recovery?.ack(plan.operationId);
       return verified;
     },
     [kind, onConfirmedActiveItems, ports, readItems, refresh, recovery],
@@ -475,7 +727,6 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         items: [toBulkItem(server)],
         ...(preconfigureOnly ? { preconfigureOnly: true } : {}),
       };
-      let received = false;
       const outcomeBox: { current: BatchAssignmentOutcome | null } = {
         current: null,
       };
@@ -483,23 +734,18 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         kind,
         plan,
         execute: async (trackedPlan, onResult) => {
-          outcomeBox.current = await executeBatchAssignmentWithSnapshot(
+          const targetId = kind === "MCP" ? "mcp.toggle" : "skill.bulk";
+          outcomeBox.current = await executeWithReceipt(
             trackedPlan,
+            targetId,
             readItems,
-            async (args) => {
-              const reply = await ports.changeSnapshots.assign(
-                kind === "MCP" ? "mcp.toggle" : "skill.bulk",
-                args,
-              );
-              received = reply.operationId === trackedPlan.operationId;
-              return reply;
-            },
+            (args) => ports.changeSnapshots.assign(targetId, args),
             onResult,
+            recovery,
           );
         },
       });
       const outcome = outcomeBox.current;
-      if (outcome) await recovery?.afterBatch(outcome, received);
       if (outcome && outcome.submittedReadbackFailedCount > 0) {
         void refresh().catch(() => {});
       } else {
@@ -762,7 +1008,19 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         recovery &&
         serverPendingLocks.some((lock) => recovery.owns(lock.operationId))
       ) {
-        await recovery.scan();
+        const settled = await recovery.scan();
+        for (const record of settled.values()) {
+          if (record.state !== "confirmed" || record.preconfigureOnly) continue;
+          const workbuddyConfirmed = record.changedIndices.some((idx) => {
+            const op = record.operations[idx];
+            return (
+              op?.id === serverId &&
+              op.target === "workbuddy" &&
+              op.enabled === true
+            );
+          });
+          if (workbuddyConfirmed) onWorkBuddyConfirmed?.(serverId);
+        }
         return;
       }
       const relevantOperationIds = new Set(
@@ -821,10 +1079,12 @@ export function useSingleAssignmentAction<T extends SingleResource>({
             new Set(lockIds),
           );
           const currentInFlight = getBulkAssignmentInFlightLocksSnapshot();
-          const keysToRelease: string[] = [];
+          const candidateKeysToRelease: string[] = [];
+          const candidateLocksToRelease: BulkAssignmentPendingLock[] = [];
           const locksToRetain: BulkAssignmentPendingLock[] = [];
-          const batchActiveConfirmed: BulkAssignmentResult[] = [];
+          const settledEntries: BulkAssignmentResult[] = [];
           const returnedIds = new Set<string>();
+          let batchStillPendingForServer = 0;
 
           for (const entry of merged.ordered) {
             returnedIds.add(entry.id);
@@ -837,7 +1097,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
               Object.prototype.hasOwnProperty.call(currentInFlight, lock.key)
             ) {
               locksToRetain.push(lock);
-              if (entry.id === serverId) stillPending += 1;
+              if (entry.id === serverId) batchStillPendingForServer += 1;
               continue;
             }
 
@@ -848,11 +1108,71 @@ export function useSingleAssignmentAction<T extends SingleResource>({
                   ? "response_lost"
                   : (entry.verificationReason ?? lock.reason);
               locksToRetain.push({ ...lock, reason: nextReason });
-              if (entry.id === serverId) stillPending += 1;
+              if (entry.id === serverId) batchStillPendingForServer += 1;
               continue;
             }
 
-            keysToRelease.push(lock.key);
+            candidateKeysToRelease.push(lock.key);
+            candidateLocksToRelease.push(lock);
+            settledEntries.push(entry);
+          }
+
+          for (const lockId of lockIds) {
+            if (returnedIds.has(lockId)) continue;
+            if (lockId === serverId) batchStillPendingForServer += 1;
+          }
+
+          const releaseKeySet = new Set(candidateKeysToRelease);
+          const readyToAck = Boolean(
+            lockPlan.operationId &&
+              candidateKeysToRelease.length === lockIds.length &&
+              !isBulkAssignmentOperationInFlight(lockPlan.operationId) &&
+              !Object.values(getBulkAssignmentPendingLocksSnapshot()).some(
+                (lock) =>
+                  lock.operationId === lockPlan.operationId &&
+                  !releaseKeySet.has(lock.key),
+              ),
+          );
+
+          let finalEntries = settledEntries;
+          let ackSnapshotId: string | null | undefined;
+          let ackFailedForBatch = false;
+          if (readyToAck && lockPlan.operationId && recovery) {
+            const acked = await recovery.ack(lockPlan.operationId);
+            if (!acked.ok) {
+              ackFailedForBatch = true;
+            } else if (acked.record) {
+              const reconciled = reconcileWithAcknowledgedRecord(
+                lockPlan,
+                settledEntries,
+                acked.record,
+              );
+              if (!reconciled.ok) {
+                ackFailedForBatch = true;
+              } else {
+                finalEntries = reconciled.results;
+                ackSnapshotId = reconciled.snapshotId;
+              }
+            }
+          }
+
+          if (ackFailedForBatch) {
+            for (const lock of candidateLocksToRelease) {
+              locksToRetain.push({ ...lock, reason: "response_lost" });
+              if (lock.itemId === serverId) batchStillPendingForServer += 1;
+            }
+            upsertBulkAssignmentPendingLocks(locksToRetain);
+            stillPending += batchStillPendingForServer;
+            continue;
+          }
+
+          const batchActiveConfirmed: BulkAssignmentResult[] = [];
+          for (const entry of finalEntries) {
+            const lock = locksByKey.get(
+              `${lockPlan.operationId ?? ""}\u0000${lockPlan.target}\u0000${entry.id}`,
+            );
+            if (!lock) continue;
+            const authStatus = toAuthoritativeAssignmentStatus(entry.status);
             if (authStatus === "confirmed") {
               if (lock.preconfigureOnly) {
                 if (entry.id === serverId) resolvedPreconfigured += 1;
@@ -871,36 +1191,25 @@ export function useSingleAssignmentAction<T extends SingleResource>({
             }
           }
 
-          for (const lockId of lockIds) {
-            if (returnedIds.has(lockId)) continue;
-            if (lockId === serverId) stillPending += 1;
-          }
-
+          stillPending += batchStillPendingForServer;
           releaseBulkAssignmentPendingLocks(
-            keysToRelease,
+            candidateKeysToRelease,
             lockPlan.operationId,
           );
           upsertBulkAssignmentPendingLocks(locksToRetain);
-          if (
-            lockPlan.operationId &&
-            keysToRelease.length === lockIds.length &&
-            !isBulkAssignmentOperationInFlight(lockPlan.operationId) &&
-            !Object.values(getBulkAssignmentPendingLocksSnapshot()).some(
-              (lock) => lock.operationId === lockPlan.operationId,
-            )
-          ) {
-            await recovery?.ack(lockPlan.operationId);
-          }
 
           if (batchActiveConfirmed.length > 0 && !lockPlan.preconfigureOnly) {
             const receipt = receiptBox.current;
-            if (
-              receipt !== null &&
-              receipt.operationId === lockPlan.operationId &&
-              isChangeSnapshotId(receipt.snapshotId)
-            ) {
+            const resolvedSnapshotId =
+              ackSnapshotId !== undefined
+                ? ackSnapshotId
+                : receipt !== null &&
+                    receipt.operationId === lockPlan.operationId
+                  ? receipt.snapshotId
+                  : null;
+            if (isChangeSnapshotId(resolvedSnapshotId)) {
               notifyUndoableChange({
-                snapshotId: receipt.snapshotId,
+                snapshotId: resolvedSnapshotId,
                 summary: formatNamedUndoSummary(
                   kind,
                   lockPlan.target,

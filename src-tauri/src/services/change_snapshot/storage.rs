@@ -113,12 +113,22 @@ pub(super) fn lease_busy(source: &std::io::Error) -> bool {
 }
 
 pub(crate) fn lease(directory: &Path) -> Result<Lease, AppError> {
+    lease_at(directory, "writer.lock")
+}
+
+// Cover the interval between the journal reservation and final publication,
+// including the gaps between individual snapshot writer transactions.
+pub(crate) fn assignment_lease() -> Result<Lease, AppError> {
+    super::as_user(|| lease_at(&directory(), "assignment.lock"))
+}
+
+fn lease_at(directory: &Path, name: &str) -> Result<Lease, AppError> {
     let original = directory;
     let directory = &config::resolved_parent(directory)?;
     prepare_directory(directory, true)?;
     let parent = config::Parent::open(original, false)?;
     parent.verify(directory)?;
-    let path = directory.join("writer.lock");
+    let path = directory.join(name);
     check_file(&path)?;
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);

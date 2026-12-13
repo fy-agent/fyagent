@@ -588,7 +588,10 @@ fn gate507_pausing_one_target_revokes_only_its_authority_without_touching_files(
     let other = gate::grant_for_test(&state.db, &account, "codex");
     let path = fixture.home.path().join(".workbuddy/models.json");
     let original = std::fs::read(&path).unwrap();
-    let rows = || serde_json::to_value(gate::bindings(state).unwrap()).unwrap();
+    let auth =
+        crate::services::workbuddy::subscription::workbuddy_subscription_auth_for_test().unwrap();
+    let rows =
+        || serde_json::to_value(gate::bindings(state, Some(auth.as_ref())).unwrap()).unwrap();
     assert_eq!(
         rows(),
         serde_json::json!([{"provider":"openai","target":"workbuddy","status":"active"}])
@@ -604,4 +607,70 @@ fn gate507_pausing_one_target_revokes_only_its_authority_without_touching_files(
     ));
     assert!(gate::disconnect(state, "workbuddy").unwrap().restored);
     assert!(rows().as_array().unwrap().is_empty());
+}
+
+#[test]
+#[serial]
+fn gate507_exit_conflict_keeps_the_repair_path_until_verified() {
+    use crate::services::experimental_subscriptions as gate;
+    let fixture = subscription_plan_fixture();
+    let state = &fixture.state;
+    let path = fixture.home.path().join(".workbuddy/models.json");
+    let plan = ChangePlanService::plan_workbuddy_subscription(state, fixture.request()).unwrap();
+    let _ = apply(state, &plan, plan.created_at);
+    let original = std::fs::read(&path).unwrap();
+    let mut edited: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    edited["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m["id"] == "probe-model")
+        .unwrap()["note"] = "retained".into();
+    std::fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+    let result = gate::disconnect(state, "workbuddy").unwrap();
+    assert!(result.disconnected && !result.restored);
+    let observed = subscription::read_subscription_source(state).unwrap();
+    let mut next = fixture.request();
+    next.model_id = "another-model".into();
+    next.expected_revision = observed.revision;
+    next.expected_binding_version = observed.binding_version;
+    assert!(ChangePlanService::plan_workbuddy_subscription(state, next).is_err());
+    assert!(subscription::binding_state(state).unwrap().is_some());
+    std::fs::write(&path, original).unwrap();
+    assert!(gate::disconnect(state, "workbuddy").unwrap().restored);
+    assert!(subscription::binding_state(state).unwrap().is_none());
+    assert!(!gate::disconnect(state, "workbuddy").unwrap().restored);
+}
+
+#[test]
+#[serial]
+fn gate507_live_projection_cannot_claim_an_unresolved_exchange_is_active() {
+    use crate::services::experimental_subscriptions as gate;
+    use crate::services::workbuddy::subscription::workbuddy_subscription_auth_for_test;
+    let fixture = subscription_plan_fixture();
+    let state = &fixture.state;
+    let plan = ChangePlanService::plan_workbuddy_subscription(state, fixture.request()).unwrap();
+    let _ = apply(state, &plan, plan.created_at);
+    let auth = workbuddy_subscription_auth_for_test().unwrap();
+    let rows =
+        || serde_json::to_value(gate::bindings(state, Some(auth.as_ref())).unwrap()).unwrap();
+    assert_eq!(rows()[0]["status"], "active");
+    let proxy = || {
+        state
+            .db
+            .managed_auth_list_all_credentials()
+            .unwrap()
+            .into_iter()
+            .find(|row| crate::services::managed_auth::proxy_credential_ready(&row.credential))
+            .unwrap()
+            .credential
+    };
+    auth.simulate_unknown_proxy_exchange(proxy(), "synthetic-access");
+    assert!(crate::services::managed_auth::proxy_credential_ready(
+        &proxy()
+    ));
+    assert_eq!(rows()[0]["status"], "unknown");
+    assert!(gate::pause(state, "workbuddy").unwrap().paused);
+    assert_eq!(rows()[0]["status"], "paused");
+    assert!(gate::disconnect(state, "workbuddy").unwrap().restored);
 }

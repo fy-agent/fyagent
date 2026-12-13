@@ -29,6 +29,20 @@ static SECRETS: LazyLock<LocalSecrets> = LazyLock::new(|| {
     SecretService::new(Box::new(backend))
 });
 
+// Integration test crates do not compile this library with cfg(test).
+// Select the ephemeral backend only for the harness-registered temporary
+// home, before any native secret operation. Never fall back on store errors.
+fn secrets() -> &'static LocalSecrets {
+    #[cfg(all(not(test), feature = "test-hooks", debug_assertions))]
+    if super::registered_test_home() {
+        static FIXTURE: LazyLock<LocalSecrets> = LazyLock::new(|| {
+            SecretService::new(Box::new(crate::services::secret::MemorySecretBackend::new()))
+        });
+        return &FIXTURE;
+    }
+    &SECRETS
+}
+
 fn unavailable() -> AppError {
     error("snapshot_key_unavailable")
 }
@@ -61,15 +75,15 @@ impl Cipher {
                 PURPOSE,
             )
             .map_err(|_| unavailable())?;
-            let handle = SECRETS.reserve();
-            SECRETS
+            let handle = secrets().reserve();
+            secrets()
                 .create_reserved(&handle, material, PURPOSE)
                 .map_err(|_| unavailable())?;
             if let Err(e) = db.execute(
                 "INSERT INTO image_key VALUES(1,?)",
                 [serde_json::to_string(&handle).map_err(|_| invalid())?],
             ) {
-                let _ = SECRETS.delete(&handle);
+                let _ = secrets().delete(&handle);
                 return Err(e.into());
             }
             handle
@@ -91,7 +105,7 @@ impl Cipher {
     }
 
     fn read(handle: &SecretHandle) -> Result<Self, AppError> {
-        SECRETS
+        secrets()
             .with_material(
                 handle,
                 PURPOSE,

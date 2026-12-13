@@ -1,5 +1,6 @@
 import {
   pendingAssignments,
+  confirmAssignmentDelivery,
   acknowledgeAssignment,
 } from "./pendingAssignments";
 import { createAssignmentWrites, submitMatrix } from "./assignmentWrites";
@@ -96,6 +97,7 @@ export function createChangeSnapshotsPort(): ChangeSnapshotsPort {
   return {
     ...createAssignmentWrites(),
     pendingAssignments,
+    confirmAssignmentDelivery,
     acknowledgeAssignment,
     previewLegacyCleanup: async () => {
       const {

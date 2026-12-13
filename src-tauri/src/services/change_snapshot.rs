@@ -27,7 +27,9 @@ mod registry;
 mod storage;
 mod undo;
 pub(crate) mod workbuddy;
-pub(crate) use storage::{business_database_identity, verify_legacy_database_identity};
+pub(crate) use storage::{
+    assignment_lease, business_database_identity, verify_legacy_database_identity,
+};
 pub(crate) use storage::{
     check_file as check_private_file, lease as private_lease, Lease as PrivateLease,
 };
@@ -42,15 +44,16 @@ pub(crate) fn transaction_lock() -> Result<MutexGuard<'static, ()>, AppError> {
         .map_err(|_| error("snapshot_lock_unavailable"))
 }
 
-#[cfg(all(target_os = "windows", feature = "test-hooks", debug_assertions))]
+#[cfg(all(feature = "test-hooks", debug_assertions))]
 static SNAPSHOT_TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Bind the integration-test process to the temp home its harness created.
 /// The desktop application never registers a home.
-#[cfg(all(target_os = "windows", feature = "test-hooks", debug_assertions))]
+#[cfg(all(feature = "test-hooks", debug_assertions))]
 pub fn register_snapshot_test_home(home: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
 
+    #[cfg(target_os = "windows")]
     if crate::windows_runtime::formal_windows_build() {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
@@ -80,6 +83,19 @@ pub fn register_snapshot_test_home(home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(not(test), feature = "test-hooks", debug_assertions))]
+fn registered_test_home() -> bool {
+    let Some(registered) = SNAPSHOT_TEST_HOME.get() else {
+        return false;
+    };
+    let home = crate::config::get_home_dir();
+    home.is_absolute()
+        && home.canonicalize().as_ref().ok() == Some(registered)
+        && std::env::var_os("FYAGENT_TEST_HOME")
+            .map(PathBuf::from)
+            .is_some_and(|p| p.is_absolute() && p.canonicalize().as_ref().ok() == Some(registered))
+}
+
 // Unit-test histories live in TempDir. Integration-test histories require
 // the harness-registered home. Exercise the real Explorer context first.
 #[cfg(all(
@@ -88,16 +104,8 @@ pub fn register_snapshot_test_home(home: &Path) -> std::io::Result<()> {
 ))]
 fn headless_test_store() -> bool {
     #[cfg(not(test))]
-    {
-        let Some(registered) = SNAPSHOT_TEST_HOME.get() else {
-            return false;
-        };
-        let Some(home) = std::env::var_os("FYAGENT_TEST_HOME").map(PathBuf::from) else {
-            return false;
-        };
-        if !home.is_absolute() || home.canonicalize().as_ref().ok() != Some(registered) {
-            return false;
-        }
+    if !registered_test_home() {
+        return false;
     }
     crate::windows_runtime::initialize_windows_user_context().is_err()
 }

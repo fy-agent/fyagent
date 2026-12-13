@@ -12,6 +12,7 @@ import { StrictMode, useState } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { OpenCodeSubscriptionRestore } from "@/pages/models/OpenCodeSubscriptionRestore";
 import { XaiSubscriptionSection } from "@/pages/models/XaiSubscriptionSection";
 import {
   getUndoToastsSnapshot,
@@ -414,6 +415,178 @@ async function selectAccountConsentAndModel(
 describe("Managed subscription selection and experimental gate (#507)", () => {
   beforeEach(() => {
     resetUndoToastStore();
+  });
+
+  it.each([
+    ["claude", "Claude Code", "ok"],
+    ["codex", "Codex", "ok"],
+    ["grokbuild", "Grok Build", "ok"],
+    ["opencode", "OpenCode", "ok"],
+    ["codex", "Codex", "lost"],
+    ["opencode", "OpenCode", "lost"],
+  ] as const)(
+    "恢复 %s 配置后作废 %s 的风险确认和已选模型（%s）",
+    async (app, label, receipt) => {
+      const user = userEvent.setup();
+      const ports = configuredPorts();
+      let enabled = true;
+      const pending = deferred<void>();
+      ports.providers.getProxyRestorePreview = vi.fn(async (target) => ({
+        app: target,
+        enabled,
+        canRestore: enabled,
+        targets: writeTargets,
+      }));
+      ports.providers.getSummary = vi.fn<typeof ports.providers.getSummary>(
+        async (target) => ({
+          providers: {},
+          currentId: "",
+          writeTargets,
+          live: { target, state: "missing", exists: false, connection: null },
+        }),
+      );
+      const restore = vi.fn(async () => {
+        await pending.promise;
+        enabled = false;
+        if (receipt === "lost") throw new Error("PRIVATE-RESPONSE");
+      });
+      ports.providers.restoreManagedProxy = restore;
+      ports.opencodeModels.restoreManagedProxy = restore;
+      ports.experimentalSubscriptions.listBindings = vi.fn<
+        typeof ports.experimentalSubscriptions.listBindings
+      >(async () =>
+        enabled ? [{ target: app, provider: "xai", status: "active" }] : [],
+      );
+      ports.experimentalSubscriptions.disconnect = vi.fn();
+      const callbacks = {
+        disabled: false,
+        writeTargets,
+        onBeginWrite: () => true,
+        onEndWrite: vi.fn(),
+        onUnconfirmed: vi.fn(),
+      };
+      render(
+        <MemoryRouter>
+          <TooltipProvider>
+            <FeatureProvider ports={ports}>
+              {app === "opencode" && (
+                <OpenCodeSubscriptionRestore {...callbacks} />
+              )}
+              <XaiSubscriptionSection
+                {...callbacks}
+                active
+                {...(app === "opencode"
+                  ? { app, expectedRevision: "before" }
+                  : { app })}
+              />
+            </FeatureProvider>
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+      await selectAccountConsentAndModel(user);
+      const button =
+        app === "opencode"
+          ? "恢复之前的模型配置"
+          : "退出 " + label + " 代理并恢复配置";
+      const confirm = app === "opencode" ? "确认恢复" : "确认退出并恢复";
+      await user.click(screen.getByRole("button", { name: button }));
+      await user.click(
+        within(await screen.findByRole("dialog")).getByRole("button", {
+          name: "取消",
+        }),
+      );
+      expect(screen.getByText("已选模型：" + modelIds[1])).toBeVisible();
+      expect(restore).not.toHaveBeenCalled();
+      const withManagement = app === "opencode" && receipt === "lost";
+      if (withManagement) {
+        await user.click(
+          screen.getByRole("button", { name: "管理 OpenCode 订阅" }),
+        );
+        expect(
+          await screen.findByText(/OpenCode.*已允许本机转发/),
+        ).toBeVisible();
+      }
+      await user.click(screen.getByRole("button", { name: button }));
+      await user.click(
+        within(await screen.findByRole("dialog")).getByRole("button", {
+          name: confirm,
+        }),
+      );
+      await waitFor(() => expect(restore).toHaveBeenCalledOnce());
+      await waitFor(() => expect(screen.queryByText(/已选模型：/)).toBeNull());
+      await act(async () => pending.resolve());
+      await waitFor(() => expect(callbacks.onEndWrite).toHaveBeenCalledOnce());
+      expect(callbacks.onUnconfirmed).toHaveBeenCalledTimes(
+        receipt === "lost" ? 1 : 0,
+      );
+      expect(document.body).not.toHaveTextContent("PRIVATE-RESPONSE");
+      expect(screen.queryByRole("button", { name: modelIds[1] })).toBeNull();
+      expect(
+        screen.getByRole("button", { name: "了解风险并继续" }),
+      ).toBeEnabled();
+      expect(
+        screen.getByRole("button", { name: "查看模型选项" }),
+      ).toBeDisabled();
+      expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+      expect(ports.providers.fetchXaiManagedModels).toHaveBeenCalledOnce();
+      if (withManagement) {
+        expect(
+          await screen.findByText(/未发现 OpenCode 的本机实验性订阅/),
+        ).toBeVisible();
+      } else {
+        expect(
+          ports.experimentalSubscriptions.listBindings,
+        ).not.toHaveBeenCalled();
+      }
+      expect(restore).toHaveBeenCalledOnce();
+      expect(ports.experimentalSubscriptions.disconnect).not.toHaveBeenCalled();
+    },
+  );
+
+  it("暂停同目标立即清除旧确认，暂停回执迟到时不能继续应用", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    const pause = deferred<{ paused: boolean }>();
+    let paused = false;
+    ports.providers.getProxyRestorePreview = vi.fn(async (app) => ({
+      app,
+      enabled: true,
+      canRestore: true,
+      targets: writeTargets,
+    }));
+    ports.experimentalSubscriptions.listBindings = vi.fn<
+      typeof ports.experimentalSubscriptions.listBindings
+    >(async () => [
+      {
+        target: "claude",
+        provider: "xai",
+        status: paused ? "paused" : "active",
+      },
+      { target: "codex", provider: "xai", status: "paused" },
+    ]);
+    ports.experimentalSubscriptions.pause = vi.fn(() => pause.promise);
+    renderSection(ports, "claude");
+    await selectAccountConsentAndModel(user);
+    await user.click(
+      screen.getByRole("button", { name: "管理 Claude Code 订阅" }),
+    );
+    const button = await screen.findByRole("button", {
+      name: "暂停 Claude Code 实验性订阅",
+    });
+    expect(screen.getByText("已选模型：" + modelIds[1])).toBeVisible();
+    await user.click(button);
+    await waitFor(() => expect(screen.queryByText(/已选模型：/)).toBeNull());
+    expect(
+      screen.getByRole("button", { name: "应用到 Claude Code" }),
+    ).toBeDisabled();
+    paused = true;
+    await act(async () => pause.resolve({ paused: true }));
+    expect(await screen.findByText(/Claude Code.*已被暂停/)).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "了解风险并继续" }),
+    ).toBeEnabled();
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+    expect(ports.providers.bindManagedProxy).not.toHaveBeenCalled();
   });
 
   it("hides the positive entry by default when visible=false or policy fetch fails, renders no in-place switch, and preserves restore", async () => {
@@ -927,7 +1100,9 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     await user.click(
       screen.getByRole("button", { name: "保存 Codex 订阅配置" }),
     );
-    expect(await screen.findByText(/尚未启用新配置.*原订阅转发可能已暂停/)).toBeVisible();
+    expect(
+      await screen.findByText(/尚未启用新配置.*原订阅转发可能已暂停/),
+    ).toBeVisible();
     expect(ports.providers.bindManagedProxy).toHaveBeenCalledWith({
       app: "codex",
       accountId: XAI_ACCOUNT_ID,

@@ -33,6 +33,7 @@ import {
   useExperimentalExitRevision,
 } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
+import { useSubscriptionSessionEpoch } from "../../shared/features/controls/ExperimentalSubscriptionBindings";
 import { useFeatures } from "../../shared/features/provider";
 import { useManagedAuthOverview } from "../../shared/features/queries";
 import { isXaiSubscriptionModelId } from "../../shared/features/xai-subscription";
@@ -154,15 +155,14 @@ export function WorkBuddySubscriptionSection(props: Props) {
     ? resolveExperimentalPolicy(policyData, selectedProvider, "workbuddy")
     : null;
 
-  const [sessionEpoch, setSessionEpoch] = useState(0);
   const exitRevision = useExperimentalExitRevision("workbuddy");
   const authorizationKey = `${selectedProvider ?? ""}|${selectedEligibility.billingIdentity?.workspaceLabel ?? ""}|${selectedEligibility.billingIdentity?.memberTag ?? ""}|${ready ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
   const liveSessionKey = `${exitRevision}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${authorizationKey}`;
-  const [prevSessionKey, setPrevSessionKey] = useState(liveSessionKey);
-  if (prevSessionKey !== liveSessionKey) {
-    setPrevSessionKey(liveSessionKey);
-    setSessionEpoch((epoch) => epoch + 1);
-  }
+  const sessionEpoch = useSubscriptionSessionEpoch(
+    liveSessionKey,
+    "workbuddy",
+    selectedProvider,
+  );
 
   const panelScopeKey = `${sessionEpoch}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${accountId}`;
   const consentScopeKey = `${panelScopeKey}|${authorizationKey}`;
