@@ -299,3 +299,19 @@ fn task510_probe_never_repairs_or_falls_back_from_a_missing_direct_pointer() {
     assert!(probe.unwrap().is_none());
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
+
+#[test]
+#[serial_test::serial]
+fn task510_late_clear_must_not_remove_new_revision_in_the_same_window(){
+    let root=tempfile::tempdir().unwrap();
+    let _home=TestHomeGuard::set(root.path());
+    let ctx=workspace("https://primary.invalid");
+    let host=Host::default();
+    let draft=|text:&str,n| FirstDraft{content:text.into(),preferred_agent_id:None,updated_at_ms:n};
+    host.draft(&ctx).unwrap();
+    host.update_draft(&ctx,Some(draft("A",now()-10))).unwrap();
+    let _original=host.draft(&ctx).unwrap();
+    host.update_draft(&ctx,Some(draft("B",now()))).unwrap();
+    assert!(matches!(host.update_draft(&ctx,None),Err(Stale)));
+    assert_eq!(host.draft(&ctx).unwrap().unwrap().content,"B");
+}
