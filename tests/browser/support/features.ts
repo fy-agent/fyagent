@@ -1008,6 +1008,11 @@ export async function installRichTauriFeatureFixture(
           login: "browser-fixture@example.com",
           displayName: "Browser Fixture",
           health: "ready",
+          proxyReady: true,
+          billingIdentity: {
+            workspaceLabel: "1000aaaa",
+            memberTag: managedAuthAccountIds.openai.slice(-8),
+          },
           isDefault: true,
           lastAuthenticatedAt: "2026-09-03T07:30:00Z",
           connectedConsumerCount: 2,
@@ -1023,6 +1028,11 @@ export async function installRichTauriFeatureFixture(
           login: "browser-xai@example.com",
           displayName: null,
           health: "ready",
+          proxyReady: true,
+          billingIdentity: {
+            workspaceLabel: "2000bbbb",
+            memberTag: managedAuthAccountIds.xai.slice(-8),
+          },
           isDefault: true,
           lastAuthenticatedAt: "2026-09-02T20:00:00Z",
           connectedConsumerCount: 2,
@@ -1162,6 +1172,80 @@ export async function installRichTauriFeatureFixture(
       pendingRestartConsumers: [],
       reasonCode: null,
     });
+    const experimentalRiskVersion = "2026-04-v1";
+    const experimentalProviders = ["openai", "xai"] as const;
+    const experimentalTargets = [
+      "codex",
+      "claude",
+      "grokbuild",
+      "opencode",
+      "workbuddy",
+    ] as const;
+    let experimentalSubscriptionsVisible = false;
+    let experimentalConsentSequence = 0;
+    const experimentalConsents = new Map<
+      string,
+      {
+        provider: (typeof experimentalProviders)[number];
+        target: (typeof experimentalTargets)[number];
+        accountId: string;
+        riskVersion: string;
+      }
+    >();
+    const experimentalBindings = new Map<
+      (typeof experimentalTargets)[number],
+      {
+        target: (typeof experimentalTargets)[number];
+        provider: (typeof experimentalProviders)[number];
+        status: "active" | "paused" | "unknown";
+      }
+    >();
+    const experimentalCapabilities = experimentalProviders.flatMap((provider) =>
+      experimentalTargets.map((target) => ({
+        provider,
+        target,
+        policy: "opt_in_with_consent" as const,
+      })),
+    );
+    const experimentalSubscriptionsSnapshot = () => ({
+      visible: experimentalSubscriptionsVisible,
+      riskVersion: experimentalRiskVersion,
+      capabilities: structuredClone(experimentalCapabilities),
+    });
+    const experimentalProviderForAccount = (
+      accountId: unknown,
+    ): (typeof experimentalProviders)[number] | null =>
+      accountId === managedAuthAccountIds.openai
+        ? "openai"
+        : accountId === managedAuthAccountIds.xai
+          ? "xai"
+          : null;
+    const nextExperimentalConsentId = () => {
+      experimentalConsentSequence += 1;
+      return `44444444-4444-4444-8444-${String(experimentalConsentSequence).padStart(12, "0")}`;
+    };
+    const hasValidExperimentalConsent = (
+      consentId: unknown,
+      provider: (typeof experimentalProviders)[number] | null,
+      target: (typeof experimentalTargets)[number],
+      accountId: unknown,
+    ) => {
+      if (
+        !experimentalSubscriptionsVisible ||
+        !provider ||
+        typeof consentId !== "string"
+      ) {
+        return false;
+      }
+      const consent = experimentalConsents.get(consentId);
+      return Boolean(
+        consent &&
+          consent.provider === provider &&
+          consent.target === target &&
+          consent.accountId === accountId &&
+          consent.riskVersion === experimentalRiskVersion,
+      );
+    };
 
     window.__FYAGENT_FEATURE_FIXTURE__ = {
       calls,
@@ -1774,20 +1858,120 @@ export async function installRichTauriFeatureFixture(
               updatedEntries: 0,
             };
           }
-          case "get_xai_oauth_models":
+          case "get_experimental_subscriptions":
+            return experimentalSubscriptionsSnapshot();
+          case "set_experimental_subscriptions_visible": {
+            experimentalSubscriptionsVisible = Boolean(payload.visible);
+            if (!experimentalSubscriptionsVisible) {
+              experimentalConsents.clear();
+              for (const binding of experimentalBindings.values()) {
+                if (binding.status === "active") binding.status = "paused";
+              }
+            }
+            return experimentalSubscriptionsSnapshot();
+          }
+          case "accept_experimental_subscription": {
+            const request = payload.request as {
+              provider: (typeof experimentalProviders)[number];
+              target: (typeof experimentalTargets)[number];
+              accountId: string;
+              riskVersion: string;
+            };
+            if (!experimentalSubscriptionsVisible) {
+              throw { code: "experimental_subscription_policy_blocked" };
+            }
+            if (request.riskVersion !== experimentalRiskVersion) {
+              throw { code: "risk_version_mismatch" };
+            }
+            if (
+              experimentalProviderForAccount(request.accountId) !==
+              request.provider
+            ) {
+              throw { code: "account_unavailable" };
+            }
+            const consentId = nextExperimentalConsentId();
+            experimentalConsents.set(consentId, {
+              provider: request.provider,
+              target: request.target,
+              accountId: request.accountId,
+              riskVersion: experimentalRiskVersion,
+            });
+            return {
+              consentId,
+              riskVersion: experimentalRiskVersion,
+            };
+          }
+          case "list_experimental_subscription_bindings":
+            return [...experimentalBindings.values()].map((binding) => ({
+              ...binding,
+            }));
+          case "pause_experimental_subscription": {
+            const target = String(
+              payload.target,
+            ) as (typeof experimentalTargets)[number];
+            for (const [id, consent] of experimentalConsents) {
+              if (consent.target === target) experimentalConsents.delete(id);
+            }
+            const existing = experimentalBindings.get(target);
+            if (!existing || existing.status !== "active") {
+              return { paused: false };
+            }
+            existing.status = "paused";
+            return { paused: true };
+          }
+          case "disconnect_experimental_subscription": {
+            const target = String(
+              payload.target,
+            ) as (typeof experimentalTargets)[number];
+            for (const [id, consent] of experimentalConsents) {
+              if (consent.target === target) experimentalConsents.delete(id);
+            }
+            const existed = experimentalBindings.delete(target);
+            if (target === "workbuddy") {
+              workBuddySubscriptionSource = null;
+            } else if (target === "opencode") {
+              openCodeSubscription = null;
+            }
+            return { disconnected: existed, restored: existed };
+          }
+          case "get_xai_oauth_models": {
+            const scope = payload.scope as
+              | {
+                  target?: (typeof experimentalTargets)[number];
+                  consentId?: string;
+                }
+              | undefined;
+            if (
+              !scope?.target ||
+              !hasValidExperimentalConsent(
+                scope.consentId,
+                "xai",
+                scope.target,
+                payload.accountId,
+              )
+            ) {
+              throw { code: "experimental_subscription_policy_blocked" };
+            }
             if (payload.accountId !== managedAuthAccountIds.xai)
               throw { code: "account_unavailable" };
             return [
               { id: "grok-subscription-fixture-1" },
               { id: "grok-subscription-fixture-2" },
             ];
+          }
           case "bind_opencode_managed_proxy": {
             const request = payload.request as Record<string, unknown>;
+            const provider = experimentalProviderForAccount(request.accountId);
             if (
-              fixtureOptions.xaiBindFailure ||
-              (request.accountId !== managedAuthAccountIds.xai &&
-                request.accountId !== managedAuthAccountIds.openai)
+              !hasValidExperimentalConsent(
+                request.consentId,
+                provider,
+                "opencode",
+                request.accountId,
+              )
             )
+              throw { code: "experimental_subscription_policy_blocked" };
+            if (fixtureOptions.xaiBindFailure || !provider)
               throw { code: "account_unavailable" };
             const revision = openCodeSubscription
               ? "fixture-opencode-revision"
@@ -1801,6 +1985,11 @@ export async function installRichTauriFeatureFixture(
               name: "OpenCode subscription",
               modelIds: [String(request.modelId)],
             };
+            experimentalBindings.set("opencode", {
+              target: "opencode",
+              provider,
+              status: "active",
+            });
             return {
               providerId: openCodeSubscription.id,
               providerName: openCodeSubscription.name,
@@ -1821,6 +2010,25 @@ export async function installRichTauriFeatureFixture(
           case "bind_xai_managed_provider":
           case "bind_managed_proxy_provider": {
             const request = payload.request as Record<string, unknown>;
+            const app = String(request.app);
+            const providerApp = app === "claude-desktop" ? "claude" : app;
+            const provider = experimentalProviderForAccount(request.accountId);
+            const target =
+              providerApp === "claude" ||
+              providerApp === "codex" ||
+              providerApp === "grokbuild"
+                ? providerApp
+                : null;
+            if (
+              !target ||
+              !hasValidExperimentalConsent(
+                request.consentId,
+                provider,
+                target,
+                request.accountId,
+              )
+            )
+              throw { code: "experimental_subscription_policy_blocked" };
             if (
               fixtureOptions.xaiBindFailure ||
               (request.accountId !== managedAuthAccountIds.xai &&
@@ -1828,8 +2036,6 @@ export async function installRichTauriFeatureFixture(
                   request.accountId !== managedAuthAccountIds.openai))
             )
               throw { code: "account_unavailable" };
-            const app = String(request.app);
-            const providerApp = app === "claude-desktop" ? "claude" : app;
             const providerId = `subscription-fixture-${app}`;
             const alreadyBound = Boolean(providers[providerApp]?.[providerId]);
             providers[providerApp] ??= {};
@@ -1840,6 +2046,13 @@ export async function installRichTauriFeatureFixture(
             };
             if (app === "claude" || app === "grokbuild")
               currentProviderIds[app] = providerId;
+            if (provider) {
+              experimentalBindings.set(target, {
+                target,
+                provider,
+                status: "active",
+              });
+            }
             return {
               providerId,
               providerName: `SuperGrok ${app}`,
@@ -1950,9 +2163,19 @@ export async function installRichTauriFeatureFixture(
             };
           }
           case "create_workbuddy_subscription_plan": {
-            workBuddySubscriptionRequest = structuredClone(
-              payload.request as Record<string, unknown>,
-            );
+            const request = payload.request as Record<string, unknown>;
+            const provider = experimentalProviderForAccount(request.accountId);
+            if (
+              !hasValidExperimentalConsent(
+                request.consentId,
+                provider,
+                "workbuddy",
+                request.accountId,
+              )
+            ) {
+              throw { code: "experimental_subscription_policy_blocked" };
+            }
+            workBuddySubscriptionRequest = structuredClone(request);
             workBuddyPlan = {
               ...makeWorkBuddyPlan(true),
               planId: "plan-workbuddy-subscription",
@@ -2010,20 +2233,34 @@ export async function installRichTauriFeatureFixture(
                 workBuddyPlan.operation === "workbuddy_subscription_save" &&
                 workBuddySubscriptionRequest
               ) {
-                if (fixtureOptions.workBuddySubscription === "stale")
-                  return { kind: "rejected", errorCode: "stale" };
                 const request = workBuddySubscriptionRequest;
+                const provider = experimentalProviderForAccount(
+                  request.accountId,
+                );
+                if (
+                  fixtureOptions.workBuddySubscription === "stale" ||
+                  !provider ||
+                  !hasValidExperimentalConsent(
+                    request.consentId,
+                    provider,
+                    "workbuddy",
+                    request.accountId,
+                  )
+                )
+                  return { kind: "rejected", errorCode: "stale" };
                 workBuddySubscriptionSource = {
                   accountId: String(request.accountId),
-                  provider:
-                    request.accountId === `ma1:${"1".repeat(32)}`
-                      ? "openai"
-                      : "xai",
+                  provider,
                   modelId: String(request.modelId),
                   bindingVersion:
                     Number(request.expectedBindingVersion ?? 0) + 1,
                   localBaseUrl: String(workBuddyPlan.targetProviderName),
                 };
+                experimentalBindings.set("workbuddy", {
+                  target: "workbuddy",
+                  provider,
+                  status: "active",
+                });
                 workBuddyRevision = "fixture-revision-subscription";
                 workBuddyModelIds = [
                   ...new Set([...workBuddyModelIds, String(request.modelId)]),
