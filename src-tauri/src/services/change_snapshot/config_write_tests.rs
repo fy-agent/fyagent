@@ -806,7 +806,11 @@ fn crud508_config_loss_after_publication_is_reconciled_without_second_write() {
         }
         let request = upsert(p);
         let write = preview_user_config_write(&state, request.clone()).unwrap();
-        let before = list(None).unwrap().len();
+        let before = list(None)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.snapshot_id)
+            .collect::<std::collections::HashSet<_>>();
         receipts::LOSE_CONFIG_RESULT.set(true);
         assert!(request.execute(&state, &write).is_err());
         let reopened = AppState::new(state.db.clone());
@@ -817,7 +821,16 @@ fn crud508_config_loss_after_publication_is_reconciled_without_second_write() {
         assert!(!json!(old).to_string().contains("PRIVATE-SENTINEL"));
         assert_eq!(request.execute(&reopened, &write).unwrap(), old);
         assert_eq!(apply(&reopened, request).state, ItemState::Unchanged);
-        assert_eq!(list(None).unwrap().len(), before + 1);
+        let added: Vec<_> = list(None)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| !before.contains(&entry.snapshot_id))
+            .collect();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].can_undo, !protected);
+        if !protected {
+            assert_eq!(Some(&added[0].snapshot_id), old.snapshot_id.as_ref());
+        }
     }
 }
 
@@ -1679,4 +1692,77 @@ fn crud508_boundary_review_binds_both_opencode_config_paths() {
     accept_stopped(&state, &id);
     assert_eq!(fs::read(&original).unwrap(), b"{ }");
     assert_eq!(fs::read(&preferred).unwrap(), b"// switched twice\n{}");
+}
+
+fn acknowledged_assignment(
+    state: &AppState,
+    id: &str,
+    preconfigure_only: bool,
+    enabled: bool,
+) -> String {
+    use crate::services::batch_toggle::{
+        recorded::{acknowledge, delivery_id, Request},
+        BatchToggleOperation,
+    };
+    let request = Request {
+        operation_id: Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![BatchToggleOperation {
+            id: id.into(),
+            target: "codex".into(),
+            enabled,
+            expected_identity: None,
+        }],
+        preconfigure_only,
+    };
+    let ticket = request.preview(state).unwrap();
+    let receipt = request.execute(state, &ticket).unwrap();
+    let reviewed = acknowledge(state, &ticket.operation_id, None).unwrap();
+    acknowledge(state, &ticket.operation_id, Some(&delivery_id(&reviewed))).unwrap();
+    receipt.snapshot_id.unwrap()
+}
+
+fn check_interrupted_undo(preconfigure_only: bool) {
+    let (_home, state) = setup();
+    let path = mcp::live_config_path(McpTargetId::Codex).unwrap();
+    config::write_text_file(&path, "# prior\n").unwrap();
+    let mut server = preference_server();
+    state.db.save_mcp_server(&server).unwrap();
+    server.id = "other".into();
+    server.name = "another".into();
+    state.db.save_mcp_server(&server).unwrap();
+    let independent = acknowledged_assignment(&state, "other", true, true);
+    if !preconfigure_only {
+        acknowledged_assignment(&state, "managed", false, true);
+    }
+    let previous = acknowledged_assignment(&state, "managed", preconfigure_only, preconfigure_only);
+    let before = json!(state.db.mcp_image("managed").unwrap());
+    let file = fs::read(&path).unwrap();
+    let id = stop_config_write(
+        &state,
+        UserConfigWrite::McpDelete {
+            id: "managed".into(),
+        },
+    );
+    restore(&state, &independent);
+    for force in [false, true] {
+        let attempted = undo(&previous, force, None, &ManagedSnapshotDomain(&state));
+        assert!(attempted.is_err() || attempted.unwrap().status == "conflict");
+        assert_eq!(before, json!(state.db.mcp_image("managed").unwrap()));
+        assert_eq!(file, fs::read(&path).unwrap());
+    }
+    accept_stopped(&state, &id);
+    restore(&state, &previous);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_pending_config_blocks_older_preference_undo() {
+    check_interrupted_undo(true);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_pending_config_blocks_older_live_assignment_undo() {
+    check_interrupted_undo(false);
 }
