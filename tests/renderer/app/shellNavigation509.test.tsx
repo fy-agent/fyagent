@@ -377,6 +377,38 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
     });
   });
 
+  it("starts System & Safety at its first action and cycles through the settings with Tab or Option+Tab", async () => {
+    const user = userEvent.setup();
+    const { view } = renderApp(["/workbench"]);
+    await user.click(screen.getByTestId("system-safety-trigger"));
+    const drawer = await screen.findByRole("dialog", { name: "系统与安全" });
+    const controls = within(
+      within(drawer).getByTestId("system-safety-drawer"),
+    ).getAllByRole("button");
+    const first = within(drawer).getByRole("button", {
+      name: "暖纸白（浅色）",
+    });
+    const close = within(drawer).getByRole("button", { name: "关闭" });
+    expect(first).toHaveFocus();
+    for (const control of controls) {
+      // WKWebView's default Tab skips buttons with an implicit tab index.
+      expect(control).toHaveAttribute("tabindex", "0");
+      expect(control).toHaveFocus();
+      await user.tab();
+    }
+    expect(close).toHaveAttribute("tabindex", "0");
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(close, { key: "Tab", altKey: true, shiftKey: true });
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(close, { key: "Tab", altKey: true });
+    expect(first).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.getByTestId("system-safety-trigger")).toHaveFocus(),
+    );
+    view.unmount();
+  });
+
   it("switches shell modes cleanly between wide, 900x600 icon-rail, and 200%-zoom compact-menu", async () => {
     const user = userEvent.setup();
 

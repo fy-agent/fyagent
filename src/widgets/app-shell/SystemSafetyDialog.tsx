@@ -42,7 +42,7 @@ function SystemSafetyInner({
   ) => void;
   navigate: ReturnType<typeof useNavigate> | null;
 }) {
-  const closeRef = useRef<HTMLButtonElement>(null);
+  const firstThemeRef = useRef<HTMLButtonElement>(null);
   const { hasUpdateBadge, latestVersion } = useAppUpdaterBadge();
   const [preference, setPreference] = useState<ThemePreference>(() =>
     readThemePreference(),
@@ -93,12 +93,31 @@ function SystemSafetyInner({
       open={open}
       onOpenChange={onOpenChange}
       originRef={originRef}
-      initialFocusRef={closeRef}
+      initialFocusRef={firstThemeRef}
       presentation="drawer"
       title="系统与安全"
       description="统一管理外观与无障碍、凭据安全入口、变更历史、本机备份、换机迁移与应用信息。"
       actions={
-        <Button ref={closeRef} onClick={() => onOpenChange(false)}>
+        <Button
+          tabIndex={0}
+          onKeyDown={(event) => {
+            // WKWebView uses Option+Tab for all controls. Radix only loops
+            // unmodified Tab, so keep that alternate path inside the drawer.
+            if (
+              event.key === "Tab" &&
+              event.altKey &&
+              !event.shiftKey &&
+              !event.ctrlKey &&
+              !event.metaKey &&
+              !event.defaultPrevented &&
+              firstThemeRef.current
+            ) {
+              event.preventDefault();
+              firstThemeRef.current.focus();
+            }
+          }}
+          onClick={() => onOpenChange(false)}
+        >
           关闭
         </Button>
       }
@@ -115,9 +134,11 @@ function SystemSafetyInner({
             role="group"
             aria-label="选择主题外观"
           >
-            {THEME_OPTIONS.map((opt) => (
+            {THEME_OPTIONS.map((opt, index) => (
               <Button
                 key={opt.id}
+                ref={index === 0 ? firstThemeRef : undefined}
+                tabIndex={0}
                 aria-pressed={preference === opt.id}
                 className={
                   preference === opt.id
@@ -138,10 +159,16 @@ function SystemSafetyInner({
             密钥仅可在专用密钥框中填写，快捷导航与普通输入框会自动阻止粘贴或泄漏。
           </p>
           <div className="fy-system-safety-row">
-            <Button onClick={() => jumpTo("/connections/sources/auth")}>
+            <Button
+              tabIndex={0}
+              onClick={() => jumpTo("/connections/sources/auth")}
+            >
               账号与认证
             </Button>
-            <Button onClick={() => jumpTo("/connections/capabilities/mcp")}>
+            <Button
+              tabIndex={0}
+              onClick={() => jumpTo("/connections/capabilities/mcp")}
+            >
               能力与权限审计
             </Button>
           </div>
@@ -151,6 +178,7 @@ function SystemSafetyInner({
           <h3>变更历史、备份与换机迁移</h3>
           <div className="fy-system-safety-row">
             <Button
+              tabIndex={0}
               data-testid="usage-quota-trigger"
               aria-haspopup="dialog"
               onClick={() =>
@@ -160,6 +188,7 @@ function SystemSafetyInner({
               用量与额度
             </Button>
             <Button
+              tabIndex={0}
               data-testid="change-history-trigger"
               aria-haspopup="dialog"
               onClick={() =>
@@ -169,6 +198,7 @@ function SystemSafetyInner({
               变更历史
             </Button>
             <Button
+              tabIndex={0}
               data-testid="database-recovery-trigger"
               aria-haspopup="dialog"
               onClick={() =>
@@ -178,6 +208,7 @@ function SystemSafetyInner({
               本机备份与恢复
             </Button>
             <Button
+              tabIndex={0}
               data-testid="workspace-transfer"
               aria-haspopup="dialog"
               onClick={() =>
@@ -202,6 +233,7 @@ function SystemSafetyInner({
           </p>
           <div className="fy-system-safety-row">
             <Button
+              tabIndex={0}
               aria-haspopup="dialog"
               aria-label={
                 hasUpdateBadge && latestVersion
