@@ -37,12 +37,6 @@ import {
   parseExplicitModelTarget,
   type ModelTarget,
 } from "./quickSetup";
-import { OmpModelsPanel } from "./OmpModelsPanel";
-import { OpenCodeModelsPanel } from "./OpenCodeModelsPanel";
-import { ProviderPanel } from "./ProviderPanel";
-import { QoderModelsPanel } from "./QoderModelsPanel";
-import { TraeModelsPanel } from "./TraeModelsPanel";
-import { WorkBuddyPanel } from "./WorkBuddyPanel";
 import { ConfigPackButton } from "../../shared/features/config-pack-ui/ConfigPackButton";
 import type { PortableProvider } from "../../domain/config-pack";
 import type { SaveCustomGatewayTemplateRequest } from "../../domain/configuration/presets/desktopPresetTemplates";
@@ -60,6 +54,34 @@ import {
   type SingleSourceOptions,
 } from "./SourceSetupDialog";
 import "./Page.css";
+
+const OmpModelsPanel = lazy(() =>
+  import("./OmpModelsPanel").then((mod) => ({ default: mod.OmpModelsPanel })),
+);
+
+const OpenCodeModelsPanel = lazy(() =>
+  import("./OpenCodeModelsPanel").then((mod) => ({
+    default: mod.OpenCodeModelsPanel,
+  })),
+);
+
+const ProviderPanel = lazy(() =>
+  import("./ProviderPanel").then((mod) => ({ default: mod.ProviderPanel })),
+);
+
+const QoderModelsPanel = lazy(() =>
+  import("./QoderModelsPanel").then((mod) => ({
+    default: mod.QoderModelsPanel,
+  })),
+);
+
+const TraeModelsPanel = lazy(() =>
+  import("./TraeModelsPanel").then((mod) => ({ default: mod.TraeModelsPanel })),
+);
+
+const WorkBuddyPanel = lazy(() =>
+  import("./WorkBuddyPanel").then((mod) => ({ default: mod.WorkBuddyPanel })),
+);
 
 const PresetBatchDrawer = lazy(() =>
   import("./PresetBatchDrawer").then((mod) => ({
@@ -832,14 +854,16 @@ export function ModelsPage() {
           </CatalogList>
         </CatalogRail>
         <div className="fy-models-target-stack">
-          <ModelsTargetPanel
-            target={target}
-            active={visible}
-            blockedWrites={blockedWrites}
-            onBlockTarget={blockTarget}
-            onRecoverTarget={recoverTarget}
-            importedForm={importedForm}
-          />
+          <Suspense key={target} fallback={null}>
+            <ModelsTargetPanel
+              target={target}
+              active={visible}
+              blockedWrites={blockedWrites}
+              onBlockTarget={blockTarget}
+              onRecoverTarget={recoverTarget}
+              importedForm={importedForm}
+            />
+          </Suspense>
         </div>
       </CatalogMasterDetail>
     </div>
