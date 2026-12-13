@@ -720,6 +720,44 @@
   }
 }
 
+/* At compact shell heights the header and summary can leave less than one
+   button row. Keep them in the same scroll area as the active tab. */
+@media (max-height: 420px) {
+  .fy-feature-page.fy-split-page.fy-auth-page {
+    overflow: auto;
+  }
+
+  .fy-auth-page .fy-auth-view-panel[data-layout="workspace"]:not([hidden]),
+  .fy-auth-page .fy-auth-master-detail {
+    flex: none;
+    overflow: visible;
+  }
+
+  /* The resizable group sets height and clipping inline, even when stacked. */
+  .fy-auth-master-detail .fy-split-group {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+
+  .fy-auth-master-detail[data-stacked="true"]
+    .fy-split-group
+    > :not(.fy-split-resize-handle) {
+    flex: none !important;
+  }
+
+  .fy-auth-master-detail .fy-split-pane {
+    height: auto;
+    overflow: visible !important;
+  }
+
+  .fy-auth-master-detail .fy-split-pane > * {
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .fy-auth-page,
   .fy-auth-list-item,
