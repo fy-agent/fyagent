@@ -1271,7 +1271,10 @@ async fn catalog514_model_function_call_reply_is_rejected_without_tool_execution
     let (mcp_url, _, mcp_hits, mut mcp_rx) = loopback_catalog_fixture().await;
     save_http_server(&ctx, "fixture", &mcp_url);
     let ticket = ticket_of(&ctx.catalog(&host, "fixture").unwrap());
-    assert_eq!(probe_on(&ctx, &host, "fixture", ticket, true).unwrap()["state"], "verified");
+    assert_eq!(
+        probe_on(&ctx, &host, "fixture", ticket, true).unwrap()["state"],
+        "verified"
+    );
     drain_readonly_probe_exchange(&mut mcp_rx);
     let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut take_only_post = |expected_posts: usize| -> Value {
@@ -1281,14 +1284,20 @@ async fn catalog514_model_function_call_reply_is_rejected_without_tool_execution
         assert_eq!(mcp_hits.load(Ordering::SeqCst), 4);
         assert!(mcp_rx.try_recv().is_err());
         for field in [
-            "instructions", "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call",
+            "instructions",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "functions",
+            "function_call",
         ] {
             assert!(body.get(field).is_none());
         }
         body
     };
     assert!(matches!(
-        ctx.call(&focus, &source, "列出字段", false, None, deadline()).await,
+        ctx.call(&focus, &source, "列出字段", false, None, deadline())
+            .await,
         Err(InvalidResult)
     ));
     let body = take_only_post(1);
@@ -1314,7 +1323,15 @@ async fn catalog514_model_function_call_reply_is_rejected_without_tool_execution
     }))
     .unwrap();
     assert!(matches!(
-        ctx.call(&focus, &source, "列出字段", false, Some(&approval), deadline()).await,
+        ctx.call(
+            &focus,
+            &source,
+            "列出字段",
+            false,
+            Some(&approval),
+            deadline()
+        )
+        .await,
         Err(InvalidResult)
     ));
     let body = take_only_post(2);
@@ -1322,6 +1339,9 @@ async fn catalog514_model_function_call_reply_is_rejected_without_tool_execution
     let content = &body["input"][0]["content"];
     assert_eq!(content[0]["type"], "input_text");
     assert!(content[0]["text"].as_str().unwrap().contains(schema));
-    assert_eq!(content[1], json!({"type": "input_text", "text": "列出字段"}));
+    assert_eq!(
+        content[1],
+        json!({"type": "input_text", "text": "列出字段"})
+    );
     assert!(!body.to_string().contains("second") && !body.to_string().contains(&mcp_url));
 }
