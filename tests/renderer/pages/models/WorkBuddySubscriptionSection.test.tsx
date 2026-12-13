@@ -96,6 +96,27 @@ function AuthorityControls() {
         Expire account
       </button>
       <button
+        onClick={() =>
+          client.setQueryData(
+            featureKeys.managedAuthOverview,
+            eligibleOverviewFixture(),
+          )
+        }
+      >
+        Restore account
+      </button>
+      <button
+        data-testid="close-subscriptions"
+        onClick={() =>
+          client.setQueryData(
+            EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+            workBuddyPolicy(false),
+          )
+        }
+      >
+        Close subscriptions
+      </button>
+      <button
         onClick={() => {
           client.setQueryData(
             EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
@@ -610,6 +631,139 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     expect(document.body).not.toHaveTextContent("配置已应用");
     expect(props.onSaved).not.toHaveBeenCalled();
     expect(props.onUnconfirmed).toHaveBeenCalled();
+  });
+
+  it("策略关闭时仍保留已打开的退出确认，取消不写入", async () => {
+    const { ports, props } = setup();
+    ports.experimentalSubscriptions.disconnect = vi.fn();
+    await screen.findByRole("radio", { name: /xAI/ });
+    fireEvent.click(
+      screen.getByRole("button", { name: "退出 WorkBuddy 实验性订阅" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "退出 WorkBuddy 实验性订阅",
+    });
+    fireEvent.click(screen.getByTestId("close-subscriptions"));
+    await screen.findByText(/系统与安全 → 实验功能/);
+    expect(
+      screen.getByRole("dialog", { name: "退出 WorkBuddy 实验性订阅" }),
+    ).toBe(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(ports.experimentalSubscriptions.disconnect).not.toHaveBeenCalled();
+    expect(props.onBeginWrite).not.toHaveBeenCalled();
+  });
+
+  it("WorkBuddy 确认期间条款更新，失效窗口关闭后仍提示重新核对", async () => {
+    const { ports } = setup();
+    fireEvent.click(await screen.findByRole("radio", { name: /xAI/ }));
+    vi.mocked(ports.experimentalSubscriptions.accept).mockRejectedValueOnce({
+      code: "risk_version_mismatch",
+    });
+    vi.mocked(ports.experimentalSubscriptions.get).mockResolvedValueOnce(
+      workBuddyPolicy(true, RISK_VERSION_V2),
+    );
+    await confirmRisk();
+    expect(screen.getByText("风险确认版本已更新")).toBeVisible();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    expect(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).not.toHaveBeenCalled();
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+  });
+
+  it("取回预览前风险版本变化，旧预览不能自动应用", async () => {
+    const { ports, props } = setup();
+    let resolve!: (value: typeof plan) => void;
+    vi.mocked(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).mockReturnValueOnce(
+      new Promise((r) => {
+        resolve = r;
+      }),
+    );
+    await chooseOpenAI();
+    fireEvent.click(
+      screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+    );
+    await waitFor(() =>
+      expect(
+        ports.changePlans.createWorkBuddySubscriptionPlan,
+      ).toHaveBeenCalledOnce(),
+    );
+    fireEvent.click(screen.getByText("Upgrade risk version"));
+    await screen.findByText("风险确认版本已更新");
+    await act(async () => resolve(plan));
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    expect(props.onUnconfirmed).not.toHaveBeenCalled();
+    expect(props.onEndWrite).toHaveBeenCalledOnce();
+    expect(
+      screen.getByRole("button", { name: "了解风险并继续" }),
+    ).toBeEnabled();
+  });
+
+  it("读取本机订阅来源时账号失效，不再发送旧同意生成预览", async () => {
+    const { ports, props } = setup();
+    let resolve!: (
+      value: Awaited<ReturnType<typeof ports.workbuddy.getSubscriptionSource>>,
+    ) => void;
+    vi.mocked(ports.workbuddy.getSubscriptionSource).mockReturnValueOnce(
+      new Promise((r) => {
+        resolve = r;
+      }),
+    );
+    await chooseOpenAI();
+    fireEvent.click(
+      screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+    );
+    await waitFor(() =>
+      expect(ports.workbuddy.getSubscriptionSource).toHaveBeenCalledOnce(),
+    );
+    fireEvent.click(screen.getByText("Expire account"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("订阅模型 ID")).toHaveValue(""),
+    );
+    fireEvent.click(screen.getByText("Restore account"));
+    expect(
+      await screen.findByRole("button", { name: "了解风险并继续" }),
+    ).toBeDisabled();
+    await act(async () =>
+      resolve({ revision: "before", bindingVersion: null, source: null }),
+    );
+    expect(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).not.toHaveBeenCalled();
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    expect(props.onEndWrite).toHaveBeenCalledOnce();
+    expect(props.onUnconfirmed).not.toHaveBeenCalled();
+  });
+
+  it("WorkBuddy 预览因风险版本变化被拒绝时要求重新确认", async () => {
+    const { ports, props } = setup();
+    vi.mocked(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).mockRejectedValueOnce({ code: "risk_version_mismatch" });
+    await chooseOpenAI();
+    vi.mocked(ports.experimentalSubscriptions.get).mockResolvedValueOnce(
+      workBuddyPolicy(true, RISK_VERSION_V2),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+    );
+    await waitFor(() => expect(props.onEndWrite).toHaveBeenCalledOnce());
+    expect(screen.getByText("风险确认版本已更新")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "了解风险并继续" }),
+    ).toBeEnabled();
+    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    expect(props.onUnconfirmed).not.toHaveBeenCalled();
+    await confirmRisk();
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenLastCalledWith(
+      expect.objectContaining({ riskVersion: RISK_VERSION_V2 }),
+    );
+    expect(screen.queryByText("风险确认版本已更新")).toBeNull();
+    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
   });
 
   it("does not publish a late preview after unmount", async () => {

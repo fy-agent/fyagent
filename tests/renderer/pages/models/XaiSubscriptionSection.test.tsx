@@ -460,6 +460,37 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     expect(failedPorts.managedAuth.getOverview).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["退出 Codex 代理并恢复配置", "退出 Codex 代理"],
+    ["退出 Codex 实验性订阅", "退出 Codex 实验性订阅"],
+  ])("策略迟到时保留已打开的 %s 确认，取消不写入", async (button, title) => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    const pending = deferred<ExperimentalSubscriptionsSnapshot>();
+    ports.experimentalSubscriptions.get = vi.fn(() => pending.promise);
+    ports.experimentalSubscriptions.disconnect = vi.fn();
+    ports.providers.restoreManagedProxy = vi.fn();
+    ports.providers.getProxyRestorePreview = vi.fn(async (app) => ({
+      app,
+      enabled: true,
+      canRestore: true,
+      targets: [{ path: "~/.codex/config.toml", exists: true }],
+    }));
+    const view = renderSection(ports, "codex");
+    await user.click(await screen.findByRole("button", { name: button }));
+    const dialog = await screen.findByRole("dialog", { name: title });
+    await act(async () => pending.resolve(allOptInSnapshot()));
+    await waitFor(() =>
+      expect(ports.managedAuth.getOverview).toHaveBeenCalledOnce(),
+    );
+    expect(screen.getByRole("dialog", { name: title })).toBe(dialog);
+    await user.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
+    expect(ports.experimentalSubscriptions.disconnect).not.toHaveBeenCalled();
+    expect(view.onBegin).not.toHaveBeenCalled();
+  });
+
   it("triggers zero model fetch, accept, or bind on account select and cancellation before consent (AC-2)", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
@@ -802,6 +833,78 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     expect(
       screen.getByRole("button", { name: "了解风险并继续" }),
     ).toBeEnabled();
+  });
+
+  it.each([
+    ["claude", "Claude Code"],
+    ["opencode", "OpenCode"],
+  ] as const)(
+    "%s 绑定时风险版本过期，清除旧同意与模型，不锁定普通写入",
+    async (app, label) => {
+      const user = userEvent.setup();
+      const ports = configuredPorts();
+      const bind =
+        app === "opencode"
+          ? ports.opencodeModels.bindManagedProxy
+          : ports.providers.bindManagedProxy;
+      vi.mocked(bind).mockRejectedValueOnce({ code: "risk_version_mismatch" });
+      const view = renderSection(ports, app);
+      await selectAccountConsentAndModel(user);
+      vi.mocked(ports.experimentalSubscriptions.get).mockResolvedValueOnce(
+        allOptInSnapshot(RISK_VERSION_V2),
+      );
+      await user.click(screen.getByRole("button", { name: `应用到 ${label}` }));
+      await waitFor(() => expect(view.onEnd).toHaveBeenCalledOnce());
+      expect(view.onUnconfirmed).not.toHaveBeenCalled();
+      expect(await screen.findByText("风险确认版本已更新")).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "了解风险并继续" }),
+      ).toBeEnabled();
+      expect(
+        screen.getByRole("button", { name: `应用到 ${label}` }),
+      ).toBeDisabled();
+      expect(screen.queryByRole("button", { name: modelIds[1] })).toBeNull();
+      expect(ports.experimentalSubscriptions.get).toHaveBeenCalledTimes(2);
+      expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+      expect(ports.providers.fetchXaiManagedModels).toHaveBeenCalledOnce();
+      expect(bind).toHaveBeenCalledOnce();
+      expect(getUndoToastsSnapshot()).toEqual([]);
+    },
+  );
+
+  it("新策略关闭失效的风险确认后，仍向用户说明需要重签，旧勾选作废", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    renderSection(ports);
+    await user.click(
+      await screen.findByRole("radio", { name: /x•••@example/ }),
+    );
+    await user.click(screen.getByRole("button", { name: "了解风险并继续" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "实验性订阅 · 风险确认",
+    });
+    vi.mocked(ports.experimentalSubscriptions.accept).mockRejectedValueOnce({
+      code: "risk_version_mismatch",
+    });
+    vi.mocked(ports.experimentalSubscriptions.get).mockResolvedValueOnce(
+      allOptInSnapshot(RISK_VERSION_V2),
+    );
+    await user.click(within(dialog).getByRole("checkbox"));
+    await user.click(
+      within(dialog).getByRole("button", { name: "确认风险并继续" }),
+    );
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(screen.getByText("风险确认版本已更新")).toBeVisible();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "了解风险并继续" }));
+    const next = await screen.findByRole("dialog", {
+      name: "实验性订阅 · 风险确认",
+    });
+    expect(within(next).getByRole("checkbox")).not.toBeChecked();
+    expect(
+      within(next).getByRole("button", { name: "确认风险并继续" }),
+    ).toBeDisabled();
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
   });
 
   it("routes to the current account page with the existing Agent return context", async () => {
@@ -1294,6 +1397,13 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     );
     expect(screen.queryByText(/已选模型：/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "了解风险并继续" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "刷新订阅账号" }));
+    expect(
+      await screen.findByRole("button", { name: "了解风险并继续" }),
+    ).toBeEnabled();
+    expect(screen.queryByText(/已选模型：/)).toBeNull();
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+    expect(ports.providers.fetchXaiManagedModels).toHaveBeenCalledOnce();
     expect(ports.providers.bindManagedProxy).not.toHaveBeenCalled();
   });
 });

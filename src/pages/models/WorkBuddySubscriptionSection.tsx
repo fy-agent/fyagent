@@ -156,7 +156,8 @@ export function WorkBuddySubscriptionSection(props: Props) {
 
   const [sessionEpoch, setSessionEpoch] = useState(0);
   const exitRevision = useExperimentalExitRevision("workbuddy");
-  const liveSessionKey = `${exitRevision}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${policyData?.riskVersion ?? ""}`;
+  const authorizationKey = `${selectedProvider ?? ""}|${selectedEligibility.billingIdentity?.workspaceLabel ?? ""}|${selectedEligibility.billingIdentity?.memberTag ?? ""}|${ready ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
+  const liveSessionKey = `${exitRevision}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${authorizationKey}`;
   const [prevSessionKey, setPrevSessionKey] = useState(liveSessionKey);
   if (prevSessionKey !== liveSessionKey) {
     setPrevSessionKey(liveSessionKey);
@@ -164,7 +165,8 @@ export function WorkBuddySubscriptionSection(props: Props) {
   }
 
   const panelScopeKey = `${sessionEpoch}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${accountId}`;
-  const consentScopeKey = `${panelScopeKey}|${selectedProvider ?? ""}|${selectedEligibility.billingIdentity?.workspaceLabel ?? ""}|${selectedEligibility.billingIdentity?.memberTag ?? ""}|${ready ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
+  const consentScopeKey = `${panelScopeKey}|${authorizationKey}`;
+  const reviewNoticeKey = `review|${accountId}`;
 
   const activeConsent =
     consentState !== null &&
@@ -219,6 +221,11 @@ export function WorkBuddySubscriptionSection(props: Props) {
   const riskError =
     riskErrorState?.scopeKey === consentScopeKey ? riskErrorState.notice : null;
 
+  const riskUpdate: Notice = {
+    tone: "warning",
+    title: "风险确认版本已更新",
+    description: "请核对最新的风险说明并重新确认，再选择或填写模型。",
+  };
   const versionUpgradedNotice: Notice | null =
     consentState !== null &&
     !hasValidConsent &&
@@ -226,19 +233,15 @@ export function WorkBuddySubscriptionSection(props: Props) {
     policyData?.riskVersion !== consentState.consent.riskVersion &&
     consentState.consent.accountId === accountId &&
     props.active
-      ? {
-          tone: "warning",
-          title: "风险确认版本已更新",
-          description:
-            "之前的确认已失效，已清空已加载的模型选项，请重新确认风险后再继续。",
-        }
+      ? riskUpdate
       : null;
 
   const notice =
     versionUpgradedNotice ??
     (noticeState &&
     (noticeState.scopeKey === consentScopeKey ||
-      noticeState.scopeKey === panelScopeKey)
+      noticeState.scopeKey === panelScopeKey ||
+      noticeState.scopeKey === reviewNoticeKey)
       ? noticeState.notice
       : null);
 
@@ -250,16 +253,33 @@ export function WorkBuddySubscriptionSection(props: Props) {
     pending !== null ||
     blocked;
 
+  const exitSection = (
+    <ExperimentalSubscriptionExit
+      target="workbuddy"
+      disabled={locked}
+      onBeginWrite={props.onBeginWrite}
+      onEndWrite={props.onEndWrite}
+      onUnconfirmed={props.onUnconfirmed}
+    >
+      {props.writeTargets.map(({ path }) => (
+        <CopyablePath key={path} label="相关配置" value={path} />
+      ))}
+    </ExperimentalSubscriptionExit>
+  );
   if (!experimentalVisible) {
-    if (policyQuery.isPending) {
-      return <Spinner label="正在检查实验性订阅状态" />;
-    }
     return (
-      <InlineNotice tone="info">
-        实验性订阅入口当前未开启或暂不可用。如需使用，请先在「系统与安全 →
-        实验功能」中开启「显示实验性订阅」；你也可以继续使用上方的 API Key
-        配置。
-      </InlineNotice>
+      <ModelsSection>
+        {policyQuery.isPending ? (
+          <Spinner label="正在检查实验性订阅状态" />
+        ) : (
+          <InlineNotice tone="info">
+            实验性订阅入口当前未开启或暂不可用。如需使用，请先在「系统与安全 →
+            实验功能」中开启「显示实验性订阅」。你也可以继续使用上方的 API Key
+            配置。
+          </InlineNotice>
+        )}
+        {exitSection}
+      </ModelsSection>
     );
   }
 
@@ -334,10 +354,10 @@ export function WorkBuddySubscriptionSection(props: Props) {
         return;
       }
       const expCode = experimentalSubscriptionErrorCode(error);
-      if (
-        expCode === "experimental_subscription_policy_blocked" ||
-        expCode === "risk_version_mismatch"
-      ) {
+      if (expCode === "risk_version_mismatch") {
+        requireNewConsent();
+        return;
+      } else if (expCode === "experimental_subscription_policy_blocked") {
         setConsentState(null);
         setModelsState(null);
         setModelInputState(null);
@@ -364,6 +384,22 @@ export function WorkBuddySubscriptionSection(props: Props) {
         },
       });
     }
+  };
+
+  // A refreshed policy retires the old consent scope. Keep the reason for
+  // re-confirmation visible for this account after its dialog closes.
+  const requireNewConsent = () => {
+    consentGeneration.current++;
+    catalogGeneration.current++;
+    setConsentState(null);
+    setModelsState(null);
+    setModelInputState(null);
+    setRiskOpenScope(null);
+    setRiskErrorState(null);
+    setNoticeState({ scopeKey: reviewNoticeKey, notice: riskUpdate });
+    void queryClient.invalidateQueries({
+      queryKey: EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+    });
   };
 
   const confirmRisk = async () => {
@@ -411,6 +447,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
         riskVersion: result.riskVersion,
       };
       setConsentState({ scopeKey: submittedScopeKey, consent: accepted });
+      setNoticeState(null);
       setRiskOpenScope(null);
       setRiskErrorState(null);
     } catch (error) {
@@ -422,10 +459,9 @@ export function WorkBuddySubscriptionSection(props: Props) {
         return;
       }
       const code = experimentalSubscriptionErrorCode(error);
-      if (
-        code === "experimental_subscription_policy_blocked" ||
-        code === "risk_version_mismatch"
-      ) {
+      if (code === "risk_version_mismatch") {
+        requireNewConsent();
+      } else if (code === "experimental_subscription_policy_blocked") {
         void queryClient.invalidateQueries({
           queryKey: EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
         });
@@ -433,14 +469,9 @@ export function WorkBuddySubscriptionSection(props: Props) {
           scopeKey: submittedScopeKey,
           notice: {
             tone: "warning",
-            title:
-              code === "risk_version_mismatch"
-                ? "风险确认版本已更新"
-                : "当前订阅组合暂不可启用",
+            title: "当前订阅组合暂不可启用",
             description:
-              code === "risk_version_mismatch"
-                ? "请重新核对最新风险声明后再确认。"
-                : "该组合可能已暂停或受限。请关闭弹窗并查看最新状态，或改用 API Key 配置。",
+              "该组合可能已暂停或受限。请关闭弹窗并查看最新状态，或改用 API Key 配置。",
           },
         });
       } else {
@@ -584,10 +615,21 @@ export function WorkBuddySubscriptionSection(props: Props) {
       setBusy(false);
       return;
     }
+    // A preview is read-only. If consent or identity changed during either
+    // read, release the writer without applying even a ready plan.
+    const canContinuePreview = () => {
+      if (revision !== generation.current) return false;
+      if (mounted.current && latestScopeKey.current === submittedScopeKey)
+        return true;
+      localLock.current = false;
+      props.onEndWrite();
+      if (mounted.current) setBusy(false);
+      return false;
+    };
     let context: PendingSubscription;
     try {
       const source = await ports.workbuddy.getSubscriptionSource();
-      if (!mounted.current || revision !== generation.current) return;
+      if (!canContinuePreview()) return;
       const request: WorkBuddySubscriptionPlanRequest = {
         accountId,
         modelId: modelId.trim(),
@@ -597,7 +639,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
       };
       const plan =
         await ports.changePlans.createWorkBuddySubscriptionPlan(request);
-      if (!mounted.current || revision !== generation.current) return;
+      if (!canContinuePreview()) return;
       // The native plan must disclose its frozen route, never a renderer guess.
       const route = new URL(plan.targetProviderName);
       if (
@@ -616,14 +658,13 @@ export function WorkBuddySubscriptionSection(props: Props) {
         accountName: formatExperimentalAccountIdentity(selected),
       };
     } catch (error) {
-      if (!mounted.current || revision !== generation.current) return;
+      if (!canContinuePreview()) return;
       localLock.current = false;
       props.onEndWrite();
       const expCode = experimentalSubscriptionErrorCode(error);
-      if (
-        expCode === "experimental_subscription_policy_blocked" ||
-        expCode === "risk_version_mismatch"
-      ) {
+      if (expCode === "risk_version_mismatch") {
+        requireNewConsent();
+      } else if (expCode === "experimental_subscription_policy_blocked") {
         setConsentState(null);
         setModelsState(null);
         setModelInputState(null);
@@ -714,17 +755,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
         使用订阅时需要 FyAgent 保持运行；退出后停止转发。OpenAI
         请填写账号可用的模型 ID，xAI 示例模型不代表账号真实可用性。
       </p>
-      <ExperimentalSubscriptionExit
-        target="workbuddy"
-        disabled={locked}
-        onBeginWrite={props.onBeginWrite}
-        onEndWrite={props.onEndWrite}
-        onUnconfirmed={props.onUnconfirmed}
-      >
-        {props.writeTargets.map(({ path }) => (
-          <CopyablePath key={path} label="相关配置" value={path} />
-        ))}
-      </ExperimentalSubscriptionExit>
+      {exitSection}
       {overview.isError ? <p>无法读取订阅账号，请刷新后重试。</p> : null}
       {!overview.isPending && accounts.length === 0 ? (
         <p>请先到账号与认证登录 ChatGPT 或 xAI 账号。</p>

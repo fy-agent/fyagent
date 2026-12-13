@@ -166,7 +166,8 @@ export function XaiSubscriptionSection(props: Props) {
 
   const [sessionEpoch, setSessionEpoch] = useState(0);
   const exitRevision = useExperimentalExitRevision(props.app);
-  const liveSessionKey = `${exitRevision}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${policyData?.riskVersion ?? ""}`;
+  const authorizationKey = `${selectedProvider ?? ""}|${selectedEligibility.billingIdentity?.workspaceLabel ?? ""}|${selectedEligibility.billingIdentity?.memberTag ?? ""}|${accountReady ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
+  const liveSessionKey = `${exitRevision}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${authorizationKey}`;
   const [prevSessionKey, setPrevSessionKey] = useState(liveSessionKey);
   if (prevSessionKey !== liveSessionKey) {
     setPrevSessionKey(liveSessionKey);
@@ -174,7 +175,8 @@ export function XaiSubscriptionSection(props: Props) {
   }
 
   const panelScopeKey = `${sessionEpoch}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${accountId}`;
-  const consentScopeKey = `${panelScopeKey}|${selectedProvider ?? ""}|${selectedEligibility.billingIdentity?.workspaceLabel ?? ""}|${selectedEligibility.billingIdentity?.memberTag ?? ""}|${accountReady ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
+  const consentScopeKey = `${panelScopeKey}|${authorizationKey}`;
+  const reviewNoticeKey = `review|${props.app}|${accountId}`;
 
   useEffect(() => {
     latestScopeKey.current = consentScopeKey;
@@ -216,6 +218,11 @@ export function XaiSubscriptionSection(props: Props) {
   const saved =
     savedState?.scopeKey === consentScopeKey ? savedState.result : null;
 
+  const riskUpdate: Notice = {
+    tone: "warning",
+    title: "风险确认版本已更新",
+    description: "请核对最新的风险说明并重新确认，再选择或填写模型。",
+  };
   const versionUpgradedNotice: Notice | null =
     consentState !== null &&
     !hasValidConsent &&
@@ -225,19 +232,15 @@ export function XaiSubscriptionSection(props: Props) {
     consentState.consent.target === props.app &&
     showBody &&
     props.active
-      ? {
-          tone: "warning",
-          title: "风险确认版本已更新",
-          description:
-            "之前的确认已失效，已清空已加载的模型选项，请重新确认风险后再继续。",
-        }
+      ? riskUpdate
       : null;
 
   const notice =
     versionUpgradedNotice ??
     (noticeState &&
     (noticeState.scopeKey === consentScopeKey ||
-      noticeState.scopeKey === panelScopeKey)
+      noticeState.scopeKey === panelScopeKey ||
+      noticeState.scopeKey === reviewNoticeKey)
       ? noticeState.notice
       : null);
 
@@ -256,6 +259,7 @@ export function XaiSubscriptionSection(props: Props) {
   const restoreSection =
     props.app !== "opencode" ? (
       <ProviderSubscriptionRestore
+        key={props.app}
         app={props.app}
         active={props.active}
         disabled={recoveryLocked}
@@ -280,9 +284,7 @@ export function XaiSubscriptionSection(props: Props) {
       />
     ) : null;
 
-  if (!experimentalVisible) {
-    return restoreSection;
-  }
+  if (!experimentalVisible && !restoreSection) return null;
 
   const openAuth = (connections = false) => {
     const descriptor = agentReturnDescriptorFromManagementSearch(search);
@@ -378,10 +380,10 @@ export function XaiSubscriptionSection(props: Props) {
         return;
       }
       const expCode = experimentalSubscriptionErrorCode(error);
-      if (
-        expCode === "experimental_subscription_policy_blocked" ||
-        expCode === "risk_version_mismatch"
-      ) {
+      if (expCode === "risk_version_mismatch") {
+        requireNewConsent();
+        return;
+      } else if (expCode === "experimental_subscription_policy_blocked") {
         setConsentState(null);
         setFetchedModelsState(null);
         setModelInputState(null);
@@ -425,6 +427,24 @@ export function XaiSubscriptionSection(props: Props) {
         setFetchingScope(null);
       }
     }
+  };
+
+  // A refreshed policy retires the old consent scope. Keep the reason for
+  // re-confirmation visible for this account after its dialog closes.
+  const requireNewConsent = () => {
+    consentGen.current++;
+    catalogGen.current++;
+    setConsentState(null);
+    setFetchedModelsState(null);
+    setModelInputState(null);
+    setManualModelScope(null);
+    setFetchingScope(null);
+    setRiskOpenScope(null);
+    setRiskErrorState(null);
+    setNoticeState({ scopeKey: reviewNoticeKey, notice: riskUpdate });
+    void queryClient.invalidateQueries({
+      queryKey: EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+    });
   };
 
   const confirmRisk = async () => {
@@ -492,10 +512,9 @@ export function XaiSubscriptionSection(props: Props) {
         return;
       }
       const code = experimentalSubscriptionErrorCode(error);
-      if (
-        code === "experimental_subscription_policy_blocked" ||
-        code === "risk_version_mismatch"
-      ) {
+      if (code === "risk_version_mismatch") {
+        requireNewConsent();
+      } else if (code === "experimental_subscription_policy_blocked") {
         void queryClient.invalidateQueries({
           queryKey: EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
         });
@@ -503,14 +522,9 @@ export function XaiSubscriptionSection(props: Props) {
           scopeKey: submittedScopeKey,
           notice: {
             tone: "warning",
-            title:
-              code === "risk_version_mismatch"
-                ? "风险确认版本已更新"
-                : "当前订阅组合暂不可启用",
+            title: "当前订阅组合暂不可启用",
             description:
-              code === "risk_version_mismatch"
-                ? "请重新核对最新风险声明后再确认。"
-                : "该组合可能已暂停或受限。请关闭弹窗并查看最新状态，或改用官方登录 / API Key。",
+              "该组合可能已暂停或受限。请关闭弹窗并查看最新状态，或改用官方登录 / API Key 配置。",
           },
         });
       } else if (code === "account_unavailable") {
@@ -663,6 +677,11 @@ export function XaiSubscriptionSection(props: Props) {
       });
     } catch (error) {
       const expCode = experimentalSubscriptionErrorCode(error);
+      if (!bindingReturned && expCode === "risk_version_mismatch") {
+        if (mounted.current && latestScopeKey.current === submittedScopeKey)
+          requireNewConsent();
+        return;
+      }
       if (
         !bindingReturned &&
         expCode === "experimental_subscription_policy_blocked"
@@ -728,41 +747,47 @@ export function XaiSubscriptionSection(props: Props) {
   };
 
   return (
-    <section className="fy-models-section" aria-label="账号订阅设置">
-      <div className="fy-models-collapsible-header fy-models-config-heading">
-        <div>
-          <h3 className="fy-models-section-title">使用账号订阅（实验性）</h3>
-          <p className="fy-models-muted">
-            本机订阅转发：使用期间请保持 FyAgent 在后台运行（客户端显示
-            API/custom 属正常）。
-          </p>
+    <section
+      className={experimentalVisible ? "fy-models-section" : undefined}
+      aria-label={experimentalVisible ? "账号订阅设置" : undefined}
+    >
+      {experimentalVisible && (
+        <div className="fy-models-collapsible-header fy-models-config-heading">
+          <div>
+            <h3 className="fy-models-section-title">使用账号订阅（实验性）</h3>
+            <p className="fy-models-muted">
+              本机订阅转发：使用期间请保持 FyAgent 在后台运行（客户端显示
+              API/custom 属正常）。
+            </p>
+          </div>
+          {props.collapsible ? (
+            <Button
+              aria-expanded={expanded}
+              onClick={() =>
+                setExpanded((current) => {
+                  const next = !current;
+                  if (!next) {
+                    setConsentState(null);
+                    setFetchedModelsState(null);
+                    setModelInputState(null);
+                    setManualModelScope(null);
+                    setRiskOpenScope(null);
+                    setRiskErrorState(null);
+                    setNoticeState(null);
+                    setSavedState(null);
+                  }
+                  return next;
+                })
+              }
+            >
+              {expanded ? "收起" : "展开设置"}
+            </Button>
+          ) : null}
         </div>
-        {props.collapsible ? (
-          <Button
-            aria-expanded={expanded}
-            onClick={() =>
-              setExpanded((current) => {
-                const next = !current;
-                if (!next) {
-                  setConsentState(null);
-                  setFetchedModelsState(null);
-                  setModelInputState(null);
-                  setManualModelScope(null);
-                  setRiskOpenScope(null);
-                  setRiskErrorState(null);
-                  setNoticeState(null);
-                  setSavedState(null);
-                }
-                return next;
-              })
-            }
-          >
-            {expanded ? "收起" : "展开设置"}
-          </Button>
-        ) : null}
-      </div>
+      )}
+      {/* Keep an open recovery dialog mounted while policy data arrives. */}
       {restoreSection}
-      {showBody ? (
+      {experimentalVisible && showBody ? (
         <>
           <details className="fy-models-details">
             <summary>关于本机转发与切回官方</summary>
