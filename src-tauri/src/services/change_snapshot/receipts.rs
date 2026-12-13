@@ -541,7 +541,12 @@ pub fn execute_recorded<I: Serialize>(
 
 #[cfg(test)]
 thread_local! {
+    static STOP_BEFORE_ASSIGNMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOSE_ASSIGNMENT_RESULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+pub(crate) fn stop_after_reserving_assignment() {
+    STOP_BEFORE_ASSIGNMENT.set(true);
 }
 #[cfg(test)]
 pub(crate) fn lose_next_assignment_result() {
@@ -614,6 +619,10 @@ pub(crate) fn execute_with_proof<I: Serialize>(
         Admission::Conflict => return Err(reject("operation_conflict")),
         Admission::Reconcile => return lookup(),
         Admission::Accepted => (),
+    }
+    #[cfg(test)]
+    if assignment.is_some() && STOP_BEFORE_ASSIGNMENT.replace(false) {
+        return Err(unknown());
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(&mut assignment)))
         .map_err(|_| unknown())?
