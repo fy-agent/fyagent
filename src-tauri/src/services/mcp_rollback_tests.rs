@@ -877,6 +877,25 @@ fn single_target_toggle_will_not_erase_a_different_manual_definition() {
     let before = snapshot_ids();
     assert!(McpService::toggle_target(&state, &item.id, Codex, false).is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), HANDWRITTEN);
+    let current = serde_json::to_value(&item).unwrap();
+    assert!(super::bulk_assignment::apply_operations(
+        &state,
+        &[operation(Codex, false, Some(current))]
+    )
+    .is_err());
+    assert_eq!(
+        fs::read_to_string(crate::mcp::live_config_path(Codex).unwrap()).unwrap(),
+        HANDWRITTEN
+    );
+    assert!(
+        state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
     assert_eq!(snapshot_ids(), before);
 }
 
@@ -982,4 +1001,37 @@ fn explicit_mcp_preconfiguration_never_creates_a_client_directory() {
             .codex
     );
     assert!(!parent.exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn missing_gemini_target_does_not_commit_an_implicit_mcp_preference() {
+    use crate::{app_config::McpTargetId::Gemini, services::batch_toggle::recorded::Request};
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let item = server("echo", &[]);
+    state.db.save_mcp_server(&item).unwrap();
+    let before = snapshot_ids();
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.toggle".into(),
+        operations: vec![operation(Gemini, true, None)],
+        preconfigure_only: false,
+    };
+    let preview = request.preview(&state).unwrap();
+    let result = request.execute(&state, &preview).unwrap();
+    assert_eq!(result.conflict_count, 1);
+    assert!(McpService::toggle_target(&state, &item.id, Gemini, true).is_err());
+    assert!(
+        !state
+            .db
+            .get_mcp_server(&item.id)
+            .unwrap()
+            .unwrap()
+            .apps
+            .gemini
+    );
+    assert_eq!(snapshot_ids(), before);
+    assert!(!crate::gemini_config::get_gemini_dir().exists());
 }
