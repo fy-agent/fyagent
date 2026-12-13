@@ -3102,6 +3102,62 @@ mod tests {
         (home, home_guard, db, state, current, target)
     }
 
+    fn retarget_path(config: &str) -> String {
+        let updated = config.replace("https://example.test/v1", "https://example.test/team-b/v1");
+        assert_ne!(updated, config);
+        updated
+    }
+
+    #[test]
+    #[serial]
+    fn codex515_route_same_origin_other_path_is_not_the_saved_target() {
+        let (_home, _guard, _db, state, current, _) = setup_switch_state();
+        let path = crate::codex_config::get_codex_config_path();
+        let changed = retarget_path(&std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, &changed).unwrap();
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &current.id, 100).unwrap();
+        assert!(!json!(plan).to_string().contains("team-b"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), changed);
+    }
+
+    #[test]
+    #[serial]
+    fn codex515_route_same_origin_path_drift_stops_before_writer() {
+        for target_changed in [false, true] {
+            let (_home, _guard, db, state, _current, mut target) = setup_switch_state();
+            let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+            let path = crate::codex_config::get_codex_config_path();
+            if target_changed {
+                let changed = retarget_path(target.settings_config["config"].as_str().unwrap());
+                target.settings_config["config"] = Value::String(changed);
+                db.save_provider("codex", &target).unwrap();
+            } else {
+                let changed = retarget_path(&std::fs::read_to_string(&path).unwrap());
+                std::fs::write(&path, changed).unwrap();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let calls = AtomicUsize::new(0);
+            let outcome = ChangePlanService::apply_codex_switch_at_with_writer(
+                &state,
+                &plan.plan_id,
+                &plan.plan_digest,
+                101,
+                |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err::<WriterReceipt, _>(())
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "target_changed={target_changed}"
+            );
+            assert_eq!(outcome.error_code, Some(ChangePlanErrorCode::Stale));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
     fn palette_contract() -> String {
         let id = uuid::Uuid::nil();
         palette::contract(id, id, id)
