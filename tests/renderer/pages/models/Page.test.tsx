@@ -1264,6 +1264,11 @@ describe("Models page", () => {
           },
         );
         const confirm = await preview(ports, "codex");
+        const header = screen
+          .getByRole("heading", { name: "确认配置更改" })
+          .closest("header")!;
+        const reveal = vi.fn();
+        header.scrollIntoView = reveal;
         confirm.focus();
         fireEvent.click(confirm);
         await waitFor(() =>
@@ -1278,6 +1283,7 @@ describe("Models page", () => {
         expect.soft(screen.queryByText("未能保存设置")).toBeNull();
         expect.soft(screen.queryByText("请检查输入后重试。")).toBeNull();
         expect(focus === "idle" ? title : other).toHaveFocus();
+        expect(reveal).toHaveBeenCalledTimes(focus === "idle" ? 1 : 0);
         expect(title).toHaveAccessibleDescription(
           /核对当前配置.*重新预览并确认/,
         );

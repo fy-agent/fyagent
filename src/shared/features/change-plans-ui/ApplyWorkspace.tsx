@@ -124,7 +124,8 @@ export function ApplyWorkspace({
       return;
     const heading = document.getElementById(focusId);
     heading?.focus({ preventScroll: true });
-    heading?.scrollIntoView?.({ block: "start", inline: "nearest" });
+    const anchor = interruptedSave ? heading?.closest("header") : heading;
+    anchor?.scrollIntoView?.({ block: "start", inline: "nearest" });
   }, [focusId, interruptedSave, planKey, saveButtonRef]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
