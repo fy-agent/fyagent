@@ -16,6 +16,7 @@ import {
   useTaskScope,
 } from "../../shared/features/provider";
 import { TaskContextInspector } from "./first-use/TaskContextInspector";
+import { useFirstUseObservation } from "./first-use/useFirstUseObservation";
 import { useTaskContext } from "./first-use/useTaskContext";
 import { featureKeys } from "../../shared/features/queries";
 import type {
@@ -418,6 +419,14 @@ export function FirstUseGuide({
     taskDelivery ? null : taskScope,
   );
   const needsContext = taskScope !== null && !taskDelivery;
+  const firstUseObservation = useFirstUseObservation({
+    port: ports.workbenchTask,
+    taskScope,
+    revisit,
+    visible,
+    hasInjectedTaskDelivery: Boolean(taskDelivery),
+    interactiveAtRef,
+  });
   const appliedReview = useRef<typeof reviewTarget>(null);
   const reviewTargetRef = useRef<HTMLDivElement>(null);
 
@@ -741,6 +750,7 @@ export function FirstUseGuide({
       const effectiveOnline = onlineOverride ?? networkMonitor.isOnline();
       const epoch = ++probeEpochRef.current;
       const portEpoch = workbenchPortEpochRef.current;
+      const probeToken = firstUseObservation.captureProbeToken();
       updatePendingConfirmation(null);
       if (mountedRef.current) setIsProbing(true);
       try {
@@ -760,6 +770,13 @@ export function FirstUseGuide({
         }
         setProbeSnapshot(snapshot);
         updateNativeSource(source);
+        const resolvedPhase: Exclude<FirstUseProbePhase, "probing"> =
+          !snapshot.isOnline
+            ? "offline"
+            : source !== null || snapshot.readyEndpoints.length > 0
+              ? "ready"
+              : snapshot.phase;
+        firstUseObservation.recordProbePhase(resolvedPhase, probeToken);
         if (snapshot.phase === "ready" || source !== null) {
           setAwaitingInstallReturn(false);
         }
@@ -776,6 +793,7 @@ export function FirstUseGuide({
     [
       clock,
       entries,
+      firstUseObservation,
       networkMonitor,
       ports,
       updateNativeSource,
@@ -1614,6 +1632,8 @@ export function FirstUseGuide({
       return;
     }
 
+    firstUseObservation.notifyRealTaskIntent();
+
     preparingSendRef.current = true;
     setPreparingSend(true);
     setDeliveryNotice(null);
@@ -1775,6 +1795,7 @@ export function FirstUseGuide({
 
     const portEpoch = workbenchPortEpochRef.current;
     const activePort = ports.workbenchTask;
+    firstUseObservation.notifyRealTaskIntent();
     updatePendingConfirmation(null);
     taskMutationSeqRef.current += 1;
     reviewReadSeqRef.current += 1;
@@ -2600,6 +2621,9 @@ export function FirstUseGuide({
             methodRun.current = null;
             draftRef.current = event.target.value;
             setDraft(event.target.value);
+            if (event.target.value.trim().length > 0) {
+              firstUseObservation.notifyRealTaskIntent();
+            }
             if (pendingConfirmationRef.current !== null) {
               updatePendingConfirmation(null);
             }
