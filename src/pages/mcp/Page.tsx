@@ -71,6 +71,7 @@ import { DETAIL_PANE_SIZING } from "../../shared/ui/split/sizing";
 import { McpDiscovery } from "./Discovery";
 import { InspectorDialog } from "./InspectorDialog";
 import { McpEditor } from "./McpEditor";
+import { sameSavedServer, saveNewServers } from "./saveChecked";
 import { ServerDetail } from "./ServerDetail";
 import { transportOf } from "./constants";
 import "./page.css";
@@ -684,11 +685,24 @@ export function McpPage({
                 return write(
                   "MCP 安装",
                   async () => {
-                    await ports.mcp.upsert(server);
+                    const current = (await ports.mcp.getAll())[server.id];
+                    const initial = servers.find(
+                      (item) => item.id === server.id,
+                    );
+                    if (initial) {
+                      if (!sameSavedServer(initial, current))
+                        throw new Error("配置已改变，请重新确认");
+                      await ports.mcp.upsert(server);
+                    } else {
+                      if (current)
+                        throw new Error("已有同名服务，请核对后再添加");
+                      await ports.mcp.create(server);
+                    }
+                    const observed = (await ports.mcp.getAll())[server.id];
+                    if (!sameSavedServer(server, observed))
+                      throw new Error("无法核对添加结果，请检查管理列表");
                     setSelectedId(server.id);
-                    const all = await ports.mcp.getAll();
-                    const observed = all[server.id];
-                    const activeApps = observed?.apps ?? server.apps;
+                    const activeApps = observed.apps;
                     const enabledTargets = MCP_TARGETS.filter(
                       (target) => activeApps[target.id],
                     );
@@ -699,14 +713,12 @@ export function McpPage({
                         const entry = PRODUCT_DIRECTORY.find(
                           (item) => item.assignmentId === target.id,
                         );
-                        if (!entry) return { target, skippedMissingDir: false };
+                        if (!entry) return { target, skippedMissingDir: true };
                         const readiness = await ports.agentInstallReadiness.get(
                           entry.agentId,
                         );
                         const skippedMissingDir =
-                          readiness.installState === "not_installed" &&
-                          readiness.configurationEligibility?.state !==
-                            "eligible";
+                          readiness.installState !== "installed";
                         return { target, skippedMissingDir };
                       }),
                     );
@@ -716,7 +728,7 @@ export function McpPage({
                     readinessResults.forEach((result, index) => {
                       const target = enabledTargets[index];
                       if (
-                        result.status === "fulfilled" &&
+                        result.status !== "fulfilled" ||
                         result.value.skippedMissingDir
                       ) {
                         skippedLabels.push(target.label);
@@ -730,7 +742,7 @@ export function McpPage({
                         confirmedLabels.length > 0
                           ? `MCP 已保存到 ${confirmedLabels.join("、")}`
                           : "MCP 已保存到管理库";
-                      resolvedDescription = `${skippedLabels.join("、")} 未检测到本地安装或配置目录，已保留分配记录但尚未写入外部配置。`;
+                      resolvedDescription = `${skippedLabels.join("、")} 未确认本地安装或外部配置，已保留分配记录，请在对应软件中核对。`;
                     } else if (confirmedLabels.length > 1) {
                       resolvedTitle = `MCP 已保存并分配到 ${confirmedLabels.join("、")}`;
                     } else if (confirmedLabels.length === 1) {
@@ -952,6 +964,7 @@ export function McpPage({
                     key={selected.id}
                     originRef={dialogOriginRef}
                     server={selected}
+                    disabledTargets={selectedLockedTargets}
                     busy={busy}
                     onToggle={(app, enabled) => toggle(selected, app, enabled)}
                     onEdit={() => setEditing(selected)}
@@ -1038,6 +1051,25 @@ export function McpPage({
             initial={editing === "new" ? null : editing}
             creationTarget={creationTarget}
             existingIds={new Set(servers.map((server) => server.id))}
+            existingNames={new Set(servers.map((server) => server.name))}
+            onSaveMany={async (batch) => {
+              const confirmedIds: string[] = [];
+              const ok = await write(
+                "MCP 已添加",
+                () => saveNewServers(ports.mcp, batch, confirmedIds),
+                () =>
+                  noteWorkBuddyTrust(
+                    batch
+                      .filter((server) => server.apps.workbuddy)
+                      .map((server) => server.id),
+                  ),
+                true,
+                () => {
+                  /* The editor preserves unconfirmed entries and owns inline feedback. */
+                },
+              );
+              return { confirmedIds, failed: !ok };
+            }}
             busy={busy}
             onClose={() => setEditing(null)}
             onSave={async (server) => {
@@ -1048,10 +1080,24 @@ export function McpPage({
               const saved = await write(
                 editing === "new" ? "MCP 已添加" : "MCP 已更新",
                 async () => {
+                  if (
+                    editing === "new" ||
+                    !sameSavedServer(
+                      editing,
+                      (await ports.mcp.getAll())[editing.id],
+                    )
+                  )
+                    throw new Error("配置已改变，请重新确认");
                   await ports.mcp.upsert(server);
+                  if (
+                    !sameSavedServer(
+                      server,
+                      (await ports.mcp.getAll())[server.id],
+                    )
+                  )
+                    throw new Error("无法核对保存结果，请检查管理列表");
                 },
                 () => {
-                  setEditing(null);
                   if (server.apps.workbuddy && !wasAssigned)
                     noteWorkBuddyTrust([server.id]);
                 },

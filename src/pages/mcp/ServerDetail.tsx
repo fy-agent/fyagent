@@ -66,6 +66,7 @@ export function ServerDetail({
   originRef,
   server,
   busy,
+  disabledTargets,
   onToggle,
   onEdit,
   onDelete,
@@ -75,6 +76,7 @@ export function ServerDetail({
   originRef?: DialogOriginRef;
   server: McpServer;
   busy: boolean;
+  disabledTargets?: readonly McpTargetId[];
   onToggle: (app: McpTargetId, enabled: boolean) => void;
   onEdit: () => void;
   onDelete: () => void;
@@ -432,6 +434,7 @@ export function ServerDetail({
             apps={server.apps}
             disabled={busy}
             labelSuffix="MCP 分配"
+            disabledTargets={disabledTargets}
             onToggle={onToggle}
             targets={MCP_TARGETS}
           />
