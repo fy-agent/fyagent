@@ -31,6 +31,20 @@ export interface BlockedWriteRecord {
   readonly paths?: readonly string[];
 }
 
+// A later response cannot downgrade an active restriction. A known
+// rollback failure remains actionable even if an earlier reply was missing.
+export function supersededWrite(
+  submitted: { record: BlockedWriteRecord | undefined },
+  current: { record: BlockedWriteRecord | undefined },
+  receipt?: TargetReceipt | null,
+): boolean {
+  return (
+    submitted !== current &&
+    !!current.record &&
+    receipt?.outcome !== "rollback_failed"
+  );
+}
+
 export type BlockedWriteMap = Partial<
   Record<BlockedModelTargetId, BlockedWriteRecord>
 >;

@@ -65,6 +65,7 @@ import {
 import {
   buildOmpWriteRequest,
   describeReceiptOutcome,
+  supersededWrite,
   type BlockedWriteRecord,
   type WriteOutcomeView,
 } from "./writeReceipts";
@@ -330,8 +331,6 @@ export function OmpModelsPanel({
     revision: number,
   ) => {
     const session = currentBlock.current;
-    const superseded = () =>
-      currentBlock.current !== session && !!currentBlock.current.record;
     try {
       const result = await ports.ompModels.applySave(
         {
@@ -340,7 +339,8 @@ export function OmpModelsPanel({
         },
         write,
       );
-      if (superseded()) return;
+      if (supersededWrite(session, currentBlock.current, result.receipt))
+        return;
       if (result.receipt && result.receipt.outcome !== "confirmed") {
         const view = describeReceiptOutcome(result.receipt, {
           targetLabel: "omp",
@@ -367,7 +367,7 @@ export function OmpModelsPanel({
 
       // Verify post-write disk state BEFORE emitting undo toast or clearing draft
       const reread = await configQuery.refetch();
-      if (superseded()) return;
+      if (supersededWrite(session, currentBlock.current)) return;
       const rereadData = !reread.isError ? reread.data : undefined;
       const rereadConsistent =
         rereadData !== undefined &&
@@ -431,8 +431,8 @@ export function OmpModelsPanel({
           "请退出正在运行的 omp 会话后重新启动，新会话将读取最新模型设置。",
       });
     } catch (err) {
-      if (superseded()) return;
       const receipt = ompErrorReceipt(err);
+      if (supersededWrite(session, currentBlock.current, receipt)) return;
       const code = ompErrorCode(err);
       const view = describeReceiptOutcome(receipt, {
         targetLabel: "omp",

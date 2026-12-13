@@ -52,6 +52,7 @@ import {
 import {
   buildOpenCodeWriteRequest,
   describeReceiptOutcome,
+  supersededWrite,
   type BlockedWriteRecord,
   type WriteOutcomeView,
 } from "./writeReceipts";
@@ -519,7 +520,13 @@ export function OpenCodeModelsPanel({
           overwriteWrite,
         );
       }
-      if (currentBlock.current !== session && currentBlock.current.record)
+      if (
+        supersededWrite(
+          session,
+          currentBlock.current,
+          result.state === "saved" ? result.receipt : undefined,
+        )
+      )
         return;
       if (
         result.state === "saved" &&
@@ -585,10 +592,9 @@ export function OpenCodeModelsPanel({
           break;
       }
     } catch (error) {
-      if (currentBlock.current !== session && currentBlock.current.record)
-        return;
       const code = nativeErrorCode(error);
       const receipt = extractTargetReceipt(error);
+      if (supersededWrite(session, currentBlock.current, receipt)) return;
       if (
         code === "OPENCODE_OVERWRITE_TOKEN_EXPIRED" ||
         code === "OPENCODE_OVERWRITE_TOKEN_INVALID"
@@ -718,7 +724,13 @@ export function OpenCodeModelsPanel({
           overwriteWrite,
         );
       }
-      if (currentBlock.current !== session && currentBlock.current.record)
+      if (
+        supersededWrite(
+          session,
+          currentBlock.current,
+          result.state === "saved" ? result.receipt : undefined,
+        )
+      )
         return;
       if (
         result.state === "saved" &&
@@ -761,9 +773,8 @@ export function OpenCodeModelsPanel({
           break;
       }
     } catch (error) {
-      if (currentBlock.current !== session && currentBlock.current.record)
-        return;
       const receipt = extractTargetReceipt(error);
+      if (supersededWrite(session, currentBlock.current, receipt)) return;
       const view = describeReceiptOutcome(receipt, {
         targetLabel: "OpenCode",
       });
