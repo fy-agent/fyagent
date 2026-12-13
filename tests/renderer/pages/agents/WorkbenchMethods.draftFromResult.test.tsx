@@ -310,6 +310,7 @@ describe("WorkbenchMethods 从刚确认的成果起草", () => {
     expect(
       await screen.findByRole("heading", { name: "复盘 {{日期}} 项目交付" }),
     ).toBeVisible();
+    expect(document.activeElement).toHaveTextContent(/^已保存为 v1。$/);
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
   });
 
@@ -404,6 +405,15 @@ describe("WorkbenchMethods 从刚确认的成果起草", () => {
     expect(await screen.findByLabelText("标题")).toHaveValue(
       "复盘 {{日期}} 项目交付",
     );
+
+    const title = screen.getByLabelText("标题");
+    await user.type(title, "保留修改");
+    await user.keyboard("{Escape}");
+    await screen.findByRole("button", { name: "放弃修改" });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(title).toHaveFocus());
+    expect(title).toHaveValue("复盘 {{日期}} 项目交付保留修改");
+    expect(port.update).not.toHaveBeenCalled();
 
     await user.keyboard("{Escape}");
     const confirmDiscard = await screen.findByRole("button", {
@@ -643,6 +653,7 @@ describe("WorkbenchMethods 从刚确认的成果起草", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /不完整或不符合安全要求/,
     );
+    expect(document.activeElement).toHaveTextContent(/^返回的方法草稿不完整/);
     expect(screen.queryByLabelText("标题")).toBeNull();
 
     // 2) Sensitive content blocked without echoing raw secret

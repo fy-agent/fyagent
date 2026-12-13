@@ -37,7 +37,6 @@ export function MethodEditorForm({
   const tagId = useId();
   const templateId = useId();
   const resultDraftNoticeId = useId();
-  const formRef = useRef<HTMLFormElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const focusedDraftIdRef = useRef<string | null>(null);
   const placeholders = inspectDraftPlaceholders(draft);
@@ -49,7 +48,7 @@ export function MethodEditorForm({
     if (input && input.isConnected && !input.disabled) {
       focusedDraftIdRef.current = draft.id;
       input.focus({ preventScroll: true });
-      formRef.current?.scrollIntoView?.({ block: "nearest" });
+      input.scrollIntoView?.({ block: "center", inline: "nearest" });
     }
   }, [draft.id, draft.fromConfirmedResult, disabled]);
 
@@ -96,7 +95,6 @@ export function MethodEditorForm({
 
   return (
     <form
-      ref={formRef}
       className="fy-methods-editor"
       aria-label={heading}
       aria-describedby={

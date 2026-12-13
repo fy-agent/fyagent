@@ -36,6 +36,10 @@ export function MethodsDialog({
   const origin = originRef ?? internalOriginRef;
   const [open, setOpen] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [discardOrigin] = useState<DialogOriginRef>(() => ({
+    current: null,
+    revealOnReturn: true,
+  }));
   const [discard, setDiscard] = useState(false);
   const [replacement, setReplacement] = useState<{
     before: string;
@@ -68,8 +72,15 @@ export function MethodsDialog({
         title="工作方法与指令"
         onOpenChange={(next) => {
           if (!next) {
-            if (dirty) setDiscard(true);
-            else close();
+            if (dirty) {
+              const focused = document.activeElement;
+              discardOrigin.current =
+                focused instanceof HTMLElement &&
+                focused.closest('[role="dialog"]')
+                  ? focused
+                  : null;
+              setDiscard(true);
+            } else close();
           }
         }}
       >
@@ -92,7 +103,7 @@ export function MethodsDialog({
       </Dialog>
       <ConfirmDialog
         open={discard}
-        originRef={origin}
+        originRef={discardOrigin}
         title="放弃这次编辑？"
         description="关闭后会丢失尚未保存的修改，已有版本会保留。"
         confirmLabel="放弃修改"

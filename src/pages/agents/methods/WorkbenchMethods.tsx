@@ -80,6 +80,7 @@ export interface WorkbenchMethodsProps {
 
 interface NoticeState {
   readonly bindingResult?: boolean;
+  readonly draftResult?: boolean;
   readonly tone: "info" | "warning" | "error";
   readonly text: string;
 }
@@ -631,6 +632,15 @@ export function WorkbenchMethods({
     [],
   );
 
+  const resultFeedback = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (isVisible && notice?.draftResult) {
+      const feedback = resultFeedback.current;
+      feedback?.focus({ preventScroll: true });
+      feedback?.scrollIntoView?.({ block: "center", inline: "nearest" });
+    }
+  }, [isVisible, notice]);
+
   const resultDraft = useResultMethodDraft({
     scope,
     port,
@@ -648,7 +658,8 @@ export function WorkbenchMethods({
     hasUnsavedDraft: () =>
       isDraftDirty(currentDraftRef.current, currentBaselineRef.current),
     onDraftReady: applyResultDraft,
-    onNotice: setNotice,
+    onNotice: (feedback) =>
+      setNotice(feedback && { ...feedback, draftResult: true }),
     timeoutMs: OPERATION_TIMEOUT_MS,
   });
 
@@ -912,6 +923,7 @@ export function WorkbenchMethods({
         setActivePreview(null);
         setNotice({
           tone: "info",
+          draftResult: editorDraft.fromConfirmedResult === true,
           text: `已保存为 v${String(savedItem.currentRevision)}。`,
         });
       },
@@ -1768,7 +1780,11 @@ export function WorkbenchMethods({
         </div>
       )}
 
-      {unverified || notice?.bindingResult ? (
+      {!unverified && notice?.draftResult ? (
+        <div tabIndex={-1} ref={resultFeedback}>
+          <InlineNotice tone={notice.tone}>{notice.text}</InlineNotice>
+        </div>
+      ) : unverified || notice?.bindingResult ? (
         <div
           tabIndex={-1}
           ref={(node) => {
