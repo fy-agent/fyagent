@@ -28,6 +28,7 @@ mod registry;
 mod storage;
 mod undo;
 pub(crate) mod workbuddy;
+pub(crate) mod workbench;
 pub(crate) use storage::{
     assignment_lease, business_database_identity, verify_legacy_database_identity,
 };

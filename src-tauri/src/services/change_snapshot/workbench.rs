@@ -1,0 +1,122 @@
+//! Local-only encrypted workbench state. The record key is a native document
+//! identifier. No renderer-chosen paths, reusable credentials or backup export.
+use super::{as_user, error, private_image::Cipher, storage};
+use crate::error::AppError;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{de::DeserializeOwned, Serialize};
+use uuid::Uuid;
+
+pub(crate) struct Document<T> {
+    pub stamp: Option<Uuid>,
+    pub value: T,
+}
+
+fn stored(conn: &Connection, key: &str) -> Result<Option<(String, String)>, AppError> {
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_workbench')",[],|r|r.get::<_,bool>(0))?{
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT stamp, encrypted FROM private_workbench WHERE item=?",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn ad(key: &str, stamp: &str) -> String {
+    format!("workbench/v1/{key}/{stamp}")
+}
+fn damaged() -> AppError {
+    error("workbench_record_invalid")
+}
+
+pub(crate) fn read<T: DeserializeOwned + Default>(key: &str) -> Result<Document<T>, AppError> {
+    as_user(|| {
+        let empty = || Document {
+            stamp: None,
+            value: T::default(),
+        };
+        let Some(db) = storage::reader(&storage::directory())? else {
+            return Ok(empty());
+        };
+        let Some((stamp, encrypted)) = stored(&db, key)? else {
+            return Ok(empty());
+        };
+        let value = Cipher::load(&db)?.open_domain(&ad(key, &stamp), &encrypted)?;
+        Ok(Document {
+            stamp: Some(Uuid::parse_str(&stamp).map_err(|_| damaged())?),
+            value: serde_json::from_value(value).map_err(|_| damaged())?,
+        })
+    })
+}
+
+// Fail an out-of-date window before changing any bytes. A new stamp also
+// survives an explicit clear so an old delayed write cannot recreate a draft.
+pub(crate) fn write<T: Serialize>(
+    key: &str,
+    expected: Option<Uuid>,
+    value: &T,
+    still_valid: impl Fn() -> bool,
+) -> Result<Uuid, AppError> {
+    as_user(|| {
+        let lease = storage::lease(&storage::directory())?;
+        let db = storage::writer(&lease)?;
+        let current = stored(&db, key)?;
+        let stale = || AppError::Conflict("内容已变化，请重新读取。".into());
+        if current.as_ref().map(|(s, _)| s) != expected.as_ref().map(ToString::to_string).as_ref()
+            || !still_valid()
+        {
+            return Err(stale());
+        }
+        let stamp = Uuid::new_v4();
+        let cipher = Cipher::create_or_load(&db)?;
+        if let Some((prior, bytes)) = current {
+            cipher.open_domain(&ad(key, &prior), &bytes)?;
+        }
+        let value = serde_json::to_value(value).map_err(|_| damaged())?;
+        let encrypted = cipher.domain(&ad(key, &stamp.to_string()), &value, true)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS private_workbench(item TEXT PRIMARY KEY, stamp TEXT NOT NULL, encrypted TEXT NOT NULL)")?;
+        db.execute("INSERT INTO private_workbench VALUES(?1,?2,?3) ON CONFLICT(item) DO UPDATE SET stamp=excluded.stamp,encrypted=excluded.encrypted",
+          rusqlite::params![key,stamp.to_string(),encrypted])?;
+        if stored(&db, key)?.as_ref() != Some(&(stamp.to_string(), encrypted)) || !still_valid() {
+            return Err(stale());
+        }
+        db.execute_batch("COMMIT")?;
+        Ok(stamp)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[serial_test::serial]
+    fn task510_local_draft_survives_restart_without_plaintext_and_rejects_stale_write() {
+        let key = Uuid::new_v4().to_string();
+        let canary = "fixture text not for export";
+        let initial = read::<Option<String>>(&key).unwrap();
+        let next = write(&key, initial.stamp, &Some(canary), || true).unwrap();
+        let after = read::<Option<String>>(&key).unwrap();
+        assert_eq!(after.value.as_deref(), Some(canary));
+        assert_eq!(after.stamp, Some(next));
+        let db = storage::reader(&storage::directory()).unwrap().unwrap();
+        let (_, ciphertext) = stored(&db, &key).unwrap().unwrap();
+        assert!(!ciphertext.contains(canary));
+        drop(db);
+        let count = std::cell::Cell::new(0);
+        assert!(write(&key, after.stamp, &Some("lost focus"), || {
+            count.set(count.get() + 1);
+            count.get() == 1
+        })
+        .is_err());
+        assert_eq!(
+            read::<Option<String>>(&key).unwrap().value.as_deref(),
+            Some(canary)
+        );
+        write(&key, after.stamp, &None::<String>, || true).unwrap();
+        assert!(write(&key, after.stamp, &Some("old"), || true).is_err());
+        assert!(write(&key, None, &Some("reset"), || true).is_err());
+        assert!(read::<Option<String>>(&key).unwrap().value.is_none());
+    }
+}
