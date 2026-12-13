@@ -2296,6 +2296,7 @@ fn account_summary(
         }
     }
     ManagedAuthAccountSummary {
+        quota_revision: None,
         reauth_consumers,
         account_id: row.identity.identity_id.clone(),
         revision: account_revision(row),

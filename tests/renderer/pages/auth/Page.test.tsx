@@ -1378,6 +1378,62 @@ describe("AuthPage", () => {
     ).not.toHaveTextContent("88%");
   });
 
+  it("clears old quota on a sibling grant rotation without changing the action revision", async () => {
+    const user = userEvent.setup();
+    let changed = false;
+    const getOverview = vi.fn(async () => {
+      const overview = managedAuthOverviewFixture();
+      overview.reasonCodes = ["observer_unavailable"];
+      Object.assign(overview.accounts[0], {
+        quotaRevision: `mr1:${(changed ? "e" : "f").repeat(64)}`,
+        quotaSummary: null,
+      });
+      return overview;
+    });
+    let release!: () => void;
+    const slow = new Promise<void>((done) => {
+      release = done;
+    });
+    const getAccountQuota = vi.fn(async (id: string) => {
+      const current = changed;
+      if (current) await slow;
+      return accountQuotaFixture(id, {
+        windows: [
+          {
+            windowId: "five_hour",
+            remainingPercent: current ? 19 : 88,
+            resetsAt: null,
+          },
+        ],
+      });
+    });
+    const previewAccountRemoval = vi.fn(async () => removalPreviewFixture());
+    renderPage(
+      managedPorts({ getOverview, getAccountQuota, previewAccountRemoval }),
+      `/auth?view=accounts&account=${OPENAI_ACCOUNT_ID}`,
+    );
+    const detail = await screen.findByRole("region", {
+      name: "person@example.com 账号详情",
+    });
+    expect(await within(detail).findByText(/剩余 88%/)).toBeVisible();
+    changed = true;
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    await waitFor(() => expect(getAccountQuota).toHaveBeenCalledTimes(2));
+    expect(within(detail).queryByText(/剩余 88%/)).not.toBeInTheDocument();
+    await act(async () => {
+      release();
+      await slow;
+    });
+    expect(await within(detail).findByText(/剩余 19%/)).toBeVisible();
+    await user.click(within(detail).getByRole("button", { name: "移除账号" }));
+    await waitFor(() =>
+      expect(previewAccountRemoval).toHaveBeenCalledWith(
+        OPENAI_ACCOUNT_ID,
+        ACCOUNT_REVISION,
+      ),
+    );
+  });
+
   it("offers account reauthentication when native quota access has expired", async () => {
     const user = userEvent.setup();
     const startLogin = vi.fn(async () =>

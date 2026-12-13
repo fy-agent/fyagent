@@ -155,9 +155,10 @@ export function AuthPage() {
       : overviewQuery.data?.accounts.find(
           (account) => account.accountId === requestedAccountId,
         );
+  const quotaRevision = quotaAccount?.quotaRevision ?? quotaAccount?.revision;
   const quotaQuery = useManagedAuthAccountQuota(
     quotaAccount?.accountId ?? null,
-    quotaAccount?.revision ?? null,
+    quotaRevision ?? null,
     visible &&
       view === "accounts" &&
       (quotaAccount?.provider === "openai" || quotaAccount?.provider === "xai"),
@@ -174,7 +175,6 @@ export function AuthPage() {
     quotaQuery.data?.provider === quotaAccount?.provider
       ? quotaQuery.data
       : null;
-  const quotaRevision = quotaAccount?.revision;
   useEffect(() => {
     if (
       !visible ||
@@ -199,7 +199,7 @@ export function AuthPage() {
         const row = current?.accounts.find(
           (account) =>
             account.accountId === selectedAccountId &&
-            account.revision === quotaRevision,
+            (account.quotaRevision ?? account.revision) === quotaRevision,
         );
         if (
           !current ||
