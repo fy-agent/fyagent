@@ -5,6 +5,7 @@ pub(crate) mod context;
 mod delivery;
 mod draft;
 pub(crate) mod memory;
+pub(crate) mod methods;
 mod privacy;
 pub(crate) mod projects;
 mod source;
@@ -215,6 +216,7 @@ pub(crate) struct Host {
     pub(crate) project_gate: std::sync::RwLock<()>,
     editor: Mutex<Option<Editor>>,
     pub(crate) review_gate: Mutex<()>,
+    method_tickets: Mutex<methods::host::Tickets>,
     pub(crate) catalog_tickets: Mutex<catalog::Tickets>,
     pub(crate) rules_preview: Mutex<Option<memory::rules::Plan>>,
 }

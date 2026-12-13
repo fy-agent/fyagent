@@ -1,6 +1,8 @@
 use crate::services::{selection_rewrite::*, workbench::*};
 use crate::store::AppState;
+use serde_json::Value;
 use tauri::{Manager, Window};
+use tauri_plugin_dialog::DialogExt;
 use RewriteError::{Storage, Unavailable, UnsafeInput};
 
 async fn run<T: Send + 'static>(
@@ -53,7 +55,10 @@ pub(crate) async fn submit_workbench_task(
             .review_gate
             .try_lock()
             .map_err(|_| RewriteError::Stale)?;
-        ctx.submit(focus(&window, false)?, request)
+        let f = focus(&window, false)?;
+        let mut request = request;
+        ctx.pin_method(host, &mut request)?;
+        ctx.submit(f, request)
     })
     .await
 }
@@ -312,6 +317,95 @@ pub(crate) async fn probe_tool_catalog(
             .try_lock()
             .map_err(|_| RewriteError::Stale)?;
         ctx.probe_catalog(host, focus(&window, false)?, request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn read_workbench_methods(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<Value> {
+    run(window, scope, move |_window, _, ctx| ctx.methods_view()).await
+}
+
+#[tauri::command]
+pub(crate) async fn update_workbench_methods(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: methods::Change,
+) -> Result<Value> {
+    run(window, scope, move |window, _, ctx| {
+        ctx.update_methods(focus(&window, false)?, request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn preview_workbench_method(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: methods::host::PreviewRequest,
+) -> Result<Value> {
+    run(window, scope, move |window, host, ctx| {
+        ctx.preview_method(host, focus(&window, false)?, request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn preview_method_export(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: methods::host::Pin,
+) -> Result<Value> {
+    run(window, scope, move |window, host, ctx| {
+        ctx.preview_export(host, focus(&window, false)?, request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn export_workbench_method(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: methods::host::ExportRequest,
+) -> Result<Value> {
+    run(window, scope, move |window, host, ctx| {
+        focus(&window, false)?;
+        ctx.export_method(host, request, || {
+            window
+                .dialog()
+                .file()
+                .add_filter("工作方法", &["json"])
+                .set_file_name("FyAgent 工作方法.json")
+                .blocking_save_file()
+                .map(|file| file.into_path().map_err(|_| UnsafeInput))
+                .transpose()
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn import_workbench_method(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<Value> {
+    run(window, scope, move |window, _, ctx| {
+        focus(&window, false)?;
+        let Some(file) = window
+            .dialog()
+            .file()
+            .add_filter("工作方法", &["json"])
+            .blocking_pick_file()
+        else {
+            return Ok(Value::Null);
+        };
+        ctx.import_method(
+            focus(&window, false)?,
+            &file.into_path().map_err(|_| UnsafeInput)?,
+        )
     })
     .await
 }

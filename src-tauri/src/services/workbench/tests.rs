@@ -776,3 +776,106 @@ async fn task510_manually_checked_unknown_keeps_the_previous_unconfirmed_complet
     assert_eq!(seen.try_recv().unwrap()["input"], "incomplete");
     assert!(seen.try_recv().is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn methods516_only_an_exact_pinned_run_counts_even_after_rollback() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let ctx = workspace(&url);
+    let id = Uuid::new_v4();
+    let host = Host::default();
+    let parse = serde_json::from_value;
+    for (rev, text) in ["初稿", "修订", "定稿"].iter().enumerate() {
+        ctx.update_methods(main_focus(),parse(json!({"op":"save","id":id,"expectedRevision":rev,"content":{"kind":"instruction","title":"简写","inputs":["正文"],"template":format!("{text} {{{{正文}}}}"),"shortcutTag":"简写"}})).unwrap()).unwrap();
+    }
+    let preview = |sample| {
+        ctx.preview_method(
+            &host,
+            main_focus(),
+            serde_json::from_value(
+                json!({"id":id,"revision":3,"values":{"正文":"一周进度"},"sample":sample}),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(preview(true)["runToken"].is_null());
+    let source = ctx.source().unwrap().unwrap().selection().revision;
+    let t = now();
+    let request_id = Uuid::new_v4();
+    let make = |token: Value, text: &str| {
+        let view=ctx.inspect_context(serde_json::from_value(json!({"promptText":text,"sourceRevision":source,"excludedIds":[],"preferProject":[]})).unwrap()).unwrap();
+        Submission{request_id,explicit_user_dispatch:true,interactive_at_ms:t,source_revision:source.clone(),prompt_text:text.into(),environment:delivery::Environment::Ready,context:serde_json::from_value(json!({"digest":view["digest"],"excludedIds":[],"preferProject":[],"runToken":token})).unwrap()}
+    };
+    let p = preview(false);
+    let text = p["text"].as_str().unwrap();
+    let mut wrong = make(p["runToken"].clone(), "篡改");
+    assert!(ctx.pin_method(&host, &mut wrong).is_err());
+    assert!(ctx
+        .pin_method(&host, &mut make(p["runToken"].clone(), text))
+        .is_err());
+    assert!(seen.try_recv().is_err());
+    let mut req = make(preview(false)["runToken"].clone(), text);
+    ctx.pin_method(&host, &mut req).unwrap();
+    ctx.update_methods(
+        main_focus(),
+        parse(json!({"op":"rollback","id":id,"expectedRevision":3,"targetRevision":1})).unwrap(),
+    )
+    .unwrap();
+    ctx.submit(main_focus(), req).unwrap();
+    let body = seen.try_recv().unwrap();
+    assert_eq!(body["input"], "定稿 一周进度");
+    let reopened = Workspace::open(ctx.db.clone()).unwrap();
+    assert_eq!(
+        reopened.methods_view().unwrap()["items"][0]["revisions"][2]["completedRuns"],
+        0
+    );
+    for _ in 0..2 {
+        reopened.confirm(serde_json::from_value(json!({"requestId":request_id,"type":"real_task_confirmed","interactiveAtMs":t,"confirmedAtMs":now(),"environment":"ready"})).unwrap()).unwrap();
+    }
+    let v = reopened.methods_view().unwrap();
+    assert_eq!(v["items"][0]["currentRevision"], 4);
+    assert_eq!(v["items"][0]["revisions"][2]["completedRuns"], 1);
+    assert_eq!(v["items"][0]["revisions"][3]["completedRuns"], 0);
+}
+
+#[test]
+#[serial_test::serial]
+fn methods516_export_matches_preview_is_one_use_and_import_always_forks() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let ctx = workspace("https://offline.invalid");
+    let id = Uuid::new_v4();
+    let host = Host::default();
+    ctx.update_methods(main_focus(),serde_json::from_value(json!({"op":"save","id":id,"expectedRevision":0,"content":{"kind":"method","title":"每周复盘","inputs":["日期"],"steps":["汇总 {{日期}} 的内容"],"checklist":["核对日期"],"contextRefs":[],"capabilityLockRefs":[]}})).unwrap()).unwrap();
+    let preview = || {
+        ctx.preview_export(
+            &host,
+            main_focus(),
+            serde_json::from_value(json!({"id":id,"revision":1})).unwrap(),
+        )
+        .unwrap()
+    };
+    let req = |v: &Value| serde_json::from_value(json!({"token":v["token"]})).unwrap();
+    let p = preview();
+    let path = root.path().join("复盘.json");
+    assert_eq!(
+        ctx.export_method(&host, req(&p), || Ok(None)).unwrap()["status"],
+        "cancelled"
+    );
+    assert!(ctx.export_method(&host, req(&p), || panic!()).is_err());
+    assert!(!path.exists());
+    let p = preview();
+    assert_eq!(
+        ctx.export_method(&host, req(&p), || Ok(Some(path.clone())))
+            .unwrap()["status"],
+        "exported"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), p["content"]);
+    let v = ctx.import_method(main_focus(), &path).unwrap();
+    let rows = v["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+}

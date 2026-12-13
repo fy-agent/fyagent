@@ -12,7 +12,7 @@ const keys = z
   .refine((values) => new Set(values).size === values.length);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const decision = { excludedIds: ids, preferProject: keys };
-export const contextApproval = z.strictObject({ digest, ...decision });
+export const contextApproval = z.strictObject({ digest, ...decision, runToken: contextId.optional() });
 export const inspectInput = z.strictObject({
   sourceRevision: label,
   promptText: z.string().min(1).max(65536),

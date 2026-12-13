@@ -19,6 +19,10 @@ pub(crate) struct InspectRequest {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Approval {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_token: Option<Uuid>,
+    #[serde(skip)]
+    pub(super) method: Option<methods::host::Pin>,
     pub digest: String,
     pub excluded_ids: BTreeSet<Uuid>,
     pub prefer_project: BTreeSet<String>,

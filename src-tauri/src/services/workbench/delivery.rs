@@ -67,6 +67,8 @@ struct Record {
     // carries that same id forward, so recovery never traverses a chain.
     #[serde(default)]
     previous_review: Option<Uuid>,
+    #[serde(default)]
+    method: Option<methods::host::Pin>,
 }
 #[derive(Serialize, Deserialize)]
 struct Start {
@@ -307,7 +309,11 @@ impl Workspace {
     }
 
     pub(crate) fn submit(&self, f: Focus, req: Submission) -> Result<Completed> {
-        if !req.explicit_user_dispatch
+        if req
+            .context
+            .as_ref()
+            .is_some_and(|a| a.run_token.is_some() != a.method.is_some())
+            || !req.explicit_user_dispatch
             || req.interactive_at_ms == 0
             || req.interactive_at_ms > now()
             || req.environment != Environment::Ready
@@ -414,6 +420,7 @@ impl Workspace {
             billing_disclosure: src.billing_disclosure.clone(),
         });
         let mut service = self.service(&action)?;
+        let method = approval.as_ref().and_then(|a| a.method);
         let mut adapter = Adapter {
             ctx: self.clone(),
             focus: f,
@@ -437,6 +444,7 @@ impl Workspace {
             error: None,
             started_from,
             previous_review,
+            method,
         };
         let valid = || current(&adapter.focus) && self.active();
         if let Some(head) = head {
@@ -500,7 +508,22 @@ impl Workspace {
         {
             return Ok(());
         }
-        store::write(&key, None, &Some(metric), || self.active()).map_err(storage)?;
+        let stamp = if let Some(pin) = record.method {
+            let mut book = self.book()?;
+            pin.record(&mut book.value, id, metric.confirmed_at_ms)?;
+            store::write_pair(
+                (&key, None, &Some(metric)),
+                (&self.methods_key(), book.stamp, &book.value),
+                || self.active(),
+            )
+        } else {
+            store::write(&key, None, &Some(metric), || self.active())
+        }
+        .map_err(storage)?;
+        let saved = store::read::<Option<Metric>>(&key).map_err(|_| PendingVerification)?;
+        if saved.stamp != Some(stamp) || saved.value.is_none_or(|m| m.request_id != id) {
+            return Err(PendingVerification);
+        }
         Ok(())
     }
 }
