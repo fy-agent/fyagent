@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
-import {
-  directoryEntry,
-  type AgentCatalogId,
-} from "../../../shared/features/directory";
+import { directoryEntry, type AgentCatalogId } from "../directory";
 import {
   classifyStateDiagnosticsError,
   hasDiagnosticsRisk,
@@ -12,10 +9,10 @@ import {
   type StateDiagnosticsErrorCode,
   type StateDiagnosticsPort,
   type StateDiagnosticsSnapshot,
-} from "../../../shared/features/state-diagnostics";
-import { Button } from "../../../shared/ui/Button";
-import { usePersistentVisibility } from "../../../shared/ui/PersistentSurface";
-import { Badge, InlineNotice, Spinner } from "../../../shared/ui/primitives";
+} from "../state-diagnostics";
+import { Button } from "../../ui/Button";
+import { usePersistentVisibility } from "../../ui/PersistentSurface";
+import { Badge, InlineNotice, Spinner } from "../../ui/primitives";
 
 import {
   DIAGNOSTICS_LAYER_META,

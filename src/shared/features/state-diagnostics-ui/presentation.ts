@@ -5,7 +5,7 @@ import {
   type StateDiagnosticsLayer,
   type StateDiagnosticsLayerKey,
   type StateDiagnosticsStatus,
-} from "../../../shared/features/state-diagnostics";
+} from "../state-diagnostics";
 
 export type DiagnosticsBadgeTone =
   | "neutral"

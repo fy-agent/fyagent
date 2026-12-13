@@ -2,7 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { StateDiagnosticsPanel } from "@/pages/settings/state-diagnostics";
+import { StateDiagnosticsPanel } from "@/shared/features/state-diagnostics-ui";
 import type { AgentCatalogId } from "@/shared/features/directory";
 import {
   STATE_DIAGNOSTICS_EVIDENCE,

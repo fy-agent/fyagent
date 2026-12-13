@@ -9,6 +9,8 @@ import {
   THEME_STORAGE_KEY,
   type ThemePreference,
 } from "../../shared/design-system/appearance";
+import { useOptionalFeatures } from "../../shared/features/provider";
+import { StateDiagnosticsPanel } from "../../shared/features/state-diagnostics-ui";
 import { useAppUpdaterBadge } from "../../shared/features/app-updater";
 import { synchronizeWindowTheme } from "../../shared/platform/theme";
 import { Button } from "../../shared/ui/Button";
@@ -42,6 +44,10 @@ function SystemSafetyInner({
   ) => void;
   navigate: ReturnType<typeof useNavigate> | null;
 }) {
+  const features = useOptionalFeatures();
+  const [diagnostics, showDiagnostics] = useState<"codex" | "opencode" | null>(
+    null,
+  );
   const firstThemeRef = useRef<HTMLButtonElement>(null);
   const { hasUpdateBadge, latestVersion } = useAppUpdaterBadge();
   const [preference, setPreference] = useState<ThemePreference>(() =>
@@ -51,6 +57,7 @@ function SystemSafetyInner({
 
   if (prevOpen !== open) {
     setPrevOpen(open);
+    showDiagnostics(null);
     if (open) {
       setPreference(readThemePreference());
     }
@@ -227,10 +234,33 @@ function SystemSafetyInner({
               <Badge tone="accent">新版本 v{latestVersion}</Badge>
             ) : null}
           </div>
-          <p>
-            系统体检与诊断功能将在后续版本提供，可先通过「关于
-            FyAgent」查看版本与更新状态。
-          </p>
+          {features && (
+            <>
+              <p>
+                查看本机记录、配置文件和凭据状态，核对软件是否已采用。检查不会修改设置。
+              </p>
+              <div className="fy-system-safety-row">
+                {(["codex", "opencode"] as const).map((id) => (
+                  <Button
+                    key={id}
+                    aria-pressed={diagnostics === id}
+                    onClick={() =>
+                      showDiagnostics(diagnostics === id ? null : id)
+                    }
+                  >
+                    {id === "codex" ? "诊断 Codex" : "诊断 OpenCode"}
+                  </Button>
+                ))}
+              </div>
+              {diagnostics && (
+                <StateDiagnosticsPanel
+                  active={open}
+                  agentId={diagnostics}
+                  port={features.ports.stateDiagnostics}
+                />
+              )}
+            </>
+          )}
           <div className="fy-system-safety-row">
             <Button
               tabIndex={0}
