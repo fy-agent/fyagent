@@ -695,3 +695,49 @@ it.each([
     expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
   },
 );
+
+it("代理预览刷新后仍能看到实验订阅的退出结果", async () => {
+  const user = userEvent.setup();
+  const ports = configuredPorts();
+  const response = deferred<{ disconnected: boolean; restored: boolean }>();
+  ports.experimentalSubscriptions.disconnect = vi.fn(() => response.promise);
+  let enabled = true;
+  ports.providers.getProxyRestorePreview = vi.fn(async (app) => ({
+    app,
+    enabled,
+    canRestore: enabled,
+    targets,
+  }));
+  renderWithPorts(
+    <MemoryRouter>
+      <XaiSubscriptionSection
+        app="codex"
+        active
+        disabled={false}
+        writeTargets={[]}
+        onBeginWrite={() => true}
+        onEndWrite={() => {}}
+        onUnconfirmed={() => {}}
+      />
+    </MemoryRouter>,
+    ports,
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "退出 Codex 实验性订阅" }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "确认退出并恢复" }),
+  );
+  enabled = false;
+  await act(async () =>
+    response.resolve({ disconnected: true, restored: true }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "退出 Codex 代理并恢复配置" }),
+    ).toBeNull(),
+  );
+  expect(screen.getByText(/已退出 Codex 实验性订阅并恢复原配置/)).toBeVisible();
+  expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
+  expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+});

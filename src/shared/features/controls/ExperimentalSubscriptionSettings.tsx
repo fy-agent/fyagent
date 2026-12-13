@@ -190,7 +190,7 @@ export function ExperimentalSubscriptionExit({
   onUnconfirmed?: () => void;
   children?: ReactNode;
 }) {
-  const { ports } = useFeatures();
+  const { ports, notify } = useFeatures();
   const queries = useQueryClient();
   const surfaceVisible = usePersistentVisibility();
   const origin = useRef<HTMLButtonElement>(null);
@@ -236,10 +236,10 @@ export function ExperimentalSubscriptionExit({
         });
         onUnconfirmed?.();
       } else {
-        setNotice({
-          tone: "info",
-          message: `已退出 ${label} 实验性订阅并恢复原配置。请重新打开 ${label}。`,
-        });
+        const message = `已退出 ${label} 实验性订阅并恢复原配置。请重新打开 ${label}。`;
+        // The model page can remove its restore controls on the next preview.
+        if (target) notify({ tone: "success", title: message });
+        else setNotice({ tone: "info", message });
       }
     } catch {
       setNotice({
