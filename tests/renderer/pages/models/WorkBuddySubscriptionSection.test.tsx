@@ -65,16 +65,30 @@ function workBuddyPolicy(
   };
 }
 
+function eligibleOverviewFixture() {
+  const overview = managedAuthOverviewFixture();
+  overview.accounts = overview.accounts.map((account, index) => ({
+    ...account,
+    proxyReady: true,
+    billingIdentity: {
+      workspaceLabel: index === 0 ? "1000aaaa" : "2000bbbb",
+      memberTag: account.accountId.slice(-8),
+    },
+  }));
+  return overview;
+}
+
 function AuthorityControls() {
   const client = useQueryClient();
   return (
     <>
       <button
         onClick={() => {
-          const next = managedAuthOverviewFixture();
+          const next = eligibleOverviewFixture();
           next.accounts = next.accounts.map((account) => ({
             ...account,
             health: "requires_reauth",
+            proxyReady: false,
           }));
           client.setQueryData(featureKeys.managedAuthOverview, next);
         }}
@@ -123,9 +137,7 @@ function setup(
     consentId: CONSENT_ID,
     riskVersion: request.riskVersion,
   }));
-  ports.managedAuth.getOverview = vi.fn(async () =>
-    managedAuthOverviewFixture(),
-  );
+  ports.managedAuth.getOverview = vi.fn(async () => eligibleOverviewFixture());
   ports.providers.fetchXaiManagedModels = vi.fn(async () => ({
     models: ["grok-test"],
     truncated: false,
@@ -683,4 +695,152 @@ it("WorkBuddy 成功退出后先前选择的模型和风险确认立即失效", 
   expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
   expect(screen.getByRole("button", { name: "了解风险并继续" })).toBeEnabled();
   expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+});
+
+describe("WorkBuddy billing identity disambiguation and proxy eligibility (#507)", () => {
+  beforeEach(() => {
+    resetUndoToastStore();
+  });
+
+  it("disambiguates same-email, same-name, same-plan OpenAI accounts across options, risk gate, and pending plan summary", async () => {
+    const workspaceAId = `ma1:${"a".repeat(32)}`;
+    const workspaceBId = `ma1:${"b".repeat(32)}`;
+    const { ports } = setup(elevatedPlan);
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = [
+      {
+        ...overview.accounts[0],
+        accountId: workspaceAId,
+        login: "wb-shared@company.com",
+        displayName: "Shared Team",
+        planSummary: "ChatGPT Business",
+        health: "ready",
+        proxyReady: true,
+        billingIdentity: {
+          workspaceLabel: "5555aaaa",
+          memberTag: workspaceAId.slice(-8),
+        },
+      },
+      {
+        ...overview.accounts[0],
+        accountId: workspaceBId,
+        login: "wb-shared@company.com",
+        displayName: "Shared Team",
+        planSummary: "ChatGPT Business",
+        health: "ready",
+        isDefault: false,
+        proxyReady: true,
+        billingIdentity: {
+          workspaceLabel: "6666bbbb",
+          memberTag: workspaceBId.slice(-8),
+        },
+      },
+    ];
+    ports.managedAuth.getOverview = vi.fn(async () => overview);
+
+    const radioB = await screen.findByRole("radio", { name: /6666bbbb/ });
+    expect(screen.getByRole("radio", { name: /5555aaaa/ })).toBeEnabled();
+    expect(document.body).not.toHaveTextContent("wb-shared@company.com");
+    expect(document.body).toHaveTextContent("w•••@company.com");
+
+    fireEvent.click(radioB);
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+    expect(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "了解风险并继续" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "实验性订阅 · 风险确认",
+    });
+    expect(dialog).toHaveTextContent("w•••@company.com");
+    expect(dialog).toHaveTextContent("6666bbbb");
+    expect(dialog).toHaveTextContent(workspaceBId.slice(-8));
+    expect(dialog).not.toHaveTextContent("wb-shared@company.com");
+    expect(dialog).not.toHaveTextContent("套餐 / 工作区说明");
+    fireEvent.click(within(dialog).getByRole("checkbox"));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "确认风险并继续" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "实验性订阅 · 风险确认" }),
+      ).toBeNull(),
+    );
+
+    fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
+      target: { value: "gpt-test" },
+    });
+    await previewElevated();
+    expect(document.body).not.toHaveTextContent("wb-shared@company.com");
+    expect(
+      screen.getByText(/6666bbbb.*gpt-test|gpt-test.*6666bbbb/),
+    ).toBeVisible();
+  });
+
+  it("blocks missing billingIdentity and native-only ready accounts, while allowing proxy-ready accounts despite native reauth", async () => {
+    const missingMarkerId = `ma1:${"e".repeat(32)}`;
+    const nativeOnlyId = `ma1:${"c".repeat(32)}`;
+    const proxyReadyExpiredNativeId = `ma1:${"d".repeat(32)}`;
+    const { ports } = setup(elevatedPlan);
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = [
+      {
+        ...overview.accounts[0],
+        accountId: missingMarkerId,
+        login: "missing@company.com",
+        displayName: "Missing Marker",
+        health: "ready",
+        proxyReady: true,
+      },
+      {
+        ...overview.accounts[0],
+        accountId: nativeOnlyId,
+        login: "native@company.com",
+        displayName: "Native Only",
+        health: "ready",
+        proxyReady: false,
+        billingIdentity: {
+          workspaceLabel: "7777cccc",
+          memberTag: nativeOnlyId.slice(-8),
+        },
+      },
+      {
+        ...overview.accounts[0],
+        accountId: proxyReadyExpiredNativeId,
+        login: "proxy@company.com",
+        displayName: "Proxy Ready",
+        health: "requires_reauth",
+        proxyReady: true,
+        billingIdentity: {
+          workspaceLabel: "8888dddd",
+          memberTag: proxyReadyExpiredNativeId.slice(-8),
+        },
+      },
+    ];
+    ports.managedAuth.getOverview = vi.fn(async () => overview);
+
+    fireEvent.click(
+      await screen.findByRole("radio", { name: /Missing Marker/ }),
+    );
+    expect(screen.queryByRole("button", { name: "了解风险并继续" })).toBeNull();
+    expect(screen.getByText(/账号与认证/)).toBeVisible();
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("radio", { name: /7777cccc/ }));
+    expect(screen.queryByRole("button", { name: "了解风险并继续" })).toBeNull();
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+
+    const proxyRadio = screen.getByRole("radio", { name: /8888dddd/ });
+    expect(proxyRadio).toBeEnabled();
+    fireEvent.click(proxyRadio);
+    await confirmRisk();
+    fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
+      target: { value: "gpt-test" },
+    });
+    await previewElevated();
+    expect(screen.getByRole("button", { name: "应用更改" })).toBeEnabled();
+  });
 });

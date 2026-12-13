@@ -12,12 +12,14 @@ import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/
 import {
   EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
   EXPERIMENTAL_TARGET_LABELS,
-  experimentalPolicyStatusSuffix,
   experimentalSubscriptionErrorCode,
   experimentalSubscriptionsQueryOptions,
+  formatExperimentalAccountIdentity,
+  formatExperimentalAccountOptionSuffix,
   isConsentId,
   isConsentValidForSelection,
   resolveExperimentalPolicy,
+  verifyExperimentalBillingEligibility,
   type ActiveExperimentalConsent,
   type ExperimentalSubscriptionProvider,
 } from "../../shared/features/experimental-subscriptions";
@@ -48,6 +50,7 @@ import {
 import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 import { InlineNotice, Input, Spinner } from "../../shared/ui/primitives";
 import {
+  ExperimentalBillingEligibilityNotice,
   ExperimentalPolicyNotice,
   ExperimentalSubscriptionRiskGate,
   SelectedAccountIdentityCard,
@@ -155,7 +158,8 @@ export function XaiSubscriptionSection(props: Props) {
     selected && (selected.provider === "openai" || selected.provider === "xai")
       ? selected.provider
       : null;
-  const accountReady = !overview.isError && selected?.health === "ready";
+  const selectedEligibility = verifyExperimentalBillingEligibility(selected);
+  const accountReady = !overview.isError && selectedEligibility.eligible;
   const selectedPolicy = selectedProvider
     ? resolveExperimentalPolicy(policyData, selectedProvider, props.app)
     : null;
@@ -170,7 +174,7 @@ export function XaiSubscriptionSection(props: Props) {
   }
 
   const panelScopeKey = `${sessionEpoch}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${accountId}`;
-  const consentScopeKey = `${panelScopeKey}|${selectedProvider ?? ""}|${accountReady ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
+  const consentScopeKey = `${panelScopeKey}|${selectedProvider ?? ""}|${selectedEligibility.billingIdentity?.workspaceLabel ?? ""}|${selectedEligibility.billingIdentity?.memberTag ?? ""}|${accountReady ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
 
   useEffect(() => {
     latestScopeKey.current = consentScopeKey;
@@ -203,6 +207,7 @@ export function XaiSubscriptionSection(props: Props) {
       : "";
   const manualModel = hasValidConsent && manualModelScope === consentScopeKey;
   const riskOpen =
+    accountReady &&
     riskOpenScope === consentScopeKey &&
     selectedPolicy === "opt_in_with_consent";
   const riskError =
@@ -310,7 +315,7 @@ export function XaiSubscriptionSection(props: Props) {
       locked ||
       overview.isError ||
       !effectiveAccount ||
-      effectiveAccount.health !== "ready" ||
+      !verifyExperimentalBillingEligibility(effectiveAccount).eligible ||
       !effectiveProvider ||
       !isConsentValidForSelection(effectiveConsent, {
         snapshot: policyData,
@@ -805,7 +810,6 @@ export function XaiSubscriptionSection(props: Props) {
                       name={`${id}-account`}
                       value={account.accountId}
                       checked={accountId === account.accountId}
-                      disabled={account.health !== "ready"}
                       onChange={() => {
                         if (locked) return;
                         setAccountSelection({
@@ -826,12 +830,11 @@ export function XaiSubscriptionSection(props: Props) {
                       {account.provider === "openai"
                         ? "ChatGPT · "
                         : "xAI 设备码 · "}
-                      {account.displayName ?? account.login}
-                      {account.health === "requires_reauth"
-                        ? "（需要重新登录）"
-                        : account.health !== "ready"
-                          ? "（暂不可用）"
-                          : experimentalPolicyStatusSuffix(accountPolicy)}
+                      {formatExperimentalAccountIdentity(account)}
+                      {formatExperimentalAccountOptionSuffix(
+                        account,
+                        accountPolicy,
+                      )}
                     </span>
                   </label>
                 );
@@ -854,7 +857,16 @@ export function XaiSubscriptionSection(props: Props) {
               target={props.app}
             />
           ) : null}
-          {selected?.provider === "openai" &&
+          {selected &&
+          selectedPolicy === "opt_in_with_consent" &&
+          !accountReady ? (
+            <ExperimentalBillingEligibilityNotice
+              account={selected}
+              target={props.app}
+            />
+          ) : null}
+          {accountReady &&
+          selected?.provider === "openai" &&
           selectedPolicy === "opt_in_with_consent" ? (
             <InlineNotice tone="info">
               ChatGPT

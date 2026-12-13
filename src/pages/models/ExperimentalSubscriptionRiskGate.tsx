@@ -6,8 +6,11 @@ import {
   EXPERIMENTAL_PROVIDER_LABELS,
   EXPERIMENTAL_TARGET_LABELS,
   formatExperimentalAccountHealth,
-  formatExperimentalAccountIdentity,
+  formatExperimentalAccountMember,
+  formatExperimentalBillingBlockMessage,
+  formatExperimentalBillingMarkers,
   resolveVerifiedTermsLinks,
+  verifyExperimentalBillingEligibility,
   type EffectiveExperimentalPolicy,
   type ExperimentalSubscriptionProvider,
   type ExperimentalSubscriptionTarget,
@@ -62,6 +65,18 @@ export function ExperimentalPolicyNotice({
   );
 }
 
+export function ExperimentalBillingEligibilityNotice({
+  account,
+  target,
+}: {
+  account: ManagedAuthAccountSummary;
+  target: ExperimentalSubscriptionTarget;
+}) {
+  const message = formatExperimentalBillingBlockMessage(account, target);
+  if (!message) return null;
+  return <InlineNotice tone="warning">{message}</InlineNotice>;
+}
+
 export function SelectedAccountIdentityCard({
   account,
   target,
@@ -73,23 +88,35 @@ export function SelectedAccountIdentityCard({
     <div className="fy-models-status-grid" aria-label="已选账号与目标信息">
       <div className="fy-models-status-item">
         <span>扣费账号（脱敏）</span>
-        <strong>{formatExperimentalAccountIdentity(account)}</strong>
+        <strong>{formatExperimentalAccountMember(account)}</strong>
       </div>
       <div className="fy-models-status-item">
-        <span>账号状态</span>
-        <strong>{formatExperimentalAccountHealth(account.health)}</strong>
+        <span>
+          {account.provider === "openai"
+            ? "工作区与成员标识"
+            : "账号与成员标识"}
+        </span>
+        <strong>{formatExperimentalBillingMarkers(account)}</strong>
       </div>
       <div className="fy-models-status-item">
-        <span>套餐与额度</span>
+        <span>本机转发状态</span>
+        <strong>{formatExperimentalAccountHealth(account)}</strong>
+      </div>
+      <div className="fy-models-status-item">
+        <span>套餐参考（非工作区）</span>
         <strong>
           {[account.planSummary, account.quotaSummary]
             .filter(Boolean)
-            .join(" · ") || "未返回套餐信息，请自行核对"}
+            .join(" · ") || "未返回套餐信息"}
         </strong>
       </div>
       <div className="fy-models-status-item">
         <span>目标软件</span>
         <strong>{EXPERIMENTAL_TARGET_LABELS[target]}</strong>
+      </div>
+      <div className="fy-models-status-item">
+        <span>付款归属</span>
+        <strong>以服务商官网为准</strong>
       </div>
     </div>
   );
@@ -132,7 +159,11 @@ export function ExperimentalSubscriptionRiskGate({
       setOpenEpoch((epoch) => epoch + 1);
     }
   }
-  const scopeKey = `${openEpoch}|${provider ?? ""}|${target}|${account?.accountId ?? ""}|${riskVersion ?? ""}`;
+  const eligibility = verifyExperimentalBillingEligibility(account);
+  const billingBlockMessage = account
+    ? formatExperimentalBillingBlockMessage(account, target)
+    : null;
+  const scopeKey = `${openEpoch}|${provider ?? ""}|${target}|${account?.accountId ?? ""}|${eligibility.billingIdentity?.workspaceLabel ?? ""}|${eligibility.billingIdentity?.memberTag ?? ""}|${eligibility.eligible ? "1" : "0"}|${riskVersion ?? ""}`;
   const [checkedScope, setCheckedScope] = useState<string | null>(null);
   const checked = checkedScope === scopeKey;
 
@@ -149,7 +180,12 @@ export function ExperimentalSubscriptionRiskGate({
     target,
   );
   const canConfirm = Boolean(
-    checked && !submitting && account && provider && riskVersion,
+    checked &&
+      !submitting &&
+      account &&
+      provider &&
+      riskVersion &&
+      eligibility.eligible,
   );
 
   return (
@@ -196,28 +232,51 @@ export function ExperimentalSubscriptionRiskGate({
         </ul>
 
         {account && provider ? (
-          <div className="fy-models-status-grid" aria-label="扣费身份核对">
-            <div className="fy-models-status-item">
-              <span>扣费账号（脱敏）</span>
-              <strong>{formatExperimentalAccountIdentity(account)}</strong>
+          <>
+            <div className="fy-models-status-grid" aria-label="扣费身份核对">
+              <div className="fy-models-status-item">
+                <span>扣费账号（脱敏）</span>
+                <strong>{formatExperimentalAccountMember(account)}</strong>
+              </div>
+              <div className="fy-models-status-item">
+                <span>
+                  {provider === "openai"
+                    ? "工作区与成员标识"
+                    : "账号与成员标识"}
+                </span>
+                <strong>{formatExperimentalBillingMarkers(account)}</strong>
+              </div>
+              <div className="fy-models-status-item">
+                <span>订阅来源</span>
+                <strong>{EXPERIMENTAL_PROVIDER_LABELS[provider]}</strong>
+              </div>
+              <div className="fy-models-status-item">
+                <span>本机转发状态</span>
+                <strong>{formatExperimentalAccountHealth(account)}</strong>
+              </div>
+              <div className="fy-models-status-item">
+                <span>套餐参考（非工作区）</span>
+                <strong>
+                  {[account.planSummary, account.quotaSummary]
+                    .filter(Boolean)
+                    .join(" · ") || "未返回套餐信息"}
+                </strong>
+              </div>
+              <div className="fy-models-status-item">
+                <span>目标软件</span>
+                <strong>{EXPERIMENTAL_TARGET_LABELS[target]}</strong>
+              </div>
             </div>
-            <div className="fy-models-status-item">
-              <span>订阅来源</span>
-              <strong>{EXPERIMENTAL_PROVIDER_LABELS[provider]}</strong>
-            </div>
-            <div className="fy-models-status-item">
-              <span>套餐 / 工作区说明</span>
-              <strong>
-                {[account.planSummary, account.quotaSummary]
-                  .filter(Boolean)
-                  .join(" · ") || "未返回套餐信息，请确认当前登录账号"}
-              </strong>
-            </div>
-            <div className="fy-models-status-item">
-              <span>目标软件</span>
-              <strong>{EXPERIMENTAL_TARGET_LABELS[target]}</strong>
-            </div>
-          </div>
+            {billingBlockMessage ? (
+              <InlineNotice tone="warning">{billingBlockMessage}</InlineNotice>
+            ) : (
+              <p className="fy-models-muted">
+                上述
+                {provider === "openai" ? "工作区与成员标识" : "账号与成员标识"}
+                与登录核对页一致，仅用于区分所选账号；套餐信息不代表工作区，实际付款归属、计费与额度消耗以服务商官网为准。
+              </p>
+            )}
+          </>
         ) : null}
 
         <div className="fy-models-inline-fields">
@@ -242,13 +301,17 @@ export function ExperimentalSubscriptionRiskGate({
             <Checkbox
               id={checkboxId}
               checked={checked}
-              disabled={submitting}
+              disabled={submitting || !eligibility.eligible}
               onCheckedChange={(next) =>
                 setCheckedScope(next ? scopeKey : null)
               }
             />
             <span>
-              我已了解上述风险，确认上述扣费身份归本人可用，且不涉及禁止转发的企业受限场景
+              我已了解上述风险，已按登录核对页核对上述脱敏账号、
+              {provider === "openai"
+                ? "工作区标识与成员标识"
+                : "账号标识与成员标识"}
+              ，知悉实际付款归属以服务商官网为准，且不涉及禁止转发的企业受限场景
             </span>
           </label>
           {riskVersion ? (

@@ -1,6 +1,9 @@
 import type { AgentCatalogResult, AgentOfficialLink } from "./agents";
 import type { AgentCatalogId } from "./directory";
-import type { ManagedAuthAccountSummary } from "./managed-auth";
+import type {
+  ManagedAuthAccountSummary,
+  ManagedAuthBillingIdentity,
+} from "./managed-auth";
 
 export const EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY = [
   "fyagent",
@@ -400,28 +403,311 @@ export function resolveVerifiedTermsLinks(
   return { providerTermsLink, targetTermsLink };
 }
 
-export function formatExperimentalAccountIdentity(
-  account: Pick<ManagedAuthAccountSummary, "displayName" | "login">,
-): string {
-  if (account.displayName && account.displayName !== account.login) {
-    return `${account.displayName}（${account.login}）`;
+const BILLING_TAG_PATTERN = /^[0-9a-f]{8}$/u;
+const ALREADY_MASKED_LOGIN_PATTERN =
+  /^(?:账号 [0-9a-f]{8}|[\p{L}\p{N}]•••@[a-zA-Z0-9.-]{1,100})$/u;
+const SAFE_EMAIL_DOMAIN_PATTERN = /^[a-zA-Z0-9.-]{1,100}$/u;
+const FIRST_ALNUM_PATTERN = /^[\p{L}\p{N}]/u;
+const LEGACY_SUBJECT_PLACEHOLDER_PATTERN = /^(?:ChatGPT|xAI)\s*\([^)]*\)$/u;
+const UNSAFE_DISPLAY_TOKEN_PATTERN =
+  /(?:^|\b)(?:ma1:|mcred1:|mc1:|mp1:|mr1:|member-v2:|unverified-v2:|auth0\||google-oauth2\||oauth2\||Bearer\s+\S+|access_token|refresh_token|id_token|client_secret)|(?:^|\b)(?:sk-|xai-|eyJ)[A-Za-z0-9_-]{8,}|^(?:user_|org-|ws_|acct_|sub_)[A-Za-z0-9_-]{6,}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const OPAQUE_SUBJECT_PATTERN = /^[A-Za-z0-9._~+/=|-]{24,}$/u;
+
+export type ExperimentalBillingBlockReason =
+  | "missing_billing_identity"
+  | "proxy_not_ready"
+  | "missing_billing_and_proxy";
+
+export interface ExperimentalBillingEligibility {
+  billingIdentity: ManagedAuthBillingIdentity | null;
+  hasBillingIdentity: boolean;
+  proxyReady: boolean;
+  eligible: boolean;
+  blockReason: ExperimentalBillingBlockReason | null;
+}
+
+export function getVerifiedExperimentalBillingIdentity(
+  account:
+    | Pick<
+        ManagedAuthAccountSummary,
+        "accountId" | "provider" | "billingIdentity"
+      >
+    | null
+    | undefined,
+): ManagedAuthBillingIdentity | null {
+  if (
+    !account ||
+    !isExperimentalSubscriptionProvider(account.provider) ||
+    !isExperimentalManagedAccountId(account.accountId) ||
+    !isRecord(account.billingIdentity) ||
+    !hasExactKeys(account.billingIdentity, ["workspaceLabel", "memberTag"])
+  ) {
+    return null;
   }
-  return account.displayName ?? account.login;
+  const { workspaceLabel, memberTag } = account.billingIdentity;
+  if (
+    typeof workspaceLabel !== "string" ||
+    typeof memberTag !== "string" ||
+    !BILLING_TAG_PATTERN.test(workspaceLabel) ||
+    !BILLING_TAG_PATTERN.test(memberTag) ||
+    memberTag !== account.accountId.slice(-8)
+  ) {
+    return null;
+  }
+  return { workspaceLabel, memberTag };
+}
+
+export function verifyExperimentalBillingEligibility(
+  account:
+    | Pick<
+        ManagedAuthAccountSummary,
+        "accountId" | "provider" | "billingIdentity" | "proxyReady"
+      >
+    | null
+    | undefined,
+): ExperimentalBillingEligibility {
+  const billingIdentity = getVerifiedExperimentalBillingIdentity(account);
+  const hasBillingIdentity = billingIdentity !== null;
+  const proxyReady = Boolean(
+    account &&
+      isExperimentalSubscriptionProvider(account.provider) &&
+      isExperimentalManagedAccountId(account.accountId) &&
+      account.proxyReady === true,
+  );
+  const eligible = hasBillingIdentity && proxyReady;
+  const blockReason: ExperimentalBillingBlockReason | null = eligible
+    ? null
+    : !hasBillingIdentity && !proxyReady
+      ? "missing_billing_and_proxy"
+      : !hasBillingIdentity
+        ? "missing_billing_identity"
+        : "proxy_not_ready";
+  return {
+    billingIdentity,
+    hasBillingIdentity,
+    proxyReady,
+    eligible,
+    blockReason,
+  };
+}
+
+function maskExperimentalLogin(
+  login: string,
+  memberTag: string | null,
+): string {
+  const trimmed = login.trim();
+  if (trimmed === "账号待核对" || ALREADY_MASKED_LOGIN_PATTERN.test(trimmed)) {
+    return trimmed;
+  }
+  const atIndex = trimmed.indexOf("@");
+  if (atIndex > 0 && trimmed.lastIndexOf("@") === atIndex) {
+    const local = trimmed.slice(0, atIndex);
+    const domain = trimmed.slice(atIndex + 1);
+    const first = Array.from(local)[0];
+    if (
+      first &&
+      FIRST_ALNUM_PATTERN.test(first) &&
+      SAFE_EMAIL_DOMAIN_PATTERN.test(domain) &&
+      !domain.startsWith(".") &&
+      !domain.endsWith(".")
+    ) {
+      return `${first}•••@${domain}`;
+    }
+  }
+  return memberTag ? `账号 ${memberTag}` : "账号待核对";
+}
+
+function sanitizeExperimentalDisplayName(
+  displayName: string | null,
+  rawLogin: string,
+  accountId: string,
+  maskedLogin: string,
+): string | null {
+  if (!displayName) return null;
+  const trimmed = displayName.trim();
+  if (
+    !trimmed ||
+    /[\r\n\0\t]/u.test(trimmed) ||
+    trimmed.includes("@") ||
+    trimmed === rawLogin.trim() ||
+    trimmed === accountId ||
+    trimmed === maskedLogin ||
+    trimmed === "账号待核对" ||
+    ALREADY_MASKED_LOGIN_PATTERN.test(trimmed) ||
+    LEGACY_SUBJECT_PLACEHOLDER_PATTERN.test(trimmed) ||
+    UNSAFE_DISPLAY_TOKEN_PATTERN.test(trimmed) ||
+    OPAQUE_SUBJECT_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function formatExperimentalAccountMember(
+  account: Pick<
+    ManagedAuthAccountSummary,
+    "accountId" | "provider" | "displayName" | "login" | "billingIdentity"
+  >,
+): string {
+  const billingIdentity = getVerifiedExperimentalBillingIdentity(account);
+  const maskedLogin = maskExperimentalLogin(
+    account.login,
+    billingIdentity?.memberTag ?? null,
+  );
+  const safeDisplayName = sanitizeExperimentalDisplayName(
+    account.displayName,
+    account.login,
+    account.accountId,
+    maskedLogin,
+  );
+  if (safeDisplayName && safeDisplayName !== maskedLogin) {
+    return `${safeDisplayName}（${maskedLogin}）`;
+  }
+  return maskedLogin;
+}
+
+export function formatExperimentalBillingMarkers(
+  account: Pick<
+    ManagedAuthAccountSummary,
+    "accountId" | "provider" | "billingIdentity"
+  >,
+): string {
+  const billingIdentity = getVerifiedExperimentalBillingIdentity(account);
+  if (!billingIdentity) {
+    return account.provider === "openai"
+      ? "工作区与成员标识未识别"
+      : "账号与成员标识未识别";
+  }
+  const scopeLabel = account.provider === "openai" ? "工作区标识" : "账号标识";
+  return `${scopeLabel} ${billingIdentity.workspaceLabel} · 成员标识 ${billingIdentity.memberTag}`;
+}
+
+export function formatExperimentalAccountIdentity(
+  account: Pick<
+    ManagedAuthAccountSummary,
+    "accountId" | "provider" | "displayName" | "login" | "billingIdentity"
+  >,
+): string {
+  return `${formatExperimentalAccountMember(account)} · ${formatExperimentalBillingMarkers(account)}`;
 }
 
 export function formatExperimentalAccountHealth(
-  health: ManagedAuthAccountSummary["health"],
+  accountOrHealth:
+    | Pick<ManagedAuthAccountSummary, "health" | "proxyReady">
+    | ManagedAuthAccountSummary["health"],
+  explicitProxyReady?: boolean,
 ): string {
+  const health =
+    typeof accountOrHealth === "string"
+      ? accountOrHealth
+      : accountOrHealth.health;
+  const proxyReady =
+    typeof accountOrHealth === "string"
+      ? explicitProxyReady
+      : accountOrHealth.proxyReady;
+
+  if (proxyReady === true) {
+    switch (health) {
+      case "ready":
+        return "本机转发可用";
+      case "requires_reauth":
+        return "本机转发可用（其他原生登录需重新登录）";
+      case "checking":
+        return "本机转发可用（其他登录检查中）";
+      default:
+        return "本机转发可用（其他登录暂不可用）";
+    }
+  }
+  if (proxyReady === false) {
+    switch (health) {
+      case "ready":
+        return "仅原生登录可用，本机转发未就绪";
+      case "requires_reauth":
+        return "本机转发需要重新登录";
+      case "checking":
+        return "本机转发检查中";
+      default:
+        return "本机转发暂不可用";
+    }
+  }
   switch (health) {
     case "ready":
-      return "可用";
+      return "本机转发状态待核对";
     case "requires_reauth":
-      return "需要重新登录";
+      return "本机转发状态待核对（需要重新登录）";
     case "checking":
-      return "检查中";
+      return "本机转发状态检查中";
     default:
-      return "暂不可用";
+      return "本机转发暂不可用";
   }
+}
+
+export function formatExperimentalAccountOptionSuffix(
+  account: Pick<
+    ManagedAuthAccountSummary,
+    "accountId" | "provider" | "health" | "billingIdentity" | "proxyReady"
+  >,
+  policy: EffectiveExperimentalPolicy,
+): string {
+  if (policy !== "opt_in_with_consent" && policy !== "hidden") {
+    return experimentalPolicyStatusSuffix(policy);
+  }
+  const eligibility = verifyExperimentalBillingEligibility(account);
+  if (eligibility.eligible) {
+    return "";
+  }
+  if (eligibility.blockReason === "missing_billing_identity") {
+    return "（暂不可确认）";
+  }
+  if (eligibility.blockReason === "missing_billing_and_proxy") {
+    return "（本机转发未就绪）";
+  }
+  switch (account.health) {
+    case "ready":
+      return "（仅原生登录，本机转发未就绪）";
+    case "requires_reauth":
+      return "（本机转发需重新登录）";
+    case "checking":
+      return "（本机转发检查中）";
+    default:
+      return "（本机转发暂不可用）";
+  }
+}
+
+export function formatExperimentalBillingBlockMessage(
+  account: Pick<
+    ManagedAuthAccountSummary,
+    "accountId" | "provider" | "health" | "billingIdentity" | "proxyReady"
+  >,
+  target: ExperimentalSubscriptionTarget,
+): string | null {
+  const eligibility = verifyExperimentalBillingEligibility(account);
+  if (eligibility.eligible) {
+    return null;
+  }
+  const fallback =
+    target === "workbuddy"
+      ? "或改用 API Key 配置。"
+      : "或改用官方原生登录 / API Key。";
+  const markerName =
+    account.provider === "openai" ? "工作区与成员标识" : "账号与成员标识";
+
+  if (eligibility.blockReason === "missing_billing_identity") {
+    return `暂无法识别此账号的${markerName}，不能进入风险确认。下一步：请前往「账号与认证」重新登录该账号并在登录核对页核对${markerName}，完成后返回刷新订阅账号；${fallback}`;
+  }
+  if (eligibility.blockReason === "missing_billing_and_proxy") {
+    return `此账号当前未就绪本机转发，且暂无法识别${markerName}，不能进入风险确认。下一步：请前往「账号与认证」为本机代理重新登录该账号，并在登录核对页核对${markerName}后返回刷新；${fallback}`;
+  }
+  if (account.health === "ready") {
+    return `此账号当前仅可用于原生登录，本机转发用途未就绪，不能进入风险确认。下一步：请前往「账号与认证」为本机代理登录该账号，完成后返回刷新订阅账号；${fallback}`;
+  }
+  if (account.health === "requires_reauth") {
+    return `此账号的本机转发登录已过期，暂不能进入风险确认。下一步：请前往「账号与认证」重新登录本机代理用途，完成后返回刷新订阅账号；${fallback}`;
+  }
+  if (account.health === "checking") {
+    return "此账号的本机转发状态仍在检查中，暂不能进入风险确认。下一步：请稍后刷新状态，或前往「账号与认证」查看进度。";
+  }
+  return `此账号的本机转发状态当前不可用或待核对，暂不能进入风险确认。下一步：请前往「账号与认证」检查并重新登录本机代理用途，完成后返回刷新订阅账号；${fallback}`;
 }
 
 export function experimentalPolicyStatusSuffix(

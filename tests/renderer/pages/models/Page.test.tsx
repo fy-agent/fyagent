@@ -473,12 +473,25 @@ describe("Models page", () => {
     );
   };
 
+  const eligibleManagedAuthOverview = () => {
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = overview.accounts.map((account, index) => ({
+      ...account,
+      proxyReady: true,
+      billingIdentity: {
+        workspaceLabel: index === 0 ? "1000aaaa" : "2000bbbb",
+        memberTag: account.accountId.slice(-8),
+      },
+    }));
+    return overview;
+  };
+
   it("keeps an unconfirmed OpenCode subscription blocked across target changes", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     enableExperimentalSubscriptions(ports);
     ports.managedAuth.getOverview = vi.fn(async () =>
-      managedAuthOverviewFixture(),
+      eligibleManagedAuthOverview(),
     );
     ports.opencodeModels.getSnapshot = vi.fn(async () => ({
       providers: [],
@@ -502,7 +515,9 @@ describe("Models page", () => {
       ).getByRole("button", { name: "展开设置" }),
     );
     await user.click(
-      await screen.findByRole("radio", { name: "ChatGPT · Personal" }),
+      await screen.findByRole("radio", {
+        name: /ChatGPT · Personal（p•••@example\.com） · 工作区标识 1000aaaa · 成员标识 11111111/,
+      }),
     );
     await confirmExperimentalRiskGate();
     await user.type(
@@ -540,7 +555,7 @@ describe("Models page", () => {
     const ports = createBrowserFeaturePorts();
     enableExperimentalSubscriptions(ports);
     ports.managedAuth.getOverview = vi.fn(async () =>
-      managedAuthOverviewFixture(),
+      eligibleManagedAuthOverview(),
     );
     ports.providers.fetchXaiManagedModels = vi.fn(async () => ({
       models: ["grok-selected-fixture"],
@@ -559,7 +574,7 @@ describe("Models page", () => {
     );
     await user.click(
       await screen.findByRole("radio", {
-        name: "xAI 设备码 · xai@example.com",
+        name: /xAI 设备码 · x•••@example\.com · 账号标识 2000bbbb · 成员标识 22222222/,
       }),
     );
     await confirmExperimentalRiskGate();
@@ -577,7 +592,7 @@ describe("Models page", () => {
     );
     expect(
       await screen.findByRole("radio", {
-        name: "xAI 设备码 · xai@example.com",
+        name: /xAI 设备码 · x•••@example\.com · 账号标识 2000bbbb · 成员标识 22222222/,
       }),
     ).not.toBeChecked();
     expect(
@@ -1073,7 +1088,7 @@ describe("Models page", () => {
     const ports = workBuddyPorts();
     enableExperimentalSubscriptions(ports);
     ports.managedAuth.getOverview = vi.fn(async () =>
-      managedAuthOverviewFixture(),
+      eligibleManagedAuthOverview(),
     );
     ports.workbuddy.getSubscriptionSource = vi.fn(async () => ({
       revision: "r1",
@@ -1138,7 +1153,7 @@ describe("Models page", () => {
     const ports = workBuddyPorts();
     enableExperimentalSubscriptions(ports);
     ports.managedAuth.getOverview = vi.fn(async () =>
-      managedAuthOverviewFixture(),
+      eligibleManagedAuthOverview(),
     );
     ports.workbuddy.getSubscriptionSource = vi.fn(async () => ({
       revision: "r1",

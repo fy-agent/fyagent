@@ -88,12 +88,25 @@ function configuredPorts(
 ) {
   const ports = createBrowserFeaturePorts();
   const overview = managedAuthOverviewFixture();
+  overview.accounts = overview.accounts.map((account, index) => ({
+    ...account,
+    proxyReady: true,
+    billingIdentity: {
+      workspaceLabel: index === 0 ? "1000aaaa" : "2000bbbb",
+      memberTag: account.accountId.slice(-8),
+    },
+  }));
   overview.accounts.push({
     ...overview.accounts[1],
     accountId: secondAccountId,
     login: "second@example.com",
     connectedConsumerCount: 0,
     isDefault: false,
+    proxyReady: true,
+    billingIdentity: {
+      workspaceLabel: "3000cccc",
+      memberTag: secondAccountId.slice(-8),
+    },
   });
   ports.experimentalSubscriptions.get = vi.fn(async () => policy);
   ports.experimentalSubscriptions.setVisible = vi.fn(async (visible) => ({
@@ -206,7 +219,11 @@ function LocationAndAuthority() {
                 ...previous,
                 accounts: previous.accounts.map((account) =>
                   account.accountId === XAI_ACCOUNT_ID
-                    ? { ...account, health: "requires_reauth" }
+                    ? {
+                        ...account,
+                        health: "requires_reauth",
+                        proxyReady: false,
+                      }
                     : account,
                 ),
               },
@@ -214,6 +231,56 @@ function LocationAndAuthority() {
         }
       >
         Expire selected account
+      </button>
+      <button
+        data-testid="drop-billing-identity"
+        onClick={() =>
+          client.setQueryData(
+            featureKeys.managedAuthOverview,
+            (
+              previous:
+                | ReturnType<typeof managedAuthOverviewFixture>
+                | undefined,
+            ) =>
+              previous && {
+                ...previous,
+                accounts: previous.accounts.map((account) =>
+                  account.accountId === XAI_ACCOUNT_ID
+                    ? { ...account, billingIdentity: undefined }
+                    : account,
+                ),
+              },
+          )
+        }
+      >
+        Drop billing identity
+      </button>
+      <button
+        data-testid="expire-native-only"
+        onClick={() =>
+          client.setQueryData(
+            featureKeys.managedAuthOverview,
+            (
+              previous:
+                | ReturnType<typeof managedAuthOverviewFixture>
+                | undefined,
+            ) =>
+              previous && {
+                ...previous,
+                accounts: previous.accounts.map((account) =>
+                  account.accountId === XAI_ACCOUNT_ID
+                    ? {
+                        ...account,
+                        health: "requires_reauth",
+                        proxyReady: true,
+                      }
+                    : account,
+                ),
+              },
+          )
+        }
+      >
+        Expire native only
       </button>
       <button
         data-testid="upgrade-risk-version"
@@ -335,7 +402,7 @@ async function confirmRiskGate(user: ReturnType<typeof userEvent.setup>) {
 
 async function selectAccountConsentAndModel(
   user: ReturnType<typeof userEvent.setup>,
-  account = "xai@example.com",
+  account = "x•••@example\\.com",
 ) {
   await user.click(
     await screen.findByRole("radio", { name: new RegExp(account) }),
@@ -399,14 +466,18 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     renderSection(ports, "claude");
 
     await user.click(
-      await screen.findByRole("radio", { name: /xai@example\.com/ }),
+      await screen.findByRole("radio", { name: /x•••@example\.com.*2000bbbb/ }),
     );
     expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
     expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
     expect(ports.providers.bindManagedProxy).not.toHaveBeenCalled();
     expect(screen.getByLabelText("已选账号与目标信息")).toHaveTextContent(
-      "xai@example.com",
+      "x•••@example.com",
     );
+    expect(screen.getByLabelText("已选账号与目标信息")).toHaveTextContent(
+      "2000bbbb",
+    );
+    expect(document.body).not.toHaveTextContent("xai@example.com");
     expect(
       screen.getByRole("button", { name: "应用到 Claude Code" }),
     ).toBeDisabled();
@@ -416,7 +487,9 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "实验性订阅 · 风险确认",
     });
-    expect(dialog).toHaveTextContent("xai@example.com");
+    expect(dialog).toHaveTextContent("x•••@example.com");
+    expect(dialog).toHaveTextContent("2000bbbb");
+    expect(dialog).not.toHaveTextContent("xai@example.com");
     expect(dialog).toHaveTextContent("Claude Code");
     expect(dialog).toHaveTextContent("非官方兼容");
     expect(dialog).toHaveTextContent(/服务商官方条款链接暂未登记/);
@@ -544,7 +617,7 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
       await screen.findByRole("button", { name: "应用到 Claude Code" }),
     ).toBeDisabled();
     expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
-    await selectAccountConsentAndModel(user, "second@example.com");
+    await selectAccountConsentAndModel(user, "s•••@example\\.com");
     expect(screen.getByText(/官方示例模型/)).toBeVisible();
     expect(screen.getByText(/并非你的账号真实可用模型名单/)).toBeVisible();
     expect(ports.providers.fetchXaiManagedModels).toHaveBeenCalledWith(
@@ -595,9 +668,7 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     expect(screen.getByText(`已选模型：${modelIds[1]}`)).toBeVisible();
 
     // 1. Account switch clears consent and models without auto-fetching
-    await user.click(
-      screen.getByRole("radio", { name: /second@example\.com/ }),
-    );
+    await user.click(screen.getByRole("radio", { name: /s•••@example\.com/ }));
     expect(ports.providers.fetchXaiManagedModels).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/已选模型：/)).not.toBeInTheDocument();
     expect(
@@ -608,7 +679,7 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     ).toBeDisabled();
 
     // 2. Re-consent on first account then upgrade riskVersion
-    await user.click(screen.getByRole("radio", { name: /xai@example\.com/ }));
+    await user.click(screen.getByRole("radio", { name: /x•••@example\.com/ }));
     ports.experimentalSubscriptions.accept = vi.fn(async (req) => ({
       consentId: SECOND_CONSENT_ID,
       riskVersion: req.riskVersion,
@@ -652,7 +723,7 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     renderSection(ports, "claude");
 
     await user.click(
-      await screen.findByRole("radio", { name: /xai@example\.com/ }),
+      await screen.findByRole("radio", { name: /x•••@example\.com/ }),
     );
     await confirmRiskGate(user);
     await waitFor(() =>
@@ -660,9 +731,7 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     );
 
     // Switch account while fetch is still in flight
-    await user.click(
-      screen.getByRole("radio", { name: /second@example\.com/ }),
-    );
+    await user.click(screen.getByRole("radio", { name: /s•••@example\.com/ }));
     await act(async () =>
       pendingFetch.resolve({ models: ["stale-model"], truncated: false }),
     );
@@ -691,7 +760,7 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
       renderSection(ports, "claude");
 
       await user.click(
-        await screen.findByRole("radio", { name: /xai@example\.com/ }),
+        await screen.findByRole("radio", { name: /x•••@example\.com/ }),
       );
       expect(
         screen.queryByRole("button", { name: "了解风险并继续" }),
@@ -798,7 +867,7 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
       });
       renderSection(ports);
       await user.click(
-        await screen.findByRole("radio", { name: /xai@example\.com/ }),
+        await screen.findByRole("radio", { name: /x•••@example\.com/ }),
       );
       await confirmRiskGate(user);
       expect(await screen.findByText(title)).toBeVisible();
@@ -816,7 +885,7 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     });
     renderSection(ports);
     await user.click(
-      await screen.findByRole("radio", { name: /xai@example\.com/ }),
+      await screen.findByRole("radio", { name: /x•••@example\.com/ }),
     );
     await confirmRiskGate(user);
     const input = await screen.findByLabelText("订阅模型 ID");
@@ -1000,4 +1069,231 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
       expect(details).not.toHaveTextContent("请到账号与认证连接");
     },
   );
+
+  it("disambiguates same-email, same-name, same-plan OpenAI workspaces with masked email and official billing notice", async () => {
+    const user = userEvent.setup();
+    const workspaceAId = `ma1:${"a".repeat(32)}`;
+    const workspaceBId = `ma1:${"b".repeat(32)}`;
+    const ports = configuredPorts();
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = [
+      {
+        ...overview.accounts[0],
+        accountId: workspaceAId,
+        login: "shared@company.com",
+        displayName: "Shared Team",
+        planSummary: "ChatGPT Business",
+        quotaSummary: "额度正常",
+        health: "ready",
+        proxyReady: true,
+        billingIdentity: {
+          workspaceLabel: "1111aaaa",
+          memberTag: workspaceAId.slice(-8),
+        },
+      },
+      {
+        ...overview.accounts[0],
+        accountId: workspaceBId,
+        login: "shared@company.com",
+        displayName: "Shared Team",
+        planSummary: "ChatGPT Business",
+        quotaSummary: "额度正常",
+        health: "ready",
+        isDefault: false,
+        proxyReady: true,
+        billingIdentity: {
+          workspaceLabel: "2222bbbb",
+          memberTag: workspaceBId.slice(-8),
+        },
+      },
+    ];
+    ports.managedAuth.getOverview = vi.fn(async () => overview);
+
+    renderSection(ports, "codex");
+
+    const radioA = await screen.findByRole("radio", { name: /1111aaaa/ });
+    const radioB = await screen.findByRole("radio", { name: /2222bbbb/ });
+    expect(radioA).toBeEnabled();
+    expect(radioB).toBeEnabled();
+    expect(document.body).not.toHaveTextContent("shared@company.com");
+    expect(document.body).toHaveTextContent("s•••@company.com");
+
+    await user.click(radioB);
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    expect(ports.providers.bindManagedProxy).not.toHaveBeenCalled();
+
+    const identityCard = screen.getByLabelText("已选账号与目标信息");
+    expect(identityCard).toHaveTextContent("s•••@company.com");
+    expect(identityCard).toHaveTextContent("2222bbbb");
+    expect(identityCard).toHaveTextContent(workspaceBId.slice(-8));
+    expect(identityCard).not.toHaveTextContent("shared@company.com");
+
+    await user.click(screen.getByRole("button", { name: "了解风险并继续" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "实验性订阅 · 风险确认",
+    });
+    expect(dialog).toHaveTextContent("s•••@company.com");
+    expect(dialog).toHaveTextContent("2222bbbb");
+    expect(dialog).toHaveTextContent(workspaceBId.slice(-8));
+    expect(dialog).not.toHaveTextContent("shared@company.com");
+    expect(dialog).not.toHaveTextContent("套餐 / 工作区说明");
+    expect(dialog).toHaveTextContent(/服务商官网/);
+
+    await user.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+
+    await confirmRiskGate(user);
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledWith({
+      provider: "openai",
+      target: "codex",
+      accountId: workspaceBId,
+      riskVersion: RISK_VERSION_V1,
+    });
+  });
+
+  it("blocks risk confirmation and shows a natural next step when billingIdentity is missing even if proxyReady is true", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = [
+      {
+        ...overview.accounts[0],
+        login: "unverified@company.com",
+        displayName: "Legacy Workspace",
+        health: "ready",
+        proxyReady: true,
+      },
+    ];
+    ports.managedAuth.getOverview = vi.fn(async () => overview);
+
+    renderSection(ports, "claude");
+
+    const radio = await screen.findByRole("radio", {
+      name: /Legacy Workspace/,
+    });
+    expect(document.body).not.toHaveTextContent("unverified@company.com");
+    expect(document.body).toHaveTextContent("u•••@company.com");
+
+    await user.click(radio);
+    expect(screen.queryByRole("button", { name: "了解风险并继续" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "应用到 Claude Code" }),
+    ).toBeDisabled();
+    expect(screen.getByText(/账号与认证/)).toBeVisible();
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    expect(ports.providers.bindManagedProxy).not.toHaveBeenCalled();
+  });
+
+  it("separates native readiness from proxy readiness: blocks native-only ready and allows proxy-ready despite native reauth", async () => {
+    const user = userEvent.setup();
+    const nativeOnlyId = `ma1:${"c".repeat(32)}`;
+    const proxyReadyNativeExpiredId = `ma1:${"d".repeat(32)}`;
+    const ports = configuredPorts();
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = [
+      {
+        ...overview.accounts[0],
+        accountId: nativeOnlyId,
+        login: "native-only@company.com",
+        displayName: "Native Only",
+        health: "ready",
+        proxyReady: false,
+        billingIdentity: {
+          workspaceLabel: "3333cccc",
+          memberTag: nativeOnlyId.slice(-8),
+        },
+      },
+      {
+        ...overview.accounts[1],
+        accountId: proxyReadyNativeExpiredId,
+        login: "proxy-live@company.com",
+        displayName: "Proxy Live",
+        health: "requires_reauth",
+        proxyReady: true,
+        billingIdentity: {
+          workspaceLabel: "4444dddd",
+          memberTag: proxyReadyNativeExpiredId.slice(-8),
+        },
+      },
+    ];
+    ports.managedAuth.getOverview = vi.fn(async () => overview);
+
+    renderSection(ports, "claude");
+
+    const nativeOnlyRadio = await screen.findByRole("radio", {
+      name: /3333cccc/,
+    });
+    await user.click(nativeOnlyRadio);
+    expect(screen.queryByRole("button", { name: "了解风险并继续" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "应用到 Claude Code" }),
+    ).toBeDisabled();
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+
+    const proxyReadyRadio = screen.getByRole("radio", { name: /4444dddd/ });
+    expect(proxyReadyRadio).toBeEnabled();
+    await user.click(proxyReadyRadio);
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: "了解风险并继续" }),
+    ).toBeEnabled();
+
+    await confirmRiskGate(user);
+    await waitFor(() =>
+      expect(ports.providers.fetchXaiManagedModels).toHaveBeenCalledWith(
+        proxyReadyNativeExpiredId,
+        { target: "claude", consentId: CONSENT_ID },
+      ),
+    );
+    await user.click(await screen.findByRole("button", { name: modelIds[1] }));
+    await user.click(
+      screen.getByRole("button", { name: "应用到 Claude Code" }),
+    );
+    expect(
+      await screen.findByText("已将账号订阅应用到 Claude Code"),
+    ).toBeVisible();
+    expect(ports.providers.bindManagedProxy).toHaveBeenCalledWith({
+      app: "claude",
+      accountId: proxyReadyNativeExpiredId,
+      modelId: modelIds[1],
+      consentId: CONSENT_ID,
+    });
+  });
+
+  it("revokes consent when billingIdentity disappears mid-flow, but retains consent when only unrelated native health expires", async () => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    renderSection(ports, "claude");
+
+    await selectAccountConsentAndModel(user);
+    expect(
+      screen.getByRole("button", { name: "应用到 Claude Code" }),
+    ).toBeEnabled();
+
+    // Unrelated native health expiring while proxyReady stays true must NOT revoke consent
+    fireEvent.click(screen.getByTestId("expire-native-only"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("已选账号与目标信息")).toHaveTextContent(
+        "本机转发可用（其他原生登录需重新登录）",
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "应用到 Claude Code" }),
+    ).toBeEnabled();
+
+    // Dropping billingIdentity mid-flow must immediately revoke consent and clear models
+    fireEvent.click(screen.getByTestId("drop-billing-identity"));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "应用到 Claude Code" }),
+      ).toBeDisabled(),
+    );
+    expect(screen.queryByText(/已选模型：/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "了解风险并继续" })).toBeNull();
+    expect(ports.providers.bindManagedProxy).not.toHaveBeenCalled();
+  });
 });

@@ -13,12 +13,14 @@ import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import {
   EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
-  experimentalPolicyStatusSuffix,
   experimentalSubscriptionErrorCode,
   experimentalSubscriptionsQueryOptions,
+  formatExperimentalAccountIdentity,
+  formatExperimentalAccountOptionSuffix,
   isConsentId,
   isConsentValidForSelection,
   resolveExperimentalPolicy,
+  verifyExperimentalBillingEligibility,
   type ActiveExperimentalConsent,
   type ExperimentalSubscriptionProvider,
 } from "../../shared/features/experimental-subscriptions";
@@ -38,6 +40,7 @@ import { Button } from "../../shared/ui/Button";
 import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 import { InlineNotice, Input, Spinner } from "../../shared/ui/primitives";
 import {
+  ExperimentalBillingEligibilityNotice,
   ExperimentalPolicyNotice,
   ExperimentalSubscriptionRiskGate,
   SelectedAccountIdentityCard,
@@ -145,7 +148,8 @@ export function WorkBuddySubscriptionSection(props: Props) {
     selected && (selected.provider === "openai" || selected.provider === "xai")
       ? selected.provider
       : null;
-  const ready = !overview.isError && selected?.health === "ready";
+  const selectedEligibility = verifyExperimentalBillingEligibility(selected);
+  const ready = !overview.isError && selectedEligibility.eligible;
   const selectedPolicy = selectedProvider
     ? resolveExperimentalPolicy(policyData, selectedProvider, "workbuddy")
     : null;
@@ -160,7 +164,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
   }
 
   const panelScopeKey = `${sessionEpoch}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${accountId}`;
-  const consentScopeKey = `${panelScopeKey}|${selectedProvider ?? ""}|${ready ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
+  const consentScopeKey = `${panelScopeKey}|${selectedProvider ?? ""}|${selectedEligibility.billingIdentity?.workspaceLabel ?? ""}|${selectedEligibility.billingIdentity?.memberTag ?? ""}|${ready ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
 
   const activeConsent =
     consentState !== null &&
@@ -209,6 +213,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
       ? modelInputState.value
       : "";
   const riskOpen =
+    ready &&
     riskOpenScope === consentScopeKey &&
     selectedPolicy === "opt_in_with_consent";
   const riskError =
@@ -552,6 +557,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
     if (
       locked ||
       localLock.current ||
+      !selected ||
       !ready ||
       !hasValidConsent ||
       !activeConsentId ||
@@ -607,7 +613,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
         request,
         plan,
         provider,
-        accountName: selected.displayName ?? selected.login,
+        accountName: formatExperimentalAccountIdentity(selected),
       };
     } catch (error) {
       if (!mounted.current || revision !== generation.current) return;
@@ -736,14 +742,11 @@ export function WorkBuddySubscriptionSection(props: Props) {
                 type="radio"
                 name={`${id}-account`}
                 checked={a.accountId === accountId}
-                disabled={a.health !== "ready"}
                 onChange={() => selectAccount(a.accountId)}
               />
               {a.provider === "openai" ? "ChatGPT" : "xAI"} ·{" "}
-              {a.displayName ?? a.login}
-              {a.health !== "ready"
-                ? "（暂不可用）"
-                : experimentalPolicyStatusSuffix(accountPolicy)}
+              {formatExperimentalAccountIdentity(a)}
+              {formatExperimentalAccountOptionSuffix(a, accountPolicy)}
             </label>
           );
         })}
@@ -758,6 +761,12 @@ export function WorkBuddySubscriptionSection(props: Props) {
         <ExperimentalPolicyNotice
           policy={selectedPolicy}
           provider={selectedProvider}
+          target="workbuddy"
+        />
+      ) : null}
+      {selected && selectedPolicy === "opt_in_with_consent" && !ready ? (
+        <ExperimentalBillingEligibilityNotice
+          account={selected}
           target="workbuddy"
         />
       ) : null}
@@ -835,7 +844,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
               accounts.some(
                 (a) =>
                   a.accountId === pending.request.accountId &&
-                  a.health === "ready",
+                  verifyExperimentalBillingEligibility(a).eligible,
               )
             }
             onApplyStart={() => {
