@@ -4861,6 +4861,112 @@ mod tests {
         });
     }
 
+    // Keep a published preference in the unverified inbox. Its target is
+    // still inactive, so reusing the installation would overwrite that cell.
+    fn pending_workbuddy_preference(state: &crate::store::AppState) -> (InstalledSkill, String) {
+        use crate::services::{
+            batch_toggle::{recorded::Request, BatchToggleOperation},
+            change_snapshot::receipts::{lookup_operation, lose_next_assignment_result, ItemState},
+        };
+        state.db.ensure_route_incarnation().unwrap();
+        let mut installed = sample_installed("existing-skill", Some("owner"), Some("repo"));
+        installed.id = "original-id".into();
+        state.db.save_skill(&installed).unwrap();
+        let source = SkillService::get_ssot_dir()
+            .unwrap()
+            .join(&installed.directory);
+        write_skill(&source, "existing");
+        let request = Request {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            target_id: "skill.bulk".into(),
+            operations: vec![BatchToggleOperation {
+                id: installed.id.clone(),
+                target: "workbuddy".into(),
+                enabled: true,
+                expected_identity: None,
+            }],
+            preconfigure_only: true,
+        };
+        let ticket = request.preview(state).unwrap();
+        lose_next_assignment_result();
+        assert!(request.execute(state, &ticket).is_err());
+        let pending = lookup_operation(&request.operation_id).unwrap().unwrap();
+        assert_eq!(pending.state, ItemState::PendingVerification);
+        assert!(pending.items[0].committed);
+        (installed, request.operation_id)
+    }
+
+    fn confirm_skill_preference(state: &crate::store::AppState, id: &str) {
+        use crate::services::batch_toggle::recorded::{acknowledge, delivery_id};
+        let reviewed = acknowledge(state, id, None).unwrap();
+        assert_eq!(reviewed["state"], "confirmed");
+        acknowledge(state, id, Some(&delivery_id(&reviewed))).unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn assignment_fence_same_repo_install_checks_matched_id_before_projection() {
+        let home = tempdir().unwrap();
+        let _home = TestHomeGuard::set(home.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let state = crate::store::AppState::new(db.clone());
+        let (installed, pending) = pending_workbuddy_preference(&state);
+        let source = sample_discoverable("existing", "Existing-Skill", "owner", "repo", "");
+        assert_ne!(source.key, installed.id);
+        let target = SkillTargetId::WorkBuddy;
+        let projection = SkillService::get_target_skills_dir(&target)
+            .unwrap()
+            .join(&installed.directory);
+        assert!(!projection.exists());
+        let service = SkillService::new();
+        assert!(service.install(&db, &source, &target).await.is_err());
+        assert_eq!(
+            fs::symlink_metadata(&projection).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let row = db.get_installed_skill(&installed.id).unwrap().unwrap();
+        assert!(!row.apps.workbuddy);
+        assert_eq!(db.get_all_installed_skills().unwrap().len(), 1);
+
+        confirm_skill_preference(&state, &pending);
+        let reused = service.install(&db, &source, &target).await.unwrap();
+        assert_eq!(reused.id, installed.id);
+        assert!(reused.apps.workbuddy);
+        assert!(projection.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn assignment_fence_uninstall_checks_all_targets_before_backup_or_delete() {
+        let home = tempdir().unwrap();
+        let _home = TestHomeGuard::set(home.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let state = crate::store::AppState::new(db.clone());
+        let (installed, pending) = pending_workbuddy_preference(&state);
+        let ssot = SkillService::get_ssot_dir().unwrap();
+        let source = ssot.join(&installed.directory).join("SKILL.md");
+        let bytes = fs::read(&source).unwrap();
+        let preferences = db.assignment_preferences().unwrap();
+        assert!(!preferences.is_empty());
+        assert!(SkillService::uninstall(&db, &installed.id).is_err());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert!(db.get_installed_skill(&installed.id).unwrap().is_some());
+        assert_eq!(db.assignment_preferences().unwrap(), preferences);
+        assert!(SkillService::list_backups().unwrap().is_empty());
+
+        let other = sample_installed("other", None, None);
+        write_skill(&ssot.join(&other.directory), "other");
+        db.save_skill(&other).unwrap();
+        SkillService::uninstall(&db, &other.id).unwrap();
+        assert!(db.get_installed_skill(&other.id).unwrap().is_none());
+        confirm_skill_preference(&state, &pending);
+        SkillService::uninstall(&db, &installed.id).unwrap();
+        assert!(!source.exists());
+        assert!(db.get_installed_skill(&installed.id).unwrap().is_none());
+    }
+
     #[test]
     #[serial_test::serial]
     fn install_fast_path_waits_for_cloud_restore_and_reuses_the_record() {
