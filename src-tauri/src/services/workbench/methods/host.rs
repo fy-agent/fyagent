@@ -2,6 +2,8 @@
 //! immutable revision chosen at dispatch, independently of later edits.
 use super::super::*;
 use super::{Book, Change, Error, MAX_PACKAGE_BYTES};
+
+mod binding;
 use crate::config::{self, ExportDestination};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -98,7 +100,7 @@ impl Workspace {
         Ok(view)
     }
     pub(crate) fn update_methods(&self, f: Focus, change: Change) -> Result<Value> {
-        self.edit_methods(f, |book| book.apply(change, now()))
+        self.edit_methods(f, |book| self.apply_method_change(book, change))
     }
     fn grant_method(
         &self,
@@ -172,12 +174,15 @@ impl Workspace {
             values,
             sample,
         } = req;
-        let mut p = self
-            .book()?
-            .value
+        let book = self.book()?.value;
+        let mut p = book
             .preview(id, revision, &values, sample)
             .map_err(translate)?;
-        p.requires_rebind |= !p.context_refs.is_empty() || !p.capability_lock_refs.is_empty();
+        p.requires_rebind |= !p.capability_lock_refs.is_empty()
+            || (!p.context_refs.is_empty()
+                && self
+                    .check_method_binding(&book, Pin { id, revision }, None)
+                    .is_err());
         let token = if sample || p.requires_rebind {
             None
         } else {

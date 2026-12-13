@@ -34,6 +34,7 @@ struct Plan {
     instructions: Option<String>,
     blocked: bool,
     has_options: bool,
+    selected_user_items: std::collections::BTreeMap<Uuid, u64>,
 }
 
 impl Workspace {
@@ -69,6 +70,7 @@ impl Workspace {
             return Err(Stale);
         }
         let mut memories = Vec::new();
+        let mut selected_user_items = std::collections::BTreeMap::new();
         let mut unsafe_context = false;
         let chosen = inspection.selected().ok();
         for m in &inspection.visible {
@@ -81,6 +83,11 @@ impl Workspace {
             let selected = chosen.is_some_and(|set| set.iter().any(|selected| selected.id == m.id));
             let flagged = privacy::sensitive(&m.text);
             unsafe_context |= flagged && selected;
+            if selected && !flagged && matches!(m.scope, Scope::User(_)) {
+                if let Ok(id) = Uuid::parse_str(&m.id) {
+                    selected_user_items.insert(id, m.revision);
+                }
+            }
             memories.push(json!({"id":m.id,"version":m.revision,"text":if flagged{"[含敏感信息，已隐藏]"}else{m.text.as_str()},"scope":scope,"ruleKey":m.rule_key,"required":required,"selected":selected,"sensitive":flagged}));
         }
         let sensitive = privacy::sensitive(&req.prompt_text);
@@ -142,6 +149,7 @@ impl Workspace {
             instructions,
             blocked,
             has_options: !memories.is_empty(),
+            selected_user_items,
         })
     }
     pub(crate) fn inspect_context(&self, req: InspectRequest) -> Result<Value> {
@@ -164,6 +172,9 @@ impl Workspace {
         let plan = self.context_plan(&req)?;
         if plan.blocked {
             return Err(UnsafeInput);
+        }
+        if let Some(pin) = approval.and_then(|a| a.method) {
+            self.check_method_binding(&self.book()?.value, pin, Some(&plan.selected_user_items))?;
         }
         match approval {
             Some(approved) if plan.digest != approved.digest => Err(Stale),

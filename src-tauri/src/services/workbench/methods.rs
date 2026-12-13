@@ -40,6 +40,11 @@ pub(crate) enum Change {
         expected_revision: u32,
         content: Content,
     },
+    BindContext {
+        id: Uuid,
+        expected_revision: u32,
+        bindings: Vec<ContextRef>,
+    },
     Rollback {
         id: Uuid,
         expected_revision: u32,
@@ -89,9 +94,28 @@ impl Needs {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContextRef {
+    id: Uuid,
+    version: u64,
+}
+
+// Stored only inside a personal encrypted revision, never in a share package.
+// A context change creates another version, without granting any tools.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalBinding {
+    project: Uuid,
+    route: Uuid,
+    items: Vec<ContextRef>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<LocalBinding>,
     #[serde(deserialize_with = "template::read_content")]
     content: Content,
     created_at_ms: u64,
@@ -185,6 +209,8 @@ impl Book {
                 }
                 (id, expected_revision, content, None, pending)
             }
+            // Only the host has the project and the native memory policy.
+            Change::BindContext { .. } => return Err(Invalid),
             Change::Rollback {
                 id,
                 expected_revision,
@@ -213,10 +239,19 @@ impl Book {
                 )
             }
         };
+        let binding = if restored_from.is_none() {
+            self.get(id, expected)
+                .ok()
+                .filter(|prior| prior.content.references() == content.references())
+                .and_then(|prior| prior.binding.clone())
+        } else {
+            None
+        };
         self.append(
             id,
             expected,
             Revision {
+                binding,
                 content,
                 created_at_ms: now_ms,
                 restored_from,

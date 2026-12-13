@@ -196,6 +196,7 @@ impl Book {
             new_id,
             0,
             Revision {
+                binding: None,
                 content,
                 created_at_ms: now_ms,
                 restored_from: None,
