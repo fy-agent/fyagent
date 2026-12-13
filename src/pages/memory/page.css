@@ -244,3 +244,20 @@
     min-height: 160px;
   }
 }
+
+/* At high zoom, keeping the header fixed can leave less than one button
+   visible. Scroll the inbox and header together without nesting scrollers. */
+@media (max-height: 280px) {
+  .fy-memory-page:has(> .fy-feature-workspace > .fy-workbench-memory) {
+    overflow-y: auto;
+  }
+
+  .fy-memory-page
+    > .fy-feature-tab-panel[data-layout="workspace"]:has(
+      > .fy-workbench-memory
+    ),
+  .fy-memory-page .fy-workbench-memory {
+    flex: none;
+    overflow: visible;
+  }
+}
