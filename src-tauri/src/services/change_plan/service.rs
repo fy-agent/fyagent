@@ -6025,40 +6025,50 @@ args = ["also local"]
     #[test]
     #[serial]
     fn truth515_workbuddy_replacement_between_write_and_readback_cannot_report_applied() {
-        let (home, _guard, db, state, _, _) = setup_switch_state();
-        let plan =
-            ChangePlanService::plan_workbuddy_save(&state, workbuddy_save_request(None, None))
-                .unwrap();
-        let external = r#"{"models":[{"id":"external"}]}"#;
-        let changed = std::cell::Cell::new(false);
-        let outcome = ChangePlanService::apply_with_writers(
-            &state,
-            &plan.plan_id,
-            &plan.plan_digest,
-            |_| Err::<WriterReceipt, ()>(()),
-            |_| Err::<WriterReceipt, ()>(()),
-            write_workbuddy_save_locked,
-            |hint| {
-                let current = db.get_change_job(&hint.job_id).unwrap().unwrap();
-                if current.events.last().unwrap().phase == ChangeStepKind::Readback
-                    && !changed.replace(true)
-                {
-                    write_workbuddy_models(home.path(), external);
-                }
-            },
-        )
-        .unwrap();
-        assert!(changed.get());
-        let job = outcome.job.unwrap();
-        assert_eq!(job.status, ChangeJobStatus::Failed);
-        assert_eq!(job.recovery_state, RecoveryState::RecoveryRequired);
-        let later = ChangePlanService::get_job(&state, &job.job_id).unwrap();
-        assert_eq!(later.status, ChangeJobStatus::Failed);
-        assert_eq!(later.recovery_state, RecoveryState::RecoveryRequired);
-        assert_eq!(
-            std::fs::read_to_string(home.path().join(".workbuddy/models.json")).unwrap(),
-            external
-        );
+        for removed in [false, true] {
+            let (home, _guard, db, state, _, _) = setup_switch_state();
+            let plan =
+                ChangePlanService::plan_workbuddy_save(&state, workbuddy_save_request(None, None))
+                    .unwrap();
+            let external = r#"{"models":[{"id":"external"}]}"#;
+            let changed = std::cell::Cell::new(false);
+            let outcome = ChangePlanService::apply_with_writers(
+                &state,
+                &plan.plan_id,
+                &plan.plan_digest,
+                |_| Err::<WriterReceipt, ()>(()),
+                |_| Err::<WriterReceipt, ()>(()),
+                write_workbuddy_save_locked,
+                |hint| {
+                    let current = db.get_change_job(&hint.job_id).unwrap().unwrap();
+                    if current.events.last().unwrap().phase == ChangeStepKind::Readback
+                        && !changed.replace(true)
+                    {
+                        if removed {
+                            std::fs::remove_file(home.path().join(".workbuddy/models.json"))
+                                .unwrap();
+                        } else {
+                            write_workbuddy_models(home.path(), external);
+                        }
+                    }
+                },
+            )
+            .unwrap();
+            assert!(changed.get());
+            let job = outcome.job.unwrap();
+            assert_eq!(job.status, ChangeJobStatus::Failed);
+            assert_eq!(job.recovery_state, RecoveryState::RecoveryRequired);
+            let later = ChangePlanService::get_job(&state, &job.job_id).unwrap();
+            assert_eq!(later.status, ChangeJobStatus::Failed);
+            assert_eq!(later.recovery_state, RecoveryState::RecoveryRequired);
+            assert_eq!(later.events, job.events);
+            let path = home.path().join(".workbuddy/models.json");
+            if removed {
+                assert!(!path.exists());
+            } else {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), external);
+            }
+        }
     }
 
     #[test]
