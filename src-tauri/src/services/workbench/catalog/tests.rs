@@ -420,6 +420,7 @@ async fn catalog514_rejects_ambiguous_rows_and_does_not_call_unusable_evidence_e
         assert!(detail["budget"]["single"].is_null());
         states.push(detail["state"].clone());
     }
+    let approved = ticket_of(&w.catalog(&host, "fixture").unwrap());
     let duplicate = w.catalog_storage().unwrap().value.entries.pop().unwrap();
     doc.value.entries.push(duplicate);
     store::write(&w.catalogue_key(), doc.stamp, &doc.value, || w.active()).unwrap();
@@ -427,6 +428,12 @@ async fn catalog514_rejects_ambiguous_rows_and_does_not_call_unusable_evidence_e
         w.catalog(&host, "fixture").is_err(),
         w.catalog_drift().is_err(),
     );
+    // Corruption after issuing a one-use ticket must not start a request or
+    // silently replace one of two incompatible observations.
+    let before = w.catalog_storage().unwrap().stamp;
+    let attempt = probe_on(&w, &host, "fixture", approved, true);
+    assert!(attempt.is_err());
+    assert_eq!(w.catalog_storage().unwrap().stamp, before);
     assert_eq!(hits.load(Ordering::SeqCst), 4);
     assert_eq!(
         (states, ambiguous),
