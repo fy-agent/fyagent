@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ExperimentalSubscriptionBindings } from "@/shared/features/controls/ExperimentalSubscriptionBindings";
@@ -417,9 +418,16 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
   it("returns to the chosen subscription on Escape without treating risk consent as write approval", async () => {
     const { ports, props } = setup();
     await chooseOpenAI();
-    await previewSubscription();
-    const confirm = screen.getByRole("button", { name: "应用更改" });
-    fireEvent.keyDown(confirm, { key: "Escape" });
+    const user = userEvent.setup();
+    const save = screen.getByRole("button", {
+      name: "保存 WorkBuddy 订阅设置",
+    });
+    await user.click(save);
+    expect(
+      await screen.findByRole("heading", { name: "本次变更摘要" }),
+    ).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(save).toHaveFocus());
     expect(screen.queryByRole("button", { name: "应用更改" })).toBeNull();
     expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("gpt-test");
     expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
@@ -804,6 +812,35 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     );
     expect(screen.queryByText("风险确认版本已更新")).toBeNull();
     expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
+  });
+
+  it("does not steal focus when a preview arrives after a user moves on", async () => {
+    const { ports } = setup();
+    let resolve!: (value: typeof plan) => void;
+    vi.mocked(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).mockReturnValue(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    await chooseOpenAI();
+    await userEvent.click(
+      screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+    );
+    await waitFor(() =>
+      expect(
+        ports.changePlans.createWorkBuddySubscriptionPlan,
+      ).toHaveBeenCalledOnce(),
+    );
+    const outside = screen.getByRole("button", { name: "Expire account" });
+    outside.focus();
+    await act(async () => resolve(plan));
+    expect(
+      await screen.findByRole("heading", { name: "本次变更摘要" }),
+    ).toBeVisible();
+    expect(outside).toHaveFocus();
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
   });
 
   it("does not publish a late preview after unmount", async () => {

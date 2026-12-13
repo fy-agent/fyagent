@@ -2,7 +2,13 @@ import type {
   CredentialErrorActionKind,
   SaveReconciliation,
 } from "../../../shared/features/change-plans-ui/view-model";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import type {
   ChangeJobSnapshot,
@@ -21,6 +27,7 @@ import { useChangeJob } from "../../../shared/features/change-plans-ui/useChange
 
 export interface SavePlanWorkspaceProps<Request> {
   active: boolean;
+  saveButtonRef?: RefObject<HTMLButtonElement | null>;
   reconciliation?: SaveReconciliation;
   canApply?: boolean;
   initialJob?: ChangeJobSnapshot | null;
@@ -41,6 +48,7 @@ export interface SavePlanWorkspaceProps<Request> {
 
 export function SavePlanWorkspace<Request>({
   active,
+  saveButtonRef,
   reconciliation,
   canApply = true,
   initialJob = null,
@@ -223,6 +231,7 @@ export function SavePlanWorkspace<Request>({
       </p>
       {plan || effectiveJob || displayError ? (
         <ApplyWorkspace
+          saveButtonRef={visible ? saveButtonRef : undefined}
           reconciliation={reconciliation}
           writeTargets={writeTargets}
           plan={plan}
@@ -239,7 +248,24 @@ export function SavePlanWorkspace<Request>({
             setJob(null);
             setError(null);
             setBusy(false);
+            const origin = saveButtonRef?.current;
             onDismiss();
+            if (origin) {
+              requestAnimationFrame(() => {
+                if (
+                  origin.isConnected &&
+                  !origin.disabled &&
+                  origin === saveButtonRef.current &&
+                  document.activeElement === document.body
+                ) {
+                  origin.focus({ preventScroll: true });
+                  origin.scrollIntoView?.({
+                    block: "nearest",
+                    inline: "nearest",
+                  });
+                }
+              });
+            }
           }}
         />
       ) : null}

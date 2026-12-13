@@ -111,6 +111,7 @@ export function WorkBuddyPanel({
   const [saveCredentialError, setSaveCredentialError] =
     useState<CredentialChangePlanErrorCode | null>(null);
   const [saveFeedbackFocusTick, setSaveFeedbackFocusTick] = useState(0);
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
   const saveFeedbackRef = useRef<HTMLDivElement>(null);
   const submittedSourceModeRef = useRef<"api" | "subscription">("api");
   const [subscriptionWriting, setSubscriptionWriting] = useState(false);
@@ -703,6 +704,7 @@ export function WorkBuddyPanel({
     >
       <ModelsPanelHeader title="WorkBuddy" pending={draftCommit.pending}>
         <Button
+          ref={saveButtonRef}
           className="fy-control-button-primary fy-models-commit-button"
           disabled={
             sourceMode !== "api" ||
@@ -847,6 +849,7 @@ export function WorkBuddyPanel({
         })()}
         <FieldFeedback id="workbuddy-save-error" notice={notices.save} />
         <WorkBuddySavePlanWorkspace
+          saveButtonRef={saveButtonRef}
           key={workBuddySavePlan?.planId ?? "workbuddy-save-preview"}
           active={active}
           canApply={!writesPaused && busy === null}

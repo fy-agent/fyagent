@@ -124,6 +124,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
   const mounted = useRef(true);
   const latestScopeKey = useRef("");
   const onEndWriteRef = useRef(props.onEndWrite);
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
   const riskTriggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -790,6 +791,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
         }}
       />
       <Button
+        ref={saveButtonRef}
         disabled={
           locked ||
           !ready ||
@@ -808,6 +810,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
             账号：{pending.accountName} · 模型：{pending.request.modelId}
           </p>
           <WorkBuddySubscriptionPlanWorkspace
+            saveButtonRef={saveButtonRef}
             reconciliation={reconciliation}
             active={props.active}
             request={pending.request}

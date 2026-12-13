@@ -1,4 +1,11 @@
-import { type KeyboardEvent, useId, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  type RefObject,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import type { ChangeJobSnapshot, ChangePlan } from "../change-plans";
 import type { FileWriteTarget } from "../file-writes";
@@ -22,6 +29,7 @@ export type ConfirmChangePlanInput = {
 };
 
 export type ApplyWorkspaceProps = {
+  readonly saveButtonRef?: RefObject<HTMLButtonElement | null>;
   readonly reconciliation?: SaveReconciliation;
   readonly writeTargets?: readonly FileWriteTarget[];
   readonly plan: ChangePlan | null;
@@ -52,6 +60,7 @@ function ApplyStep({ step }: { readonly step: ApplyStepPresentation }) {
 }
 
 export function ApplyWorkspace({
+  saveButtonRef,
   reconciliation,
   writeTargets,
   plan,
@@ -75,6 +84,28 @@ export function ApplyWorkspace({
     plan && view.preview && !job && !authoritativeNoChange
       ? buildChangePlanThreeLineSummary(plan)
       : null;
+
+  const workspace = useRef<HTMLElement>(null);
+  const focusId =
+    !saveButtonRef || busy || job
+      ? null
+      : error || !threeLineSummary
+        ? id + "-title"
+        : id + "-summary";
+  useLayoutEffect(() => {
+    if (!focusId) return;
+    const active = document.activeElement;
+    // A preview may arrive after the user has moved on to a different field.
+    if (
+      active !== document.body &&
+      active !== saveButtonRef?.current &&
+      !workspace.current?.contains(active)
+    )
+      return;
+    const heading = document.getElementById(focusId);
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView?.({ block: "start", inline: "nearest" });
+  }, [focusId, planKey, saveButtonRef]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (
@@ -109,6 +140,7 @@ export function ApplyWorkspace({
 
   return (
     <section
+      ref={workspace}
       className="fy-apply-workspace"
       data-mode={view.mode}
       data-tone={view.tone}
@@ -119,7 +151,9 @@ export function ApplyWorkspace({
       <header className="fy-apply-header">
         <div>
           <p className="fy-apply-eyebrow">配置确认</p>
-          <h2 id={`${id}-title`}>{view.title}</h2>
+          <h2 id={`${id}-title`} tabIndex={saveButtonRef ? -1 : undefined}>
+            {view.title}
+          </h2>
           <p
             aria-live={
               view.mode === "blocked" || error || authoritativeNoChange
@@ -138,6 +172,7 @@ export function ApplyWorkspace({
       {threeLineSummary ? (
         <ChangePlanThreeLineSummary
           headingId={`${id}-summary`}
+          focusableHeading={saveButtonRef !== undefined}
           summary={threeLineSummary}
         />
       ) : null}

@@ -1464,6 +1464,7 @@ describe("Models page", () => {
     await user.click(await screen.findByRole("button", { name: "应用更改" }));
 
     expect(await screen.findByText("预览已过期")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "预览已过期" })).toHaveFocus();
     expect(screen.getByRole("button", { name: "重新生成预览" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "确认覆盖" })).toBeNull();
     expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
@@ -1765,6 +1766,18 @@ describe("Models page", () => {
       screen.getByRole("button", { name: "保存并设为当前配置" }),
     );
     expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    await expectSavePreview();
+    expect(screen.getByRole("heading", { name: "本次变更摘要" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    const save = screen.getByRole("button", { name: "保存并设为当前配置" });
+    await waitFor(() => expect(save).toHaveFocus());
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
     await expectSavePreview();
     expect(getUndoToastsSnapshot()).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "应用更改" }));
@@ -2944,7 +2957,11 @@ describe("production API presets", () => {
     expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
     await expectSavePreview();
     expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(screen.getByRole("heading", { name: "本次变更摘要" })).toHaveFocus();
     await user.click(screen.getByRole("button", { name: "关闭" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "保存并应用" })).toHaveFocus(),
+    );
     expect(screen.getByLabelText("API Key")).toHaveValue("wb-silent-secret");
     expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
     expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();

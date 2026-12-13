@@ -397,6 +397,7 @@ export function ProviderPanel({
     getUndoEpochSnapshot,
     getUndoEpochSnapshot,
   );
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
   const saveFeedbackRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const baseUrlInputRef = useRef<HTMLInputElement>(null);
@@ -2165,6 +2166,7 @@ export function ProviderPanel({
 
         {app === "codex" && summaryQuery.data ? (
           <CodexSavePlanWorkspace
+            saveButtonRef={saveButtonRef}
             key={codexSavePlan?.planId ?? "codex-save-preview"}
             active={active}
             initialJob={codexAutoJob}
@@ -2211,6 +2213,7 @@ export function ProviderPanel({
             <div className="fy-models-commit" data-testid="models-commit">
               {hasUnsavedDraft ? <Badge tone="warning">待保存</Badge> : null}
               <Button
+                ref={saveButtonRef}
                 className="fy-control-button-primary fy-models-commit-button"
                 disabled={
                   busy ||
