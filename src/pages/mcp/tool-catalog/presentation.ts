@@ -90,8 +90,14 @@ export function formatCount(value: number): string {
 }
 
 export function formatVerifiedAt(response: ToolCatalogResponse): string {
+  if (response.state === "unknown") {
+    return "未知";
+  }
   if (response.report !== null && response.report.verifiedAt > 0) {
-    return TIME_FORMATTER.format(new Date(response.report.verifiedAt));
+    const verifiedDate = new Date(response.report.verifiedAt);
+    if (!Number.isNaN(verifiedDate.getTime())) {
+      return TIME_FORMATTER.format(verifiedDate);
+    }
   }
   return response.state === "unverified" ? "未核实" : "未知";
 }
@@ -100,6 +106,9 @@ export function formatPagination(response: ToolCatalogResponse): string {
   if (response.report === null) return "未知";
   if (response.state === "expired" || response.state === "source_changed") {
     return "已失效";
+  }
+  if (response.state === "unknown") {
+    return response.report.unknownReason === null ? "未知" : "不完整";
   }
   if (
     response.report.paginationComplete &&
@@ -115,6 +124,8 @@ export function formatToolCount(response: ToolCatalogResponse): string {
     response.report === null ||
     response.state === "expired" ||
     response.state === "source_changed" ||
+    response.state === "unknown" ||
+    response.budget.single === null ||
     !response.report.paginationComplete ||
     response.report.unknownReason !== null ||
     response.report.toolCount === null
@@ -128,6 +139,7 @@ export function formatSingleTokens(response: ToolCatalogResponse): string {
   if (
     response.state === "expired" ||
     response.state === "source_changed" ||
+    response.state === "unknown" ||
     response.budget.single === null
   ) {
     return "未知";
@@ -170,6 +182,7 @@ export function formatBudgetLine(line: ToolCatalogBudgetLine): {
 
 export function hasUnknownBudget(response: ToolCatalogResponse): boolean {
   return (
+    response.state === "unknown" ||
     response.budget.single === null ||
     response.budget.project.status === "unknown" ||
     response.budget.project.estimatedTokens === null ||

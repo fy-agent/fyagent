@@ -306,6 +306,176 @@ describe("ToolCatalogPanel", () => {
     expect(countLabel.nextElementSibling).toHaveTextContent("未知");
   });
 
+  it("treats unknown state with an unverified historical report as unknown without claiming complete pagination, known count, or verified cost while preserving timeout and verified states", async () => {
+    const user = userEvent.setup();
+    const unknownBudget: ToolCatalogBudget = {
+      single: null,
+      project: {
+        estimatedTokens: null,
+        limit: 10000,
+        status: "unknown",
+      },
+      global: {
+        estimatedTokens: null,
+        limit: 20000,
+        status: "unknown",
+      },
+    };
+    const port = createMockPort({
+      read: vi
+        .fn<ToolCatalogPort["read"]>()
+        .mockResolvedValueOnce(
+          makeResponse({
+            state: "unknown",
+            report: makeReport({
+              toolCount: 6,
+              paginationComplete: true,
+              estimatedTokens: 1600,
+              schemaBytes: 1600,
+              estimatorVersion: "mcp-utf8-byte-upper-v0",
+              verifiedAt: 1764000000000,
+              unknownReason: null,
+            }),
+            budget: unknownBudget,
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeResponse({
+            state: "unknown",
+            report: makeReport({
+              toolCount: 0,
+              paginationComplete: true,
+              estimatedTokens: 0,
+              schemaBytes: 2,
+              verifiedAt: 4102444800000,
+              unknownReason: null,
+            }),
+            budget: unknownBudget,
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeResponse({
+            state: "unknown",
+            report: makeReport({
+              toolNamesDigest: null,
+              toolCount: null,
+              paginationComplete: false,
+              schemaDigest: null,
+              estimatedTokens: null,
+              schemaBytes: null,
+              unknownReason: "timeout",
+            }),
+            budget: unknownBudget,
+          }),
+        )
+        .mockResolvedValueOnce(makeResponse()),
+    });
+
+    const { container } = render(
+      <ToolCatalogPanel
+        port={port}
+        scope={SCOPE_A}
+        serverId={SERVER_A}
+        active={true}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "工具目录与用量" }));
+
+    expect(await screen.findByText("状态未知")).toBeVisible();
+    expect(screen.getByText(/未知用量不按 0 计算/)).toBeVisible();
+    expect(screen.queryByText("已核实")).not.toBeInTheDocument();
+    expect(screen.queryByText(/已过期/)).not.toBeInTheDocument();
+    expect(
+      screen.getByText("最近核实时间").nextElementSibling,
+    ).toHaveTextContent("未知");
+    expect(
+      screen.getByText("分页是否完整").nextElementSibling,
+    ).toHaveTextContent("未知");
+    expect(screen.queryByText("完整")).not.toBeInTheDocument();
+    expect(screen.getByText("工具数量").nextElementSibling).toHaveTextContent(
+      "未知",
+    );
+    expect(screen.queryByText("6 个")).not.toBeInTheDocument();
+    expect(
+      screen.getByText("单项说明 Token").nextElementSibling,
+    ).toHaveTextContent("未知");
+    expect(screen.queryByText("1,600 Token")).not.toBeInTheDocument();
+    expect(screen.queryByText("正常")).not.toBeInTheDocument();
+
+    const unsupportedEstimatorText = container.textContent ?? "";
+    expect(unsupportedEstimatorText).not.toMatch(/(?<![\d,])0 个/);
+    expect(unsupportedEstimatorText).not.toMatch(/(?<![\d,])0 Token/);
+    expect(unsupportedEstimatorText).not.toMatch(/(?<![\d,])0 \/ /);
+    expect(unsupportedEstimatorText).not.toMatch(/(?<![\d,])0%/);
+    expect(unsupportedEstimatorText).not.toContain("mcp-utf8-byte-upper-v0");
+
+    // Abnormal future timestamp with historical empty report remains unknown and never counts as zero
+    await user.click(screen.getByRole("button", { name: "重新读取" }));
+    await waitFor(() => {
+      expect(port.read).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: "重新读取" })).toBeEnabled();
+    });
+    expect(screen.getByText("状态未知")).toBeVisible();
+    expect(screen.getByText(/未知用量不按 0 计算/)).toBeVisible();
+    expect(screen.queryByText("已核实")).not.toBeInTheDocument();
+    expect(
+      screen.getByText("最近核实时间").nextElementSibling,
+    ).toHaveTextContent("未知");
+    expect(
+      screen.getByText("分页是否完整").nextElementSibling,
+    ).toHaveTextContent("未知");
+    expect(screen.getByText("工具数量").nextElementSibling).toHaveTextContent(
+      "未知",
+    );
+    expect(
+      screen.getByText("单项说明 Token").nextElementSibling,
+    ).toHaveTextContent("未知");
+
+    const abnormalTimeText = container.textContent ?? "";
+    expect(abnormalTimeText).not.toContain("2100");
+    expect(abnormalTimeText).not.toMatch(/(?<![\d,])0 个/);
+    expect(abnormalTimeText).not.toMatch(/(?<![\d,])0 Token/);
+    expect(abnormalTimeText).not.toMatch(/(?<![\d,])0 \/ /);
+    expect(abnormalTimeText).not.toMatch(/(?<![\d,])0%/);
+
+    // Explicit timeout notice and incomplete pagination preserved
+    await user.click(screen.getByRole("button", { name: "重新读取" }));
+    expect(
+      await screen.findByText(
+        "等待服务响应超时，目前无法核实工具目录。请稍后重试。",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("状态未知")).toBeVisible();
+    expect(
+      screen.getByText("分页是否完整").nextElementSibling,
+    ).toHaveTextContent("不完整");
+    expect(screen.getByText("工具数量").nextElementSibling).toHaveTextContent(
+      "未知",
+    );
+    expect(
+      screen.getByText("单项说明 Token").nextElementSibling,
+    ).toHaveTextContent("未知");
+    expect(container.textContent ?? "").not.toContain("timeout");
+
+    // Normal verified state preserved
+    await user.click(screen.getByRole("button", { name: "重新读取" }));
+    expect(await screen.findByText("已核实")).toBeVisible();
+    expect(
+      screen.getByText("分页是否完整").nextElementSibling,
+    ).toHaveTextContent("完整");
+    expect(screen.getByText("工具数量").nextElementSibling).toHaveTextContent(
+      "6 个",
+    );
+    expect(
+      screen.getByText("单项说明 Token").nextElementSibling,
+    ).toHaveTextContent("1,600 Token");
+    expect(
+      screen.getByText("最近核实时间").nextElementSibling,
+    ).not.toHaveTextContent("未知");
+    expect(screen.getByText(/3,200 \/ 10,000 Token/)).toBeVisible();
+  });
+
   it("prominently warns that old approval cannot be reused for expired, source_changed, and schema_changed states", async () => {
     const user = userEvent.setup();
     const port = createMockPort({
