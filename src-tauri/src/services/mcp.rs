@@ -28,6 +28,10 @@ mod rollback_tests;
 #[path = "mcp_import_tests.rs"]
 mod import_tests;
 
+#[cfg(test)]
+#[path = "mcp_assignment_fence_tests.rs"]
+mod assignment_fence_tests;
+
 /// MCP 相关业务逻辑（v3.7.0 统一结构）
 pub struct McpService;
 
