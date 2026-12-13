@@ -111,7 +111,7 @@
     ],
     [
       "src-tauri/src/codex_config.rs",
-      "a8af294a502317cdadea3ee580c4426219d0047e53b35c1f53c04fc33358828b"
+      "87c1c85c01db7be5f7cce213a3133ff7305d0127c3caaee4c56af347b6933259"
     ],
     [
       "src-tauri/src/codex_config/catalog.rs",
@@ -171,7 +171,7 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "13446843f1667b49420033f3206cdb54223d1e05588386a5c55b5d3398c4ca42"
+      "075400058f5db6a423acae45b4da31a87fca2fa093444ae86ba56c583ea0ae85"
     ],
     [
       "src-tauri/src/config/legacy.rs",
@@ -179,7 +179,7 @@
     ],
     [
       "src-tauri/src/config/recovery.rs",
-      "b1c904280f54b0f687f2fdab7af80abd14d7c31fd3a1d981922bd372a0fd0872"
+      "732d1c62034d53c4747c9a09a04e72ca795f72434ce82c6cdc5431a18dbcb97c"
     ],
     [
       "src-tauri/src/config/trusted_path.rs",
@@ -259,7 +259,7 @@
     ],
     [
       "src-tauri/src/mode/operation.rs",
-      "429db5fc75b362239f89b709f81a95044c851a02d14642b10a5d965fc92f5f94"
+      "6cd4a5aade270bcb2a136d0fffdcf60648252a8d78f9b20db9f698bbc73eb75c"
     ],
     [
       "src-tauri/src/mode/state.rs",
@@ -315,7 +315,7 @@
     ],
     [
       "src-tauri/src/services/change_plan/service.rs",
-      "959db548411aefeab573c956d09db2ec26d15b2775074bc7986a98cc2a59b4db"
+      "39db04ab43eec624d153f2091512bea4de15c027d61df049fe0c469a20656098"
     ],
     [
       "src-tauri/src/services/change_snapshot.rs",
@@ -399,7 +399,7 @@
     ],
     [
       "src-tauri/src/services/provider/mod.rs",
-      "65538a8ef95e170aa134f211a60457f40dddee05f12af34b0be3a93e485ba6b2"
+      "476acf1fd09bf043bc30a821e8656241e3482628e5f662cd07099ab34fa37b58"
     ],
     [
       "src-tauri/src/services/provider/opencode_tests.rs",
