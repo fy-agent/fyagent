@@ -47,6 +47,18 @@ struct Library {
     entries: Vec<Row>,
 }
 
+impl Library {
+    fn project_rows(&self, project: &str) -> Result<BTreeMap<&str, &Row>> {
+        let mut rows = BTreeMap::new();
+        for row in self.entries.iter().filter(|r| r.project == project) {
+            if rows.insert(row.report.target_id.as_str(), row).is_some() {
+                return Err(Storage);
+            }
+        }
+        Ok(rows)
+    }
+}
+
 struct Ticket {
     issued: Instant,
     scope: Option<Uuid>,
@@ -95,13 +107,20 @@ enum CatalogState {
 impl CatalogState {
     /// A replaced source or superseded report is direct evidence of a change.
     /// A historical drift flag alone cannot establish the current schema.
-    fn observed(prior: Option<&Row>, digest: &str, cost: Option<u64>) -> Self {
+    fn observed(prior: Option<&Row>, digest: &str, cost: Option<u64>, now: i64) -> Self {
         match prior {
             None => Self::Unverified,
             Some(r) if r.report.source_digest != digest => Self::SourceChanged,
             Some(r) if r.superseded => Self::SchemaChanged,
             Some(r) if r.report.unknown_reason.is_some() => Self::Unknown,
-            Some(_) if cost.is_none() => Self::Expired,
+            Some(r)
+                if r.report.verified_at > 0
+                    && now.saturating_sub(r.report.verified_at) >= LIMITS.max_age_ms =>
+            {
+                Self::Expired
+            }
+            // A missing cost can also mean clock skew or an unrecognised estimator.
+            Some(_) if cost.is_none() => Self::Unknown,
             Some(r) if r.drift => Self::SchemaChanged,
             Some(_) => Self::Verified,
         }
@@ -137,12 +156,7 @@ impl Workspace {
         let scope = self.scope.ok_or(Stale)?;
         let project = self.id.to_string();
         let doc = self.catalog_storage()?;
-        let mut prior = BTreeMap::new();
-        for row in doc.value.entries.iter().filter(|r| r.project == project) {
-            if prior.insert(row.report.target_id.as_str(), row).is_some() {
-                return Err(Storage);
-            }
-        }
+        let prior = doc.value.project_rows(&project)?;
         let servers = self.db.get_all_mcp_servers().map_err(storage)?;
         let now = chrono::Utc::now().timestamp_millis();
         let mut entries = Vec::with_capacity(servers.len());
@@ -159,7 +173,7 @@ impl Workspace {
                     report: Some(&row.report),
                 };
                 let single = cost::evaluate(candidate, None, LIMITS, now).single;
-                CatalogState::observed(Some(row), &digest, single)
+                CatalogState::observed(Some(row), &digest, single, now)
             } else {
                 CatalogState::Unverified
             };
@@ -186,10 +200,8 @@ impl Workspace {
         let project = self.id.to_string();
         let now = chrono::Utc::now().timestamp_millis();
         let info = list::preflight(server, None);
-        let prior = data
-            .entries
-            .iter()
-            .find(|r| r.project == project && r.report.target_id == id);
+        let known = data.project_rows(&project)?;
+        let prior = known.get(id).copied();
         let current = prior.filter(|r| r.report.source_digest == info.source_digest);
         let report = current.filter(|r| !r.superseded).map(|r| &r.report);
         let digests: BTreeMap<_, _> = servers
@@ -202,17 +214,14 @@ impl Workspace {
         let active: Vec<_> = servers
             .iter()
             .filter(|(_, s)| !s.apps.enabled_targets().is_empty())
-            .map(|(key, _)| {
-                let known = data
-                    .entries
-                    .iter()
-                    .find(|r| r.project == project && r.report.target_id == *key);
-                Entry {
-                    project_id: &project,
-                    source_id: key,
-                    source_digest: &digests[key.as_str()],
-                    report: known.filter(|r| !r.superseded).map(|r| &r.report),
-                }
+            .map(|(key, _)| Entry {
+                project_id: &project,
+                source_id: key,
+                source_digest: &digests[key.as_str()],
+                report: known
+                    .get(key.as_str())
+                    .filter(|r| !r.superseded)
+                    .map(|r| &r.report),
             })
             .collect();
         let budget = cost::evaluate(
@@ -226,7 +235,7 @@ impl Workspace {
             LIMITS,
             now,
         );
-        let state = CatalogState::observed(prior, &info.source_digest, budget.single);
+        let state = CatalogState::observed(prior, &info.source_digest, budget.single, now);
         if !self.active() {
             return Err(Stale);
         }
