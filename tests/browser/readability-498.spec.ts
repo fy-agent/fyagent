@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
-import { installRichTauriFeatureFixture } from "./support/features";
+import {
+  expectSingleAssignment,
+  installRichTauriFeatureFixture,
+} from "./support/features";
 import {
   boxesOverlap,
   expectHealthyPage,
@@ -917,6 +920,11 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
       initialAriaChecked === "true" ? "false" : "true",
     );
 
+    await expectSingleAssignment(page, "mcp.toggle", {
+      id: "fixture-context",
+      target: "qoderwork",
+      enabled: initialAriaChecked !== "true",
+    });
     await expectHealthyPage(page, health);
   });
 

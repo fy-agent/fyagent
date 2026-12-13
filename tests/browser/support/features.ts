@@ -1,4 +1,14 @@
-import type { Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
+import type {
+  BatchToggleOperation,
+  PendingAssignment,
+} from "../../../src/shared/features/change-snapshots";
+import type {
+  McpServer,
+  McpServersMap,
+} from "../../../src/shared/features/mcp";
+import type { InstalledSkill } from "../../../src/shared/features/skills";
+import type { WriteRequest } from "../../../src/shared/features/write-receipts";
 import type {
   ProviderAppId,
   ProviderLiveSummary,
@@ -90,12 +100,11 @@ export async function installRichTauriFeatureFixture(
           "claude",
           "opencode",
         ].map((id) => [id, enabled.includes(id)]),
-      );
-    const skillAssignments = (enabled: string[]): Record<string, boolean> =>
-      mcpAssignments(enabled);
-    const skills = [
+      ) as McpServer["apps"];
+    const skills: InstalledSkill[] = [
       {
         id: "fixture-review",
+        sourceRevision: "1".repeat(64),
         name: "Review Companion",
         description: "Deterministic browser acceptance fixture",
         directory: "review-companion",
@@ -103,22 +112,23 @@ export async function installRichTauriFeatureFixture(
         repoName: "skills",
         repoBranch: "main",
         readmeUrl: "https://example.test/review-companion",
-        apps: skillAssignments(["claude", "opencode"]),
+        apps: mcpAssignments(["claude", "opencode"]),
         installedAt: 1_700_000_000,
         contentHash: "fixture-local-hash",
         updatedAt: 1_700_000_100,
       },
       {
         id: "fixture-notes",
+        sourceRevision: "2".repeat(64),
         name: "Release Notes",
         description: "Second populated list item",
         directory: "release-notes",
-        apps: skillAssignments(["codex"]),
+        apps: mcpAssignments(["codex"]),
         installedAt: 1_700_000_200,
         updatedAt: 1_700_000_300,
       },
     ];
-    const mcpServers = {
+    const mcpServers: McpServersMap = {
       "fixture-context": {
         id: "fixture-context",
         name: "Fixture Context Server",
@@ -152,6 +162,131 @@ export async function installRichTauriFeatureFixture(
         apps: mcpAssignments(["workbuddy"]),
       },
     };
+    // In-page synthetic data only. Preview never changes a resource; the same
+    // request and observed rows must be present when a ticket is consumed.
+    type Assignment = Pick<
+      PendingAssignment,
+      "operationId" | "targetId" | "preconfigureOnly"
+    > & { operations: BatchToggleOperation[] };
+    const writeDigest = async (value: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(value));
+      return Array.from(
+        new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+        (b) => b.toString(16).padStart(2, "0"),
+      ).join("");
+    };
+    const previews = new Map<string, WriteRequest>();
+    const receipts = new Map<string, ReturnType<typeof recordWrite>>();
+    const inbox = new Map<string, PendingAssignment>();
+    const deliveries = new Map<string, string>();
+    const previewWrite = async (
+      targetId: string,
+      request: unknown,
+      current: unknown,
+      operationId: string = crypto.randomUUID(),
+    ) => {
+      if (receipts.has(operationId) || previews.has(operationId))
+        throw Error("Duplicate fixture operation");
+      const write = {
+        operationId,
+        targetId,
+        previewId: crypto.randomUUID(),
+        requestDigest: await writeDigest(request),
+        expectedRevision: await writeDigest(current),
+      };
+      previews.set(operationId, write);
+      return structuredClone(write);
+    };
+    const consumePreview = async (
+      write: WriteRequest,
+      request: unknown,
+      current: unknown,
+    ) => {
+      const ticket = previews.get(write.operationId);
+      if (
+        !ticket ||
+        ticket.targetId !== write.targetId ||
+        ticket.previewId !== write.previewId ||
+        ticket.requestDigest !== write.requestDigest ||
+        ticket.expectedRevision !== write.expectedRevision ||
+        write.requestDigest !== (await writeDigest(request)) ||
+        write.expectedRevision !== (await writeDigest(current)) ||
+        !previews.delete(write.operationId)
+      )
+        throw Error("Unmatched fixture preview");
+    };
+    function recordWrite(write: WriteRequest, changes: boolean[]) {
+      const { operationId, targetId, requestDigest, previewId } = write;
+      const snapshotId = changes.includes(true)
+        ? crypto.randomUUID()
+        : undefined;
+      const receipt = {
+        operationId,
+        targetId,
+        requestDigest,
+        previewId,
+        submittedCount: changes.length,
+        confirmedNetChangedCount: changes.filter(Boolean).length,
+        pendingVerificationCount: 0,
+        conflictCount: 0,
+        failedCount: 0,
+        ...(snapshotId ? { snapshotId } : {}),
+        state: snapshotId ? "confirmed" : "unchanged",
+        items: changes.map((committed, index) => ({
+          index,
+          committed,
+          state: committed ? "confirmed" : "unchanged",
+          ...(committed ? { snapshotId } : {}),
+        })),
+      };
+      receipts.set(operationId, receipt);
+      return structuredClone(receipt);
+    }
+    function assignmentRows({
+      targetId,
+      operations,
+      preconfigureOnly,
+    }: Assignment) {
+      if (
+        !["mcp.toggle", "mcp.bulk", "skill.bulk"].includes(targetId) ||
+        !operations.length ||
+        (targetId === "mcp.toggle" && operations.length !== 1) ||
+        typeof preconfigureOnly !== "boolean"
+      )
+        throw Error("Invalid fixture assignment");
+      const seen = new Set<string>();
+      return operations.map(({ id, target, enabled, expectedIdentity }) => {
+        const row =
+          targetId === "skill.bulk"
+            ? skills.find((s) => s.id === id)
+            : mcpServers[id];
+        const cell = JSON.stringify([id, target]);
+        if (
+          !row ||
+          row.id !== id ||
+          seen.has(cell) ||
+          typeof enabled !== "boolean" ||
+          !Object.prototype.hasOwnProperty.call(mcpAssignments([]), target) ||
+          JSON.stringify({
+            ...row,
+            apps: undefined,
+            preconfiguredTargets: undefined,
+          }) !== JSON.stringify(expectedIdentity)
+        )
+          throw Error("Stale fixture resource");
+        seen.add(cell);
+        return row;
+      });
+    }
+    function assignmentValue(
+      row: InstalledSkill | McpServer,
+      target: BatchToggleOperation["target"],
+      pref: boolean,
+    ) {
+      return pref
+        ? row.preconfiguredTargets?.some((id) => id === target) === true
+        : row.apps[target] === true;
+    }
     const capabilityIds = [
       "product.open",
       "app.detect",
@@ -2432,12 +2567,110 @@ export async function installRichTauriFeatureFixture(
               throw new Error("fixture external open rejected");
             }
             return undefined;
-          case "list_pending_assignments":
-            // This fixture starts with no interrupted operations. Reject
-            // invalid domains rather than masking an unrecognised command.
-            if (payload.kind !== "mcp" && payload.kind !== "skill")
+          case "list_pending_assignments": {
+            const { kind } = payload;
+            if (kind !== "mcp" && kind !== "skill")
               throw new Error("unexpected assignment domain");
-            return [];
+            return structuredClone(
+              Array.from(inbox.values()).filter((row) =>
+                row.targetId.startsWith(kind + "."),
+              ),
+            );
+          }
+          case "preview_assignment_write": {
+            const request = payload.request as Assignment;
+            const rows = assignmentRows(request);
+            const { operationId, targetId, operations, preconfigureOnly } =
+              request;
+            if (payload.verifyOnly === true)
+              return {
+                operationId,
+                verified: operations.every(
+                  ({ target, enabled }, i) =>
+                    assignmentValue(rows[i], target, preconfigureOnly) ===
+                    enabled,
+                ),
+              };
+            return previewWrite(targetId, request, rows, operationId);
+          }
+          case "apply_assignment_write": {
+            const request = payload.request as Assignment;
+            const rows = assignmentRows(request);
+            const write = payload.write as WriteRequest;
+            const { operationId, targetId, operations, preconfigureOnly } =
+              request;
+            if (
+              operationId !== write.operationId ||
+              targetId !== write.targetId
+            )
+              throw Error("Unexpected assignment ticket");
+            await consumePreview(write, request, rows);
+            const changes = operations.map(({ target, enabled }, i) => {
+              const row = rows[i];
+              if (assignmentValue(row, target, preconfigureOnly) === enabled)
+                return false;
+              if (preconfigureOnly) {
+                const saved = new Set<string>(row.preconfiguredTargets);
+                if (enabled) saved.add(target);
+                else saved.delete(target);
+                row.preconfiguredTargets = Array.from(
+                  saved,
+                ) as McpServer["preconfiguredTargets"];
+              } else row.apps[target] = enabled;
+              return true;
+            });
+            const receipt = recordWrite(write, changes);
+            inbox.set(operationId, {
+              operationId,
+              targetId,
+              preconfigureOnly,
+              operations: operations.map(({ id, target, enabled }) => ({
+                id,
+                target,
+                enabled,
+              })),
+              changedIndices: changes.flatMap((yes, i) => (yes ? [i] : [])),
+              missingCount: 0,
+              state: receipt.snapshotId ? "confirmed" : "unchanged",
+              snapshotId: receipt.snapshotId ?? null,
+            });
+            return receipt;
+          }
+          case "get_write_operation_receipt": {
+            const id = String(payload.operationId),
+              receipt = receipts.get(id),
+              row = inbox.get(id);
+            if (payload.resolveAssignment && row)
+              return structuredClone({
+                receipt,
+                ids: row.operations.map((o) => o.id),
+                preconfigureOnly: row.preconfigureOnly,
+              });
+            return structuredClone(receipt ?? null);
+          }
+          case "acknowledge_assignment": {
+            const operationId = String(payload.operationId),
+              record = inbox.get(operationId);
+            if (!record) throw Error("Unknown assignment");
+            const deliveryId = await writeDigest(record);
+            if (payload.deliveryId === undefined) {
+              deliveries.set(operationId, deliveryId);
+              return {
+                operationId,
+                acknowledged: true,
+                deliveryId,
+                record: structuredClone(record),
+              };
+            }
+            if (
+              deliveries.get(operationId) !== deliveryId ||
+              payload.deliveryId !== deliveryId
+            )
+              throw Error("Unmatched assignment delivery");
+            inbox.delete(operationId);
+            deliveries.delete(operationId);
+            return { operationId, deliveryId, delivered: true };
+          }
           case "get_installed_skills":
             return structuredClone(
               skills.map((skill) => ({
@@ -3299,4 +3532,61 @@ export async function featureFixtureCalls(
   page: Page,
 ): Promise<FeatureFixtureCall[]> {
   return page.evaluate(() => window.__FYAGENT_FEATURE_FIXTURE__.calls);
+}
+
+/** Prove the actual projected cell, the post-write read and both receipt phases. */
+export async function expectSingleAssignment(
+  page: Page,
+  targetId: "skill.bulk" | "mcp.toggle",
+  operation: BatchToggleOperation,
+) {
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          window.__FYAGENT_FEATURE_FIXTURE__.calls.filter(
+            (c) => c.command === "acknowledge_assignment",
+          ).length,
+      ),
+    )
+    .toBe(2);
+  const calls = await featureFixtureCalls(page);
+  const events = calls.filter((c) =>
+    [
+      "preview_assignment_write",
+      "apply_assignment_write",
+      "acknowledge_assignment",
+      "toggle_skill_app",
+      "toggle_mcp_app",
+    ].includes(c.command),
+  );
+  expect(events.map((e) => e.command)).toEqual([
+    "preview_assignment_write",
+    "apply_assignment_write",
+    "acknowledge_assignment",
+    "acknowledge_assignment",
+  ]);
+  const [preview, apply, ack, delivery] = events;
+  const operationId = ack.payload.operationId;
+  expect(operationId).toEqual(expect.any(String));
+  expect(preview.payload.request).toMatchObject({
+    operationId,
+    targetId,
+    operations: [{ ...operation, expectedIdentity: { id: operation.id } }],
+    preconfigureOnly: false,
+  });
+  expect(apply.payload.request).toEqual(preview.payload.request);
+  expect(apply.payload.write).toMatchObject({ operationId, targetId });
+  const read =
+    targetId === "skill.bulk" ? "get_installed_skills" : "get_mcp_servers";
+  expect(
+    calls
+      .slice(calls.indexOf(apply) + 1, calls.indexOf(ack))
+      .some((c) => c.command === read),
+  ).toBe(true);
+  expect(ack.payload).toEqual({ operationId });
+  expect(delivery.payload).toEqual({
+    operationId,
+    deliveryId: expect.stringMatching(/^[0-9a-f]{64}$/u),
+  });
 }

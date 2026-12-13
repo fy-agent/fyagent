@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
-import { installRichTauriFeatureFixture } from "./support/features";
+import {
+  expectSingleAssignment,
+  installRichTauriFeatureFixture,
+} from "./support/features";
 import {
   expectHealthyPage,
   monitorPageHealth,
@@ -199,6 +202,11 @@ test("WorkBuddy trust uses a non-blocking banner instead of a modal at /mcp", as
   await source.click();
   await expect(source).toBeChecked();
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expectSingleAssignment(page, "mcp.toggle", {
+    id: "fixture-context",
+    target: "workbuddy",
+    enabled: true,
+  });
   const banner = page.getByRole("status", { name: "WorkBuddy 信任提示" });
   await expect(banner).toBeVisible();
   await banner.getByRole("button", { name: "知道了" }).click();
