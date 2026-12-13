@@ -559,7 +559,10 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       "keeps Claude and Grok Build drafts after %s",
       async (mismatch) => {
         function reread(target: "claude" | "grokbuild") {
-          const id = QUICK_SETUP_PROVIDER_IDS[target];
+          const id =
+            mismatch === "same-ID drift"
+              ? QUICK_SETUP_PROVIDER_IDS[target]
+              : "another-source";
           return {
             providers: {
               [id]: {
@@ -570,7 +573,12 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
                     target === "claude"
                       ? "https://claude.example"
                       : "https://grok.example/v1",
-                  modelId: "unexpected-model",
+                  modelId:
+                    mismatch === "same-ID drift"
+                      ? "unexpected-model"
+                      : target === "claude"
+                        ? "claude-sonnet-4-6"
+                        : "grok-4",
                   protocol:
                     target === "claude"
                       ? ("anthropic" as const)
@@ -578,7 +586,7 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
                 },
               },
             },
-            currentId: mismatch === "same-ID drift" ? id : "another-source",
+            currentId: id,
             writeTargets: [...WRITE_TARGETS],
           };
         }
