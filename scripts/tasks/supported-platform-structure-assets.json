@@ -111,7 +111,7 @@
     ],
     [
       "src-tauri/src/codex_config.rs",
-      "170d400552cf8eef802c8131b584a6643645ce49f7d270901fb4997444beef86"
+      "a8af294a502317cdadea3ee580c4426219d0047e53b35c1f53c04fc33358828b"
     ],
     [
       "src-tauri/src/codex_config/catalog.rs",
@@ -163,7 +163,7 @@
     ],
     [
       "src-tauri/src/commands/credential_vault.rs",
-      "a4b096e075ba7d1940997e49f6aa70cdbb33b140b294ee076d0e9815d3c40d82"
+      "1cd53c05d816c6c3a0f70990509f58fbe2d7aba3028f57ad7e3c89a1f856e649"
     ],
     [
       "src-tauri/src/commands/provider/live_summary/tests.rs",
@@ -219,7 +219,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "83139ae6867619b17c99a0e3aadf80c4922c95b50353f67ca69a428109c5e984"
+      "e6765f08eaf9d018c81def24a62637e8725dcbddd7d33fbb0d86577359053ca2"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -315,7 +315,7 @@
     ],
     [
       "src-tauri/src/services/change_plan/service.rs",
-      "2ac5aad79b4e038a0b49d5e33f17fce580032e316be8506053974e57552fa17f"
+      "959db548411aefeab573c956d09db2ec26d15b2775074bc7986a98cc2a59b4db"
     ],
     [
       "src-tauri/src/services/change_snapshot.rs",
@@ -367,7 +367,7 @@
     ],
     [
       "src-tauri/src/services/managed_auth/subscription_tests.rs",
-      "ba6cd3eb931499eba551e2a1de1a15834d977539e20a1a4c02e46e15ca6a2159"
+      "b6af9f4fbfe96c174cbf1997d85ea8b34fb4203606d0462874c47af5ac84f1da"
     ],
     [
       "src-tauri/src/services/managed_auth/subscription_workbuddy_tests.rs",
@@ -399,7 +399,7 @@
     ],
     [
       "src-tauri/src/services/provider/mod.rs",
-      "193dc7558323ddeec04a0c1f93418f8a3059ee35fc5efda54d8a330a1a497c00"
+      "65538a8ef95e170aa134f211a60457f40dddee05f12af34b0be3a93e485ba6b2"
     ],
     [
       "src-tauri/src/services/provider/opencode_tests.rs",
