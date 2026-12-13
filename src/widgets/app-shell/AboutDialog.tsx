@@ -40,6 +40,7 @@ export default function AboutDialog({
   onOpenChangeHistory?: () => void;
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
 
   return (
     <Dialog
@@ -51,12 +52,33 @@ export default function AboutDialog({
       title="关于 FyAgent"
       description="在一个地方安装 AI 软件、连接模型，并管理项目所需的配置。"
       actions={
-        <Button ref={closeRef} onClick={() => onOpenChange(false)}>
+        <Button
+          ref={closeRef}
+          onClick={() => onOpenChange(false)}
+          onKeyDown={(event) => {
+            // WebKit can wrap Option+Tab from the footer back to the same button.
+            if (
+              event.key !== "Tab" ||
+              event.defaultPrevented ||
+              event.shiftKey ||
+              event.ctrlKey ||
+              event.metaKey
+            )
+              return;
+            const first =
+              contentRef.current?.querySelector<HTMLButtonElement>(
+                "button:enabled",
+              );
+            if (!first) return;
+            first.focus();
+            if (first === document.activeElement) event.preventDefault();
+          }}
+        >
           关闭
         </Button>
       }
     >
-      <div className="fy-about-content">
+      <div className="fy-about-content" ref={contentRef}>
         <Suspense fallback={<p aria-live="polite">正在读取更新信息…</p>}>
           <UpdateSection dialogReturnRef={closeRef} />
         </Suspense>

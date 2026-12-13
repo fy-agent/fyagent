@@ -1,8 +1,16 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
+import { createIdleUpdaterSnapshot } from "@/shared/features/app-updater";
 import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
@@ -10,8 +18,26 @@ import { ShellProvider } from "@/widgets/app-shell/ShellProvider";
 import { SideNavigation } from "@/widgets/app-shell/SideNavigation";
 import { TopBar } from "@/widgets/app-shell/TopBar";
 
-function fixture(readVersion = vi.fn(async () => "9.8.7")) {
+function fixture(
+  readVersion = vi.fn(async () => "9.8.7"),
+  desktopUpdates = false,
+) {
   const ports = createBrowserFeaturePorts();
+  if (desktopUpdates) {
+    const state = { ...createIdleUpdaterSnapshot(), currentVersion: "9.8.7" };
+    ports.appUpdater = {
+      ...ports.appUpdater,
+      isSupported: true,
+      subscribe: async () => () => undefined,
+      getState: async () => state,
+      checkForUpdate: vi.fn(async () => ({
+        ...state,
+        status: "upToDate" as const,
+        hasChecked: true,
+        requestRevision: 1,
+      })),
+    };
+  }
   ports.settings.getAppVersion = readVersion;
   const openExternal = vi.fn(async () => {});
   ports.settings.openExternal = openExternal;
@@ -31,6 +57,47 @@ function fixture(readVersion = vi.fn(async () => "9.8.7")) {
 }
 
 describe("About dialog via System & Safety drawer", () => {
+  it.each(["Tab", "Option+Tab"])(
+    "AC-5D 从默认关闭按钮按 %s 进入更新区，操作前不检查更新，Esc 返回入口",
+    async (key) => {
+      const { user, ports, openExternal } = fixture(undefined, true);
+      const trigger = screen.getByRole("button", { name: "系统与安全" });
+      await user.click(trigger);
+      const drawer = await screen.findByRole("dialog", { name: "系统与安全" });
+      await user.click(
+        within(drawer).getByRole("button", { name: "关于 FyAgent" }),
+      );
+      const about = await screen.findByRole("dialog", { name: "关于 FyAgent" });
+      const check = await within(about).findByRole("button", {
+        name: "检查更新",
+      });
+      const close = within(about).getByRole("button", { name: "关闭" });
+      expect(close).toHaveFocus();
+      expect(fireEvent.keyDown(close, { key: "Tab", shiftKey: true })).toBe(
+        true,
+      );
+      expect(fireEvent.keyDown(close, { key: "Tab", ctrlKey: true })).toBe(
+        true,
+      );
+      expect(close).toHaveFocus();
+      if (key === "Tab") await user.tab();
+      else await user.keyboard("{Alt>}{Tab}{/Alt}");
+      expect(check).toHaveFocus();
+      expect(ports.appUpdater.checkForUpdate).not.toHaveBeenCalled();
+      vi.stubGlobal("PointerEvent", MouseEvent);
+      try {
+        await user.keyboard("{Enter}");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      expect(await within(about).findByText("已是最新版本")).toBeVisible();
+      expect(ports.appUpdater.checkForUpdate).toHaveBeenCalledTimes(1);
+      expect(openExternal).not.toHaveBeenCalled();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(trigger).toHaveFocus());
+    },
+  );
+
   it("loads the actual version on opening, opens only the selected link, and restores keyboard focus", async () => {
     const { readVersion, openExternal, user } = fixture();
     expect(readVersion).not.toHaveBeenCalled();
@@ -121,7 +188,9 @@ it("从关于进入系统与安全，在展开前不读取策略，关闭实验�
   const openAbout = async () => {
     await user.click(screen.getByRole("button", { name: "系统与安全" }));
     const panel = await screen.findByRole("dialog", { name: "系统与安全" });
-    await user.click(within(panel).getByRole("button", { name: "关于 FyAgent" }));
+    await user.click(
+      within(panel).getByRole("button", { name: "关于 FyAgent" }),
+    );
   };
   await openAbout();
   await act(async () => {
