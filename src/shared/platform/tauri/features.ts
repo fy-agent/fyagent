@@ -40,6 +40,9 @@ function deferredTaskPort(scope?: string): FeaturePorts["workbenchTask"] {
     saveDraft: async (...args) => (await task()).saveDraft(...args),
     clearDraft: async (...args) => (await task()).clearDraft(...args),
     recordMetric: async (...args) => (await task()).recordMetric(...args),
+    observeFirstUse: async (...args) =>
+      (await task()).observeFirstUse!(...args),
+    readFirstUseSample: async () => (await task()).readFirstUseSample!(),
     selectionRewrite: {
       read: async (...args) => (await task()).selectionRewrite.read(...args),
       save: async (...args) => (await task()).selectionRewrite.save(...args),

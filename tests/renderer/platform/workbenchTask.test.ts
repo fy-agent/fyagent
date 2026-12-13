@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  FIRST_USE_ENVIRONMENTS,
   REWRITE_ERRORS,
   type ConfirmRequest,
   type FirstUseDraftSnapshot,
@@ -10,6 +11,8 @@ import {
   type SelectionRequest,
   type Snapshot,
   type UndoRequest,
+  type WorkbenchFirstUseObservationRequest,
+  type WorkbenchFirstUseSample,
   type WorkbenchRealTaskConfirmedMetricRequest,
   type WorkbenchReview,
   type WorkbenchSourceSummary,
@@ -101,6 +104,22 @@ const validReview: Review = {
   billing: "个人 API Key",
 };
 
+const validUncompletedFirstUseSample: WorkbenchFirstUseSample = {
+  kind: "real",
+  environment: "ready",
+  completed: false,
+  elapsedMs: null,
+  reusedWithin7Days: null,
+};
+
+const validCompletedFirstUseSample: WorkbenchFirstUseSample = {
+  kind: "real",
+  environment: "ready",
+  completed: true,
+  elapsedMs: 12_500,
+  reusedWithin7Days: true,
+};
+
 describe("workbenchTask browser native-only rejection", () => {
   it("rejects every workbenchTask, selectionRewrite, and forProject-bound method in browser fallback", async () => {
     const { workbenchTask } = createBrowserFeaturePorts();
@@ -144,6 +163,17 @@ describe("workbenchTask browser native-only rejection", () => {
           confirmedAtMs: 250,
         }),
       ).rejects.toThrow(NATIVE_ONLY_ERROR);
+      expect(port.observeFirstUse).toBeTypeOf("function");
+      expect(port.readFirstUseSample).toBeTypeOf("function");
+      await expect(
+        port.observeFirstUse!({
+          environment: "ready",
+          interactiveAtMs: 1_000,
+        }),
+      ).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(port.readFirstUseSample!()).rejects.toThrow(
+        NATIVE_ONLY_ERROR,
+      );
 
       await expect(port.selectionRewrite.read()).rejects.toThrow(
         NATIVE_ONLY_ERROR,
@@ -205,16 +235,49 @@ describe("workbenchTask native Tauri port contract", () => {
   });
 
   it("wires workbenchTask into createTauriFeaturePorts() including forProject scoping", async () => {
-    invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    invoke
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(validCompletedFirstUseSample);
     const ports = createTauriFeaturePorts();
     expect(ports.workbenchTask.isProjectBound).toBe(false);
     const scoped = ports.workbenchTask.forProject(validProjectScope);
     expect(scoped.isProjectBound).toBe(true);
     await expect(ports.workbenchTask.getSource()).resolves.toBeNull();
     await expect(scoped.getSource()).resolves.toBeNull();
+    await expect(
+      ports.workbenchTask.observeFirstUse!({
+        environment: "ready",
+        interactiveAtMs: 1_000,
+      }),
+    ).rejects.toBe("unsafe_input");
+    await expect(ports.workbenchTask.readFirstUseSample!()).rejects.toBe(
+      "unsafe_input",
+    );
+    await expect(
+      scoped.observeFirstUse!({
+        environment: "ready",
+        interactiveAtMs: 1_700_000_000_500,
+      }),
+    ).resolves.toBeNull();
+    await expect(scoped.readFirstUseSample!()).resolves.toEqual(
+      validCompletedFirstUseSample,
+    );
     expect(invoke.mock.calls).toEqual([
       ["get_workbench_source"],
       ["get_workbench_source", { scope: validProjectScope }],
+      [
+        "observe_workbench_first_use",
+        {
+          scope: validProjectScope,
+          request: {
+            environment: "ready",
+            interactiveAtMs: 1_700_000_000_500,
+          },
+        },
+      ],
+      ["read_workbench_first_use_sample", { scope: validProjectScope }],
     ]);
   });
 
@@ -813,6 +876,533 @@ describe("workbenchTask native Tauri port contract", () => {
     });
   });
 
+  describe("observe_workbench_first_use", () => {
+    it.each(FIRST_USE_ENVIRONMENTS)(
+      "invokes observe_workbench_first_use with { scope, request } for environment=%s on a valid project scope",
+      async (environment) => {
+        invoke.mockResolvedValueOnce(null);
+        const port = createWorkbenchTaskPort(validProjectScope);
+        const request: WorkbenchFirstUseObservationRequest = {
+          environment,
+          interactiveAtMs: 1_700_000_000_500,
+        };
+
+        await expect(port.observeFirstUse!(request)).resolves.toBeNull();
+        expect(invoke.mock.calls).toEqual([
+          [
+            "observe_workbench_first_use",
+            {
+              scope: validProjectScope,
+              request: {
+                environment,
+                interactiveAtMs: 1_700_000_000_500,
+              },
+            },
+          ],
+        ]);
+        const sentArgs = invoke.mock.calls[0]?.[1] as {
+          scope: string;
+          request: Record<string, unknown>;
+        };
+        expect(Object.keys(sentArgs).sort()).toEqual(["request", "scope"]);
+        expect(Object.keys(sentArgs.request).sort()).toEqual([
+          "environment",
+          "interactiveAtMs",
+        ]);
+      },
+    );
+
+    it("accepts boundary positive safe integer interactiveAtMs values", async () => {
+      invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      const port = createWorkbenchTaskPort(validProjectScope);
+
+      await expect(
+        port.observeFirstUse!({ environment: "ready", interactiveAtMs: 1 }),
+      ).resolves.toBeNull();
+      await expect(
+        port.observeFirstUse!({
+          environment: "offline",
+          interactiveAtMs: Number.MAX_SAFE_INTEGER,
+        }),
+      ).resolves.toBeNull();
+      expect(invoke.mock.calls).toEqual([
+        [
+          "observe_workbench_first_use",
+          {
+            scope: validProjectScope,
+            request: { environment: "ready", interactiveAtMs: 1 },
+          },
+        ],
+        [
+          "observe_workbench_first_use",
+          {
+            scope: validProjectScope,
+            request: {
+              environment: "offline",
+              interactiveAtMs: Number.MAX_SAFE_INTEGER,
+            },
+          },
+        ],
+      ]);
+    });
+
+    it("rejects unscoped ports without invoking native command", async () => {
+      const unscoped = createWorkbenchTaskPort();
+      await expect(
+        unscoped.observeFirstUse!({
+          environment: "ready",
+          interactiveAtMs: 1_000,
+        }),
+      ).rejects.toBe("unsafe_input");
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, unknown]>([
+      ["null", null],
+      ["undefined", undefined],
+      ["string", "ready"],
+      ["array", []],
+      ["Date instance", new Date()],
+      ["empty object", {}],
+      ["missing interactiveAtMs", { environment: "ready" }],
+      ["missing environment", { interactiveAtMs: 1_000 }],
+      [
+        "probing environment",
+        { environment: "probing", interactiveAtMs: 1_000 },
+      ],
+      [
+        "unconfirmed environment",
+        { environment: "unconfirmed", interactiveAtMs: 1_000 },
+      ],
+      ["empty environment", { environment: "", interactiveAtMs: 1_000 }],
+      [
+        "uppercase environment",
+        { environment: "READY", interactiveAtMs: 1_000 },
+      ],
+      ["null environment", { environment: null, interactiveAtMs: 1_000 }],
+      ["zero interactiveAtMs", { environment: "ready", interactiveAtMs: 0 }],
+      [
+        "negative zero interactiveAtMs",
+        { environment: "ready", interactiveAtMs: -0 },
+      ],
+      [
+        "negative interactiveAtMs (-1)",
+        { environment: "ready", interactiveAtMs: -1 },
+      ],
+      [
+        "negative interactiveAtMs (-1000)",
+        { environment: "ready", interactiveAtMs: -1_000 },
+      ],
+      [
+        "fractional interactiveAtMs",
+        { environment: "ready", interactiveAtMs: 12.5 },
+      ],
+      [
+        "NaN interactiveAtMs",
+        { environment: "ready", interactiveAtMs: Number.NaN },
+      ],
+      [
+        "+Infinity interactiveAtMs",
+        { environment: "ready", interactiveAtMs: Number.POSITIVE_INFINITY },
+      ],
+      [
+        "-Infinity interactiveAtMs",
+        { environment: "ready", interactiveAtMs: Number.NEGATIVE_INFINITY },
+      ],
+      [
+        "unsafe positive integer interactiveAtMs",
+        { environment: "ready", interactiveAtMs: Number.MAX_SAFE_INTEGER + 1 },
+      ],
+      [
+        "MIN_SAFE_INTEGER interactiveAtMs",
+        { environment: "ready", interactiveAtMs: Number.MIN_SAFE_INTEGER },
+      ],
+      [
+        "string interactiveAtMs",
+        { environment: "ready", interactiveAtMs: "1000" },
+      ],
+      ["null interactiveAtMs", { environment: "ready", interactiveAtMs: null }],
+      [
+        "extra promptText",
+        {
+          environment: "ready",
+          interactiveAtMs: 1_000,
+          promptText: "机密正文",
+        },
+      ],
+      [
+        "extra outputText",
+        {
+          environment: "ready",
+          interactiveAtMs: 1_000,
+          outputText: "模型输出",
+        },
+      ],
+      [
+        "extra content",
+        { environment: "ready", interactiveAtMs: 1_000, content: "草稿正文" },
+      ],
+      [
+        "extra scope in request",
+        {
+          environment: "ready",
+          interactiveAtMs: 1_000,
+          scope: validProjectScope,
+        },
+      ],
+      [
+        "extra untrusted field",
+        {
+          environment: "ready",
+          interactiveAtMs: 1_000,
+          extraField: "untrusted",
+        },
+      ],
+      [
+        "extra undefined own key",
+        {
+          environment: "ready",
+          interactiveAtMs: 1_000,
+          extraUndefined: undefined,
+        },
+      ],
+    ])(
+      "rejects invalid observeFirstUse input (%s) before invoking",
+      async (_label, badInput) => {
+        const port = createWorkbenchTaskPort(validProjectScope);
+        await expect(
+          port.observeFirstUse!(
+            badInput as unknown as WorkbenchFirstUseObservationRequest,
+          ),
+        ).rejects.toBe("unsafe_input");
+        expect(invoke).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each<[string, unknown]>([
+      ["undefined", undefined],
+      ["false", false],
+      ["true", true],
+      ["zero", 0],
+      ["empty string", ""],
+      ["string ok", "ok"],
+      ["empty object", {}],
+      ["empty array", []],
+    ])(
+      "rejects non-null observe_workbench_first_use wire payload (%s)",
+      async (_label, wire) => {
+        invoke.mockResolvedValueOnce(wire);
+        const port = createWorkbenchTaskPort(validProjectScope);
+        await expect(
+          port.observeFirstUse!({
+            environment: "ready",
+            interactiveAtMs: 1_000,
+          }),
+        ).rejects.toBe("invalid_result");
+      },
+    );
+
+    it("passes through allowlisted error codes and sanitizes raw native errors", async () => {
+      const port = createWorkbenchTaskPort(validProjectScope);
+      const request: WorkbenchFirstUseObservationRequest = {
+        environment: "missing_account",
+        interactiveAtMs: 1_000,
+      };
+
+      invoke.mockRejectedValueOnce("unsafe_input");
+      await expect(port.observeFirstUse!(request)).rejects.toBe("unsafe_input");
+
+      invoke.mockRejectedValueOnce("storage");
+      await expect(port.observeFirstUse!(request)).rejects.toBe("storage");
+
+      invoke.mockRejectedValueOnce("failed");
+      await expect(port.observeFirstUse!(request)).rejects.toBe("failed");
+
+      invoke.mockRejectedValueOnce(
+        new Error("SQLITE_BUSY /Users/alice/private.db"),
+      );
+      await expect(port.observeFirstUse!(request)).rejects.toBe("storage");
+    });
+  });
+
+  describe("read_workbench_first_use_sample", () => {
+    it("invokes read_workbench_first_use_sample with exact { scope } and returns null when absent", async () => {
+      invoke.mockResolvedValueOnce(null);
+      const port = createWorkbenchTaskPort(validProjectScope);
+
+      await expect(port.readFirstUseSample!()).resolves.toBeNull();
+      expect(invoke.mock.calls).toEqual([
+        ["read_workbench_first_use_sample", { scope: validProjectScope }],
+      ]);
+      expect(
+        Object.keys(invoke.mock.calls[0]?.[1] as Record<string, unknown>),
+      ).toEqual(["scope"]);
+    });
+
+    it.each(FIRST_USE_ENVIRONMENTS)(
+      "parses valid uncompleted sample for environment=%s",
+      async (environment) => {
+        const wire: WorkbenchFirstUseSample = {
+          kind: "real",
+          environment,
+          completed: false,
+          elapsedMs: null,
+          reusedWithin7Days: null,
+        };
+        invoke.mockResolvedValueOnce(wire);
+        const port = createWorkbenchTaskPort(validProjectScope);
+
+        const parsed = await port.readFirstUseSample!();
+        expect(parsed).toEqual(wire);
+        expect(parsed).not.toBe(wire);
+      },
+    );
+
+    it.each<WorkbenchFirstUseSample>([
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 0,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 12_500,
+        reusedWithin7Days: true,
+      },
+      {
+        kind: "real",
+        environment: "offline",
+        completed: true,
+        elapsedMs: 45_000,
+        reusedWithin7Days: false,
+      },
+      {
+        kind: "real",
+        environment: "missing_account",
+        completed: true,
+        elapsedMs: Number.MAX_SAFE_INTEGER,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "not_installed",
+        completed: true,
+        elapsedMs: 30_000,
+        reusedWithin7Days: true,
+      },
+    ])("parses valid completed sample %j", async (wire) => {
+      invoke.mockResolvedValueOnce(wire);
+      const port = createWorkbenchTaskPort(validProjectScope);
+
+      const parsed = await port.readFirstUseSample!();
+      expect(parsed).toEqual(wire);
+      expect(parsed).not.toBe(wire);
+    });
+
+    it("rejects unscoped ports without invoking native command", async () => {
+      const unscoped = createWorkbenchTaskPort();
+      await expect(unscoped.readFirstUseSample!()).rejects.toBe("unsafe_input");
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, unknown]>([
+      ["undefined", undefined],
+      ["empty string", ""],
+      ["string real", "real"],
+      ["zero", 0],
+      ["false", false],
+      ["empty array", []],
+      ["Date instance", new Date()],
+      ["empty object", {}],
+      [
+        "sample_demo uncompleted",
+        { ...validUncompletedFirstUseSample, kind: "sample_demo" },
+      ],
+      [
+        "sample_demo completed",
+        { ...validCompletedFirstUseSample, kind: "sample_demo" },
+      ],
+      ["other kind", { ...validUncompletedFirstUseSample, kind: "demo" }],
+      [
+        "probing environment",
+        { ...validUncompletedFirstUseSample, environment: "probing" },
+      ],
+      [
+        "unconfirmed environment",
+        { ...validUncompletedFirstUseSample, environment: "unconfirmed" },
+      ],
+      [
+        "empty environment",
+        { ...validUncompletedFirstUseSample, environment: "" },
+      ],
+      [
+        "string completed",
+        { ...validUncompletedFirstUseSample, completed: "false" },
+      ],
+      ["numeric completed", { ...validCompletedFirstUseSample, completed: 1 }],
+      // Uncompleted MUST have both elapsedMs: null and reusedWithin7Days: null
+      [
+        "uncompleted with zero elapsedMs",
+        { ...validUncompletedFirstUseSample, elapsedMs: 0 },
+      ],
+      [
+        "uncompleted with positive elapsedMs",
+        { ...validUncompletedFirstUseSample, elapsedMs: 1_000 },
+      ],
+      [
+        "uncompleted with undefined elapsedMs",
+        { ...validUncompletedFirstUseSample, elapsedMs: undefined },
+      ],
+      [
+        "uncompleted with false reusedWithin7Days",
+        { ...validUncompletedFirstUseSample, reusedWithin7Days: false },
+      ],
+      [
+        "uncompleted with true reusedWithin7Days",
+        { ...validUncompletedFirstUseSample, reusedWithin7Days: true },
+      ],
+      [
+        "uncompleted with undefined reusedWithin7Days",
+        { ...validUncompletedFirstUseSample, reusedWithin7Days: undefined },
+      ],
+      [
+        "uncompleted with elapsedMs and reusedWithin7Days",
+        {
+          ...validUncompletedFirstUseSample,
+          elapsedMs: 1_000,
+          reusedWithin7Days: true,
+        },
+      ],
+      // Completed MUST have non-negative safe integer elapsedMs and boolean | null reusedWithin7Days
+      [
+        "completed with null elapsedMs",
+        { ...validCompletedFirstUseSample, elapsedMs: null },
+      ],
+      [
+        "completed with undefined elapsedMs",
+        { ...validCompletedFirstUseSample, elapsedMs: undefined },
+      ],
+      [
+        "completed with negative elapsedMs",
+        { ...validCompletedFirstUseSample, elapsedMs: -1 },
+      ],
+      [
+        "completed with negative zero elapsedMs",
+        { ...validCompletedFirstUseSample, elapsedMs: -0 },
+      ],
+      [
+        "completed with fractional elapsedMs",
+        { ...validCompletedFirstUseSample, elapsedMs: 12.5 },
+      ],
+      [
+        "completed with NaN elapsedMs",
+        { ...validCompletedFirstUseSample, elapsedMs: Number.NaN },
+      ],
+      [
+        "completed with +Infinity elapsedMs",
+        {
+          ...validCompletedFirstUseSample,
+          elapsedMs: Number.POSITIVE_INFINITY,
+        },
+      ],
+      [
+        "completed with -Infinity elapsedMs",
+        {
+          ...validCompletedFirstUseSample,
+          elapsedMs: Number.NEGATIVE_INFINITY,
+        },
+      ],
+      [
+        "completed with unsafe integer elapsedMs",
+        {
+          ...validCompletedFirstUseSample,
+          elapsedMs: Number.MAX_SAFE_INTEGER + 1,
+        },
+      ],
+      [
+        "completed with string elapsedMs",
+        { ...validCompletedFirstUseSample, elapsedMs: "100" },
+      ],
+      [
+        "completed with undefined reusedWithin7Days",
+        { ...validCompletedFirstUseSample, reusedWithin7Days: undefined },
+      ],
+      [
+        "completed with numeric reusedWithin7Days",
+        { ...validCompletedFirstUseSample, reusedWithin7Days: 1 },
+      ],
+      [
+        "completed with string reusedWithin7Days",
+        { ...validCompletedFirstUseSample, reusedWithin7Days: "true" },
+      ],
+      // Missing fields
+      [
+        "missing reusedWithin7Days",
+        {
+          kind: "real",
+          environment: "ready",
+          completed: false,
+          elapsedMs: null,
+        },
+      ],
+      [
+        "missing elapsedMs",
+        {
+          kind: "real",
+          environment: "ready",
+          completed: true,
+          reusedWithin7Days: null,
+        },
+      ],
+      // Extra fields / body leakage
+      [
+        "extra promptText",
+        { ...validCompletedFirstUseSample, promptText: "机密正文" },
+      ],
+      [
+        "extra outputText",
+        { ...validCompletedFirstUseSample, outputText: "模型输出" },
+      ],
+      [
+        "extraField",
+        { ...validCompletedFirstUseSample, extraField: "untrusted" },
+      ],
+      [
+        "extra undefined own key",
+        { ...validCompletedFirstUseSample, extraUndefined: undefined },
+      ],
+      [
+        "extra interactiveAtMs",
+        { ...validUncompletedFirstUseSample, interactiveAtMs: 1_000 },
+      ],
+    ])(
+      "rejects malformed read_workbench_first_use_sample wire payload (%s)",
+      async (_label, wire) => {
+        invoke.mockResolvedValueOnce(wire);
+        const port = createWorkbenchTaskPort(validProjectScope);
+        await expect(port.readFirstUseSample!()).rejects.toBe("invalid_result");
+      },
+    );
+
+    it("passes through allowlisted error codes and sanitizes raw native errors", async () => {
+      const port = createWorkbenchTaskPort(validProjectScope);
+      invoke.mockRejectedValueOnce("storage");
+      await expect(port.readFirstUseSample!()).rejects.toBe("storage");
+
+      invoke.mockRejectedValueOnce("unsafe_input");
+      await expect(port.readFirstUseSample!()).rejects.toBe("unsafe_input");
+
+      invoke.mockRejectedValueOnce(
+        new Error("SQLITE_CORRUPT /Users/alice/private.db"),
+      );
+      await expect(port.readFirstUseSample!()).rejects.toBe("storage");
+    });
+  });
+
   describe("selection rewrite 6 native commands", () => {
     it("maps all 6 methods 1-to-1 to exact static invoke commands and DTO shapes", async () => {
       const port = createWorkbenchTaskPort().selectionRewrite;
@@ -1138,12 +1728,48 @@ describe("workbenchTask native Tauri port contract", () => {
 
       const scopedA = unscoped.forProject(validProjectScope);
       const scopedB = scopedA.forProject(validProjectScopeB);
-      invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      invoke
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(validUncompletedFirstUseSample)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(validCompletedFirstUseSample);
       await scopedA.getSource();
       await scopedB.getSource();
+      await scopedA.observeFirstUse!({
+        environment: "ready",
+        interactiveAtMs: 1_000,
+      });
+      await expect(scopedA.readFirstUseSample!()).resolves.toEqual(
+        validUncompletedFirstUseSample,
+      );
+      await scopedB.observeFirstUse!({
+        environment: "not_installed",
+        interactiveAtMs: 2_000,
+      });
+      await expect(scopedB.readFirstUseSample!()).resolves.toEqual(
+        validCompletedFirstUseSample,
+      );
       expect(invoke.mock.calls).toEqual([
         ["get_workbench_source", { scope: validProjectScope }],
         ["get_workbench_source", { scope: validProjectScopeB }],
+        [
+          "observe_workbench_first_use",
+          {
+            scope: validProjectScope,
+            request: { environment: "ready", interactiveAtMs: 1_000 },
+          },
+        ],
+        ["read_workbench_first_use_sample", { scope: validProjectScope }],
+        [
+          "observe_workbench_first_use",
+          {
+            scope: validProjectScopeB,
+            request: { environment: "not_installed", interactiveAtMs: 2_000 },
+          },
+        ],
+        ["read_workbench_first_use_sample", { scope: validProjectScopeB }],
       ]);
     });
   });

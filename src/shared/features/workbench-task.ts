@@ -200,6 +200,19 @@ export interface WorkbenchRealTaskConfirmedMetricRequest {
   readonly confirmedAtMs: number;
 }
 
+export interface WorkbenchFirstUseObservationRequest {
+  readonly environment: FirstUseEnvironmentState;
+  readonly interactiveAtMs: number;
+}
+
+export interface WorkbenchFirstUseSample {
+  readonly kind: "real";
+  readonly environment: FirstUseEnvironmentState;
+  readonly completed: boolean;
+  readonly elapsedMs: number | null;
+  readonly reusedWithin7Days: boolean | null;
+}
+
 export interface FirstUseInteractiveEvent {
   readonly type: "canvas_interactive";
   readonly atMs: number;
@@ -370,6 +383,8 @@ export interface WorkbenchTaskPort {
     request: WorkbenchDraftClearRequest,
   ): Promise<WorkbenchDraftClearResult>;
   recordMetric(request: WorkbenchRealTaskConfirmedMetricRequest): Promise<null>;
+  observeFirstUse?(request: WorkbenchFirstUseObservationRequest): Promise<null>;
+  readFirstUseSample?(): Promise<WorkbenchFirstUseSample | null>;
   selectionRewrite: NativeSelectionRewritePort;
   forProject(scope: string): WorkbenchTaskPort;
 }
@@ -915,6 +930,89 @@ export function sanitizeWorkbenchMetricRequest(
       environment: request.environment,
       interactiveAtMs: request.interactiveAtMs,
       confirmedAtMs: request.confirmedAtMs,
+    },
+  };
+}
+
+const WORKBENCH_FIRST_USE_OBSERVATION_KEYS = [
+  "environment",
+  "interactiveAtMs",
+] as const;
+
+export function sanitizeWorkbenchFirstUseObservationRequest(
+  request: WorkbenchFirstUseObservationRequest,
+): ParseOutcome<WorkbenchFirstUseObservationRequest, "unsafe_input"> {
+  if (
+    !isPlainRecord(request) ||
+    !hasExactOwnKeys(request, WORKBENCH_FIRST_USE_OBSERVATION_KEYS) ||
+    !isOneOf(request.environment, FIRST_USE_ENVIRONMENTS) ||
+    !isPositiveSafeInt(request.interactiveAtMs)
+  ) {
+    return { ok: false, error: "unsafe_input" };
+  }
+  return {
+    ok: true,
+    value: {
+      environment: request.environment,
+      interactiveAtMs: request.interactiveAtMs,
+    },
+  };
+}
+
+const WORKBENCH_FIRST_USE_SAMPLE_KEYS = [
+  "kind",
+  "environment",
+  "completed",
+  "elapsedMs",
+  "reusedWithin7Days",
+] as const;
+
+export function parseWorkbenchFirstUseSampleResult(
+  value: unknown,
+): ParseOutcome<WorkbenchFirstUseSample | null, "invalid_result"> {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  if (
+    !isPlainRecord(value) ||
+    !hasExactOwnKeys(value, WORKBENCH_FIRST_USE_SAMPLE_KEYS) ||
+    value.kind !== "real" ||
+    !isOneOf(value.environment, FIRST_USE_ENVIRONMENTS) ||
+    typeof value.completed !== "boolean"
+  ) {
+    return { ok: false, error: "invalid_result" };
+  }
+  if (!value.completed) {
+    if (value.elapsedMs !== null || value.reusedWithin7Days !== null) {
+      return { ok: false, error: "invalid_result" };
+    }
+    return {
+      ok: true,
+      value: {
+        kind: "real",
+        environment: value.environment,
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: null,
+      },
+    };
+  }
+  if (
+    !isNonNegativeSafeInt(value.elapsedMs) ||
+    Object.is(value.elapsedMs, -0) ||
+    (value.reusedWithin7Days !== null &&
+      typeof value.reusedWithin7Days !== "boolean")
+  ) {
+    return { ok: false, error: "invalid_result" };
+  }
+  return {
+    ok: true,
+    value: {
+      kind: "real",
+      environment: value.environment,
+      completed: true,
+      elapsedMs: value.elapsedMs,
+      reusedWithin7Days: value.reusedWithin7Days,
     },
   };
 }

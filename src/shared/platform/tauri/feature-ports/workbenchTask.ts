@@ -9,6 +9,7 @@ import {
   parseWorkbenchDraftClearResult,
   parseWorkbenchDraftRecordResult,
   parseWorkbenchDraftSaveResult,
+  parseWorkbenchFirstUseSampleResult,
   parseWorkbenchReviewAcknowledgeResult,
   parseWorkbenchReviewResult,
   parseWorkbenchSourceResult,
@@ -20,6 +21,7 @@ import {
   sanitizeSelectionUndoRequest,
   sanitizeWorkbenchDraftClearRequest,
   sanitizeWorkbenchDraftSaveRequest,
+  sanitizeWorkbenchFirstUseObservationRequest,
   sanitizeWorkbenchMetricRequest,
   sanitizeWorkbenchReviewAcknowledgeRequest,
   sanitizeWorkbenchTaskLookupRequest,
@@ -32,6 +34,7 @@ import {
   type UndoRequest,
   type WorkbenchDraftClearRequest,
   type WorkbenchDraftSaveRequest,
+  type WorkbenchFirstUseObservationRequest,
   type WorkbenchRealTaskConfirmedMetricRequest,
   type WorkbenchTaskPort,
   type WorkbenchTaskSubmitRequest,
@@ -223,6 +226,42 @@ export function createWorkbenchTaskPort(scope?: string): WorkbenchTaskPort {
         return rejectSafeError(error, "failed");
       }
       return raw === null ? null : rejectCode("invalid_result");
+    },
+
+    observeFirstUse: async (request: WorkbenchFirstUseObservationRequest) => {
+      if (!boundScope || !isValidUuid(boundScope)) {
+        return rejectCode("unsafe_input");
+      }
+      const sanitized = sanitizeWorkbenchFirstUseObservationRequest(request);
+      if (!sanitized.ok) {
+        return rejectCode(sanitized.error);
+      }
+      let raw: unknown;
+      try {
+        raw = await invoke<unknown>("observe_workbench_first_use", {
+          scope: boundScope,
+          request: sanitized.value,
+        });
+      } catch (error) {
+        return rejectSafeError(error, "storage");
+      }
+      return raw === null ? null : rejectCode("invalid_result");
+    },
+
+    readFirstUseSample: async () => {
+      if (!boundScope || !isValidUuid(boundScope)) {
+        return rejectCode("unsafe_input");
+      }
+      let raw: unknown;
+      try {
+        raw = await invoke<unknown>("read_workbench_first_use_sample", {
+          scope: boundScope,
+        });
+      } catch (error) {
+        return rejectSafeError(error, "storage");
+      }
+      const parsed = parseWorkbenchFirstUseSampleResult(raw);
+      return parsed.ok ? parsed.value : rejectCode(parsed.error);
     },
 
     selectionRewrite: {
