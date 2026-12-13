@@ -264,17 +264,19 @@ pub(crate) async fn configuration_cli_installed(
 ) -> bool {
     use crate::services::external_agents::AgentCatalogId;
     match agent {
+        #[cfg(target_os = "macos")]
+        AgentCatalogId::ClaudeCode | AgentCatalogId::GrokBuild | AgentCatalogId::Omp => {
+            crate::agent_install::configuration_macos::cli_installed(agent)
+        }
+        #[cfg(target_os = "windows")]
         AgentCatalogId::ClaudeCode => claude::locally_installed().await,
+        #[cfg(target_os = "windows")]
         AgentCatalogId::GrokBuild => {
             #[cfg(target_os = "windows")]
             {
                 grok::observe_windows_grok_via_helper()
                     .await
                     .is_ok_and(|observed| observed.detected)
-            }
-            #[cfg(target_os = "macos")]
-            {
-                local_tool_version("grok").is_some()
             }
         }
         _ => false,

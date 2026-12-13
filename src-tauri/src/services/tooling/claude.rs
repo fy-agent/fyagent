@@ -49,11 +49,8 @@ impl ClaudeLifecycleError {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub(super) async fn locally_installed() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        matches!(observe(), Ok(Some(_)))
-    }
     #[cfg(target_os = "windows")]
     {
         windows_operation(fyagent_user_helper::GrokToolAction::Observe, None)

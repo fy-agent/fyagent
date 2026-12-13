@@ -155,6 +155,7 @@ windows-version = "0.1"
 rquickjs = { version = "0.8", features = ["bindgen"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
 rustix = { version = "1", features = ["fs"] }
 auto-launch = "0.5"
 libc = "0.2"

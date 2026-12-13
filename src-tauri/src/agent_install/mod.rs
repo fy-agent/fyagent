@@ -4,6 +4,8 @@
 mod auth_actions;
 mod auth_sessions;
 mod cli;
+#[cfg(target_os = "macos")]
+pub(crate) mod configuration_macos;
 mod desktop;
 mod diagnostics;
 mod fetch;
@@ -122,10 +124,17 @@ pub(crate) fn configuration_target_installed(agent_id: AgentCatalogId, state: &A
     {
         return observed == InstallationInventoryState::Single;
     }
+    #[cfg(target_os = "macos")]
+    if !matches!(
+        agent_id,
+        AgentCatalogId::ClaudeCode | AgentCatalogId::GrokBuild | AgentCatalogId::Omp
+    ) {
+        return configuration_macos::desktop_installed(agent_id);
+    }
     wait_for_local_probe(async {
         match agent_id {
             // The regular CLI inventory also checks for remote updates.
-            AgentCatalogId::ClaudeCode | AgentCatalogId::GrokBuild => {
+            AgentCatalogId::ClaudeCode | AgentCatalogId::GrokBuild | AgentCatalogId::Omp => {
                 crate::services::tooling::configuration_cli_installed(agent_id).await
             }
             _ => {
