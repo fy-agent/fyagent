@@ -4,6 +4,7 @@ import {
   assertManagedAuthAccountId,
   assertManagedAuthAccountMutation,
   assertManagedAuthConnectionActionRequest,
+  assertManagedAuthConnectionPreviewId,
   assertManagedAuthLoginMethod,
   assertManagedAuthRemovalMutation,
   assertManagedAuthSessionId,
@@ -111,8 +112,10 @@ export function createManagedAuthPort(): ManagedAuthPort {
       parseManagedAuthMutationResult(
         await invoke<unknown>("managed_auth_apply_connection_action", {
           request: assertManagedAuthConnectionActionRequest(request),
-          previewId:
-            previewId == null ? null : assertManagedAuthSessionId(previewId),
+          previewId: assertManagedAuthConnectionPreviewId(
+            request.action,
+            previewId,
+          ),
         }),
       ),
   };

@@ -10,6 +10,8 @@ import { errorMessage } from "../../shared/features/helpers";
 import {
   MANAGED_AUTH_CONSUMERS,
   MANAGED_AUTH_PROVIDERS,
+  isCodexDriftAction,
+  isCodexFileDrift,
   parseManagedAuthCommandError,
   type ManagedAuthAccountRemovalPreview,
   type ManagedAuthAccountSummary,
@@ -315,6 +317,7 @@ export function AuthPage() {
     connection: ManagedAuthConnectionSummary;
     action: ManagedAuthConnectionAction;
     preferredAccountId?: string | null;
+    driftReview?: "reading" | "ready" | "failed";
   }>(null);
 
   const refetchOverview = overviewQuery.refetch;
@@ -613,6 +616,36 @@ export function AuthPage() {
     [notify, queryClient, invalidateRequestSources],
   );
 
+  const dismissConnectionResult = (connectionId: string) => {
+    setConnectionResults((current) => {
+      const next = { ...current };
+      delete next[connectionId];
+      return next;
+    });
+  };
+
+  // The selection belongs to this attempt, not the old connection revision.
+  // Neither a late reread nor a changed account list can replace that choice.
+  const reviewCodexChange = useCallback(
+    (accountId: string | null) => {
+      if (connectionAction?.connection.consumer !== "codex") return;
+      const reading = {
+        ...connectionAction,
+        preferredAccountId: accountId ?? connectionAction.preferredAccountId,
+        driftReview: "reading" as const,
+      };
+      setConnectionAction(reading);
+      void refetchOverview().then(({ isError }) => {
+        setConnectionAction((current) =>
+          current === reading
+            ? { ...reading, driftReview: isError ? "failed" : "ready" }
+            : current,
+        );
+      });
+    },
+    [connectionAction, refetchOverview, setConnectionAction],
+  );
+
   const runMutation = async (
     action: () => Promise<ManagedAuthMutationResult>,
     successTitle: string,
@@ -645,10 +678,22 @@ export function AuthPage() {
         },
       }));
     };
+    const handleDrift = (reason: ManagedAuthMutationResult["reasonCode"]) => {
+      if (
+        reason !== "external_change_detected" ||
+        target?.connection.consumer !== "codex" ||
+        connectionAction?.connection !== target.connection
+      )
+        return false;
+      dismissConnectionResult(target.connection.connectionId);
+      reviewCodexChange(target.accountId);
+      return true;
+    };
     record("pending", "正在处理此连接并读取结果…", target?.connection.revision);
     try {
       const result = await action();
       commitMutationResult(result, successTitle);
+      if (handleDrift(result.reasonCode)) return result;
       const connection = result.overview.connections.find(
         (item) => item.connectionId === target?.connection.connectionId,
       );
@@ -657,15 +702,22 @@ export function AuthPage() {
         result.outcome === "completed"
           ? connection?.pendingRestart
             ? "配置已写入，等待重启。下一步：完全退出并重新打开该软件。重启完成前尚未生效。"
-            : target?.action === "refresh"
-              ? "已重新读取此连接的状态。"
-              : "此连接操作已完成并校验生效。"
+            : target?.action === "adopt_external"
+              ? "已保留 Codex 当前登录状态，未导入外部账号。原关联账号需要重新登录。"
+              : target?.action === "reapply_account" &&
+                  (connection?.accountId !== target.accountId ||
+                    connection?.authStatus !== "connected")
+                ? "请刷新连接状态，核对 Codex 正在使用的账号。"
+                : target?.action === "refresh"
+                  ? "已重新读取此连接的状态。"
+                  : "此连接操作已完成并校验生效。"
           : (managedAuthReasonCopy(result.reasonCode) ??
               "此连接结果待核对，请检查当前状态后重试。"),
         connection?.revision ?? target?.connection.revision,
       );
       return result;
     } catch (cause) {
+      if (handleDrift(parseManagedAuthCommandError(cause))) return null;
       const message = managedAuthCommandErrorCopy(cause);
       setMutationError(message);
       record("failed", message, target?.connection.revision);
@@ -858,7 +910,10 @@ export function AuthPage() {
     );
     // The native preview is single-use even when apply failed. Retain this
     // target's result, close the consumed preview and obtain a new one on retry.
-    if (result || previewId) setConnectionAction(null);
+    if (result || previewId)
+      setConnectionAction((current) =>
+        current === connectionAction ? null : current,
+      );
     return result;
   };
 
@@ -867,6 +922,11 @@ export function AuthPage() {
     action: ManagedAuthConnectionAction,
     preferredAccountId?: string | null,
   ) => {
+    if (
+      !connection.allowedActions.includes(action) ||
+      (isCodexDriftAction(action) && !isCodexFileDrift(connection))
+    )
+      return;
     if (
       action === "refresh" ||
       action === "restart" ||
@@ -1114,13 +1174,7 @@ export function AuthPage() {
           await refreshSourceOverview();
           invalidateRequestSources();
         }}
-        onDismiss={(connectionId) =>
-          setConnectionResults((current) => {
-            const next = { ...current };
-            delete next[connectionId];
-            return next;
-          })
-        }
+        onDismiss={dismissConnectionResult}
       />
       {overview.reasonCodes.length > 0 ? (
         <InlineNotice tone="warning">
@@ -1396,6 +1450,10 @@ export function AuthPage() {
         overview={overview}
         pending={mutationBusy}
         preferredAccountId={connectionAction?.preferredAccountId}
+        driftReview={connectionAction?.driftReview}
+        onReviewDrift={reviewCodexChange}
+        onChooseDrift={requestConnectionAction}
+        overviewUnavailable={overviewQuery.isError || overviewQuery.isFetching}
         onCancel={() => setConnectionAction(null)}
         onConfirm={(accountId, previewId) => {
           if (!connectionAction) return;

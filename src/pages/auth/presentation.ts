@@ -1,6 +1,7 @@
 import { errorMessage } from "../../shared/features/helpers";
 import {
   MANAGED_AUTH_QUOTA_WINDOW_IDS,
+  isCodexFileDrift,
   parseManagedAuthCommandError,
   type ManagedAuthAccountQuota,
   type ManagedAuthAccountSummary,
@@ -69,6 +70,7 @@ const reasonCopies: Record<ManagedAuthReasonCode, string> = {
   target_selection_required: "检测到多个安装实例，请先选择要管理的软件。",
   target_changed: "软件安装状态已变化，请刷新后重试。",
   pending_restart: "凭据已更新，软件需要重新启动后才能使用。",
+  codex_exit_required: "请先完全退出 Codex，账号尚未切换。退出后重新预览。",
   external_change_detected:
     "检测到软件在 FyAgent 外部修改了登录信息，请刷新确认。",
   provider_not_supported: "此官方账号暂时不能连接到目标软件。",
@@ -600,6 +602,13 @@ export function connectionPhaseCopy(
     };
   }
   if (connection.authStatus === "disconnected") {
+    if (isCodexFileDrift(connection)) {
+      return {
+        title: "Codex 登录已在外部变更",
+        next: "请核对当前登录，再决定是否更改关联。",
+        explainedReason: "external_change_detected",
+      };
+    }
     if (
       connection.accountId !== null &&
       account?.health === "requires_reauth"
@@ -636,6 +645,10 @@ export function connectionActionLabel(
       return "连接账号";
     case "switch_account":
       return "切换账号";
+    case "adopt_external":
+      return "采用外部登录";
+    case "reapply_account":
+      return "重新应用所选账号";
     case "disconnect":
       return connection?.authStatus === "disconnected"
         ? "恢复第三方模型来源"
@@ -752,6 +765,7 @@ export function loginRequiredConnectionsForAccount(
   return connections.filter((connection) => {
     if (connection.provider !== account.provider) return false;
     if (!provider.consumers.includes(connection.consumer)) return false;
+    if (isCodexFileDrift(connection)) return false;
     if (
       connection.authStatus !== "disconnected" ||
       connection.reasonCodes.some(

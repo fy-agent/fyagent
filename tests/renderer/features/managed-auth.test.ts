@@ -72,6 +72,57 @@ describe("managed auth wire contract", () => {
     );
   });
 
+  it("admits Codex drift choices only on unbound, externally changed file slots", () => {
+    const overview = managedAuthOverviewFixture();
+    overview.accounts[0].connectedConsumerCount--;
+    const connection = overview.connections[0];
+    Object.assign(connection, {
+      accountId: null,
+      authStatus: "disconnected",
+      reasonCodes: ["external_change_detected"],
+      allowedActions: ["adopt_external", "reapply_account", "refresh"],
+    });
+    expect(parseManagedAuthOverview(overview).connections[0]).toEqual(
+      connection,
+    );
+    for (const patch of [
+      { consumer: "opencode" },
+      { provider: "xai" },
+      { credentialManager: "unavailable" },
+      { authStatus: "connected" },
+      { reasonCodes: [] },
+      {
+        reasonCodes: [
+          "external_change_detected",
+          "native_projection_unavailable",
+        ],
+      },
+    ]) {
+      expect(() =>
+        parseManagedAuthOverview({
+          ...overview,
+          connections: [
+            { ...connection, ...patch },
+            ...overview.connections.slice(1),
+          ],
+        }),
+      ).toThrow("账号与认证数据不可用");
+    }
+  });
+
+  it("treats Codex exit required as a pre-write response only", () => {
+    const reasonCode = "codex_exit_required";
+    expect(
+      parseManagedAuthCommandError({ contractVersion: 1, reasonCode }),
+    ).toBe(reasonCode);
+    expect(() =>
+      parseManagedAuthMutationResult({
+        ...mutationResultFixture(),
+        reasonCode,
+      }),
+    ).toThrow();
+  });
+
   it("keeps account identity, software connection, and request source separate", () => {
     const overview = parseManagedAuthOverview(managedAuthOverviewFixture());
     const account = overview.accounts.find(

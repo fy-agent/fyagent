@@ -73,9 +73,27 @@ export const MANAGED_AUTH_CONNECTION_ACTIONS = [
   "restart",
   "open_consumer",
   "switch_to_official",
+  "adopt_external",
+  "reapply_account",
 ] as const;
 export type ManagedAuthConnectionAction =
   (typeof MANAGED_AUTH_CONNECTION_ACTIONS)[number];
+
+export function isCodexDriftAction(
+  action: ManagedAuthConnectionAction,
+): action is "adopt_external" | "reapply_account" {
+  return action === "adopt_external" || action === "reapply_account";
+}
+
+export function connectionActionNeedsAccount(
+  action: ManagedAuthConnectionAction,
+) {
+  return (
+    action === "connect_account" ||
+    action === "switch_account" ||
+    action === "reapply_account"
+  );
+}
 
 export const MANAGED_AUTH_REQUEST_MODES = [
   "official_subscription",
@@ -119,6 +137,7 @@ export const MANAGED_AUTH_REASON_CODES = [
   "target_changed",
   "pending_restart",
   "external_change_detected",
+  "codex_exit_required",
   "provider_not_supported",
   "callback_unavailable",
   "device_code_expired",
@@ -738,7 +757,7 @@ function parseConnection(value: unknown): ManagedAuthConnectionSummary {
   ) {
     dataError();
   }
-  return {
+  const connection: ManagedAuthConnectionSummary = {
     connectionId: parseConnectionId(value.connectionId),
     revision: parseRevision(value.revision),
     consumer: value.consumer,
@@ -762,6 +781,24 @@ function parseConnection(value: unknown): ManagedAuthConnectionSummary {
       MANAGED_AUTH_REASON_CODES,
     ),
   };
+  if (
+    connection.allowedActions.some(isCodexDriftAction) &&
+    !isCodexFileDrift(connection)
+  )
+    dataError();
+  return connection;
+}
+
+export function isCodexFileDrift(connection: ManagedAuthConnectionSummary) {
+  return (
+    connection.consumer === "codex" &&
+    connection.provider === "openai" &&
+    connection.credentialManager === "codex" &&
+    connection.accountId === null &&
+    connection.authStatus === "disconnected" &&
+    connection.reasonCodes.includes("external_change_detected") &&
+    !connection.reasonCodes.includes("native_projection_unavailable")
+  );
 }
 
 const OFFICIAL_HOST: Record<ManagedAuthProvider, string> = {
@@ -1129,6 +1166,7 @@ export function parseManagedAuthConnectionPreview(
     value.accountId !== request.accountId ||
     !Array.isArray(value.writeTargets) ||
     value.writeTargets.length > 4 ||
+    (request.action === "adopt_external" && value.writeTargets.length !== 0) ||
     !Array.isArray(value.preservedPaths) ||
     value.preservedPaths.length > 4 ||
     typeof value.canApply !== "boolean"
@@ -1422,9 +1460,7 @@ export function assertManagedAuthConnectionActionRequest(
     (request.accountId !== null &&
       (typeof request.accountId !== "string" ||
         !ACCOUNT_ID_PATTERN.test(request.accountId))) ||
-    (
-      ["connect_account", "switch_account"] as ManagedAuthConnectionAction[]
-    ).includes(request.action) !==
+    connectionActionNeedsAccount(request.action) !==
       (request.accountId !== null)
   ) {
     requestError();
@@ -1435,6 +1471,15 @@ export function assertManagedAuthConnectionActionRequest(
     action: request.action,
     accountId: request.accountId,
   };
+}
+
+export function assertManagedAuthConnectionPreviewId(
+  action: ManagedAuthConnectionAction,
+  previewId?: string | null,
+): string | null {
+  return previewId == null && !isCodexDriftAction(action)
+    ? null
+    : requestSessionId(previewId);
 }
 
 export function assertManagedAuthAccountMutation(
