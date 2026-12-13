@@ -31,7 +31,7 @@ import {
   enterConflictModalPause,
   markSnapshotUndoneInToasts,
 } from "./undoToastStore";
-import "./change-snapshots.css";
+import "./change-history.css";
 
 const SNAPSHOT_LIMIT = 30;
 const SNAPSHOT_LIST_KEY = [

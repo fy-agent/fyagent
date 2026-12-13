@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import {
   featureFixtureCalls,
@@ -14,7 +14,91 @@ const routes = [
   "memory",
   "sessions",
   "agents",
-];
+] as const;
+
+const links: Record<(typeof routes)[number], string[]> = {
+  auth: ["来源与账号"],
+  models: ["模型配置"],
+  skills: ["能力与权限审计"],
+  mcp: ["MCP 服务"],
+  prompts: ["资料与记忆"],
+  memory: ["高级资料"],
+  sessions: ["工作台", "会话"],
+  agents: ["连接与能力"],
+};
+
+async function installBootFixture(
+  page: Page,
+  firstUseGuideState: "pending" | "dismissed",
+) {
+  await installRichTauriFeatureFixture(page, { firstUseGuideState });
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, payload = {}) => {
+      if (
+        command === "read_workbench_project" ||
+        command === "get_workbench_draft"
+      ) {
+        window.__FYAGENT_FEATURE_FIXTURE__.calls.push({ command, payload });
+        return command === "read_workbench_project"
+          ? { projects: [], current: null, scope: null }
+          : { draft: null, revision: null };
+      }
+      if (
+        command === "plugin:event|emit" &&
+        payload.event === "frontend-deeplink-ready"
+      ) {
+        const surface = document.querySelector(".fy-first-use-guide")
+          ? "task"
+          : document.querySelector(".fy-project-home-create-form")
+            ? "projects"
+            : "loading";
+        performance.mark("boot-ready:" + surface);
+      }
+      return original(command, payload);
+    };
+  });
+}
+
+for (const state of ["pending", "dismissed"] as const) {
+  test(`production boots the workbench with guide state ${state}`, async ({
+    page,
+  }) => {
+    const guides: string[] = [];
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("request", (request) => {
+      if (
+        request.resourceType() === "script" &&
+        /\/FirstUseGuide-[^/]+\.js$/u.test(request.url())
+      )
+        guides.push(request.url());
+    });
+    await installBootFixture(page, state);
+    await page.goto("/#/workbench");
+    if (state === "pending") {
+      await expect(
+        page.getByRole("heading", { name: "直接开始你的第一件任务" }),
+      ).toBeFocused();
+    } else {
+      await expect(page.getByText("还没有项目", { exact: true })).toBeVisible();
+    }
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          performance
+            .getEntriesByType("mark")
+            .map(({ name }) => name)
+            .filter((name) => name.startsWith("boot-ready:")),
+        ),
+      )
+      .toEqual([
+        state === "pending" ? "boot-ready:task" : "boot-ready:projects",
+      ]);
+    expect(guides).toHaveLength(state === "pending" ? 1 : 0);
+    expect(errors).toEqual([]);
+  });
+}
 
 test("production redirects retired Health bookmarks to Agents", async ({
   page,
@@ -36,11 +120,16 @@ test("production boots all eight primary routes without initialization errors", 
 }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await installRichTauriFeatureFixture(page);
+  await installBootFixture(page, "dismissed");
   await page.goto("/#/agents");
   await expect(page.locator(".fy-agent-directory-card")).toHaveCount(8);
   for (const route of routes) {
-    await page.locator(`.fy-side-navigation a[href="#/${route}"]`).click();
+    for (const name of links[route]) {
+      await page
+        .getByRole("navigation")
+        .getByRole("link", { name, exact: true })
+        .click();
+    }
     await expect(page.getByTestId(`${route}-page`)).toBeVisible();
   }
   await expect(
@@ -72,22 +161,41 @@ test("production boots the first-use guide on demand and persists completion", a
   page.on("request", (request) => {
     if (request.resourceType() === "script") scripts.push(request.url());
   });
-  await installRichTauriFeatureFixture(page, { firstUseGuideState: "pending" });
+  await installBootFixture(page, "pending");
   await page.goto("/#/agents");
   await expect(
-    page.getByRole("heading", { name: "你主要想用 AI 做什么？" }),
+    page.getByRole("heading", { name: "直接开始你的第一件任务" }),
   ).toBeFocused();
   const guideScripts = scripts.filter((url) =>
     /\/FirstUseGuide-[^/]+\.js$/u.test(url),
   );
   expect(guideScripts).toHaveLength(1);
-  await page.getByRole("button", { name: "两者都用", exact: true }).click();
-  await expect(page.getByRole("heading", { level: 2 })).toHaveText([
-    "WorkBuddy",
-    "Codex",
-  ]);
+  const guide = page.getByRole("region", { name: "首次使用引导" });
+  await expect(
+    guide.getByRole("button", { name: "重新探测", exact: true }),
+  ).toBeEnabled();
+  await guide
+    .getByRole("button", { name: "查看示例演示", exact: true })
+    .click();
+  await expect(
+    guide
+      .getByRole("region", { name: "示例演示预览" })
+      .getByRole("heading", { level: 2 }),
+  ).toHaveText("非敏感本地示例体验");
   await page.getByRole("button", { name: "查看全部软件" }).click();
   await expect(page.locator(".fy-agent-directory-card")).toHaveCount(8);
+  for (const name of ["WorkBuddy", "Codex"]) {
+    await expect(
+      page
+        .locator(".fy-agent-directory-card")
+        .getByRole("heading", { name, exact: true }),
+    ).toBeVisible();
+  }
+  expect(
+    (await featureFixtureCalls(page)).filter(
+      (call) => call.command === "dismiss_first_use_guide",
+    ),
+  ).toHaveLength(1);
   scripts.length = 0;
   await page.reload();
   await expect(page.locator(".fy-agent-directory-card")).toHaveCount(8);

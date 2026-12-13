@@ -8,10 +8,8 @@ import {
 } from "../../features/change-snapshots";
 import type { FeaturePorts } from "../../features/ports";
 import type { UsageQuotaPort } from "../../features/usage-quota";
-import {
-  isValidUuid,
-  type WorkbenchTaskPort,
-} from "../../features/workbench-task";
+import type { WorkbenchTaskPort } from "../../features/workbench-task";
+import { isValidUuid } from "../../features/workbench-scope";
 
 export const NATIVE_ONLY_ERROR = "此操作仅在 FyAgent 桌面应用中可用";
 

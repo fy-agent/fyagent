@@ -1,9 +1,9 @@
-import {
-  PaletteImportPortError,
-  type PaletteImportPort,
-} from "../../features/palette-import";
+import type { PaletteImportPort } from "../../features/palette-import";
 
 const rejectUnavailable = async (): Promise<never> => {
+  const { PaletteImportPortError } = await import(
+    "../../features/palette-import"
+  );
   throw new PaletteImportPortError("unavailable");
 };
 

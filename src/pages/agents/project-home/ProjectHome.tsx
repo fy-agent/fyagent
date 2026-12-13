@@ -54,6 +54,7 @@ import {
   type RemoveProjectIndexRequest,
   type SaveProjectNextStepRequest,
 } from "../../../shared/features/project-home";
+import { useFrontendReady } from "../../../shared/platform/useFrontendReady";
 import { Button, PressableButton } from "../../../shared/ui/Button";
 import { BrandIconFrame } from "../../../shared/ui/catalog";
 import { ConfirmDialog, Dialog } from "../../../shared/ui/Dialog";
@@ -289,6 +290,7 @@ function ProjectHomeWorkspace({
 
   const [view, setView] = useState<ProjectHomeView | null>(null);
   const [loading, setLoading] = useState(true);
+  useFrontendReady(active && !loading);
   const [switchingProjectId, setSwitchingProjectId] = useState<string | null>(
     null,
   );

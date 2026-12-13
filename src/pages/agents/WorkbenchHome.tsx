@@ -18,7 +18,10 @@ import { PersistentSurface } from "../../shared/ui/PersistentSurface";
 import { usePersistentSearchParams } from "../../shared/ui/usePersistentSearchParams";
 import { EmptyState, Spinner } from "../../shared/ui/primitives";
 import { Button } from "../../shared/ui/Button";
-import { FirstUseGuide } from "./FirstUseGuide";
+
+const FirstUseGuide = lazy(async () => ({
+  default: (await import("./FirstUseGuide")).FirstUseGuide,
+}));
 
 const ProjectHome = lazy(async () => ({
   default: (await import("./project-home")).ProjectHome,
@@ -51,7 +54,14 @@ export function WorkbenchHome() {
   if (task && !started) setStarted(true);
   const [visited, setVisited] = useState(false);
   if (!waiting && !task && !visited) setVisited(true);
-  useFrontendReady(!waiting && (!task || !catalog.isPending));
+  // The project and task pages signal their own first usable commit.
+  // Only the retry controls are ready here, never the loading placeholders.
+  useFrontendReady(
+    task &&
+      !catalog.isPending &&
+      !project.isPending &&
+      (project.isError || !catalog.data?.agents.length),
+  );
   return (
     <div data-testid="workbench-home" className="fy-workbench-home">
       {waiting && <Spinner label="正在读取工作台" />}
@@ -104,25 +114,29 @@ export function WorkbenchHome() {
               key={project.data?.scope ?? "unbound"}
               scope={project.data?.scope ?? null}
             >
-              <FirstUseGuide
-                inWorkbench
-                reviewTarget={
-                  review && review.scope === project.data?.scope ? review : null
-                }
-                revisit={guide.data === "dismissed"}
-                entries={catalog.data.agents}
-                onConfigure={({ agentId, intent }) => {
-                  const params =
-                    intent === "keep"
-                      ? new URLSearchParams({
-                          target: agentId,
-                          section: "models",
-                          intent,
-                        })
-                      : new URLSearchParams({ setup: agentId });
-                  navigate("/connections/software?" + params.toString());
-                }}
-              />
+              <Suspense fallback={<Spinner label="正在读取本机环境" />}>
+                <FirstUseGuide
+                  inWorkbench
+                  reviewTarget={
+                    review && review.scope === project.data?.scope
+                      ? review
+                      : null
+                  }
+                  revisit={guide.data === "dismissed"}
+                  entries={catalog.data.agents}
+                  onConfigure={({ agentId, intent }) => {
+                    const params =
+                      intent === "keep"
+                        ? new URLSearchParams({
+                            target: agentId,
+                            section: "models",
+                            intent,
+                          })
+                        : new URLSearchParams({ setup: agentId });
+                    navigate("/connections/software?" + params.toString());
+                  }}
+                />
+              </Suspense>
             </ProjectTaskScope>
           )}
         </PersistentSurface>

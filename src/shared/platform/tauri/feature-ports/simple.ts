@@ -1,13 +1,7 @@
-import { writeConfig } from "./configWrites";
 import { invoke } from "@tauri-apps/api/core";
 
 import type { FeaturePorts } from "../../../features/ports";
 import { parseFirstUseGuideState } from "../../../features/first-use-guide";
-import {
-  curatedSkillScenesSchema,
-  skillPreviewSchema,
-  skillsShSearchSchema,
-} from "../../../features/skill-discovery";
 import {
   parseObservedInstalledSkills,
   parseObservedUnmanagedSkills,
@@ -22,6 +16,12 @@ import {
   type RemoteMcpProbeCategory,
   type RemoteMcpProbeResult,
 } from "../../../features/mcp";
+
+async function writeConfig(
+  ...args: Parameters<typeof import("./configWrites").writeConfig>
+) {
+  return (await import("./configWrites")).writeConfig(...args);
+}
 
 function isMcpImportSource(value: unknown): value is McpImportSourceId {
   return MCP_IMPORT_SOURCES.some((source) => source.id === value);
@@ -199,15 +199,21 @@ export function createSimpleFeaturePorts(): Pick<
   return {
     skills: {
       getCuratedScenes: async () =>
-        curatedSkillScenesSchema.parse(
+        (
+          await import("../../../features/skill-discovery")
+        ).curatedSkillScenesSchema.parse(
           await invoke<unknown>("get_curated_skill_scenes"),
         ),
       previewDiscoverableSkill: async (request) =>
-        skillPreviewSchema.parse(
+        (
+          await import("../../../features/skill-discovery")
+        ).skillPreviewSchema.parse(
           await invoke<unknown>("preview_discoverable_skill", { request }),
         ),
       searchSkillsSh: async (query, limit, offset) =>
-        skillsShSearchSchema.parse(
+        (
+          await import("../../../features/skill-discovery")
+        ).skillsShSearchSchema.parse(
           await invoke<unknown>("search_skills_sh", { query, limit, offset }),
         ),
       getInstalled: async () =>

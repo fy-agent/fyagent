@@ -1,6 +1,9 @@
 import { contextApproval, type ContextApproval } from "./workbench-context";
 import { AGENT_CATALOG_IDS, type AgentCatalogId } from "./directory";
 
+import { isValidUuid } from "./workbench-scope";
+export { isValidUuid };
+
 /** Maximum budget (ms) to initiate read-only local environment probing on first-use mount (#510 AC-5A). */
 export const FIRST_USE_PROBE_START_BUDGET_MS = 300 as const;
 
@@ -375,9 +378,6 @@ export type ParseOutcome<T, E extends RewriteError = RewriteError> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: E };
 
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
@@ -414,10 +414,6 @@ function isOneOf<T extends string>(
   candidates: readonly T[],
 ): value is T {
   return typeof value === "string" && candidates.some((item) => item === value);
-}
-
-export function isValidUuid(value: unknown): value is string {
-  return typeof value === "string" && UUID_PATTERN.test(value);
 }
 
 export function extractRewriteErrorCode(error: unknown): RewriteError | null {

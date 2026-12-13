@@ -7,6 +7,7 @@ const repositoryRoot = path.resolve(scriptDirectory, "..");
 
 export const RENDERER_ROUTE_ENTRIES = Object.freeze([
   "pages/agents/Page.tsx",
+  "pages/agents/WorkbenchHome.tsx",
   "pages/auth/Page.tsx",
   "pages/models/Page.tsx",
   "pages/skills/Page.tsx",
@@ -16,10 +17,31 @@ export const RENDERER_ROUTE_ENTRIES = Object.freeze([
   "pages/sessions/Page.tsx",
 ]);
 
+const experimentalSubscriptions =
+  "shared/platform/tauri/feature-ports/experimentalSubscriptions.ts";
+
 // These capability adapters are loaded only when their port is first used.
 // Keep the list explicit: additional lazy entries still require review.
 export const RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES = Object.freeze([
+  "shared/features/palette-import.ts",
+  "shared/features/skill-discovery.ts",
   "shared/platform/tauri/app-updater.ts",
+  "shared/platform/tauri/feature-ports/agentAuth.ts",
+  "shared/platform/tauri/feature-ports/agentInstallReadiness.ts",
+  "shared/platform/tauri/feature-ports/configWrites.ts",
+  "shared/platform/tauri/feature-ports/credentialVault.ts",
+  experimentalSubscriptions,
+  "shared/platform/tauri/feature-ports/paletteImport.ts",
+  "shared/platform/tauri/feature-ports/projectHome.ts",
+  "shared/platform/tauri/feature-ports/stateDiagnostics.ts",
+  "shared/platform/tauri/feature-ports/toolCatalog.ts",
+  "shared/platform/tauri/feature-ports/workbenchContext.ts",
+  "shared/platform/tauri/feature-ports/workbenchHandoff.ts",
+  "shared/platform/tauri/feature-ports/workbenchMemory.ts",
+  "shared/platform/tauri/feature-ports/workbenchMethods.ts",
+  "shared/platform/tauri/feature-ports/workbenchRules.ts",
+  "shared/platform/tauri/feature-ports/workbenchTask.ts",
+  "shared/platform/tauri/feature-ports/workbenchTeam.ts",
   "shared/platform/tauri/feature-ports/application.ts",
   "shared/platform/tauri/feature-ports/models.ts",
   "shared/platform/tauri/feature-ports/databaseRecovery.ts",
@@ -45,6 +67,7 @@ export const RENDERER_DEFERRED_SHELL_ENTRIES = Object.freeze([
   "shared/features/usage-quota-ui/UsageQuotaDialog.tsx",
 ]);
 
+const guide = "pages/agents/FirstUseGuide.tsx";
 const updateSection = "shared/features/app-updater-ui/UpdateSection.tsx";
 
 export const RENDERER_NESTED_SUBSCRIPTION_PORT = Object.freeze({
@@ -122,6 +145,7 @@ export async function verifyRouteChunks({
     ...RENDERER_DEFERRED_PORT_ENTRIES,
     ...RENDERER_DEFERRED_SHELL_ENTRIES,
     updateSection,
+    guide,
   ]) {
     if (initialKeys.has(key)) {
       throw new Error(
@@ -141,8 +165,14 @@ export async function verifyRouteChunks({
     dynamicEntries.size !== expectedDynamicEntries.length ||
     expectedDynamicEntries.some((key) => !dynamicEntries.has(key))
   ) {
+    const missing = expectedDynamicEntries.filter(
+      (key) => !dynamicEntries.has(key),
+    );
+    const unexpected = [...dynamicEntries].filter(
+      (key) => !expectedDynamicEntries.includes(key),
+    );
     throw new Error(
-      `Renderer bootstrap must dynamically import exactly ${RENDERER_ROUTE_ENTRIES.length} product pages, ${RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES.length} deferred ports and ${RENDERER_DEFERRED_SHELL_ENTRIES.length} shell dialogs`,
+      `Renderer bootstrap must dynamically import exactly ${RENDERER_ROUTE_ENTRIES.length} product pages, ${RENDERER_BOOTSTRAP_DEFERRED_PORT_ENTRIES.length} deferred ports and ${RENDERER_DEFERRED_SHELL_ENTRIES.length} shell dialogs. Missing: ${missing.join(", ")}. Unexpected: ${unexpected.join(", ")}`,
     );
   }
 
@@ -158,15 +188,43 @@ export async function verifyRouteChunks({
     throw new Error("Renderer About dialog must lazy-load the update section");
   }
 
+  const guideChunk = assertManifestRecord(manifest, guide);
+  for (const host of [
+    "pages/agents/Page.tsx",
+    "pages/agents/WorkbenchHome.tsx",
+  ]) {
+    if (
+      guideChunk.isDynamicEntry !== true ||
+      !guideChunk.file.endsWith(".js") ||
+      !assertManifestRecord(manifest, host).dynamicImports?.includes(guide) ||
+      collectStaticClosure(manifest, [host]).has(guide)
+    ) {
+      throw new Error(`Renderer ${host} must lazy-load the first-use guide`);
+    }
+  }
+  const guideBytes = await assetSize(distributionDirectory, guideChunk.file);
+  if (guideBytes > budget.routeChunkBytes) {
+    throw new Error(
+      `Renderer first-use guide exceeds ${budget.routeChunkBytes} bytes (${guideBytes})`,
+    );
+  }
+
   const nested = RENDERER_NESTED_SUBSCRIPTION_PORT;
   const modelPort = assertManifestRecord(manifest, nested.importer);
   const nestedEntries = new Set(modelPort.dynamicImports ?? []);
-  if (nestedEntries.size !== 1 || !nestedEntries.has(nested.entry)) {
+  // Managed subscriptions are exclusive to Models. Experimental subscriptions
+  // also have explicit entry points in the shell and change plans.
+  const subscriptions = [nested.entry, experimentalSubscriptions];
+  if (
+    nestedEntries.size !== subscriptions.length ||
+    subscriptions.some((key) => !nestedEntries.has(key))
+  ) {
     throw new Error(
-      "Renderer Models port must dynamically import only the subscription port",
+      "Renderer Models port must dynamically import only the two subscription ports",
     );
   }
-  if (collectStaticClosure(manifest, [nested.importer]).has(nested.entry)) {
+  const modelClosure = collectStaticClosure(manifest, [nested.importer]);
+  if (subscriptions.some((key) => modelClosure.has(key))) {
     throw new Error(
       "Renderer subscription port must remain deferred from Models",
     );
