@@ -697,3 +697,87 @@ fn planning_never_creates_or_mutates_credentials_and_slot_proofs_are_path_bound(
         assert!(remove_projection(&copied, OPENAI, &after.revision, &proof).is_err());
     }
 }
+
+#[test]
+fn cold_wal_planning_changes_no_credentials_and_preserves_the_main_database() {
+    let (_root, auth, db) = database(75);
+    let legacy = br#"{"openai":{"type":"api","key":"legacy-fixture"}}"#;
+    fs::write(&auth, legacy).unwrap();
+    insert_fixture(&db, "one", "other");
+    let other = stored(&db, "other");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode=WAL; UPDATE migration SET time_completed = 2;")
+        .unwrap();
+    let before = fs::read(&db).unwrap();
+    let observed = observe_auth_store(&auth);
+    assert!(observed.slot_empty(OPENAI));
+    let a = oauth_for("a");
+    let _plan = prepare_projection(&auth, OPENAI, &a, &observed.revision, None).unwrap();
+    // SQLite itself can create empty WAL / coordination files even on its
+    // first SQLITE_OPEN_READ_ONLY SELECT. Do not disable locks or delete them.
+    for entry in fs::read_dir(db.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        match path.file_name().unwrap().to_str().unwrap() {
+            "auth.json" => assert!(fs::read(path).unwrap() == legacy),
+            "opencode.db" => assert!(fs::read(path).unwrap() == before),
+            "opencode.db-wal" => assert_eq!(path.metadata().unwrap().len(), 0),
+            "opencode.db-shm" => {
+                let bytes = fs::read(path).unwrap();
+                for secret in [
+                    "legacy-fixture",
+                    "synthetic-access-a",
+                    "synthetic-refresh-a",
+                    "fixture-label",
+                ] {
+                    assert!(!bytes.windows(secret.len()).any(|v| v == secret.as_bytes()));
+                }
+            }
+            _ => panic!("unexpected file outside native SQLite coordination"),
+        }
+    }
+    assert!(fs::read(&auth).unwrap() == legacy);
+    assert!(fs::read(&db).unwrap() == before);
+    assert!(observe_auth_store(&auth).slot_empty(OPENAI));
+    assert!(stored(&db, "other") == other);
+}
+
+#[test]
+fn live_wal_readback_and_busy_never_consume_migration_json() {
+    let (_root, auth, db) = database(75);
+    let legacy = br#"{"openai":{"type":"api","key":"legacy-fixture"}}"#;
+    fs::write(&auth, legacy).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    let before = observe_auth_store(&auth);
+    assert!(before.slot_empty(OPENAI));
+    let a = oauth_for("a");
+    let plan = prepare_projection(&auth, OPENAI, &a, &before.revision, None).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(plan.publish().unwrap_err(), OpencodeAuthError::Busy);
+    assert!(!conn.is_autocommit());
+    assert!(observe_auth_store(&auth).slot_empty(OPENAI));
+    assert!(fs::read(&auth).unwrap() == legacy);
+    conn.execute(
+        "INSERT INTO credential(id,integration_id,label,value,time_created,time_updated)
+         VALUES ('external','openai','fixture',?1,1,1)",
+        [r#"{"type":"oauth","methodID":"chatgpt-browser","access":"external-access","refresh":"external-refresh","expires":1}"#],
+    ).unwrap();
+    assert!(observe_auth_store(&auth).slot_empty(OPENAI));
+    conn.execute_batch("COMMIT").unwrap();
+    // Only the WAL has the newer external OAuth. auth.json holds an API key.
+    let live = observe_auth_store(&auth);
+    assert_eq!(live.closed_kind(OPENAI), Some(ObservedEntryKind::Oauth));
+    assert_ne!(live.revision, before.revision);
+    assert!(prepare_projection(&auth, OPENAI, &a, &live.revision, None).is_err());
+    assert!(fs::read(&auth).unwrap() == legacy);
+    assert_eq!(stored(&db, "openai").0, "external");
+    drop(conn);
+    assert_eq!(
+        observe_auth_store(&auth).slot_fingerprint(OPENAI),
+        live.slot_fingerprint(OPENAI)
+    );
+    assert!(fs::read(&auth).unwrap() == legacy);
+    assert!(!crate::config::rolling_backup_path(&auth).exists());
+}
