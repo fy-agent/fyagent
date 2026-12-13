@@ -18,6 +18,7 @@ export interface ResourceMatrixItem {
   readonly identity?: string;
   readonly apps: Readonly<Record<string, boolean | undefined>>;
   readonly readOnlyTargets?: readonly string[];
+  readonly lockedTargets?: readonly string[];
   readonly unsupportedTargets?: readonly string[];
 }
 
@@ -46,6 +47,7 @@ export interface ResourceMatrixFailedChange {
   readonly targetLabel?: string;
   readonly reason?: string;
   readonly drifted?: boolean;
+  readonly pendingVerification?: boolean;
 }
 
 export interface ResourceMatrixSkippedChange {
@@ -94,6 +96,7 @@ export function resolvePendingMatrixChanges(
       const key = cellKey(item.id, target.id);
       if (!(key in draft)) continue;
       if (
+        item.lockedTargets?.includes(target.id) ||
         item.readOnlyTargets?.includes(target.id) ||
         item.unsupportedTargets?.includes(target.id)
       ) {
@@ -377,6 +380,7 @@ export function ResourceAssignmentMatrix({
   ) => {
     if (locked) return;
     if (
+      item.lockedTargets?.includes(target.id) ||
       item.readOnlyTargets?.includes(target.id) ||
       item.unsupportedTargets?.includes(target.id)
     ) {
@@ -466,9 +470,12 @@ export function ResourceAssignmentMatrix({
           : { applied: 0, failed: [], skippedReadOnly: 0, skippedItems: [] };
 
       const allFailed = [...preDriftedFailures, ...outcome.failed];
+      const pendingCount = allFailed.filter(
+        (entry) => entry.pendingVerification,
+      ).length;
       const retryableFailedKeys = new Set(
         allFailed
-          .filter((entry) => !entry.drifted)
+          .filter((entry) => !entry.drifted && !entry.pendingVerification)
           .map((entry) => cellKey(entry.itemId, entry.targetId)),
       );
       const driftedCount = allFailed.filter((entry) => entry.drifted).length;
@@ -562,11 +569,13 @@ export function ResourceAssignmentMatrix({
           parts.push(`${skippedCount} 项因目标只读已跳过`);
         }
         const suffix =
-          retryableFailedKeys.size > 0 && driftedCount > 0
-            ? "可重试项已保留在草稿中，已变化资源请核对后重新选择。"
-            : retryableFailedKeys.size > 0
-              ? "已保留在草稿中可重试。"
-              : "资源已变化，未自动应用，请核对后重新选择。";
+          pendingCount > 0
+            ? `${pendingCount} 项仍待核对，已暂停重复提交。`
+            : retryableFailedKeys.size > 0 && driftedCount > 0
+              ? "可重试项已保留在草稿中，已变化资源请核对后重新选择。"
+              : retryableFailedKeys.size > 0
+                ? "已保留在草稿中可重试。"
+                : "资源已变化，未自动应用，请核对后重新选择。";
         setFeedback({
           tone: "warning",
           summary: `${parts.join("，")}，${suffix}${retainedHiddenSuffix}`,
@@ -1056,6 +1065,7 @@ export function ResourceAssignmentMatrix({
                       const readOnly = item.readOnlyTargets?.includes(
                         target.id,
                       );
+                      const pending = item.lockedTargets?.includes(target.id);
                       const key = cellKey(item.id, target.id);
                       const baseline = Boolean(item.apps[target.id]);
                       const isDirty =
@@ -1110,11 +1120,13 @@ export function ResourceAssignmentMatrix({
                         ? `${item.name} · ${target.label}（草稿：${checked ? "待启用" : "待停用"}）`
                         : `${item.name} · ${target.label}`;
 
-                      const cellTitle = isDirty
-                        ? `未应用草稿：${checked ? "待启用" : "待停用"}（当前已应用：${baseline ? "已启用" : "未启用"}）`
-                        : baseline
-                          ? "已应用：已启用"
-                          : "已应用：未启用";
+                      const cellTitle = pending
+                        ? "仍待核对，请重新读取分配结果。"
+                        : isDirty
+                          ? `未应用草稿：${checked ? "待启用" : "待停用"}（当前已应用：${baseline ? "已启用" : "未启用"}）`
+                          : baseline
+                            ? "已应用：已启用"
+                            : "已应用：未启用";
 
                       return (
                         <td
@@ -1135,7 +1147,7 @@ export function ResourceAssignmentMatrix({
                           <div className="fy-matrix-cell-inner">
                             <Checkbox
                               checked={checked}
-                              disabled={locked}
+                              disabled={locked || pending}
                               label={checkboxLabel}
                               onCheckedChange={(next) =>
                                 toggleCell(item, target, next)

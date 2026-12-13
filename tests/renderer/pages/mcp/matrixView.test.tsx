@@ -195,6 +195,7 @@ describe("McpPage assignment matrix view", () => {
     ).toHaveTextContent("Filesystem MCP · Claude Code");
     expect(ports.changeSnapshots.batchToggleMcpApp).toHaveBeenCalledTimes(1);
     expect(ports.changeSnapshots.batchToggleMcpApp).toHaveBeenCalledWith({
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       operations: [
         expect.objectContaining({
           id: "playwright",

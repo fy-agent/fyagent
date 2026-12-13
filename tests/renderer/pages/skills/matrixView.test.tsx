@@ -184,6 +184,7 @@ describe("SkillsPage assignment matrix view", () => {
     ).toHaveTextContent("周报助手 · Codex");
     expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledTimes(1);
     expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledWith({
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       operations: [
         expect.objectContaining({
           id: "skill-review",
@@ -392,9 +393,23 @@ describe("SkillsPage assignment matrix view", () => {
     ports.skills.getInstalled = vi.fn(async () =>
       skills.map((item) => ({ ...item, apps: { ...item.apps } })),
     );
-    ports.changeSnapshots.batchToggleSkillApp = vi.fn(async () => {
-      throw new Error("并发冲突: Skill skill-review");
-    });
+    ports.changeSnapshots.batchToggleSkillApp = vi.fn(
+      async ({ operationId }) => {
+        ports.changeSnapshots.pendingAssignments = vi.fn(async () => [
+          {
+            operationId: operationId!,
+            targetId: "skill.bulk" as const,
+            preconfigureOnly: false,
+            operations: [
+              { id: "skill-review", target: "claude" as const, enabled: true },
+            ],
+            state: "conflict" as const,
+            snapshotId: null,
+          },
+        ]);
+        throw new Error("并发冲突: Skill skill-review");
+      },
+    );
 
     render(
       <FeatureProvider ports={ports}>
@@ -428,6 +443,7 @@ describe("SkillsPage assignment matrix view", () => {
       ).toBeVisible(),
     );
     expect(ports.changeSnapshots.batchToggleSkillApp).toHaveBeenCalledWith({
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       operations: [
         {
           id: "skill-review",

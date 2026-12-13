@@ -1,4 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
+import type { AssignmentRecovery } from "./useAssignmentRecovery";
 import { assignmentRequest } from "../assignment-request";
 import type { AgentInstallReadiness } from "../agent-install-readiness";
 import { featureKeys } from "../queries";
@@ -53,6 +54,7 @@ export interface UseBulkAssignmentActionsOptions {
   readonly kind: BulkAssignmentKind;
   readonly assignTargetId: "skill.bulk" | "mcp.bulk";
   readonly ports: FeaturePorts;
+  readonly recovery?: AssignmentRecovery;
   readonly writeLockRef: MutableRefObject<boolean>;
   readonly setBusy: (busy: boolean) => void;
   readonly readItems: () => Promise<BulkAssignmentItem[]>;
@@ -102,6 +104,7 @@ export interface UseSingleMcpAssignmentActionOptions<
 > {
   readonly kind?: BulkAssignmentKind;
   readonly ports: FeaturePorts;
+  readonly recovery?: AssignmentRecovery;
   readonly writeLockRef: MutableRefObject<boolean>;
   readonly setBusy: (busy: boolean) => void;
   readonly readItems: () => Promise<BulkAssignmentItem[]>;
@@ -170,6 +173,7 @@ export function useBulkAssignmentActions({
   kind,
   assignTargetId,
   ports,
+  recovery,
   writeLockRef,
   setBusy,
   readItems,
@@ -198,7 +202,7 @@ export function useBulkAssignmentActions({
       plan: BulkAssignmentPlan,
       onResult: (result: BulkAssignmentResult) => void,
     ) => {
-      if (writeLockRef.current) {
+      if (writeLockRef.current || recovery?.blocked) {
         throw createUncommittedBusyError();
       }
       writeLockRef.current = true;
@@ -237,6 +241,7 @@ export function useBulkAssignmentActions({
         );
         if (installationChanged) return "installation_changed" as const;
         readbackFailed = outcome.submittedReadbackFailedCount > 0;
+        await recovery?.afterBatch(outcome);
         const toast = resolveUndoToastForBulkAssignment(
           plan,
           outcome,
@@ -280,6 +285,7 @@ export function useBulkAssignmentActions({
       onConfirmedActiveItems,
       ports,
       queryClient,
+      recovery,
       readItems,
       refresh,
       setBusy,
@@ -292,6 +298,8 @@ export function useBulkAssignmentActions({
       plan: BulkAssignmentPlan,
       pendingIds: readonly string[],
     ): Promise<readonly BulkAssignmentResult[]> => {
+      if (plan.operationId && recovery?.owns(plan.operationId))
+        return recovery.verify(plan, pendingIds);
       const receiptBox: {
         current: BackendOperationReconciliationReceipt | null;
       } = { current: null };
@@ -346,9 +354,16 @@ export function useBulkAssignmentActions({
           );
         }
       }
+      if (
+        !inFlight &&
+        plan.operationId &&
+        verified.length === pendingIds.length &&
+        !verified.some((entry) => entry.status === "pending_verification")
+      )
+        await recovery?.ack(plan.operationId);
       return verified;
     },
-    [kind, onConfirmedActiveItems, ports, readItems, refresh],
+    [kind, onConfirmedActiveItems, ports, readItems, refresh, recovery],
   );
 
   const onRefresh = useCallback(async () => {
@@ -361,6 +376,7 @@ export function useBulkAssignmentActions({
 export function useSingleAssignmentAction<T extends SingleResource>({
   kind = "MCP",
   ports,
+  recovery,
   writeLockRef,
   setBusy,
   readItems,
@@ -473,6 +489,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         },
       });
       const outcome = outcomeBox.current;
+      if (outcome) await recovery?.afterBatch(outcome);
       if (outcome && outcome.submittedReadbackFailedCount > 0) {
         void refresh().catch(() => {});
       } else {
@@ -560,6 +577,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
       onWorkBuddyConfirmed,
       ports,
       readItems,
+      recovery,
       refresh,
       setServerFeedback,
       toBulkItem,
@@ -590,7 +608,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         });
         return;
       }
-      if (writeLockRef.current) return;
+      if (writeLockRef.current || recovery?.blocked) return;
       writeLockRef.current = true;
       setBusy(true);
       try {
@@ -637,6 +655,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
     },
     [
       executeSingleUnderLock,
+      recovery,
       kind,
       ports,
       setBusy,
@@ -656,7 +675,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
       (preconfigurePrompt.enabled && !preconfigureConsent)
     )
       return;
-    if (writeLockRef.current) return;
+    if (writeLockRef.current || recovery?.blocked) return;
     const { server, app, enabled } = preconfigurePrompt;
     const lockKey = bulkAssignmentPendingLockKey(kind, app, server.id);
     if (
@@ -698,6 +717,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
     }
   }, [
     executeSingleUnderLock,
+    recovery,
     kind,
     ports,
     preconfigureConsent,
@@ -728,6 +748,13 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         return;
       }
 
+      if (
+        recovery &&
+        serverPendingLocks.some((lock) => recovery.owns(lock.operationId))
+      ) {
+        await recovery.scan();
+        return;
+      }
       const relevantOperationIds = new Set(
         serverPendingLocks.map((lock) => lock.operationId),
       );
@@ -844,6 +871,16 @@ export function useSingleAssignmentAction<T extends SingleResource>({
             lockPlan.operationId,
           );
           upsertBulkAssignmentPendingLocks(locksToRetain);
+          if (
+            lockPlan.operationId &&
+            keysToRelease.length === lockIds.length &&
+            !isBulkAssignmentOperationInFlight(lockPlan.operationId) &&
+            !Object.values(getBulkAssignmentPendingLocksSnapshot()).some(
+              (lock) => lock.operationId === lockPlan.operationId,
+            )
+          ) {
+            await recovery?.ack(lockPlan.operationId);
+          }
 
           if (batchActiveConfirmed.length > 0 && !lockPlan.preconfigureOnly) {
             const receipt = receiptBox.current;
@@ -919,7 +956,15 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         }
       }
     },
-    [kind, onWorkBuddyConfirmed, ports, readItems, refresh, setServerFeedback],
+    [
+      kind,
+      onWorkBuddyConfirmed,
+      ports,
+      readItems,
+      refresh,
+      recovery,
+      setServerFeedback,
+    ],
   );
 
   return {

@@ -105,6 +105,7 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
       },
     );
     ports.changeSnapshots.assign = assign;
+    ports.changeSnapshots.acknowledgeAssignment = vi.fn(async () => {});
 
     render(
       <FeatureProvider ports={ports}>
@@ -138,6 +139,9 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
     expect(args.expectedIdentities?.["memory-demo"]).not.toHaveProperty("apps");
 
     await waitFor(() => expect(getUndoToastsSnapshot()).toHaveLength(1));
+    expect(
+      ports.changeSnapshots.acknowledgeAssignment,
+    ).toHaveBeenCalledExactlyOnceWith(args.operationId);
     expect(getUndoToastsSnapshot()[0]?.snapshotId).toBe(SNAPSHOT_ID);
     expect(getUndoToastsSnapshot()[0]?.summary).toBe(
       "已为 Codex 启用 memory-demo",
@@ -491,6 +495,7 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
       },
     );
     ports.changeSnapshots.assign = assign;
+    ports.changeSnapshots.acknowledgeAssignment = vi.fn(async () => {});
 
     render(
       <FeatureProvider ports={ports}>
@@ -527,6 +532,11 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
       "memory-demo",
       "filesystem",
     ]);
+    await waitFor(() =>
+      expect(
+        ports.changeSnapshots.acknowledgeAssignment,
+      ).toHaveBeenCalledExactlyOnceWith(assign.mock.calls[0][1].operationId),
+    );
     expect(getUndoToastsSnapshot()).toHaveLength(1);
     expect(getUndoToastsSnapshot()[0]?.summary).toBe(
       "已为 WorkBuddy 启用 memory-demo",

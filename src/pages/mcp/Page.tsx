@@ -48,6 +48,7 @@ import {
   AssignmentFeedback,
 } from "../../shared/features/controls/AssignmentTargets";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
+import { useAssignmentRecovery } from "../../shared/features/controls/useAssignmentRecovery";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
 import {
   rejectUninstalledMatrixTargets,
@@ -64,7 +65,10 @@ import {
   type ResourceMatrixItem,
   type ResourceMatrixTarget,
 } from "../../shared/features/controls/ResourceAssignmentMatrix";
-import { type BulkAssignmentItem } from "../../shared/features/bulk-assignment";
+import {
+  createBulkAssignmentOperationId,
+  type BulkAssignmentItem,
+} from "../../shared/features/bulk-assignment";
 import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureList, FeatureListItem } from "../../shared/ui/FeatureList";
@@ -266,10 +270,25 @@ export function McpPage({
     },
     [noteWorkBuddyTrust],
   );
+  const refetchPage = query.refetch;
+  const readPage = useCallback(
+    async () =>
+      Object.values((await refetchPage({ throwOnError: true })).data ?? {}).map(
+        bulkItem,
+      ),
+    [refetchPage, bulkItem],
+  );
+  const recovery = useAssignmentRecovery(
+    "MCP",
+    ports.changeSnapshots,
+    readPage,
+  );
+  const assignmentBusy = busy || recovery.blocked;
   const bulkActions = useBulkAssignmentActions({
     kind: "MCP",
     assignTargetId: "mcp.bulk",
     ports,
+    recovery,
     writeLockRef: writeLock,
     setBusy,
     readItems: readBulkMcpItems,
@@ -282,6 +301,7 @@ export function McpPage({
   );
   const singleToggle = useSingleMcpAssignmentAction({
     ports,
+    recovery,
     writeLockRef: writeLock,
     setBusy,
     readItems: readBulkMcpItems,
@@ -298,7 +318,7 @@ export function McpPage({
       item={bulkItem(selected)}
       installed={targetInstallStates}
       targets={MCP_TARGETS}
-      busy={busy}
+      busy={assignmentBusy}
       locked={singleToggle.getLockedTargetsForServer(selected.id)}
       originRef={dialogOriginRef}
       onToggle={(id, enabled, intent) =>
@@ -309,7 +329,7 @@ export function McpPage({
         <AssignmentPanel
           dialogOriginRef={dialogOriginRef}
           apps={selected.apps}
-          disabled={busy}
+          disabled={assignmentBusy}
           disabledTargets={disabledTargets}
           labelSuffix="MCP 分配"
           onToggle={(app, enabled) => toggle(selected, app, enabled)}
@@ -321,7 +341,7 @@ export function McpPage({
   const applyMatrixChanges = async (
     changes: readonly ResourceMatrixChange[],
   ): Promise<ResourceMatrixApplyOutcome> => {
-    if (writeLock.current) {
+    if (writeLock.current || recovery.blocked) {
       throw new UserFacingError("另一项操作仍在执行，请稍后重试。");
     }
     writeLock.current = true;
@@ -399,10 +419,13 @@ export function McpPage({
         failed,
       );
       if (pendingOps.length > 0) {
+        const operationId = createBulkAssignmentOperationId();
         let writeErrorMessage: string | null = null;
+        let uncommitted = false;
         let snapshotId: string | null = null;
         try {
           const response = await ports.changeSnapshots.batchToggleMcpApp({
+            operationId,
             operations: pendingOps.map(
               ({ change, target, parsedIdentity }) => ({
                 id: change.itemId,
@@ -414,6 +437,12 @@ export function McpPage({
           });
           snapshotId = response.snapshotId ?? null;
         } catch (error) {
+          uncommitted = Boolean(
+            error &&
+              typeof error === "object" &&
+              "outcome" in error &&
+              error.outcome === "uncommitted",
+          );
           writeErrorMessage = sanitizeMcpConfigurationError(error);
         }
 
@@ -430,6 +459,10 @@ export function McpPage({
           }
         }
 
+        const recoveryState =
+          !uncommitted && (writeErrorMessage !== null || !readbackOk)
+            ? await recovery.recoverMatrix(operationId, snapshotId, pendingOps)
+            : null;
         const confirmedApps = new Set<McpTargetId>();
         let batchConfirmed = 0;
 
@@ -439,6 +472,19 @@ export function McpPage({
             observed !== undefined &&
             mcpMatrixIdentity(observed) === currentIdentity;
 
+          if (recoveryState === "pending_verification") {
+            failed.push({
+              itemId: change.itemId,
+              targetId: target,
+              pendingVerification: true,
+              reason: "未能确认分配结果，请重新读取后再操作。",
+            });
+            continue;
+          }
+          if (recoveryState === "confirmed" || recoveryState === "unchanged") {
+            applied++;
+            continue;
+          }
           if (
             writeErrorMessage === null &&
             readbackOk &&
@@ -476,6 +522,8 @@ export function McpPage({
           }
         }
 
+        if (batchConfirmed === pendingOps.length)
+          await recovery.ack(operationId);
         if (isChangeSnapshotId(snapshotId) && batchConfirmed > 0) {
           notifyUndoableChange({
             snapshotId,
@@ -546,7 +594,7 @@ export function McpPage({
         />
         <div className="fy-feature-actions">
           <Button
-            disabled={busy || !servers.length}
+            disabled={assignmentBusy || !servers.length}
             dialogOriginRef={dialogOriginRef}
             onClick={() => setBulkOpen(true)}
           >
@@ -666,6 +714,7 @@ export function McpPage({
           刷新失败，正在显示上一次成功数据：{errorMessage(query.error)}
         </InlineNotice>
       )}
+      {recovery.notice}
       <AnimatePresence>
         {bulkOpen && (
           <BulkAssignmentDialog
@@ -870,16 +919,21 @@ export function McpPage({
                 item={bulkItem(selected)}
                 actions={singleToggle}
                 items={servers.map(bulkItem)}
-                busy={busy}
+                busy={assignmentBusy}
               />
             )}
             {layoutMode === "matrix" ? (
               <TooltipProvider delayDuration={250} skipDelayDuration={100}>
                 <ResourceAssignmentMatrix
                   kind="MCP"
-                  items={matrixItems}
+                  items={matrixItems.map((item) => ({
+                    ...item,
+                    lockedTargets: singleToggle.getLockedTargetsForServer(
+                      item.id,
+                    ),
+                  }))}
                   targets={matrixTargets}
-                  busy={busy}
+                  busy={assignmentBusy}
                   draft={matrixDraft}
                   onDraftChange={setMatrixDraft}
                   onSelectItem={(itemId) => {

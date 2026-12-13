@@ -43,6 +43,7 @@ import {
   AssignmentFeedback,
 } from "../../shared/features/controls/AssignmentTargets";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
+import { useAssignmentRecovery } from "../../shared/features/controls/useAssignmentRecovery";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
 import {
   useBulkAssignmentActions,
@@ -60,7 +61,10 @@ import {
   type ResourceMatrixSkippedChange,
   type ResourceMatrixTarget,
 } from "../../shared/features/controls/ResourceAssignmentMatrix";
-import { type BulkAssignmentItem } from "../../shared/features/bulk-assignment";
+import {
+  createBulkAssignmentOperationId,
+  type BulkAssignmentItem,
+} from "../../shared/features/bulk-assignment";
 import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import {
@@ -339,10 +343,23 @@ export function SkillsPage() {
     async () => (await ports.skills.getInstalled()).map(bulkItem),
     [bulkItem, ports.skills],
   );
+  const refetchPage = installedQuery.refetch;
+  const readPage = useCallback(
+    async () =>
+      ((await refetchPage({ throwOnError: true })).data ?? []).map(bulkItem),
+    [refetchPage, bulkItem],
+  );
+  const recovery = useAssignmentRecovery(
+    "Skills",
+    ports.changeSnapshots,
+    readPage,
+  );
+  const assignmentBusy = busy || recovery.blocked;
   const bulkActions = useBulkAssignmentActions({
     kind: "Skills",
     assignTargetId: "skill.bulk",
     ports,
+    recovery,
     writeLockRef: writeLock,
     setBusy,
     readItems: readBulkSkillItems,
@@ -351,6 +368,7 @@ export function SkillsPage() {
   const singleToggle = useSingleAssignmentAction<InstalledSkill>({
     kind: "Skills",
     ports,
+    recovery,
     writeLockRef: writeLock,
     setBusy,
     readItems: readBulkSkillItems,
@@ -368,7 +386,7 @@ export function SkillsPage() {
       item={bulkItem(selected)}
       installed={targetInstallStates}
       targets={SKILL_TARGETS}
-      busy={busy}
+      busy={assignmentBusy}
       locked={singleToggle.getLockedTargetsForServer(selected.id)}
       originRef={dialogOriginRef}
       onToggle={(id, enabled, intent) =>
@@ -379,7 +397,7 @@ export function SkillsPage() {
         <AssignmentPanel
           dialogOriginRef={dialogOriginRef}
           apps={selected.apps}
-          disabled={busy}
+          disabled={assignmentBusy}
           disabledTargets={disabledTargets}
           labelSuffix="Skill 分配"
           onToggle={(app, enabled) => toggle(selected, app, enabled)}
@@ -391,7 +409,7 @@ export function SkillsPage() {
   const applyMatrixChanges = async (
     changes: readonly ResourceMatrixChange[],
   ): Promise<ResourceMatrixApplyOutcome> => {
-    if (writeLock.current) {
+    if (writeLock.current || recovery.blocked) {
       throw new UserFacingError("另一项操作仍在执行，请稍后重试。");
     }
     writeLock.current = true;
@@ -488,10 +506,13 @@ export function SkillsPage() {
         failed,
       );
       if (pendingOps.length > 0) {
+        const operationId = createBulkAssignmentOperationId();
         let writeErrorMessage: string | null = null;
+        let uncommitted = false;
         let snapshotId: string | null = null;
         try {
           const response = await ports.changeSnapshots.batchToggleSkillApp({
+            operationId,
             operations: pendingOps.map(
               ({ change, target, parsedIdentity }) => ({
                 id: change.itemId,
@@ -503,6 +524,12 @@ export function SkillsPage() {
           });
           snapshotId = response.snapshotId ?? null;
         } catch (error) {
+          uncommitted = Boolean(
+            error &&
+              typeof error === "object" &&
+              "outcome" in error &&
+              error.outcome === "uncommitted",
+          );
           writeErrorMessage = errorMessage(error);
         }
 
@@ -519,6 +546,10 @@ export function SkillsPage() {
           }
         }
 
+        const recoveryState =
+          !uncommitted && (writeErrorMessage !== null || !readbackOk)
+            ? await recovery.recoverMatrix(operationId, snapshotId, pendingOps)
+            : null;
         const confirmedApps = new Set<SkillTargetId>();
         let batchConfirmed = 0;
 
@@ -536,6 +567,19 @@ export function SkillsPage() {
                 skillReadbackIdentity(observed) ===
                   skillReadbackIdentity(current)));
 
+          if (recoveryState === "pending_verification") {
+            failed.push({
+              itemId: change.itemId,
+              targetId: target,
+              pendingVerification: true,
+              reason: "未能确认分配结果，请重新读取后再操作。",
+            });
+            continue;
+          }
+          if (recoveryState === "confirmed" || recoveryState === "unchanged") {
+            applied++;
+            continue;
+          }
           if (
             writeErrorMessage === null &&
             readbackOk &&
@@ -570,6 +614,8 @@ export function SkillsPage() {
           }
         }
 
+        if (batchConfirmed === pendingOps.length)
+          await recovery.ack(operationId);
         if (isChangeSnapshotId(snapshotId) && batchConfirmed > 0) {
           notifyUndoableChange({
             snapshotId,
@@ -809,7 +855,7 @@ export function SkillsPage() {
             从 ZIP 安装
           </Button>
           <Button
-            disabled={busy || !installed.length}
+            disabled={assignmentBusy || !installed.length}
             dialogOriginRef={dialogOriginRef}
             onClick={() => setBulkOpen(true)}
           >
@@ -885,6 +931,7 @@ export function SkillsPage() {
           </p>
         </>
       )}
+      {recovery.notice}
       <AnimatePresence>
         {bulkOpen && (
           <BulkAssignmentDialog
@@ -992,16 +1039,21 @@ export function SkillsPage() {
                   item={bulkItem(selected)}
                   actions={singleToggle}
                   items={installed.map(bulkItem)}
-                  busy={busy}
+                  busy={assignmentBusy}
                 />
               )}
               {layoutMode === "matrix" ? (
                 <TooltipProvider delayDuration={250} skipDelayDuration={100}>
                   <ResourceAssignmentMatrix
                     kind="Skills"
-                    items={matrixItems}
+                    items={matrixItems.map((item) => ({
+                      ...item,
+                      lockedTargets: singleToggle.getLockedTargetsForServer(
+                        item.id,
+                      ),
+                    }))}
                     targets={matrixTargets}
-                    busy={busy}
+                    busy={assignmentBusy}
                     draft={matrixDraft}
                     onDraftChange={setMatrixDraft}
                     onSelectItem={(itemId) => {
