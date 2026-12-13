@@ -163,6 +163,11 @@ pub struct ChangeSnapshotSummary {
     pub undone_at: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_HEADER_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) struct SnapshotDraft {
     info: ChangeSnapshotSummary,
     before: BTreeMap<PathBuf, Zeroizing<Option<Vec<u8>>>>,
@@ -466,6 +471,12 @@ impl SnapshotDraft {
                 let affected = serde_json::json!(self.info.affected_paths).to_string();
                 let encoded = self.protected_domain(&domain)?;
                 self.info.can_undo &= private_image::available(&encoded);
+                #[cfg(test)]
+                if domain.pointer("/payload/headers/after").is_some()
+                    && FAIL_HEADER_PUBLICATION.replace(false)
+                {
+                    return Err(error("injected_header_publication_failure"));
+                }
                 let updated = db.execute(
                     "UPDATE history SET published=1,domain=?,paths=?,title=? WHERE id=? AND published IN (0,2)",
                     params![encoded, affected, self.info.summary, self.info.snapshot_id],

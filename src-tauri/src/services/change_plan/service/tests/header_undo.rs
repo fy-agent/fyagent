@@ -1,6 +1,14 @@
 use super::*;
 
 fn save_team_header(state: &AppState, version: u64, team: &str) -> String {
+    save_literal(state, version, team).unwrap()
+}
+
+fn save_literal(
+    state: &AppState,
+    version: u64,
+    team: &str,
+) -> Result<String, crate::services::provider::headers::HeaderError> {
     let mut intended = provider(QUICK_SETUP_CODEX_PROVIDER_ID, "Gateway", "gpt-upsert");
     intended.category = Some("custom".to_owned());
     let context = || HeaderContext::for_database(&state.db);
@@ -18,7 +26,7 @@ fn save_team_header(state: &AppState, version: u64, team: &str) -> String {
     let approval = serde_json::from_value(json!({
         "operationId":uuid::Uuid::new_v4().to_string(),
         "previewId":plan.request_header_preview.as_ref().unwrap().preview_id,
-        "draft":draft,"plaintextConfirmedIds":[],"externalRedirectRiskConfirmed":false
+        "draft":draft,"plaintextConfirmedIds":plan.request_header_preview.as_ref().unwrap().plaintext.iter().map(|row|row.id.as_str()).collect::<Vec<_>>(),"externalRedirectRiskConfirmed":true
     }))
     .unwrap();
     let outcome = ChangePlanService::with_header_approval(
@@ -47,18 +55,17 @@ fn save_team_header(state: &AppState, version: u64, team: &str) -> String {
                 |_| {},
             )
         },
-    )
-    .unwrap();
+    )?;
     assert_eq!(
         outcome.job.as_ref().map(|j| j.status),
         Some(ChangeJobStatus::Succeeded),
         "{outcome:?}"
     );
-    outcome
+    Ok(outcome
         .job
         .unwrap()
         .snapshot_id
-        .expect("header writes need an undo record")
+        .expect("header writes need an undo record"))
 }
 
 #[test]
@@ -91,4 +98,89 @@ fn headers_502_undo_restores_both_the_live_and_the_resolved_header() {
     let mut headers = http::HeaderMap::new();
     resolved.attach(url, &mut headers).unwrap();
     assert_eq!(headers["x-team-id"], "team-a");
+}
+
+fn summary(state: &AppState) -> Value {
+    serde_json::to_value(
+        crate::services::provider::headers::summary(
+            state,
+            &HeaderContext::for_database(&state.db),
+            QUICK_SETUP_CODEX_PROVIDER_ID,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+#[serial]
+fn headers_502_publication_failure_restores_the_ledger_and_file() {
+    let (_home, _guard, db, state, _, _) = setup_switch_state();
+    db.ensure_route_incarnation().unwrap();
+    std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+    save_team_header(&state, 0, "team-a");
+    let path = crate::codex_config::get_codex_config_path();
+    let before = std::fs::read(&path).unwrap();
+    let original = summary(&state);
+    crate::services::change_snapshot::FAIL_HEADER_PUBLICATION.set(true);
+    assert!(save_literal(&state, 1, "team-b").is_err());
+    assert!(!crate::services::change_snapshot::FAIL_HEADER_PUBLICATION.replace(false));
+    assert!(std::fs::read(path).unwrap() == before);
+    assert!(summary(&state) == original);
+}
+
+#[test]
+#[serial]
+fn headers_502_first_save_undo_does_not_leave_a_dangling_set() {
+    let (_home, _guard, db, state, _, _) = setup_switch_state();
+    db.ensure_route_incarnation().unwrap();
+    std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+    let id = save_team_header(&state, 0, "team-a");
+    let owner = crate::services::provider::snapshot::ProviderDomain(&state);
+    let result = crate::services::change_snapshot::undo(&id, false, None, &owner).unwrap();
+    assert_eq!(result.status, "undone");
+    assert_eq!(summary(&state)["version"], 0);
+    assert!(db
+        .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
+        .unwrap()
+        .is_none());
+    save_team_header(&state, 0, "team-c");
+    assert_eq!(summary(&state)["rules"][0]["source"]["value"], "team-c");
+}
+
+#[test]
+#[serial]
+fn headers_502_user_confirmation_cannot_overwrite_external_or_reactivate_secrets() {
+    for external in [true, false] {
+        let (_home, _guard, db, state, _, _) = setup_switch_state();
+        db.ensure_route_incarnation().unwrap();
+        std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+        let original = if external {
+            "team-a"
+        } else {
+            "synthetic-secret-fixture"
+        };
+        save_team_header(&state, 0, original);
+        let id = save_team_header(&state, 1, "team-b");
+        let path = crate::codex_config::get_codex_config_path();
+        if external {
+            let current = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(
+                &path,
+                format!("{current}\n[profiles.external]\nmodel='handwritten'\n"),
+            )
+            .unwrap();
+        }
+        let file = std::fs::read(&path).unwrap();
+        let owner = crate::services::provider::snapshot::ProviderDomain(&state);
+        let denied = crate::services::change_snapshot::undo(&id, false, None, &owner).unwrap();
+        assert_eq!(denied.status, "conflict");
+        for confirmed in [Some(denied.conflict_paths.as_slice()), None] {
+            let blocked =
+                crate::services::change_snapshot::undo(&id, true, confirmed, &owner).unwrap();
+            assert_eq!(blocked.status, "conflict");
+            assert!(std::fs::read(&path).unwrap() == file);
+        }
+        assert_eq!(summary(&state)["rules"][0]["source"]["value"], "team-b");
+    }
 }
