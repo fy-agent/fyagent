@@ -318,3 +318,70 @@ it("OpenCode 删除未能恢复时仍保留原版本，不能降为未知后绕�
   setRecord();
   expect(screen.queryByText("保存失败，且恢复原配置未完成")).toBeNull();
 });
+it("500B OpenCode 确认时实际文件由 json 换成优先级更高的同内容 jsonc，不能给另一个文件解锁", async () => {
+  const { click, ports, recover, read } = await panel("opencode", {
+    ...failed("opencode"),
+    paths: ["sample/opencode.json"],
+  });
+  await click("重新检查");
+  const first = ports.opencodeModels.getSnapshot;
+  ports.opencodeModels.getSnapshot = async () => ({
+    ...(await first()),
+    path: "sample/opencode.jsonc",
+  });
+  const count = read.mock.calls.length;
+  await click(confirm);
+  expect(read.mock.calls.length).toBeGreaterThan(count);
+  expect(recover).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: confirm })).toBeNull();
+});
+
+it("500B OpenCode 当前 jsonc 只与旧 json 保存前字节相同，不能证明原 json 已恢复", async () => {
+  const { click, ports, recover, read } = await panel("opencode", {
+    ...failed("opencode"),
+    paths: ["sample/opencode.json"],
+  });
+  const first = ports.opencodeModels.getSnapshot;
+  read.mockResolvedValue("A");
+  ports.opencodeModels.getSnapshot = async () => ({
+    ...(await first()),
+    path: "sample/opencode.jsonc",
+  });
+  await click("重新检查");
+  expect(recover).not.toHaveBeenCalled();
+});
+
+it.each(["omp", "opencode"] as const)(
+  "500B %s 已发出的单项提交结果迟到，不能把较新的恢复失败降级为普通待核对",
+  async (target) => {
+    const { click, ports, setRecord, block } = await panel(target);
+    let rejectWrite!: () => void;
+    const deferred = new Promise<never>((_, reject) => {
+      rejectWrite = () => reject(new Error("synthetic lost response"));
+    });
+    const started = vi.fn(() => deferred);
+    if (target === "omp") {
+      prepareOmp(ports);
+      ports.ompModels.applySave = started;
+    } else {
+      ports.opencodeModels.saveModels = started;
+      fireEvent.change(screen.getByLabelText("自定义模型 ID"), {
+        target: { value: "new-model" },
+      });
+    }
+    await click("保存并应用");
+    await waitFor(() => expect(started).toHaveBeenCalledTimes(1));
+    setRecord(failed(target));
+    await act(async () => rejectWrite());
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("button", { name: "重新检查" })
+          .some((node) => !node.hasAttribute("disabled")),
+      ).toBe(true),
+    );
+    expect(block.mock.calls.map(([record]) => record?.outcome)).not.toContain(
+      "unknown",
+    );
+  },
+);
