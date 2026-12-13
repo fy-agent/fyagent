@@ -1216,3 +1216,44 @@ fn crud508_review_ordinary_external_prompt_keeps_a_single_inactive_backup() {
         .values()
         .any(|row| { row.id.starts_with("backup-") && !row.enabled && row.content == external }));
 }
+
+#[test]
+#[serial_test::serial]
+fn crud508_interrupted_operations_remain_reviewable_beyond_normal_retention() {
+    let (_home, state) = setup();
+    let request = upsert(prompt("interrupted", true));
+    let ticket = preview_user_config_write(&state, request.clone()).unwrap();
+    STOP_AFTER_CONFIG_STAGE.set(true);
+    assert!(request.execute(&state, &ticket).is_err());
+    let newest = list(Some(1)).unwrap().remove(0);
+    let original = json!(newest);
+    for n in 0..31 {
+        let p = prompt(&format!("other-{n}"), false);
+        changed(
+            &state,
+            UserConfigWrite::PromptUpsert {
+                app: AppType::Codex,
+                id: p.id.clone(),
+                prompt: p,
+            },
+        );
+    }
+    let rows = list(None).unwrap();
+    let present = rows
+        .iter()
+        .any(|entry| entry.snapshot_id == newest.snapshot_id);
+    assert!(
+        present && original["interrupted"] == true && !newest.can_undo,
+        "review available={present}, marked={}, can undo={}",
+        original["interrupted"],
+        newest.can_undo
+    );
+    assert_eq!(
+        lookup_operation(&ticket.operation_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ItemState::PendingVerification
+    );
+    assert!(preview_user_config_write(&state, request).is_err());
+}
