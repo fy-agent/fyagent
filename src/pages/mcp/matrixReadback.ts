@@ -202,7 +202,7 @@ export function describeMatrixCellFailure({
               : !flagMatches
                 ? "分配状态未生效，请刷新后重试"
                 : !hasCommitEvidence
-                  ? "缺少有效提交回执，未能确认分配结果，请刷新核对"
+                  ? "未能确认本次更改是否已保存，请刷新核对"
                   : "分配状态未生效，请刷新后重试";
 
   return {
