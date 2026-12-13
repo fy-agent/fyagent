@@ -116,3 +116,28 @@ fn migration504_loading_before_import_must_not_rewrite_legacy_json() {
     assert!(result.mcp.servers.unwrap()["x"].apps.codex);
     assert!(std::fs::read(&path).unwrap() == original);
 }
+
+#[test]
+#[serial_test::serial]
+fn migration504_aborted_import_leaves_no_live_database_that_blocks_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let path = get_app_config_path();
+    let db_path = path.with_file_name("fyagent.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = serde_json::to_vec(&extended()).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    // Reproduce startup through the commit boundary. Refuse the final settings write.
+    let cfg = MultiAppConfig::load().unwrap();
+    let db = Database::init_with_memory_secrets_for_test().unwrap();
+    db.conn.lock().unwrap().execute_batch(
+        "CREATE TRIGGER stop_import BEFORE INSERT ON providers BEGIN SELECT RAISE(ABORT,'stop'); END;"
+    ).unwrap();
+    assert!(db.migrate_from_json(&cfg).is_err());
+    drop(db);
+    assert!(
+        !db_path.exists(),
+        "an empty live file masks the pending import on restart"
+    );
+    assert!(std::fs::read(&path).unwrap() == original);
+}
