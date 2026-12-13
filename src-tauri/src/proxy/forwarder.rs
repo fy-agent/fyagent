@@ -7463,6 +7463,58 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial]
+        async fn source512_real_refusal_can_spend_only_one_authorized_attempt() {
+            use crate::services::change_snapshot::byok::{self, tests as policy};
+            let root = tempfile::tempdir().unwrap();
+            let _home = crate::config::TestHomeGuard::set(root.path());
+            let dead = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("http://{}", dead.local_addr().unwrap());
+            let alternate = upstream(vec![ok()]).await;
+            let db = Arc::new(policy::pair(&url, &alternate.base_url));
+            let mut fwd = forwarder(1, "plain-primary");
+            fwd.router = Arc::new(ProviderRouter::new(db.clone()));
+            let authorization = policy::setup(&db);
+            policy::change(&db, Some(authorization)).unwrap();
+            let primary = fwd
+                .router
+                .select_providers_with_current(
+                    "codex",
+                    db.get_provider_by_id("plain-primary", "codex").unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = json!({"model":"text-model","input":"plain test text","store":false});
+            assert!(byok::ticket(&db, &primary[0], &body).is_some());
+            drop(dead);
+            let send = || {
+                fwd.forward_with_retry(
+                    &AppType::Codex,
+                    http::Method::POST,
+                    "/v1/responses",
+                    body.clone(),
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    primary.clone(),
+                )
+            };
+            let result = send().await.unwrap_or_else(|e| {
+                panic!("pre-send failure did not authorize alternate: {}", e.error)
+            });
+            assert_eq!(result.provider.id, "plain-backup");
+            assert_eq!(alternate.requests.lock().await.as_slice(), &[body.clone()]);
+            assert_eq!(books(&fwd).await.failover_count, 1);
+            assert!(send().await.is_err());
+            assert_eq!(alternate.requests.lock().await.len(), 1);
+            let view = serde_json::to_value(byok::read(&db).unwrap()).unwrap();
+            assert_eq!(view["attempts"][0]["outcome"], "received");
+            assert_eq!(view["activeId"], "plain-primary");
+            assert_eq!(view["usedUsdMicros"], 3);
+            assert!(!view.to_string().contains("plain test text"));
+            policy::change(&db, None).unwrap();
+        }
+
+        #[tokio::test]
         async fn source512_status_or_legacy_queue_never_authorizes_another_payment() {
             for status in [429, 401, 403, 451, 500, 502, 503, 504] {
                 let primary = upstream(vec![error(status, "rejected")]).await;

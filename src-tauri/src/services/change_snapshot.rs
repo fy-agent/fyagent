@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
+pub(crate) mod byok;
 pub(crate) mod config_write;
 mod legacy_cleanup;
 mod legacy_inspection;
