@@ -102,6 +102,19 @@ it("blocks mismatched previews without a write", async () => {
   ).rejects.toMatchObject({ outcome: "uncommitted" });
   expect(invoke).toHaveBeenCalledTimes(1);
 });
+it("counts only the cells actually changed by a matrix write", async () => {
+  invoke.mockResolvedValueOnce(preview).mockResolvedValueOnce(receipt);
+  await expect(
+    createChangeSnapshotsPort().batchToggleMcpApp({
+      operationId,
+      operations: [
+        { id: "same", target: "codex", enabled: true },
+        { id: "changed", target: "codex", enabled: true },
+      ],
+    }),
+  ).resolves.toEqual({ snapshotId, changedIndices: [1] });
+});
+
 it("binds the matrix operations to the preview and rejects contradictory replies", async () => {
   invoke.mockImplementation(
     async (command: string, payload: { request?: { operationId: string } }) =>

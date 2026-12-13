@@ -189,8 +189,19 @@ export async function submitMatrix(
   operationId?: string,
 ) {
   const result = await submit(targetId, operations, operationId);
-  if (result.state === "unchanged") return { snapshotId: null };
-  if (result.state === "confirmed" && result.snapshotId)
-    return { snapshotId: result.snapshotId };
+  if (result.state === "unchanged")
+    return { snapshotId: null, changedIndices: [] };
+  if (result.state === "confirmed" && result.snapshotId) {
+    const changedIndices = result.items
+      .filter(
+        (item) =>
+          item.state === "confirmed" &&
+          item.committed &&
+          item.snapshotId === result.snapshotId,
+      )
+      .map((item) => item.index);
+    if (changedIndices.length === result.confirmedNetChangedCount)
+      return { snapshotId: result.snapshotId, changedIndices };
+  }
   throw new Error("未能确认全部分配，请先刷新检查当前配置");
 }

@@ -51,6 +51,8 @@ export interface BatchToggleAssignmentArgs {
 
 export interface BatchToggleAssignmentResult {
   snapshotId: string | null;
+  /** Present for recorded matrix writes, in the submitted cell order. */
+  changedIndices?: readonly number[];
 }
 
 export interface LegacyCleanupPreview {
