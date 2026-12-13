@@ -187,7 +187,7 @@ pub(crate) async fn probe_remote_mcp_server(
 
 /// 添加或更新 MCP 服务器
 #[tauri::command]
-pub async fn upsert_mcp_server(
+pub(crate) async fn upsert_mcp_server(
     state: State<'_, AppState>,
     server: McpServer,
     create_only: Option<bool>,

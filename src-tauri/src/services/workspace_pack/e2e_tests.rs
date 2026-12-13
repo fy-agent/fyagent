@@ -435,6 +435,9 @@ fn wave2_e2e_old_pc_to_encrypted_pack_under_100mib_to_fresh_new_pc() {
         )
         .expect("save custom template");
 
+        // This export fixture assumes Claude was initialized on the old PC.
+        // A clean user home must not opt an absent target into synchronization.
+        fs::create_dir_all(crate::config::get_claude_config_dir()).unwrap();
         // MCP server with sensitive env token (must be encrypted, NEVER plaintext in pack!)
         McpService::upsert_server(
             &old_state,
