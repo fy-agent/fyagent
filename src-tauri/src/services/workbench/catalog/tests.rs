@@ -332,6 +332,63 @@ fn probe_on(
     )
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn catalog514_matrix_observations_require_fresh_schema_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let (url, _, hits, mut rx) = loopback_catalog_fixture().await;
+    save_http_server(&w, "fixture", &url);
+    let ticket = ticket_of(&w.catalog(&host, "fixture").unwrap());
+    let view = probe_on(&w, &host, "fixture", ticket, true).unwrap();
+    assert_eq!(view["state"], "verified");
+    drain_readonly_probe_exchange(&mut rx);
+    let mut doc = w.catalog_storage().unwrap();
+    let original = doc.value.entries[0].report.clone();
+    let mut observed = Vec::new();
+    for (stale, failed, superseded) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let row = &mut doc.value.entries[0];
+        row.report = original.clone();
+        row.drift = true;
+        row.superseded = superseded;
+        if stale {
+            row.report.verified_at -= LIMITS.max_age_ms;
+        }
+        if failed {
+            row.report.unknown_reason = Some(list::UnknownReason::Timeout);
+            row.report.pagination_complete = false;
+        }
+        doc.stamp =
+            Some(store::write(&w.catalogue_key(), doc.stamp, &doc.value, || w.active()).unwrap());
+        let detail = w.catalog(&host, "fixture").unwrap();
+        let matrix = w.catalog_drift().unwrap();
+        let entry = matrix["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["serverId"] == "fixture")
+            .unwrap();
+        observed.push(json!([detail["state"], entry["state"]]));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        observed,
+        vec![
+            json!(["schema_changed", "changed"]),
+            json!(["expired", "unknown"]),
+            json!(["unknown", "unknown"]),
+            json!(["schema_changed", "changed"]),
+        ]
+    );
+}
+
 fn live_at<'a>(
     current: &'a policy::Snapshot,
     now: i64,
