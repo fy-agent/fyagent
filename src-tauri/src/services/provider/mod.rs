@@ -148,6 +148,23 @@ pub(crate) enum CodexSwitchIntent {
     ReviewedRoute,
 }
 
+fn validate_switch_source(state: &AppState, provider: &Provider) -> Result<(), AppError> {
+    let settings =
+        build_effective_settings_with_common_config(state.db.as_ref(), &AppType::Codex, provider)?;
+    crate::codex_config::validate_codex_source_config(
+        if codex_direct::is_official(provider) {
+            Some("official")
+        } else {
+            provider.category.as_deref()
+        },
+        settings.get("auth").unwrap_or(&Value::Null),
+        settings
+            .get("config")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )
+}
+
 pub(crate) fn build_codex_switch_target_live_projection(
     state: &AppState,
     provider: &Provider,
@@ -155,7 +172,20 @@ pub(crate) fn build_codex_switch_target_live_projection(
     intent: CodexSwitchIntent,
     environment: &CodexSwitchEnvironment,
 ) -> Result<Value, AppError> {
-    if environment.should_hot_switch() || provider.uses_subscription_proxy() {
+    let quick = intent == CodexSwitchIntent::ReviewedRoute
+        || is_quick_setup_provider_id(&AppType::Codex, &provider.id);
+    if !quick && !provider.uses_subscription_proxy() {
+        validate_switch_source(state, provider)?;
+    }
+    // Old takeover ownership is proven by a durable backup for ordinary
+    // switches. Quick setup rewrites the proxy file only when it is live.
+    let projects_proxy = provider.uses_subscription_proxy()
+        || if quick {
+            environment.live_taken_over
+        } else {
+            environment.has_live_backup
+        };
+    if projects_proxy {
         return futures::executor::block_on(
             state
                 .proxy_service
@@ -168,9 +198,7 @@ pub(crate) fn build_codex_switch_target_live_projection(
     }
 
     let resolved = ProviderCredentials::resolve(state.db.as_ref(), "codex", provider)?;
-    if intent == CodexSwitchIntent::ReviewedRoute
-        || is_quick_setup_provider_id(&AppType::Codex, &resolved.id)
-    {
+    if quick {
         return build_codex_quick_setup_live_projection(&environment.live_settings, &resolved);
     }
     codex_direct::preview_direct(&state.db, previous, &resolved, &environment.live_settings)
@@ -8293,23 +8321,7 @@ impl ProviderService {
             && !is_quick_setup_provider_id(&app_type, id)
             && !_provider.uses_subscription_proxy()
         {
-            let settings = build_effective_settings_with_common_config(
-                state.db.as_ref(),
-                &app_type,
-                _provider,
-            )?;
-            crate::codex_config::validate_codex_source_config(
-                if codex_direct::is_official(_provider) {
-                    Some("official")
-                } else {
-                    _provider.category.as_deref()
-                },
-                settings.get("auth").unwrap_or(&Value::Null),
-                settings
-                    .get("config")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            )?;
+            validate_switch_source(state, _provider)?;
         }
 
         if (_provider.uses_subscription_proxy() || is_quick_setup_provider_id(&app_type, id))

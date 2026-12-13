@@ -134,6 +134,7 @@ pub(super) fn plain_endpoint(provider: &Provider, model: &str) -> bool {
     let Some(route) = doc
         .get("model_provider")
         .and_then(toml::Value::as_str)
+        .filter(|id| crate::codex_config::is_custom_codex_model_provider_id(id))
         .and_then(|id| doc.get("model_providers")?.get(id)?.as_table())
     else {
         return false;

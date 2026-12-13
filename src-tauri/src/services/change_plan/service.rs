@@ -1084,7 +1084,7 @@ impl ChangePlanService {
         // Admission and event delivery do not authorize a second file image.
         // The palette has its own reviewed scope and separate exact-input check.
         let pinned = if approved.is_none() {
-            match observed.review.pin() {
+            match require_direct_mode().and_then(|_| observed.review.pin()) {
                 Ok(pin) => Some(pin),
                 Err(_) => {
                     let reason = "interrupted_before_write";
@@ -2157,11 +2157,24 @@ pub(crate) fn inspect_codex_switch(
     inspect_codex_intended_provider(state, target, intent)
 }
 
+// Direct plans cannot attest a change to the separate proxy route or stack.
+// The existing connection mode flow owns those writes and their readback.
+fn require_direct_mode() -> Result<(), ChangePlanErrorCode> {
+    let mode =
+        crate::mode::state::mode_state(&crate::live::engine::DeviceStore::for_device(), "codex")
+            .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
+    if mode.is_proxy() {
+        return Err(ChangePlanErrorCode::ProxyRouteRequired);
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect_codex_intended_provider(
     state: &AppState,
     target: Provider,
     intent: CodexSwitchIntent,
 ) -> Result<CodexSwitchInspection, ChangePlanErrorCode> {
+    require_direct_mode()?;
     if !is_safe_opaque_id(&target.id) {
         return Err(ChangePlanErrorCode::InvalidTarget);
     }
@@ -4623,6 +4636,7 @@ args = ["also local"]
                 "reported success but traffic stayed on the old route"
             );
         } else {
+            assert_eq!(plan, Err(ChangePlanErrorCode::ProxyRouteRequired));
             assert!(std::fs::read(&path).unwrap() == original);
             assert_eq!(db.get_current_provider("codex").unwrap(), Some(current.id));
         }
@@ -4649,6 +4663,7 @@ args = ["also local"]
             assert_eq!(actual.id, target.id);
             assert_eq!(result.job.unwrap().status, ChangeJobStatus::Succeeded);
         } else {
+            assert_eq!(plan, Err(ChangePlanErrorCode::ProxyRouteRequired));
             assert_eq!(
                 crate::mode::current::mode_state(&AppType::Codex).proxy_route,
                 Some(current.id)

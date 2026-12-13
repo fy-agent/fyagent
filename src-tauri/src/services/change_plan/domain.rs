@@ -167,6 +167,7 @@ string_enum!(ChangePlanErrorCode {
     Consumed,
     Stale,
     RepreviewRequired,
+    ProxyRouteRequired,
     PlanNotFound,
     JobNotFound,
     Internal
