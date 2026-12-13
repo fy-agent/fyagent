@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   PALETTE_IMPORT_MODELS,
+  PALETTE_IMPORT_RECEIPT_LIMIT,
   PALETTE_IMPORT_TTL_MS,
   PaletteImportPortError,
   isPaletteImportPreviewCurrent,
@@ -16,6 +17,21 @@ const TICKET_A = "aaaaaaaa-1111-4111-8111-111111111111";
 const TICKET_B = "bbbbbbbb-2222-4222-8222-222222222222";
 const ORDER_A = "cccccccc-3333-4333-8333-333333333333";
 const ORDER_B = "dddddddd-4444-4444-8444-444444444444";
+const RECEIPT_TIME_A = 1_765_612_800;
+
+function validReceipt(overrides: Record<string, unknown> = {}) {
+  return {
+    orderId: ORDER_A,
+    createdAt: RECEIPT_TIME_A,
+    status: "saved",
+    ...overrides,
+  };
+}
+
+function makeOrderUuid(index: number): string {
+  const hex = index.toString(16).padStart(12, "0");
+  return `eeeeeeee-5555-4555-8555-${hex}`;
+}
 
 function validPreview(overrides: Record<string, unknown> = {}) {
   return {
@@ -290,6 +306,127 @@ describe("Tauri paletteImport port protocol and strict zod boundaries", () => {
     await expect(
       browserPort.apply({ ticket: TICKET_A, orderId: ORDER_A }),
     ).rejects.toMatchObject({ code: "unavailable" });
+    await expect(browserPort.getReceipts()).rejects.toMatchObject({
+      code: "unavailable",
+    });
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("invokes get_palette_receipt with zero arguments and accepts strict arrays of 0 to 10 valid rows", async () => {
+    const port = createPaletteImportPort();
+    expect(PALETTE_IMPORT_RECEIPT_LIMIT).toBe(10);
+
+    invoke.mockResolvedValueOnce([]);
+    await expect(port.getReceipts()).resolves.toEqual([]);
+
+    const mixedRows = [
+      validReceipt({
+        orderId: ORDER_A,
+        createdAt: RECEIPT_TIME_A,
+        status: "saved",
+      }),
+      validReceipt({ orderId: ORDER_B, createdAt: 1, status: "rejected" }),
+      validReceipt({
+        orderId: makeOrderUuid(3),
+        createdAt: RECEIPT_TIME_A + 60,
+        status: "review",
+      }),
+    ];
+    invoke.mockResolvedValueOnce(mixedRows);
+    await expect(port.getReceipts()).resolves.toEqual(mixedRows);
+
+    const maxRows = Array.from({ length: 10 }, (_, index) =>
+      validReceipt({
+        orderId: makeOrderUuid(index + 1),
+        createdAt: RECEIPT_TIME_A + index,
+        status:
+          index % 3 === 0 ? "saved" : index % 3 === 1 ? "rejected" : "review",
+      }),
+    );
+    invoke.mockResolvedValueOnce(maxRows);
+    await expect(port.getReceipts()).resolves.toEqual(maxRows);
+
+    expect(invoke.mock.calls).toEqual([
+      ["get_palette_receipt"],
+      ["get_palette_receipt"],
+      ["get_palette_receipt"],
+    ]);
+  });
+
+  it("rejects malformed, oversized, sparse, duplicate, non-plain, or extra-key get_palette_receipt payloads", async () => {
+    const port = createPaletteImportPort();
+    const sparseArray: unknown[] = [];
+    sparseArray[1] = validReceipt();
+
+    const oversized = Array.from({ length: 11 }, (_, index) =>
+      validReceipt({
+        orderId: makeOrderUuid(index + 1),
+        createdAt: RECEIPT_TIME_A + index,
+      }),
+    );
+
+    const nonPlainRow = Object.assign(new Date(), validReceipt());
+
+    for (const badPayload of [
+      null,
+      undefined,
+      {},
+      "[]",
+      123,
+      { receipts: [] },
+      { length: 0 },
+      oversized,
+      sparseArray,
+      [nonPlainRow],
+      [null],
+      [validReceipt({ orderId: "" })],
+      [validReceipt({ orderId: "not-a-uuid" })],
+      [validReceipt({ orderId: "00000000-0000-0000-0000-000000000000" })],
+      [validReceipt({ orderId: ORDER_A.toUpperCase() })],
+      [validReceipt({ orderId: `${ORDER_A} ` })],
+      [validReceipt({ createdAt: 0 })],
+      [validReceipt({ createdAt: -1 })],
+      [validReceipt({ createdAt: RECEIPT_TIME_A + 0.5 })],
+      [validReceipt({ createdAt: String(RECEIPT_TIME_A) })],
+      [validReceipt({ createdAt: Number.NaN })],
+      [validReceipt({ createdAt: Number.POSITIVE_INFINITY })],
+      [validReceipt({ createdAt: RECEIPT_TIME_A * 1000 })],
+      [validReceipt({ createdAt: Number.MAX_SAFE_INTEGER })],
+      [validReceipt({ status: "applied" })],
+      [validReceipt({ status: "unknown" })],
+      [validReceipt({ apiKey: "sk-proj-leaked" })],
+      [validReceipt({ model: "gpt-5.4" })],
+      [validReceipt({ projectId: "proj-1" })],
+      [validReceipt({ detail: "raw backend string" })],
+      [
+        validReceipt({ orderId: ORDER_A, status: "saved" }),
+        validReceipt({ orderId: ORDER_A, status: "rejected" }),
+      ],
+      [validReceipt({ orderId: ORDER_A }), validReceipt({ createdAt: 0 })],
+    ]) {
+      invoke.mockResolvedValueOnce(badPayload);
+      await expect(port.getReceipts()).rejects.toMatchObject({
+        code: "invalid_result",
+      });
+    }
+  });
+
+  it("maps get_palette_receipt IPC failure to unavailable without retaining native error details", async () => {
+    const port = createPaletteImportPort();
+    invoke.mockRejectedValueOnce(
+      new Error("sqlite failure sk-proj-receipt-secret-999"),
+    );
+
+    let caught: unknown;
+    try {
+      await port.getReceipts();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(PaletteImportPortError);
+    expect((caught as PaletteImportPortError).code).toBe("unavailable");
+    expect((caught as Error).message).not.toContain("receipt-secret");
+    expect((caught as Error & { cause?: unknown }).cause).toBeUndefined();
   });
 });

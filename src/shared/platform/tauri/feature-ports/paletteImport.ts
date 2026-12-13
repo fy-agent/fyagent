@@ -8,6 +8,7 @@ import {
   paletteImportTicketRequestSchema,
   parsePaletteImportApplyResult,
   parsePaletteImportPreview,
+  parsePaletteImportReceipts,
   parsePaletteImportTicket,
   type PaletteImportApplyRequest,
   type PaletteImportPort,
@@ -87,6 +88,20 @@ export function createPaletteImportPort(): PaletteImportPort {
         raw,
         parsedRequest.data.orderId,
       );
+      if (parsed === null) {
+        throw new PaletteImportPortError("invalid_result");
+      }
+      return parsed;
+    },
+
+    getReceipts: async () => {
+      let raw: unknown;
+      try {
+        raw = await invoke<unknown>("get_palette_receipt");
+      } catch {
+        throw new PaletteImportPortError("unavailable");
+      }
+      const parsed = parsePaletteImportReceipts(raw);
       if (parsed === null) {
         throw new PaletteImportPortError("invalid_result");
       }

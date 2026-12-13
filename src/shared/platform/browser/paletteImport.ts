@@ -14,5 +14,6 @@ export function createBrowserPaletteImportPort(): PaletteImportPort {
     preview: rejectUnavailable,
     cancel: rejectUnavailable,
     apply: rejectUnavailable,
+    getReceipts: rejectUnavailable,
   };
 }

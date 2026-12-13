@@ -2,6 +2,10 @@ import * as z from "zod/mini";
 
 export const PALETTE_IMPORT_TTL_MS = 60_000 as const;
 
+export const PALETTE_IMPORT_RECEIPT_LIMIT = 10 as const;
+
+const MAX_PALETTE_IMPORT_UNIX_SECONDS = 253_402_300_799; // 9999-12-31T23:59:59Z
+
 export const PALETTE_IMPORT_CANONICAL_HOST = "api.openai.com/v1" as const;
 
 export const PALETTE_IMPORT_DISPOSITIONS = [
@@ -77,6 +81,15 @@ export const paletteImportApplyResultSchema = z.strictObject({
   status: z.enum(PALETTE_IMPORT_APPLY_STATUSES),
 });
 
+export const paletteImportReceiptSchema = z.strictObject({
+  orderId: paletteImportUuidSchema,
+  createdAt: z.int().check(
+    z.positive(),
+    z.refine((value) => value <= MAX_PALETTE_IMPORT_UNIX_SECONDS),
+  ),
+  status: z.enum(PALETTE_IMPORT_APPLY_STATUSES),
+});
+
 export type PaletteImportTicketRequest = z.infer<
   typeof paletteImportTicketRequestSchema
 >;
@@ -87,6 +100,7 @@ export type PaletteImportApplyRequest = z.infer<
 export type PaletteImportApplyResult = z.infer<
   typeof paletteImportApplyResultSchema
 >;
+export type PaletteImportReceipt = z.infer<typeof paletteImportReceiptSchema>;
 
 export interface PaletteImportPort {
   readonly isSupported: boolean;
@@ -94,6 +108,7 @@ export interface PaletteImportPort {
   preview(ticket: string): Promise<PaletteImportPreview>;
   cancel(ticket: string): Promise<null>;
   apply(request: PaletteImportApplyRequest): Promise<PaletteImportApplyResult>;
+  getReceipts(): Promise<PaletteImportReceipt[]>;
 }
 
 export class PaletteImportPortError extends Error {
@@ -164,6 +179,32 @@ export function parsePaletteImportApplyResult(
     return null;
   }
   return parsed.data;
+}
+
+export function parsePaletteImportReceipts(
+  value: unknown,
+): PaletteImportReceipt[] | null {
+  if (!Array.isArray(value) || value.length > PALETTE_IMPORT_RECEIPT_LIMIT) {
+    return null;
+  }
+  const receipts: PaletteImportReceipt[] = [];
+  const seenOrderIds = new Set<string>();
+  for (let i = 0; i < value.length; i += 1) {
+    if (!(i in value)) {
+      return null;
+    }
+    const item: unknown = value[i];
+    if (!isPlainPaletteImportRecord(item)) {
+      return null;
+    }
+    const parsed = paletteImportReceiptSchema.safeParse(item);
+    if (!parsed.success || seenOrderIds.has(parsed.data.orderId)) {
+      return null;
+    }
+    seenOrderIds.add(parsed.data.orderId);
+    receipts.push(parsed.data);
+  }
+  return receipts;
 }
 
 export function classifyPaletteImportError(
