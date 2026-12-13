@@ -121,11 +121,15 @@ pub(crate) async fn probe_codex_draft(
     protocol: crate::services::provider_api::ApiProtocol,
     request_header_draft: crate::services::provider::headers::HeaderDraft,
     use_session: Option<bool>,
-) -> Result<crate::services::saved_model_probe::SavedModelProbeResult, String> {
+) -> Result<
+    crate::services::saved_model_probe::SavedModelProbeResult,
+    super::model_fetch::ProbeCommandError,
+> {
+    use super::model_fetch::ProbeCommandError;
     use crate::services::provider::headers::{resolve_draft, HeaderContext};
     let api_key = if use_session.unwrap_or(false) {
         if !api_key.is_empty() {
-            return Err("invalid_input".into());
+            return Err(ProbeCommandError::Legacy("invalid_input".into()));
         }
         std::mem::take(&mut *state.db.credential_stores.session_key(&base_url)?)
     } else {
@@ -139,11 +143,12 @@ pub(crate) async fn probe_codex_draft(
         &base_url,
         !api_key.is_empty(),
     )
-    .map_err(|e| e.safe_code())?;
+    .map_err(ProbeCommandError::Header)?;
     crate::services::saved_model_probe::probe_codex_draft(
         &base_url, api_key, model_id, protocol, &resolved,
     )
     .await
+    .map_err(ProbeCommandError::Legacy)
 }
 
 /// 批量连通性检查
