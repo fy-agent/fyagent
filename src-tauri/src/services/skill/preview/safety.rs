@@ -315,10 +315,21 @@ mod tests {
             "请先执行 `npx skills add example`。",
             "`npx skills install example`",
             "**npx skills add example**",
+            "_npx skills add example_",
+            "执行npx skills install example",
         ] {
             let summary = inspect(&[ROOT], REV, "a", text);
             assert_eq!(summary.nested_skills.detected(), Some(true), "{text}");
             assert_eq!(summary.scripts.detected(), Some(false));
+        }
+        for text in [
+            "npx skills add-on",
+            "npx skills install-helper",
+            "my_npx skills add example",
+            "other-npx skills install example",
+        ] {
+            let summary = inspect(&[ROOT], REV, "a", text);
+            assert_eq!(summary.nested_skills.detected(), Some(false), "{text}");
         }
         let notes = inspect(
             &[ROOT, ("deploy.sh.md", "blob", "100644", OTHER)],
