@@ -1,3 +1,7 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { assignmentRequest } from "../assignment-request";
+import type { AgentInstallReadiness } from "../agent-install-readiness";
+import { featureKeys } from "../queries";
 import {
   useCallback,
   useRef,
@@ -63,7 +67,8 @@ export interface BulkAssignmentDialogActions {
   readonly onExecute: (
     plan: BulkAssignmentPlan,
     onResult: (result: BulkAssignmentResult) => void,
-  ) => Promise<void>;
+  ) => Promise<void | "installation_changed">;
+  readonly onVerifyUnchanged: (plan: BulkAssignmentPlan) => Promise<boolean>;
   readonly onVerifyPending: (
     plan: BulkAssignmentPlan,
     pendingIds: readonly string[],
@@ -138,11 +143,14 @@ function formatNamedUndoSummary(
 export async function resolveFreshTargetInstallState(
   ports: FeaturePorts,
   target: SkillTargetId,
+  onRead?: (state: AgentInstallReadiness) => void,
 ): Promise<ResolvedTargetInstallState> {
   const entry = PRODUCT_DIRECTORY.find((item) => item.assignmentId === target);
   if (!entry) return "unknown";
   try {
     const readiness = await ports.agentInstallReadiness.get(entry.agentId);
+    if (readiness.agentId !== entry.agentId) return "unknown";
+    onRead?.(readiness);
     if (
       readiness.installState === "installed" ||
       readiness.installState === "installed_not_runnable"
@@ -168,6 +176,23 @@ export function useBulkAssignmentActions({
   refresh,
   onConfirmedActiveItems,
 }: UseBulkAssignmentActionsOptions): BulkAssignmentDialogActions {
+  const queryClient = useQueryClient();
+  const onVerifyUnchanged = useCallback(
+    async (plan: BulkAssignmentPlan) => {
+      const args = assignmentRequest(plan);
+      if (
+        !args.ids.length ||
+        args.ids.some((id) => args.expectedIdentities?.[id]?.id !== id)
+      )
+        return false;
+      const state = await resolveFreshTargetInstallState(ports, plan.target);
+      if (state !== (plan.preconfigureOnly ? "uninstalled" : "installed"))
+        return false;
+      return ports.changeSnapshots.verifyAssignment(assignTargetId, args);
+    },
+    [assignTargetId, ports],
+  );
+
   const onExecute = useCallback(
     async (
       plan: BulkAssignmentPlan,
@@ -179,13 +204,38 @@ export function useBulkAssignmentActions({
       writeLockRef.current = true;
       setBusy(true);
       let readbackFailed = false;
+      let installationChanged = false;
       try {
         const outcome = await executeBatchAssignmentWithSnapshot(
           plan,
           readItems,
-          (args) => ports.changeSnapshots.assign(assignTargetId, args),
+          async (args) => {
+            // Re-read after the resource preflight, immediately before submission.
+            // A changed target never converts a live write into a preference or vice versa.
+            const state = await resolveFreshTargetInstallState(
+              ports,
+              plan.target,
+              (readiness) => {
+                queryClient.setQueryData(
+                  featureKeys.agentInstallReadiness(readiness.agentId),
+                  readiness,
+                );
+              },
+            );
+            if (
+              state !== (plan.preconfigureOnly ? "uninstalled" : "installed")
+            ) {
+              installationChanged = true;
+              throw Object.assign(
+                new UserFacingError("安装状态已变化，请重新预览。"),
+                { outcome: "uncommitted" },
+              );
+            }
+            return ports.changeSnapshots.assign(assignTargetId, args);
+          },
           onResult,
         );
+        if (installationChanged) return "installation_changed" as const;
         readbackFailed = outcome.submittedReadbackFailedCount > 0;
         const toast = resolveUndoToastForBulkAssignment(
           plan,
@@ -229,6 +279,7 @@ export function useBulkAssignmentActions({
       kind,
       onConfirmedActiveItems,
       ports,
+      queryClient,
       readItems,
       refresh,
       setBusy,
@@ -304,7 +355,7 @@ export function useBulkAssignmentActions({
     await refresh();
   }, [refresh]);
 
-  return { onExecute, onVerifyPending, onRefresh };
+  return { onExecute, onVerifyUnchanged, onVerifyPending, onRefresh };
 }
 
 export function useSingleAssignmentAction<T extends SingleResource>({

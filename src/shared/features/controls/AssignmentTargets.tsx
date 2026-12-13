@@ -80,7 +80,7 @@ export function AssignmentTargets({
             </Button>
           )}
           <Button
-            disabled={busy || disabled.includes(id)}
+            disabled={busy || locked.includes(id)}
             dialogOriginRef={originRef}
             onClick={() => onToggle(id, false, "revoke")}
           >

@@ -896,6 +896,7 @@ export function SkillsPage() {
             targetInstallStates={targetInstallStates}
             onClose={() => setBulkOpen(false)}
             onExecute={bulkActions.onExecute}
+            onVerifyUnchanged={bulkActions.onVerifyUnchanged}
             onVerifyPending={bulkActions.onVerifyPending}
             onRefresh={bulkActions.onRefresh}
           />

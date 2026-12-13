@@ -1,5 +1,6 @@
 import { mockReadiness, readinessFixture } from "./assignmentReadiness";
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -883,4 +884,126 @@ it("安装后旧预配置不冒充已启用，用户可主动应用", async () =
   expect(assign.mock.calls[0][1].expectedIdentities?.draft).not.toHaveProperty(
     "preconfiguredTargets",
   );
+});
+
+async function openMcpAudit(
+  ports: ReturnType<typeof createBrowserFeaturePorts>,
+  same: boolean,
+) {
+  const user = userEvent.setup();
+  mockReadiness(ports, { codex: "installed" });
+  ports.mcp.getAll = vi.fn(async () => ({
+    draft: mcpFixture("draft", "核对示例", same ? ["codex"] : []),
+  }));
+  const assign = vi.spyOn(ports.changeSnapshots, "assign");
+  render(
+    <FeatureProvider ports={ports}>
+      <McpPage />
+    </FeatureProvider>,
+  );
+  await screen.findByRole("heading", { name: "核对示例" });
+  await user.click(screen.getByRole("button", { name: "批量分配" }));
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "MCP 批量分配" }),
+  );
+  await waitFor(() =>
+    expect(dialog.getByRole("combobox", { name: "目标软件" })).toHaveValue(
+      "codex",
+    ),
+  );
+  await user.click(dialog.getByRole("checkbox", { name: "选择 核对示例" }));
+  expect(
+    dialog.queryByText("已保存的配置相同，无需更改"),
+  ).not.toBeInTheDocument();
+  return { dialog, user, assign };
+}
+
+it.each(["not_installed", "unknown", "error", "wrong_target"] as const)(
+  "批量确认时重新核验安装状态，变为 %s 时保留草稿并禁止写入",
+  async (state) => {
+    const ports = createBrowserFeaturePorts();
+    const { dialog, user, assign } = await openMcpAudit(ports, false);
+    await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
+    if (state === "error")
+      ports.agentInstallReadiness.get = vi.fn(async () => {
+        throw new Error("runtime unavailable");
+      });
+    else if (state === "wrong_target")
+      ports.agentInstallReadiness.get = vi.fn(async () =>
+        readinessFixture("claude-code", "installed"),
+      );
+    else mockReadiness(ports, { codex: state });
+    await user.click(dialog.getByRole("button", { name: "确认执行 · 1" }));
+    expect(await dialog.findByText(/安装状态.*重新预览/)).toBeVisible();
+    expect(ports.agentInstallReadiness.get).toHaveBeenCalledWith("codex");
+    expect(assign).not.toHaveBeenCalled();
+    expect(dialog.getByRole("button", { name: "确认执行 · 1" })).toBeDisabled();
+    expect(
+      dialog.queryByRole("checkbox", { name: "仅保存预配置" }),
+    ).not.toBeInTheDocument();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+  },
+);
+
+it.each(["same", "changed", "error"] as const)(
+  "全同值只读核对 %s，绝不调用写入",
+  async (mode) => {
+    const ports = createBrowserFeaturePorts();
+    const verify = vi.fn(async () => {
+      if (mode === "error") throw new Error("PRIVATE_PATH");
+      return mode === "same";
+    });
+    ports.changeSnapshots.verifyAssignment = verify;
+    const { dialog, user, assign } = await openMcpAudit(ports, true);
+    expect(verify).not.toHaveBeenCalled();
+    await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
+    expect(
+      await dialog.findByText(
+        mode === "same" ? "已保存的配置相同，无需更改" : /无法核对.*重新预览/,
+      ),
+    ).toBeVisible();
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledWith(
+      "mcp.bulk",
+      expect.objectContaining({
+        ids: ["draft"],
+        target: "codex",
+        enabled: true,
+        operationId: expect.stringMatching(UUID_V4_RE),
+        expectedIdentities: { draft: expect.objectContaining({ id: "draft" }) },
+      }),
+    );
+    expect(dialog.getByRole("button", { name: "确认执行 · 0" })).toBeDisabled();
+    if (mode !== "same")
+      expect(
+        dialog.queryByText("已保存的配置相同，无需更改"),
+      ).not.toBeInTheDocument();
+    expect(assign).not.toHaveBeenCalled();
+    expect(document.body).not.toHaveTextContent("PRIVATE_PATH");
+  },
+);
+
+it("前一次只读结果迟到时不能覆盖下一次预览", async () => {
+  const ports = createBrowserFeaturePorts();
+  let finish!: (value: boolean) => void;
+  const first = new Promise<boolean>((resolve) => {
+    finish = resolve;
+  });
+  const verify = vi.fn(async () => false).mockImplementationOnce(() => first);
+  ports.changeSnapshots.verifyAssignment = verify;
+  const { dialog, user, assign } = await openMcpAudit(ports, true);
+  await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
+  await waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
+  await user.click(dialog.getByRole("button", { name: "重新选择" }));
+  await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
+  expect(await dialog.findByText(/无法核对.*重新预览/)).toBeVisible();
+  await act(async () => {
+    finish(true);
+    await first;
+  });
+  expect(verify).toHaveBeenCalledTimes(2);
+  expect(
+    dialog.queryByText("已保存的配置相同，无需更改"),
+  ).not.toBeInTheDocument();
+  expect(assign).not.toHaveBeenCalled();
 });

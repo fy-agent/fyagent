@@ -64,7 +64,8 @@ export interface BulkAssignmentDialogProps {
   onExecute?: (
     plan: BulkAssignmentPlan,
     onResult: (result: BulkAssignmentResult) => void,
-  ) => Promise<void>;
+  ) => Promise<void | "installation_changed">;
+  onVerifyUnchanged?: (plan: BulkAssignmentPlan) => Promise<boolean>;
   /** Optional install-state map; installed targets sort first and uninstalled targets collapse by default. */
   targetInstallStates?: Readonly<Partial<Record<SkillTargetId, boolean>>>;
   /** Optional read-only verification handler for `pending_verification` items (must never write). */
@@ -168,7 +169,10 @@ function formatPreviewStatusLabel(
   if (isDuplicateConflict) {
     return "冲突：存在重复标识且属性不一致，已排除执行";
   }
-  if (item.readOnlyTargets?.includes(plan.target)) {
+  if (
+    (!plan.preconfigureOnly || plan.enabled) &&
+    item.readOnlyTargets?.includes(plan.target)
+  ) {
     return "只读：执行时将拒绝";
   }
   const current = plan.preconfigureOnly
@@ -218,7 +222,10 @@ function describeSelectionRowState(
   if (isDuplicateConflict) {
     return { label: "当前：冲突（重复项属性不一致，已排除）", tone: "warning" };
   }
-  if (item.readOnlyTargets?.includes(target)) {
+  if (
+    (installState !== "uninstalled" || enabled) &&
+    item.readOnlyTargets?.includes(target)
+  ) {
     return { label: "当前：只读（不可写）", tone: "warning" };
   }
   const current = item.apps[target];
@@ -227,11 +234,11 @@ function describeSelectionRowState(
     return {
       label: saved
         ? enabled
-          ? "当前：已保存预配置（未安装） · 未生效 · 无需更改"
+          ? "当前：已保存预配置（未安装） · 未生效 · 待核对"
           : "当前：已保存预配置（未安装） · 未生效 · 待撤销"
         : enabled
           ? "当前：未预配置（待保存）"
-          : "当前：未预配置（无需更改）",
+          : "当前：未预配置（待核对）",
       tone: "neutral",
     };
   }
@@ -247,14 +254,14 @@ function describeSelectionRowState(
     if (current === true) {
       return {
         label: enabled
-          ? "当前：管理库已记录启用（安装状态未知 · 无需更改）"
+          ? "当前：管理库已记录启用（安装状态未知 · 待核对）"
           : "当前：管理库已记录启用（安装状态未知）",
         tone: "neutral",
       };
     }
     if (current === false) {
       return {
-        label: enabled ? "当前：未启用" : "当前：未启用（无需更改）",
+        label: enabled ? "当前：未启用" : "当前：未启用（待核对）",
         tone: "neutral",
       };
     }
@@ -264,8 +271,8 @@ function describeSelectionRowState(
     if (current === enabled) {
       return {
         label: enabled
-          ? "当前：管理库已记录启用（目标已安装 · 无需更改）"
-          : "当前：未启用（无需更改）",
+          ? "当前：管理库已记录启用（目标已安装 · 待核对）"
+          : "当前：未启用（待核对）",
         tone: "neutral",
       };
     }
@@ -280,8 +287,8 @@ function describeSelectionRowState(
   if (current === enabled) {
     return {
       label: enabled
-        ? "当前：管理库已记录启用（无需更改）"
-        : "当前：未启用（无需更改）",
+        ? "当前：管理库已记录启用（待核对）"
+        : "当前：未启用（待核对）",
       tone: "neutral",
     };
   }
@@ -318,6 +325,7 @@ export function BulkAssignmentDialog({
   busy,
   onClose,
   onExecute,
+  onVerifyUnchanged,
   targetInstallStates,
   onVerifyPending,
   onRefresh,
@@ -366,6 +374,10 @@ export function BulkAssignmentDialog({
   const [planInstallSnapshot, setPlanInstallSnapshot] =
     useState<PlanInstallSnapshot | null>(null);
   const [planItemsInvalidated, setPlanItemsInvalidated] = useState(false);
+  const [installationChanged, setInstallationChanged] = useState(false);
+  const [unchangedVerified, setUnchangedVerified] = useState<boolean | null>(
+    null,
+  );
   const [resultTracker, setResultTracker] =
     useState<BulkAssignmentResultTracker | null>(null);
   const [hasExecuted, setHasExecuted] = useState(false);
@@ -463,13 +475,38 @@ export function BulkAssignmentDialog({
     !hasExecuted &&
     !running &&
     planInstallSnapshot !== null &&
-    (currentPlanTargetInstallState !== planInstallSnapshot.state ||
+    (installationChanged ||
+      currentPlanTargetInstallState !== planInstallSnapshot.state ||
       installGeneration !== planInstallSnapshot.generation);
+  const planPreview = useMemo(
+    () =>
+      plan
+        ? analyzeBulkAssignmentPlan(
+            plan.items,
+            plan.target,
+            plan.enabled,
+            plan.preconfigureOnly,
+          )
+        : null,
+    [plan],
+  );
+
+  const checkingUnchanged = Boolean(planPreview?.allUnchanged && !hasExecuted);
   const currentPlanItemsDrifted =
     plan !== null &&
     !hasExecuted &&
     !running &&
-    hasBulkAssignmentPlanPreviewDrift(plan.items, resolvedItems);
+    (hasBulkAssignmentPlanPreviewDrift(plan.items, resolvedItems) ||
+      (checkingUnchanged &&
+        plan.items.some((item) => {
+          const live = resolvedItems.unambiguousById.get(item.id);
+          return (
+            !live ||
+            (plan.preconfigureOnly
+              ? Boolean(live.preconfiguredTargets?.includes(plan.target))
+              : live.apps[plan.target]) !== plan.enabled
+          );
+        })));
   if (currentPlanItemsDrifted && !planItemsInvalidated) {
     setPlanItemsInvalidated(true);
     setPreconfigureConsentGen(null);
@@ -605,19 +642,19 @@ export function BulkAssignmentDialog({
     [chosen, activeTarget, enabled, isTargetUninstalled],
   );
 
-  const planPreview = useMemo(
-    () =>
-      plan
-        ? analyzeBulkAssignmentPlan(
-            plan.items,
-            plan.target,
-            plan.enabled,
-            plan.preconfigureOnly,
-          )
-        : null,
-    [plan],
-  );
-
+  const verifyUnchanged = async (
+    snapshot: BulkAssignmentPlan,
+    epoch: number,
+  ) => {
+    let verified = false;
+    try {
+      verified = (await onVerifyUnchanged?.(snapshot)) === true;
+    } catch {
+      // No target evidence is available. Never fall back to the library flags.
+    }
+    if (mountedRef.current && executionEpochRef.current === epoch)
+      setUnchangedVerified(verified);
+  };
   const executionSummary = useMemo(
     () =>
       plan && resultTracker && hasExecuted
@@ -637,6 +674,12 @@ export function BulkAssignmentDialog({
     });
   }, [plan, allPendingLocks, allInFlightLocks, kind]);
 
+  const unchangedMatches =
+    checkingUnchanged &&
+    !isPlanStale &&
+    !isPlanTargetUnknown &&
+    !planHasLockedPendingItem &&
+    unchangedVerified === true;
   const resetPreviewState = (options?: {
     readonly preserveTarget?: SkillTargetId;
     readonly stripLockedFromSelection?: boolean;
@@ -686,6 +729,8 @@ export function BulkAssignmentDialog({
       }
     }
     setPlan(null);
+    setInstallationChanged(false);
+    setUnchangedVerified(null);
     setPlanInstallSnapshot(null);
     setPlanItemsInvalidated(false);
     setPreconfigureConsentGen(null);
@@ -754,10 +799,14 @@ export function BulkAssignmentDialog({
       return next;
     });
     try {
+      let targetChanged = false;
       const outcome = await runTrackedBulkAssignmentExecution({
         kind,
         plan: planToExecute,
-        execute: onExecute,
+        execute: async (snapshot, report) => {
+          targetChanged =
+            (await onExecute(snapshot, report)) === "installation_changed";
+        },
         onTrackerUpdate: (tracker) => {
           if (
             mountedRef.current &&
@@ -768,6 +817,20 @@ export function BulkAssignmentDialog({
         },
       });
       if (mountedRef.current && executionEpochRef.current === executionEpoch) {
+        if (targetChanged) {
+          setPreconfigureConsentGen(null);
+          setInstallationChanged(true);
+          setResultTracker(null);
+          setSelected(
+            new Map(
+              plan.items.map((item) => [
+                item.id,
+                createBulkAssignmentSelectionSignature(item),
+              ]),
+            ),
+          );
+          return;
+        }
         setResultTracker(outcome.tracker);
         setHasExecuted(true);
         setExecutionError(outcome.summary.hasError);
@@ -1348,7 +1411,7 @@ export function BulkAssignmentDialog({
                   if (eligibleChosen.length === 0) return;
                   setTarget(activeTarget);
                   executionEpochRef.current += 1;
-                  setPlan({
+                  const snapshot: BulkAssignmentPlan = {
                     target: activeTarget,
                     enabled,
                     operationId: createBulkAssignmentOperationId(),
@@ -1369,7 +1432,12 @@ export function BulkAssignmentDialog({
                     ...(activeTargetInstallState === "uninstalled"
                       ? { preconfigureOnly: true }
                       : {}),
-                  });
+                  };
+                  setPlan(snapshot);
+                  setUnchangedVerified(null);
+                  if (selectionPreview.allUnchanged && !isTargetUnknown) {
+                    void verifyUnchanged(snapshot, executionEpochRef.current);
+                  }
                   setPlanInstallSnapshot({
                     target: activeTarget,
                     state: activeTargetInstallState,
@@ -1418,7 +1486,10 @@ export function BulkAssignmentDialog({
                 })
               ) : (
                 <>
-                  本次将变更 {planPreview.netChangeCount} 项 · 无需更改{" "}
+                  本次将变更 {planPreview.netChangeCount} 项 ·{" "}
+                  {checkingUnchanged && !unchangedMatches
+                    ? "待核对"
+                    : "无需更改"}{" "}
                   {planPreview.unchangedCount} 项
                   {planPreview.readOnlyCount > 0
                     ? ` · 只读跳过 ${planPreview.readOnlyCount} 项`
@@ -1493,11 +1564,13 @@ export function BulkAssignmentDialog({
 
           {!hasExecuted && !running && isPlanStale ? (
             <InlineNotice tone="warning">
-              {isPlanInstallStateStale
-                ? currentPlanTargetInstallState === "uninstalled"
-                  ? "目标软件的安装状态已变为未安装，当前预览已失效，无法直接执行。请点击「重新选择」重新预览并显式勾选「仅保存预配置」。"
-                  : "目标软件的安装状态已发生变化，当前预览已失效，无法直接执行。请点击「重新选择」并重新生成预览。"
-                : "预览中的资源属性、版本、只读状态或列表内容已发生变化，当前预览已失效，无法直接执行。请点击「重新选择」并重新生成预览。"}
+              {installationChanged
+                ? "目标软件的安装状态已变化或暂时无法确认，未写入。请点击「重新选择」并重新预览。"
+                : isPlanInstallStateStale
+                  ? currentPlanTargetInstallState === "uninstalled"
+                    ? "目标软件的安装状态已变为未安装，当前预览已失效，无法直接执行。请点击「重新选择」重新预览并显式勾选「仅保存预配置」。"
+                    : "目标软件的安装状态已发生变化，当前预览已失效，无法直接执行。请点击「重新选择」并重新生成预览。"
+                  : "预览中的资源属性、版本、只读状态或列表内容已发生变化，当前预览已失效，无法直接执行。请点击「重新选择」并重新生成预览。"}
             </InlineNotice>
           ) : null}
 
@@ -1508,9 +1581,21 @@ export function BulkAssignmentDialog({
           ) : null}
 
           {!hasExecuted && !planPreview.hasExecutableChanges ? (
-            <InlineNotice tone="info">
+            <InlineNotice
+              tone={
+                checkingUnchanged && unchangedVerified === false
+                  ? "warning"
+                  : "info"
+              }
+            >
               {planPreview.allUnchanged
-                ? "已保存的配置相同，无需更改"
+                ? unchangedMatches
+                  ? "已保存的配置相同，无需更改"
+                  : unchangedVerified === null &&
+                      !isPlanTargetUnknown &&
+                      !isPlanStale
+                    ? "正在核对已保存的配置…"
+                    : "无法核对已保存的配置，未做更改。请刷新后重新预览。"
                 : planPreview.allReadOnly
                   ? "所选条目在当前目标上均为只读，无法写入更改。"
                   : "本次无可执行变更（所选条目均为无需更改或只读），已禁用执行。"}
@@ -1592,15 +1677,17 @@ export function BulkAssignmentDialog({
                   )
                 : hasExecuted
                   ? "结果待核对：未收到该项状态返回，请先点击「刷新核对」"
-                  : formatPreviewStatusLabel(
-                      item,
-                      plan,
-                      currentPlanTargetInstallState ?? "compat_unprovided",
-                      planPreview.entries.find(
-                        (entry) => entry.item.id === item.id,
-                      )?.state === "conflict",
-                      isPreviewOnly,
-                    );
+                  : checkingUnchanged && !unchangedMatches
+                    ? "管理库记录相同，实际配置待核对"
+                    : formatPreviewStatusLabel(
+                        item,
+                        plan,
+                        currentPlanTargetInstallState ?? "compat_unprovided",
+                        planPreview.entries.find(
+                          (entry) => entry.item.id === item.id,
+                        )?.state === "conflict",
+                        isPreviewOnly,
+                      );
 
               return (
                 <article key={item.id} className="fy-feature-card">
@@ -1882,7 +1969,8 @@ export function BulkAssignmentDialog({
               {hiddenSelectedCount > 0
                 ? `（含筛选隐藏 ${hiddenSelectedCount} 项）`
                 : ""}
-              {" · "}本次将变更 {selectionPreview.netChangeCount} 项 · 无需更改{" "}
+              {" · "}本次将变更 {selectionPreview.netChangeCount} 项 ·{" "}
+              {selectionPreview.allUnchanged ? "待核对" : "无需更改"}{" "}
               {selectionPreview.unchangedCount} 项
               {selectionPreview.readOnlyCount > 0
                 ? ` · 只读跳过 ${selectionPreview.readOnlyCount} 项`
@@ -1920,7 +2008,7 @@ export function BulkAssignmentDialog({
           {chosen.length > 0 && !selectionPreview.hasExecutableChanges ? (
             <InlineNotice tone="info">
               {selectionPreview.allUnchanged
-                ? "已保存的配置相同，无需更改"
+                ? "管理库中没有待改动的项目，请预览核对已保存的配置。"
                 : selectionPreview.allReadOnly
                   ? "所选条目在当前目标上均为只读，无法写入更改。"
                   : "所选条目均无需更改或为只读，无法执行写入。"}

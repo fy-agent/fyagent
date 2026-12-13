@@ -13,6 +13,8 @@ import { parseObservedInstalledSkills } from "@/shared/features/skills";
 import { SkillsPage } from "@/pages/skills/Page";
 
 import {
+  createBulkAssignmentPendingLock,
+  upsertBulkAssignmentPendingLocks,
   resetBulkAssignmentPendingLocks,
   type BatchAssignmentMutationArgs,
   type BatchAssignmentMutationResponse,
@@ -518,7 +520,10 @@ describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)
     const SNAPSHOT_ID = "88888888-8888-4888-8888-888888888888";
 
     let skills: InstalledSkill[] = [
-      skillFixture("same-name", "same-name", ["codex"]),
+      {
+        ...skillFixture("same-name", "same-name", ["codex"]),
+        sourceRevision: "b".repeat(64),
+      },
       skillFixture("pending-skill", "待核对技能", []),
     ];
     let capturedOpId = "";
@@ -574,11 +579,25 @@ describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)
     // AC-1: id === name renders once, not duplicated as secondary text.
     expect(dialog.getAllByText("same-name")).toHaveLength(1);
 
+    const verify = vi.fn(async () => true);
+    ports.changeSnapshots.verifyAssignment = verify;
     // AC-2: Selecting only already-matching item disables execute and writes nothing.
     await user.click(dialog.getByRole("checkbox", { name: "选择 same-name" }));
     await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
     expect(dialog.getByRole("button", { name: "确认执行 · 0" })).toBeDisabled();
-    expect(dialog.getByText("已保存的配置相同，无需更改")).toBeVisible();
+    expect(await dialog.findByText("已保存的配置相同，无需更改")).toBeVisible();
+    expect(verify).toHaveBeenCalledWith(
+      "skill.bulk",
+      expect.objectContaining({
+        ids: ["same-name"],
+        expectedVersions: { "same-name": "b".repeat(64) },
+        expectedIdentities: {
+          "same-name": expect.objectContaining({
+            sourceRevision: "b".repeat(64),
+          }),
+        },
+      }),
+    );
     expect(assign).not.toHaveBeenCalled();
 
     // Go back, select net-change item, lose response, close and reopen dialog -> lock persists.
@@ -727,3 +746,125 @@ it.each(["链接已核验", "链接未核验", "写前来源变化"] as const)(
     }
   },
 );
+
+it.each([true, false])(
+  "已投影只读目标仅撤销预配置，保留实际分配与未结锁，当前锁定 %s",
+  async (pending) => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed" });
+    let skill: InstalledSkill = {
+      ...skillFixture("linked", "只读技能", ["codex"], ["codex"]),
+      preconfiguredTargets: ["codex"],
+    };
+    ports.skills.getInstalled = vi.fn(async () => [skill]);
+    if (pending) {
+      const item = { ...skill, identity: JSON.stringify({ id: skill.id }) };
+      upsertBulkAssignmentPendingLocks([
+        createBulkAssignmentPendingLock(
+          "Skills",
+          {
+            target: "codex",
+            enabled: false,
+            preconfigureOnly: true,
+            operationId: "99999999-9999-4999-8999-999999999999",
+            items: [item],
+          },
+          item,
+          "response_lost",
+        ),
+      ]);
+    }
+    const assign = vi.fn(
+      async (
+        _kind: "skill.bulk" | "mcp.bulk" | "mcp.toggle",
+        args: BatchAssignmentMutationArgs,
+      ): Promise<BatchAssignmentMutationResponse> => {
+        skill = { ...skill, preconfiguredTargets: [] };
+        return {
+          contractVersion: 2,
+          snapshotId: null,
+          operationId: args.operationId,
+          submittedCount: 1,
+          confirmedNetChangedCount: 1,
+          pendingVerificationCount: 0,
+          conflictCount: 0,
+          failedCount: 0,
+          items: [{ id: "linked", status: "confirmed" }],
+        };
+      },
+    );
+    ports.changeSnapshots.assign = assign;
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+    await screen.findByRole("heading", { name: "只读技能" });
+    const toggle = screen.getByRole("switch", { name: "Codex Skill 分配" });
+    expect(toggle).toBeDisabled();
+    const revoke = await screen.findByRole("button", {
+      name: "撤销 Codex 预配置",
+    });
+    if (pending) {
+      expect(revoke).toBeDisabled();
+      await user.click(revoke);
+      expect(assign).not.toHaveBeenCalled();
+      return;
+    }
+    expect(revoke).toBeEnabled();
+    await user.click(revoke);
+    await user.click(
+      await screen.findByRole("button", { name: "确认撤销预配置" }),
+    );
+    expect(await screen.findByText(/已撤销 Codex 的预配置/)).toBeVisible();
+    expect(assign).toHaveBeenCalledWith(
+      "skill.bulk",
+      expect.objectContaining({
+        target: "codex",
+        ids: ["linked"],
+        preconfigureOnly: true,
+        enabled: false,
+      }),
+    );
+    expect(toggle).toBeChecked();
+    expect(toggle).toBeDisabled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+  },
+);
+
+it("未安装预览期间变为已安装，批量确认不改写也不自动应用", async () => {
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  mockReadiness(ports, { codex: "installed", "claude-code": "not_installed" });
+  ports.skills.getInstalled = vi.fn(async () => [
+    skillFixture("draft", "预配置技能", []),
+  ]);
+  const assign = vi.spyOn(ports.changeSnapshots, "assign");
+  render(
+    <FeatureProvider ports={ports}>
+      <SkillsPage />
+    </FeatureProvider>,
+  );
+  await screen.findByRole("heading", { name: "预配置技能" });
+  await user.click(screen.getByRole("button", { name: "批量分配" }));
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Skills 批量分配" }),
+  );
+  await user.click(
+    await dialog.findByRole("button", { name: /展开未安装软件/ }),
+  );
+  await user.selectOptions(
+    dialog.getByRole("combobox", { name: "目标软件" }),
+    "claude",
+  );
+  await user.click(dialog.getByRole("checkbox", { name: "选择 预配置技能" }));
+  await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
+  await user.click(dialog.getByRole("checkbox", { name: "仅保存预配置" }));
+  mockReadiness(ports, { "claude-code": "installed" });
+  await user.click(dialog.getByRole("button", { name: "确认执行 · 1" }));
+  expect(await dialog.findByText(/安装状态.*重新预览/)).toBeVisible();
+  expect(ports.agentInstallReadiness.get).toHaveBeenCalledWith("claude-code");
+  expect(assign).not.toHaveBeenCalled();
+  expect(dialog.getByRole("button", { name: "确认执行 · 1" })).toBeDisabled();
+});
