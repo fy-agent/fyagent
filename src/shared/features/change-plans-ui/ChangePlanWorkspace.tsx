@@ -64,6 +64,7 @@ export function ChangePlanWorkspace({
   const unresolved =
     writePending ||
     admissionUnknown ||
+    Boolean(job && isActiveJobStatus(job.status)) ||
     Boolean(readError || settlementError || (error && job));
   const locked = busy || disabled || unresolved || writeTargets.length === 0;
 
@@ -118,6 +119,7 @@ export function ChangePlanWorkspace({
     [],
   );
   const recoverableJobs = useRecoverableChangeJobs(active);
+  const latestRecoverableJob = recoverableJobs.data?.[0] ?? null;
   const effectiveTargetId = targets.some((target) => target.id === targetId)
     ? targetId
     : (targets[0]?.id ?? "");
@@ -182,6 +184,9 @@ export function ChangePlanWorkspace({
       const outcome = await ports.changePlans.applyChangePlan(input);
       if (requestRevision.current !== revision) return;
       if (outcome.kind === "rejected") {
+        if (outcome.errorCode === "target_already_current") {
+          setPlan(null);
+        }
         setError({ code: outcome.errorCode });
         setWritePending(false);
         return;
@@ -214,8 +219,46 @@ export function ChangePlanWorkspace({
       <p>选择 Codex 已保存的配置，检查后再切换。官方账号登录单独保留。</p>
       {(recoverableJobs.data?.length ?? 0) > 0 ? (
         <InlineNotice tone="warning">
-          上次有 {recoverableJobs.data?.length ?? 0} 个配置操作未完成。FyAgent
-          已检查当前设置，不会自动重复修改。
+          <p>
+            上次有 {recoverableJobs.data?.length ?? 0} 个配置操作未完成。FyAgent
+            已检查当前设置，不会自动重复修改。
+          </p>
+          <div className="fy-source-switch-notice-actions">
+            {latestRecoverableJob && !visibleJob ? (
+              <Button
+                disabled={busy || !active}
+                onClick={() => {
+                  if (busyRef.current || !active) return;
+                  requestRevision.current += 1;
+                  setPlan(null);
+                  setError(null);
+                  terminalSeen.current = isActiveJobStatus(
+                    latestRecoverableJob.status,
+                  )
+                    ? null
+                    : `${latestRecoverableJob.jobId}:${latestRecoverableJob.revision}`;
+                  setJob(latestRecoverableJob);
+                }}
+              >
+                查看上次进度
+              </Button>
+            ) : null}
+            <Button
+              disabled={busy || !active || recoverableJobs.isFetching}
+              onClick={() => void recoverableJobs.refetch()}
+            >
+              {recoverableJobs.isFetching ? "正在刷新…" : "刷新恢复状态"}
+            </Button>
+          </div>
+        </InlineNotice>
+      ) : null}
+      {targets.length > 0 &&
+      writeTargets.length === 0 &&
+      !busy &&
+      !disabled &&
+      !unresolved ? (
+        <InlineNotice tone="warning">
+          暂时无法确定需要修改的配置文件，请稍后重试或前往模型管理检查配置。
         </InlineNotice>
       ) : null}
       {targets.length > 0 ? (

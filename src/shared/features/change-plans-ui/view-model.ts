@@ -119,6 +119,27 @@ export type ApplyRiskPresentation = {
   readonly levelLabel: string;
 };
 
+export type ChangePlanSummaryRowKey =
+  | "affected_software"
+  | "permission_scope"
+  | "billing_source";
+
+export type ChangePlanSummaryRow = {
+  readonly key: ChangePlanSummaryRowKey;
+  readonly label: string;
+  readonly value: string;
+  readonly verificationStatus?: "unverified";
+};
+
+export type ChangePlanThreeLineSummaryModel = {
+  readonly rows: readonly [
+    ChangePlanSummaryRow,
+    ChangePlanSummaryRow,
+    ChangePlanSummaryRow,
+  ];
+  readonly adoptionNote: string;
+};
+
 export type ApplyPreviewModel = {
   readonly semantic: {
     readonly summary: string;
@@ -271,8 +292,252 @@ function riskLabel(code: string): string {
       return "保存后会设为当前 Provider";
     case "existing_model_ids_will_be_updated":
       return "同名模型会更新现有设置";
+    case "CODEX_WEBSOCKET_NON_GPT_MODEL":
+      return "当前模型可能与此连接方式不兼容，请确认后使用";
+    case "CODEX_WEBSOCKET_PROXY_MAY_BE_UNSUPPORTED":
+      return "当前网络代理可能影响连接，请确认后使用";
     default:
       return "存在需要留意的配置变化";
+  }
+}
+
+const DISPLAY_LABEL_LIMIT = 80;
+const TOKEN_LIKE_PATTERN =
+  /(?:^|[\s:=/"'([])(?:sk|pk|rk|ak|ghp|gho|github_pat|xox[baprs]|AIza)[-_A-Za-z0-9]{6,}|\bBearer\s+\S+|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password)\s*[:=]\s*\S+|\b[0-9a-f]{32,}\b/iu;
+
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasPathSignature(value: string): boolean {
+  return (
+    value.startsWith("/") ||
+    value.startsWith("~/") ||
+    value.startsWith("\\") ||
+    value.startsWith("./") ||
+    value.startsWith("../") ||
+    /^[A-Za-z]:/u.test(value) ||
+    /^file:/iu.test(value) ||
+    value.includes("/") ||
+    value.includes("\\")
+  );
+}
+
+function sanitizeDisplayLabel(value: string): string | null {
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    hasControlChar(trimmed) ||
+    hasPathSignature(trimmed) ||
+    TOKEN_LIKE_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  return Array.from(trimmed).slice(0, DISPLAY_LABEL_LIMIT).join("");
+}
+
+function sanitizeEndpointDisplay(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || hasControlChar(trimmed) || /^file:/iu.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (!parsed.hostname || TOKEN_LIKE_PATTERN.test(parsed.hostname)) {
+      return null;
+    }
+    const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname;
+    if (cleanPath && TOKEN_LIKE_PATTERN.test(cleanPath)) {
+      return null;
+    }
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizePublicServiceHost(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || hasControlChar(trimmed) || /^file:/iu.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (
+      !hostname ||
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "::1" ||
+      hostname === "[::1]" ||
+      hostname === "0.0.0.0" ||
+      TOKEN_LIKE_PATTERN.test(parsed.host)
+    ) {
+      return null;
+    }
+    return parsed.host;
+  } catch {
+    return null;
+  }
+}
+
+function restartGuidanceSuffix(
+  software: "Codex" | "WorkBuddy",
+  restartExpectation: ChangePlan["restartExpectation"],
+): string {
+  switch (restartExpectation) {
+    case "recommended":
+      return `建议重启 ${software} 后核对生效`;
+    case "not_required":
+      return `写入后请在 ${software} 中核对生效`;
+    case "unknown":
+      return `写入后请在 ${software} 中核对是否需要重启及生效情况`;
+    default:
+      return assertNever(restartExpectation);
+  }
+}
+
+export function isAuthoritativeNoChangeError(
+  error: ApplyWorkspaceError | null | undefined,
+): boolean {
+  return error?.code === "target_already_current";
+}
+
+export function buildChangePlanThreeLineSummary(
+  plan: ChangePlan,
+): ChangePlanThreeLineSummaryModel {
+  const secretUnavailable =
+    plan.secretCapability === "secret_dependency_unavailable";
+  const adoptionNote =
+    "写入配置仅更新本机文件，不等于目标软件已采用；完成后请在实际使用时核对。";
+
+  switch (plan.operation) {
+    case "codex_provider_switch": {
+      const safeLabel = sanitizeDisplayLabel(plan.targetProviderName);
+      const billingTarget = safeLabel
+        ? `已保存配置「${safeLabel}」`
+        : "所选已保存配置";
+      return {
+        adoptionNote,
+        rows: [
+          {
+            key: "affected_software",
+            label: "影响哪些软件",
+            value: `Codex（切换已保存配置；仅修改本机配置文件，${restartGuidanceSuffix("Codex", plan.restartExpectation)}）`,
+          },
+          {
+            key: "permission_scope",
+            label: "将开放哪些权限",
+            value: secretUnavailable
+              ? "仅计划更改 Codex 模型来源配置，不额外开放工具、MCP 或系统权限；当前暂时无法验证所需凭据。"
+              : "仅更改 Codex 模型来源配置，不额外开放工具、MCP 或系统权限；不会新增或更改登录凭据。",
+          },
+          {
+            key: "billing_source",
+            label: "将走哪份计费来源",
+            value: `当前计划指向${billingTarget}；无法核实实际付款身份与计费归属，请前往对应服务官方后台核对。`,
+            verificationStatus: "unverified",
+          },
+        ],
+      };
+    }
+    case "codex_provider_upsert_and_switch": {
+      const safeLabel = sanitizeDisplayLabel(plan.targetProviderName);
+      const billingTarget = safeLabel
+        ? `本次保存的配置「${safeLabel}」`
+        : "本次保存的 Codex 配置";
+      return {
+        adoptionNote,
+        rows: [
+          {
+            key: "affected_software",
+            label: "影响哪些软件",
+            value: `Codex（保存并切换为当前配置；仅修改本机配置文件，${restartGuidanceSuffix("Codex", plan.restartExpectation)}）`,
+          },
+          {
+            key: "permission_scope",
+            label: "将开放哪些权限",
+            value: secretUnavailable
+              ? "仅计划写入 Codex 模型来源配置，不额外开放工具、MCP 或系统权限；当前暂时无法验证所需凭据。"
+              : "仅写入 Codex 模型来源配置，不额外开放工具、MCP 或系统权限；不会更改官方账号登录凭据。",
+          },
+          {
+            key: "billing_source",
+            label: "将走哪份计费来源",
+            value: `当前计划指向${billingTarget}；无法核实实际付款身份与计费归属，请前往对应服务官方后台核对。`,
+            verificationStatus: "unverified",
+          },
+        ],
+      };
+    }
+    case "workbuddy_models_save": {
+      const safeHost = sanitizePublicServiceHost(plan.targetProviderName);
+      const billingTarget = safeHost
+        ? `服务 ${safeHost} 的模型配置`
+        : "所配置的 WorkBuddy 模型服务";
+      return {
+        adoptionNote,
+        rows: [
+          {
+            key: "affected_software",
+            label: "影响哪些软件",
+            value: `WorkBuddy（更新模型配置；仅修改本机配置文件，${restartGuidanceSuffix("WorkBuddy", plan.restartExpectation)}）`,
+          },
+          {
+            key: "permission_scope",
+            label: "将开放哪些权限",
+            value: secretUnavailable
+              ? "仅计划更新 WorkBuddy 本地模型配置与备份，不额外开放工具、MCP 或系统权限；当前暂时无法验证所需凭据。"
+              : "仅更新 WorkBuddy 本地模型配置与备份，不额外开放工具、MCP 或系统权限。",
+          },
+          {
+            key: "billing_source",
+            label: "将走哪份计费来源",
+            value: `当前计划指向${billingTarget}；无法核实实际付款身份与计费归属，请前往对应服务官方后台核对。`,
+            verificationStatus: "unverified",
+          },
+        ],
+      };
+    }
+    case "workbuddy_subscription_save":
+      return {
+        adoptionNote,
+        rows: [
+          {
+            key: "affected_software",
+            label: "影响哪些软件",
+            value: `WorkBuddy（更新模型配置与订阅关联；仅修改本机配置文件，${restartGuidanceSuffix("WorkBuddy", plan.restartExpectation)}）`,
+          },
+          {
+            key: "permission_scope",
+            label: "将开放哪些权限",
+            value: secretUnavailable
+              ? "仅计划更新 WorkBuddy 模型配置、备份与订阅关联，不额外开放工具、MCP 或系统权限；当前暂时无法验证所需凭据。"
+              : "仅更新 WorkBuddy 模型配置、备份与订阅关联，不额外开放工具、MCP 或系统权限；使用时需保持 FyAgent 运行。",
+          },
+          {
+            key: "billing_source",
+            label: "将走哪份计费来源",
+            value:
+              "当前计划指向本机已关联的订阅来源；无法核实实际付款身份与计费归属，请前往对应服务官方后台核对。",
+            verificationStatus: "unverified",
+          },
+        ],
+      };
+    default:
+      return assertNever(plan.operation);
   }
 }
 
@@ -295,13 +560,24 @@ function previewValidityLabel(plan: ChangePlan): string {
 }
 
 function createPreviewModel(plan: ChangePlan): ApplyPreviewModel {
-  const summary =
+  let summary: string;
+  if (
     plan.operation === "workbuddy_models_save" ||
     plan.operation === "workbuddy_subscription_save"
-      ? `保存 WorkBuddy 模型设置，服务地址为 ${plan.targetProviderName}。`
-      : plan.operation === "codex_provider_upsert_and_switch"
-        ? `保存 ${plan.targetProviderName} 并设为 Codex 当前 Provider。`
-        : `将 Codex 当前 Provider 切换为 ${plan.targetProviderName}。`;
+  ) {
+    const safeEndpoint = sanitizeEndpointDisplay(plan.targetProviderName);
+    summary = safeEndpoint
+      ? `保存 WorkBuddy 模型设置，服务地址为 ${safeEndpoint}。`
+      : "保存 WorkBuddy 模型设置。";
+  } else if (plan.operation === "codex_provider_upsert_and_switch") {
+    const safeName =
+      sanitizeDisplayLabel(plan.targetProviderName) ?? "所选配置";
+    summary = `保存 ${safeName} 并设为 Codex 当前 Provider。`;
+  } else {
+    const safeName =
+      sanitizeDisplayLabel(plan.targetProviderName) ?? "所选配置";
+    summary = `将 Codex 当前 Provider 切换为 ${safeName}。`;
+  }
   return {
     semantic: { summary },
     risk: {
@@ -315,7 +591,7 @@ function createPreviewModel(plan: ChangePlan): ApplyPreviewModel {
             ].includes(risk.code) || risk.severity !== "notice",
         )
         .map((risk, index) => ({
-          key: `${risk.code}-${String(index)}`,
+          key: `risk-${String(index)}`,
           label: riskLabel(risk.code),
           levelLabel: riskLevelLabel(risk.severity),
         })),
@@ -579,17 +855,71 @@ function terminalPresentation(
   }
 }
 
+function fallbackErrorPresentation(
+  code: string,
+): Pick<
+  ApplyPresentation,
+  "mode" | "tone" | "title" | "description" | "statusLabel"
+> {
+  switch (code) {
+    case "target_not_found":
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "未找到目标配置",
+        description: "目标配置可能已被移除或更改，请返回重新选择后再试。",
+        statusLabel: "配置不存在",
+      };
+    case "invalid_target":
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "当前目标无法预览",
+        description: "请检查所选目标配置后重试。",
+        statusLabel: "无法预览",
+      };
+    case "unsupported_operation":
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "暂不支持此项更改",
+        description: "请前往对应配置页完成修改。",
+        statusLabel: "暂不支持",
+      };
+    case "job_not_found":
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "未找到执行记录",
+        description: "请关闭后刷新页面检查当前配置。",
+        statusLabel: "记录不可用",
+      };
+    default:
+      return {
+        mode: "unknown",
+        tone: "unknown",
+        title: "暂时无法继续",
+        description: "请刷新页面后重试。",
+        statusLabel: "暂时不可用",
+      };
+  }
+}
+
 export function createApplyViewModel(
   plan: ChangePlan | null,
   job: ChangeJobSnapshot | null,
   { busy, error, reconciliation, nowMs = Date.now() }: ViewOptions,
 ): ApplyPresentation {
+  const authoritativeNoChange = !job && isAuthoritativeNoChangeError(error);
   const expired = plan ? plan.expiresAt * 1000 <= nowMs : false;
   const mustRegenerate =
-    expired ||
-    plan?.status === "consumed" ||
-    (error ? REGENERATE_ERRORS.has(error.code) : false);
-  const credentialError = describeChangePlanCredentialError(error?.code);
+    !authoritativeNoChange &&
+    (expired ||
+      plan?.status === "consumed" ||
+      (error ? REGENERATE_ERRORS.has(error.code) : false));
+  const credentialError = authoritativeNoChange
+    ? null
+    : describeChangePlanCredentialError(error?.code);
   const secretBlocked = credentialError !== null;
 
   const awaitingReconciliation =
@@ -615,37 +945,39 @@ export function createApplyViewModel(
       }
     : job
       ? terminalPresentation(job)
-      : secretBlocked
+      : authoritativeNoChange
         ? {
-            mode: "blocked" as const,
-            tone: "warning" as const,
-            title: credentialError.title,
-            description: credentialError.description,
-            statusLabel: credentialError.statusLabel,
+            mode: "preview" as const,
+            tone: "neutral" as const,
+            title: "当前配置已一致",
+            description: "当前设置已与目标一致，无需再次写入配置文件。",
+            statusLabel: "无净变化",
           }
-        : mustRegenerate
+        : secretBlocked
           ? {
-              mode: "regenerate" as const,
+              mode: "blocked" as const,
               tone: "warning" as const,
-              title: "预览已过期",
-              description: "请重新生成预览后再确认。",
-              statusLabel: "需要更新预览",
+              title: credentialError.title,
+              description: credentialError.description,
+              statusLabel: credentialError.statusLabel,
             }
-          : error
+          : mustRegenerate
             ? {
-                mode: "unknown" as const,
-                tone: "unknown" as const,
-                title: "暂时无法继续",
-                description: "请刷新页面后重试。",
-                statusLabel: "暂时不可用",
+                mode: "regenerate" as const,
+                tone: "warning" as const,
+                title: "预览已过期",
+                description: "请重新生成预览后再确认。",
+                statusLabel: "需要更新预览",
               }
-            : {
-                mode: "preview" as const,
-                tone: "neutral" as const,
-                title: "确认配置更改",
-                description: "确认后将自动备份并写入以下设置。",
-                statusLabel: "待确认",
-              };
+            : error
+              ? fallbackErrorPresentation(error.code)
+              : {
+                  mode: "preview" as const,
+                  tone: "neutral" as const,
+                  title: "确认配置更改",
+                  description: "确认后将自动备份并写入以下设置。",
+                  statusLabel: "待确认",
+                };
 
   const steps = (job?.steps ?? []).map((step, index) => ({
     key: `${step.kind}-${String(index)}`,
@@ -657,6 +989,7 @@ export function createApplyViewModel(
 
   const resources = (job?.resources ?? []).map(resourcePresentation);
   const canConfirm =
+    !authoritativeNoChange &&
     !!plan &&
     !job &&
     !busy &&
@@ -674,16 +1007,20 @@ export function createApplyViewModel(
         ? "配置已保存，但尚未在目标应用中测试。请新建会话检查。"
         : null,
     plan,
-    preview: plan ? createPreviewModel(plan) : null,
+    preview: plan && !authoritativeNoChange ? createPreviewModel(plan) : null,
     partialTruth: projectPartialTruth(job),
     steps,
     resources,
     canConfirm,
-    canRegenerate: !job && (mustRegenerate || secretBlocked),
+    canRegenerate:
+      !job && !authoritativeNoChange && (mustRegenerate || secretBlocked),
     regenerateLabel: mustRegenerate
       ? "重新生成预览"
       : (credentialError?.retryLabel ?? "重新生成预览"),
-    credentialAction: !job && credentialError ? credentialError.action : null,
+    credentialAction:
+      !job && !authoritativeNoChange && credentialError
+        ? credentialError.action
+        : null,
     confirmLabel: busy ? "正在应用…" : "应用更改",
   };
 }

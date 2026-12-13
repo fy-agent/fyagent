@@ -1,11 +1,14 @@
-import { useId, useRef, useState } from "react";
+import { type KeyboardEvent, useId, useRef, useState } from "react";
 
 import type { ChangeJobSnapshot, ChangePlan } from "../change-plans";
 import type { FileWriteTarget } from "../file-writes";
 import { FileWriteDisclosure } from "../controls/FileWriteDisclosure";
 import { Button } from "../../ui/Button";
+import { ChangePlanThreeLineSummary } from "./ChangePlanThreeLineSummary";
 import {
+  buildChangePlanThreeLineSummary,
   createApplyViewModel,
+  isAuthoritativeNoChangeError,
   type ApplyStepPresentation,
   type ApplyWorkspaceError,
   type CredentialErrorActionKind,
@@ -67,6 +70,25 @@ export function ApplyWorkspace({
   const [lockedPlanKey, setLockedPlanKey] = useState<string | null>(null);
   const confirmLocked = planKey !== null && lockedPlanKey === planKey;
   const view = createApplyViewModel(plan, job, { busy, error, reconciliation });
+  const authoritativeNoChange = !job && isAuthoritativeNoChangeError(error);
+  const threeLineSummary =
+    plan && view.preview && !job && !authoritativeNoChange
+      ? buildChangePlanThreeLineSummary(plan)
+      : null;
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (
+      event.key !== "Escape" ||
+      event.defaultPrevented ||
+      event.nativeEvent.isComposing ||
+      busy
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
+  };
 
   const handleConfirm = () => {
     if (
@@ -92,13 +114,18 @@ export function ApplyWorkspace({
       data-tone={view.tone}
       aria-labelledby={`${id}-title`}
       aria-busy={busy}
+      onKeyDown={handleKeyDown}
     >
       <header className="fy-apply-header">
         <div>
           <p className="fy-apply-eyebrow">配置确认</p>
           <h2 id={`${id}-title`}>{view.title}</h2>
           <p
-            aria-live={view.mode === "blocked" || error ? "polite" : undefined}
+            aria-live={
+              view.mode === "blocked" || error || authoritativeNoChange
+                ? "polite"
+                : undefined
+            }
           >
             {view.description}
           </p>
@@ -107,6 +134,13 @@ export function ApplyWorkspace({
           {view.statusLabel}
         </span>
       </header>
+
+      {threeLineSummary ? (
+        <ChangePlanThreeLineSummary
+          headingId={`${id}-summary`}
+          summary={threeLineSummary}
+        />
+      ) : null}
 
       {view.preview && !job && writeTargets ? (
         <section className="fy-apply-pane" aria-label="文件与备份">
@@ -174,6 +208,10 @@ export function ApplyWorkspace({
             </dl>
           </details>
         </div>
+      ) : !job && authoritativeNoChange ? (
+        <p className="fy-apply-empty fy-apply-no-change" role="status">
+          当前配置已与目标一致，没有需要写入的净变化。
+        </p>
       ) : !job ? (
         <p className="fy-apply-empty">还没有可确认的配置预览。</p>
       ) : null}
@@ -279,7 +317,7 @@ export function ApplyWorkspace({
             {view.regenerateLabel}
           </Button>
         ) : null}
-        {!job && !view.canRegenerate ? (
+        {!job && !view.canRegenerate && !authoritativeNoChange && plan ? (
           <Button
             className="fy-control-button-primary"
             onClick={handleConfirm}

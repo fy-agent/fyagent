@@ -6,7 +6,11 @@ import {
   parseChangeJobSnapshot,
   parseChangePlan,
 } from "@/shared/features/change-plans";
-import { createApplyViewModel } from "@/shared/features/change-plans-ui/view-model";
+import {
+  buildChangePlanThreeLineSummary,
+  createApplyViewModel,
+  isAuthoritativeNoChangeError,
+} from "@/shared/features/change-plans-ui/view-model";
 import {
   changeJobWire,
   changePlanUpsertWire,
@@ -299,5 +303,178 @@ describe("Change Plan strict wire parsers", () => {
     expect(view.preview?.recovery.interruptionLabel).toContain(
       "不会自动再次修改",
     );
+  });
+
+  it.each([
+    ["codex_provider_switch", changePlanWire, "Codex"],
+    ["codex_provider_upsert_and_switch", changePlanUpsertWire, "Codex"],
+    ["workbuddy_models_save", changePlanWorkBuddyWire, "WorkBuddy"],
+    [
+      "workbuddy_subscription_save",
+      changePlanWorkBuddySubscriptionWire,
+      "WorkBuddy",
+    ],
+  ] as const)(
+    "builds deterministic three-line summary for %s without guessing payment identity",
+    (_op, planFixture, expectedSoftware) => {
+      const summary = buildChangePlanThreeLineSummary(planFixture);
+      expect(summary.rows).toHaveLength(3);
+      expect(summary.rows.map((row) => row.label)).toEqual([
+        "影响哪些软件",
+        "将开放哪些权限",
+        "将走哪份计费来源",
+      ]);
+      expect(summary.rows[0].value).toContain(expectedSoftware);
+      expect(summary.rows[1].value).toContain("不额外开放");
+      expect(summary.rows[2].verificationStatus).toBe("unverified");
+      expect(summary.rows[2].value).toContain("无法核实");
+      expect(summary.rows[2].value).toContain("官方");
+      expect(summary.rows[2].value).toContain("核对");
+      expect(summary.adoptionNote).toContain("核对");
+      expect(summary.rows[2].value).not.toContain("127.0.0.1");
+    },
+  );
+
+  it("reflects secret_dependency_unavailable and restartExpectation accurately in the three-line summary", () => {
+    const summary = buildChangePlanThreeLineSummary({
+      ...changePlanWire,
+      restartExpectation: "unknown",
+      secretCapability: "secret_dependency_unavailable",
+    });
+    expect(summary.rows[0].value).toContain("是否需要重启");
+    expect(summary.rows[1].value).toContain("暂时无法验证");
+    expect(summary.rows[2].verificationStatus).toBe("unverified");
+  });
+
+  it("redacts paths, tokens, internal IDs, arbitrary risks, and raw errors from summary and view model", () => {
+    const unsafePlan = {
+      ...changePlanUpsertWire,
+      planId: "secret-plan-id-999",
+      targetProviderId: "internal-target-id-888",
+      targetProviderName:
+        "sk-live-secret987654321 /Users/alice/.codex/config.toml",
+      planDigest: "c".repeat(64),
+      baselineDigest: "d".repeat(64),
+      dbBaselineProviderId: "db-baseline-internal-777",
+      deviceBaselineProviderId: "device-baseline-internal-666",
+      currentProviderCode: "opaque_current_code_555",
+      targetProviderCode: "opaque_target_code_444",
+      evidenceNote: "internal_evidence_note_333",
+      risks: [
+        { code: "arbitrary_raw_risk_code_222", severity: "raw_severity_111" },
+      ],
+    };
+    const summaryText = JSON.stringify(
+      buildChangePlanThreeLineSummary(unsafePlan),
+    );
+    const { plan: _rawPlan, ...projectedView } = createApplyViewModel(
+      unsafePlan,
+      null,
+      {
+        busy: false,
+        error: null,
+        nowMs: unsafePlan.createdAt * 1000,
+      },
+    );
+    void _rawPlan;
+    const viewText = JSON.stringify(projectedView);
+    const errorViewText = JSON.stringify(
+      createApplyViewModel(null, null, {
+        busy: false,
+        error: {
+          code: "internal",
+          message: "raw sqlite failure /Users/alice/db sk-secret000111222",
+        },
+      }),
+    );
+
+    for (const forbidden of [
+      "sk-live-secret987654321",
+      "/Users/alice/.codex/config.toml",
+      "secret-plan-id-999",
+      "internal-target-id-888",
+      "c".repeat(64),
+      "d".repeat(64),
+      "db-baseline-internal-777",
+      "device-baseline-internal-666",
+      "opaque_current_code_555",
+      "opaque_target_code_444",
+      "internal_evidence_note_333",
+      "arbitrary_raw_risk_code_222",
+      "raw_severity_111",
+    ]) {
+      expect(summaryText).not.toContain(forbidden);
+      expect(viewText).not.toContain(forbidden);
+    }
+    expect(errorViewText).not.toContain("raw sqlite failure");
+    expect(errorViewText).not.toContain("/Users/alice/db");
+    expect(errorViewText).not.toContain("sk-secret000111222");
+
+    const workbuddyWithSecretUrl = {
+      ...changePlanWorkBuddyWire,
+      targetProviderName:
+        "https://user:topsecret@api.example.test/v1?api_key=sk-secret123456",
+    };
+    const wbSummary = JSON.stringify(
+      buildChangePlanThreeLineSummary(workbuddyWithSecretUrl),
+    );
+    const { plan: _rawWbPlan, ...projectedWbView } = createApplyViewModel(
+      workbuddyWithSecretUrl,
+      null,
+      {
+        busy: false,
+        error: null,
+        nowMs: workbuddyWithSecretUrl.createdAt * 1000,
+      },
+    );
+    void _rawWbPlan;
+    const wbView = JSON.stringify(projectedWbView);
+    for (const leaked of ["topsecret", "api_key", "sk-secret123456"]) {
+      expect(wbSummary).not.toContain(leaked);
+      expect(wbView).not.toContain(leaked);
+    }
+    expect(wbSummary).toContain("api.example.test");
+  });
+
+  it("treats only authoritative target_already_current as no-change and never guesses from matching provider or digest", () => {
+    expect(
+      isAuthoritativeNoChangeError({ code: "target_already_current" }),
+    ).toBe(true);
+    expect(isAuthoritativeNoChangeError({ code: "stale" })).toBe(false);
+    expect(isAuthoritativeNoChangeError(null)).toBe(false);
+
+    const noChangeView = createApplyViewModel(changePlanWire, null, {
+      busy: false,
+      error: { code: "target_already_current" },
+      nowMs: changePlanWire.createdAt * 1000,
+    });
+    expect(noChangeView.canConfirm).toBe(false);
+    expect(noChangeView.canRegenerate).toBe(false);
+    expect(noChangeView.preview).toBeNull();
+    expect(noChangeView.statusLabel).toBe("无净变化");
+
+    const identicalDigest = "e".repeat(64);
+    const sameProviderAndDigestPlan = {
+      ...changePlanUpsertWire,
+      targetProviderId: "same-provider",
+      dbBaselineProviderId: "same-provider",
+      deviceBaselineProviderId: "same-provider",
+      currentProviderCode: "same_code",
+      targetProviderCode: "same_code",
+      baselineDigest: identicalDigest,
+      planDigest: identicalDigest,
+    };
+    const confirmableView = createApplyViewModel(
+      sameProviderAndDigestPlan,
+      null,
+      {
+        busy: false,
+        error: null,
+        nowMs: sameProviderAndDigestPlan.createdAt * 1000,
+      },
+    );
+    expect(confirmableView.mode).toBe("preview");
+    expect(confirmableView.canConfirm).toBe(true);
+    expect(confirmableView.preview).not.toBeNull();
   });
 });
