@@ -323,3 +323,28 @@ fn malformed_managed_legacy_options_are_not_valid_provider_fields() {
         Evidence::InvalidFile
     );
 }
+#[test]
+fn opencode_v2_alias_requires_the_same_actual_model_and_enabled_state() {
+    let native = json!({"providers":{"fixture-id":{"package":"fixture-package","models":{"m":{"name":"M","modelID":"first","disabled":false}}}}});
+    let db = db_with_provider("opencode", native.clone());
+    assert_eq!(
+        check(&db, AgentCatalogId::OpenCode, &native.to_string())
+            .configuration
+            .evidence,
+        Evidence::FieldsMatch
+    );
+    for (field, value) in [
+        ("modelID", json!("changed")),
+        ("disabled", json!(true)),
+        ("package", json!("other")),
+    ] {
+        let mut edited = native.clone();
+        edited["providers"]["fixture-id"]["models"]["m"][field] = value;
+        assert_eq!(
+            check(&db, AgentCatalogId::OpenCode, &edited.to_string())
+                .configuration
+                .evidence,
+            Evidence::FieldsChanged
+        );
+    }
+}

@@ -187,7 +187,7 @@ pub(crate) fn resolved_parent(parent: &Path) -> Result<PathBuf, AppError> {
     Ok(resolved)
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Identity(u64, u64);
 
 impl Identity {

@@ -514,6 +514,33 @@ pub(crate) struct ExportDestination {
 }
 
 impl ExportDestination {
+    /// Pin a single bounded file chosen by the native rules dialog. The
+    /// encrypted rules ledger owns its managed preimage. Do not copy unrelated
+    /// handwritten bytes or withdrawn rules to a sibling backup in the repo.
+    pub(crate) fn capture_rules(
+        path: &Path,
+    ) -> Result<(Self, Identity, Option<Vec<u8>>), AppError> {
+        validate_user_file_path(path)?;
+        let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, false)?;
+        let directory = Identity::of(&parent.handle).map_err(|e| AppError::io(path, e))?;
+        let original = parent.identity(path)?;
+        let bytes = recovery::read_at(&parent, path, 1024 * 1024)?;
+        if parent.identity(path)? != original || original.is_some() != bytes.is_some() {
+            return Err(invalid_path());
+        }
+        let hash = recovery::digest(bytes.as_deref());
+        Ok((
+            Self {
+                path: path.into(),
+                parent,
+                original,
+                hash,
+            },
+            directory,
+            bytes,
+        ))
+    }
+
     pub(crate) fn capture(path: &Path, confirmed: bool) -> Result<Self, ExportFailure> {
         let capture = || -> Result<Self, AppError> {
             validate_user_file_path(path)?;
@@ -535,6 +562,79 @@ impl ExportDestination {
             return Err(ExportFailure::ConfirmationRequired);
         }
         Ok(destination)
+    }
+
+    pub(crate) fn file_identity(&self) -> Option<Identity> {
+        self.original
+    }
+
+    /// Journal the identity of the exclusive staging file before it contains
+    /// any project text. The descriptor stays pinned through publication.
+    pub(crate) fn publish_rules(
+        self,
+        data: &[u8],
+        record: impl FnOnce(RuleStage) -> Result<(), AppError>,
+    ) -> Result<PathBuf, ExportFailure> {
+        self.stage_rules(data, record)?
+            .commit_export(data, StagedWrite::sync_directory)
+    }
+
+    pub(crate) fn stage_rules(
+        self,
+        data: &[u8],
+        record: impl FnOnce(RuleStage) -> Result<(), AppError>,
+    ) -> Result<StagedWrite, ExportFailure> {
+        stage_recorded(
+            &self.path,
+            data,
+            false,
+            self.parent,
+            self.original,
+            self.hash,
+            |s| {
+                record(RuleStage {
+                    leaf: s
+                        .tmp
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or_else(invalid_path)?
+                        .to_owned(),
+                    identity: s.temporary,
+                    expected: s.temporary_hash.clone().ok_or_else(invalid_path)?,
+                })
+            },
+        )
+        .map_err(export_stage_error)
+    }
+
+    pub(crate) fn clear_rule_stage(&self, stage: &RuleStage) -> Result<(), AppError> {
+        let leaf = Path::new(&stage.leaf);
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(invalid_path)?;
+        if leaf.file_name() != Some(leaf.as_os_str())
+            || !stage.leaf.starts_with(&format!("{name}.tmp."))
+        {
+            return Err(invalid_path());
+        }
+        let tmp = self.parent.resolved.join(leaf);
+        self.parent
+            .verify(self.path.parent().ok_or_else(invalid_path)?)?;
+        let Some(identity) = self.parent.identity(&tmp)? else {
+            return Ok(());
+        };
+        if identity != stage.identity
+            || pinned_digest(&self.parent, &tmp)?.as_deref() != Some(stage.expected.as_str())
+        {
+            return Err(invalid_path());
+        }
+        self.parent.remove_checked(&tmp, identity)?;
+        if self.parent.identity(&tmp)?.is_some() {
+            return Err(invalid_path());
+        }
+        Ok(())
     }
 
     pub(crate) fn publish(self, data: &[u8]) -> Result<PathBuf, ExportFailure> {
@@ -718,6 +818,14 @@ fn pinned_digest(parent: &Parent, path: &Path) -> Result<Option<String>, AppErro
     Ok(recovery::digest(bytes.as_deref()))
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuleStage {
+    leaf: String,
+    identity: Identity,
+    expected: String,
+}
+
 fn stage_at(
     path: &Path,
     data: &[u8],
@@ -725,6 +833,20 @@ fn stage_at(
     parent: Parent,
     original: Option<Identity>,
     original_hash: Option<String>,
+) -> Result<StagedWrite, AppError> {
+    stage_recorded(path, data, private, parent, original, original_hash, |_| {
+        Ok(())
+    })
+}
+
+fn stage_recorded(
+    path: &Path,
+    data: &[u8],
+    private: bool,
+    parent: Parent,
+    original: Option<Identity>,
+    original_hash: Option<String>,
+    record: impl FnOnce(&StagedWrite) -> Result<(), AppError>,
 ) -> Result<StagedWrite, AppError> {
     parent.verify(path.parent().ok_or_else(invalid_path)?)?;
     let file_name = path
@@ -790,6 +912,7 @@ fn stage_at(
         parent,
     };
     let write = || -> Result<(), AppError> {
+        record(&staged)?;
         file.write_all(data)
             .map_err(|e| AppError::io(&staged.tmp, e))?;
         #[cfg(target_os = "macos")]

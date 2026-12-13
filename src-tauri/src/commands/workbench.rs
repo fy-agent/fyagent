@@ -235,3 +235,56 @@ pub(crate) async fn inspect_workbench_context(
 ) -> Result<serde_json::Value> {
     run(window, scope, move |_, _, ctx| ctx.inspect_context(request)).await
 }
+
+#[tauri::command]
+pub(crate) async fn preview_workbench_rules(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: memory::rules::Select,
+) -> Result<serde_json::Value> {
+    use tauri_plugin_dialog::DialogExt;
+    run(window, scope, move |window, host, ctx| {
+        focus(&window, false)?;
+        let mut slot = host
+            .rules_preview
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        *slot = None;
+        let Some(dir) = window
+            .dialog()
+            .file()
+            .set_title("选择项目所在文件夹，先预览规则")
+            .blocking_pick_folder()
+        else {
+            return Ok(serde_json::Value::Null);
+        };
+        let path = dir.into_path().map_err(|_| UnsafeInput)?;
+        let (plan, view) = ctx.preview_rules(&path, request)?;
+        *slot = Some(plan);
+        Ok(view)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn confirm_workbench_rules(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: memory::rules::Confirm,
+) -> Result<serde_json::Value> {
+    run(window, scope, move |window, host, ctx| {
+        let _guard = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        focus(&window, false)?;
+        let plan = host
+            .rules_preview
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?
+            .take()
+            .ok_or(RewriteError::Stale)?;
+        ctx.confirm_rules(plan, request)
+    })
+    .await
+}

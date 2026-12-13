@@ -6,6 +6,8 @@ commands.allow = [
   "submit_workbench_task",
   "read_workbench_memory",
   "update_workbench_memory",
+  "preview_workbench_rules",
+  "confirm_workbench_rules",
   "inspect_workbench_context",
   "read_workbench_review",
   "acknowledge_workbench_review",

@@ -47,6 +47,8 @@ mod traework;
 mod xai_oauth;
 
 mod agent_install_readiness;
+mod state_diagnostics;
+pub(crate) use state_diagnostics::*;
 mod lightweight;
 mod managed_auth;
 mod updater;

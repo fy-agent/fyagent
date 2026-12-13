@@ -1,5 +1,6 @@
 //! The encrypted profile owns accepted text, review drafts, revocation floors
 //! and cleanup receipts. A business database restore cannot replace them.
+pub(crate) mod rules;
 use super::*;
 use crate::services::{external_agents::AgentCatalogId, memory_policy as policy};
 use policy::{Capture, Confidence, Expiry, ForgetJob, MemoryItem, Origin, Scope, UserScope};
@@ -28,6 +29,8 @@ pub(super) struct Library {
     pub(super) items: Vec<MemoryItem>,
     pub(super) floors: policy::Floors,
     jobs: Vec<Cleanup>,
+    #[serde(default)]
+    links: Vec<rules::Link>,
 }
 pub(super) struct Loaded {
     pub(super) library: Library,
@@ -162,13 +165,18 @@ impl Library {
         let index = self.locate(project, id, version)?;
         let item = &self.items[index];
         let agents = access(item, project).ok_or(Stale)?.1;
-        let targets = agents
+        let mut targets: BTreeSet<_> = agents
             .iter()
             .map(|agent| policy::Target::Projection {
                 agent: agent.clone(),
                 id: item.id.clone(),
             })
             .collect();
+        for link in &self.links {
+            if let Some(target) = link.projection(project, id)? {
+                targets.insert(target);
+            }
+        }
         let mut change =
             policy::revoke(item, version, &mut self.floors, action).map_err(|_| Stale)?;
         change.job.discover(&targets).map_err(|_| Storage)?;
@@ -270,6 +278,21 @@ impl Library {
                 }
                 item.paused = paused;
                 item.revision = item.revision.checked_add(1).ok_or(Storage)?;
+                if paused {
+                    let mut targets = BTreeSet::new();
+                    for link in &self.links {
+                        if let Some(target) = link.projection(project, id)? {
+                            targets.insert(target);
+                        }
+                    }
+                    if !targets.is_empty() {
+                        self.jobs.push(Cleanup {
+                            project,
+                            job: ForgetJob::pause_projections(item, &targets)
+                                .map_err(|_| Storage)?,
+                        });
+                    }
+                }
             }
             Change::RetryCleanup => {}
         }
@@ -328,6 +351,13 @@ impl Workspace {
         Ok(reread)
     }
     fn memory_view(&self, doc: &Loaded) -> Result<Value> {
+        fn origin(value: Origin) -> Result<&'static str> {
+            match value {
+                Origin::Manual => Ok("manual"),
+                Origin::Repository => Ok("repository"),
+                _ => Err(Storage),
+            }
+        }
         let library = &doc.library;
         let t = timestamp();
         let mut captures = Vec::new();
@@ -337,7 +367,7 @@ impl Workspace {
             }
             let c = &d.capture;
             c.validate(t, &library.floors).map_err(|_| Storage)?;
-            captures.push(json!({"id":c.id,"version":c.revision,"text":c.text,"origin":"manual","locator":c.source.locator,"capturedAtMs":c.source.captured_at*1000,"confidence":"unknown","reviewDue":c.review_due(t)}));
+            captures.push(json!({"id":c.id,"version":c.revision,"text":c.text,"origin":origin(c.source.origin)?,"locator":c.source.locator,"capturedAtMs":c.source.captured_at*1000,"confidence":"unknown","reviewDue":c.review_due(t)}));
         }
         let mut items = Vec::new();
         for item in &library.items {
@@ -351,16 +381,36 @@ impl Workspace {
                 Expiry::Manual => None,
                 Expiry::Until(v) => Some(v),
             };
-            items.push(json!({"id":item.id,"version":item.revision,"text":item.text,"origin":"manual","locator":item.source.locator,"capturedAtMs":item.source.captured_at*1000,"confidence":"user_confirmed","scope":scope,"allowedAgents":agents,"expiresAtMs":expiry.map(|v|v*1000),"ruleKey":item.rule_key,"paused":item.paused,"expired":expiry.is_some_and(|v|v<=t)}));
+            items.push(json!({"id":item.id,"version":item.revision,"text":item.text,"origin":origin(item.source.origin)?,"locator":item.source.locator,"capturedAtMs":item.source.captured_at*1000,"confidence":"user_confirmed","scope":scope,"allowedAgents":agents,"expiresAtMs":expiry.map(|v|v*1000),"ruleKey":item.rule_key,"paused":item.paused,"expired":expiry.is_some_and(|v|v<=t)}));
         }
         let pending = library
             .jobs
             .iter()
             .filter(|j| j.project == self.id && !j.job.complete())
             .count();
-        Ok(
-            json!({"scope":self.scope,"revision":doc.revision,"captures":captures,"items":items,"cleanupPending":pending}),
-        )
+        let mut view = json!({"scope":self.scope,"revision":doc.revision,"captures":captures,"items":items,"cleanupPending":pending});
+        if pending > 0 {
+            let mut details = Vec::new();
+            for cleanup in library
+                .jobs
+                .iter()
+                .filter(|j| j.project == self.id && !j.job.complete())
+            {
+                for receipt in cleanup.job.receipts() {
+                    if let Some(detail) = library
+                        .links
+                        .iter()
+                        .find_map(|l| l.receipt(self.id, receipt))
+                    {
+                        details.push(detail);
+                    }
+                }
+            }
+            if !details.is_empty() {
+                view["cleanupTargets"] = Value::Array(details);
+            }
+        }
+        Ok(view)
     }
     pub(crate) fn memory(&self) -> Result<Value> {
         self.memory_view(&self.load_memory()?)
@@ -370,13 +420,18 @@ impl Workspace {
         if request.expected_revision != doc.revision {
             return Err(Stale);
         }
+        let start = if matches!(request.change, Change::RetryCleanup) {
+            0
+        } else {
+            doc.library.jobs.len()
+        };
         doc.library.apply(self.id, request.change)?;
         let mut saved = self.write_memory(&mut doc)?;
         // Revocation is already durable. A crash between these two commits
         // leaves an outstanding job, never a reusable permission.
         let mut changed = false;
         let library = &mut saved.library;
-        for cleanup in &mut library.jobs {
+        for cleanup in library.jobs.iter_mut().skip(start) {
             let job = &mut cleanup.job;
             if cleanup.project != self.id || job.complete() {
                 continue;
@@ -385,8 +440,21 @@ impl Workspace {
             let targets: BTreeSet<_> = job.receipts().iter().map(|r| r.target.clone()).collect();
             job.discover(&targets).map_err(|_| Storage)?;
             for target in targets {
-                // Only app-owned, computed projections can be verified here.
-                // A file or cache needs a separate authoritative observation.
+                if let policy::Target::ManagedBlock {
+                    agent,
+                    id: target_id,
+                } = &target
+                {
+                    if !self.active() {
+                        return Err(PendingVerification);
+                    }
+                    let seen =
+                        rules::clean(self, &mut library.links, self.id, target_id, &id, agent);
+                    job.record(&id, job.generation, &target, seen)
+                        .map_err(|_| Storage)?;
+                    changed = true;
+                    continue;
+                }
                 if let policy::Target::Projection {
                     agent,
                     id: target_id,
@@ -442,6 +510,27 @@ mod tests {
             w,
             json!({"kind":"confirm","id":entry["id"],"version":entry["version"],"text":text,"scope":scope,"allowedAgents":["codex","claude-code"],"expiresAtMs":null,"ruleKey":"语气"}),
         )
+    }
+    #[test]
+    #[serial_test::serial]
+    fn memory513_file_provenance_is_never_relabelled_as_manual() {
+        let root = tempfile::tempdir().unwrap();
+        let _home = TestHomeGuard::set(root.path());
+        let w = workspace("https://primary.invalid");
+        apply(&w, json!({"kind":"capture","text":"只读文件规则"}));
+        let mut state = w.load_memory().unwrap();
+        let source = &mut state.library.drafts[0].capture.source;
+        source.origin = Origin::Repository;
+        source.locator = "AGENTS.md · 受管区段".into();
+        let saved = w.write_memory(&mut state).unwrap();
+        let capture = w.memory_view(&saved).unwrap()["captures"][0].clone();
+        assert_eq!(capture["origin"], "repository");
+        let after = apply(
+            &w,
+            json!({"kind":"confirm","id":capture["id"],"version":1,"text":capture["text"],"scope":"project","allowedAgents":["codex"],"expiresAtMs":null,"ruleKey":null}),
+        );
+        assert_eq!(after["items"][0]["origin"], "repository");
+        assert_eq!(after["items"][0]["locator"], capture["locator"]);
     }
     #[test]
     #[serial_test::serial]

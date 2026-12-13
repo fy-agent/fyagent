@@ -371,9 +371,23 @@ fn opencode_fields(fragment: &Value, format: OpenCodeConfigFormat) -> Option<Fie
         }
     }
     if let Some(models) = fragment.get("models") {
-        let mut ids: Vec<_> = models.as_object()?.keys().cloned().collect();
-        ids.sort();
-        fields.insert("models", Value::from(ids));
+        // An alias can retain its key while switching models or being disabled.
+        // Compare only routing facts in memory, never serialize a model body.
+        let mut routes = BTreeMap::new();
+        for (id, model) in models.as_object()? {
+            let model = model.as_object()?;
+            let mut route = BTreeMap::new();
+            for key in ["modelID", "package", "id"] {
+                if let Some(value) = model.get(key) {
+                    route.insert(key, Value::from(value.as_str()?));
+                }
+            }
+            if let Some(disabled) = model.get("disabled") {
+                route.insert("disabled", Value::Bool(disabled.as_bool()?));
+            }
+            routes.insert(id, route);
+        }
+        fields.insert("models", serde_json::to_value(routes).ok()?);
     }
     Some(fields)
 }

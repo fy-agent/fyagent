@@ -3,6 +3,7 @@ identifier = "allow-external-agent-observe"
 description = "Allows the main local webview to read the static external-agent catalog and privacy-safe observations."
 commands.allow = [
   "get_agent_catalog",
+  "read_state_diagnostics",
   "get_external_agent_status",
   "get_qoderwork_hooks",
 ]

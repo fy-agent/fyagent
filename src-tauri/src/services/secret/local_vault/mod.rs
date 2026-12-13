@@ -277,6 +277,20 @@ impl LocalEncryptedVaultBackend {
         s.expire((self.clock)());
         Ok(())
     }
+    // A passive observation must not open storage, acquire a file lock,
+    // extend the idle deadline or expose any protected material.
+    pub(crate) fn diagnostic_locked(&self) -> Option<bool> {
+        let state = self.state.try_lock().ok()?;
+        let Some(active) = &state.open else {
+            return Some(true);
+        };
+        let now = (self.clock)();
+        Some(
+            active.last_activity.elapsed() >= state.idle
+                || now < active.last_wall
+                || now.saturating_sub(active.last_wall) >= state.idle.as_secs(),
+        )
+    }
     pub(crate) fn status(&self) -> Result<VaultStatus, VaultError> {
         let mut s = self.state();
         if matches!(std::fs::symlink_metadata(&self.root),Err(e) if e.kind()==std::io::ErrorKind::NotFound)

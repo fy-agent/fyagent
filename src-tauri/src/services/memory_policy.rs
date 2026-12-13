@@ -509,6 +509,32 @@ pub(crate) struct ForgetJob {
 }
 
 impl ForgetJob {
+    pub(crate) fn pause_projections(
+        item: &MemoryItem,
+        targets: &BTreeSet<Target>,
+    ) -> Result<Self, PolicyError> {
+        if !item.paused
+            || !matches!(item.scope, Scope::User(_))
+            || targets
+                .iter()
+                .any(|t| !matches!(t, Target::ManagedBlock { .. }))
+        {
+            return Err(Invalid);
+        }
+        let mut job = Self {
+            item_id: item.id.clone(),
+            generation: Generation {
+                revision: item.revision,
+                restore: 0,
+            },
+            delta: Delta::All,
+            receipts: Vec::new(),
+            enumerated: false,
+        };
+        job.discover(targets)?;
+        Ok(job)
+    }
+
     /// On snapshot restore, old absence proofs are no longer authoritative.
     /// Keep known targets even if a restored binding inventory omits them.
     pub(crate) fn recheck_after_restore(&mut self) -> Result<(), PolicyError> {

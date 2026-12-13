@@ -251,7 +251,12 @@ impl Workspace {
             .map_err(storage)?
             .value
             .ok_or(Storage)?;
-        if record.observed(existing_journal().as_ref()) != Some(Receipt::Failed) {
+        if record.observed(existing_journal().as_ref()) != Some(Receipt::Failed)
+            && store::read::<Option<Uuid>>(&self.reviewed_key(id))
+                .map_err(storage)?
+                .value
+                != Some(id)
+        {
             return Ok(None);
         }
         let Some(previous) = record.previous_review else {

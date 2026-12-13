@@ -732,3 +732,47 @@ async fn task510_definite_rejection_preserves_previous_review_across_restart() {
     }
     assert!(seen.try_recv().is_err());
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn task510_manually_checked_unknown_keeps_the_previous_unconfirmed_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let w = workspace(&url);
+    let source = w.source().unwrap().unwrap().selection().revision;
+    let t = now();
+    let submit = |request_id, text: &str| {
+        w.submit(
+            main_focus(),
+            Submission {
+                request_id,
+                prompt_text: text.into(),
+                explicit_user_dispatch: true,
+                source_revision: source.clone(),
+                environment: delivery::Environment::Ready,
+                context: None,
+                interactive_at_ms: t,
+            },
+        )
+    };
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    submit(first, "已完成").unwrap();
+    assert!(matches!(
+        submit(second, "incomplete"),
+        Err(PendingVerification)
+    ));
+    w.acknowledge(Acknowledge {
+        request_id: second,
+        explicit_user_review: true,
+    })
+    .unwrap();
+    let reopened = Workspace::open(w.db.clone()).unwrap();
+    let view = serde_json::to_value(reopened.review().unwrap().unwrap()).unwrap();
+    assert_eq!(view["requestId"], first.to_string());
+    assert_eq!(view["interactiveAtMs"], t);
+    assert_eq!(view["completed"]["outputText"], "改后");
+    assert_eq!(seen.try_recv().unwrap()["input"], "已完成");
+    assert_eq!(seen.try_recv().unwrap()["input"], "incomplete");
+    assert!(seen.try_recv().is_err());
+}

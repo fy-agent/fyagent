@@ -117,7 +117,7 @@ thread_local! {
     static USER_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn as_user<R>(operation: impl FnOnce() -> Result<R, AppError>) -> Result<R, AppError> {
+pub(super) fn as_user<R>(operation: impl FnOnce() -> Result<R, AppError>) -> Result<R, AppError> {
     #[cfg(test)]
     let _scope = {
         struct Restore(bool);

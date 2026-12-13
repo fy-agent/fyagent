@@ -274,3 +274,20 @@ fn admission_fails_before_any_encrypted_entry_is_published() {
         Err(VaultError::Missing)
     );
 }
+
+#[test]
+fn state_diagnostics_local_lock_observation_never_creates_or_unlocks_storage() {
+    let (dir, b) = root();
+    assert_eq!(b.diagnostic_locked(), Some(true));
+    assert!(!dir.path().join("vault").exists());
+    let (_dir, b) = opened();
+    let last = b.state().open.as_ref().unwrap().last_activity;
+    assert_eq!(b.diagnostic_locked(), Some(false));
+    {
+        let state = b.state();
+        assert_eq!(state.open.as_ref().unwrap().last_activity, last);
+        assert_eq!(b.diagnostic_locked(), None);
+    }
+    b.lock();
+    assert_eq!(b.diagnostic_locked(), Some(true));
+}
