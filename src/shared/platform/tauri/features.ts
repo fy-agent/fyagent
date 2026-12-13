@@ -142,6 +142,10 @@ export function createTauriFeaturePorts(): FeaturePorts {
     },
     agentAuth: createAgentAuthPort(),
     experimentalSubscriptions: {
+      listBindings: async () =>
+        (await experimentalSubscriptions()).listBindings(),
+      pause: async (target) =>
+        (await experimentalSubscriptions()).pause(target),
       disconnect: async (target) =>
         (await experimentalSubscriptions()).disconnect(target),
       get: async () => (await experimentalSubscriptions()).get(),

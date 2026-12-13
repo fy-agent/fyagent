@@ -112,7 +112,21 @@ export interface ExperimentalSubscriptionDisconnectResult {
   restored: boolean;
 }
 
+export interface ExperimentalSubscriptionBinding {
+  target: ExperimentalSubscriptionTarget;
+  provider: ExperimentalSubscriptionProvider;
+  status: "active" | "paused" | "unknown";
+}
+
+export interface ExperimentalSubscriptionPauseResult {
+  paused: boolean;
+}
+
 export interface ExperimentalSubscriptionsPort {
+  listBindings(): Promise<ExperimentalSubscriptionBinding[]>;
+  pause(
+    target: ExperimentalSubscriptionTarget,
+  ): Promise<ExperimentalSubscriptionPauseResult>;
   disconnect(
     target: ExperimentalSubscriptionTarget,
   ): Promise<ExperimentalSubscriptionDisconnectResult>;

@@ -7,12 +7,15 @@ import {
 import { isChangeSnapshotId } from "../../../features/change-snapshots";
 import {
   assertAcceptExperimentalSubscriptionRequest,
+  EXPERIMENTAL_SUBSCRIPTION_TARGETS,
   experimentalSubscriptionErrorCode,
   isConsentId,
   isExperimentalManagedAccountId,
+  isExperimentalSubscriptionProvider,
   isExperimentalSubscriptionTarget,
   parseExperimentalSubscriptionConsent,
   parseExperimentalSubscriptionsSnapshot,
+  type ExperimentalSubscriptionBinding,
   type ExperimentalSubscriptionsPort,
   type XaiManagedModelsScope,
 } from "../../../features/experimental-subscriptions";
@@ -260,6 +263,61 @@ export async function invokeCreateWorkBuddySubscriptionPlan(
 
 export function createExperimentalSubscriptionsPort(): ExperimentalSubscriptionsPort {
   return {
+    async listBindings() {
+      let result: unknown;
+      try {
+        result = await invoke<unknown>(
+          "list_experimental_subscription_bindings",
+        );
+      } catch {
+        throw new Error("Experimental subscription bindings are unavailable");
+      }
+      if (
+        !Array.isArray(result) ||
+        result.length > EXPERIMENTAL_SUBSCRIPTION_TARGETS.length
+      ) {
+        throw new Error("Invalid experimental subscription bindings");
+      }
+      const seen = new Set<string>();
+      return result.map((entry): ExperimentalSubscriptionBinding => {
+        if (
+          !isRecord(entry) ||
+          !hasExactKeys(entry, ["target", "provider", "status"]) ||
+          !isExperimentalSubscriptionTarget(entry.target) ||
+          seen.has(entry.target) ||
+          !isExperimentalSubscriptionProvider(entry.provider) ||
+          !isOneOf(entry.status, ["active", "paused", "unknown"])
+        ) {
+          throw new Error("Invalid experimental subscription binding");
+        }
+        seen.add(entry.target);
+        return {
+          target: entry.target,
+          provider: entry.provider,
+          status: entry.status,
+        };
+      });
+    },
+    async pause(target) {
+      if (!isExperimentalSubscriptionTarget(target))
+        throw new Error("Invalid experimental subscription target");
+      let result: unknown;
+      try {
+        result = await invoke<unknown>("pause_experimental_subscription", {
+          target,
+        });
+      } catch {
+        throw new Error("Experimental subscription pause was not confirmed");
+      }
+      if (
+        !isRecord(result) ||
+        !hasExactKeys(result, ["paused"]) ||
+        typeof result.paused !== "boolean"
+      ) {
+        throw new Error("Invalid experimental subscription pause receipt");
+      }
+      return { paused: result.paused };
+    },
     async disconnect(target) {
       if (!isExperimentalSubscriptionTarget(target)) {
         throw new Error("Invalid experimental subscription target");

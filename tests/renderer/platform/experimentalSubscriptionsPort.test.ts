@@ -345,3 +345,68 @@ describe("退出实验性订阅", () => {
     ).rejects.toThrow(NATIVE_ONLY_ERROR);
   });
 });
+
+describe("本机实验性订阅与单项暂停", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+  });
+  const active = { target: "codex", provider: "openai", status: "active" };
+  it("只取本机目标、服务商、状态，按目标单独暂停", async () => {
+    const { experimentalSubscriptions: port } = await tauriPorts();
+    const bindings = [
+      active,
+      { target: "claude", provider: "xai", status: "paused" },
+      { target: "opencode", provider: "openai", status: "unknown" },
+    ];
+    invoke
+      .mockResolvedValueOnce(bindings)
+      .mockResolvedValueOnce({ paused: true })
+      .mockResolvedValueOnce({ paused: false });
+    expect(await port.listBindings()).toEqual(bindings);
+    expect(await port.pause("codex")).toEqual({ paused: true });
+    expect(await port.pause("workbuddy")).toEqual({ paused: false });
+    expect(invoke.mock.calls).toEqual([
+      ["list_experimental_subscription_bindings"],
+      ["pause_experimental_subscription", { target: "codex" }],
+      ["pause_experimental_subscription", { target: "workbuddy" }],
+    ]);
+  });
+  it("拒绝重复目标、未登记状态、夹带账号字段和原始错误", async () => {
+    const { experimentalSubscriptions: port } = await tauriPorts();
+    for (const value of [
+      null,
+      {},
+      [null],
+      [active, { ...active, provider: "xai" }],
+      [{ ...active, accountId: "private" }],
+      [{ ...active, target: "other" }],
+      [{ ...active, status: "ready" }],
+      [{ ...active, provider: "other" }],
+    ]) {
+      invoke.mockResolvedValueOnce(value);
+      await expect(port.listBindings()).rejects.toThrow();
+    }
+    invoke.mockRejectedValueOnce(new Error("private-stack"));
+    await expect(port.listBindings()).rejects.not.toThrow(/private-stack/);
+  });
+  it("拒绝未知暂停目标、矛盾回执与浏览器模拟成功", async () => {
+    const { experimentalSubscriptions: port } = await tauriPorts();
+    await expect(port.pause("other" as "codex")).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+    for (const value of [
+      null,
+      true,
+      {},
+      { paused: 0 },
+      { paused: true, name: "private" },
+    ]) {
+      invoke.mockResolvedValueOnce(value);
+      await expect(port.pause("opencode")).rejects.toThrow();
+    }
+    invoke.mockRejectedValueOnce(new Error("private-stack"));
+    await expect(port.pause("opencode")).rejects.not.toThrow(/private-stack/);
+    const browser = createBrowserFeaturePorts().experimentalSubscriptions;
+    await expect(browser.listBindings()).rejects.toThrow(NATIVE_ONLY_ERROR);
+    await expect(browser.pause("opencode")).rejects.toThrow(NATIVE_ONLY_ERROR);
+  });
+});
