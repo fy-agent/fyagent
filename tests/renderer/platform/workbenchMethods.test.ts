@@ -1,0 +1,851 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  WORKBENCH_METHODS_ERRORS,
+  WORKBENCH_METHODS_MAX_BYTES,
+  WORKBENCH_METHOD_PACKAGE_FORMAT,
+  buildMethodBody,
+  containsSuspectedSensitiveContent,
+  countUnicodeChars,
+  isNonNilLowercaseUuid,
+  scanMethodPlaceholders,
+  utf8ByteLength,
+  type InstructionContent,
+  type MethodContent,
+  type WorkbenchMethodChange,
+  type WorkbenchMethodExportPreview,
+  type WorkbenchMethodExportResult,
+  type WorkbenchMethodItem,
+  type WorkbenchMethodPreview,
+  type WorkbenchMethodsPort,
+  type WorkbenchMethodsSnapshot,
+} from "@/shared/features/workbench-methods";
+import { createWorkbenchMethodsPort } from "@/shared/platform/tauri/feature-ports/workbenchMethods";
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+
+const SCOPE_A = "a1111111-1111-4111-8111-11111111111a";
+const SCOPE_B = "b2222222-2222-4222-8222-22222222222b";
+const METHOD_ID = "c3333333-3333-4333-8333-33333333333c";
+const INST_ID = "d4444444-4444-4444-8444-44444444444d";
+const RUN_TOKEN = "e5555555-5555-4555-8555-55555555555e";
+const EXPORT_TOKEN = "f6666666-6666-4666-8666-66666666666f";
+const REF_ID = "12345678-1234-4123-8123-1234567890ab";
+const NIL_UUID = "00000000-0000-0000-0000-000000000000";
+
+const methodContent: MethodContent = {
+  kind: "method",
+  title: "整理 {{日期}} 周报",
+  inputs: ["日期"],
+  steps: ["收集 {{日期}} 已完成事项", "提炼下周重点"],
+  checklist: ["确认数据口径一致"],
+  contextRefs: [],
+  capabilityLockRefs: [],
+};
+
+const instructionContent: InstructionContent = {
+  kind: "instruction",
+  title: "会议摘要指令",
+  inputs: ["日期"],
+  template: "请总结 {{日期}} 的会议结论与待办。",
+  shortcutTag: "周会",
+};
+
+const methodItem: WorkbenchMethodItem = {
+  id: METHOD_ID,
+  currentRevision: 2,
+  revisions: [
+    {
+      revision: 1,
+      parentRevision: null,
+      restoredFrom: null,
+      createdAtMs: 1_760_000_000_000,
+      content: methodContent,
+      requiresRebind: false,
+      verified: false,
+      completedRuns: 1,
+    },
+    {
+      revision: 2,
+      parentRevision: 1,
+      restoredFrom: null,
+      createdAtMs: 1_760_000_005_000,
+      content: {
+        ...methodContent,
+        steps: ["收集 {{日期}} 已完成事项", "补充风险与依赖"],
+      },
+      requiresRebind: false,
+      verified: true,
+      completedRuns: 2,
+    },
+  ],
+};
+
+const instructionItem: WorkbenchMethodItem = {
+  id: INST_ID,
+  currentRevision: 1,
+  revisions: [
+    {
+      revision: 1,
+      parentRevision: null,
+      restoredFrom: null,
+      createdAtMs: 1_760_000_010_000,
+      content: instructionContent,
+      requiresRebind: false,
+      verified: false,
+      completedRuns: 0,
+    },
+  ],
+};
+
+const emptySnapshot: WorkbenchMethodsSnapshot = {
+  scope: SCOPE_A,
+  items: [],
+  reuse: {
+    eligibleUsers: 0,
+    reusedUsers: 0,
+    rate: null,
+    pauseTemplateExpansion: true,
+  },
+};
+
+const populatedSnapshot: WorkbenchMethodsSnapshot = {
+  scope: SCOPE_A,
+  items: [methodItem, instructionItem],
+  reuse: {
+    eligibleUsers: 1,
+    reusedUsers: 1,
+    rate: 1,
+    pauseTemplateExpansion: false,
+  },
+};
+
+const validExportPackageJson = JSON.stringify({
+  format: WORKBENCH_METHOD_PACKAGE_FORMAT,
+  content: {
+    kind: "method",
+    title: "整理 {{日期}} 周报",
+    inputs: ["日期"],
+    steps: ["收集 {{日期}} 已完成事项", "提炼下周重点"],
+    checklist: ["确认数据口径一致"],
+    needsContext: false,
+    needsCapabilities: false,
+  },
+});
+
+describe("workbench-methods domain helpers", () => {
+  it("validates non-nil lowercase UUIDs", () => {
+    expect(isNonNilLowercaseUuid(SCOPE_A)).toBe(true);
+    expect(isNonNilLowercaseUuid(NIL_UUID)).toBe(false);
+    expect(isNonNilLowercaseUuid(SCOPE_A.toUpperCase())).toBe(false);
+    expect(isNonNilLowercaseUuid("not-a-uuid")).toBe(false);
+  });
+
+  it("counts Unicode scalars and UTF-8 bytes accurately", () => {
+    expect(countUnicodeChars("中文🙂A")).toBe(4);
+    expect(utf8ByteLength("中文")).toBe(6);
+    expect(utf8ByteLength("🙂")).toBe(4);
+    expect(WORKBENCH_METHODS_MAX_BYTES).toBe(65_536);
+  });
+
+  it("builds method body matching Rust template::Content::body format", () => {
+    expect(buildMethodBody(methodContent)).toBe(
+      "整理 {{日期}} 周报\n1. 收集 {{日期}} 已完成事项\n2. 提炼下周重点\n\n完成检查\n- 确认数据口径一致",
+    );
+    expect(buildMethodBody(instructionContent)).toBe(
+      "请总结 {{日期}} 的会议结论与待办。",
+    );
+  });
+
+  it("scans Chinese and ASCII placeholders and rejects malformed braces", () => {
+    expect(
+      scanMethodPlaceholders(
+        "整理 {{日期}} 与 {{project_1}}，再次确认 {{日期}}",
+      ),
+    ).toEqual({ ok: true, value: ["日期", "project_1"] });
+    expect(scanMethodPlaceholders("无变量文本")).toEqual({
+      ok: true,
+      value: [],
+    });
+    expect(scanMethodPlaceholders("未闭合 {{日期")).toEqual({
+      ok: false,
+      error: "invalid",
+    });
+    expect(scanMethodPlaceholders("多余闭合 日期}}")).toEqual({
+      ok: false,
+      error: "invalid",
+    });
+    expect(scanMethodPlaceholders("空格变量 {{日 期}}")).toEqual({
+      ok: false,
+      error: "invalid",
+    });
+    expect(scanMethodPlaceholders("空变量 {{}}")).toEqual({
+      ok: false,
+      error: "invalid",
+    });
+  });
+
+  it("detects synthetic sensitive patterns while allowing ordinary prose", () => {
+    expect(
+      containsSuspectedSensitiveContent(
+        "测试密钥 sk-proj-00000000000000000000",
+      ),
+    ).toBe(true);
+    expect(containsSuspectedSensitiveContent("password=FakeTestSecret99")).toBe(
+      true,
+    );
+    expect(
+      containsSuspectedSensitiveContent("整理 {{日期}} 的周报并核对指标"),
+    ).toBe(false);
+  });
+});
+
+describe("createWorkbenchMethodsPort Tauri contract", () => {
+  let port: WorkbenchMethodsPort;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let warnSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    invoke.mockReset();
+    port = createWorkbenchMethodsPort();
+    errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    errorSpy.mockRestore();
+    warnSpy.mockRestore();
+  });
+
+  describe("read(scope)", () => {
+    it("reads snapshot via static read_workbench_methods with only {scope} and returns defensive clones", async () => {
+      invoke.mockResolvedValueOnce(populatedSnapshot);
+
+      const snapshot = await port.read(SCOPE_A);
+
+      expect(snapshot).toEqual(populatedSnapshot);
+      expect(snapshot).not.toBe(populatedSnapshot);
+      expect(snapshot.items[0]).not.toBe(methodItem);
+      expect(invoke.mock.calls).toEqual([
+        ["read_workbench_methods", { scope: SCOPE_A }],
+      ]);
+    });
+
+    it("accepts all 3 valid Rust reuse states", async () => {
+      const states = [
+        {
+          eligibleUsers: 0,
+          reusedUsers: 0,
+          rate: null,
+          pauseTemplateExpansion: true,
+        },
+        {
+          eligibleUsers: 1,
+          reusedUsers: 0,
+          rate: 0,
+          pauseTemplateExpansion: true,
+        },
+        {
+          eligibleUsers: 1,
+          reusedUsers: 1,
+          rate: 1,
+          pauseTemplateExpansion: false,
+        },
+      ] as const;
+      for (const reuse of states) {
+        invoke.mockResolvedValueOnce({ ...emptySnapshot, reuse });
+        await expect(port.read(SCOPE_A)).resolves.toEqual({
+          ...emptySnapshot,
+          reuse,
+        });
+      }
+    });
+
+    it.each(["", NIL_UUID, SCOPE_A.toUpperCase(), "bad-scope", ` ${SCOPE_A}`])(
+      "rejects invalid scope %j before invoking",
+      async (badScope) => {
+        await expect(port.read(badScope)).rejects.toBe("unsafe_input");
+        expect(invoke).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each<[string, unknown]>([
+      ["non-object", "bad"],
+      ["mismatched scope", { ...emptySnapshot, scope: SCOPE_B }],
+      ["extra top-level key", { ...emptySnapshot, extra: 1 }],
+      [
+        "inconsistent reuse pauseTemplateExpansion",
+        {
+          ...emptySnapshot,
+          reuse: {
+            eligibleUsers: 1,
+            reusedUsers: 1,
+            rate: 1,
+            pauseTemplateExpansion: true,
+          },
+        },
+      ],
+      [
+        "reusedUsers > eligibleUsers",
+        {
+          ...emptySnapshot,
+          reuse: {
+            eligibleUsers: 0,
+            reusedUsers: 1,
+            rate: null,
+            pauseTemplateExpansion: true,
+          },
+        },
+      ],
+      [
+        "verified inconsistent with completedRuns",
+        {
+          ...emptySnapshot,
+          items: [
+            {
+              ...instructionItem,
+              revisions: [
+                {
+                  ...instructionItem.revisions[0],
+                  completedRuns: 1,
+                  verified: true,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      [
+        "requiresRebind with completedRuns > 0",
+        {
+          ...emptySnapshot,
+          items: [
+            {
+              ...instructionItem,
+              revisions: [
+                {
+                  ...instructionItem.revisions[0],
+                  requiresRebind: true,
+                  completedRuns: 1,
+                  verified: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      [
+        "mismatched kind across revisions",
+        {
+          ...emptySnapshot,
+          items: [
+            {
+              ...methodItem,
+              revisions: [
+                methodItem.revisions[0],
+                {
+                  ...methodItem.revisions[1],
+                  content: instructionContent,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      [
+        "non-monotonic createdAtMs",
+        {
+          ...emptySnapshot,
+          items: [
+            {
+              ...methodItem,
+              revisions: [
+                methodItem.revisions[0],
+                {
+                  ...methodItem.revisions[1],
+                  createdAtMs: methodItem.revisions[0]!.createdAtMs - 1,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      [
+        "restoredFrom on revision 1",
+        {
+          ...emptySnapshot,
+          items: [
+            {
+              ...instructionItem,
+              revisions: [
+                {
+                  ...instructionItem.revisions[0],
+                  restoredFrom: 1,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    ])("rejects malformed snapshot (%s)", async (_label, badPayload) => {
+      invoke.mockResolvedValueOnce(badPayload);
+      await expect(port.read(SCOPE_A)).rejects.toBe("invalid_result");
+    });
+
+    it("maps unknown backend error to closed storage code without leaking raw error text", async () => {
+      invoke.mockRejectedValueOnce(new Error("SQLITE_BUSY /Users/secret/path"));
+      await expect(port.read(SCOPE_A)).rejects.toBe("storage");
+    });
+  });
+
+  describe("update(scope, request)", () => {
+    it("sends Change::Save via static update_workbench_methods with {scope, request}", async () => {
+      const saveChange: WorkbenchMethodChange = {
+        op: "save",
+        id: METHOD_ID,
+        expectedRevision: 0,
+        content: methodContent,
+      };
+      const savedSnapshot: WorkbenchMethodsSnapshot = {
+        scope: SCOPE_A,
+        items: [
+          {
+            id: METHOD_ID,
+            currentRevision: 1,
+            revisions: [methodItem.revisions[0]!],
+          },
+        ],
+        reuse: emptySnapshot.reuse,
+      };
+      invoke.mockResolvedValueOnce(savedSnapshot);
+
+      const res = await port.update(SCOPE_A, saveChange);
+
+      expect(res).toEqual(savedSnapshot);
+      expect(invoke.mock.calls).toEqual([
+        ["update_workbench_methods", { scope: SCOPE_A, request: saveChange }],
+      ]);
+    });
+
+    it("sends Change::Rollback and verifies restoredFrom on returned snapshot", async () => {
+      const rollbackChange: WorkbenchMethodChange = {
+        op: "rollback",
+        id: METHOD_ID,
+        expectedRevision: 2,
+        targetRevision: 1,
+      };
+      const rolledBackSnapshot: WorkbenchMethodsSnapshot = {
+        scope: SCOPE_A,
+        items: [
+          {
+            id: METHOD_ID,
+            currentRevision: 3,
+            revisions: [
+              ...methodItem.revisions,
+              {
+                revision: 3,
+                parentRevision: 2,
+                restoredFrom: 1,
+                createdAtMs: 1_760_000_020_000,
+                content: methodContent,
+                requiresRebind: false,
+                verified: false,
+                completedRuns: 0,
+              },
+            ],
+          },
+        ],
+        reuse: emptySnapshot.reuse,
+      };
+      invoke.mockResolvedValueOnce(rolledBackSnapshot);
+
+      const res = await port.update(SCOPE_A, rollbackChange);
+      expect(res).toEqual(rolledBackSnapshot);
+      expect(invoke.mock.calls).toEqual([
+        [
+          "update_workbench_methods",
+          { scope: SCOPE_A, request: rollbackChange },
+        ],
+      ]);
+    });
+
+    it("rejects invalid changes locally before invoking", async () => {
+      // Unused declared input
+      await expect(
+        port.update(SCOPE_A, {
+          op: "save",
+          id: METHOD_ID,
+          expectedRevision: 0,
+          content: {
+            ...methodContent,
+            inputs: ["日期", "未出现变量"],
+          },
+        }),
+      ).rejects.toBe("invalid");
+
+      // Nil UUID in refs
+      await expect(
+        port.update(SCOPE_A, {
+          op: "save",
+          id: METHOD_ID,
+          expectedRevision: 0,
+          content: {
+            ...methodContent,
+            contextRefs: [NIL_UUID],
+          },
+        }),
+      ).rejects.toBe("unsafe_input");
+
+      // Duplicate UUID in refs
+      await expect(
+        port.update(SCOPE_A, {
+          op: "save",
+          id: METHOD_ID,
+          expectedRevision: 0,
+          content: {
+            ...methodContent,
+            capabilityLockRefs: [REF_ID, REF_ID],
+          },
+        }),
+      ).rejects.toBe("unsafe_input");
+
+      // Sensitive text in template
+      await expect(
+        port.update(SCOPE_A, {
+          op: "save",
+          id: INST_ID,
+          expectedRevision: 0,
+          content: {
+            ...instructionContent,
+            template: "使用密钥 sk-proj-00000000000000000000 处理 {{日期}}",
+          },
+        }),
+      ).rejects.toBe("unsafe");
+
+      // Rollback target >= expectedRevision
+      await expect(
+        port.update(SCOPE_A, {
+          op: "rollback",
+          id: METHOD_ID,
+          expectedRevision: 2,
+          targetRevision: 2,
+        }),
+      ).rejects.toBe("unsafe_input");
+
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it("rejects returned snapshot when expected new revision is missing", async () => {
+      invoke.mockResolvedValueOnce(emptySnapshot);
+      await expect(
+        port.update(SCOPE_A, {
+          op: "save",
+          id: METHOD_ID,
+          expectedRevision: 0,
+          content: methodContent,
+        }),
+      ).rejects.toBe("invalid_result");
+    });
+
+    it("maps unknown update errors to pending_verification and preserves closed codes", async () => {
+      invoke.mockRejectedValueOnce("stale");
+      await expect(
+        port.update(SCOPE_A, {
+          op: "save",
+          id: METHOD_ID,
+          expectedRevision: 0,
+          content: methodContent,
+        }),
+      ).rejects.toBe("stale");
+
+      invoke.mockRejectedValueOnce(new Error("unexpected disk write crash"));
+      await expect(
+        port.update(SCOPE_A, {
+          op: "save",
+          id: METHOD_ID,
+          expectedRevision: 0,
+          content: methodContent,
+        }),
+      ).rejects.toBe("pending_verification");
+    });
+  });
+
+  describe("preview(scope, request)", () => {
+    const formalPreview: WorkbenchMethodPreview = {
+      scope: SCOPE_A,
+      id: METHOD_ID,
+      revision: 1,
+      text: "整理 2026-12-13 周报\n1. 收集 2026-12-13 已完成事项",
+      sample: false,
+      requiresRebind: false,
+      runToken: RUN_TOKEN,
+    };
+
+    it("calls preview_workbench_method and returns validated formal preview with runToken", async () => {
+      invoke.mockResolvedValueOnce(formalPreview);
+
+      const res = await port.preview(SCOPE_A, {
+        id: METHOD_ID,
+        revision: 1,
+        values: { 日期: "2026-12-13" },
+        sample: false,
+      });
+
+      expect(res).toEqual(formalPreview);
+      expect(invoke.mock.calls).toEqual([
+        [
+          "preview_workbench_method",
+          {
+            scope: SCOPE_A,
+            request: {
+              id: METHOD_ID,
+              revision: 1,
+              values: { 日期: "2026-12-13" },
+              sample: false,
+            },
+          },
+        ],
+      ]);
+    });
+
+    it("enforces runToken === null when sample or requiresRebind is true, and non-null UUID otherwise", async () => {
+      // Valid sample preview (null runToken)
+      invoke.mockResolvedValueOnce({
+        ...formalPreview,
+        sample: true,
+        runToken: null,
+      });
+      await expect(
+        port.preview(SCOPE_A, {
+          id: METHOD_ID,
+          revision: 1,
+          values: { 日期: "2026-12-13" },
+          sample: true,
+        }),
+      ).resolves.toMatchObject({ sample: true, runToken: null });
+
+      // Invalid: sample preview WITH runToken -> invalid_result
+      invoke.mockResolvedValueOnce({
+        ...formalPreview,
+        sample: true,
+        runToken: RUN_TOKEN,
+      });
+      await expect(
+        port.preview(SCOPE_A, {
+          id: METHOD_ID,
+          revision: 1,
+          values: { 日期: "2026-12-13" },
+          sample: true,
+        }),
+      ).rejects.toBe("invalid_result");
+
+      // Invalid: requiresRebind preview WITH runToken -> invalid_result
+      invoke.mockResolvedValueOnce({
+        ...formalPreview,
+        sample: false,
+        requiresRebind: true,
+        runToken: RUN_TOKEN,
+      });
+      await expect(
+        port.preview(SCOPE_A, {
+          id: METHOD_ID,
+          revision: 1,
+          values: { 日期: "2026-12-13" },
+          sample: false,
+        }),
+      ).rejects.toBe("invalid_result");
+
+      // Invalid: formal ready preview WITHOUT runToken -> invalid_result
+      invoke.mockResolvedValueOnce({
+        ...formalPreview,
+        sample: false,
+        requiresRebind: false,
+        runToken: null,
+      });
+      await expect(
+        port.preview(SCOPE_A, {
+          id: METHOD_ID,
+          revision: 1,
+          values: { 日期: "2026-12-13" },
+          sample: false,
+        }),
+      ).rejects.toBe("invalid_result");
+    });
+
+    it("rejects sensitive variable values locally before invoke", async () => {
+      await expect(
+        port.preview(SCOPE_A, {
+          id: METHOD_ID,
+          revision: 1,
+          values: { 日期: "sk-proj-00000000000000000000" },
+          sample: false,
+        }),
+      ).rejects.toBe("unsafe");
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it("rejects mismatched preview scope/id/revision/sample and handles __proto__ key safely", async () => {
+      invoke.mockResolvedValueOnce({ ...formalPreview, scope: SCOPE_B });
+      await expect(
+        port.preview(SCOPE_A, {
+          id: METHOD_ID,
+          revision: 1,
+          values: { 日期: "2026-12-13" },
+          sample: false,
+        }),
+      ).rejects.toBe("invalid_result");
+
+      invoke.mockResolvedValueOnce({ ...formalPreview, revision: 2 });
+      await expect(
+        port.preview(SCOPE_A, {
+          id: METHOD_ID,
+          revision: 1,
+          values: { 日期: "2026-12-13" },
+          sample: false,
+        }),
+      ).rejects.toBe("invalid_result");
+
+      const protoValues = JSON.parse('{"__proto__":"安全文本"}') as Record<
+        string,
+        string
+      >;
+      invoke.mockResolvedValueOnce(formalPreview);
+      await port.preview(SCOPE_A, {
+        id: METHOD_ID,
+        revision: 1,
+        values: protoValues,
+        sample: false,
+      });
+      const sentRequest = invoke.mock.calls.at(-1)?.[1] as {
+        request: { values: Record<string, string> };
+      };
+      expect(Object.getPrototypeOf(sentRequest.request.values)).toBe(
+        Object.prototype,
+      );
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          sentRequest.request.values,
+          "__proto__",
+        ),
+      ).toBe(true);
+    });
+  });
+
+  describe("previewExport & export", () => {
+    const validExportPreview: WorkbenchMethodExportPreview = {
+      scope: SCOPE_A,
+      id: METHOD_ID,
+      revision: 1,
+      content: validExportPackageJson,
+      token: EXPORT_TOKEN,
+    };
+
+    it("validates exact fyagent-method-v1 JSON package for method and instruction in previewExport", async () => {
+      invoke.mockResolvedValueOnce(validExportPreview);
+
+      const res = await port.previewExport(SCOPE_A, {
+        id: METHOD_ID,
+        revision: 1,
+      });
+
+      expect(res).toEqual(validExportPreview);
+      expect(invoke.mock.calls).toEqual([
+        [
+          "preview_method_export",
+          { scope: SCOPE_A, request: { id: METHOD_ID, revision: 1 } },
+        ],
+      ]);
+
+      const instructionPackage = JSON.stringify({
+        format: WORKBENCH_METHOD_PACKAGE_FORMAT,
+        content: instructionContent,
+      });
+      invoke.mockResolvedValueOnce({
+        scope: SCOPE_A,
+        id: INST_ID,
+        revision: 1,
+        content: instructionPackage,
+        token: EXPORT_TOKEN,
+      });
+      await expect(
+        port.previewExport(SCOPE_A, { id: INST_ID, revision: 1 }),
+      ).resolves.toMatchObject({ content: instructionPackage });
+    });
+
+    it("rejects previewExport content if JSON contains local IDs or unknown fields", async () => {
+      invoke.mockResolvedValueOnce({
+        ...validExportPreview,
+        content: JSON.stringify({
+          format: WORKBENCH_METHOD_PACKAGE_FORMAT,
+          content: {
+            kind: "method",
+            id: METHOD_ID,
+            title: "周报",
+            inputs: [],
+            steps: ["一步"],
+            checklist: ["一检"],
+            needsContext: false,
+            needsCapabilities: false,
+          },
+        }),
+      });
+      await expect(
+        port.previewExport(SCOPE_A, { id: METHOD_ID, revision: 1 }),
+      ).rejects.toBe("invalid_result");
+    });
+
+    it("validates export status enum exported|cancelled strictly", async () => {
+      const exported: WorkbenchMethodExportResult = {
+        scope: SCOPE_A,
+        token: EXPORT_TOKEN,
+        status: "exported",
+      };
+      invoke.mockResolvedValueOnce(exported);
+      await expect(
+        port.export(SCOPE_A, { token: EXPORT_TOKEN }),
+      ).resolves.toEqual(exported);
+
+      invoke.mockResolvedValueOnce({
+        scope: SCOPE_A,
+        token: EXPORT_TOKEN,
+        status: "cancelled",
+      });
+      await expect(
+        port.export(SCOPE_A, { token: EXPORT_TOKEN }),
+      ).resolves.toEqual({
+        scope: SCOPE_A,
+        token: EXPORT_TOKEN,
+        status: "cancelled",
+      });
+
+      invoke.mockResolvedValueOnce({
+        scope: SCOPE_A,
+        token: EXPORT_TOKEN,
+        status: "unknown_status",
+      });
+      await expect(port.export(SCOPE_A, { token: EXPORT_TOKEN })).rejects.toBe(
+        "invalid_result",
+      );
+    });
+  });
+
+  describe("import(scope)", () => {
+    it("calls import_workbench_method with only {scope} and handles null cancel or snapshot", async () => {
+      invoke.mockResolvedValueOnce(null);
+      await expect(port.import(SCOPE_A)).resolves.toBeNull();
+      expect(invoke.mock.calls).toEqual([
+        ["import_workbench_method", { scope: SCOPE_A }],
+      ]);
+
+      invoke.mockResolvedValueOnce(populatedSnapshot);
+      await expect(port.import(SCOPE_A)).resolves.toEqual(populatedSnapshot);
+    });
+
+    it("exposes closed error union", () => {
+      expect(WORKBENCH_METHODS_ERRORS).toContain("pending_verification");
+      expect(WORKBENCH_METHODS_ERRORS).toContain("stale");
+      expect(WORKBENCH_METHODS_ERRORS).toContain("unsafe");
+    });
+  });
+});
