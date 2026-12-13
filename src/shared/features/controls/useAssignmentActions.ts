@@ -72,6 +72,11 @@ export interface UseBulkAssignmentActionsOptions {
   ) => void;
 }
 
+export interface MatrixVerification {
+  readonly enabledById: Map<string, boolean>;
+  results?: readonly BulkAssignmentResult[];
+}
+
 export interface BulkAssignmentDialogActions {
   readonly onExecute: (
     plan: BulkAssignmentPlan,
@@ -81,6 +86,7 @@ export interface BulkAssignmentDialogActions {
   readonly onVerifyPending: (
     plan: BulkAssignmentPlan,
     pendingIds: readonly string[],
+    matrix?: MatrixVerification,
   ) => Promise<readonly BulkAssignmentResult[]>;
   readonly onRefresh: () => Promise<void>;
 }
@@ -487,9 +493,30 @@ export function useBulkAssignmentActions({
     async (
       plan: BulkAssignmentPlan,
       pendingIds: readonly string[],
+      matrix?: MatrixVerification,
     ): Promise<readonly BulkAssignmentResult[]> => {
-      if (plan.operationId && recovery?.owns(plan.operationId)) {
-        const verified = await recovery.verify(plan, pendingIds);
+      if (
+        plan.operationId &&
+        recovery &&
+        (matrix?.results || recovery.owns(plan.operationId))
+      ) {
+        // One native verification settles the entire operation. Keep the
+        // per-direction groups for callbacks such as WorkBuddy enablement.
+        const results =
+          matrix?.results ??
+          (matrix
+            ? await recovery.verify(
+                plan,
+                [...matrix.enabledById.keys()],
+                matrix.enabledById,
+              )
+            : await recovery.verify(plan, pendingIds));
+        if (matrix) matrix.results = results;
+        const verified = matrix
+          ? results.filter(
+              (entry) => matrix.enabledById.get(entry.id) === plan.enabled,
+            )
+          : results;
         if (!plan.preconfigureOnly) {
           const confirmedIds = verified
             .filter((entry) => entry.status === "confirmed")

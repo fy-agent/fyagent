@@ -6,6 +6,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { SKILL_TARGETS, type SkillTargetId } from "../directory";
+import type { MatrixVerification } from "./useAssignmentActions";
 import {
   analyzeBulkAssignmentPlan,
   bulkAssignmentPendingLockKey,
@@ -72,6 +73,7 @@ export interface BulkAssignmentDialogProps {
   onVerifyPending?: (
     plan: BulkAssignmentPlan,
     pendingIds: readonly string[],
+    matrix?: MatrixVerification,
   ) => Promise<readonly BulkAssignmentResult[] | void>;
   /** Optional read-only refresh callback (must never trigger writes). */
   onRefresh?: () => Promise<void> | void;
@@ -1042,7 +1044,17 @@ export function BulkAssignmentDialog({
           string,
           BulkAssignmentPendingLock
         >();
+        // Capture both directions before recovery releases the operation's
+        // locks. This map belongs to one click on one target only.
+        const operations = new Map<string, MatrixVerification>();
         for (const lock of activeTargetPendingLocks) {
+          if (!lock.preconfigureOnly) {
+            const operation = operations.get(lock.operationId) ?? {
+              enabledById: new Map<string, boolean>(),
+            };
+            operation.enabledById.set(lock.itemId, lock.enabled);
+            operations.set(lock.operationId, operation);
+          }
           locksByOperationAndItem.set(
             `${lock.operationId}\u0000${lock.itemId}`,
             lock,
@@ -1055,7 +1067,14 @@ export function BulkAssignmentDialog({
         const unlockedItemIds: string[] = [];
 
         for (const { plan: lockPlan, pendingIds: lockIds } of pendingBatches) {
-          const verified = await onVerifyPending(lockPlan, lockIds);
+          const operation =
+            !lockPlan.preconfigureOnly && lockPlan.operationId
+              ? operations.get(lockPlan.operationId)
+              : undefined;
+          const verified =
+            operation && operation.enabledById.size > lockIds.length
+              ? await onVerifyPending(lockPlan, lockIds, operation)
+              : await onVerifyPending(lockPlan, lockIds);
           if (executionEpochRef.current !== verifyEpoch) {
             return;
           }

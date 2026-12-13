@@ -507,7 +507,10 @@ export function useAssignmentRecovery(
     async (
       plan: BulkAssignmentPlan,
       ids: readonly string[],
+      enabledById?: ReadonlyMap<string, boolean>,
     ): Promise<BulkAssignmentResult[]> => {
+      const requested = (itemId: string) =>
+        enabledById?.get(itemId) ?? plan.enabled;
       const id = plan.operationId ?? "";
       const prior = tracked.current.get(id);
       const planPreconfigure = Boolean(plan.preconfigureOnly);
@@ -518,7 +521,7 @@ export function useAssignmentRecovery(
               lock.kind === kind &&
               lock.operationId === id &&
               lock.target === plan.target &&
-              lock.enabled === plan.enabled &&
+              lock.enabled === requested(lock.itemId) &&
               Boolean(lock.preconfigureOnly) === planPreconfigure,
           )
           .map((lock) => lock.itemId),
@@ -535,7 +538,9 @@ export function useAssignmentRecovery(
       const changedSet = new Set(settled.changedIndices);
       const priorIds = new Set(
         (prior?.preconfigureOnly === planPreconfigure ? prior.operations : [])
-          .filter((o) => o.target === plan.target && o.enabled === plan.enabled)
+          .filter(
+            (o) => o.target === plan.target && o.enabled === requested(o.id),
+          )
           .map((o) => o.id),
       );
       const missingCandidateIds = new Set(
@@ -545,7 +550,7 @@ export function useAssignmentRecovery(
               (o) =>
                 o.id === itemId &&
                 o.target === plan.target &&
-                o.enabled === plan.enabled,
+                o.enabled === requested(o.id),
             ) &&
             (priorIds.has(itemId) || lockedIds.has(itemId)),
         ),
@@ -561,7 +566,7 @@ export function useAssignmentRecovery(
           (o) =>
             o.id === itemId &&
             o.target === plan.target &&
-            o.enabled === plan.enabled,
+            o.enabled === requested(o.id),
         );
         let status: BulkAssignmentResult["status"] = pending;
         if (opIndex >= 0) {
