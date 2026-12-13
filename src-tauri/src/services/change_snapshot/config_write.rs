@@ -602,6 +602,20 @@ impl UserConfigWrite {
         state: &AppState,
         write: Option<&WriteRequest>,
     ) -> Result<Option<ChangeSnapshotSummary>, AppError> {
+        if self.is_mcp() {
+            // The active profile may belong to someone other than the elevated
+            // process. Use the same identity for planning, atomic replacement,
+            // post-write checks and compensation, with no async thread hop.
+            return super::as_user(|| self.apply_in_profile(state, write));
+        }
+        self.apply_in_profile(state, write)
+    }
+
+    fn apply_in_profile(
+        &self,
+        state: &AppState,
+        write: Option<&WriteRequest>,
+    ) -> Result<Option<ChangeSnapshotSummary>, AppError> {
         #[cfg(test)]
         if !self.is_mcp() {
             prompt::before_prompt_lock();
