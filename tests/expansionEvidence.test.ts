@@ -80,7 +80,7 @@ describe("offline expansion evidence", () => {
       "utf8",
     );
     const sample = guide
-      .replaceAll("\r\n", "\n")
+      .replace(/\r\n/gu, "\n")
       .split("<<'JSON'\n")[1]
       .split("\nJSON")[0];
     const report = evaluate(JSON.parse(sample));
