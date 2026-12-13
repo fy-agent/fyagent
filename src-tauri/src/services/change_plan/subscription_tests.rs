@@ -630,7 +630,7 @@ fn gate507_exit_conflict_keeps_the_repair_path_until_verified() {
     let mut next = fixture.request();
     next.model_id = "another-model".into();
     next.expected_revision = observed.revision;
-    next.expected_binding_version = Some(observed.source.unwrap().binding_version);
+    next.expected_binding_version = observed.binding_version;
     assert!(ChangePlanService::plan_workbuddy_subscription(state, next).is_err());
     assert!(subscription::binding_state(state).unwrap().is_some());
     std::fs::write(&path, original).unwrap();
