@@ -621,6 +621,31 @@ describe("#500 independent review audit reproductions", () => {
       },
     });
     expect(batchNoChange.summary).toMatch(/未.*改动|保持/);
+    expect(batchNoChange.badgeLabel).toBe("本地配置未变化");
+    expect(batchNoChange.canRetry).toBe(false);
+
+    const unchanged = describeBatchTargetOutcome({
+      target: "omp",
+      status: "failed",
+      message: "已生效",
+      paths: [],
+      receipt: {
+        targetId: "omp",
+        stage: "Rollback",
+        reason: "no_change",
+        outcome: "not_written",
+        beforeRevision: "same",
+        afterRevision: "same",
+      },
+    });
+    expect(unchanged).toMatchObject({
+      confirmed: false,
+      effectiveOutcome: "not_written",
+      badgeLabel: "本地配置未变化",
+      canRetry: false,
+      blocksRetry: false,
+    });
+    expect(unchanged.summary).not.toContain("已生效");
 
     expect(classifyBatchSetupCommandError("reconciliation_required")).toBe(
       "reconciliation_required",

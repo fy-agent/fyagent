@@ -831,20 +831,22 @@ describe("#512 source setup entry and capability filtering", () => {
     const draft = await openSingleSource(user);
     fillSingleSource(draft);
     await submitSingleSource(user, draft);
-    expect(await draft.findByText("已生效")).toBeVisible();
+    expect(await draft.findByText("已写入本地配置")).toBeVisible();
+    expect(draft.getByText(/待在软件中核对/)).toBeVisible();
+    expect(draft.queryByText(/已生效|已采用/)).toBeNull();
     vi.mocked(ports.providers.applyBatchSetup).mockRejectedValueOnce(
       new Error("untrusted"),
     );
     fireEvent.change(draft.getByLabelText("模型 ID"), {
       target: { value: "model-b" },
     });
-    expect(draft.queryByText("已生效")).toBeNull();
+    expect(draft.queryByText("已写入本地配置")).toBeNull();
     fireEvent.change(draft.getByLabelText("API Key"), {
       target: { value: "placeholder-b" },
     });
     await submitSingleSource(user, draft);
     expect(await draft.findByText("结果待确认，已暂停写入")).toBeVisible();
-    expect(draft.queryByText("已生效")).toBeNull();
+    expect(draft.queryByText("已写入本地配置")).toBeNull();
     expect(draft.queryByText(/untrusted/)).toBeNull();
   });
 
@@ -857,7 +859,7 @@ describe("#512 source setup entry and capability filtering", () => {
       const draft = await openSingleSource(user, "Oh My Pi (omp)", true);
       fillSingleSource(draft);
       await submitSingleSource(user, draft);
-      await draft.findByText("已生效");
+      await draft.findByText("已写入本地配置");
       const id = vi.mocked(ports.providers.previewBatchSetup).mock.calls[i][0]
         .targets[0].providerId;
       expect(id).toMatch(/^new-omp-source-/);

@@ -49,6 +49,7 @@ export interface WriteOutcomeView {
 }
 
 export interface BatchTargetOutcomeView {
+  /** Local configuration readback only. The client may still be using its prior settings. */
   readonly confirmed: boolean;
   readonly effectiveOutcome: TargetReceiptOutcome;
   readonly badgeLabel: string;
@@ -376,18 +377,19 @@ export function describeBatchTargetOutcome(
   const receipt = outcome.receipt;
   if (receipt) {
     const stageLabel = formatReceiptStageLabel(receipt.stage);
-    // Guard against contradictory status + receipt combinations
+    // A successful command alone does not establish which file was read back.
     if (
-      (outcome.status === "failed" && receipt.outcome === "confirmed") ||
-      (outcome.status === "applied" && receipt.outcome !== "confirmed")
+      receipt.targetId !== outcome.target ||
+      (outcome.status === "applied") !== (receipt.outcome === "confirmed") ||
+      (receipt.outcome === "confirmed" &&
+        (receipt.stage !== "Readback" || receipt.reason !== "confirmed"))
     ) {
       return {
         confirmed: false,
         effectiveOutcome: "unknown",
         badgeLabel: "结果待确认",
         badgeTone: "warning",
-        summary:
-          "返回结果与写入状态不一致，当前无法确认实际配置。已暂停继续写入，请先重新检查。",
+        summary: "无法核实该软件的本地配置。已暂停写入，请先重新检查。",
         ...(stageLabel ? { stageLabel } : {}),
         canRetry: false,
         blocksRetry: true,
@@ -397,9 +399,25 @@ export function describeBatchTargetOutcome(
       return {
         confirmed: true,
         effectiveOutcome: "confirmed",
-        badgeLabel: "已生效",
+        badgeLabel: "已写入本地配置",
         badgeTone: "accent",
-        summary: "已写入并生效",
+        summary: "待在软件中核对。请重启软件或新建会话后检查当前模型。",
+        ...(stageLabel ? { stageLabel } : {}),
+        canRetry: false,
+        blocksRetry: false,
+      };
+    }
+    if (
+      receipt.reason === "no_change" &&
+      (receipt.outcome === "not_written" ||
+        receipt.outcome === "rollback_verified")
+    ) {
+      return {
+        confirmed: false,
+        effectiveOutcome: receipt.outcome,
+        badgeLabel: "本地配置未变化",
+        badgeTone: "accent",
+        summary: "原有配置保持不变，无需重复写入。请在软件中核对当前模型。",
         ...(stageLabel ? { stageLabel } : {}),
         canRetry: false,
         blocksRetry: false,
@@ -467,18 +485,6 @@ export function describeBatchTargetOutcome(
       ...(stageLabel ? { stageLabel } : {}),
       canRetry: false,
       blocksRetry: true,
-    };
-  }
-
-  if (outcome.status === "applied") {
-    return {
-      confirmed: true,
-      effectiveOutcome: "confirmed",
-      badgeLabel: "已生效",
-      badgeTone: "accent",
-      summary: "已写入并生效",
-      canRetry: false,
-      blocksRetry: false,
     };
   }
 

@@ -1530,8 +1530,8 @@ export function PresetBatchDrawer({
           >
             <strong>即将改动的配置文件</strong>
             <p className="fy-preset-batch-paths">
-              仅更新所选软件的模型地址、密钥与模型
-              ID，写入前自动备份；绝不改动聊天记录、MCP、Skills、官方订阅登录及其他手改字段。
+              确认后会将服务地址、密钥与模型 ID
+              写入所选软件的本地配置。写入后请在各软件中核对当前模型。
             </p>
             {activePreview.hasUnready ? (
               <InlineNotice tone="warning">

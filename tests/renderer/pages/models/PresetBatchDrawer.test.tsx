@@ -179,6 +179,7 @@ describe("PresetBatchDrawer", () => {
 
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
     expect(await screen.findByText(/即将改动的配置文件/)).toBeVisible();
+    expect(screen.getByText(/写入后请在各软件中核对/)).toBeVisible();
     expect(
       screen.getAllByText("https://open.bigmodel.cn/api/paas/v4").length,
     ).toBeGreaterThan(0);
@@ -192,6 +193,10 @@ describe("PresetBatchDrawer", () => {
     ).toBe("sk-zhipu-key-123");
 
     expect(await screen.findByText("已验证恢复原配置")).toBeVisible();
+    const results = screen.getByRole("region", { name: "批量写入结果" });
+    expect(screen.getAllByText("已写入本地配置")).toHaveLength(4);
+    expect(screen.getAllByText(/待在软件中核对/)).toHaveLength(4);
+    expect(results).not.toHaveTextContent(/已生效|已写入并生效|已采用/);
     expect(document.body.textContent).not.toContain(
       "RAW-SECRET-SHOULD-NOT-SHOW",
     );
@@ -372,7 +377,8 @@ describe("PresetBatchDrawer", () => {
     expect(secondWrite.operationId).not.toBe(firstWrite.operationId);
 
     // 3. Honest per-target badges: confirmed, not_written, rollback_failed, and legacy missing-receipt -> unknown
-    expect(screen.getAllByText("已生效").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("已写入本地配置")).toHaveLength(2);
+    expect(screen.getAllByText(/待在软件中核对/)).toHaveLength(2);
     expect(screen.getByText("本次未写入")).toBeVisible();
     expect(screen.getByText("恢复失败")).toBeVisible();
     expect(screen.getByText("结果待确认")).toBeVisible();
@@ -1448,6 +1454,110 @@ function renderTemplateSession(blockCodex = false) {
 }
 
 describe("template session", () => {
+  it("OpenCode 配置未变化且 omp 预览失效时，只重新预览并提交 omp", async () => {
+    const { user, ports } = renderTemplateSession();
+    vi.mocked(ports.providers.applyBatchSetup).mockResolvedValueOnce({
+      outcomes: [
+        {
+          target: "opencode",
+          status: "failed",
+          message: "已生效",
+          paths: [],
+          receipt: {
+            targetId: "opencode",
+            stage: "Rollback",
+            reason: "no_change",
+            outcome: "not_written",
+            beforeRevision: "same",
+            afterRevision: "same",
+          },
+        },
+        {
+          target: "omp",
+          status: "failed",
+          message: "已写入并生效",
+          paths: [],
+          receipt: {
+            targetId: "omp",
+            stage: "Readback",
+            reason: "preview_stale",
+            outcome: "not_written",
+            beforeRevision: "unversioned",
+          },
+        },
+      ],
+    });
+    await user.click(await screen.findByRole("radio", { name: /网关甲/ }));
+    await user.type(screen.getByPlaceholderText(/粘贴 网关甲/), "sample-key-a");
+    await selectTargets(user, ["OpenCode", "Oh My Pi (omp)"]);
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await user.click(
+      await screen.findByRole("button", { name: "确认一键写入" }),
+    );
+    const results = await screen.findByRole("region", { name: "批量写入结果" });
+    expect(results).toHaveTextContent("本地配置未变化");
+    expect(results).not.toHaveTextContent(/已写入本地配置|已生效|已采用/);
+    const preview = vi.mocked(ports.providers.previewBatchSetup);
+    const apply = vi.mocked(ports.providers.applyBatchSetup);
+    expect(apply.mock.calls[0][0].targets.map((t) => t.target)).toEqual([
+      "opencode",
+      "omp",
+    ]);
+    await user.click(screen.getByRole("button", { name: "重新预览 (1)" }));
+    const confirm = await screen.findByRole("button", { name: "确认一键写入" });
+    expect(preview.mock.calls[1][0].targets.map((t) => t.target)).toEqual([
+      "omp",
+    ]);
+    expect(apply).toHaveBeenCalledTimes(1);
+    await user.click(confirm);
+    expect(apply.mock.calls[1][0].targets.map((t) => t.target)).toEqual([
+      "omp",
+    ]);
+    expect(await screen.findByText("已写入本地配置")).toBeVisible();
+  });
+
+  it.each([
+    ["缺少回执", undefined],
+    ["仅写入未读回", { stage: "Write" }],
+    ["核对的不是当前软件", { targetId: "omp" }],
+    ["核对失败", { reason: "readback_failed" }],
+  ] as const)("返回已提交但%s时保留草稿，暂停重复写入", async (_, change) => {
+    const { user, ports } = renderTemplateSession();
+    vi.mocked(ports.providers.applyBatchSetup).mockResolvedValueOnce({
+      outcomes: [
+        {
+          target: "codex",
+          paths: [],
+          status: "applied",
+          message: "目标软件已采用",
+          receipt: change && {
+            targetId: "codex",
+            stage: "Readback",
+            reason: "confirmed",
+            outcome: "confirmed",
+            beforeRevision: "unversioned",
+            ...change,
+          },
+        },
+      ],
+    });
+    await user.click(await screen.findByRole("radio", { name: /网关甲/ }));
+    const key = screen.getByPlaceholderText(/粘贴 网关甲/);
+    await user.type(key, "sample-key-a");
+    await selectTargets(user, ["Codex"]);
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await user.click(
+      await screen.findByRole("button", { name: "确认一键写入" }),
+    );
+    const results = await screen.findByRole("region", { name: "批量写入结果" });
+    expect(results).toHaveTextContent("结果待确认");
+    expect(results).not.toHaveTextContent(/已写入本地配置|已采用|已生效/);
+    expect(key).toHaveValue("sample-key-a");
+    expect(screen.getByRole("checkbox", { name: "Codex" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "重新检查" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /重新预览失败项/ })).toBeNull();
+  });
+
   it("unbinds the old key and choices on a same-id endpoint change even when the old preview resolves late", async () => {
     const { user, ports, queryClient } = renderTemplateSession();
     let release!: () => void;
