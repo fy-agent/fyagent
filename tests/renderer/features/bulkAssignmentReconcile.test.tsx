@@ -42,6 +42,7 @@ interface ReproItemInput {
   apps?: Record<string, boolean | undefined>;
   readOnly?: boolean;
   readOnlyTargets?: readonly string[];
+  verifyLiveState?: boolean;
 }
 
 function makeReproItem(input: ReproItemInput): BulkAssignmentItem {
@@ -66,6 +67,9 @@ function makeReproItem(input: ReproItemInput): BulkAssignmentItem {
     ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
     ...(input.readOnlyTargets !== undefined
       ? { readOnlyTargets: [...input.readOnlyTargets] }
+      : {}),
+    ...(input.verifyLiveState !== undefined
+      ? { verifyLiveState: input.verifyLiveState }
       : {}),
   };
 }
@@ -969,5 +973,904 @@ describe("BulkAssignment #499 independent review round-2 rework regressions", ()
       screen.queryByRole("button", { name: "选择未完成项重新预览" }),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "刷新核对" })).toBeEnabled();
+  });
+
+  it("[#499 AC2] validates full original batch receipt across close/reopen when unchanged item settles before readback failure and extracts only pending items without storing plaintext identities or bodies", async () => {
+    const user = userEvent.setup();
+    const secretTokenA = "sk-mixed-batch-secret-a-499";
+    const secretBodyA = "private-mixed-batch-body-a-499";
+    const itemNameA = "Private Unchanged MCP A 499";
+    const secretTokenB = "sk-mixed-batch-secret-b-499";
+    const secretBodyB = "private-mixed-batch-body-b-499";
+    const itemNameB = "Private Changed MCP B 499";
+
+    const initialItems = [
+      makeReproItem({
+        id: "mixed-unchanged-a",
+        name: itemNameA,
+        identity: JSON.stringify({
+          id: "mixed-unchanged-a",
+          env: { API_KEY: secretTokenA },
+          body: secretBodyA,
+        }),
+        apps: { codex: true },
+        verifyLiveState: true,
+      }),
+      makeReproItem({
+        id: "mixed-changed-b",
+        name: itemNameB,
+        identity: JSON.stringify({
+          id: "mixed-changed-b",
+          env: { API_KEY: secretTokenB },
+          body: secretBodyB,
+        }),
+        apps: { codex: false },
+        verifyLiveState: true,
+      }),
+    ];
+
+    let live = structuredClone(initialItems);
+    let capturedOperationId: string | undefined;
+    let mutateReadCalls = 0;
+
+    const mutateBatch = vi.fn(
+      async (args: bulkAssignmentApi.BatchAssignmentMutationArgs) => {
+        capturedOperationId = args.operationId;
+        expect([...args.ids].sort()).toEqual([
+          "mixed-changed-b",
+          "mixed-unchanged-a",
+        ]);
+        live = live.map((entry) =>
+          entry.id === "mixed-changed-b"
+            ? { ...entry, apps: { ...entry.apps, codex: true } }
+            : entry,
+        );
+        return {
+          contractVersion: 2,
+          operationId: args.operationId,
+          snapshotId: SYNTHETIC_SNAPSHOT_ID,
+          submittedCount: 1,
+          confirmedNetChangedCount: 1,
+          pendingVerificationCount: 0,
+          conflictCount: 0,
+          failedCount: 0,
+          items: [
+            { id: "mixed-unchanged-a", status: "unchanged" as const },
+            { id: "mixed-changed-b", status: "confirmed" as const },
+          ],
+        };
+      },
+    );
+
+    const onExecute = vi.fn<
+      (
+        plan: BulkAssignmentPlan,
+        onResult: (result: BulkAssignmentResult) => void,
+      ) => Promise<void>
+    >(async (plan, onResult) => {
+      await executeBatchAssignmentWithSnapshot(
+        plan,
+        async () => {
+          mutateReadCalls += 1;
+          if (mutateReadCalls === 2) {
+            throw new Error("post-commit frontend readback failed");
+          }
+          return structuredClone(live);
+        },
+        mutateBatch,
+        onResult,
+      );
+    });
+
+    const queryOperation = vi.fn(async (operationId: string) => ({
+      operationId,
+      snapshotId: SYNTHETIC_SNAPSHOT_ID,
+      submittedCount: 1,
+      confirmedNetChangedCount: 1,
+      pendingVerificationCount: 0,
+      conflictCount: 0,
+      failedCount: 0,
+      items: [
+        { id: "mixed-unchanged-a", status: "unchanged" as const },
+        { id: "mixed-changed-b", status: "confirmed" as const },
+      ],
+    }));
+
+    const observedVerifiedResults: BulkAssignmentResult[][] = [];
+    const onVerifyPending = vi.fn(
+      async (plan: BulkAssignmentPlan, pendingIds: readonly string[]) => {
+        const verified = await reconcilePendingAssignment(
+          plan,
+          pendingIds,
+          async () => structuredClone(live),
+          queryOperation,
+        );
+        observedVerifiedResults.push(verified);
+        return verified;
+      },
+    );
+
+    render(
+      <ReopenableBulkDialogHarness
+        kind="MCP"
+        items={initialItems}
+        onExecute={onExecute}
+        onVerifyPending={onVerifyPending}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+    await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(screen.getByRole("button", { name: "预览所选 · 2" }));
+    await user.click(screen.getByRole("button", { name: "确认执行 · 1" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "刷新核对" })).toBeEnabled(),
+    );
+    expect(mutateBatch).toHaveBeenCalledTimes(1);
+    expect(capturedOperationId).toBeTruthy();
+
+    // Only B should be locked pending verification; A already settled as unchanged.
+    const pendingSnapshot =
+      bulkAssignmentApi.getBulkAssignmentPendingLocksSnapshot();
+    expect(Object.values(pendingSnapshot).map((lock) => lock.itemId)).toEqual([
+      "mixed-changed-b",
+    ]);
+
+    // Close and unmount dialog while B is pending verification.
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    expect(
+      screen.getByRole("button", { name: "重新打开批量分配" }),
+    ).toBeVisible();
+
+    // Verify no plaintext identity, secret, body, or name leaked into snapshot or Web Storage.
+    const serializedSnapshot = JSON.stringify(pendingSnapshot);
+    const serializedLocal = serializeWebStorage(window.localStorage);
+    const serializedSession = serializeWebStorage(window.sessionStorage);
+    for (const persisted of [
+      serializedSnapshot,
+      serializedLocal,
+      serializedSession,
+    ]) {
+      expect(persisted).not.toContain(secretTokenA);
+      expect(persisted).not.toContain(secretBodyA);
+      expect(persisted).not.toContain(itemNameA);
+      expect(persisted).not.toContain(secretTokenB);
+      expect(persisted).not.toContain(secretBodyB);
+      expect(persisted).not.toContain(itemNameB);
+      expect(persisted).not.toContain("expectedIdentities");
+    }
+
+    // Reopen dialog: A is enabled (already settled), B remains locked pending verification.
+    await user.click(screen.getByRole("button", { name: "重新打开批量分配" }));
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "目标软件" }),
+      "codex",
+    );
+
+    const checkboxA = screen.getByRole("checkbox", {
+      name: `选择 ${itemNameA}`,
+    });
+    const checkboxB = screen.getByRole("checkbox", {
+      name: `选择 ${itemNameB}`,
+    });
+    expect(checkboxA).toBeEnabled();
+    expect(checkboxB).toBeDisabled();
+
+    // Click read-only reconcile: full backend receipt (A unchanged + B confirmed) must validate
+    // against original batch and confirm + unlock B without re-running execution.
+    await user.click(screen.getByRole("button", { name: "刷新核对" }));
+    await waitFor(() => expect(queryOperation).toHaveBeenCalledTimes(1));
+    expect(queryOperation).toHaveBeenCalledWith(capturedOperationId);
+    expect(onVerifyPending.mock.calls[0]?.[1]).toEqual(["mixed-changed-b"]);
+    expect(observedVerifiedResults).toEqual([
+      [
+        {
+          id: "mixed-changed-b",
+          name: itemNameB,
+          status: "confirmed",
+          target: "codex",
+        },
+      ],
+    ]);
+    await waitFor(() => expect(checkboxB).toBeEnabled());
+    expect(
+      Object.keys(bulkAssignmentApi.getBulkAssignmentPendingLocksSnapshot()),
+    ).toHaveLength(0);
+    expect(onExecute).toHaveBeenCalledTimes(1);
+    expect(mutateBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("[#499 AC2] strictly rejects unexpected extra IDs, omitted batch items, and batch count contradictions during post-reopen reconciliation while still confirming on a valid full receipt", async () => {
+    const initialItems = [
+      makeReproItem({
+        id: "strict-a",
+        apps: { codex: true },
+        verifyLiveState: true,
+      }),
+      makeReproItem({
+        id: "strict-b",
+        apps: { codex: false },
+        verifyLiveState: true,
+      }),
+    ];
+    let live = structuredClone(initialItems);
+    let readCount = 0;
+
+    const tracked = await bulkAssignmentApi.runTrackedBulkAssignmentExecution({
+      kind: "MCP",
+      plan: makeReproPlan(initialItems, "codex", true, "op-strict-batch-499"),
+      execute: async (plan, onResult) => {
+        await executeBatchAssignmentWithSnapshot(
+          plan,
+          async () => {
+            readCount += 1;
+            if (readCount === 2) {
+              throw new Error("readback timeout");
+            }
+            return structuredClone(live);
+          },
+          async (args) => {
+            live = live.map((entry) =>
+              entry.id === "strict-b"
+                ? { ...entry, apps: { ...entry.apps, codex: true } }
+                : entry,
+            );
+            return {
+              contractVersion: 2,
+              operationId: args.operationId,
+              snapshotId: SYNTHETIC_SNAPSHOT_ID,
+              submittedCount: 1,
+              confirmedNetChangedCount: 1,
+              items: [
+                { id: "strict-a", status: "unchanged" as const },
+                { id: "strict-b", status: "confirmed" as const },
+              ],
+            };
+          },
+          onResult,
+        );
+      },
+    });
+
+    expect(tracked.plan.operationId).toBe("op-strict-batch-499");
+    const locks = Object.values(
+      bulkAssignmentApi.getBulkAssignmentPendingLocksSnapshot(),
+    );
+    expect(locks.map((lock) => lock.itemId)).toEqual(["strict-b"]);
+
+    const batches =
+      bulkAssignmentApi.reconstructBulkAssignmentVerificationPlans(
+        locks,
+        structuredClone(live),
+      );
+    expect(batches).toHaveLength(1);
+    expect(batches[0]?.pendingIds).toEqual(["strict-b"]);
+    expect(batches[0]?.plan.items.map((item) => item.id)).toEqual(["strict-b"]);
+
+    const reconstructed = batches[0]!;
+    const readLive = async () => structuredClone(live);
+
+    // 1. Unexpected extra ID in receipt must invalidate the whole receipt.
+    const withExtraId = await reconcilePendingAssignment(
+      reconstructed.plan,
+      reconstructed.pendingIds,
+      readLive,
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        items: [
+          { id: "strict-a", status: "unchanged" },
+          { id: "strict-b", status: "confirmed" },
+          { id: "unexpected-c", status: "unchanged" },
+        ],
+      }),
+    );
+    expect(withExtraId).toEqual([
+      {
+        id: "strict-b",
+        name: "strict-b",
+        status: "pending_verification",
+        target: "codex",
+        verificationReason: "response_lost",
+      },
+    ]);
+
+    // 2. Omitting settled sibling strict-a from the receipt must invalidate the whole receipt.
+    const omittedSettled = await reconcilePendingAssignment(
+      reconstructed.plan,
+      reconstructed.pendingIds,
+      readLive,
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        items: [{ id: "strict-b", status: "confirmed" }],
+      }),
+    );
+    expect(omittedSettled[0]).toMatchObject({
+      id: "strict-b",
+      status: "pending_verification",
+      verificationReason: "response_lost",
+    });
+
+    // 3. Omitting pending item strict-b from the receipt must stay pending_verification.
+    const omittedPending = await reconcilePendingAssignment(
+      reconstructed.plan,
+      reconstructed.pendingIds,
+      readLive,
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        submittedCount: 0,
+        confirmedNetChangedCount: 0,
+        items: [{ id: "strict-a", status: "unchanged" }],
+      }),
+    );
+    expect(omittedPending[0]).toMatchObject({
+      id: "strict-b",
+      status: "pending_verification",
+      verificationReason: "response_lost",
+    });
+
+    // 4. Swapped batch membership (same length 2, wrong ID) must be rejected.
+    const swappedMember = await reconcilePendingAssignment(
+      reconstructed.plan,
+      reconstructed.pendingIds,
+      readLive,
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        items: [
+          { id: "strict-b", status: "confirmed" },
+          { id: "other-x", status: "unchanged" },
+        ],
+      }),
+    );
+    expect(swappedMember[0]).toMatchObject({
+      id: "strict-b",
+      status: "pending_verification",
+      verificationReason: "response_lost",
+    });
+
+    // 5. Empty receipt items must be rejected.
+    const emptyReceipt = await reconcilePendingAssignment(
+      reconstructed.plan,
+      reconstructed.pendingIds,
+      readLive,
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        items: [],
+      }),
+    );
+    expect(emptyReceipt[0]).toMatchObject({
+      id: "strict-b",
+      status: "pending_verification",
+      verificationReason: "response_lost",
+    });
+
+    // 6. Count contradiction on full batch must be rejected.
+    const countContradiction = await reconcilePendingAssignment(
+      reconstructed.plan,
+      reconstructed.pendingIds,
+      readLive,
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        submittedCount: 2,
+        confirmedNetChangedCount: 2,
+        items: [
+          { id: "strict-a", status: "unchanged" },
+          { id: "strict-b", status: "confirmed" },
+        ],
+      }),
+    );
+    expect(countContradiction[0]).toMatchObject({
+      id: "strict-b",
+      status: "pending_verification",
+      verificationReason: "response_lost",
+    });
+
+    // 6b. Contradictory duplicate rows on settled sibling strict-a must invalidate the receipt.
+    const contradictoryDuplicate = await reconcilePendingAssignment(
+      reconstructed.plan,
+      reconstructed.pendingIds,
+      readLive,
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        items: [
+          { id: "strict-a", status: "unchanged" },
+          { id: "strict-a", status: "confirmed" },
+          { id: "strict-b", status: "confirmed" },
+        ],
+      }),
+    );
+    expect(contradictoryDuplicate[0]).toMatchObject({
+      id: "strict-b",
+      status: "pending_verification",
+      verificationReason: "response_lost",
+    });
+
+    // 7. Exact original batch (in either item order) validates cleanly and extracts only pending strict-b.
+    const validOrderAB = await reconcilePendingAssignment(
+      reconstructed.plan,
+      reconstructed.pendingIds,
+      readLive,
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        items: [
+          { id: "strict-a", status: "unchanged" },
+          { id: "strict-b", status: "confirmed" },
+        ],
+      }),
+    );
+    expect(validOrderAB).toEqual([
+      {
+        id: "strict-b",
+        name: "strict-b",
+        status: "confirmed",
+        target: "codex",
+      },
+    ]);
+
+    const validOrderBA = await reconcilePendingAssignment(
+      reconstructed.plan,
+      reconstructed.pendingIds,
+      readLive,
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        items: [
+          { id: "strict-b", status: "confirmed" },
+          { id: "strict-a", status: "unchanged" },
+        ],
+      }),
+    );
+    expect(validOrderBA).toEqual([
+      {
+        id: "strict-b",
+        name: "strict-b",
+        status: "confirmed",
+        target: "codex",
+      },
+    ]);
+  });
+
+  it("[#499 AC2] tracks exact submitted batch IDs excluding pre-filtered read_only and non-verifyLiveState unchanged items", async () => {
+    const initialItems = [
+      makeReproItem({
+        id: "pre-ro",
+        apps: { codex: false },
+        readOnlyTargets: ["codex"],
+      }),
+      makeReproItem({
+        id: "pre-same-unverified",
+        apps: { codex: true },
+        verifyLiveState: false,
+      }),
+      makeReproItem({
+        id: "submitted-same",
+        apps: { codex: true },
+        verifyLiveState: true,
+      }),
+      makeReproItem({
+        id: "submitted-change",
+        apps: { codex: false },
+        verifyLiveState: true,
+      }),
+    ];
+    let live = structuredClone(initialItems);
+    let readCalls = 0;
+
+    await bulkAssignmentApi.runTrackedBulkAssignmentExecution({
+      kind: "MCP",
+      plan: makeReproPlan(initialItems, "codex", true, "op-exact-submitted"),
+      execute: async (plan, onResult) => {
+        await executeBatchAssignmentWithSnapshot(
+          plan,
+          async () => {
+            readCalls += 1;
+            if (readCalls === 2) {
+              throw new Error("readback error");
+            }
+            return structuredClone(live);
+          },
+          async (args) => {
+            expect([...args.ids].sort()).toEqual([
+              "submitted-change",
+              "submitted-same",
+            ]);
+            live = live.map((entry) =>
+              entry.id === "submitted-change"
+                ? { ...entry, apps: { ...entry.apps, codex: true } }
+                : entry,
+            );
+            return {
+              contractVersion: 2,
+              operationId: args.operationId,
+              snapshotId: SYNTHETIC_SNAPSHOT_ID,
+              submittedCount: 1,
+              confirmedNetChangedCount: 1,
+              items: [
+                { id: "submitted-same", status: "unchanged" as const },
+                { id: "submitted-change", status: "confirmed" as const },
+              ],
+            };
+          },
+          onResult,
+        );
+      },
+    });
+
+    const locks = Object.values(
+      bulkAssignmentApi.getBulkAssignmentPendingLocksSnapshot(),
+    );
+    expect(locks.map((lock) => lock.itemId)).toEqual(["submitted-change"]);
+    const [batch] =
+      bulkAssignmentApi.reconstructBulkAssignmentVerificationPlans(
+        locks,
+        structuredClone(live),
+      );
+    expect(batch?.pendingIds).toEqual(["submitted-change"]);
+
+    // Receipt containing unsubmitted pre-filtered ID must be rejected as unexpected.
+    const withUnsubmittedId = await reconcilePendingAssignment(
+      batch!.plan,
+      batch!.pendingIds,
+      async () => structuredClone(live),
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        items: [
+          { id: "pre-same-unverified", status: "unchanged" },
+          { id: "submitted-same", status: "unchanged" },
+          { id: "submitted-change", status: "confirmed" },
+        ],
+      }),
+    );
+    expect(withUnsubmittedId[0]).toMatchObject({
+      id: "submitted-change",
+      status: "pending_verification",
+      verificationReason: "response_lost",
+    });
+
+    // Receipt matching exact submitted subset [submitted-same, submitted-change] succeeds.
+    const exactSubmitted = await reconcilePendingAssignment(
+      batch!.plan,
+      batch!.pendingIds,
+      async () => structuredClone(live),
+      async (operationId) => ({
+        operationId,
+        snapshotId: SYNTHETIC_SNAPSHOT_ID,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        items: [
+          { id: "submitted-same", status: "unchanged" },
+          { id: "submitted-change", status: "confirmed" },
+        ],
+      }),
+    );
+    expect(exactSubmitted).toEqual([
+      {
+        id: "submitted-change",
+        name: "submitted-change",
+        status: "confirmed",
+        target: "codex",
+      },
+    ]);
+  });
+
+  it("[#499 AC2] preserves full batch IDs across multi-round partial unlock, same-dialog reconciliation without verifyLiveState, and rejects conflicting lock batch metadata", async () => {
+    // 1. Multi-round partial unlock across two close/reopen cycles: [a unchanged, b changed, c changed].
+    {
+      const user = userEvent.setup();
+      const initialItems = [
+        makeReproItem({
+          id: "multi-a",
+          apps: { codex: true },
+          verifyLiveState: true,
+        }),
+        makeReproItem({
+          id: "multi-b",
+          apps: { codex: false },
+          verifyLiveState: true,
+        }),
+        makeReproItem({
+          id: "multi-c",
+          apps: { codex: false },
+          verifyLiveState: true,
+        }),
+      ];
+      let live = structuredClone(initialItems);
+      let readCalls = 0;
+      let queryRound = 0;
+
+      const onExecute = vi.fn<
+        (
+          plan: BulkAssignmentPlan,
+          onResult: (result: BulkAssignmentResult) => void,
+        ) => Promise<void>
+      >(async (plan, onResult) => {
+        await executeBatchAssignmentWithSnapshot(
+          plan,
+          async () => {
+            readCalls += 1;
+            if (readCalls === 2) {
+              throw new Error("readback fail");
+            }
+            return structuredClone(live);
+          },
+          async (args) => {
+            live = live.map((entry) =>
+              entry.id === "multi-b" || entry.id === "multi-c"
+                ? { ...entry, apps: { ...entry.apps, codex: true } }
+                : entry,
+            );
+            return {
+              contractVersion: 2,
+              operationId: args.operationId,
+              snapshotId: SYNTHETIC_SNAPSHOT_ID,
+              submittedCount: 2,
+              confirmedNetChangedCount: 2,
+              items: [
+                { id: "multi-a", status: "unchanged" as const },
+                { id: "multi-b", status: "confirmed" as const },
+                { id: "multi-c", status: "confirmed" as const },
+              ],
+            };
+          },
+          onResult,
+        );
+      });
+
+      const onVerifyPending = vi.fn(
+        (plan: BulkAssignmentPlan, pendingIds: readonly string[]) =>
+          reconcilePendingAssignment(
+            plan,
+            pendingIds,
+            async () => structuredClone(live),
+            async (operationId) => {
+              queryRound += 1;
+              if (queryRound === 1) {
+                return {
+                  operationId,
+                  snapshotId: SYNTHETIC_SNAPSHOT_ID,
+                  submittedCount: 2,
+                  confirmedNetChangedCount: 1,
+                  pendingVerificationCount: 1,
+                  items: [
+                    { id: "multi-a", status: "unchanged" as const },
+                    { id: "multi-b", status: "confirmed" as const },
+                    {
+                      id: "multi-c",
+                      status: "pending_verification" as const,
+                      verificationReason: "submitted_readback_failed" as const,
+                    },
+                  ],
+                };
+              }
+              return {
+                operationId,
+                snapshotId: SYNTHETIC_SNAPSHOT_ID,
+                submittedCount: 2,
+                confirmedNetChangedCount: 2,
+                items: [
+                  { id: "multi-a", status: "unchanged" as const },
+                  { id: "multi-b", status: "confirmed" as const },
+                  { id: "multi-c", status: "confirmed" as const },
+                ],
+              };
+            },
+          ),
+      );
+
+      render(
+        <ReopenableBulkDialogHarness
+          kind="MCP"
+          items={initialItems}
+          onExecute={onExecute}
+          onVerifyPending={onVerifyPending}
+        />,
+      );
+
+      await user.selectOptions(
+        screen.getByRole("combobox", { name: "目标软件" }),
+        "codex",
+      );
+      await user.click(screen.getByRole("button", { name: "选择筛选结果" }));
+      await user.click(screen.getByRole("button", { name: "预览所选 · 3" }));
+      await user.click(screen.getByRole("button", { name: "确认执行 · 2" }));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "刷新核对" })).toBeEnabled(),
+      );
+
+      // Reopen #1: reconcile unlocks multi-b, keeps multi-c locked.
+      await user.click(screen.getByRole("button", { name: "关闭" }));
+      await user.click(
+        screen.getByRole("button", { name: "重新打开批量分配" }),
+      );
+      await user.selectOptions(
+        screen.getByRole("combobox", { name: "目标软件" }),
+        "codex",
+      );
+      await user.click(screen.getByRole("button", { name: "刷新核对" }));
+      await waitFor(() => expect(onVerifyPending).toHaveBeenCalledTimes(1));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("checkbox", { name: "选择 multi-b" }),
+        ).toBeEnabled(),
+      );
+      expect(
+        screen.getByRole("checkbox", { name: "选择 multi-c" }),
+      ).toBeDisabled();
+
+      // Reopen #2: multi-c alone still validates full original [multi-a, multi-b, multi-c] receipt and unlocks.
+      await user.click(screen.getByRole("button", { name: "关闭" }));
+      await user.click(
+        screen.getByRole("button", { name: "重新打开批量分配" }),
+      );
+      await user.selectOptions(
+        screen.getByRole("combobox", { name: "目标软件" }),
+        "codex",
+      );
+      await user.click(screen.getByRole("button", { name: "刷新核对" }));
+      await waitFor(() => expect(onVerifyPending).toHaveBeenCalledTimes(2));
+      expect(onVerifyPending.mock.calls[1]?.[1]).toEqual(["multi-c"]);
+      await waitFor(() =>
+        expect(
+          screen.getByRole("checkbox", { name: "选择 multi-c" }),
+        ).toBeEnabled(),
+      );
+      expect(
+        Object.keys(bulkAssignmentApi.getBulkAssignmentPendingLocksSnapshot()),
+      ).toHaveLength(0);
+    }
+
+    // 2. Same-dialog reconcile when unchanged item lacked verifyLiveState (never submitted to mutateBatch).
+    {
+      const sameDialogItems = [
+        makeReproItem({
+          id: "same-only-local",
+          apps: { codex: true },
+          verifyLiveState: false,
+        }),
+        makeReproItem({
+          id: "same-submitted-b",
+          apps: { codex: false },
+        }),
+      ];
+      let live = structuredClone(sameDialogItems);
+      let reads = 0;
+      const fullPlan = makeReproPlan(
+        sameDialogItems,
+        "codex",
+        true,
+        "op-same-dialog-unverified",
+      );
+      const outcome = await executeBatchAssignmentWithSnapshot(
+        fullPlan,
+        async () => {
+          reads += 1;
+          if (reads === 2) throw new Error("readback fail");
+          return structuredClone(live);
+        },
+        async (args) => {
+          expect(args.ids).toEqual(["same-submitted-b"]);
+          live = live.map((entry) =>
+            entry.id === "same-submitted-b"
+              ? { ...entry, apps: { ...entry.apps, codex: true } }
+              : entry,
+          );
+          return {
+            contractVersion: 2,
+            operationId: args.operationId,
+            snapshotId: SYNTHETIC_SNAPSHOT_ID,
+            submittedCount: 1,
+            confirmedNetChangedCount: 1,
+            items: [{ id: "same-submitted-b", status: "confirmed" as const }],
+          };
+        },
+      );
+      expect(
+        outcome.results.find((entry) => entry.id === "same-submitted-b")
+          ?.status,
+      ).toBe("pending_verification");
+
+      const validSameDialog = await reconcilePendingAssignment(
+        fullPlan,
+        ["same-submitted-b"],
+        async () => structuredClone(live),
+        async (operationId) => ({
+          operationId,
+          snapshotId: SYNTHETIC_SNAPSHOT_ID,
+          submittedCount: 1,
+          confirmedNetChangedCount: 1,
+          items: [{ id: "same-submitted-b", status: "confirmed" }],
+        }),
+      );
+      expect(validSameDialog).toEqual([
+        {
+          id: "same-submitted-b",
+          name: "same-submitted-b",
+          status: "confirmed",
+          target: "codex",
+        },
+      ]);
+    }
+
+    // 3. Conflicting batchItemIds between locks in the same operationId group must reject receipt confirmation.
+    {
+      const itemB = makeReproItem({ id: "conflict-b", apps: { codex: false } });
+      const itemC = makeReproItem({ id: "conflict-c", apps: { codex: false } });
+      const live = [
+        makeReproItem({ id: "conflict-b", apps: { codex: true } }),
+        makeReproItem({ id: "conflict-c", apps: { codex: true } }),
+      ];
+      const lockB: bulkAssignmentApi.BulkAssignmentPendingLock = {
+        ...bulkAssignmentApi.createBulkAssignmentPendingLock(
+          "MCP",
+          makeReproPlan([itemB, itemC], "codex", true, "op-conflict-meta"),
+          itemB,
+          "submitted_readback_failed",
+        ),
+        batchItemIds: ["conflict-a", "conflict-b", "conflict-c"],
+      };
+      const lockC: bulkAssignmentApi.BulkAssignmentPendingLock = {
+        ...bulkAssignmentApi.createBulkAssignmentPendingLock(
+          "MCP",
+          makeReproPlan([itemB, itemC], "codex", true, "op-conflict-meta"),
+          itemC,
+          "submitted_readback_failed",
+        ),
+        batchItemIds: ["conflict-b", "conflict-c"],
+      };
+      const [batch] =
+        bulkAssignmentApi.reconstructBulkAssignmentVerificationPlans(
+          [lockB, lockC],
+          live,
+        );
+      const reconciled = await reconcilePendingAssignment(
+        batch!.plan,
+        batch!.pendingIds,
+        async () => structuredClone(live),
+        async (operationId) => ({
+          operationId,
+          snapshotId: SYNTHETIC_SNAPSHOT_ID,
+          submittedCount: 2,
+          confirmedNetChangedCount: 2,
+          items: [
+            { id: "conflict-b", status: "confirmed" },
+            { id: "conflict-c", status: "confirmed" },
+          ],
+        }),
+      );
+      expect(
+        reconciled.map((entry) => [
+          entry.id,
+          entry.status,
+          entry.verificationReason,
+        ]),
+      ).toEqual([
+        ["conflict-b", "pending_verification", "response_lost"],
+        ["conflict-c", "pending_verification", "response_lost"],
+      ]);
+    }
   });
 });
