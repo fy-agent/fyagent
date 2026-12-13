@@ -31,6 +31,7 @@ import {
   usePersistentSearchParams,
   useStickyVisibleValue,
 } from "../../shared/ui/usePersistentSearchParams";
+import { useVisibleFocus } from "../../shared/ui/useVisibleFocus";
 import {
   MODEL_TARGETS,
   parseExplicitModelTarget,
@@ -175,6 +176,7 @@ function ModelsTargetPanel({
 }
 
 export function ModelsPage() {
+  const visibleFocus = useVisibleFocus();
   const pageMountedRef = useRef(true);
   useEffect(() => {
     pageMountedRef.current = true;
@@ -472,6 +474,7 @@ export function ModelsPage() {
   return (
     <div
       className="fy-feature-page fy-split-page fy-catalog-page fy-models-page"
+      {...visibleFocus}
       data-testid="models-page"
       data-compact-layout={compactLayout ? "true" : "false"}
       aria-label="模型"

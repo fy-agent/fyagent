@@ -3,6 +3,7 @@ import { classNames } from "../../design-system/classNames";
 import { Button } from "../../ui/Button";
 import { FeatureSearch } from "../../ui/FeatureSearch";
 import { Badge, Checkbox, InlineNotice, Tooltip } from "../../ui/primitives";
+import { useVisibleFocus } from "../../ui/useVisibleFocus";
 import "./resource-assignment-matrix.css";
 
 export interface ResourceMatrixTarget {
@@ -125,6 +126,22 @@ export function resolvePendingMatrixChanges(
   return list;
 }
 
+// WebKit can leave Tab focus outside the scroller or under the sticky name
+// column on Shift+Tab. Reveal the column heading along with its checkbox.
+function revealMatrixCell(field: HTMLElement, pane: HTMLElement) {
+  const cell = field.closest("td");
+  const label = cell?.parentElement?.querySelector("th");
+  if (!cell || !label || pane.scrollWidth <= pane.clientWidth) return;
+  const start = pane.getBoundingClientRect().left + pane.clientLeft;
+  const left = Math.max(start, label.getBoundingClientRect().right);
+  const right = start + pane.clientWidth;
+  const box = field.getBoundingClientRect();
+  const column = cell.getBoundingClientRect();
+  if (box.left < left) pane.scrollLeft += Math.floor(column.left - left);
+  else if (box.right > right)
+    pane.scrollLeft += Math.ceil(column.right - right);
+}
+
 export function ResourceAssignmentMatrix({
   kind,
   items,
@@ -154,6 +171,7 @@ export function ResourceAssignmentMatrix({
     changes: readonly ResourceMatrixChange[],
   ) => Promise<ResourceMatrixApplyOutcome>;
 }) {
+  const visibleFocus = useVisibleFocus(revealMatrixCell);
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<MatrixFilterMode>("all");
   const [installedOnly, setInstalledOnly] = useState(false);
@@ -1019,7 +1037,7 @@ export function ResourceAssignmentMatrix({
             </span>
           </div>
 
-          <div className="fy-matrix-scroll" tabIndex={0}>
+          <div className="fy-matrix-scroll" tabIndex={0} {...visibleFocus}>
             <table
               className="fy-matrix-table"
               aria-label={`${kind} 跨软件分配状态`}

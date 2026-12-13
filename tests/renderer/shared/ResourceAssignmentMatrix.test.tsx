@@ -702,3 +702,55 @@ describe("ResourceAssignmentMatrix", () => {
     );
   });
 });
+
+it.each([
+  { initial: 0, left: 466, direction: 1 },
+  { initial: 327, left: 140, direction: -1 },
+  { initial: 185, left: 280, direction: 0 },
+])(
+  "矩阵移焦只在单元格被视口或固定名称列遮挡时横滚（左侧 $left）",
+  async ({ initial, left, direction }) => {
+    const apply = vi.fn();
+    render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={items}
+          targets={targets}
+          onApplyChanges={apply}
+        />
+      </TooltipProvider>,
+    );
+    const field = screen.getByRole("checkbox", {
+      name: "代码审查专家 · Claude Code",
+    });
+    const pane = field.closest<HTMLElement>(".fy-matrix-scroll")!;
+    const row = field.closest("tr")!.querySelector("th")!;
+    const cell = field.closest("td")!;
+    Object.defineProperties(pane, {
+      clientWidth: { value: 412 },
+      scrollWidth: { value: 739 },
+    });
+    pane.scrollLeft = initial;
+    vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(19, 105, 412, 150),
+    );
+    vi.spyOn(row, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(20, 170, 141, 50),
+    );
+    vi.spyOn(cell, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(left - 31, 170, 80, 50),
+    );
+    vi.spyOn(field, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(left, 182, 18, 18),
+    );
+    field.focus();
+    await new Promise(requestAnimationFrame);
+    expect(Math.sign(pane.scrollLeft - initial)).toBe(direction);
+    const visibleLeft = left - (pane.scrollLeft - initial);
+    expect(visibleLeft).toBeGreaterThanOrEqual(161);
+    expect(visibleLeft + 18).toBeLessThanOrEqual(431);
+    expect(field).toHaveFocus();
+    expect(apply).not.toHaveBeenCalled();
+  },
+);

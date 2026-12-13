@@ -205,3 +205,41 @@ it.each(["delete", "replace"])(
     expect(dialog.getByRole("alert")).toBeVisible();
   },
 );
+
+it("缩放时让名称框回到正文内，保留草稿，焦点移走后不再追滚", async () => {
+  const { open, user, ports } = fixture();
+  const dialog = await open();
+  const name = dialog.getByLabelText("名称");
+  const pane = name.closest<HTMLElement>(".fy-control-dialog-content")!;
+  pane.style.overflowY = "auto";
+  Object.defineProperties(pane, {
+    clientHeight: { value: 182 },
+    scrollHeight: { value: 1200 },
+  });
+  vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 56, 400, 182),
+  );
+  let top = 96;
+  vi.spyOn(name, "getBoundingClientRect").mockImplementation(
+    () => new DOMRect(12, top - pane.scrollTop, 370, 38),
+  );
+  await user.type(name, "jk");
+  await new Promise(requestAnimationFrame);
+  expect(pane.scrollTop).toBe(0);
+  top = 321;
+  fireEvent(window, new Event("resize"));
+  await waitFor(() =>
+    expect(name.getBoundingClientRect().bottom).toBeLessThanOrEqual(238),
+  );
+  expect(name).toHaveFocus();
+  expect(name).toHaveValue("jk");
+  expect(ports.mcp.create).not.toHaveBeenCalled();
+  pane.scrollTop = 0;
+  fireEvent.scroll(pane);
+  await new Promise(requestAnimationFrame);
+  expect(pane.scrollTop).toBe(0);
+  fireEvent(window, new Event("resize"));
+  dialog.getByRole("button", { name: "取消" }).focus();
+  await new Promise(requestAnimationFrame);
+  expect(pane.scrollTop).toBe(0);
+});

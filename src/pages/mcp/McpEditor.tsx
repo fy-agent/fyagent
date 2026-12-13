@@ -18,6 +18,7 @@ import { Button } from "../../shared/ui/Button";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
 import { Dialog } from "../../shared/ui/Dialog";
 import { InlineNotice, Input } from "../../shared/ui/primitives";
+import { useVisibleFocus } from "../../shared/ui/useVisibleFocus";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { FeatureTabPanel, FeatureTabs } from "../../shared/ui/FeatureTabs";
 import { McpPaste, type McpImportItem } from "./McpPaste";
@@ -181,6 +182,7 @@ export function McpEditor({
   const unnamed = importing && imports.length === 1 && !imports[0].id;
   const [errors, setErrors] = useState<string[]>([]);
   const formRef = useRef<HTMLDivElement>(null);
+  const visibleFocus = useVisibleFocus();
   const errorRef = useRef<HTMLDivElement>(null);
   const errorField = useRef<ErrorFocusTarget>("name");
   const showError = (message: string, target: ErrorFocusTarget) => {
@@ -586,6 +588,7 @@ export function McpEditor({
     >
       <div
         ref={formRef}
+        {...visibleFocus}
         className="fy-feature-form-grid"
         {...(saving ? { inert: "" } : {})}
       >
