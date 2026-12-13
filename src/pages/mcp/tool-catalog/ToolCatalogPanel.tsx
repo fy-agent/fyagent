@@ -442,7 +442,16 @@ export function ToolCatalogPanel({
                         确认执行一次只读目录检查？
                       </p>
                       <p className="fy-tool-catalog-note">
-                        将仅申请一次只读连接并列出当前服务的工具目录，不能执行任何工具，不附带本机环境或认证信息。若是远程服务，会直接连接，不经过代理。项目要求使用代理时请取消。未验证第三方软件自主读取和执行工具的边界。
+                        本次连接目标{" "}
+                        <strong style={{ overflowWrap: "anywhere" }}>
+                          {data.destination}
+                        </strong>
+                        {data.destination?.startsWith("https://")
+                          ? "。将直接连接远程服务，不经过代理。若项目要求使用代理，请取消。"
+                          : "。仅连接本机服务。"}
+                      </p>
+                      <p className="fy-tool-catalog-note">
+                        仅申请一次只读连接并列出工具目录，不执行工具，不附带本机环境或认证信息。此次检查无法核实其他软件会怎样使用工具。
                       </p>
                       {isApprovalInvalidatedState(data.state) ? (
                         <p className="fy-tool-catalog-note">

@@ -371,3 +371,20 @@ fn diagnostic515_revision_binds_the_file_and_source_even_when_all_four_statuses_
     assert_ne!(b["evidenceRevision"], c["evidenceRevision"]);
     assert!(!c.to_string().contains("local-only-fixture"));
 }
+#[test]
+fn diagnostic515_missing_selection_change_still_invalidates_previous_evidence() {
+    let db = Database::memory().unwrap();
+    let get = |id: &str| {
+        inspect(
+            &db,
+            AgentCatalogId::Codex,
+            NOW,
+            || Ok(Some(id.to_string())),
+            || Ok(None),
+        )
+    };
+    let a = get("missing-A");
+    let b = get("missing-B");
+    assert_eq!(a.database.evidence, Evidence::BindingMissing);
+    assert_ne!(a.evidence_revision, b.evidence_revision);
+}

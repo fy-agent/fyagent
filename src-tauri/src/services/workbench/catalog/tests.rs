@@ -59,6 +59,7 @@ async fn catalog514_one_use_project_consent_real_loopback_and_persistent_schema_
     };
     let first = w.catalog(&host, "fixture").unwrap();
     assert_eq!(first["state"], "unverified");
+    assert_eq!(first["destination"], url.strip_suffix("/mcp").unwrap());
     assert!(first["budget"]["single"].is_null());
     assert!(probe(&host, token(&first), false).is_err());
     assert!(probe(&Host::default(), token(&first), true).is_err());
@@ -126,6 +127,22 @@ async fn catalog514_one_use_project_consent_real_loopback_and_persistent_schema_
         .catalog(&host, "fixture")
         .unwrap();
     assert_eq!(reread["state"], "schema_changed");
+    changed.store(false, Ordering::SeqCst);
+    let alias = w.catalog(&host, "unprobed").unwrap();
+    let alias_result = w
+        .probe_catalog(
+            &host,
+            main_focus(),
+            Probe {
+                server_id: "unprobed".into(),
+                token: token(&alias),
+                explicit_consent: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(alias_result["state"], "schema_changed");
+    let reread = w.catalog(&host, "fixture").unwrap();
+    assert!(reread["budget"]["single"].is_null());
     server.server["headers"] = json!({"Authorization":"synthetic-marker"});
     w.db.save_mcp_server(&server).unwrap();
     assert!(probe(&host, token(&reread), true).is_err());

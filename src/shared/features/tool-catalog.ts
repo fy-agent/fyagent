@@ -70,6 +70,7 @@ export interface ToolCatalogResponse {
   token: string | null;
   sourceKind: ToolCatalogSourceKind;
   supportsCatalog: boolean;
+  destination: string | null;
   state: ToolCatalogState;
   report: ToolCatalogProbeReport | null;
   budget: ToolCatalogBudget;
@@ -103,6 +104,7 @@ const RESPONSE_KEYS = [
   "token",
   "sourceKind",
   "supportsCatalog",
+  "destination",
   "state",
   "report",
   "budget",
@@ -328,6 +330,25 @@ export function assertToolCatalogProbeRequest(
   };
 }
 
+// Only display a canonical native origin. Never render paths, queries,
+// user information or arbitrary labels in the consent prompt.
+function safeDestination(raw: unknown): raw is string {
+  if (typeof raw !== "string" || raw.length > 261) return false;
+  if (/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}$/.test(raw)) {
+    return raw
+      .slice(8)
+      .split(".")
+      .every(
+        (label) =>
+          label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+      );
+  }
+  const match = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})$/.exec(
+    raw,
+  );
+  return !!match && Number(match[1]) >= 1024 && Number(match[1]) <= 65535;
+}
+
 export function parseToolCatalogResponse(
   value: unknown,
   expected: { scope: string; serverId: string },
@@ -347,7 +368,14 @@ export function parseToolCatalogResponse(
     throw new Error(UNAVAILABLE_RESPONSE_ERROR);
   }
 
-  if (!value.supportsCatalog && value.token !== null) {
+  const destination = value.destination;
+  if (destination !== null && !safeDestination(destination))
+    throw new Error(UNAVAILABLE_RESPONSE_ERROR);
+  if (
+    value.supportsCatalog
+      ? destination === null || value.sourceKind !== "http"
+      : value.token !== null || destination !== null
+  ) {
     throw new Error(UNAVAILABLE_RESPONSE_ERROR);
   }
 
@@ -376,6 +404,7 @@ export function parseToolCatalogResponse(
     token: value.token,
     sourceKind: value.sourceKind,
     supportsCatalog: value.supportsCatalog,
+    destination,
     state: value.state,
     report,
     budget,

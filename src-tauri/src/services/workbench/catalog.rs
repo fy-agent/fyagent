@@ -37,6 +37,8 @@ struct Row {
     drift: bool,
     #[serde(default)]
     superseded: bool,
+    #[serde(default)]
+    destination_hash: Option<[u8; 32]>,
 }
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +55,14 @@ struct Ticket {
 #[derive(Default)]
 pub(crate) struct Tickets(BTreeMap<Uuid, Ticket>);
 
+// Only disclose the authenticated origin after the strict route parser
+// has rejected any path other than /mcp and every form of user information.
+fn destination(s: &McpServer) -> Option<&str> {
+    if !list::preflight(s, None).supports_catalog {
+        return None;
+    }
+    s.server.get("url")?.as_str()?.strip_suffix("/mcp")
+}
 fn snapshot(w: &Workspace, server: &McpServer, until: i64) -> policy::Snapshot {
     policy::Snapshot {
         binding: policy::Binding {
@@ -177,7 +187,7 @@ impl Workspace {
         };
         Ok(
             json!({"scope":self.scope,"serverId":id,"token":token,"sourceKind":info.source_kind,
-             "supportsCatalog":info.supports_catalog,"state":state,"report":report,"budget":budget}),
+             "supportsCatalog":info.supports_catalog,"destination":destination(server),"state":state,"report":report,"budget":budget}),
         )
     }
     pub(crate) fn probe_catalog(&self, host: &Host, f: Focus, req: Probe) -> Result<Value> {
@@ -247,6 +257,9 @@ impl Workspace {
         {
             return Err(Stale);
         }
+        use sha2::Digest;
+        let destination_hash: [u8; 32] =
+            sha2::Sha256::digest(destination(&server).ok_or(Stale)?.as_bytes()).into();
         let project = self.id.to_string();
         let rows = &mut doc.value.entries;
         let old = rows
@@ -265,8 +278,9 @@ impl Workspace {
         // for other projects or grants them the new observation.
         if let Some(latest) = &latest {
             for row in rows.iter_mut().filter(|r| {
-                r.report.source_digest == report.source_digest
-                    && r.report.target_id == req.server_id
+                r.destination_hash == Some(destination_hash)
+                    || (r.report.source_digest == report.source_digest
+                        && r.report.target_id == req.server_id)
             }) {
                 if row.previous_verified.as_ref().is_some_and(|v| v != latest) {
                     row.superseded = true;
@@ -282,6 +296,7 @@ impl Workspace {
             drift,
             previous_verified: latest.or(prior),
             superseded: false,
+            destination_hash: Some(destination_hash),
         });
         self.anchor()?;
         let stamp = store::write(&self.catalogue_key(), doc.stamp, &doc.value, || {

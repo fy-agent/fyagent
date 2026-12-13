@@ -62,6 +62,7 @@ function sampleResponse(
     token: TOKEN_ID,
     sourceKind: "http",
     supportsCatalog: true,
+    destination: "https://catalog.example.org",
     state: "verified",
     report: sampleReport(),
     budget: sampleBudget(),
@@ -216,6 +217,7 @@ describe("Tauri tool catalog port", () => {
     invoke.mockResolvedValueOnce(
       sampleResponse({
         supportsCatalog: false,
+        destination: null,
         sourceKind: "stdio",
         token: TOKEN_ID,
         state: "unverified",

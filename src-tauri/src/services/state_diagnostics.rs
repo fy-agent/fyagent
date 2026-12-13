@@ -173,9 +173,15 @@ fn inspect(
             };
         }
     };
-    let before = sources(db, agent_id, &current);
+    let observe = || {
+        let mut binding = Revision::start();
+        let rows = sources(db, agent_id, &current, &mut binding);
+        (rows, binding.finish())
+    };
+    let (before, origin) = observe();
     let mut revision = Revision::start();
     revision.bind(&agent_id);
+    revision.bind(&origin);
     if let Ok(rows) = &before {
         for source in rows {
             revision.bind(&(&source.id, &source.fields, &source.credential));
@@ -200,7 +206,8 @@ fn inspect(
             .unwrap_or(Evidence::InvalidFile),
     }
     .layer(now);
-    if sources(db, agent_id, &current) != before {
+    let (after, updated) = observe();
+    if after != before || origin != updated {
         database = Evidence::StateChanged;
         credentials = Evidence::StateChanged;
         if matches!(
@@ -248,6 +255,7 @@ fn sources(
     db: &Database,
     agent: AgentCatalogId,
     current: &impl Fn() -> Result<Option<String>, ()>,
+    binding: &mut Revision,
 ) -> Sources {
     let providers = match agent {
         AgentCatalogId::Codex => {
@@ -257,6 +265,7 @@ fn sources(
                     .get_current_provider("codex")
                     .map_err(|_| Evidence::ReadFailed)?,
             };
+            binding.bind(&id);
             let Some(id) = id else { return Ok(Vec::new()) };
             vec![db
                 .get_provider_by_id(&id, "codex")
@@ -274,6 +283,9 @@ fn sources(
             .collect(),
         _ => return Err(Evidence::UnsupportedTarget),
     };
+    for provider in &providers {
+        binding.bind(&(&provider.id, &provider.settings_config));
+    }
     providers
         .into_iter()
         .map(|p| source(p, agent).ok_or(Evidence::InvalidRecord))

@@ -64,6 +64,7 @@ function makeResponse(
     token: TOKEN_1,
     sourceKind: "http",
     supportsCatalog: true,
+    destination: "https://catalog.example.org",
     state: "verified",
     report: makeReport(),
     budget: makeBudget(),
@@ -426,6 +427,7 @@ describe("ToolCatalogPanel", () => {
           token: null,
           sourceKind: "stdio",
           supportsCatalog: false,
+          destination: null,
           state: "unverified",
           report: null,
           budget: {
@@ -495,6 +497,7 @@ describe("ToolCatalogPanel", () => {
     expect(port.probe).not.toHaveBeenCalled();
 
     const confirmButton = screen.getByRole("button", { name: "确认检查目录" });
+    expect(screen.getByText("https://catalog.example.org")).toBeVisible();
     expect(confirmButton).toHaveAttribute("tabindex", "0");
 
     // Rapid duplicate clicks only invoke probe once
