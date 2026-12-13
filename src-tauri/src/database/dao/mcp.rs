@@ -8,7 +8,7 @@ use crate::error::AppError;
 use crate::mcp::McpImportCounts;
 use indexmap::IndexMap;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 // Stable, credential-free provenance fits the existing portable settings store.
 // It is written in the same source transaction as the row/assignment changes.
@@ -188,7 +188,36 @@ fn row_to_mcp_server(row: &Row<'_>) -> rusqlite::Result<(String, McpServer)> {
     ))
 }
 
-type McpImage = (Option<McpServer>, Option<Vec<McpTargetId>>);
+pub(crate) struct McpCatalogue {
+    pub servers: IndexMap<String, McpServer>,
+    pub sources: IndexMap<String, Vec<McpTargetId>>,
+    pub preferences: BTreeMap<String, String>,
+}
+
+// Keep the original pair byte-compatible when there are no preferences.
+// The optional third member includes disabled markers as well as selected targets.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct McpImage(
+    pub Option<McpServer>,
+    pub Option<Vec<McpTargetId>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub BTreeMap<String, String>,
+);
+
+fn check_new_mcp_server(conn: &Connection, server: &McpServer) -> Result<(), AppError> {
+    let normalized = |s: &str| s.trim().to_lowercase();
+    let id = normalized(&server.id);
+    let name = normalized(&server.name);
+    let mut read = conn.prepare("SELECT id, name FROM mcp_servers")?;
+    let mut rows = read.query([])?;
+    while let Some(row) = rows.next()? {
+        if normalized(&row.get::<_, String>(0)?) == id
+            || normalized(&row.get::<_, String>(1)?) == name
+        {
+            return Err(AppError::Conflict("同名服务已存在，请重新选择".into()));
+        }
+    }
+    Ok(())
+}
 
 fn read_mcp_image(conn: &Connection, id: &str) -> Result<McpImage, AppError> {
     let server = conn
@@ -203,16 +232,25 @@ fn read_mcp_image(conn: &Connection, id: &str) -> Result<McpImage, AppError> {
             |row| row.get(0),
         )
         .optional()?;
-    Ok((
+    Ok(McpImage(
         server,
         raw.as_deref().map(decode_import_sources).transpose()?,
+        Database::read_assignment_preferences_on(conn, false, id)?,
     ))
 }
 
 impl Database {
-    pub(crate) fn mcp_image(&self, id: &str) -> Result<McpImage, AppError> {
+    pub(crate) fn check_new_mcp_server(&self, server: &McpServer) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
-        read_mcp_image(&conn, id)
+        check_new_mcp_server(&conn, server)
+    }
+
+    pub(crate) fn mcp_image(&self, id: &str) -> Result<McpImage, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let image = read_mcp_image(&tx, id)?;
+        tx.commit()?;
+        Ok(image)
     }
 
     // A delete also removes import provenance. Restore both under one
@@ -222,6 +260,7 @@ impl Database {
         id: &str,
         before: &McpImage,
         after: &McpImage,
+        create_only: bool,
     ) -> Result<(), AppError> {
         let mut conn = lock_conn!(self.conn);
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -232,6 +271,13 @@ impl Database {
             Ok(())
         };
         verify(before)?;
+        if create_only {
+            let server = after
+                .0
+                .as_ref()
+                .ok_or_else(|| AppError::Config("snapshot_image_invalid".into()))?;
+            check_new_mcp_server(&tx, server)?;
+        }
         match &after.0 {
             Some(server) if server.id == id => save_mcp_server_on(&tx, server)?,
             None => {
@@ -250,15 +296,41 @@ impl Database {
                 tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
             }
         }
+        if before.2 != after.2 {
+            Self::replace_assignment_preferences_on(&tx, false, id, &after.2)?;
+        }
         verify(after)?;
         tx.commit()?;
         Ok(())
     }
 
+    // Hold a single SQLite snapshot even if another connection replaces an
+    // ID between reading its provenance, pending preferences and definition.
+    pub(crate) fn mcp_catalogue(&self) -> Result<McpCatalogue, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let sources = Self::mcp_import_sources_on(&tx)?;
+        let preferences = Self::all_assignment_preferences_on(&tx)?;
+        let servers = Self::all_mcp_servers_on(&tx)?;
+        tx.commit()?;
+        Ok(McpCatalogue {
+            servers,
+            sources,
+            preferences,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn get_mcp_import_sources(
         &self,
     ) -> Result<IndexMap<String, Vec<McpTargetId>>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::mcp_import_sources_on(&conn)
+    }
+
+    fn mcp_import_sources_on(
+        conn: &Connection,
+    ) -> Result<IndexMap<String, Vec<McpTargetId>>, AppError> {
         let mut statement = conn
             .prepare("SELECT key, value FROM settings WHERE key GLOB 'mcp_import_sources_v1:*' ORDER BY key")
             .map_err(|error| AppError::Database(error.to_string()))?;
@@ -300,6 +372,10 @@ impl Database {
     /// 获取所有 MCP 服务器
     pub fn get_all_mcp_servers(&self) -> Result<IndexMap<String, McpServer>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::all_mcp_servers_on(&conn)
+    }
+
+    fn all_mcp_servers_on(conn: &Connection) -> Result<IndexMap<String, McpServer>, AppError> {
         let mut stmt = conn
             .prepare(&format!("{MCP_SERVER_SELECT} ORDER BY name ASC, id ASC"))
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -519,6 +595,7 @@ impl Database {
         transaction
             .execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
             .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::replace_assignment_preferences_on(&transaction, false, id, &Default::default())?;
         transaction
             .execute(
                 "DELETE FROM settings WHERE key = ?1",

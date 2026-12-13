@@ -94,23 +94,23 @@ impl McpService {
     }
 
     pub fn get_server_views(state: &AppState) -> Result<IndexMap<String, McpServerView>, AppError> {
-        let sources = state.db.get_mcp_import_sources()?;
-        let prefs = state.db.assignment_preferences()?;
-        Ok(Self::get_all_servers(state)?
+        let catalogue = state.db.mcp_catalogue()?;
+        Ok(catalogue
+            .servers
             .into_iter()
             .map(|(id, server)| {
                 let view = McpServerView {
                     preconfigured_targets: McpTargetId::all()
                         .filter(|t| {
                             crate::services::batch_toggle::preferences::selected(
-                                &prefs,
+                                &catalogue.preferences,
                                 false,
                                 &id,
                                 t.as_str(),
                             )
                         })
                         .collect(),
-                    sources: sources.get(&id).cloned().unwrap_or_default(),
+                    sources: catalogue.sources.get(&id).cloned().unwrap_or_default(),
                     server,
                 };
                 (id, view)

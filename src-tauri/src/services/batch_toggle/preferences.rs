@@ -12,18 +12,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 type Image = BTreeMap<String, Option<String>>;
-
-fn key(skill: bool, id: &str, target: &str) -> String {
-    let mut h = Sha256::new();
-    h.update([skill as u8]);
-    h.update((id.len() as u64).to_be_bytes());
-    h.update(id.as_bytes());
-    h.update(target.as_bytes());
-    format!("assignment_pref_v1:{:x}", h.finalize())
-}
 
 pub(crate) fn selected(
     values: &BTreeMap<String, String>,
@@ -33,7 +23,7 @@ pub(crate) fn selected(
 ) -> bool {
     !values.is_empty()
         && values
-            .get(&key(skill, id, target))
+            .get(&Database::assignment_preference_key(skill, id, target))
             .is_some_and(|v| v.starts_with("1:"))
 }
 
@@ -45,7 +35,7 @@ pub(super) fn observe(
 ) -> Result<(), AppError> {
     let values = db.assignment_preferences()?;
     for (i, c) in cells.iter().enumerate() {
-        let k = key(skill, &c.id, &c.target);
+        let k = Database::assignment_preference_key(skill, &c.id, &c.target);
         view.changes[i] = selected(&values, skill, &c.id, &c.target) != c.enabled;
         view.preferences.insert(k.clone(), values.get(&k).cloned());
     }
@@ -81,7 +71,7 @@ pub(super) fn save(
         if !changed {
             continue;
         }
-        let k = key(skill, &cell.id, &cell.target);
+        let k = Database::assignment_preference_key(skill, &cell.id, &cell.target);
         before.insert(
             k.clone(),
             view.preferences.get(&k).ok_or_else(conflict)?.clone(),

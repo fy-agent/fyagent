@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     app_config::{AppType, McpServer, McpTargetId},
-    database::Database,
+    database::{dao::mcp::McpImage as McpRow, Database},
     mcp,
     prompt::Prompt,
     prompt_files::prompt_file_path,
@@ -43,8 +43,6 @@ pub(crate) enum UserConfigWrite {
     #[serde(rename = "prompt.enable")]
     PromptEnable { app: AppType, id: String },
 }
-
-type McpRow = (Option<McpServer>, Option<Vec<McpTargetId>>);
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Image {
@@ -107,7 +105,7 @@ impl Image {
         Ok(result)
     }
 
-    fn swap(&self, db: &Database, next: &Self) -> Result<(), AppError> {
+    fn swap(&self, db: &Database, next: &Self, create_only: bool) -> Result<(), AppError> {
         match (self, next) {
             (
                 Self::Mcp { id, row },
@@ -115,7 +113,7 @@ impl Image {
                     id: next_id,
                     row: after,
                 },
-            ) if id == next_id => db.swap_mcp_image(id, row, after),
+            ) if id == next_id => db.swap_mcp_image(id, row, after, create_only),
             (
                 Self::Prompts {
                     app,
@@ -244,7 +242,7 @@ fn project_legacy_delete(plan: &mut Plan, draft: &SnapshotDraft) -> Result<bool,
             }
             plan.after = Image::Mcp {
                 id: id.clone(),
-                row: Box::new((Some(remaining), row.1.clone())),
+                row: Box::new(McpRow(Some(remaining), row.1.clone(), row.2.clone())),
             };
             plan.record.after_digest = hash(&plan.after)?;
             draft.checkpoint_domain(&json!(plan.record))?;
@@ -353,16 +351,16 @@ impl UserConfigWrite {
                     _ => unreachable!(),
                 };
                 let row = db.mcp_image(id)?;
-                let creating = matches!(
-                    self,
-                    Self::McpUpsert {
-                        create_only: true,
-                        ..
-                    }
-                );
-                if creating && row.0.is_some() {
-                    return Err(AppError::Conflict("同名服务已存在，请重新选择".into()));
-                }
+                let creating = if let Self::McpUpsert {
+                    create_only: true,
+                    server,
+                } = self
+                {
+                    db.check_new_mcp_server(server)?;
+                    true
+                } else {
+                    false
+                };
                 let summary = match (&row.0, &next) {
                     (_, None) => "删除 MCP 服务",
                     (None, _) => "新增 MCP 服务",
@@ -390,6 +388,11 @@ impl UserConfigWrite {
                         paths.push(path);
                     }
                 }
+                let preferences = if row.0.is_some() && next.is_some() {
+                    row.2.clone()
+                } else {
+                    BTreeMap::new()
+                };
                 let sources = if next.is_some() || row.0.is_none() {
                     row.1.clone()
                 } else {
@@ -402,7 +405,7 @@ impl UserConfigWrite {
                     },
                     Image::Mcp {
                         id: id.clone(),
-                        row: Box::new((next, sources)),
+                        row: Box::new(McpRow(next, sources, preferences)),
                     },
                     summary,
                 )
@@ -585,7 +588,17 @@ impl UserConfigWrite {
             if state.db.get_setting(Database::ROUTE_INCARNATION)? != change.incarnation {
                 return Err(AppError::Conflict("配置库".into()));
             }
-            change.before.swap(&state.db, &plan.after)
+            change.before.swap(
+                &state.db,
+                &plan.after,
+                matches!(
+                    self,
+                    Self::McpUpsert {
+                        create_only: true,
+                        ..
+                    }
+                ),
+            )
         };
         let result = match (&change.before, &plan.after) {
             (Image::Mcp { .. }, _) if legacy_delete => commit(),
@@ -647,7 +660,7 @@ impl UserConfigWrite {
             Ok(()) => draft.publish(document),
             Err(err) => rollback_projected(&mut draft, &change.paths).and(Err(err)),
         };
-        if result.is_err() && plan.after.swap(&state.db, &change.before).is_err() {
+        if result.is_err() && plan.after.swap(&state.db, &change.before, false).is_err() {
             draft.preserve_staged();
             return Err(error("snapshot_compensation_incomplete"));
         }
@@ -751,7 +764,7 @@ impl SnapshotDomain for ConfigWriteDomain<'_> {
     fn restore(&self, record: &Value, current: &Value) -> Result<(), AppError> {
         let current: Image = serde_json::from_value(current.clone()).map_err(|_| invalid())?;
         let before = decode(record)?.before;
-        current.swap(&self.0.db, &before)?;
+        current.swap(&self.0.db, &before, false)?;
         if json!(before.read(&self.0.db)?) != json!(before) {
             return Err(error("snapshot_readback_mismatch"));
         }
@@ -766,6 +779,7 @@ impl SnapshotDomain for ConfigWriteDomain<'_> {
         before.swap(
             &self.0.db,
             &serde_json::from_value(current.clone()).map_err(|_| invalid())?,
+            false,
         )
     }
 }

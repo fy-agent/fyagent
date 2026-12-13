@@ -1035,3 +1035,6 @@ fn review_499_skill_copy_undo_rejects_identical_newer_owner() {
     assert_eq!(fs::read(&path).unwrap(), original);
     assert!(f.apps(&id).claude);
 }
+
+#[path = "preference_tests.rs"]
+mod preference_tests;

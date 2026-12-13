@@ -1168,3 +1168,6 @@ fn review_499_same_value_inspection_does_not_create_a_receipt_or_overlook_drift(
     assert_eq!(fs::read_to_string(path).unwrap(), "# edited\n");
     assert_eq!(snapshot_ids(), history);
 }
+
+#[path = "mcp_preference_tests.rs"]
+mod preference_tests;

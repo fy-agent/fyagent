@@ -5,6 +5,7 @@
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use rusqlite::params;
+use std::collections::BTreeMap;
 
 impl Database {
     pub(crate) const ROUTE_INCARNATION: &'static str = "native_route_incarnation_v1";
@@ -422,10 +423,72 @@ impl Database {
     // The key is a digest of the resource kind, native ID and target. A
     // disabled marker also carries a nonce so a later edit cannot silently
     // replay the same preference under an older undo record.
-    pub(crate) fn assignment_preferences(
-        &self,
-    ) -> Result<std::collections::BTreeMap<String, String>, AppError> {
+    pub(crate) fn assignment_preference_key(skill: bool, id: &str, target: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update([skill as u8]);
+        h.update((id.len() as u64).to_be_bytes());
+        h.update(id.as_bytes());
+        h.update(target.as_bytes());
+        format!("assignment_pref_v1:{:x}", h.finalize())
+    }
+
+    fn assignment_preference_keys(skill: bool, id: &str) -> Vec<String> {
+        use crate::app_config::{McpTargetId, SkillTargetId};
+        let key = |target| Self::assignment_preference_key(skill, id, target);
+        if skill {
+            SkillTargetId::all().map(|t| key(t.as_str())).collect()
+        } else {
+            McpTargetId::all().map(|t| key(t.as_str())).collect()
+        }
+    }
+
+    pub(super) fn read_assignment_preferences_on(
+        conn: &rusqlite::Connection,
+        skill: bool,
+        id: &str,
+    ) -> Result<BTreeMap<String, String>, AppError> {
+        use rusqlite::OptionalExtension;
+        let mut read = conn.prepare_cached("SELECT value FROM settings WHERE key=?1")?;
+        let mut image = BTreeMap::new();
+        for key in Self::assignment_preference_keys(skill, id) {
+            if let Some(value) = read.query_row([&key], |row| row.get(0)).optional()? {
+                image.insert(key, value);
+            }
+        }
+        Ok(image)
+    }
+
+    // Only derive keys from the approved native resource. Never use a snapshot
+    // key directly as a settings write, even when compensating a failed commit.
+    pub(super) fn replace_assignment_preferences_on(
+        tx: &rusqlite::Transaction<'_>,
+        skill: bool,
+        id: &str,
+        after: &BTreeMap<String, String>,
+    ) -> Result<(), AppError> {
+        let mut delete = tx.prepare_cached("DELETE FROM settings WHERE key=?1")?;
+        for key in Self::assignment_preference_keys(skill, id) {
+            if let Some(value) = after.get(&key) {
+                tx.execute("INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
+            } else {
+                delete.execute([&key])?;
+            }
+        }
+        if Self::read_assignment_preferences_on(tx, skill, id)? != *after {
+            return Err(AppError::Conflict("预配置未能保存".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assignment_preferences(&self) -> Result<BTreeMap<String, String>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::all_assignment_preferences_on(&conn)
+    }
+
+    pub(super) fn all_assignment_preferences_on(
+        conn: &rusqlite::Connection,
+    ) -> Result<BTreeMap<String, String>, AppError> {
         let mut read =
             conn.prepare("SELECT key,value FROM settings WHERE key GLOB 'assignment_pref_v1:*'")?;
         let rows = read.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -434,8 +497,8 @@ impl Database {
 
     pub(crate) fn swap_assignment_preferences(
         &self,
-        before: &std::collections::BTreeMap<String, Option<String>>,
-        after: &std::collections::BTreeMap<String, Option<String>>,
+        before: &BTreeMap<String, Option<String>>,
+        after: &BTreeMap<String, Option<String>>,
     ) -> Result<(), AppError> {
         use rusqlite::OptionalExtension;
         let mut conn = lock_conn!(self.conn);

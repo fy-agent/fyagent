@@ -404,3 +404,103 @@ fn crud508_legacy_delete_preserves_successful_targets_as_one_reversible_partial_
         json!(server)
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn prefs499_mcp_create_rejects_normalized_duplicate_id_or_name() {
+    let (_home, state) = setup();
+    let original = preference_server();
+    let pending = UserConfigWrite::McpUpsert {
+        create_only: true,
+        server: McpServer {
+            id: "second".into(),
+            name: "project ä".into(),
+            ..original.clone()
+        },
+    }
+    .plan(&state)
+    .unwrap();
+    state.db.save_mcp_server(&original).unwrap();
+    assert!(matches!(
+        pending.record.before.swap(&state.db, &pending.after, true),
+        Err(AppError::Conflict(_))
+    ));
+    for (id, name) in [("second", "project ä"), (" MANAGED ", "Different")] {
+        let request = UserConfigWrite::McpUpsert {
+            create_only: true,
+            server: McpServer {
+                id: id.into(),
+                name: name.into(),
+                server: json!({"command":"second"}),
+                ..original.clone()
+            },
+        };
+        assert!(matches!(
+            preview_user_config_write(&state, request),
+            Err(AppError::Conflict(_))
+        ));
+    }
+    assert_eq!(state.db.get_all_mcp_servers().unwrap().len(), 1);
+    assert_eq!(
+        json!(state.db.get_mcp_server("managed").unwrap().unwrap()),
+        json!(original)
+    );
+}
+
+fn preference_server() -> McpServer {
+    McpServer {
+        id: "managed".into(),
+        name: "  Project Ä  ".into(),
+        server: json!({"command":"first"}),
+        apps: Default::default(),
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: vec![],
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn prefs499_compensating_undo_is_scoped_to_the_deleted_server() {
+    let (_home, state) = setup();
+    state.db.save_mcp_server(&preference_server()).unwrap();
+    for (skill, id) in [(false, "managed"), (true, "managed"), (false, "other")] {
+        let key = Database::assignment_preference_key(skill, id, "codex");
+        state
+            .db
+            .set_setting(&key, &format!("1:{}", Uuid::new_v4()))
+            .unwrap();
+    }
+    let before = state.db.assignment_preferences().unwrap();
+    let plan = UserConfigWrite::McpDelete {
+        id: "managed".into(),
+    }
+    .plan(&state)
+    .unwrap();
+    plan.record
+        .before
+        .swap(&state.db, &plan.after, false)
+        .unwrap();
+    let after = state.db.assignment_preferences().unwrap();
+    assert_eq!(after.len(), 2);
+    assert!(!after.contains_key(&Database::assignment_preference_key(
+        false, "managed", "codex"
+    )));
+    let domain = ConfigWriteDomain(&state);
+    let document = json!(plan.record);
+    let current = domain.preflight(&document, &[]).unwrap();
+    domain.restore(&document, &current).unwrap();
+    assert_eq!(state.db.assignment_preferences().unwrap(), before);
+    domain.compensate(&document, &current).unwrap();
+    assert!(state.db.get_mcp_server("managed").unwrap().is_none());
+    assert_eq!(state.db.assignment_preferences().unwrap(), after);
+}
+
+#[test]
+#[serial_test::serial]
+fn prefs499_mcp_old_image_keeps_its_two_field_encoding() {
+    let old = json!({"Mcp":{"id":"managed","row":[null,["codex"]]}});
+    let image: Image = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(json!(image), old);
+}
