@@ -12,6 +12,11 @@ export interface ChangeSnapshotSummary {
   summary: string;
   apps: string[];
   affectedPaths: string[];
+  /** Verified differences within affectedPaths. Older records can omit these. */
+  fileChanges?: {
+    path: string;
+    kind: "created" | "updated" | "removed";
+  }[];
   canUndo: boolean;
   undoneAt: string | null;
 }
