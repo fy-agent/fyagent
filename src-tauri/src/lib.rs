@@ -1230,8 +1230,6 @@ pub fn run() {
                                 if !show_migration_error_dialog(app.handle(), &changed) {
                                     std::process::exit(1);
                                 }
-                            } else {
-                                crate::init_status::set_migration_success();
                             }
                         }
                         break receipt;
@@ -1257,15 +1255,18 @@ pub fn run() {
             let db = loop {
                 db_init_attempts += 1;
                 match crate::database::Database::init_after_import(publication.as_ref()) {
-                    Ok(db) => break Arc::new(db),
-                    Err(e) => {
-                        log::error!("Failed to init database: {e}");
-
+                    Ok(db) => {
+                        if publication.as_ref().is_some_and(|p| !p.source_changed) {
+                            crate::init_status::set_migration_success();
+                        }
+                        break Arc::new(db);
+                    }
+                    Err(_) => {
+                        log::error!("无法打开本机数据，已暂停启动。");
                         let retry_allowed = db_init_attempts < 2;
                         let retry_requested = show_database_init_error_dialog(
                             app.handle(),
-                            &db_path,
-                            &e.to_string(),
+                            publication.is_some(),
                             retry_allowed,
                         );
                         if !retry_allowed || !retry_requested {
@@ -3440,65 +3441,42 @@ fn show_migration_error_dialog(app: &tauri::AppHandle, e: &crate::error::AppErro
         .blocking_show()
 }
 
-/// 显示数据库初始化/Schema 迁移失败对话框
-/// 仅首次失败可返回 true；重试用完后展示退出提示并返回 false。
+// A storage error may contain private paths, raw SQL or an internal conflict
+// code. Recovery instructions depend only on the commit point and retry count.
+fn database_init_notice(zh: bool, published: bool, retry_allowed: bool) -> MigrationNotice {
+    let message = match (zh, published, retry_allowed) {
+        (true, true, true) => "刚保存的数据库可能已变动或暂时无法读取。请核对文件后重试。重试只会打开这次保存的数据库，不会重新导入旧配置。",
+        (true, true, false) => "仍无法打开刚保存的数据库。请退出，保留旧配置和数据库，核对文件后再启动。",
+        (true, false, true) => "请保留数据库和备份，检查磁盘空间与文件夹权限。处理后可再试一次。",
+        (true, false, false) => "仍无法打开本机数据。请退出并保留数据库和备份，检查磁盘空间与文件夹权限后再启动。",
+        (false, true, true) => "The saved database may have changed or be unavailable. Check the file and retry. Only the database just saved will be opened. Settings will not be imported again.",
+        (false, true, false) => "The saved database is still unavailable. Exit and keep the old settings and database. Check the files before restarting.",
+        (false, false, true) => "Keep your database and backups. Check free disk space and folder permissions, then retry once.",
+        (false, false, false) => "Local data is still unavailable. Exit and keep the database and backups. Check free disk space and folder permissions before restarting.",
+    };
+    MigrationNotice {
+        title: if zh {
+            "无法打开本机数据"
+        } else {
+            "Cannot open local data"
+        },
+        message,
+        action: if zh { "重试" } else { "Retry" },
+        exit: if zh { "退出" } else { "Exit" },
+    }
+}
+
 fn show_database_init_error_dialog(
     app: &tauri::AppHandle,
-    db_path: &std::path::Path,
-    error: &str,
+    published: bool,
     retry_allowed: bool,
 ) -> bool {
-    let title = if is_chinese_locale() {
-        "数据库初始化失败"
-    } else {
-        "Database Initialization Failed"
-    };
-
-    let next_step = match (is_chinese_locale(), retry_allowed) {
-        (true, true) => {
-            "处理问题后，可点击「重试」再尝试一次；或点击「退出」关闭程序。"
-        }
-        (true, false) => {
-            "本次启动的初始化尝试已用完。请退出并保留数据库与备份，处理问题后重新启动 FyAgent。"
-        }
-        (false, true) => {
-            "After addressing the problem, click 'Retry' to try once more, or 'Exit' to close the program."
-        }
-        (false, false) => {
-            "Initialization attempts for this launch are exhausted. Exit and preserve the database and backups, then restart FyAgent after addressing the problem."
-        }
-    };
-    let message = if is_chinese_locale() {
-        format!(
-            "初始化数据库或迁移数据库结构时发生错误：\n\n{error}\n\n\
-            数据库文件路径：\n{db}\n\n\
-            应用不会自动删除原数据库文件。请保留数据库和备份，先检查磁盘空间和目录权限。\n\
-            数据库版本过新时请升级 FyAgent；不要删除文件或修改版本号。\n\n\
-            {next_step}",
-            db = db_path.display()
-        )
-    } else {
-        format!(
-            "An error occurred while initializing or migrating the database:\n\n{error}\n\n\
-            Database file path:\n{db}\n\n\
-            The app will not automatically delete the original database file. Preserve the database and backups, and check disk space and directory permissions.\n\
-            If the database version is newer, upgrade FyAgent; do not delete the file or change its version number.\n\n\
-            {next_step}",
-            db = db_path.display()
-        )
-    };
-
-    let retry_text = if is_chinese_locale() {
-        "重试"
-    } else {
-        "Retry"
-    };
-    let exit_text = if is_chinese_locale() {
-        "退出"
-    } else {
-        "Exit"
-    };
-
+    let MigrationNotice {
+        title,
+        message,
+        action: retry_text,
+        exit: exit_text,
+    } = database_init_notice(is_chinese_locale(), published, retry_allowed);
     let buttons = if retry_allowed {
         MessageDialogButtons::OkCancelCustom(retry_text.to_string(), exit_text.to_string())
     } else {
@@ -3506,7 +3484,7 @@ fn show_database_init_error_dialog(
     };
     let retry_requested = app
         .dialog()
-        .message(&message)
+        .message(message)
         .title(title)
         .kind(MessageDialogKind::Error)
         .buttons(buttons)
@@ -3747,6 +3725,26 @@ mod tests {
             let notice = super::migration_notice(&error, zh);
             assert!(!notice.message.contains("DO_NOT_SHOW"));
             assert_eq!(notice.action, if zh { "重试" } else { "Retry" });
+        }
+    }
+
+    #[test]
+    fn migration504_retry_guidance_is_specific_to_the_published_file() {
+        for zh in [true, false] {
+            let retry = super::database_init_notice(zh, true, true);
+            let exit = super::database_init_notice(zh, true, false);
+            let normal = super::database_init_notice(zh, false, true);
+            assert_ne!(normal.message, retry.message);
+            assert!(retry.message.contains(if zh {
+                "不会重新导入"
+            } else {
+                "not be imported again"
+            }));
+            assert!(!exit.message.contains(retry.action));
+            for notice in [retry, exit, normal] {
+                assert!(!notice.message.contains("legacy_"));
+                assert!(!notice.message.contains("/Users/"));
+            }
         }
     }
 
