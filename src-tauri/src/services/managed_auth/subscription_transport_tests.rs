@@ -282,6 +282,18 @@ fn subscription_observation_distinguishes_saved_stopped_adopted_and_unknown() {
         Some(false)
     );
     std::fs::write(&path, owned).unwrap();
+    // The physical projection and shared listener remain after Pause.
+    assert!(
+        crate::services::experimental_subscriptions::pause(&state, "claude")
+            .unwrap()
+            .paused
+    );
+    assert_eq!(
+        state
+            .proxy_service
+            .observe_managed_account_route("xai_oauth", "selected", true),
+        Some(false)
+    );
     runtime
         .block_on(state.proxy_service.stop_with_restore())
         .unwrap();
