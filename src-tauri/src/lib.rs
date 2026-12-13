@@ -1848,6 +1848,16 @@ pub fn run() {
             app_state.app_updater.attach(app.handle());
             crate::services::secret::lifecycle::install(app.handle(), &app_state.db);
             app.manage(app_state);
+            let recovery_app=app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let host=recovery_app.state::<services::workbench::Host>();
+                let Ok(_project)=host.project_gate.read() else{return;};
+                let Ok(_review)=host.review_gate.lock() else{return;};
+                let db=recovery_app.state::<AppState>().db.clone();
+                if services::workbench::Workspace::open(db).and_then(|ctx|ctx.resume_cleanup()).is_err(){
+                    log::warn!("workbench_cleanup_pending");
+                }
+            });
             // The webview may have signalled readiness while native setup was running.
             if with_activation_inbox(|inbox| inbox.renderer_ready) {
                 crate::updater::trigger_one_shot_startup_check(app.handle());

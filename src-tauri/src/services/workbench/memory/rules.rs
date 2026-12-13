@@ -104,6 +104,29 @@ fn observed(t: Target, bytes: Option<&[u8]>) -> Result<Option<String>> {
     managed_text(&probe)
 }
 impl Link {
+    // A file can be restored independently of the business database. Only
+    // a verified absence, or a live separately approved body, can reuse a receipt.
+    pub(super) fn still_absent(&self, project: Uuid, id: &str, item: &str) -> Option<bool> {
+        if self.project != project || self.id.to_string() != id {
+            return None;
+        }
+        let Ok((_, parent, bytes)) = read(&self.path) else {
+            return Some(false);
+        };
+        if parent != self.parent {
+            return Some(false);
+        }
+        let result = target(&self.path).and_then(|t| observed(t, bytes.as_deref()));
+        Some(match result {
+            Ok(None) => true,
+            Ok(Some(text)) => self.base.iter().chain(&self.pending).any(|b| {
+                b.text == text
+                    && (b.item.to_string() != item
+                        || !self.retired.contains(&(b.item, hash(&text))))
+            }),
+            Err(_) => false,
+        })
+    }
     pub(super) fn receipt(&self, project: Uuid, receipt: &policy::Receipt) -> Option<Value> {
         let policy::Target::ManagedBlock { id, .. } = &receipt.target else {
             return None;

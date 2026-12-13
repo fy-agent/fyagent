@@ -412,8 +412,69 @@ impl Workspace {
         }
         Ok(view)
     }
+    fn recheck_cleanup(&self, doc: &mut Loaded) -> Result<()> {
+        let library = &mut doc.library;
+        let mut checked = BTreeSet::new();
+        for cleanup in library.jobs.iter_mut().rev() {
+            if cleanup.project != self.id {
+                continue;
+            }
+            let job = &mut cleanup.job;
+            let mut restored = false;
+            // Newer withdrawals include targets from earlier restrictions.
+            // An offline target is pending once, at its latest generation.
+            for receipt in job.receipts() {
+                if let policy::Target::ManagedBlock { id, .. } = &receipt.target {
+                    if checked.insert((job.item_id.clone(), id.clone()))
+                        && job.complete()
+                        && !library
+                            .links
+                            .iter()
+                            .find_map(|l| l.still_absent(self.id, id, &job.item_id))
+                            .unwrap_or(false)
+                    {
+                        restored = true;
+                    }
+                }
+            }
+            if restored {
+                job.recheck_after_restore().map_err(|_| Storage)?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn memory(&self) -> Result<Value> {
-        self.memory_view(&self.load_memory()?)
+        let mut doc = self.load_memory()?;
+        self.recheck_cleanup(&mut doc)?;
+        self.memory_view(&doc)
+    }
+    // Called once at native startup under both gates. The read IPC never writes.
+    pub(crate) fn resume_cleanup(&self) -> Result<()> {
+        let projects: BTreeSet<_> = self
+            .load_memory()?
+            .library
+            .jobs
+            .iter()
+            .map(|c| c.project)
+            .collect();
+        for id in projects {
+            let mut owner = self.clone();
+            owner.id = id;
+            let mut doc = owner.load_memory()?;
+            owner.recheck_cleanup(&mut doc)?;
+            if doc
+                .library
+                .jobs
+                .iter()
+                .any(|c| c.project == id && !c.job.complete())
+            {
+                owner.edit_memory(EditMemory {
+                    expected_revision: doc.revision,
+                    change: Change::RetryCleanup,
+                })?;
+            }
+        }
+        Ok(())
     }
     pub(crate) fn edit_memory(&self, request: EditMemory) -> Result<Value> {
         let mut doc = self.load_memory()?;
@@ -421,6 +482,7 @@ impl Workspace {
             return Err(Stale);
         }
         let start = if matches!(request.change, Change::RetryCleanup) {
+            self.recheck_cleanup(&mut doc)?;
             0
         } else {
             doc.library.jobs.len()

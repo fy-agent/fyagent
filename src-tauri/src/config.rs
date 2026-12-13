@@ -584,6 +584,12 @@ impl ExportDestination {
         data: &[u8],
         record: impl FnOnce(RuleStage) -> Result<(), AppError>,
     ) -> Result<StagedWrite, ExportFailure> {
+        let original =
+            recovery::read_at(&self.parent, &self.path, 1024 * 1024).map_err(export_stage_error)?;
+        if recovery::digest(original.as_deref()) != self.hash {
+            return Err(export_stage_error(invalid_path()));
+        }
+        let patch = StagePatch::between(original.as_deref().unwrap_or_default(), data);
         stage_recorded(
             &self.path,
             data,
@@ -600,6 +606,7 @@ impl ExportDestination {
                         .ok_or_else(invalid_path)?
                         .to_owned(),
                     identity: s.temporary,
+                    patch: Some(patch),
                     expected: s.temporary_hash.clone().ok_or_else(invalid_path)?,
                 })
             },
@@ -625,9 +632,28 @@ impl ExportDestination {
         let Some(identity) = self.parent.identity(&tmp)? else {
             return Ok(());
         };
-        if identity != stage.identity
-            || pinned_digest(&self.parent, &tmp)?.as_deref() != Some(stage.expected.as_str())
-        {
+        if identity != stage.identity {
+            return Err(invalid_path());
+        }
+        let partial =
+            recovery::read_at(&self.parent, &tmp, 1024 * 1024)?.ok_or_else(invalid_path)?;
+        let actual = recovery::digest(Some(&partial));
+        if actual.as_deref() != Some(stage.expected.as_str()) {
+            // Crash before write_all returned. Require a strict prefix of the
+            // original intended file; neither identity nor length alone is proof.
+            let patch = stage.patch.as_ref().ok_or_else(invalid_path)?;
+            let original = recovery::read_at(&self.parent, &self.path, 1024 * 1024)?;
+            let intended = patch
+                .restore(original.as_deref().unwrap_or_default())
+                .ok_or_else(invalid_path)?;
+            if partial.len() >= intended.len()
+                || !intended.starts_with(&partial)
+                || recovery::digest(Some(&intended)).as_deref() != Some(stage.expected.as_str())
+            {
+                return Err(invalid_path());
+            }
+        }
+        if pinned_digest(&self.parent, &tmp)? != actual {
             return Err(invalid_path());
         }
         self.parent.remove_checked(&tmp, identity)?;
@@ -824,6 +850,48 @@ pub(crate) struct RuleStage {
     leaf: String,
     identity: Identity,
     expected: String,
+    #[serde(default)]
+    patch: Option<StagePatch>,
+}
+
+// The encrypted journal holds only the changed managed span, never the
+// surrounding user-authored file. Reconstruction is verified by the full hash.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagePatch {
+    prefix: usize,
+    suffix: usize,
+    insert: Vec<u8>,
+}
+impl StagePatch {
+    fn between(before: &[u8], after: &[u8]) -> Self {
+        let prefix = before.iter().zip(after).take_while(|(l, r)| l == r).count();
+        let suffix = before[prefix..]
+            .iter()
+            .rev()
+            .zip(after[prefix..].iter().rev())
+            .take_while(|(l, r)| l == r)
+            .count();
+        Self {
+            prefix,
+            suffix,
+            insert: after[prefix..after.len() - suffix].to_vec(),
+        }
+    }
+    fn restore(&self, original: &[u8]) -> Option<Vec<u8>> {
+        let end = original.len().checked_sub(self.suffix)?;
+        if self.prefix > end {
+            return None;
+        }
+        Some(
+            [
+                &original[..self.prefix],
+                self.insert.as_slice(),
+                &original[end..],
+            ]
+            .concat(),
+        )
+    }
 }
 
 fn stage_at(

@@ -146,6 +146,19 @@ fn memory513_two_real_targets_narrow_disconnect_restart_retry() {
     );
     assert_eq!(fs::read(&a).unwrap(), b"no trailing newline");
     fs::write(&a, &current).unwrap();
+    let same_db = Workspace::open(w.db.clone()).unwrap();
+    assert_eq!(same_db.memory().unwrap()["cleanupPending"], 1);
+    let retry = change(&same_db, json!({"kind":"retryCleanup"}));
+    assert_eq!(retry["cleanupPending"], 0);
+    assert!(
+        fs::read(&a).unwrap() == b"no trailing newline",
+        "old block restored on same database"
+    );
+    fs::write(&a, &current).unwrap();
+    fs::write(&a, &current).unwrap();
+    same_db.resume_cleanup().unwrap();
+    assert!(fs::read(&a).unwrap() == b"no trailing newline");
+    fs::write(&a, &current).unwrap();
     let restored = workspace("https://primary.invalid");
     assert_eq!(
         change(&restored, json!({"kind":"retryCleanup"}))["cleanupPending"],
@@ -240,6 +253,19 @@ fn memory513_preserve_shared_project_permissions() {
 #[test]
 #[serial_test::serial]
 fn memory513_crash_before_publish_reclaims_only_the_exact_owned_stage() {
+    simulate_crash(None);
+}
+#[test]
+#[serial_test::serial]
+fn memory513_before_first_byte_stage_is_recoverable() {
+    simulate_crash(Some(0));
+}
+#[test]
+#[serial_test::serial]
+fn memory513_partial_stage_is_recoverable() {
+    simulate_crash(Some(15));
+}
+fn simulate_crash(truncate: Option<u64>) {
     let root = tempfile::tempdir().unwrap();
     let _home = TestHomeGuard::set(root.path());
     let w = workspace("https://primary.invalid");
@@ -274,6 +300,14 @@ fn memory513_crash_before_publish_reclaims_only_the_exact_owned_stage() {
     let temp = stage.tmp_path().to_owned();
     drop(stage);
     assert!(fs::read_to_string(&temp).unwrap().contains("临时规则"));
+    if let Some(len) = truncate {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&temp)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    }
     let reopened = Workspace::open(w.db.clone()).unwrap();
     let v = change(
         &reopened,
