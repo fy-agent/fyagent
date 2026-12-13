@@ -5,17 +5,13 @@ import type {
   ProviderAppId,
   ProviderProxyRestorePreview,
 } from "../../shared/features/models";
-import {
-  experimentalSubscriptionsQueryOptions,
-  hasPausedCapabilityForTarget,
-} from "../../shared/features/experimental-subscriptions";
+import { ExperimentalSubscriptionBindings } from "../../shared/features/controls/ExperimentalSubscriptionBindings";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
 import { ExperimentalSubscriptionExit } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
-import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 import { InlineNotice } from "../../shared/ui/primitives";
 
 const labels: Record<ProviderAppId, string> = {
@@ -60,17 +56,6 @@ export function ProviderSubscriptionRestore({
 }) {
   const { ports } = useFeatures();
   const queries = useQueryClient();
-  const surfaceVisible = usePersistentVisibility();
-  const experimentalPolicy = useQuery(
-    experimentalSubscriptionsQueryOptions(
-      ports.experimentalSubscriptions,
-      active && surfaceVisible,
-    ),
-  );
-  const pausedByMaintainer = hasPausedCapabilityForTarget(
-    experimentalPolicy.isSuccess ? experimentalPolicy.data : undefined,
-    app,
-  );
   const previewKey = featureKeys.providerProxyRestorePreview(app);
   const preview = useQuery({
     queryKey: previewKey,
@@ -214,19 +199,16 @@ export function ProviderSubscriptionRestore({
   const current = preview.isError ? undefined : preview.data;
   const blocked = current?.enabled && !current.canRestore;
   const uncertain = notice === "unconfirmed";
+  const managementDisabled =
+    !active || disabled || busy || preview.isFetching || Boolean(pending);
   return (
     <>
       {current?.enabled && (!uncertain || retryReady) ? (
-        <InlineNotice tone={blocked || pausedByMaintainer ? "warning" : "info"}>
+        <InlineNotice tone={blocked ? "warning" : "info"}>
           <p>
             {labels[app]} 已启用 FyAgent
             代理配置。退出时将使用接管前保存的配置恢复（即使实验开关已关闭、策略已暂停或本机代理已停止，也可直接恢复并保留后续新增的普通第三方模型）。
           </p>
-          {pausedByMaintainer ? (
-            <p>
-              当前目标的实验性订阅已被暂停并阻断转发，你仍可直接一键退出并恢复原配置。
-            </p>
-          ) : null}
           <p className="fy-models-muted">
             退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权。
           </p>
@@ -235,16 +217,15 @@ export function ProviderSubscriptionRestore({
               暂时无法确认这些配置可安全恢复。请先退出相关软件，保留后续修改后重新检查。
             </p>
           ) : null}
+          <ExperimentalSubscriptionBindings
+            key={`management-${app}`}
+            target={app}
+            disabled={managementDisabled}
+          />
           <ExperimentalSubscriptionExit
             key={app}
             target={app}
-            disabled={
-              !active ||
-              disabled ||
-              busy ||
-              preview.isFetching ||
-              Boolean(pending)
-            }
+            disabled={managementDisabled}
             onBeginWrite={onBeginWrite}
             onEndWrite={onEndWrite}
             onUnconfirmed={onUnconfirmed}

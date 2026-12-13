@@ -202,8 +202,20 @@ describe("Provider subscription exit", () => {
                 },
               ],
             }));
+      ports.experimentalSubscriptions.listBindings = vi.fn<
+        typeof ports.experimentalSubscriptions.listBindings
+      >(async () => [
+        {
+          target: "codex",
+          provider: "openai",
+          status: mode === "paused" ? "paused" : "active",
+        },
+      ]);
       renderRestore(ports, "codex");
       if (mode === "paused") {
+        await user.click(
+          await screen.findByRole("button", { name: "管理 Codex 订阅" }),
+        );
         expect(await screen.findByText(/已被暂停并阻断转发/)).toBeVisible();
       }
       await confirm(user, "Codex");
@@ -528,6 +540,10 @@ describe("Provider subscription exit", () => {
       </MemoryRouter>,
       ports,
     );
+    // Start this recovery test once the surrounding account panel is mounted.
+    expect(
+      await screen.findByRole("button", { name: "管理订阅账号" }),
+    ).toBeEnabled();
     await confirm(user);
     await waitFor(() =>
       expect(
@@ -740,4 +756,36 @@ it("代理预览刷新后仍能看到实验订阅的退出结果", async () => {
   expect(screen.getByText(/已退出 Codex 实验性订阅并恢复原配置/)).toBeVisible();
   expect(ports.providers.restoreManagedProxy).not.toHaveBeenCalled();
   expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+});
+
+it("只有另一家服务商暂停时，不误报当前本机连接被阻断", async () => {
+  const user = userEvent.setup();
+  const ports = configuredPorts();
+  ports.experimentalSubscriptions.get = vi.fn(async () => ({
+    visible: true,
+    riskVersion: "v1",
+    capabilities: [
+      {
+        target: "codex" as const,
+        provider: "xai" as const,
+        policy: "paused_by_maintainer" as const,
+      },
+    ],
+  }));
+  ports.experimentalSubscriptions.listBindings = vi.fn<
+    typeof ports.experimentalSubscriptions.listBindings
+  >(async () => [
+    { target: "codex", provider: "openai", status: "active" },
+    { target: "claude", provider: "xai", status: "paused" },
+  ]);
+  renderRestore(ports);
+  await screen.findByRole("button", { name: "退出 Codex 代理并恢复配置" });
+  expect(screen.queryByText(/已被暂停并阻断转发/)).toBeNull();
+  expect(ports.experimentalSubscriptions.listBindings).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "管理 Codex 订阅" }));
+  expect(
+    await screen.findByRole("button", { name: "暂停 Codex 实验性订阅" }),
+  ).toBeVisible();
+  expect(screen.queryByText(/已被暂停并阻断转发/)).toBeNull();
+  expect(document.body).not.toHaveTextContent("Claude Code");
 });

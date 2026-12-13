@@ -239,3 +239,195 @@ it("无法读取开关时也能退出，重复点击不重复提交", async () =
   await user.selectOptions(select, "codex");
   expect(screen.queryByText(/已退出.*并恢复原配置/)).toBeNull();
 });
+
+describe("本机现有实验性订阅", () => {
+  it("开关关闭时主动查看当前绑定，逐项暂停并核对，无自动重签或模型写入", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.experimentalSubscriptions.get = vi.fn(async () => snapshot(false));
+    ports.experimentalSubscriptions.accept = vi.fn();
+    ports.experimentalSubscriptions.disconnect = vi.fn();
+    ports.managedAuth.getOverview = vi.fn();
+    ports.providers.fetchXaiManagedModels = vi.fn();
+    ports.workbuddy.saveModels = vi.fn();
+    let paused = false;
+    ports.experimentalSubscriptions.listBindings = vi.fn<
+      typeof ports.experimentalSubscriptions.listBindings
+    >(async () => [
+      {
+        target: "workbuddy",
+        provider: "openai",
+        status: paused ? "paused" : "active",
+      },
+      { target: "codex", provider: "xai", status: "active" },
+      { target: "claude", provider: "xai", status: "paused" },
+      { target: "opencode", provider: "openai", status: "unknown" },
+    ]);
+    ports.experimentalSubscriptions.pause = vi.fn(async () => {
+      paused = true;
+      return { paused: true };
+    });
+    renderSettings(ports);
+    await waitFor(() => expect(screen.getByRole("switch")).toBeEnabled());
+    expect(ports.experimentalSubscriptions.listBindings).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "管理已有订阅" }));
+    const pause = await screen.findByRole("button", {
+      name: "暂停 WorkBuddy 实验性订阅",
+    });
+    expect(
+      screen.getByText(/Claude Code.*已被暂停并阻断转发.*重新确认/),
+    ).toBeVisible();
+    expect(screen.getByText(/OpenCode.*无法确认/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "暂停 OpenCode 实验性订阅" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+    ).toBeEnabled();
+    await user.click(pause);
+    expect(
+      await screen.findByText(/WorkBuddy.*已被暂停并阻断转发.*重新确认/),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "暂停 WorkBuddy 实验性订阅" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "暂停 Codex 实验性订阅" }),
+    ).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "退出 WorkBuddy 实验性订阅" }),
+    ).toBeEnabled();
+    expect(
+      ports.experimentalSubscriptions.pause,
+    ).toHaveBeenCalledExactlyOnceWith("workbuddy");
+    expect(ports.experimentalSubscriptions.listBindings).toHaveBeenCalledTimes(
+      2,
+    );
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+    expect(ports.experimentalSubscriptions.disconnect).not.toHaveBeenCalled();
+    expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
+  });
+
+  it.each(["rejected", "unknown", "readback"] as const)(
+    "暂停 %s 不误报成功、不泄露原始错误",
+    async (mode) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      ports.experimentalSubscriptions.get = vi.fn(async () => snapshot(false));
+      ports.experimentalSubscriptions.listBindings = vi.fn<
+        typeof ports.experimentalSubscriptions.listBindings
+      >(async () => [
+        { target: "codex", provider: "openai", status: "active" },
+      ]);
+      ports.experimentalSubscriptions.pause = vi.fn(async () => {
+        if (mode === "unknown") throw new Error("PRIVATE-PAUSE");
+        return { paused: mode === "readback" };
+      });
+      renderSettings(ports);
+      await user.click(
+        await screen.findByRole("button", { name: "管理已有订阅" }),
+      );
+      await user.click(
+        await screen.findByRole("button", { name: "暂停 Codex 实验性订阅" }),
+      );
+      expect(
+        await screen.findByText(/无法确认 Codex 的暂停结果/),
+      ).toBeVisible();
+      expect(document.body).not.toHaveTextContent(/PRIVATE-PAUSE|已被暂停/);
+      expect(ports.experimentalSubscriptions.pause).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("读取绑定异常后仍可单独退出，重新查看只读列表", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.experimentalSubscriptions.get = vi.fn(async () => snapshot(false));
+    ports.experimentalSubscriptions.listBindings = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("PRIVATE-LIST"))
+      .mockResolvedValueOnce([]);
+    ports.experimentalSubscriptions.pause = vi.fn();
+    renderSettings(ports);
+    await user.click(
+      await screen.findByRole("button", { name: "管理已有订阅" }),
+    );
+    expect(await screen.findByText(/无法读取本机订阅/)).toBeVisible();
+    expect(document.body).not.toHaveTextContent("PRIVATE-LIST");
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "要退出的软件" }),
+      "opencode",
+    );
+    expect(
+      screen.getByRole("button", { name: "退出并恢复原配置" }),
+    ).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "刷新订阅状态" }));
+    expect(await screen.findByText(/未发现本机实验性订阅/)).toBeVisible();
+    expect(ports.experimentalSubscriptions.pause).not.toHaveBeenCalled();
+  });
+
+  it("升级暂停的连接可直接退出，条目消失后仍说明未能恢复配置", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.experimentalSubscriptions.get = vi.fn(async () => snapshot(false));
+    ports.experimentalSubscriptions.listBindings = vi
+      .fn<typeof ports.experimentalSubscriptions.listBindings>()
+      .mockResolvedValueOnce([
+        { target: "codex", provider: "openai", status: "paused" },
+      ])
+      .mockResolvedValueOnce([]);
+    ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+      disconnected: true,
+      restored: false,
+    }));
+    ports.experimentalSubscriptions.pause = vi.fn();
+    renderSettings(ports);
+    await user.click(screen.getByRole("button", { name: "管理已有订阅" }));
+    await user.click(
+      await screen.findByRole("button", { name: "退出 Codex 实验性订阅" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "确认退出并恢复" }),
+    );
+    expect(await screen.findByText(/未发现本机实验性订阅/)).toBeVisible();
+    expect(
+      screen.getByText(/已停止 Codex 的实验性订阅转发，原配置未恢复/),
+    ).toBeVisible();
+    expect(
+      ports.experimentalSubscriptions.disconnect,
+    ).toHaveBeenCalledExactlyOnceWith("codex");
+    expect(ports.experimentalSubscriptions.pause).not.toHaveBeenCalled();
+  });
+
+  it("暂停未完成时拒绝重复点击，回读服务商已更换时不把新状态当作原连接的结果", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const pending = deferred<{ paused: boolean }>();
+    ports.experimentalSubscriptions.get = vi.fn(async () => snapshot(false));
+    ports.experimentalSubscriptions.listBindings = vi
+      .fn<typeof ports.experimentalSubscriptions.listBindings>()
+      .mockResolvedValueOnce([
+        { target: "grokbuild", provider: "openai", status: "active" },
+      ])
+      .mockResolvedValueOnce([
+        { target: "grokbuild", provider: "xai", status: "paused" },
+      ]);
+    ports.experimentalSubscriptions.pause = vi.fn(() => pending.promise);
+    renderSettings(ports);
+    await user.click(screen.getByRole("button", { name: "管理已有订阅" }));
+    const pause = await screen.findByRole("button", {
+      name: "暂停 Grok Build 实验性订阅",
+    });
+    await user.dblClick(pause);
+    expect(pause).toBeDisabled();
+    expect(
+      ports.experimentalSubscriptions.pause,
+    ).toHaveBeenCalledExactlyOnceWith("grokbuild");
+    pending.resolve({ paused: true });
+    expect(
+      await screen.findByText(/无法确认 Grok Build 的暂停结果/),
+    ).toBeVisible();
+    expect(screen.getByText(/Grok Build.*xAI.*已被暂停/)).toBeVisible();
+  });
+});

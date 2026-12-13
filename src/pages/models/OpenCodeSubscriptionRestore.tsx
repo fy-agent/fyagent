@@ -6,6 +6,7 @@ import {
   isManagedOpenCodeProvider,
   type ModelWriteTarget,
 } from "../../shared/features/models";
+import { ExperimentalSubscriptionBindings } from "../../shared/features/controls/ExperimentalSubscriptionBindings";
 import { ExperimentalSubscriptionExit } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
@@ -100,12 +101,16 @@ export function OpenCodeSubscriptionRestore({
       <InlineNotice tone="info">
         <p>
           {canEditProviders
-            ? "OpenCode 正在使用订阅。你可以继续管理其他供应商的模型。"
+            ? "OpenCode 已保存订阅配置。你可以继续管理其他供应商的模型。"
             : "暂时无法确认订阅配置，已暂停修改。请核对配置或尝试恢复。"}
         </p>
         <p className="fy-models-muted">
           即使实验开关已关闭、策略已暂停或本机代理已停止，也可直接恢复原有配置；退出仅解除本机转发与配置，不等于在服务商侧撤销账号授权。
         </p>
+        <ExperimentalSubscriptionBindings
+          target="opencode"
+          disabled={disabled || busy || open}
+        />
         <ExperimentalSubscriptionExit
           target="opencode"
           disabled={disabled || busy || open}

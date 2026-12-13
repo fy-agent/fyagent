@@ -514,3 +514,38 @@ it("OpenCode 独立退出遇到配置冲突，不尝试整体恢复或覆盖普�
   expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
   expect(ports.opencodeModels.saveModels).not.toHaveBeenCalled();
 });
+
+it("OpenCode 主动查看已绑定条目时可暂停，暂停不调用旧恢复流程", async () => {
+  const user = userEvent.setup();
+  const ports = configuredPorts();
+  let paused = false;
+  ports.experimentalSubscriptions.listBindings = vi.fn<
+    typeof ports.experimentalSubscriptions.listBindings
+  >(async () => [
+    {
+      target: "opencode",
+      provider: "xai",
+      status: paused ? "paused" : "active",
+    },
+  ]);
+  ports.experimentalSubscriptions.pause = vi.fn(async () => {
+    paused = true;
+    return { paused: true };
+  });
+  renderRestore(ports);
+  expect(ports.experimentalSubscriptions.listBindings).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "管理 OpenCode 订阅" }));
+  await user.click(
+    await screen.findByRole("button", { name: "暂停 OpenCode 实验性订阅" }),
+  );
+  expect(await screen.findByText(/OpenCode.*已被暂停并阻断转发/)).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+  ).toBeEnabled();
+  expect(ports.experimentalSubscriptions.pause).toHaveBeenCalledExactlyOnceWith(
+    "opencode",
+  );
+  expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
+  expect(ports.opencodeModels.saveModels).not.toHaveBeenCalled();
+  expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+});

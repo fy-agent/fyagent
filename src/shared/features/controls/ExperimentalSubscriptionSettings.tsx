@@ -12,6 +12,10 @@ import {
 } from "../experimental-subscriptions";
 import { useFeatures } from "../provider";
 import { featureKeys } from "../queries";
+import {
+  ExperimentalSubscriptionBindings,
+  bindingKeys,
+} from "./ExperimentalSubscriptionBindings";
 import { Dialog } from "../../ui/Dialog";
 import { Button } from "../../ui/Button";
 import { usePersistentVisibility } from "../../ui/PersistentSurface";
@@ -37,7 +41,7 @@ export function ExperimentalSubscriptionSettings({
   );
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{
-    tone: "error" | "warning";
+    tone: "error" | "warning" | "info";
     message: string;
   } | null>(null);
   const lock = useRef(false);
@@ -140,15 +144,23 @@ export function ExperimentalSubscriptionSettings({
       {feedback ? (
         <InlineNotice tone={feedback.tone}>{feedback.message}</InlineNotice>
       ) : null}
-      <ExperimentalSubscriptionExit disabled={!active || !surfaceVisible} />
+      <ExperimentalSubscriptionBindings
+        disabled={!active || !surfaceVisible}
+        renderExit={(target, disabled) => (
+          <ExperimentalSubscriptionExit
+            target={target}
+            disabled={disabled}
+            onNotice={target ? setFeedback : undefined}
+          />
+        )}
+      />
     </section>
   );
 }
 
 export default ExperimentalSubscriptionSettings;
 
-const exitKey = (target: ExperimentalSubscriptionTarget) =>
-  ["fyagent", "experimental-exit", target] as const;
+const exitKey = bindingKeys.session;
 
 // A panel behind the settings dialog must discard consent and model results
 // for the affected target without starting any new reads.
@@ -175,12 +187,15 @@ function affectedQueries(target: ExperimentalSubscriptionTarget) {
   ];
 }
 
+type ExitNotice = { tone: "warning" | "info"; message: string } | null;
+
 export function ExperimentalSubscriptionExit({
   target,
   disabled,
   onBeginWrite,
   onEndWrite,
   onUnconfirmed,
+  onNotice,
   children,
 }: {
   target?: ExperimentalSubscriptionTarget;
@@ -188,6 +203,7 @@ export function ExperimentalSubscriptionExit({
   onBeginWrite?: () => boolean;
   onEndWrite?: () => void;
   onUnconfirmed?: () => void;
+  onNotice?: (notice: ExitNotice) => void;
   children?: ReactNode;
 }) {
   const { ports, notify } = useFeatures();
@@ -199,10 +215,9 @@ export function ExperimentalSubscriptionExit({
   const [choice, setChoice] = useState<ExperimentalSubscriptionTarget>();
   const [pending, setPending] = useState<ExperimentalSubscriptionTarget>();
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{
-    tone: "warning" | "info";
-    message: string;
-  } | null>(null);
+  const [notice, setLocalNotice] = useState<ExitNotice>(null);
+  // A binding can disappear as soon as the list is refreshed after disconnect.
+  const setNotice = onNotice ?? setLocalNotice;
   const current = target ?? choice;
   const label = current && EXPERIMENTAL_TARGET_LABELS[current];
   const blocked = disabled || !surfaceVisible || busy;
@@ -248,6 +263,10 @@ export function ExperimentalSubscriptionExit({
       });
       onUnconfirmed?.();
     } finally {
+      void queries.invalidateQueries({
+        queryKey: bindingKeys.list,
+        exact: true,
+      });
       if (mayHaveChanged) {
         queries.setQueryData<number>(
           exitKey(pending),

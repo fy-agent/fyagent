@@ -328,17 +328,6 @@ export function resolveExperimentalPolicy(
   return found ? found.policy : "unregistered";
 }
 
-export function hasPausedCapabilityForTarget(
-  snapshot: ExperimentalSubscriptionsSnapshot | undefined,
-  target: ExperimentalSubscriptionTarget,
-): boolean {
-  if (!snapshot) return false;
-  return snapshot.capabilities.some(
-    (entry) =>
-      entry.target === target && entry.policy === "paused_by_maintainer",
-  );
-}
-
 export function isConsentValidForSelection(
   consent: ActiveExperimentalConsent | null,
   selection: {
