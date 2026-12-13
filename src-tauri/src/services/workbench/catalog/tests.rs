@@ -85,6 +85,15 @@ async fn catalog514_one_use_project_consent_real_loopback_and_persistent_schema_
     let checked = probe(&host, token(&first), true).unwrap();
     assert_eq!(checked["state"], "verified", "{checked}");
     projection(&w, "current");
+    let mut detached = w.clone();
+    detached.scope = None;
+    assert!(detached.catalog_drift().is_err());
+    let mut modified = server.clone();
+    modified.server["headers"] = json!({"X-Test":"synthetic-marker"});
+    w.db.save_mcp_server(&modified).unwrap();
+    projection(&w, "changed");
+    w.db.save_mcp_server(&server).unwrap();
+    projection(&w, "current");
     assert_eq!(checked["report"]["toolCount"], 2);
     assert_eq!(
         checked["budget"]["single"],
