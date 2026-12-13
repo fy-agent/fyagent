@@ -1878,3 +1878,42 @@ fn subscription_workbuddy_startup_invalid_account_fails_closed() {
         assert!(!restarted.proxy_service.is_running().await);
     });
 }
+
+#[test]
+#[serial]
+fn gate507_legacy_opencode_exit_keeps_the_workbuddy_listener_running() {
+    use crate::services::{
+        experimental_subscriptions::grant_for_test, provider::BindOpenCodeManagedProxyRequest,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    let (_home, _guard, state, auth) = open_fixture();
+    state.db.create_change_plan_tables_for_tests().unwrap();
+    let _auth = AuthGuard::arm(auth.clone());
+    let selected = seed_provider(&auth, "selected", ManagedAuthProvider::Xai);
+    rt.block_on(listen_loopback(&state, 0));
+    rt.block_on(publish_probe(&state, &auth, &selected.identity_id));
+    let request = BindOpenCodeManagedProxyRequest {
+        consent_id: Some(grant_for_test(&state.db, &selected.identity_id, "opencode")),
+        account_id: selected.identity_id,
+        model_id: "probe-model".into(),
+        expected_revision: crate::services::opencode_models::get_opencode_model_snapshot()
+            .unwrap()
+            .revision,
+    };
+    ProviderService::bind_opencode_managed_proxy(&state, &auth, request).unwrap();
+    rt.block_on(state.proxy_service.set_takeover_for_app("opencode", false))
+        .unwrap();
+    let running = rt.block_on(state.proxy_service.is_running());
+    let active = subscription::load_record(&state.db)
+        .unwrap()
+        .unwrap()
+        .is_servable();
+    if running {
+        rt.block_on(state.proxy_service.stop()).unwrap();
+    }
+    assert!(
+        running && active,
+        "a different application lost the shared listener"
+    );
+}

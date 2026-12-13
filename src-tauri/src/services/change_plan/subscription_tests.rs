@@ -539,3 +539,35 @@ fn gate507_workbuddy_exit_stops_on_same_field_drift_even_with_visibility_disable
         ));
     }
 }
+
+#[test]
+#[serial]
+fn gate507_exit_distinguishes_an_originally_absent_file_from_later_removal() {
+    use crate::services::{experimental_subscriptions as gate, workbuddy::config};
+    for existed in [false, true] {
+        let fixture = subscription_plan_fixture();
+        let state = &fixture.state;
+        let paths = config::current_paths();
+        let mut request = fixture.request();
+        if existed {
+            std::fs::create_dir_all(&paths.directory).unwrap();
+            std::fs::write(
+                &paths.models,
+                br#"{"models":[{"id":"ordinary","url":"https://example.test/v1"}]}"#,
+            )
+            .unwrap();
+            request.expected_revision = config::load_readonly_config_at(&paths).unwrap().revision;
+        }
+        let plan = ChangePlanService::plan_workbuddy_subscription(state, request).unwrap();
+        let _ = apply(state, &plan, plan.created_at);
+        tauri::async_runtime::block_on(state.proxy_service.stop()).unwrap();
+        std::fs::rename(&paths.models, paths.directory.join("moved-by-user.json")).unwrap();
+        let result = gate::disconnect(state, "workbuddy").unwrap();
+        assert!(result.disconnected);
+        assert!(!paths.models.exists());
+        assert_eq!(
+            result.restored, !existed,
+            "do not report a missing original as restored"
+        );
+    }
+}
