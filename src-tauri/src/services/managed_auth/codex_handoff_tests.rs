@@ -1371,3 +1371,35 @@ fn codex_drift_unknown_publication_cannot_make_the_original_grant_refreshable_ag
         }
     }
 }
+
+#[test]
+fn codex_drift_database_freeze_failure_cannot_strand_the_intent() {
+    for fault in ["ABORT, 'fixture'", "IGNORE"] {
+        let f = Switch::new();
+        f.switch().unwrap();
+        let external = f.replace_externally();
+        let request = f.drift_request(true);
+        let (proof, _) = f.service.codex_resolution_preview(&request).unwrap();
+        f.inject(
+            "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner='unavailable'",
+            fault,
+        );
+        assert!(f
+            .service
+            .resolve_external_codex(&request, &proof, || false)
+            .is_err());
+        f.db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER handoff_fault;")
+            .unwrap();
+        f.service.recover_codex_handoff_with(|| false).unwrap();
+        f.service.recover_codex_handoff_with(|| false).unwrap();
+        assert!(f.service.guard_codex_mutation().is_ok());
+        assert_eq!(
+            f.credential(&f.outgoing).status,
+            CredentialStatus::RequiresReauth
+        );
+        assert!(std::fs::read(auth_path_in(&f.service.codex_home())).unwrap() == external);
+    }
+}
