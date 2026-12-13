@@ -110,14 +110,7 @@ pub fn sync_single_server_to_gemini(id: &str, server_spec: &Value) -> Result<(),
     if !should_sync_gemini_mcp() {
         return Ok(());
     }
-    // 读取现有的 MCP 配置
-    let mut current = crate::gemini_mcp::read_mcp_servers_map()?;
-
-    // 添加/更新当前服务器
-    current.insert(id.to_string(), server_spec.clone());
-
-    // 写回
-    crate::gemini_mcp::set_mcp_servers_map(&current)
+    crate::gemini_mcp::update_server(id, Some(server_spec))
 }
 
 /// 从 Gemini live 配置中移除单个 MCP 服务器
@@ -125,14 +118,14 @@ pub fn remove_server_from_gemini(id: &str) -> Result<(), AppError> {
     if !should_sync_gemini_mcp() {
         return Ok(());
     }
-    // 读取现有的 MCP 配置
-    let mut current = crate::gemini_mcp::read_mcp_servers_map()?;
+    crate::gemini_mcp::update_server(id, None)
+}
 
-    // 移除指定服务器
-    current.remove(id);
-
-    // 写回
-    crate::gemini_mcp::set_mcp_servers_map(&current)
+/// 用实际写入和导入的同一套转换核对，其他字段必须逐值一致。
+pub(crate) fn gemini_import_matches(expected: &Value, live: &Value) -> bool {
+    crate::gemini_mcp::encode_server(expected)
+        .and_then(crate::gemini_mcp::decode_server)
+        .is_ok_and(|decoded| decoded == *live)
 }
 
 #[cfg(test)]
@@ -188,6 +181,7 @@ mod tests {
                 live.server,
                 json!({"type":"stdio","command":"a","timeout":60000})
             );
+            assert!(gemini_import_matches(&server.server, &live.server));
             assert!(state.db.get_mcp_server("A").unwrap().unwrap().apps.gemini);
             McpService::toggle_target(&state, "A", Gemini, false).unwrap();
             assert!(!state.db.get_mcp_server("A").unwrap().unwrap().apps.gemini);
@@ -237,5 +231,57 @@ mod tests {
             assert!(remove_server_from_gemini("A").is_err());
             assert_eq!(fs::read(path).unwrap(), original);
         });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gemini_readback_allows_only_the_actual_transport_and_timeout_projection() {
+        with_fixture(&json!({"theme":"keep"}), |path| {
+            for (kind, key) in [("http", "httpUrl"), ("sse", "url")] {
+                let expected = json!({
+                    "type":kind,"url":"https://example.test","startup_timeout_sec":72.5,
+                    "tool_timeout_ms":65000,"headers":{"X-Test":"one"},"extra":{"name":"keep"}
+                });
+                sync_single_server_to_gemini("A", &expected).unwrap();
+                let root = read(path);
+                assert_eq!(root["mcpServers"]["A"][key], "https://example.test");
+                let map = crate::gemini_mcp::read_mcp_servers_map().unwrap();
+                let live = &map["A"];
+                assert_eq!(live["type"], kind);
+                assert_eq!(live["timeout"], 72500);
+                assert!(gemini_import_matches(&expected, live));
+                for (field, value) in [
+                    ("type", json!("stdio")),
+                    ("url", json!("https://other.test")),
+                    ("headers", json!({"X-Test":"other"})),
+                    ("timeout", json!(60000)),
+                    ("extra", json!({"name":"changed"})),
+                    ("unexpected", json!(true)),
+                ] {
+                    let mut drifted = live.clone();
+                    drifted[field] = value;
+                    assert!(!gemini_import_matches(&expected, &drifted), "{field}");
+                }
+                let mut missing = live.clone();
+                missing.as_object_mut().unwrap().remove("timeout");
+                assert!(!gemini_import_matches(&expected, &missing));
+            }
+        });
+    }
+
+    #[test]
+    fn gemini_ambiguous_transport_and_overflow_are_not_readback_evidence() {
+        let url = "https://example.test";
+        for spec in [
+            json!({"url":url,"httpUrl":url}),
+            json!({"url":url,"type":"http"}),
+            json!({"httpUrl":url,"command":"a"}),
+        ] {
+            assert!(crate::gemini_mcp::decode_server(spec).is_err());
+        }
+        assert!(!gemini_import_matches(
+            &json!({"command":"a","tool_timeout_sec":u64::MAX}),
+            &json!({"command":"a","type":"stdio","timeout":60000})
+        ));
     }
 }
