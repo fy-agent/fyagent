@@ -65,6 +65,10 @@ export interface LegacyCleanupReceipt {
 }
 export type AssignmentKind = "mcp.bulk" | "mcp.toggle" | "skill.bulk";
 export interface ChangeSnapshotsPort {
+  verifyAssignment(
+    targetId: AssignmentKind,
+    args: BatchAssignmentMutationArgs,
+  ): Promise<boolean>;
   assign(
     targetId: AssignmentKind,
     args: BatchAssignmentMutationArgs,

@@ -1004,6 +1004,7 @@ fn explicit_mcp_preconfiguration_never_creates_a_client_directory() {
     );
     assert!(!recovered["receipt"].to_string().contains("managed"));
     assert!(!recovered.to_string().contains("assignmentProof"));
+    assert!(request.verify(&state).unwrap());
     let id = receipt.snapshot_id.unwrap();
     crate::services::change_snapshot::undo(
         &id,
@@ -1130,4 +1131,40 @@ fn assignment_undo_never_erases_a_newer_toggle_with_identical_bytes() {
             .apps
             .codex
     );
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_same_value_inspection_does_not_create_a_receipt_or_overlook_drift() {
+    use crate::services::{
+        batch_toggle::recorded::{lookup, Request},
+        change_snapshot::receipts::lookup_operation,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# prior\n");
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    let mut request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![operation(Codex, true, None)],
+        preconfigure_only: false,
+    };
+    let ticket = request.preview(&state).unwrap();
+    let receipt = request.execute(&state, &ticket).unwrap();
+    assert_eq!(receipt.confirmed_net_changed_count, 1);
+    let history = snapshot_ids();
+    request.operation_id = uuid::Uuid::new_v4().to_string();
+    assert!(request.verify(&state).unwrap());
+    assert!(lookup(&state, &receipt.operation_id, false)
+        .unwrap()
+        .is_some());
+    seed(&path, "# edited\n");
+    assert!(!request.verify(&state).unwrap_or(false));
+    assert!(lookup(&state, &receipt.operation_id, false).is_err());
+    assert!(lookup_operation(&request.operation_id).unwrap().is_none());
+    assert_eq!(fs::read_to_string(path).unwrap(), "# edited\n");
+    assert_eq!(snapshot_ids(), history);
 }

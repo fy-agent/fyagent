@@ -196,6 +196,8 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await changePlans()).listRecoverableChangeJobs(),
     },
     changeSnapshots: {
+      verifyAssignment: async (targetId, args) =>
+        (await changeSnapshots()).verifyAssignment(targetId, args),
       assign: async (targetId, args) =>
         (await changeSnapshots()).assign(targetId, args),
       lookupAssignment: async (id) =>

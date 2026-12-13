@@ -93,7 +93,7 @@ pub(crate) fn lookup(state: &AppState, id: &str, resolve: bool) -> Result<Option
         return Ok(Some(json!(receipt)));
     };
     let recheck = receipt.pending_verification_count != 0 && proof.snapshot.is_some();
-    if !resolve && !recheck {
+    if !resolve && proof.snapshot.is_none() {
         return Ok(Some(json!(receipt)));
     }
     let request = proof.request(state, &receipt)?;

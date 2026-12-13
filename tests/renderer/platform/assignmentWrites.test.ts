@@ -207,3 +207,22 @@ it("rejects bad or inconsistent skill digests before preview", async () => {
   }
   expect(invoke).not.toHaveBeenCalled();
 });
+it("checks a no-op selection without applying or journaling any rows", async () => {
+  const port = createChangeSnapshotsPort();
+  invoke
+    .mockResolvedValueOnce({ operationId, verified: true })
+    .mockResolvedValueOnce({ operationId: snapshotId, verified: true })
+    .mockResolvedValueOnce({ operationId, verified: false });
+  expect(await port.verifyAssignment("mcp.bulk", args)).toBe(true);
+  expect(await port.verifyAssignment("mcp.bulk", args)).toBe(false);
+  expect(await port.verifyAssignment("mcp.bulk", args)).toBe(false);
+  expect(invoke.mock.calls).toHaveLength(3);
+  expect(
+    invoke.mock.calls.every(
+      ([cmd, p]) =>
+        cmd === "preview_assignment_write" &&
+        p.verifyOnly === true &&
+        p.request.preconfigureOnly === true,
+    ),
+  ).toBe(true);
+});

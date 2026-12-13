@@ -11,11 +11,16 @@ use tauri::{AppHandle, Manager};
 pub(crate) async fn preview_assignment_write(
     app_handle: AppHandle,
     request: AssignmentWrite,
-) -> Result<change_snapshot::receipts::WriteRequest, String> {
+    verify_only: Option<bool>,
+) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        if verify_only==Some(true){
+            return Ok(serde_json::json!({"operationId":request.operation_id,"verified":request.verify(&state).unwrap_or(false)}));
+        }
         request
             .preview(&state)
+            .map(|ticket|serde_json::json!(ticket))
             .map_err(|_| "无法核对当前配置，请刷新后重试".to_owned())
     })
     .await

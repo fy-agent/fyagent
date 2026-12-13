@@ -91,37 +91,64 @@ async function submit(
     invoke<unknown>("apply_assignment_write", { request, write }),
   );
 }
+function assignmentOperations(
+  targetId: AssignmentKind,
+  args: Parameters<ChangeSnapshotsPort["assign"]>[1],
+) {
+  return args.ids.map((id) => {
+    const identity = args.expectedIdentities?.[id];
+    const version =
+      targetId === "skill.bulk" ? args.expectedVersions?.[id] : undefined;
+    if (
+      version !== undefined &&
+      (!/^[0-9a-f]{64}$/u.test(version) ||
+        (identity?.sourceRevision !== undefined &&
+          version !== identity.sourceRevision))
+    ) {
+      throw Object.assign(new Error("技能已发生变化，请刷新后重试"), {
+        outcome: "uncommitted",
+      });
+    }
+    return {
+      id,
+      target: args.target,
+      enabled: args.enabled,
+      expectedIdentity: version
+        ? { ...identity, sourceRevision: version }
+        : identity,
+    };
+  });
+}
 export function createAssignmentWrites(): Pick<
   ChangeSnapshotsPort,
-  "assign" | "lookupAssignment"
+  "assign" | "lookupAssignment" | "verifyAssignment"
 > {
   // Keep only the local index-to-ID mapping and receipt binding. Never cache server specs.
   const records = new Map<string, Binding>();
   return {
-    async assign(targetId, args) {
-      const operations = args.ids.map((id) => {
-        const identity = args.expectedIdentities?.[id];
-        const version =
-          targetId === "skill.bulk" ? args.expectedVersions?.[id] : undefined;
-        if (
-          version !== undefined &&
-          (!/^[0-9a-f]{64}$/u.test(version) ||
-            (identity?.sourceRevision !== undefined &&
-              version !== identity.sourceRevision))
-        ) {
-          throw Object.assign(new Error("技能已发生变化，请刷新后重试"), {
-            outcome: "uncommitted",
-          });
-        }
-        return {
-          id,
-          target: args.target,
-          enabled: args.enabled,
-          expectedIdentity: version
-            ? { ...identity, sourceRevision: version }
-            : identity,
-        };
+    async verifyAssignment(targetId, args) {
+      const operationId = args.operationId ?? createOperationId();
+      const request = {
+        operationId,
+        targetId,
+        operations: assignmentOperations(targetId, args),
+        preconfigureOnly: args.preconfigureOnly ?? false,
+      };
+      const result = await invoke<unknown>("preview_assignment_write", {
+        request,
+        verifyOnly: true,
       });
+      return (
+        !!result &&
+        typeof result === "object" &&
+        "operationId" in result &&
+        result.operationId === operationId &&
+        "verified" in result &&
+        result.verified === true
+      );
+    },
+    async assign(targetId, args) {
+      const operations = assignmentOperations(targetId, args);
       const result = await submit(
         targetId,
         operations,

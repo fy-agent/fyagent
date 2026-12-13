@@ -141,6 +141,14 @@ impl Request {
         })
     }
 
+    pub(crate) fn verify(&self, state: &AppState) -> Result<bool, AppError> {
+        self.validate()?;
+        self.locked(state, || {
+            let view = self.inspect(state)?;
+            Ok(!view.drift.contains(&true) && !view.changes.contains(&true))
+        })
+    }
+
     pub(crate) fn preview(&self, state: &AppState) -> Result<WriteRequest, AppError> {
         self.validate()?;
         self.locked(state, || {

@@ -123,6 +123,7 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
       };
     },
     assign: rejectNativeOnly,
+    verifyAssignment: rejectNativeOnly,
     lookupAssignment: rejectNativeOnly,
     batchToggleSkillApp: async (args) => {
       const ops = args.operations?.length
