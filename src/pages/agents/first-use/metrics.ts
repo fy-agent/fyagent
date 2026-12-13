@@ -10,13 +10,25 @@ export const FIRST_USE_ENVIRONMENTS: readonly FirstUseEnvironmentState[] = [
   "offline",
 ] as const;
 
+/**
+ * Outcome of a completed 7-day reuse observation window:
+ * - `true` / `false`: full 7-day window has elapsed and reuse was observed / not observed.
+ * - `null`: 7-day observation window is not yet complete (immature / pending) and must be
+ *   excluded from the 7-day reuse denominator.
+ */
+export type FirstUseSevenDayReuseObservation = boolean | null;
+
 export interface FirstUseRealKpiSample {
   readonly kind: "real";
   readonly environment: FirstUseEnvironmentState;
   readonly completed: boolean;
   /** Elapsed time from canvas interactive to manual user confirmation of real result. */
   readonly elapsedMs: number | null;
-  readonly reusedWithin7Days: boolean;
+  /**
+   * 7-day reuse outcome after a complete 7-day observation window, or `null` when
+   * the sample does not yet have a full 7-day observation window.
+   */
+  readonly reusedWithin7Days: FirstUseSevenDayReuseObservation;
 }
 
 export interface FirstUseSampleDemoKpiRecord {
@@ -59,16 +71,21 @@ export interface FirstUseKpiSummary {
   readonly excludedSampleCount: number;
 }
 
+function isValidDuration(elapsedMs: number | null): elapsedMs is number {
+  return (
+    typeof elapsedMs === "number" &&
+    Number.isFinite(elapsedMs) &&
+    elapsedMs >= 0
+  );
+}
+
 function validDurations(samples: readonly FirstUseRealKpiSample[]): number[] {
   return samples
     .filter(
       (sample): sample is FirstUseRealKpiSample & { elapsedMs: number } =>
-        sample.completed &&
-        typeof sample.elapsedMs === "number" &&
-        Number.isFinite(sample.elapsedMs) &&
-        sample.elapsedMs >= 0,
+        sample.completed && isValidDuration(sample.elapsedMs),
     )
-    .map((sample) => sample.elapsedMs)
+    .map((sample) => (sample.elapsedMs === 0 ? 0 : sample.elapsedMs))
     .sort((a, b) => a - b);
 }
 
@@ -86,13 +103,11 @@ function computeMedian(sorted: readonly number[]): number | null {
 
 function computeNearestRankPercentile(
   sorted: readonly number[],
-  percentile: number,
+  percentilePercent: number,
 ): number | null {
   if (sorted.length === 0) return null;
-  const index = Math.min(
-    sorted.length - 1,
-    Math.max(0, Math.ceil(sorted.length * percentile) - 1),
-  );
+  const rank = Math.floor((sorted.length * percentilePercent + 99) / 100);
+  const index = Math.min(sorted.length - 1, Math.max(0, rank - 1));
   return sorted[index] ?? null;
 }
 
@@ -103,9 +118,18 @@ function summarizeGroup(
   const completedRealSessions = realSamples.filter(
     (sample) => sample.completed,
   ).length;
-  const reusedCount = realSamples.filter(
-    (sample) => sample.reusedWithin7Days,
-  ).length;
+  let matureSevenDaySessions = 0;
+  let reusedCount = 0;
+
+  for (const sample of realSamples) {
+    if (typeof sample.reusedWithin7Days === "boolean") {
+      matureSevenDaySessions += 1;
+      if (sample.reusedWithin7Days) {
+        reusedCount += 1;
+      }
+    }
+  }
+
   const durations = validDurations(realSamples);
 
   return {
@@ -114,9 +138,9 @@ function summarizeGroup(
     completionRate:
       totalRealSessions > 0 ? completedRealSessions / totalRealSessions : null,
     sevenDayReuseRate:
-      totalRealSessions > 0 ? reusedCount / totalRealSessions : null,
+      matureSevenDaySessions > 0 ? reusedCount / matureSevenDaySessions : null,
     medianMs: computeMedian(durations),
-    p90Ms: computeNearestRankPercentile(durations, 0.9),
+    p90Ms: computeNearestRankPercentile(durations, 90),
   };
 }
 
@@ -124,6 +148,10 @@ function summarizeGroup(
  * Pure AC-5E KPI summarizer.
  * Strictly excludes 100% of `kind === "sample_demo"` records from completion rate,
  * latency percentiles, and 7-day reuse rate across all environments.
+ * Immature 7-day observations (`reusedWithin7Days: null`) stay out of the reuse denominator
+ * without affecting immediate completion rate or latency.
+ * Ready target compliance stays indeterminate (`null`) whenever any completed ready session
+ * lacks a valid non-negative finite duration.
  */
 export function summarizeFirstUseKpi(
   samples: readonly FirstUseKpiSample[],
@@ -152,6 +180,9 @@ export function summarizeFirstUseKpi(
   const readyDurations = validDurations(
     realSamples.filter((sample) => sample.environment === "ready"),
   );
+  const hasCompleteReadyTimings =
+    ready.completedRealSessions > 0 &&
+    readyDurations.length === ready.completedRealSessions;
 
   return {
     overall: summarizeGroup(realSamples),
@@ -162,11 +193,11 @@ export function summarizeFirstUseKpi(
       medianMs: ready.medianMs,
       p90Ms: ready.p90Ms,
       medianMet:
-        ready.medianMs === null
+        !hasCompleteReadyTimings || ready.medianMs === null
           ? null
           : ready.medianMs <= FIRST_USE_READY_MEDIAN_TARGET_MS,
       p90Met:
-        ready.p90Ms === null
+        !hasCompleteReadyTimings || ready.p90Ms === null
           ? null
           : ready.p90Ms <= FIRST_USE_READY_P90_TARGET_MS,
       completedSampleCount: readyDurations.length,
