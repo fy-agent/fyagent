@@ -701,6 +701,274 @@ describe("ResourceAssignmentMatrix", () => {
       "代码审查专家 · Claude Code 已撤销草稿",
     );
   });
+
+  it("excludes collapsed targets without explicit installed=true under installed-only filter, keeps counts stable across collapse toggles, and preserves drafts", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi
+      .fn()
+      .mockResolvedValue({ applied: 0, failed: [] });
+    const mcpTargets: ResourceMatrixTarget[] = [
+      { id: "codex", label: "Codex", installed: true },
+      { id: "claude", label: "Claude Code", installed: false },
+      { id: "gemini", label: "Gemini", collapsed: true, revokeOnly: true },
+      { id: "hermes", label: "Hermes", collapsed: true, revokeOnly: true },
+    ];
+    const mcpItems: ResourceMatrixItem[] = [
+      {
+        id: "mcp-installed",
+        name: "Installed MCP",
+        apps: { codex: true, claude: false, gemini: false, hermes: false },
+      },
+      {
+        id: "mcp-legacy-only",
+        name: "Legacy Only MCP",
+        apps: { codex: false, claude: false, gemini: true, hermes: true },
+      },
+    ];
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mcpItems}
+          targets={mcpTargets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "已启用 (2)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (0)" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "展开扩展列（2）" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Gemini/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("columnheader", { name: /Hermes/ }),
+    ).toBeInTheDocument();
+
+    // Draft a revoke on a collapsed legacy target, then enable installed-only.
+    await user.click(
+      screen.getByRole("checkbox", { name: "Legacy Only MCP · Gemini" }),
+    );
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 1 项",
+    );
+
+    await user.click(screen.getByRole("button", { name: "仅看已安装软件" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Codex/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Claude Code/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Gemini/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Hermes/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+
+    // Collapsing and re-expanding while installed-only is active must not alter counts or drop drafts.
+    await user.click(screen.getByRole("button", { name: "收起扩展列（2）" }));
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 1 项",
+    );
+
+    await user.click(screen.getByRole("button", { name: "展开扩展列（2）" }));
+    expect(
+      screen.queryByRole("columnheader", { name: /Gemini/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+
+    // Revealing all drafts disables installed-only and shows the preserved Gemini draft.
+    await user.click(screen.getByRole("button", { name: "查看全部草稿" }));
+    expect(
+      screen.getByRole("checkbox", {
+        name: "Legacy Only MCP · Gemini（草稿：待停用）",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("matrix-draft-bar")).not.toHaveTextContent(
+      "当前已筛选隐藏",
+    );
+
+    // When zero primary targets are installed, expanded collapsed targets with unknown install state must not suppress the empty state.
+    await user.click(screen.getByRole("button", { name: "仅看已安装软件" }));
+    rerender(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mcpItems}
+          targets={mcpTargets.map((target) =>
+            target.collapsed ? target : { ...target, installed: false },
+          )}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("未检测到已安装的软件")).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("honors explicit installed state on collapsed targets without shifting status counts on collapse toggles", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi
+      .fn()
+      .mockResolvedValue({ applied: 0, failed: [] });
+    const mixedTargets: ResourceMatrixTarget[] = [
+      { id: "codex", label: "Codex", installed: true },
+      {
+        id: "ext-on",
+        label: "Ext Installed",
+        installed: true,
+        collapsed: true,
+      },
+      {
+        id: "ext-off",
+        label: "Ext Missing",
+        installed: false,
+        collapsed: true,
+      },
+      { id: "gemini", label: "Gemini", collapsed: true, revokeOnly: true },
+    ];
+    const mixedItems: ResourceMatrixItem[] = [
+      {
+        id: "row-ext-on",
+        name: "Ext Installed Item",
+        apps: { codex: false, "ext-on": true, "ext-off": false, gemini: false },
+      },
+      {
+        id: "row-ext-off",
+        name: "Ext Missing Item",
+        apps: { codex: false, "ext-on": false, "ext-off": true, gemini: true },
+      },
+    ];
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mixedItems}
+          targets={mixedTargets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "仅看已安装软件" }));
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(
+      screen.queryByRole("columnheader", { name: /Ext Installed/ }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "已启用 (1)" }));
+    expect(screen.getByText("Ext Installed Item")).toBeInTheDocument();
+    expect(screen.queryByText("Ext Missing Item")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "展开扩展列（3）" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Ext Installed/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Ext Missing/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: /Gemini/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByText("Ext Installed Item")).toBeInTheDocument();
+    expect(screen.queryByText("Ext Missing Item")).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Ext Installed Item · Ext Installed",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "收起扩展列（3）" }));
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (1)" })).toBeVisible();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+
+    // If the only installed target is collapsed, keep installed-only honest instead of claiming none are installed.
+    rerender(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mixedItems}
+          targets={mixedTargets.map((target) =>
+            target.id === "codex" ? { ...target, installed: false } : target,
+          )}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByText("未检测到已安装的软件")).not.toBeInTheDocument();
+    expect(screen.getByText("已安装软件位于扩展列中")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "查看扩展列" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Ext Installed/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("preserves no-install-signal semantics when collapsed targets exist", async () => {
+    const user = userEvent.setup();
+    const onApplyChanges = vi
+      .fn()
+      .mockResolvedValue({ applied: 0, failed: [] });
+    const noSignalTargets: ResourceMatrixTarget[] = [
+      { id: "codex", label: "Codex" },
+      { id: "gemini", label: "Gemini", collapsed: true, revokeOnly: true },
+    ];
+    const noSignalItems: ResourceMatrixItem[] = [
+      {
+        id: "legacy-only",
+        name: "Legacy Only",
+        apps: { codex: false, gemini: true },
+      },
+    ];
+
+    render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={noSignalItems}
+          targets={noSignalTargets}
+          onApplyChanges={onApplyChanges}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "仅看已安装软件" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (0)" })).toBeVisible();
+    expect(
+      screen.queryByRole("columnheader", { name: /Gemini/ }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "展开扩展列（1）" }));
+    expect(
+      screen.getByRole("columnheader", { name: /Gemini/ }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已启用 (1)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "未启用 (0)" })).toBeVisible();
+  });
 });
 
 it.each([

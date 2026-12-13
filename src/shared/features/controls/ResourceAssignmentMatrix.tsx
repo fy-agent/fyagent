@@ -210,36 +210,32 @@ export function ResourceAssignmentMatrix({
     [isControlled, onDraftChange],
   );
 
-  const primaryTargets = useMemo(
-    () => targets.filter((target) => !target.collapsed),
-    [targets],
-  );
   const collapsedTargets = useMemo(
     () => targets.filter((target) => target.collapsed === true),
     [targets],
   );
-  const firstCollapsedTargetId = collapsedTargets[0]?.id;
 
   const hasInstallSignal = useMemo(
-    () => primaryTargets.some((target) => target.installed !== undefined),
-    [primaryTargets],
+    () => targets.some((target) => target.installed !== undefined),
+    [targets],
   );
 
-  const expandedTargets = useMemo(
-    () => (showCollapsedTargets ? targets : primaryTargets),
-    [showCollapsedTargets, targets, primaryTargets],
+  const statusTargets = useMemo(() => {
+    if (!installedOnly || !hasInstallSignal) return targets;
+    return targets.filter((target) => target.installed === true);
+  }, [targets, installedOnly, hasInstallSignal]);
+
+  const visibleTargets = useMemo(
+    () =>
+      showCollapsedTargets
+        ? statusTargets
+        : statusTargets.filter((target) => !target.collapsed),
+    [statusTargets, showCollapsedTargets],
   );
 
-  const visibleTargets = useMemo(() => {
-    if (!installedOnly || !hasInstallSignal) return expandedTargets;
-    return expandedTargets.filter(
-      (target) => target.installed === true || target.collapsed === true,
-    );
-  }, [expandedTargets, installedOnly, hasInstallSignal]);
-
-  const statusTargets = useMemo(
-    () => (installedOnly && hasInstallSignal ? visibleTargets : targets),
-    [installedOnly, hasInstallSignal, visibleTargets, targets],
+  const firstCollapsedTargetId = useMemo(
+    () => visibleTargets.find((target) => target.collapsed === true)?.id,
+    [visibleTargets],
   );
 
   const itemById = useMemo(
@@ -335,7 +331,7 @@ export function ResourceAssignmentMatrix({
         return supportedStatusTargets.every((target) => !item.apps[target.id]);
       }
       if (filterMode === "partial") {
-        const supportedTargets = visibleTargets.filter(
+        const supportedTargets = statusTargets.filter(
           (target) =>
             !target.revokeOnly && !item.unsupportedTargets?.includes(target.id),
         );
@@ -351,15 +347,7 @@ export function ResourceAssignmentMatrix({
       }
       return true;
     });
-  }, [
-    items,
-    search,
-    filterMode,
-    visibleTargets,
-    statusTargets,
-    draft,
-    pendingItemIds,
-  ]);
+  }, [items, search, filterMode, statusTargets, draft, pendingItemIds]);
 
   const hiddenPendingKeys = useMemo(() => {
     const visibleItemIds = new Set(visibleItems.map((item) => item.id));
@@ -715,7 +703,11 @@ export function ResourceAssignmentMatrix({
   };
 
   const noInstalledTargets =
-    installedOnly && hasInstallSignal && visibleTargets.length === 0;
+    installedOnly && hasInstallSignal && statusTargets.length === 0;
+  const onlyCollapsedTargetsRemain =
+    !noInstalledTargets &&
+    visibleTargets.length === 0 &&
+    statusTargets.length > 0;
 
   return (
     <section
@@ -1031,17 +1023,29 @@ export function ResourceAssignmentMatrix({
           <strong>
             {noInstalledTargets
               ? "未检测到已安装的软件"
-              : "暂无可分配的目标软件"}
+              : onlyCollapsedTargetsRemain
+                ? installedOnly && hasInstallSignal
+                  ? "已安装软件位于扩展列中"
+                  : "目标软件位于扩展列中"
+                : "暂无可分配的目标软件"}
           </strong>
           <p>
             {noInstalledTargets
               ? "当前没有已安装的目标软件。可关闭“仅看已安装软件”以查看全部目标。"
-              : "当前没有可配置的目标软件。"}
+              : onlyCollapsedTargetsRemain
+                ? "当前匹配的目标软件已收起，展开扩展列即可查看。"
+                : "当前没有可配置的目标软件。"}
           </p>
           {noInstalledTargets ? (
             <div className="fy-matrix-empty-actions">
               <Button onClick={() => setInstalledOnly(false)}>
                 显示全部软件
+              </Button>
+            </div>
+          ) : onlyCollapsedTargetsRemain ? (
+            <div className="fy-matrix-empty-actions">
+              <Button onClick={() => setShowCollapsedTargets(true)}>
+                查看扩展列
               </Button>
             </div>
           ) : null}
