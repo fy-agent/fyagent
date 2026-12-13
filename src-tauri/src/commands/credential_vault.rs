@@ -73,6 +73,7 @@ pub(crate) enum VaultAction {
     },
     SessionOnly {
         operation_id: String,
+        expected_trial_revision: String,
         base_url: String,
         api_key: String,
     },
@@ -109,6 +110,7 @@ pub(crate) struct VaultOverview {
     vault: VaultStatus,
     wrapping_revision: Option<u64>,
     has_session: bool,
+    trial_revision: String,
     connections: Vec<Connection>,
     reset: Option<Reset>,
     pending_migration: Option<Pending>,
@@ -196,11 +198,13 @@ fn overview(db: &Database, reset: Option<Reset>) -> Result<VaultOverview, E> {
     let wrapping_revision = stores.wrapped.revision().ok();
     #[cfg(not(any(test, target_os = "macos")))]
     let wrapping_revision = None;
+    let (has_session, trial_revision) = stores.trial_status()?;
     Ok(VaultOverview {
         native,
         vault,
         wrapping_revision,
-        has_session: stores.has_session(),
+        has_session,
+        trial_revision,
         connections: rows.into_iter().map(|(c, _)| c).collect(),
         reset,
         pending_migration,
@@ -212,8 +216,14 @@ fn overview(db: &Database, reset: Option<Reset>) -> Result<VaultOverview, E> {
 fn admit(db: &Database, request: &VaultAction) -> Result<Option<TrialAdmission>, E> {
     let stores = &db.credential_stores;
     match request {
-        VaultAction::SessionOnly { operation_id, .. } => {
-            return stores.admit_trial(operation_id).map(Some)
+        VaultAction::SessionOnly {
+            operation_id,
+            expected_trial_revision,
+            ..
+        } => {
+            return stores
+                .admit_trial(operation_id, expected_trial_revision)
+                .map(Some)
         }
         VaultAction::ClearSession {
             expected_operation_id: Some(id),
@@ -302,6 +312,7 @@ fn perform(
         VaultAction::SessionOnly {
             operation_id,
             base_url,
+            expected_trial_revision: _,
             api_key,
         } => {
             let key = Zeroizing::new(api_key);
@@ -483,6 +494,7 @@ mod tests {
         db.provider_secrets = SecretService::new(Box::new(native.clone()));
         let url = "https://example.invalid/v1";
         let action = || VaultAction::SessionOnly {
+            expected_trial_revision: db.credential_stores.trial_status().unwrap().1,
             operation_id: uuid::Uuid::new_v4().to_string(),
             base_url: url.into(),
             api_key: "fixture-volatile".into(),
@@ -530,7 +542,7 @@ mod tests {
         let second = uuid::Uuid::new_v4().to_string();
         let start = |id: &str| {
             serde_json::from_value::<VaultAction>(serde_json::json!({
-                "kind":"sessionOnly","operationId":id,"baseUrl":url,"apiKey":"fixture-only"
+                "kind":"sessionOnly","expectedTrialRevision":db.credential_stores.trial_status().unwrap().1,"operationId":id,"baseUrl":url,"apiKey":"fixture-only"
             }))
             .unwrap()
         };
@@ -561,7 +573,7 @@ mod tests {
         native.set_mode(MemoryFailureMode::Unavailable);
         db.provider_secrets = SecretService::new(Box::new(native));
         let start = serde_json::from_value(serde_json::json!({
-            "kind":"sessionOnly","operationId":uuid::Uuid::new_v4().to_string(),
+            "kind":"sessionOnly","expectedTrialRevision":db.credential_stores.trial_status().unwrap().1,"operationId":uuid::Uuid::new_v4().to_string(),
             "baseUrl":"https://example.invalid/v1","apiKey":"fixture-only"
         }))
         .unwrap();
@@ -589,21 +601,35 @@ mod tests {
         let stores = &db.credential_stores;
         let url = "https://example.invalid/v1";
         let key = || Zeroizing::new("fixture-only".to_string());
-        let start = |id: &str| stores.start_session(stores.admit_trial(id)?, url, key(), || Ok(()));
+        let start = |id: &str| {
+            stores.start_session(
+                stores.admit_trial(id, &stores.trial_status()?.1)?,
+                url,
+                key(),
+                || Ok(()),
+            )
+        };
         let first = uuid::Uuid::new_v4().to_string();
         let second = uuid::Uuid::new_v4().to_string();
         start(&first).unwrap();
         // Cancel a still-probing replacement. The prior trial remains active.
-        let pending =
-            stores.start_session(stores.admit_trial(&second).unwrap(), url, key(), || {
-                stores.end_trial(&second)
-            });
+        let pending = stores.start_session(
+            stores
+                .admit_trial(&second, &stores.trial_status().unwrap().1)
+                .unwrap(),
+            url,
+            key(),
+            || stores.end_trial(&second),
+        );
         assert!(matches!(pending, Err(E::Stale)));
         stores.end_trial(&first).unwrap();
         assert!(!stores.has_session());
         let pending = stores.start_session(
             stores
-                .admit_trial(&uuid::Uuid::new_v4().to_string())
+                .admit_trial(
+                    &uuid::Uuid::new_v4().to_string(),
+                    &stores.trial_status().unwrap().1,
+                )
                 .unwrap(),
             url,
             key(),
@@ -616,9 +642,14 @@ mod tests {
         assert!(!stores.has_session());
         let first = uuid::Uuid::new_v4().to_string();
         let second = uuid::Uuid::new_v4().to_string();
-        let pending = stores.start_session(stores.admit_trial(&first).unwrap(), url, key(), || {
-            start(&second)
-        });
+        let pending = stores.start_session(
+            stores
+                .admit_trial(&first, &stores.trial_status().unwrap().1)
+                .unwrap(),
+            url,
+            key(),
+            || start(&second),
+        );
         assert!(matches!(pending, Err(E::Stale)));
         stores.end_trial(&first).unwrap();
         assert!(stores.has_session());
@@ -636,6 +667,7 @@ mod tests {
         for lock in [false, true] {
             let id = uuid::Uuid::new_v4().to_string();
             let action = || VaultAction::SessionOnly {
+                expected_trial_revision: db.credential_stores.trial_status().unwrap().1,
                 operation_id: id.clone(),
                 base_url: "https://example.invalid/v1".into(),
                 api_key: "fixture-only".into(),
@@ -661,7 +693,10 @@ mod tests {
         let stores = &db.credential_stores;
         let id = uuid::Uuid::new_v4().to_string();
         stores.end_trial(&id).unwrap();
-        assert!(matches!(stores.admit_trial(&id), Err(E::Stale)));
+        assert!(matches!(
+            stores.admit_trial(&id, &stores.trial_status().unwrap().1),
+            Err(E::Stale)
+        ));
         assert!(!stores.has_session());
     }
 
@@ -673,13 +708,11 @@ mod tests {
         db.provider_secrets = SecretService::new(Box::new(native));
         let read = || serde_json::to_value(overview(&db, None).unwrap()).unwrap();
         let capture = |status: &serde_json::Value| {
-            let mut payload = serde_json::json!({
+            let payload = serde_json::json!({
+                "expectedTrialRevision": status["trialRevision"],
                 "kind":"sessionOnly","operationId":uuid::Uuid::new_v4().to_string(),
                 "baseUrl":"https://example.invalid/v1","apiKey":"fixture-only"
             });
-            if let Some(rev) = status.get("trialRevision") {
-                payload["expectedTrialRevision"] = rev.clone();
-            }
             serde_json::from_value(payload).unwrap()
         };
         for lock in [false, true] {

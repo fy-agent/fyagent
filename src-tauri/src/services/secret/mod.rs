@@ -46,6 +46,8 @@ struct SessionState {
     // One-use opaque IDs for this process only. A cancellation arriving
     // before a delayed request must also retire its ID.
     retired: std::collections::HashSet<uuid::Uuid>,
+    // The UI must have observed this process since its last global clear.
+    revision: uuid::Uuid,
     pending: Option<uuid::Uuid>,
     active: Option<SessionRoute>,
 }
@@ -76,8 +78,17 @@ impl CredentialStores {
             .unwrap_or_else(|e| e.into_inner())
             .take();
     }
+    pub(crate) fn trial_status(&self) -> Result<(bool, String), local_vault::VaultError> {
+        let state = self
+            .session_route
+            .lock()
+            .map_err(|_| local_vault::VaultError::Busy)?;
+        Ok((state.active.is_some(), state.revision.to_string()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_session(&self) -> bool {
-        self.session_route.lock().is_ok_and(|r| r.active.is_some())
+        self.trial_status().is_ok_and(|(active, _)| active)
     }
     pub(crate) fn clear_session(&self) {
         self.clear_matching_session(None);
@@ -92,6 +103,8 @@ impl CredentialStores {
         let mut state = self.session_route.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = owner {
             state.retired.insert(id);
+        } else {
+            state.revision = uuid::Uuid::new_v4();
         }
         if owner.is_none() || state.pending == owner {
             state.pending = None;
@@ -102,11 +115,16 @@ impl CredentialStores {
         }
     }
 
-    pub(crate) fn admit_trial(&self, id: &str) -> Result<TrialAdmission, local_vault::VaultError> {
+    pub(crate) fn admit_trial(
+        &self,
+        id: &str,
+        expected_revision: &str,
+    ) -> Result<TrialAdmission, local_vault::VaultError> {
         use local_vault::VaultError;
         let id = local_vault::validate_operation(id)?;
+        let expected = local_vault::validate_operation(expected_revision)?;
         let mut state = self.session_route.lock().map_err(|_| VaultError::Busy)?;
-        if !state.retired.insert(id) {
+        if state.revision != expected || !state.retired.insert(id) {
             return Err(VaultError::Stale);
         }
         state.pending = Some(id);
@@ -215,7 +233,10 @@ impl CredentialStores {
             #[cfg(any(test, target_os = "macos"))]
             wrapped: wrap::WrapKeyStore::new(root.join("credential-wrap"), native),
             session: Default::default(),
-            session_route: Default::default(),
+            session_route: std::sync::Mutex::new(SessionState {
+                revision: uuid::Uuid::new_v4(),
+                ..Default::default()
+            }),
             reset_scope: Default::default(),
             local: std::sync::Arc::new(local_vault::LocalEncryptedVaultBackend::new(
                 root.join("credential-vault"),
