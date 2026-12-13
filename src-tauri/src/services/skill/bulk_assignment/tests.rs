@@ -99,9 +99,14 @@ fn operation(id: &str, target: SkillTargetId, enabled: bool) -> BatchToggleOpera
 #[serial_test::serial]
 fn mixed_targets_use_one_snapshot_and_confirm_every_conflict_before_undo() {
     use SkillTargetId::{Codex, QoderWork, WorkBuddy};
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let id = fixture.install("mixed");
     SkillService::toggle_target(&fixture.db, &id, &WorkBuddy, true).unwrap();
+    let initial = fixture.new_history();
+    assert_eq!(initial.len(), 1);
+    fixture
+        .prior_snapshots
+        .insert(initial[0].snapshot_id.clone());
     let qoder = Resource::resolve("mixed", Some(QoderWork)).unwrap();
     let workbuddy = Resource::resolve("mixed", Some(WorkBuddy)).unwrap();
     let old_workbuddy = fs::read(workbuddy.join("SKILL.md")).unwrap();
@@ -733,4 +738,344 @@ fn expected_identity_rejects_drifted_skill_before_writing_and_accepts_current_vi
     .unwrap();
     assert!(snapshot.is_some());
     assert!(fixture.apps(&id).qoderwork);
+}
+
+fn review_copy_mode() {
+    let mut settings = settings::get_settings();
+    settings.skill_sync_method = super::super::SyncMethod::Copy;
+    settings::replace_settings_in_memory_for_test(settings);
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_single_preserves_hand_edited_copy_and_flag() {
+    let f = Fixture::new();
+    review_copy_mode();
+    let id = f.install("single");
+    let target = SkillTargetId::Claude;
+    SkillService::toggle_target(&f.db, &id, &target, true).unwrap();
+    let dest = Resource::resolve("single", Some(target))
+        .unwrap()
+        .join("notes.txt");
+    fs::write(&dest, "local edits").unwrap();
+    let result = SkillService::toggle_target(&f.db, &id, &target, false);
+    assert!(result.is_err(), "disabled despite hand-edited projection");
+    assert!(f.apps(&id).claude);
+    assert_eq!(fs::read_to_string(dest).unwrap(), "local edits");
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_ids_batch_rejects_drift_before_changing_any_row() {
+    let f = Fixture::new();
+    review_copy_mode();
+    let ids = [f.install("aaa"), f.install("zzz")];
+    let target = SkillTargetId::Claude;
+    apply(&f.db, &ids, target, true).unwrap();
+    let dest = Resource::resolve("zzz", Some(target))
+        .unwrap()
+        .join("SKILL.md");
+    fs::write(&dest, "local edits").unwrap();
+    let before = f.new_history().len();
+    assert!(
+        apply(&f.db, &ids, target, false).is_err(),
+        "accepted edited copy"
+    );
+    assert_eq!(f.new_history().len(), before);
+    assert!(ids.iter().all(|id| f.apps(id).claude));
+    assert_eq!(fs::read_to_string(dest).unwrap(), "local edits");
+    assert!(Resource::resolve("aaa", Some(target)).unwrap().exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_disable_undo_rejects_new_source_and_never_restores_stale_copy() {
+    let f = Fixture::new();
+    review_copy_mode();
+    let id = f.install("guard");
+    let target = SkillTargetId::Claude;
+    let source = Resource::resolve("guard", None).unwrap();
+    let dest = Resource::resolve("guard", Some(target)).unwrap();
+    fs::write(source.join("readme"), "v1").unwrap();
+    SkillService::toggle_target(&f.db, &id, &target, true).unwrap();
+    let snapshot = apply(&f.db, std::slice::from_ref(&id), target, false)
+        .unwrap()
+        .unwrap();
+    assert!(!dest.exists());
+    fs::write(source.join("readme"), "v2").unwrap();
+    let domain = SkillAssignmentDomain(&f.db);
+    let receipt = undo(&snapshot, false, None, &domain).unwrap();
+    assert_eq!(receipt.status, "conflict");
+    assert_eq!(
+        receipt.conflict_paths,
+        [crate::config::display_user_path(&source)]
+    );
+    let forced = undo(&snapshot, true, Some(&receipt.conflict_paths), &domain);
+    assert!(!forced.is_ok_and(|result| result.status == "undone"));
+    assert!(!dest.exists());
+    assert!(!f.apps(&id).claude);
+    assert_eq!(fs::read_to_string(source.join("readme")).unwrap(), "v2");
+    fs::write(source.join("readme"), "v1").unwrap();
+    assert_eq!(
+        undo(&snapshot, false, None, &domain).unwrap().status,
+        "undone"
+    );
+    assert_eq!(fs::read_to_string(dest.join("readme")).unwrap(), "v1");
+    assert!(f.apps(&id).claude);
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_sync_does_not_create_a_preconfigured_application_root() {
+    let f = Fixture::new();
+    let id = f.install("deferred");
+    let target = SkillTargetId::Gemini;
+    // Even legacy sync flags must not create a missing application root.
+    let dest = Resource::resolve("deferred", Some(target)).unwrap();
+    let root = dest.parent().unwrap().parent().unwrap();
+    f.db.change_skill_assignment_flag(&id, target, false, true)
+        .unwrap();
+    assert!(f.apps(&id).gemini);
+    assert!(!root.exists());
+    SkillService::sync_to_target(&f.db, &target).unwrap();
+    assert!(!root.exists(), "sync created absent Gemini root");
+    assert!(f.apps(&id).gemini);
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_adoption_accepts_only_the_verified_source_migration() {
+    let f = Fixture::new();
+    review_copy_mode();
+    let source = Resource::resolve("demo", Some(SkillTargetId::Claude)).unwrap();
+    write_skill(&source, "demo");
+    let skill = SkillService::get_all_installed(&f.db)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut cell = operation(&skill.id, SkillTargetId::Codex, true);
+    let mut expected = json!(&skill);
+    expected["sourceRevision"] = json!(SkillService::assignment_source_revision(&skill).unwrap());
+    cell.expected_identity = Some(expected);
+    let ops = [cell];
+    let _tx = transaction_lock().unwrap();
+    let _guard = skill_state_write_guard();
+    let before = observe(&f.db, &ops, false).unwrap();
+    assert_eq!(before.drift, [false]);
+    assert!(apply_locked(&f.db, &ops, &before, None).unwrap().is_some());
+    let after = observe_after(&f.db, &ops, false, &before).unwrap();
+    drop(_guard);
+    drop(_tx);
+    assert_eq!(after.changes, [false]);
+    assert_eq!(after.drift, [false]);
+    let drifted = || observe_after(&f.db, &ops, false, &before).unwrap().drift;
+    fs::write(source.join(".new"), "edited outside").unwrap();
+    assert_eq!(drifted(), [true]);
+    fs::remove_file(source.join(".new")).unwrap();
+    let mut row = f.db.get_installed_skill(&skill.id).unwrap().unwrap();
+    row.name.push_str("-renamed");
+    f.db.save_skill(&row).unwrap();
+    assert_eq!(drifted(), [true]);
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_revision_covers_non_manifest_and_hidden_files_without_writing() {
+    let f = Fixture::new();
+    let id = f.install("rev");
+    let source = Resource::resolve("rev", None).unwrap();
+    let skill = SkillService::get_all_installed(&f.db)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let initial = SkillService::assignment_source_revision(&skill).unwrap();
+    let mut expected = json!(&skill);
+    expected["sourceRevision"] = json!(initial);
+    let mut op = operation(&id, SkillTargetId::Codex, true);
+    op.expected_identity = Some(expected);
+    let ops = [op];
+    for file in ["other.md", ".hidden"] {
+        fs::write(source.join(file), "different").unwrap();
+        assert_ne!(
+            SkillService::assignment_source_revision(&skill).unwrap(),
+            initial
+        );
+        assert_eq!(observe(&f.db, &ops, false).unwrap().drift, [true]);
+        assert!(apply_operations(&f.db, &ops).is_err());
+        assert!(!f.apps(&id).codex);
+        assert!(!Resource::resolve("rev", Some(SkillTargetId::Codex))
+            .unwrap()
+            .exists());
+        fs::remove_file(source.join(file)).unwrap();
+    }
+    assert!(f.new_history().is_empty());
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_storage_migration_preserves_absent_gemini_and_existing_claude() {
+    let f = Fixture::new();
+    review_copy_mode();
+    let id = f.install("deferred-migration");
+    let gemini = Resource::resolve("deferred-migration", Some(SkillTargetId::Gemini)).unwrap();
+    let claude = Resource::resolve("deferred-migration", Some(SkillTargetId::Claude)).unwrap();
+    let root = gemini.parent().unwrap().parent().unwrap();
+    fs::create_dir_all(claude.parent().unwrap().parent().unwrap()).unwrap();
+    for target in [SkillTargetId::Gemini, SkillTargetId::Claude] {
+        f.db.change_skill_assignment_flag(&id, target, false, true)
+            .unwrap();
+    }
+    assert!(!root.exists());
+    let result = SkillService::migrate_storage(&f.db, SkillStorageLocation::Unified).unwrap();
+    assert_eq!(result.migrated_count, 1);
+    assert!(claude.join("SKILL.md").is_file());
+    assert!(!root.exists());
+    assert!(f.apps(&id).gemini);
+    assert_eq!(
+        observe(
+            &f.db,
+            &[operation(&id, SkillTargetId::Gemini, false)],
+            false
+        )
+        .unwrap()
+        .drift,
+        [true]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial]
+fn review_499_auto_link_confirms_creation_without_losing_future_read_only_protection() {
+    let f = Fixture::new();
+    let id = f.install("auto-link");
+    let mut settings = settings::get_settings();
+    settings.skill_sync_method = super::super::SyncMethod::Auto;
+    settings::replace_settings_in_memory_for_test(settings);
+    let target = SkillTargetId::Codex;
+    let ops = [operation(&id, target, true)];
+    let before = observe(&f.db, &ops, false).unwrap();
+    let snapshot = apply_operations(&f.db, &ops).unwrap().unwrap();
+    let after = observe_after(&f.db, &ops, false, &before).unwrap();
+    assert_eq!(after.changes, [false]);
+    assert_eq!(after.drift, [false]);
+    let dest = Resource::resolve("auto-link", Some(target)).unwrap();
+    assert_eq!(
+        fs::read_link(&dest).unwrap(),
+        Resource::resolve("auto-link", None).unwrap()
+    );
+    assert!(SkillService::observed_read_only_targets("auto-link").contains(&"codex".to_owned()));
+    assert!(SkillService::toggle_target(&f.db, &id, &target, false).is_err());
+    assert_eq!(
+        undo(&snapshot, false, None, &SkillAssignmentDomain(&f.db))
+            .unwrap()
+            .status,
+        "undone"
+    );
+    assert!(fs::symlink_metadata(&dest).is_err());
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_skill_copy_force_rejects_a_second_edit_at_the_same_path() {
+    let f = Fixture::new();
+    review_copy_mode();
+    let id = f.install("review-copy");
+    let target = SkillTargetId::Claude;
+    let path = Resource::resolve("review-copy", Some(target))
+        .unwrap()
+        .join("SKILL.md");
+    let snapshot = apply_operations(&f.db, &[operation(&id, target, true)])
+        .unwrap()
+        .unwrap();
+    let domain = SkillAssignmentDomain(&f.db);
+    fs::write(&path, "first edit").unwrap();
+    let first = undo(&snapshot, false, None, &domain).unwrap();
+    assert_eq!(first.status, "conflict");
+    fs::write(&path, "second edit").unwrap();
+    let second = undo(&snapshot, true, Some(&first.conflict_paths), &domain).unwrap();
+    assert_eq!(second.status, "conflict");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second edit");
+    // The replacement prompt was lost. The original authorization cannot
+    // silently adopt the newer edit when the user retries.
+    let replay = undo(&snapshot, true, Some(&first.conflict_paths), &domain).unwrap();
+    assert_eq!(replay.status, "conflict");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second edit");
+    assert!(f.apps(&id).claude);
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_skill_copy_undo_rejects_identical_newer_owner() {
+    let f = Fixture::new();
+    review_copy_mode();
+    let id = f.install("owner-copy");
+    let target = SkillTargetId::Claude;
+    let path = Resource::resolve("owner-copy", Some(target))
+        .unwrap()
+        .join("SKILL.md");
+    let change = |on| {
+        apply_operations(&f.db, &[operation(&id, target, on)])
+            .unwrap()
+            .unwrap()
+    };
+    let first = change(true);
+    let original = fs::read(&path).unwrap();
+    change(false);
+    change(true);
+    let domain = SkillAssignmentDomain(&f.db);
+    let conflict = undo(&first, false, None, &domain).unwrap();
+    assert_eq!(conflict.status, "conflict");
+    assert_eq!(
+        undo(&first, true, Some(&conflict.conflict_paths), &domain)
+            .unwrap()
+            .status,
+        "conflict"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(f.apps(&id).claude);
+}
+
+#[path = "preference_tests.rs"]
+mod preference_tests;
+
+#[test]
+#[serial_test::serial]
+fn review_499_skill_copy_requires_the_latest_reopened_prompt() {
+    use crate::services::change_snapshot::undo_reviewed;
+    let f = Fixture::new();
+    review_copy_mode();
+    let id = f.install("prompt-copy");
+    let target = SkillTargetId::Claude;
+    let path = Resource::resolve("prompt-copy", Some(target))
+        .unwrap()
+        .join("SKILL.md");
+    let snapshot = apply_operations(&f.db, &[operation(&id, target, true)])
+        .unwrap()
+        .unwrap();
+    let domain = SkillAssignmentDomain(&f.db);
+    fs::write(&path, "first").unwrap();
+    let first = undo(&snapshot, false, None, &domain).unwrap();
+    let click = |token: &str| {
+        undo_reviewed(
+            &snapshot,
+            true,
+            Some(&first.conflict_paths),
+            Some(token),
+            &domain,
+        )
+        .unwrap()
+    };
+    let old = first.conflict_review_id.as_deref().unwrap();
+    fs::write(&path, "second").unwrap();
+    let blocked = click(old);
+    assert_eq!(blocked.status, "conflict");
+    assert_ne!(blocked.conflict_review_id, first.conflict_review_id);
+    assert_eq!(click(old).status, "conflict");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+    let reopened = undo(&snapshot, false, None, &domain).unwrap();
+    let approved = click(reopened.conflict_review_id.as_deref().unwrap());
+    assert_eq!(approved.status, "undone");
+    assert!(approved.conflict_review_id.is_none());
+    assert!(!path.exists());
 }

@@ -484,6 +484,15 @@ pub(crate) fn write_backup_file(path: &Path, data: &[u8]) -> Result<(), AppError
     atomic_write_unbacked(path, data, true)
 }
 
+/// Bootstrap an absent private file without adopting an intervening writer's
+/// contents as the preimage. Both the staged check and publication require absence.
+pub(crate) fn create_private_file(path: &Path, data: &[u8]) -> Result<(), AppError> {
+    validate_user_file_path(path)?;
+    let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, true)?;
+    let staged = stage_at(path, data, true, parent, None, None)?;
+    staged.publish().inspect_err(|_| staged.cleanup())
+}
+
 fn atomic_write_unbacked(path: &Path, data: &[u8], private: bool) -> Result<(), AppError> {
     let staged = stage_write(path, data, private.then_some(0o600), true)?;
     staged.publish().inspect_err(|_| staged.cleanup())

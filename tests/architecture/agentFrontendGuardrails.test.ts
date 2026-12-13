@@ -66,7 +66,6 @@ const LEGACY_TYPED_TAURI_INVOKE_FIXED_KEYS = [
   "src/shared/platform/tauri/feature-ports/providerAggregation.ts::update_provider_with_result",
   "src/shared/platform/tauri/feature-ports/simple.ts::add_skill_repo",
   "src/shared/platform/tauri/feature-ports/simple.ts::check_skill_updates",
-  "src/shared/platform/tauri/feature-ports/simple.ts::delete_mcp_server",
   "src/shared/platform/tauri/feature-ports/simple.ts::delete_skill_backup",
   "src/shared/platform/tauri/feature-ports/simple.ts::discover_available_skills_page",
   "src/shared/platform/tauri/feature-ports/simple.ts::get_mcp_servers",
@@ -1034,7 +1033,7 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       "LEGACY_TYPED_TAURI_INVOKE_RATCHET",
     );
     expect(invokeRatchetResult.violations).toEqual([]);
-    expect(invokeRatchetResult.observedTotal).toBe(50);
+    expect(invokeRatchetResult.observedTotal).toBe(49);
 
     const queryKeyRatchetResult = auditExactCountRatchet(
       countOccurrences(cleanAudit.observedInlineQueryKeys),

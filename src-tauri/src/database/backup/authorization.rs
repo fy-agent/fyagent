@@ -49,7 +49,7 @@ pub(super) fn prepare(db: &Database) -> Result<Proof, AppError> {
         let lock = auth_fence::open_authority_lock(&crate::config::get_app_config_dir())
             .map_err(|_| AppError::Database("login_recovery_lock_failed".into()))?;
         // Never wait behind a login that may itself be waiting on a backup.
-        lock.try_lock()
+        auth_fence::lock_file(&lock, false)
             .map_err(|_| AppError::Database("login_recovery_busy".into()))?;
         (
             Some(lock),

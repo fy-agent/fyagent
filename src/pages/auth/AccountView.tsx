@@ -35,7 +35,7 @@ import {
   connectionStatusPresentation,
   loginRequiredConnectionsForAccount,
   formatAuthenticatedAt,
-  formatManagedAuthQuotaWindow,
+  accountQuotaCopy,
   formatVerifiedAt,
   managedAuthConsumerLabel,
   managedAuthManagerLabel,
@@ -54,28 +54,6 @@ const PROVIDER_FILTERS: Array<ManagedAuthProvider | "all"> = [
 
 function supportsAccountQuota(provider: ManagedAuthProvider): boolean {
   return provider === "openai" || provider === "xai";
-}
-
-function accountQuotaCopy({
-  quota,
-  pending,
-  reason,
-}: {
-  quota: ManagedAuthAccountQuota | null;
-  pending: boolean;
-  reason: ManagedAuthReasonCode | null;
-}): string {
-  if (quota?.status === "available") {
-    return quota.windows.map(formatManagedAuthQuotaWindow).join("；");
-  }
-  if (quota?.status === "native_refresh_required") {
-    return "请重新登录以读取额度";
-  }
-  if (quota?.status === "requires_reauth" || reason === "requires_reauth") {
-    return "登录已失效，请重新登录。";
-  }
-  if (pending && quota === null) return "正在读取额度";
-  return "暂时无法读取额度";
 }
 
 function AccountConnection({
@@ -349,12 +327,11 @@ function AccountDetail({
                   });
                   const effectiveQuotaVerifiedAt =
                     activeQuota?.checkedAt || quotaVerifiedAt;
-                  return activeQuota?.status === "available" &&
-                    effectiveQuotaVerifiedAt
+                  return activeQuota?.windows.length && effectiveQuotaVerifiedAt
                     ? `${text}（核验于 ${formatVerifiedAt(effectiveQuotaVerifiedAt)}）`
                     : text;
                 })()
-              : (account.quotaSummary ?? "暂时没有额度信息")}
+              : (account.quotaSummary ?? "暂不可查")}
           </DefinitionRow>
         </dl>
       </section>
@@ -636,6 +613,28 @@ export function AccountView({
                 .map((connection) =>
                   managedAuthConsumerLabel(connection.consumer),
                 );
+              const connectionLabel =
+                account.health === "ready"
+                  ? consumers.length > 0
+                    ? `已连接：${[...new Set(consumers)].join("、")}`
+                    : linkedConnections.some(
+                          (connection) =>
+                            connection.pendingRestart ||
+                            connection.authStatus === "pending_restart",
+                        )
+                      ? "配置已写入，等待重启"
+                      : linkedConnections.length > 0
+                        ? summarizeConnections(linkedConnections).label
+                        : "账号已登录，尚未连接软件"
+                  : health.label;
+              const plan = account.planSummary;
+              const summary = account.quotaSummary;
+              const quotaLabel = summary
+                ?.replace(/(\d+) 小时剩余 /g, "$1h余")
+                .replace(/(\d+) 天剩余 /g, "$1d余");
+              const fullLabel = [plan, summary, connectionLabel]
+                .filter(Boolean)
+                .join(" · ");
               return (
                 <AuthListItem
                   key={account.accountId}
@@ -643,19 +642,11 @@ export function AccountView({
                   label={account.login}
                   leading={<ProviderMark provider={account.provider} />}
                   summary={
-                    account.health === "ready"
-                      ? consumers.length > 0
-                        ? `已连接：${[...new Set(consumers)].join("、")}`
-                        : linkedConnections.some(
-                              (connection) =>
-                                connection.pendingRestart ||
-                                connection.authStatus === "pending_restart",
-                            )
-                          ? "配置已写入，等待重启"
-                          : linkedConnections.length > 0
-                            ? summarizeConnections(linkedConnections).label
-                            : "账号已登录，尚未连接软件"
-                      : health.label
+                    <span title={fullLabel}>
+                      {plan && <span>{plan.replace(/^ChatGPT /, "")} · </span>}
+                      {quotaLabel && <span>{quotaLabel} · </span>}
+                      <span>{connectionLabel}</span>
+                    </span>
                   }
                   trailing={
                     account.isDefault ? (

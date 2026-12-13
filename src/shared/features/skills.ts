@@ -1,6 +1,11 @@
 import type { SkillAssignments } from "./assignments";
 import type { NativeSkillTargetId } from "./skill-discovery";
-import { PROMPT_APP_IDS, SKILL_TARGET_IDS, SKILL_TARGETS } from "./directory";
+import {
+  PROMPT_APP_IDS,
+  SKILL_TARGET_IDS,
+  SKILL_TARGETS,
+  type SkillTargetId,
+} from "./directory";
 
 /** Interpret the existing native structured-error contract without displaying
  * raw native text, local paths or unvalidated target identifiers. */
@@ -70,6 +75,8 @@ export function skillUpdateErrorMessage(error: unknown): string | undefined {
 export interface InstalledSkill {
   readOnly?: boolean;
   readOnlyTargets?: string[];
+  preconfiguredTargets?: SkillTargetId[];
+  sourceRevision?: string;
   id: string;
   name: string;
   description?: string;
@@ -276,6 +283,17 @@ export function parseObservedInstalledSkills(value: unknown): InstalledSkill[] {
       ].every(
         (key) => row[key] === undefined || typeof row[key] === "string",
       ) ||
+      (row.sourceRevision !== undefined &&
+        (typeof row.sourceRevision !== "string" ||
+          !/^[0-9a-f]{64}$/iu.test(row.sourceRevision))) ||
+      (row.preconfiguredTargets !== undefined &&
+        (!Array.isArray(row.preconfiguredTargets) ||
+          row.preconfiguredTargets.length > SKILL_TARGET_IDS.length ||
+          new Set(row.preconfiguredTargets).size !==
+            row.preconfiguredTargets.length ||
+          !row.preconfiguredTargets.every((id) =>
+            SKILL_TARGET_IDS.includes(id),
+          ))) ||
       !Array.isArray(row.readOnlyTargets) ||
       row.readOnlyTargets.length > observedSkillTargetIds.size ||
       new Set(row.readOnlyTargets).size !== row.readOnlyTargets.length ||

@@ -1,4 +1,5 @@
 import {
+  useId,
   useRef,
   type FormEvent,
   type KeyboardEvent,
@@ -42,7 +43,6 @@ export interface PromptEditorDialogProps {
   onDraftChange: (field: keyof PromptDraft, value: string) => void;
   onTargetsChange: (targets: PromptAppId[]) => void;
   onRequestClose: () => void;
-  onValidationError?: (message: string) => void;
   onSubmit: (action: PromptSaveAction) => void;
 }
 
@@ -61,7 +61,6 @@ export function PromptEditorDialog({
   onDraftChange,
   onTargetsChange,
   onRequestClose,
-  onValidationError,
   onSubmit,
 }: PromptEditorDialogProps) {
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -76,12 +75,9 @@ export function PromptEditorDialog({
     alreadyEnabledOnCurrent && includesCurrentApp && extraTargets.length === 0;
   const preservesEnabledOnCurrent =
     alreadyEnabledOnCurrent && includesCurrentApp;
-  const canSaveDraft =
-    !busy &&
-    hasName &&
-    hasTargets &&
-    (!preservesEnabledOnCurrent || hasContent);
-  const canSaveAndEnable = !busy && hasName && hasContent && hasTargets;
+  const canSave = !busy && hasName && hasContent && hasTargets;
+  const emptyHintId = useId();
+  const saveHintId = useId();
   const primaryAction: PromptSaveAction = editingEnabledOnlyOnCurrent
     ? "save-current"
     : "save-and-enable";
@@ -112,11 +108,7 @@ export function PromptEditorDialog({
     if (busy) return;
     if (!hasName || !hasTargets) return;
     if (!hasContent) {
-      onValidationError?.(
-        preservesEnabledOnCurrent
-          ? "已启用的提示词正文不能为空，请填写正文后再保存。"
-          : "提示词正文为空，不能启用。请填写正文或选择「仅保存草稿」。",
-      );
+      contentInputRef?.current?.focus();
       return;
     }
     onSubmit(primaryAction);
@@ -128,6 +120,8 @@ export function PromptEditorDialog({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
+    if (event.nativeEvent.isComposing || event.repeat || event.defaultPrevented)
+      return;
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
       triggerPrimarySubmit();
@@ -157,7 +151,8 @@ export function PromptEditorDialog({
             </Button>
             {!editingEnabledOnlyOnCurrent && (
               <Button
-                disabled={!canSaveDraft}
+                disabled={!canSave}
+                aria-describedby={saveHintId}
                 onClick={() => onSubmit("save-draft")}
                 type="button"
               >
@@ -166,7 +161,8 @@ export function PromptEditorDialog({
             )}
             <Button
               className="fy-control-button-primary"
-              disabled={!canSaveAndEnable}
+              disabled={!canSave}
+              aria-describedby={saveHintId}
               onClick={() => onSubmit(primaryAction)}
               type="button"
             >
@@ -197,12 +193,10 @@ export function PromptEditorDialog({
           </label>
           <label className="fy-control-field">
             描述
-            <textarea
-              className="fy-control-textarea fy-prompts-dialog-description"
+            <Input
               aria-label="描述"
               placeholder="简短说明用途（可选）"
-              rows={1}
-              value={draft.description}
+              value={draft.description.replace(/\r\n?|\n/g, " ")}
               disabled={busy}
               onChange={(event) =>
                 onDraftChange("description", event.target.value)
@@ -217,6 +211,8 @@ export function PromptEditorDialog({
             ref={contentInputRef}
             className="fy-control-textarea fy-prompts-dialog-content"
             aria-label="内容"
+            aria-required="true"
+            aria-describedby={hasName && !hasContent ? emptyHintId : undefined}
             placeholder="输入系统提示词正文…"
             value={draft.content}
             disabled={busy}
@@ -224,10 +220,8 @@ export function PromptEditorDialog({
             onChange={(event) => onDraftChange("content", event.target.value)}
           />
           {hasName && !hasContent && (
-            <p className="fy-prompts-dialog-hint" role="note">
-              {preservesEnabledOnCurrent
-                ? "已启用的提示词正文不能为空，请填写正文后再保存。"
-                : "正文为空时不能启用，请填写正文或选择「仅保存草稿」。"}
+            <p id={emptyHintId} className="fy-prompts-dialog-hint" role="note">
+              请填写正文后再保存。
             </p>
           )}
         </label>
@@ -247,7 +241,7 @@ export function PromptEditorDialog({
                 )
               }
             >
-              {allSelected ? "仅保留当前" : "全选全部"}
+              {allSelected ? "仅保留当前" : "全选"}
             </Button>
           </div>
           <div
@@ -286,12 +280,15 @@ export function PromptEditorDialog({
               );
             })}
           </div>
-          {extraTargets.length > 0 && (
-            <p className="fy-prompts-dialog-hint">
-              选择「保存并启用」将在所有已选软件中启用并替换其当前提示词；选择「
-              {draftButtonLabel}」不会影响其他软件当前启用的提示词。
-            </p>
-          )}
+          <p id={saveHintId} className="fy-prompts-dialog-hint">
+            {editingEnabledOnlyOnCurrent
+              ? "保存会覆盖当前启用的提示词，不会追加到原文。"
+              : "保存并启用会覆盖所选软件当前的提示词，不会追加到原文。"}
+            {!editingEnabledOnlyOnCurrent &&
+              (preservesEnabledOnCurrent
+                ? "仅将其他软件存为草稿时，当前软件仍会更新。"
+                : "仅保存草稿不会改变当前启用的提示词。")}
+          </p>
         </div>
       </form>
     </Dialog>

@@ -272,6 +272,7 @@ async fn saving_or_reauthenticating_a_second_account_never_redirects_default_req
             access_token: None,
             refresh_token: Some(Zeroizing::new("synthetic-original".into())),
             id_token: None,
+            access_expires_at: None,
             desired_status: CredentialStatus::Ready,
             refresh_owner: RefreshOwner::Fyagent,
             authenticated_at: 1_700_000_000,

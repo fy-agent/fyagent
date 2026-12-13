@@ -68,7 +68,7 @@ impl MemorySecretBackend {
     }
 
     #[cfg(test)]
-    pub(super) fn interrupt_after(&self, n: usize) {
+    pub(crate) fn interrupt_after(&self, n: usize) {
         let mut state = self.state.lock().unwrap();
         state.interrupt = Some(state.operation_count + n + 1);
     }

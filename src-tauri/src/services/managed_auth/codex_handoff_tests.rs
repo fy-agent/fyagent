@@ -833,3 +833,65 @@ fn codex_large_jwt_round_trip_preserves_all_native_grant_fields() {
     assert!(grant.id_token() == Some(id.as_str()));
     assert!(grant.refresh_token() == Some("synthetic-old-third"));
 }
+
+#[test]
+fn codex_handoff_failed_first_freeze_can_retry_the_same_live_rotation() {
+    let f = Switch::new();
+    f.inject(
+        "refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner='unavailable'",
+        "IGNORE",
+    );
+    assert!(f.switch().is_err());
+    f.db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER handoff_fault")
+        .unwrap();
+    f.service.recover_codex_handoff_with(|| false).unwrap();
+    f.switch().unwrap();
+    let current = f
+        .service
+        .repository
+        .get_credential(&f.outgoing.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.refresh_owner, RefreshOwner::Fyagent);
+    assert_eq!(current.generation, f.outgoing.generation + 1);
+}
+
+#[test]
+fn codex_handoff_new_access_with_same_refresh_does_not_claim_the_token_twice() {
+    let f = Switch::new();
+    let from = native_input("first", RefreshOwner::CodexNative);
+    let payload = URL_SAFE_NO_PAD
+        .encode(serde_json::json!({"chatgpt_account_id":"first","iat":1700000100}).to_string());
+    let next_access = format!("e30.{payload}.sig");
+    let live = CodexChatGptAuthDocument::from_tokens(
+        from.id_token.as_ref().unwrap(),
+        &next_access,
+        from.refresh_token.as_ref().unwrap(),
+        Some("first"),
+        Some(1_700_000_100),
+    )
+    .unwrap();
+    std::fs::write(
+        auth_path_in(&f.service.codex_home()),
+        live.serialize_bytes().unwrap(),
+    )
+    .unwrap();
+    f.switch().unwrap();
+    let current = f
+        .service
+        .repository
+        .get_credential(&f.outgoing.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.refresh_owner, RefreshOwner::Fyagent);
+    assert!(
+        f.service
+            .readback_bundle(&current.secret_handle)
+            .unwrap()
+            .access_token()
+            == Some(next_access.as_str())
+    );
+}

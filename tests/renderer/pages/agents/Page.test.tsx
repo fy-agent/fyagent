@@ -1368,7 +1368,9 @@ describe("V3 Agent directory and configuration shell", () => {
       await screen.findByRole("button", { name: "重新扫描" }),
     ).toBeEnabled();
     const card = directoryArticle("Grok Build");
-    await user.click(await within(card).findByRole("button", { name: "更新" }));
+    await user.click(
+      await within(card).findByRole("button", { name: "更新到 1.0.13" }),
+    );
     expect(
       await within(card).findByText(/当前安装来源或位置无法确认/),
     ).toHaveTextContent(
@@ -1785,31 +1787,35 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeVisible();
   });
 
-  it("offers 更新 only when the product allows it, installed, update_available, and backend allows it", async () => {
+  it("offers 更新 only when the product allows it, installed, update_available with confirmed newer version, and backend allows it", async () => {
     const ports = configuredPorts();
     ports.agentInstallReadiness.get = vi.fn(async (agentId: AgentCatalogId) => {
       if (agentId === "opencode") {
         return readiness("opencode", "installed", {
           updateState: "update_available",
           allowedActions: ["update"],
+          remoteVersion: "1.2.0",
         });
       }
       if (agentId === "workbuddy") {
         return readiness("workbuddy", "installed", {
           updateState: "update_available",
           allowedActions: ["update"],
+          remoteVersion: "1.2.0",
         });
       }
       if (agentId === "trae-work") {
         return readiness("trae-work", "installed", {
           updateState: "update_available",
           allowedActions: ["update"],
+          remoteVersion: "1.2.0",
         });
       }
       if (agentId === "qoderwork") {
         return readiness("qoderwork", "installed", {
           updateState: "update_available",
           allowedActions: ["update"],
+          remoteVersion: "1.2.0",
         });
       }
       return readiness(agentId, "installed");
@@ -1821,23 +1827,23 @@ describe("V3 Agent directory and configuration shell", () => {
     ).toBeEnabled();
     expect(
       await within(directoryArticle("OpenCode")).findByRole("button", {
-        name: "更新",
+        name: "更新到 1.2.0",
       }),
     ).toBeVisible();
     expect(configureButton("OpenCode")).toBeEnabled();
     expect(
       within(directoryArticle("WorkBuddy")).queryByRole("button", {
-        name: "更新",
+        name: /更新/,
       }),
     ).not.toBeInTheDocument();
     expect(
       within(directoryArticle("TRAE Work CN")).queryByRole("button", {
-        name: "更新",
+        name: /更新/,
       }),
     ).not.toBeInTheDocument();
     expect(
       within(directoryArticle("QoderWork CN")).queryByRole("button", {
-        name: "更新",
+        name: /更新/,
       }),
     ).not.toBeInTheDocument();
     expect(configureButton("WorkBuddy")).toBeEnabled();
@@ -2701,8 +2707,10 @@ describe("V3 Agent directory and configuration shell", () => {
     const overview = within(codexDetail).getByRole("region", {
       name: "当前配置与下一步",
     });
+    const installRow = within(overview).getByText("安装状态").closest("div")!;
+    expect(await within(installRow).findByText("未安装")).toBeVisible();
     const configRow = within(overview).getByText("当前配置").closest("div")!;
-    expect(await within(configRow).findByText("未安装")).toBeVisible();
+    expect(await within(configRow).findByText("尚未配置")).toBeVisible();
     expect(
       within(overview).queryByRole("button", { name: "去配置模型" }),
     ).not.toBeInTheDocument();

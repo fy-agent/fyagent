@@ -22,11 +22,14 @@ pub fn managed_auth_get_overview(state: State<'_, ManagedAuthState>) -> ManagedA
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn managed_auth_get_account_quota(
+    app: tauri::AppHandle,
     account_id: String,
     state: State<'_, ManagedAuthState>,
 ) -> Result<ManagedAuthAccountQuota, ManagedAuthErrorDto> {
     validate_account_id(&account_id)?;
-    state.0.get_account_quota(&account_id).await
+    let result = state.0.get_account_quota(&account_id).await;
+    crate::tray::schedule_tray_refresh(&app);
+    result
 }
 
 #[tauri::command(rename_all = "camelCase")]

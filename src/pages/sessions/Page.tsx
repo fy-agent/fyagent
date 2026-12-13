@@ -160,7 +160,7 @@ export function SessionsPage() {
 
   const {
     data: sessions = [],
-    isLoading: loadingSessions,
+    isFetching: loadingSessions,
     isError: sessionsError,
     error: sessionsLoadError,
     refetch: refetchSessions,
@@ -507,16 +507,17 @@ export function SessionsPage() {
     [conversationTurns],
   );
 
-  const handleOpenExport = useCallback(() => {
-    const chosenSessions =
+  const chosenSessions = useMemo(
+    () =>
       selectedKeys.size > 0
-        ? sessions.filter((s: SessionMeta) =>
-            selectedKeys.has(getSessionStableKey(s)),
-          )
+        ? sessions.filter((s) => selectedKeys.has(getSessionStableKey(s)))
         : selectedSession
           ? [selectedSession]
-          : [];
+          : [],
+    [selectedKeys, sessions, selectedSession],
+  );
 
+  const handleOpenExport = useCallback(() => {
     const targets: ExportTargetItem[] = chosenSessions.map((s) => ({
       providerId: s.providerId,
       sourcePath: s.sourcePath || "",
@@ -534,7 +535,7 @@ export function SessionsPage() {
     }
 
     setExportTargets(targets);
-  }, [selectedKeys, sessions, selectedSession, notify, setExportTargets]);
+  }, [chosenSessions, notify, setExportTargets]);
 
   const handleExportCurrentSession = useCallback(() => {
     if (!selectedSession) return;
@@ -1143,24 +1144,24 @@ export function SessionsPage() {
             <span>导入会话包 ({formatPrimaryShortcut("I")})</span>
           </Button>
 
-          {selectedKeys.size > 1 ? (
+          {chosenSessions.length > 1 ? (
             <Button
               className="fy-control-button-primary"
               dialogOriginRef={exportOriginRef}
               onClick={handleOpenExport}
             >
               <DownloadSimpleIcon size={16} weight="bold" />
-              <span>批量导出 ({selectedKeys.size} 个会话)</span>
+              <span>批量导出 ({chosenSessions.length} 个会话)</span>
             </Button>
           ) : (
             <Button
               className="fy-control-button-primary"
               dialogOriginRef={exportOriginRef}
-              disabled={!selectedSession}
+              disabled={chosenSessions.length === 0}
               onClick={handleOpenExport}
             >
               <DownloadSimpleIcon size={16} weight="bold" />
-              <span>导出迁移包 ({formatPrimaryShortcut("E")})</span>
+              <span>导出选中会话 ({formatPrimaryShortcut("E")})</span>
             </Button>
           )}
         </div>
@@ -1181,7 +1182,9 @@ export function SessionsPage() {
           loadingSessions={loadingSessions}
           sessionsError={sessionsError}
           sessionsLoadError={sessionsLoadError}
-          onRefetchSessions={() => void refetchSessions()}
+          onRefetchSessions={() =>
+            void refetchSessions({ cancelRefetch: false })
+          }
           providerFilter={providerFilter}
           onChangeProviderFilter={setProviderFilter}
           searchQuery={searchQuery}
@@ -1202,6 +1205,17 @@ export function SessionsPage() {
 
         <SessionsDetailPane
           viewMode={viewMode}
+          sessionListState={
+            sessionsError
+              ? "error"
+              : sessions.length === 0
+                ? loadingSessions
+                  ? "loading"
+                  : "empty"
+                : filteredSessions.length === 0
+                  ? "filtered"
+                  : "ready"
+          }
           selectedSession={selectedSession}
           activeAttempt={activeAttempt}
           activeProviderProbe={activeProviderProbe}

@@ -1,6 +1,7 @@
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 
+use super::change_snapshot::{config_write::UserConfigWrite, SnapshotDraft};
 use crate::app_config::{AppType, McpServer, McpTargetId};
 use crate::error::AppError;
 use crate::mcp;
@@ -93,12 +94,23 @@ impl McpService {
     }
 
     pub fn get_server_views(state: &AppState) -> Result<IndexMap<String, McpServerView>, AppError> {
-        let sources = state.db.get_mcp_import_sources()?;
-        Ok(Self::get_all_servers(state)?
+        let catalogue = state.db.mcp_catalogue()?;
+        Ok(catalogue
+            .servers
             .into_iter()
             .map(|(id, server)| {
                 let view = McpServerView {
-                    sources: sources.get(&id).cloned().unwrap_or_default(),
+                    preconfigured_targets: McpTargetId::all()
+                        .filter(|t| {
+                            crate::services::batch_toggle::preferences::selected(
+                                &catalogue.preferences,
+                                false,
+                                &id,
+                                t.as_str(),
+                            )
+                        })
+                        .collect(),
+                    sources: catalogue.sources.get(&id).cloned().unwrap_or_default(),
                     server,
                 };
                 (id, view)
@@ -108,7 +120,7 @@ impl McpService {
 
     // Whole-row writes must exclude every target's toggle/resync, including
     // previously disabled targets. Acquire in the shared Claude -> Codex order.
-    fn lock_all_targets(state: &AppState) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    pub(crate) fn lock_all_targets(state: &AppState) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
         McpTargetId::all()
             .map(|target| {
                 futures::executor::block_on(
@@ -120,7 +132,12 @@ impl McpService {
 
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
-        Self::upsert_server_if(state, server, false, |_| true).map(|_| ())
+        UserConfigWrite::McpUpsert {
+            server,
+            create_only: false,
+        }
+        .apply(state, None)
+        .map(|_| ())
     }
 
     /// Check replacement under the same writer lock as the DB and live-file changes.
@@ -151,24 +168,32 @@ impl McpService {
             &server,
             removals.chain(writes),
             preserve_existing_live,
+            None,
             || state.db.save_mcp_server(&server),
         )
     }
 
     /// 删除 MCP 服务器
     pub fn delete_server(state: &AppState, id: &str) -> Result<bool, AppError> {
-        let _guards = Self::lock_all_targets(state);
-        let server = state.db.get_mcp_server(id)?;
+        UserConfigWrite::McpDelete { id: id.to_owned() }
+            .apply(state, None)
+            .map(|snapshot| snapshot.is_some())
+    }
 
-        if let Some(server) = server {
-            // 从所有应用的 live 配置中移除
-            Self::remove_server_from_all_apps(state, id, &server)?;
-            // 只有所有 live 清理都成功，才删除可重试的权威记录。
-            state.db.delete_mcp_server(id)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+    pub(crate) fn commit_snapshot(
+        server: &McpServer,
+        targets: &[McpTargetId],
+        present: bool,
+        draft: &SnapshotDraft,
+        commit: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let targets = targets.iter().map(|target| {
+            (
+                *target,
+                present && server.apps.is_enabled_for_target(target),
+            )
+        });
+        live_changes::apply_and_commit(server, targets, false, Some(draft), commit).map(|_| ())
     }
 
     /// 切换指定应用的启用状态
@@ -190,19 +215,7 @@ impl McpService {
         target: McpTargetId,
         enabled: bool,
     ) -> Result<(), AppError> {
-        let lock_id = target.as_str();
-        let _guard = futures::executor::block_on(state.proxy_service.lock_switch_for_app(lock_id));
-        let Some(server) = state.db.get_mcp_server(server_id)? else {
-            return Ok(());
-        };
-        live_changes::apply_and_commit(&server, [(target, enabled)], false, || {
-            state
-                .db
-                .update_mcp_server_target_enabled(server_id, &target, enabled)?
-                .map(|_| ())
-                .ok_or_else(|| AppError::Database("MCP 服务器记录已变更，未保存启用状态".into()))
-        })
-        .map(|_| ())
+        bulk_assignment::toggle(state, server_id, target, enabled)
     }
 
     /// 将 MCP 服务器同步到指定应用
@@ -247,30 +260,6 @@ impl McpService {
         Ok(())
     }
 
-    /// 从所有曾启用过该服务器的应用中移除
-    fn remove_server_from_all_apps(
-        state: &AppState,
-        id: &str,
-        server: &McpServer,
-    ) -> Result<(), AppError> {
-        for target in server.apps.enabled_targets() {
-            Self::disable_server_for_target(state, id, target)?;
-        }
-        Ok(())
-    }
-
-    fn disable_server_for_target(
-        state: &AppState,
-        id: &str,
-        target: McpTargetId,
-    ) -> Result<(), AppError> {
-        Self::remove_server_from_target(id, &target)?;
-        state
-            .db
-            .update_mcp_server_target_enabled(id, &target, false)?;
-        Ok(())
-    }
-
     fn remove_server_from_target(id: &str, target: &McpTargetId) -> Result<(), AppError> {
         match target {
             McpTargetId::Claude => mcp::remove_server_from_claude(id)?,
@@ -289,6 +278,22 @@ impl McpService {
     fn import_source(state: &AppState, target: McpTargetId) -> Result<McpImportCounts, AppError> {
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(target.as_str()));
+        let (servers, implicit_http) = Self::read_target(target)?;
+        let imported = servers.into_values().collect::<Vec<_>>();
+        state
+            .db
+            .import_mcp_servers_with_implicit_http(&imported, &target, &implicit_http)
+    }
+
+    fn read_target(
+        target: McpTargetId,
+    ) -> Result<
+        (
+            std::collections::HashMap<String, McpServer>,
+            HashSet<String>,
+        ),
+        AppError,
+    > {
         let mut config = crate::app_config::MultiAppConfig::default();
         let mut implicit_http = HashSet::new();
         match target {
@@ -304,15 +309,7 @@ impl McpService {
             McpTargetId::QoderWork => mcp::import_from_qoderwork(&mut config)?,
             McpTargetId::TraeWork => mcp::import_from_traework(&mut config)?,
         };
-        let imported = config
-            .mcp
-            .servers
-            .unwrap_or_default()
-            .into_values()
-            .collect::<Vec<_>>();
-        state
-            .db
-            .import_mcp_servers_with_implicit_http(&imported, &target, &implicit_http)
+        Ok((config.mcp.servers.unwrap_or_default(), implicit_http))
     }
 
     /// Each selected source keeps its own atomic DAO transaction. Failures do

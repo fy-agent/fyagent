@@ -287,9 +287,10 @@ fn common_config_opt_in_does_not_carry_key_fields_to_the_next_provider() {
         Some(true),
     );
     let mut claude_official = official("claude-official", json!({ "env": {} }));
-    claude_official.meta = Some(fyagent_lib::ProviderMeta {
-        common_config_enabled: Some(true),
-        ..Default::default()
+    claude_official.meta = Some({
+        let mut meta = fyagent_lib::ProviderMeta::default();
+        meta.common_config_enabled = Some(true);
+        meta
     });
     let state = setup(&[bedrock, claude_official], "bedrock");
     let mut live = read_home_json(LIVE);

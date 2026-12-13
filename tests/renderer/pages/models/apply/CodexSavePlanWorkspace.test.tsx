@@ -250,4 +250,64 @@ describe("Codex save Change Plan workspace", () => {
       planDigest: changePlanUpsertWire.planDigest,
     });
   });
+
+  it("preserves explicit credentialStorage when regenerating a stale plan", async () => {
+    const regenerated = {
+      ...changePlanUpsertWire,
+      planId: "plan-upsert-local-2",
+      planDigest: "c".repeat(64),
+    };
+    const create = vi.fn(async () => regenerated);
+    const apply = vi.fn(async () => ({
+      kind: "rejected" as const,
+      errorCode: "stale" as const,
+    }));
+    const storage = {
+      kind: "localVault" as const,
+      revision: 4,
+      plaintextConfirmed: true as const,
+    };
+    const ports = {
+      ...createBrowserFeaturePorts(),
+      changePlans: {
+        createWorkBuddySubscriptionPlan: vi.fn(),
+        createCodexProviderSwitchPlan: vi.fn(),
+        createCodexProviderUpsertPlan: create,
+        createWorkBuddySavePlan: vi.fn(),
+        applyChangePlan: apply,
+        cancelChangeJob: vi.fn(),
+        getChangeJob: vi.fn(),
+        listRecoverableChangeJobs: vi.fn(async () => []),
+      },
+    };
+    const request = {
+      name: "Gateway",
+      baseUrl: "https://codex.example/v1",
+      apiKey: "secret",
+      modelId: "gpt-5",
+    };
+
+    render(
+      <FeatureProvider ports={ports}>
+        <CodexSavePlanWorkspace
+          active
+          request={request}
+          credentialStorage={storage}
+          plan={changePlanUpsertWire}
+          previewError={null}
+          onPlanChange={vi.fn()}
+          onTerminal={vi.fn()}
+          onDismiss={vi.fn()}
+        />
+      </FeatureProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "应用更改" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "重新生成预览" }),
+    );
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(request, undefined, storage),
+    );
+  });
 });

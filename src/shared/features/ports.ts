@@ -112,11 +112,18 @@ import type {
 } from "./types";
 import type { AgentInstallReadinessPort } from "./agent-install-readiness";
 import type { AgentAuthPort } from "./agent-auth";
+import type {
+  ExperimentalSubscriptionsPort,
+  XaiManagedModelsScope,
+} from "./experimental-subscriptions";
 import type { ManagedAuthPort } from "./managed-auth";
 import type { ChangePlansPort } from "./change-plans";
 import type { ChangeSnapshotsPort } from "./change-snapshots";
+import type { CredentialVaultPort } from "./credential-vault";
 import type { GrokToolingPort } from "./grok-tooling";
+import type { CodexDraftProbeRequest, FetchModelsOptions } from "./models";
 import type { OmpModelsPort } from "./omp";
+import type { HeaderDraft, HeaderSummary } from "./provider-headers";
 import type { UsageQuotaPort } from "./usage-quota";
 import type { WriteRequest } from "./write-receipts";
 
@@ -238,8 +245,14 @@ export interface ProvidersPort {
     request: SaveCustomGatewayTemplateRequest,
   ): Promise<CustomGatewayTemplate>;
   deleteCustomGatewayTemplate(id: string): Promise<boolean>;
+  getProviderHeaderSummary(providerId: string): Promise<HeaderSummary>;
+  retryProviderHeaders(): Promise<HeaderSummary>;
+  probeCodexDraft(
+    request: CodexDraftProbeRequest,
+  ): Promise<SavedModelProbeResult>;
   probeSavedModel(
     request: SavedModelProbeRequest,
+    requestHeaderDraft?: HeaderDraft,
   ): Promise<SavedModelProbeResult>;
   getSummary(app: ProviderAppId): Promise<ProviderSummaryQueryData>;
   getProxyRestorePreview(
@@ -251,7 +264,11 @@ export interface ProvidersPort {
     app: ProviderAppId,
     write?: WriteRequest,
   ): Promise<ProviderMutationResult<ProviderSwitchResult>>;
-  fetchModels(baseUrl: string, apiKey: string): Promise<FetchedModelRef[]>;
+  fetchModels(
+    baseUrl: string,
+    apiKey: string,
+    options?: FetchModelsOptions,
+  ): Promise<FetchedModelRef[]>;
   checkReachability(baseUrl: string): Promise<ReachabilityResult>;
   checkModel(request: ModelProbeRequest): Promise<ModelProbeResult>;
   getModelProbeStatus(requestId: string): Promise<ModelProbeSnapshot>;
@@ -260,7 +277,10 @@ export interface ProvidersPort {
   bindManagedProxy(
     request: BindManagedProxyRequest,
   ): Promise<BindManagedProxyResult>;
-  fetchXaiManagedModels(accountId: string): Promise<WorkBuddyFetchModelsResult>;
+  fetchXaiManagedModels(
+    accountId: string,
+    scope?: XaiManagedModelsScope,
+  ): Promise<WorkBuddyFetchModelsResult>;
 }
 
 export interface WorkBuddyPort {
@@ -350,6 +370,8 @@ export interface SkillsPort {
 }
 
 export interface McpPort {
+  probeRuntimes(): Promise<{ node: boolean; npx: boolean }>;
+  create(server: McpServer): Promise<void>;
   getAll(): Promise<McpServersMap>;
   upsert(server: McpServer): Promise<void>;
   delete(id: string): Promise<boolean>;
@@ -397,9 +419,11 @@ export interface FeaturePorts {
   usageQuota: UsageQuotaPort;
   appUpdater: import("./app-updater").AppUpdaterPort;
   configPack: import("./config-pack").ConfigPackPort;
+  credentialVault: CredentialVaultPort;
   databaseRecovery: import("./database-recovery").DatabaseRecoveryPort;
   catalog: AgentCatalogPort;
   agentAuth: AgentAuthPort;
+  experimentalSubscriptions: ExperimentalSubscriptionsPort;
   managedAuth: ManagedAuthPort;
   agentInstallReadiness: AgentInstallReadinessPort;
   changePlans: ChangePlansPort;

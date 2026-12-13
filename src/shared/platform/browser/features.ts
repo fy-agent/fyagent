@@ -17,6 +17,7 @@ const BROWSER_CONFLICT_SNAPSHOT_ID = "11111111-1111-4111-8111-111111111102";
 function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
   const now = Date.now();
   let previewSequence = 10;
+  let conflictReviewId: string | undefined;
   const snapshots: ChangeSnapshotSummary[] = [
     {
       snapshotId: "11111111-1111-4111-8111-111111111101",
@@ -86,6 +87,7 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
       snapshotId,
       forceOverwriteExternal = false,
       expectedConflictPaths,
+      expectedConflictReviewId,
     ) => {
       const target = snapshots.find((item) => item.snapshotId === snapshotId);
       if (!target) {
@@ -102,12 +104,16 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         const currentConflicts = ["~/.claude/settings.json"];
         const acknowledged =
           forceOverwriteExternal &&
-          (expectedConflictPaths === undefined ||
-            currentConflicts.every((item) =>
-              expectedConflictPaths.includes(item),
-            ));
+          conflictReviewId !== undefined &&
+          expectedConflictReviewId === conflictReviewId &&
+          expectedConflictPaths?.length === currentConflicts.length &&
+          currentConflicts.every((item) =>
+            expectedConflictPaths.includes(item),
+          );
         if (!acknowledged) {
+          conflictReviewId = nextPreviewSnapshotId();
           return {
+            conflictReviewId,
             status: "conflict",
             snapshot: cloneSummary(target),
             conflictPaths: currentConflicts,
@@ -122,6 +128,11 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         conflictPaths: [],
       };
     },
+    assign: rejectNativeOnly,
+    verifyAssignment: rejectNativeOnly,
+    pendingAssignments: async () => [],
+    acknowledgeAssignment: async () => undefined,
+    lookupAssignment: rejectNativeOnly,
     batchToggleSkillApp: async (args) => {
       const ops = args.operations?.length
         ? args.operations
@@ -227,6 +238,10 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       saveExport: rejectNativeOnly,
       cancel: rejectNativeOnly,
     },
+    credentialVault: {
+      status: rejectNativeOnly,
+      perform: rejectNativeOnly,
+    },
     databaseRecovery: {
       list: rejectNativeOnly,
       restore: rejectNativeOnly,
@@ -237,6 +252,14 @@ export function createBrowserFeaturePorts(): FeaturePorts {
     // second capability matrix that could drift into a support claim.
     catalog: {
       get: rejectNativeOnly,
+    },
+    experimentalSubscriptions: {
+      listBindings: rejectNativeOnly,
+      pause: rejectNativeOnly,
+      disconnect: rejectNativeOnly,
+      get: rejectNativeOnly,
+      setVisible: rejectNativeOnly,
+      accept: rejectNativeOnly,
     },
     managedAuth: {
       getOverview: rejectNativeOnly,
@@ -359,6 +382,9 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       listCustomGatewayTemplates: async () => [],
       saveCustomGatewayTemplate: rejectNativeOnly,
       deleteCustomGatewayTemplate: rejectNativeOnly,
+      getProviderHeaderSummary: rejectNativeOnly,
+      retryProviderHeaders: rejectNativeOnly,
+      probeCodexDraft: rejectNativeOnly,
       probeSavedModel: rejectNativeOnly,
       fetchModels: rejectNativeOnly,
       checkReachability: rejectNativeOnly,
@@ -428,6 +454,8 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       installFromZip: rejectNativeOnly,
     },
     mcp: {
+      probeRuntimes: rejectNativeOnly,
+      create: rejectNativeOnly,
       getAll: async () => ({}),
       upsert: rejectNativeOnly,
       delete: rejectNativeOnly,

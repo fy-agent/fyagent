@@ -1,7 +1,9 @@
+import { withSharedReads } from "./feature-ports/queryReads";
 import type { FeaturePorts } from "../../features/ports";
 import { createAgentAuthPort } from "./feature-ports/agentAuth";
 import { createAgentFeaturePorts } from "./feature-ports/agents";
 import { createAgentInstallReadinessPort } from "./feature-ports/agentInstallReadiness";
+import { createCredentialVaultPort } from "./feature-ports/credentialVault";
 import { createGrokToolingPort } from "./feature-ports/grokTooling";
 import { createSimpleFeaturePorts } from "./feature-ports/simple";
 
@@ -54,6 +56,12 @@ export function createTauriFeaturePorts(): FeaturePorts {
     );
     return createWorkspaceTransferPort();
   });
+  const experimentalSubscriptions = memoizePort(async () => {
+    const { createExperimentalSubscriptionsPort } = await import(
+      "./feature-ports/experimentalSubscriptions"
+    );
+    return createExperimentalSubscriptionsPort();
+  });
   const managedAuth = memoizePort(async () => {
     const { createManagedAuthPort } = await import(
       "./feature-ports/managedAuth"
@@ -85,7 +93,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
     return createContentFeaturePorts();
   });
 
-  return {
+  return withSharedReads({
     usageQuota: {
       dashboard: async (...args) => (await usageQuota()).dashboard(...args),
       dayBreakdown: async (...args) =>
@@ -125,6 +133,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
       saveExport: async (...args) => (await configPack()).saveExport(...args),
       cancel: async (...args) => (await configPack()).cancel(...args),
     },
+    credentialVault: createCredentialVaultPort(),
     databaseRecovery: {
       list: async () => (await databaseRecovery()).list(),
       restore: async (filename) => (await databaseRecovery()).restore(filename),
@@ -132,6 +141,19 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await databaseRecovery()).checkReadability(),
     },
     agentAuth: createAgentAuthPort(),
+    experimentalSubscriptions: {
+      listBindings: async () =>
+        (await experimentalSubscriptions()).listBindings(),
+      pause: async (target) =>
+        (await experimentalSubscriptions()).pause(target),
+      disconnect: async (target) =>
+        (await experimentalSubscriptions()).disconnect(target),
+      get: async () => (await experimentalSubscriptions()).get(),
+      setVisible: async (visible) =>
+        (await experimentalSubscriptions()).setVisible(visible),
+      accept: async (request) =>
+        (await experimentalSubscriptions()).accept(request),
+    },
     managedAuth: {
       getOverview: async () => (await managedAuth()).getOverview(),
       getAccountQuota: async (...args) =>
@@ -164,8 +186,10 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await changePlans()).createCodexProviderSwitchPlan(...args),
       createCodexProviderUpsertPlan: async (...args) =>
         (await changePlans()).createCodexProviderUpsertPlan(...args),
-      createWorkBuddySubscriptionPlan: async (...args) =>
-        (await changePlans()).createWorkBuddySubscriptionPlan(...args),
+      createWorkBuddySubscriptionPlan: async (request) =>
+        (
+          await import("./feature-ports/experimentalSubscriptions")
+        ).invokeCreateWorkBuddySubscriptionPlan(request),
       createWorkBuddySavePlan: async (...args) =>
         (await changePlans()).createWorkBuddySavePlan(...args),
       applyChangePlan: async (...args) =>
@@ -178,17 +202,22 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await changePlans()).listRecoverableChangeJobs(),
     },
     changeSnapshots: {
+      pendingAssignments: async (kind) =>
+        (await changeSnapshots()).pendingAssignments(kind),
+      acknowledgeAssignment: async (id) =>
+        (await changeSnapshots()).acknowledgeAssignment(id),
+      verifyAssignment: async (targetId, args) =>
+        (await changeSnapshots()).verifyAssignment(targetId, args),
+      assign: async (targetId, args) =>
+        (await changeSnapshots()).assign(targetId, args),
+      lookupAssignment: async (id) =>
+        (await changeSnapshots()).lookupAssignment(id),
       previewLegacyCleanup: async () =>
         (await changeSnapshots()).previewLegacyCleanup(),
       confirmLegacyCleanup: async (id) =>
         (await changeSnapshots()).confirmLegacyCleanup(id),
       list: async (limit) => (await changeSnapshots()).list(limit),
-      undo: async (snapshotId, forceOverwriteExternal, expectedConflictPaths) =>
-        (await changeSnapshots()).undo(
-          snapshotId,
-          forceOverwriteExternal,
-          expectedConflictPaths,
-        ),
+      undo: async (...args) => (await changeSnapshots()).undo(...args),
       batchToggleSkillApp: async (args) =>
         (await changeSnapshots()).batchToggleSkillApp(args),
       batchToggleMcpApp: async (args) =>
@@ -256,6 +285,12 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await models()).providers.previewBatchSetup(...args),
       applyBatchSetup: async (...args) =>
         (await models()).providers.applyBatchSetup(...args),
+      getProviderHeaderSummary: async (...args) =>
+        (await models()).providers.getProviderHeaderSummary(...args),
+      retryProviderHeaders: async () =>
+        (await models()).providers.retryProviderHeaders(),
+      probeCodexDraft: async (...args) =>
+        (await models()).providers.probeCodexDraft(...args),
       probeSavedModel: async (...args) =>
         (await models()).providers.probeSavedModel(...args),
       getModelHealthOverview: async () =>
@@ -444,5 +479,5 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await workspaceTransfer()).applyWslSync(...args),
     },
     tooling: createGrokToolingPort(),
-  };
+  });
 }

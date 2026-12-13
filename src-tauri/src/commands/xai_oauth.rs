@@ -72,9 +72,10 @@ pub async fn get_xai_oauth_quota(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub async fn get_xai_oauth_models(
+pub(crate) async fn get_xai_oauth_models(
     account_id: String,
+    scope: Option<crate::services::experimental_subscriptions::ModelScope>,
     state: State<'_, crate::commands::ManagedAuthState>,
 ) -> Result<Vec<FetchedModel>, String> {
-    state.0.fetch_xai_models(&account_id).await
+    state.0.fetch_xai_models(&account_id, scope).await
 }

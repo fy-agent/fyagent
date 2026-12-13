@@ -8,6 +8,7 @@ use tauri::{Emitter, Manager};
 
 use crate::app_config::AppType;
 use crate::error::AppError;
+use crate::services::managed_auth::ManagedAuthProvider;
 use crate::services::usage_cache::UsageCache;
 use crate::store::AppState;
 
@@ -332,7 +333,7 @@ fn provider_uses_official_subscription(provider: &crate::provider::Provider) -> 
 
 #[derive(Debug, PartialEq, Eq)]
 enum TrayUsageSource {
-    ManagedCodex(String),
+    Managed(ManagedAuthProvider, String),
     Script,
 }
 
@@ -341,17 +342,18 @@ fn tray_usage_source(
     app_type: &AppType,
     provider: &crate::provider::Provider,
 ) -> Option<TrayUsageSource> {
-    if *app_type == AppType::Codex {
-        if let Some(account_id) = managed_codex_account_id(provider) {
-            // Match ProviderCard: managed accounts query by default until the
-            // user explicitly disables usage, including older saved providers.
+    if provider.uses_subscription_proxy() || *app_type == AppType::Codex {
+        if let Some((kind, id)) = managed_subscription(provider) {
             let enabled = provider
                 .meta
+                .as_ref()?
+                .usage_script
                 .as_ref()
-                .and_then(|meta| meta.usage_script.as_ref())
-                .map(|script| script.enabled)
-                .unwrap_or(true);
-            return enabled.then_some(TrayUsageSource::ManagedCodex(account_id));
+                .is_none_or(|s| s.enabled);
+            return enabled.then_some(TrayUsageSource::Managed(kind, id));
+        }
+        if provider.uses_subscription_proxy() {
+            return None;
         }
     }
     (provider.has_usage_script_enabled()
@@ -360,22 +362,49 @@ fn tray_usage_source(
     .then_some(TrayUsageSource::Script)
 }
 
-fn format_usage_suffix(
+// Subscription proxy bindings may target any consumer. Only the exact
+// managed identity may supply a label, regardless of the active CLI account.
+fn managed_subscription(
+    provider: &crate::provider::Provider,
+) -> Option<(ManagedAuthProvider, String)> {
+    let (kind, key) = if provider.is_codex_oauth() {
+        (ManagedAuthProvider::Openai, "codex_oauth")
+    } else if provider.is_xai_oauth() {
+        (ManagedAuthProvider::Xai, "xai_oauth")
+    } else {
+        return managed_codex_account_id(provider).map(|id| (ManagedAuthProvider::Openai, id));
+    };
+    let id = provider.meta.as_ref()?.managed_account_id_for(key)?;
+    (!id.trim().is_empty()).then(|| (kind, id.trim().to_string()))
+}
+
+fn live_usage_suffix(
+    app: &tauri::AppHandle,
     usage_cache: &UsageCache,
     app_type: &AppType,
     provider: &crate::provider::Provider,
     provider_id: &str,
 ) -> Option<String> {
+    format_usage_suffix(usage_cache, app_type, provider, provider_id, |kind, id| {
+        app.try_state::<crate::commands::ManagedAuthState>()?
+            .0
+            .tray_quota_summary(kind, id)
+    })
+}
+
+fn format_usage_suffix(
+    usage_cache: &UsageCache,
+    app_type: &AppType,
+    provider: &crate::provider::Provider,
+    provider_id: &str,
+    managed: impl FnOnce(ManagedAuthProvider, &str) -> Option<String>,
+) -> Option<String> {
     // 当前脚本是否启用：禁用/删除时不再沿用旧 UsageCache 结果，
     // 并顺手 invalidate，防止后续重建继续命中过期数据。
     let source = tray_usage_source(app_type, provider);
-    if let Some(TrayUsageSource::ManagedCodex(account_id)) = &source {
-        // No fallback: a missing account snapshot must not display another
-        // account's quota from a provider cache or the CLI subscription cache.
-        return usage_cache
-            .with_codex_oauth(account_id, format_subscription_summary)
-            .flatten()
-            .map(|s| format!(" · {s}"));
+    if let Some(TrayUsageSource::Managed(kind, id)) = &source {
+        let summary = managed(*kind, id).unwrap_or_else(|| "暂不可查".into());
+        return Some(format!(" · {summary}"));
     }
     if source.is_some() {
         // 脚本缓存优先（覆盖 Copilot/coding_plan/balance/自定义脚本），借用访问避免克隆整条 UsageResult。
@@ -659,7 +688,8 @@ pub fn create_tray_menu(
             let current_provider = providers.get(&current_id);
             let submenu_label = match current_provider {
                 Some(p) => {
-                    let suffix = format_usage_suffix(
+                    let suffix = live_usage_suffix(
+                        app,
                         &app_state.usage_cache,
                         &section.app_type,
                         p,
@@ -881,7 +911,8 @@ fn update_tray_usage_labels(app: &tauri::AppHandle) {
         let Some(provider) = providers.get(&current_id) else {
             continue;
         };
-        let suffix = format_usage_suffix(
+        let suffix = live_usage_suffix(
+            app,
             &app_state.usage_cache,
             &section.app_type,
             provider,
@@ -1000,14 +1031,9 @@ pub fn schedule_tray_refresh(app: &tauri::AppHandle) {
     });
 }
 
-/// 并行刷新每个可见 app "当前 provider" 的用量；成功 / 失败结果都通过各
-/// command 的 write-through 逻辑写入 `UsageCache`，单次重建菜单由
-/// `schedule_tray_refresh` 做合并。内部 10 秒节流防止鼠标悬停反复进出时
-/// 雪崩请求；互斥锁被毒化时以上次状态为准继续推进，不会永久阻塞。
-///
-/// 刷新面与 `format_usage_suffix` 的展示面严格对齐 —— 每次悬停最多发
-/// `TRAY_SECTIONS.len()` 个用量查询；按供应商用量开关查询，Codex 托管账号
-/// 未保存开关时与卡片一致默认启用。
+/// Refresh enabled scripts for visible providers at most once every ten seconds.
+/// Hover only re-renders existing readings for explicit managed bindings. It
+/// must never start a second OAuth or billing request for the selected account.
 pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
     use crate::commands::CopilotAuthState;
     use futures::future::join_all;
@@ -1068,27 +1094,18 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
             }
         };
 
-        if let Some(source) = tray_usage_source(&section.app_type, &current) {
-            let app_clone = app.clone();
-            let state = app.state::<AppState>();
-            let copilot_state = app.state::<CopilotAuthState>();
-            let xai_state = app.state::<crate::commands::XaiOAuthState>();
-            let provider_id = current_id.clone();
-            let app_str = app_type_str.to_string();
-            usage_futures.push(async move {
-                let result = match source {
-                    TrayUsageSource::ManagedCodex(account_id) => {
-                        let codex_state = app.state::<crate::commands::CodexOAuthState>();
-                        crate::commands::get_codex_oauth_quota(
-                            app_clone,
-                            state,
-                            Some(account_id),
-                            codex_state,
-                        )
-                        .await
-                        .map(|_| ())
-                    }
-                    TrayUsageSource::Script => crate::commands::queryProviderUsage(
+        match tray_usage_source(&section.app_type, &current) {
+            Some(TrayUsageSource::Managed(..)) => schedule_tray_refresh(app),
+            None => (),
+            Some(TrayUsageSource::Script) => {
+                let app_clone = app.clone();
+                let state = app.state::<AppState>();
+                let copilot_state = app.state::<CopilotAuthState>();
+                let xai_state = app.state::<crate::commands::XaiOAuthState>();
+                let provider_id = current_id.clone();
+                let app_str = app_type_str.to_string();
+                usage_futures.push(async move {
+                    let result = crate::commands::queryProviderUsage(
                         app_clone,
                         state,
                         copilot_state,
@@ -1097,12 +1114,12 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
                         app_str,
                     )
                     .await
-                    .map(|_| ()),
-                };
-                if let Err(e) = result {
-                    log::debug!("[Tray] 刷新{log_name}供应商 {provider_id} 用量失败: {e}");
-                }
-            });
+                    .map(|_| ());
+                    if let Err(e) = result {
+                        log::debug!("[Tray] 刷新{log_name}供应商 {provider_id} 用量失败: {e}");
+                    }
+                });
+            }
         }
     }
 
@@ -1113,8 +1130,8 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
 mod tests {
     use super::{
         format_script_summary, format_subscription_summary, format_usage_suffix,
-        provider_uses_official_subscription, tray_usage_source, TrayUsageSource, TRAY_ID,
-        TRAY_SECTIONS,
+        managed_subscription, provider_uses_official_subscription, tray_usage_source,
+        ManagedAuthProvider, TrayUsageSource, TRAY_ID, TRAY_SECTIONS,
     };
     use crate::app_config::AppType;
     use crate::provider::{Provider, UsageData, UsageResult};
@@ -1156,6 +1173,44 @@ mod tests {
     }
 
     #[test]
+    fn managed_codex_legacy_official_binding_uses_the_managed_reading() {
+        let p = codex_provider(Some(" old-explicit "), None);
+        assert!(!p.uses_subscription_proxy());
+        assert_eq!(
+            managed_subscription(&p),
+            Some((ManagedAuthProvider::Openai, "old-explicit".into()))
+        );
+        assert_eq!(
+            managed_subscription(&codex_provider(None, Some(true))),
+            None
+        );
+    }
+
+    #[test]
+    fn managed_subscription_tray_requires_an_explicit_matching_account() {
+        let mut p = codex_provider(Some("bound"), None);
+        let meta = p.meta.as_mut().unwrap();
+        meta.provider_type = Some("codex_oauth".into());
+        assert_eq!(
+            managed_subscription(&p),
+            Some((ManagedAuthProvider::Openai, "bound".into()))
+        );
+        p.meta.as_mut().unwrap().provider_type = Some("xai_oauth".into());
+        assert_eq!(managed_subscription(&p), None);
+        p.meta
+            .as_mut()
+            .unwrap()
+            .auth_binding
+            .as_mut()
+            .unwrap()
+            .auth_provider = Some("xai_oauth".into());
+        assert_eq!(
+            managed_subscription(&p),
+            Some((ManagedAuthProvider::Xai, "bound".into()))
+        );
+    }
+
+    #[test]
     fn managed_codex_quota_stays_out_of_the_app_wide_tray_cache() {
         let provider = |id| codex_provider(id, Some(true));
         assert!(!provider_uses_official_subscription(&provider(Some(
@@ -1170,7 +1225,10 @@ mod tests {
             let provider = codex_provider(Some("account-1"), enabled);
             assert_eq!(
                 tray_usage_source(&AppType::Codex, &provider),
-                Some(TrayUsageSource::ManagedCodex("account-1".to_string()))
+                Some(TrayUsageSource::Managed(
+                    ManagedAuthProvider::Openai,
+                    "account-1".to_string()
+                ))
             );
         }
         let disabled = codex_provider(Some("account-1"), Some(false));
@@ -1180,7 +1238,10 @@ mod tests {
         fixed.id = crate::database::CODEX_OFFICIAL_PROVIDER_ID.to_string();
         assert_eq!(
             tray_usage_source(&AppType::Codex, &fixed),
-            Some(TrayUsageSource::ManagedCodex("account-1".to_string()))
+            Some(TrayUsageSource::Managed(
+                ManagedAuthProvider::Openai,
+                "account-1".to_string()
+            ))
         );
         assert_eq!(
             tray_usage_source(&AppType::Codex, &codex_provider(None, Some(true))),
@@ -1190,7 +1251,10 @@ mod tests {
         legacy.category = None;
         assert_eq!(
             tray_usage_source(&AppType::Codex, &legacy),
-            Some(TrayUsageSource::ManagedCodex("account-1".to_string()))
+            Some(TrayUsageSource::Managed(
+                ManagedAuthProvider::Openai,
+                "account-1".to_string()
+            ))
         );
     }
 
@@ -1200,8 +1264,18 @@ mod tests {
         let first = codex_provider(Some("account-1"), Some(true));
         let mut second = codex_provider(Some("account-2"), Some(true));
         second.id = "second-provider".to_string();
+        let readings = std::cell::RefCell::new(std::collections::HashMap::new());
         let label = |provider: &Provider| {
-            format_usage_suffix(&cache, &AppType::Codex, provider, &provider.id)
+            format_usage_suffix(
+                &cache,
+                &AppType::Codex,
+                provider,
+                &provider.id,
+                |kind, id| {
+                    assert_eq!(kind, ManagedAuthProvider::Openai);
+                    readings.borrow().get(id).cloned()
+                },
+            )
         };
         cache.put_subscription(
             AppType::Codex,
@@ -1212,43 +1286,32 @@ mod tests {
             first.id.clone(),
             usage_result(true, vec![usage_data(Some(TIER_FIVE_HOUR), 99.0)]),
         );
-        // Neither CLI nor stale provider-scoped data may fill an account miss.
-        assert_eq!(label(&first), None);
         cache.put_codex_oauth(
-            "account-1".to_string(),
+            "account-1".into(),
             make_quota("codex_oauth", true, vec![tier(TIER_FIVE_HOUR, 12.0)]),
         );
-        assert_eq!(label(&first).as_deref(), Some(" · 🟢 h12%"));
-        assert_eq!(label(&second), None);
-        cache.put_codex_oauth(
-            "account-2".to_string(),
-            make_quota("codex_oauth", true, vec![tier(TIER_FIVE_HOUR, 25.0)]),
-        );
-        assert_eq!(label(&second).as_deref(), Some(" · 🟢 h25%"));
-        // Rebinding the same provider must select the new account's snapshot.
+        assert_eq!(label(&first).as_deref(), Some(" · 暂不可查"));
+        readings
+            .borrow_mut()
+            .insert("account-1", "已过时 · 5 小时剩余 88%".to_string());
+        assert_eq!(label(&first).as_deref(), Some(" · 已过时 · 5 小时剩余 88%"));
+        assert_eq!(label(&second).as_deref(), Some(" · 暂不可查"));
+        readings
+            .borrow_mut()
+            .insert("account-2", "7 天剩余 75%".to_string());
+        assert_eq!(label(&second).as_deref(), Some(" · 7 天剩余 75%"));
         second.id = first.id.clone();
-        assert_eq!(label(&second).as_deref(), Some(" · 🟢 h25%"));
-        // A late response for the previous account cannot overwrite this label.
-        cache.put_codex_oauth(
-            "account-1".to_string(),
-            make_quota("codex_oauth", true, vec![tier(TIER_FIVE_HOUR, 40.0)]),
-        );
-        assert_eq!(label(&second).as_deref(), Some(" · 🟢 h25%"));
-        assert_eq!(label(&first).as_deref(), Some(" · 🟢 h40%"));
-
+        readings
+            .borrow_mut()
+            .insert("account-1", "5 小时剩余 60%".to_string());
+        assert_eq!(label(&second).as_deref(), Some(" · 7 天剩余 75%"));
+        assert_eq!(label(&first).as_deref(), Some(" · 5 小时剩余 60%"));
         let disabled = codex_provider(Some("account-2"), Some(false));
         assert_eq!(label(&disabled), None);
-        assert_eq!(label(&second).as_deref(), Some(" · 🟢 h25%"));
-        cache.put_codex_oauth(
-            "account-2".to_string(),
-            SubscriptionQuota::error(
-                "codex_oauth",
-                CredentialStatus::Expired,
-                "expired".to_string(),
-            ),
-        );
-        assert_eq!(label(&second), None);
-        assert_eq!(label(&first).as_deref(), Some(" · 🟢 h40%"));
+        assert_eq!(label(&second).as_deref(), Some(" · 7 天剩余 75%"));
+        readings.borrow_mut().remove("account-2");
+        assert_eq!(label(&second).as_deref(), Some(" · 暂不可查"));
+        assert_eq!(label(&first).as_deref(), Some(" · 5 小时剩余 60%"));
     }
 
     #[test]
@@ -1265,7 +1328,10 @@ mod tests {
             make_quota("codex", true, vec![tier(TIER_FIVE_HOUR, 25.0)]),
         );
         assert_eq!(
-            format_usage_suffix(&cache, &AppType::Codex, &native, &native.id).as_deref(),
+            format_usage_suffix(&cache, &AppType::Codex, &native, &native.id, |_, _| panic!(
+                "unbound native account must stay on CLI"
+            ))
+            .as_deref(),
             Some(" · 🟢 h25%")
         );
     }

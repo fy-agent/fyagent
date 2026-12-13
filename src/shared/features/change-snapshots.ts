@@ -1,3 +1,9 @@
+import type {
+  BackendOperationReconciliationReceipt,
+  BatchAssignmentMutationArgs,
+  BatchAssignmentMutationResponse,
+} from "./bulk-assignment";
+
 export interface ChangeSnapshotSummary {
   snapshotId: string;
   createdAt: string;
@@ -13,6 +19,7 @@ export interface UndoChangeSnapshotResult {
   status: "undone" | "conflict" | "already_undone";
   snapshot: ChangeSnapshotSummary;
   conflictPaths: string[];
+  conflictReviewId?: string;
 }
 
 export type ChangeSnapshotBatchTarget =
@@ -34,6 +41,7 @@ export interface BatchToggleOperation {
 }
 
 export interface BatchToggleAssignmentArgs {
+  operationId?: string;
   ids?: string[];
   target?: ChangeSnapshotBatchTarget;
   enabled?: boolean;
@@ -43,6 +51,8 @@ export interface BatchToggleAssignmentArgs {
 
 export interface BatchToggleAssignmentResult {
   snapshotId: string | null;
+  /** Present for recorded matrix writes, in the submitted cell order. */
+  changedIndices?: readonly number[];
 }
 
 export interface LegacyCleanupPreview {
@@ -57,7 +67,34 @@ export interface LegacyCleanupReceipt {
   removedSnapshots: number;
   removedFiles: number;
 }
+export type AssignmentKind = "mcp.bulk" | "mcp.toggle" | "skill.bulk";
+export interface PendingAssignment {
+  operationId: string;
+  targetId: AssignmentKind;
+  operations: BatchToggleOperation[];
+  preconfigureOnly: boolean;
+  state:
+    | "confirmed"
+    | "unchanged"
+    | "conflict"
+    | "failed"
+    | "pending_verification";
+  snapshotId: string | null;
+}
 export interface ChangeSnapshotsPort {
+  pendingAssignments(kind: "mcp" | "skill"): Promise<PendingAssignment[]>;
+  acknowledgeAssignment(operationId: string): Promise<void>;
+  verifyAssignment(
+    targetId: AssignmentKind,
+    args: BatchAssignmentMutationArgs,
+  ): Promise<boolean>;
+  assign(
+    targetId: AssignmentKind,
+    args: BatchAssignmentMutationArgs,
+  ): Promise<BatchAssignmentMutationResponse>;
+  lookupAssignment(
+    operationId: string,
+  ): Promise<BackendOperationReconciliationReceipt | null>;
   previewLegacyCleanup(): Promise<LegacyCleanupPreview>;
   confirmLegacyCleanup(previewId: string): Promise<LegacyCleanupReceipt>;
   list(limit?: number): Promise<ChangeSnapshotSummary[]>;
@@ -65,6 +102,7 @@ export interface ChangeSnapshotsPort {
     snapshotId: string,
     forceOverwriteExternal?: boolean,
     expectedConflictPaths?: readonly string[],
+    expectedConflictReviewId?: string,
   ): Promise<UndoChangeSnapshotResult>;
   batchToggleSkillApp(
     args: BatchToggleAssignmentArgs,
@@ -72,6 +110,21 @@ export interface ChangeSnapshotsPort {
   batchToggleMcpApp(
     args: BatchToggleAssignmentArgs,
   ): Promise<BatchToggleAssignmentResult>;
+}
+
+// Keep the paths and review from the displayed reply together. A retry must
+// not pick up another review for the same snapshot and paths.
+export function confirmUndoConflict(
+  port: ChangeSnapshotsPort,
+  snapshotId: string,
+  {
+    conflictPaths,
+    conflictReviewId,
+  }: Pick<UndoChangeSnapshotResult, "conflictPaths" | "conflictReviewId">,
+) {
+  return conflictReviewId === undefined
+    ? port.undo(snapshotId, true, conflictPaths)
+    : port.undo(snapshotId, true, conflictPaths, conflictReviewId);
 }
 
 export function isChangeSnapshotId(value: unknown): value is string {

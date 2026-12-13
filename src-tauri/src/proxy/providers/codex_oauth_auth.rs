@@ -410,6 +410,11 @@ pub struct CodexOAuthManager {
 
 impl CodexOAuthManager {
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::with_store_policy(data_dir, true)
+    }
+
+    #[cfg(test)]
+    fn open_legacy_fixture(data_dir: PathBuf) -> Self {
         Self::with_store_policy(data_dir, false)
     }
 
@@ -2148,7 +2153,7 @@ mod tests {
     #[tokio::test]
     async fn sealed_legacy_source_cannot_serve_reintroduced_json() {
         let dir = tempfile::tempdir().unwrap();
-        let writer = CodexOAuthManager::new(dir.path().into());
+        let writer = CodexOAuthManager::open_legacy_fixture(dir.path().into());
         writer
             .add_account_internal(
                 "account".into(),
@@ -2159,7 +2164,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let live = CodexOAuthManager::new(dir.path().into());
+        let protected = CodexOAuthManager::new(dir.path().into());
+        assert!(protected.list_accounts().await.is_empty());
+        let live = CodexOAuthManager::open_legacy_fixture(dir.path().into());
         assert_eq!(live.list_accounts().await.len(), 1);
         let restored = CodexOAuthManager::with_store_policy(dir.path().into(), true);
         assert!(restored.list_accounts().await.is_empty());
@@ -2264,7 +2271,7 @@ mod tests {
     #[tokio::test]
     async fn test_manager_initial_state() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         assert!(!manager.is_authenticated().await);
         assert!(manager.list_accounts().await.is_empty());
     }
@@ -2275,7 +2282,7 @@ mod tests {
         let path = temp.path().to_path_buf();
         let credential_id;
         {
-            let manager = CodexOAuthManager::new(path.clone());
+            let manager = CodexOAuthManager::open_legacy_fixture(path.clone());
             let account = manager
                 .add_account_internal(
                     "acc-123".to_string(),
@@ -2294,7 +2301,7 @@ mod tests {
             assert!(!json.contains("at-secret"));
         }
 
-        let manager2 = CodexOAuthManager::new(path);
+        let manager2 = CodexOAuthManager::open_legacy_fixture(path);
         let accounts = manager2.list_accounts().await;
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].id, credential_id);
@@ -2304,7 +2311,7 @@ mod tests {
     #[tokio::test]
     async fn test_remove_account() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
 
         let first = manager
             .add_account_internal(
@@ -2336,7 +2343,7 @@ mod tests {
     #[tokio::test]
     async fn same_workspace_two_users_coexist_under_distinct_credential_ids() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         let alice = manager
             .add_account_internal(
                 "team-workspace".to_string(),
@@ -2384,7 +2391,7 @@ mod tests {
             }
         });
         fs::write(&path, serde_json::to_vec(&v1).unwrap()).unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         let backup = path.with_extension("json.v1.bak");
         assert!(backup.exists());
         let migrated: serde_json::Value =
@@ -2449,14 +2456,14 @@ mod tests {
     fn corrupt_store_does_not_count_as_loaded() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("codex_oauth_auth.json"), "{not-json").unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         assert!(!manager.store_loaded());
     }
 
     #[test]
     fn missing_store_is_an_empty_successful_load() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         assert!(manager.store_loaded());
     }
 
@@ -2477,10 +2484,10 @@ mod tests {
             }
         });
         fs::write(&path, serde_json::to_vec(&v1).unwrap()).unwrap();
-        let first = CodexOAuthManager::new(temp.path().to_path_buf());
+        let first = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         let first_id = first.list_accounts().await[0].id.clone();
         let backup = fs::read_to_string(path.with_extension("json.v1.bak")).unwrap();
-        let second = CodexOAuthManager::new(temp.path().to_path_buf());
+        let second = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         assert_eq!(second.list_accounts().await[0].id, first_id);
         assert_eq!(
             fs::read_to_string(path.with_extension("json.v1.bak")).unwrap(),
@@ -2493,7 +2500,7 @@ mod tests {
     #[tokio::test]
     async fn missing_bound_credential_does_not_yield_another_routing_id() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let manager = CodexOAuthManager::open_legacy_fixture(temp.path().to_path_buf());
         let alice = manager
             .add_account_internal(
                 "ws".to_string(),

@@ -598,9 +598,10 @@ fn proxy_injected_oauth_cards_never_carry_the_official_login() {
                 Some(""),
                 "model_provider = \"custom\"\nmodel = \"grok-4.5\"\n\n[model_providers.custom]\nname = \"xAI\"\nbase_url = \"https://api.x.ai/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
             ),
-            ProviderMeta {
-                provider_type: Some(provider_type.to_string()),
-                ..Default::default()
+            {
+                let mut meta = ProviderMeta::default();
+                meta.provider_type = Some(provider_type.to_string());
+                meta
             },
         );
         let state = setup(vec![card], true);
@@ -723,9 +724,10 @@ fn web_search_sentinel_is_the_only_value_removed() {
             Some("sk-a"),
             &relay_config("relay", "https://relay.example/v1"),
         ),
-        ProviderMeta {
-            api_format: Some("anthropic".to_string()),
-            ..Default::default()
+        {
+            let mut meta = ProviderMeta::default();
+            meta.api_format = Some("anthropic".to_string());
+            meta
         },
     );
     let state = setup(

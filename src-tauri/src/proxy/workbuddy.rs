@@ -128,8 +128,11 @@ pub async fn handle_chat_completions(
             WorkBuddySubscriptionErrorCode::ModelMismatch,
         );
     }
-    if admit(&state, &record).is_err() {
-        subscription::mark_account_unavailable(&state.db);
+    if let Err(code) = admit(&state, &record) {
+        if code == WorkBuddySubscriptionErrorCode::ExperimentalSubscriptionPolicyBlocked {
+            return closed(StatusCode::FORBIDDEN, code);
+        }
+        subscription::mark_account_unavailable(&state.db, &record);
         return closed(
             StatusCode::UNAUTHORIZED,
             WorkBuddySubscriptionErrorCode::AccountUnavailable,
@@ -148,7 +151,7 @@ pub async fn handle_chat_completions(
         );
     };
     let client_stream = chat.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let forwarder = build_forwarder(&state, &provider.id);
+    let forwarder = build_forwarder(&state, &provider.id).for_workbuddy();
     let forwarded = forwarder
         .forward_with_retry(
             &AppType::Codex,
@@ -187,18 +190,26 @@ pub async fn reject_unknown_route(request: axum::extract::Request) -> Response {
     )
 }
 
-fn admit(state: &ProxyState, record: &WorkBuddySubscriptionRecord) -> Result<(), ()> {
+fn admit(
+    state: &ProxyState,
+    record: &WorkBuddySubscriptionRecord,
+) -> Result<(), WorkBuddySubscriptionErrorCode> {
     #[cfg(test)]
     if let Some(auth) = subscription::workbuddy_subscription_auth_for_test() {
         return subscription::admit_record(auth.as_ref(), record)
             .map(|_| ())
-            .map_err(|_| ());
+            .map_err(|error| error.code());
     }
-    let handle = state.app_handle.as_ref().ok_or(())?;
-    let managed = handle.try_state::<ManagedAuthState>().ok_or(())?;
+    let handle = state
+        .app_handle
+        .as_ref()
+        .ok_or(WorkBuddySubscriptionErrorCode::AccountUnavailable)?;
+    let managed = handle
+        .try_state::<ManagedAuthState>()
+        .ok_or(WorkBuddySubscriptionErrorCode::AccountUnavailable)?;
     subscription::admit_record(managed.0.as_ref(), record)
         .map(|_| ())
-        .map_err(|_| ())
+        .map_err(|error| error.code())
 }
 
 fn build_forwarder(state: &ProxyState, provider_id: &str) -> RequestForwarder {

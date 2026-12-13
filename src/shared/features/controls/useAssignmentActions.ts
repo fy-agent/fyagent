@@ -1,0 +1,1043 @@
+import { useQueryClient } from "@tanstack/react-query";
+import type { AssignmentRecovery } from "./useAssignmentRecovery";
+import { assignmentRequest } from "../assignment-request";
+import type { AgentInstallReadiness } from "../agent-install-readiness";
+import { featureKeys } from "../queries";
+import {
+  useCallback,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MutableRefObject,
+} from "react";
+
+import {
+  bulkAssignmentPendingLockKey,
+  createBulkAssignmentOperationId,
+  executeBatchAssignmentWithSnapshot,
+  getBulkAssignmentInFlightLocksSnapshot,
+  getBulkAssignmentPendingLocksSnapshot,
+  isBulkAssignmentOperationInFlight,
+  mergeVerificationResultsByKey,
+  reconcilePendingAssignment,
+  reconstructBulkAssignmentVerificationPlans,
+  releaseBulkAssignmentPendingLocks,
+  resolveUndoToastForBulkAssignment,
+  runTrackedBulkAssignmentExecution,
+  subscribeBulkAssignmentInFlightLocks,
+  subscribeBulkAssignmentPendingLocks,
+  toAuthoritativeAssignmentStatus,
+  upsertBulkAssignmentPendingLocks,
+  type BackendOperationReconciliationReceipt,
+  type BatchAssignmentOutcome,
+  type BulkAssignmentInFlightLock,
+  type BulkAssignmentItem,
+  type BulkAssignmentKind,
+  type BulkAssignmentPendingLock,
+  type BulkAssignmentPlan,
+  type BulkAssignmentResult,
+  type PendingVerificationReason,
+} from "../bulk-assignment";
+import { isChangeSnapshotId } from "../change-snapshots";
+import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
+import {
+  PRODUCT_DIRECTORY,
+  SKILL_TARGETS,
+  type McpTargetId,
+  type SkillTargetId,
+} from "../directory";
+import { UserFacingError } from "../helpers";
+import type { FeaturePorts } from "../ports";
+import type { McpServer } from "../types";
+
+export interface UseBulkAssignmentActionsOptions {
+  readonly kind: BulkAssignmentKind;
+  readonly assignTargetId: "skill.bulk" | "mcp.bulk";
+  readonly ports: FeaturePorts;
+  readonly recovery?: AssignmentRecovery;
+  readonly writeLockRef: MutableRefObject<boolean>;
+  readonly setBusy: (busy: boolean) => void;
+  readonly readItems: () => Promise<BulkAssignmentItem[]>;
+  readonly refresh: () => Promise<void>;
+  readonly onConfirmedActiveItems?: (
+    confirmedIds: readonly string[],
+    plan: BulkAssignmentPlan,
+  ) => void;
+}
+
+export interface BulkAssignmentDialogActions {
+  readonly onExecute: (
+    plan: BulkAssignmentPlan,
+    onResult: (result: BulkAssignmentResult) => void,
+  ) => Promise<void | "installation_changed">;
+  readonly onVerifyUnchanged: (plan: BulkAssignmentPlan) => Promise<boolean>;
+  readonly onVerifyPending: (
+    plan: BulkAssignmentPlan,
+    pendingIds: readonly string[],
+  ) => Promise<readonly BulkAssignmentResult[]>;
+  readonly onRefresh: () => Promise<void>;
+}
+
+type SingleResource = {
+  id: string;
+  name: string;
+  preconfiguredTargets?: readonly string[];
+};
+export type AssignmentIntent = "toggle" | "save" | "revoke" | "apply";
+
+export interface SingleMcpPreconfigurePrompt<
+  T extends SingleResource = McpServer,
+> {
+  readonly server: T;
+  readonly app: McpTargetId;
+  readonly enabled: boolean;
+}
+
+export interface SingleMcpFeedback {
+  readonly tone: "info" | "warning" | "error";
+  readonly badge?: string;
+  readonly text: string;
+}
+
+export interface UseSingleMcpAssignmentActionOptions<
+  T extends SingleResource = McpServer,
+> {
+  readonly kind?: BulkAssignmentKind;
+  readonly ports: FeaturePorts;
+  readonly recovery?: AssignmentRecovery;
+  readonly writeLockRef: MutableRefObject<boolean>;
+  readonly setBusy: (busy: boolean) => void;
+  readonly readItems: () => Promise<BulkAssignmentItem[]>;
+  readonly toBulkItem: (server: T) => BulkAssignmentItem;
+  readonly refresh: () => Promise<void>;
+  readonly onWorkBuddyConfirmed?: (serverId: string) => void;
+}
+
+export type ResolvedTargetInstallState =
+  | "installed"
+  | "uninstalled"
+  | "unknown";
+
+export function assignmentTargetLabel(target: SkillTargetId): string {
+  return SKILL_TARGETS.find((entry) => entry.id === target)?.label ?? target;
+}
+
+function createPendingWriteError(): Error {
+  return Object.assign(
+    new UserFacingError("另一项操作仍在执行，请稍后重新预览。"),
+    { code: "uncommitted" as const },
+  );
+}
+
+function formatNamedUndoSummary(
+  kind: BulkAssignmentKind,
+  target: SkillTargetId,
+  enabled: boolean,
+  confirmedItems: readonly BulkAssignmentResult[],
+): string {
+  const targetLabel = assignmentTargetLabel(target);
+  const actionLabel = enabled ? "启用" : "停用";
+  if (confirmedItems.length === 1) {
+    return `已为 ${targetLabel} ${actionLabel} ${confirmedItems[0].name}`;
+  }
+  return `已为 ${targetLabel} ${actionLabel} ${confirmedItems.length} 个 ${kind === "MCP" ? "MCP" : "Skill"}`;
+}
+
+export async function resolveFreshTargetInstallState(
+  ports: FeaturePorts,
+  target: SkillTargetId,
+  onRead?: (state: AgentInstallReadiness) => void,
+): Promise<ResolvedTargetInstallState> {
+  const entry = PRODUCT_DIRECTORY.find((item) => item.assignmentId === target);
+  if (!entry) return "unknown";
+  try {
+    const readiness = await ports.agentInstallReadiness.get(entry.agentId);
+    if (readiness.agentId !== entry.agentId) return "unknown";
+    onRead?.(readiness);
+    if (
+      readiness.installState === "installed" ||
+      readiness.installState === "installed_not_runnable"
+    ) {
+      return "installed";
+    }
+    if (readiness.installState === "not_installed") {
+      return "uninstalled";
+    }
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+export function useBulkAssignmentActions({
+  kind,
+  assignTargetId,
+  ports,
+  recovery,
+  writeLockRef,
+  setBusy,
+  readItems,
+  refresh,
+  onConfirmedActiveItems,
+}: UseBulkAssignmentActionsOptions): BulkAssignmentDialogActions {
+  const queryClient = useQueryClient();
+  const onVerifyUnchanged = useCallback(
+    async (plan: BulkAssignmentPlan) => {
+      const args = assignmentRequest(plan);
+      if (
+        !args.ids.length ||
+        args.ids.some((id) => args.expectedIdentities?.[id]?.id !== id)
+      )
+        return false;
+      const state = await resolveFreshTargetInstallState(ports, plan.target);
+      if (state !== (plan.preconfigureOnly ? "uninstalled" : "installed"))
+        return false;
+      return ports.changeSnapshots.verifyAssignment(assignTargetId, args);
+    },
+    [assignTargetId, ports],
+  );
+
+  const onExecute = useCallback(
+    async (
+      plan: BulkAssignmentPlan,
+      onResult: (result: BulkAssignmentResult) => void,
+    ) => {
+      if (writeLockRef.current || recovery?.blocked) {
+        throw createPendingWriteError();
+      }
+      writeLockRef.current = true;
+      setBusy(true);
+      let readbackFailed = false;
+      let installationChanged = false;
+      let received = false;
+      try {
+        const outcome = await executeBatchAssignmentWithSnapshot(
+          plan,
+          readItems,
+          async (args) => {
+            // Re-read after the resource preflight, immediately before submission.
+            // A changed target never converts a live write into a preference or vice versa.
+            const state = await resolveFreshTargetInstallState(
+              ports,
+              plan.target,
+              (readiness) => {
+                queryClient.setQueryData(
+                  featureKeys.agentInstallReadiness(readiness.agentId),
+                  readiness,
+                );
+              },
+            );
+            if (
+              state !== (plan.preconfigureOnly ? "uninstalled" : "installed")
+            ) {
+              installationChanged = true;
+              throw Object.assign(
+                new UserFacingError("安装状态已变化，请重新预览。"),
+                { outcome: "uncommitted" },
+              );
+            }
+            const reply = await ports.changeSnapshots.assign(
+              assignTargetId,
+              args,
+            );
+            received = reply.operationId === plan.operationId;
+            return reply;
+          },
+          onResult,
+        );
+        if (installationChanged) return "installation_changed" as const;
+        readbackFailed = outcome.submittedReadbackFailedCount > 0;
+        await recovery?.afterBatch(outcome, received);
+        const toast = resolveUndoToastForBulkAssignment(
+          plan,
+          outcome,
+          kind,
+          assignmentTargetLabel(plan.target),
+        );
+        if (toast && isChangeSnapshotId(toast.snapshotId)) {
+          notifyUndoableChange({
+            snapshotId: toast.snapshotId,
+            summary: toast.summary,
+            apps: [...toast.apps],
+          });
+        }
+        if (!plan.preconfigureOnly && outcome.confirmedNetChangedCount > 0) {
+          const confirmedIds = outcome.results
+            .filter((entry) => entry.status === "confirmed")
+            .map((entry) => entry.id);
+          if (confirmedIds.length > 0) {
+            onConfirmedActiveItems?.(confirmedIds, plan);
+          }
+        }
+      } finally {
+        try {
+          if (readbackFailed) {
+            // Do not block the read-only verify button behind a slow query retry backoff after readback failure.
+            void refresh().catch(() => {});
+          } else {
+            await refresh();
+          }
+        } catch {
+          /* Release lock even if refresh fails. */
+        } finally {
+          setBusy(false);
+          writeLockRef.current = false;
+        }
+      }
+    },
+    [
+      assignTargetId,
+      kind,
+      onConfirmedActiveItems,
+      ports,
+      queryClient,
+      recovery,
+      readItems,
+      refresh,
+      setBusy,
+      writeLockRef,
+    ],
+  );
+
+  const onVerifyPending = useCallback(
+    async (
+      plan: BulkAssignmentPlan,
+      pendingIds: readonly string[],
+    ): Promise<readonly BulkAssignmentResult[]> => {
+      if (plan.operationId && recovery?.owns(plan.operationId))
+        return recovery.verify(plan, pendingIds);
+      const receiptBox: {
+        current: BackendOperationReconciliationReceipt | null;
+      } = { current: null };
+      const lookup = async (
+        operationId: string,
+      ): Promise<BackendOperationReconciliationReceipt | null> => {
+        // Propagate errors so unknown or unprovable status is never treated as uncommitted (null).
+        const receipt =
+          await ports.changeSnapshots.lookupAssignment(operationId);
+        receiptBox.current = receipt;
+        return receipt;
+      };
+      const verified = await reconcilePendingAssignment(
+        plan,
+        pendingIds,
+        readItems,
+        lookup,
+      );
+      try {
+        await refresh();
+      } catch {
+        /* Preserve reconciled status even if query invalidation fails. */
+      }
+      const inFlight = Boolean(
+        plan.operationId && isBulkAssignmentOperationInFlight(plan.operationId),
+      );
+      if (!plan.preconfigureOnly && !inFlight) {
+        const confirmedItems = verified.filter(
+          (entry) => entry.status === "confirmed",
+        );
+        if (confirmedItems.length > 0) {
+          const receipt = receiptBox.current;
+          if (
+            receipt !== null &&
+            receipt.operationId === plan.operationId &&
+            isChangeSnapshotId(receipt.snapshotId)
+          ) {
+            notifyUndoableChange({
+              snapshotId: receipt.snapshotId,
+              summary: formatNamedUndoSummary(
+                kind,
+                plan.target,
+                plan.enabled,
+                confirmedItems,
+              ),
+              apps: [plan.target],
+            });
+          }
+          onConfirmedActiveItems?.(
+            confirmedItems.map((entry) => entry.id),
+            plan,
+          );
+        }
+      }
+      if (
+        !inFlight &&
+        plan.operationId &&
+        verified.length === pendingIds.length &&
+        !verified.some((entry) => entry.status === "pending_verification")
+      )
+        await recovery?.ack(plan.operationId);
+      return verified;
+    },
+    [kind, onConfirmedActiveItems, ports, readItems, refresh, recovery],
+  );
+
+  const onRefresh = useCallback(async () => {
+    await refresh();
+  }, [refresh]);
+
+  return { onExecute, onVerifyUnchanged, onVerifyPending, onRefresh };
+}
+
+export function useSingleAssignmentAction<T extends SingleResource>({
+  kind = "MCP",
+  ports,
+  recovery,
+  writeLockRef,
+  setBusy,
+  readItems,
+  toBulkItem,
+  refresh,
+  onWorkBuddyConfirmed,
+}: UseSingleMcpAssignmentActionOptions<T>) {
+  const allPendingLocks = useSyncExternalStore(
+    subscribeBulkAssignmentPendingLocks,
+    getBulkAssignmentPendingLocksSnapshot,
+    getBulkAssignmentPendingLocksSnapshot,
+  );
+  const allInFlightLocks = useSyncExternalStore(
+    subscribeBulkAssignmentInFlightLocks,
+    getBulkAssignmentInFlightLocksSnapshot,
+    getBulkAssignmentInFlightLocksSnapshot,
+  );
+
+  const [preconfigurePrompt, setPreconfigurePrompt] =
+    useState<SingleMcpPreconfigurePrompt<T> | null>(null);
+  const [preconfigureConsent, setPreconfigureConsent] = useState(false);
+  const [verifyingPending, setVerifyingPending] = useState(false);
+  const [feedbackByServer, setFeedbackByServer] = useState<
+    Readonly<Record<string, SingleMcpFeedback>>
+  >({});
+  const verifyLockRef = useRef(false);
+
+  const setServerFeedback = useCallback(
+    (serverId: string, feedback: SingleMcpFeedback | null) => {
+      setFeedbackByServer((current) => {
+        if (feedback === null) {
+          if (!Object.prototype.hasOwnProperty.call(current, serverId)) {
+            return current;
+          }
+          const next = { ...current };
+          delete next[serverId];
+          return next;
+        }
+        return { ...current, [serverId]: feedback };
+      });
+    },
+    [],
+  );
+
+  const getPendingLocksForServer = useCallback(
+    (serverId: string): BulkAssignmentPendingLock[] =>
+      Object.values(allPendingLocks).filter(
+        (lock) => lock.kind === kind && lock.itemId === serverId,
+      ),
+    [allPendingLocks, kind],
+  );
+
+  const getInFlightLocksForServer = useCallback(
+    (serverId: string): BulkAssignmentInFlightLock[] =>
+      Object.values(allInFlightLocks).filter(
+        (lock) => lock.kind === kind && lock.itemId === serverId,
+      ),
+    [allInFlightLocks, kind],
+  );
+
+  const getLockedTargetsForServer = useCallback(
+    (serverId: string): McpTargetId[] => {
+      const targets = new Set<McpTargetId>();
+      for (const lock of Object.values(allPendingLocks)) {
+        if (lock.kind === kind && lock.itemId === serverId) {
+          targets.add(lock.target);
+        }
+      }
+      for (const lock of Object.values(allInFlightLocks)) {
+        if (lock.kind === kind && lock.itemId === serverId) {
+          targets.add(lock.target);
+        }
+      }
+      return [...targets];
+    },
+    [allPendingLocks, allInFlightLocks, kind],
+  );
+
+  const executeSingleUnderLock = useCallback(
+    async (
+      server: T,
+      app: McpTargetId,
+      enabled: boolean,
+      preconfigureOnly: boolean,
+    ) => {
+      const plan: BulkAssignmentPlan = {
+        target: app,
+        enabled,
+        operationId: createBulkAssignmentOperationId(),
+        items: [toBulkItem(server)],
+        ...(preconfigureOnly ? { preconfigureOnly: true } : {}),
+      };
+      let received = false;
+      const outcomeBox: { current: BatchAssignmentOutcome | null } = {
+        current: null,
+      };
+      await runTrackedBulkAssignmentExecution({
+        kind,
+        plan,
+        execute: async (trackedPlan, onResult) => {
+          outcomeBox.current = await executeBatchAssignmentWithSnapshot(
+            trackedPlan,
+            readItems,
+            async (args) => {
+              const reply = await ports.changeSnapshots.assign(
+                kind === "MCP" ? "mcp.toggle" : "skill.bulk",
+                args,
+              );
+              received = reply.operationId === trackedPlan.operationId;
+              return reply;
+            },
+            onResult,
+          );
+        },
+      });
+      const outcome = outcomeBox.current;
+      if (outcome) await recovery?.afterBatch(outcome, received);
+      if (outcome && outcome.submittedReadbackFailedCount > 0) {
+        void refresh().catch(() => {});
+      } else {
+        try {
+          await refresh();
+        } catch {
+          /* Keep cached data visible if refresh fails. */
+        }
+      }
+      const itemResult = outcome?.results[0];
+      const authStatus = itemResult
+        ? toAuthoritativeAssignmentStatus(itemResult.status)
+        : "pending_verification";
+      const targetLabel = assignmentTargetLabel(app);
+
+      if (authStatus === "confirmed" && outcome) {
+        if (preconfigureOnly) {
+          setServerFeedback(
+            server.id,
+            enabled
+              ? null
+              : {
+                  tone: "info",
+                  text: `已撤销 ${targetLabel} 的预配置，软件中的分配未变。`,
+                },
+          );
+          return;
+        }
+        setServerFeedback(server.id, null);
+        const toast = resolveUndoToastForBulkAssignment(
+          plan,
+          outcome,
+          kind,
+          targetLabel,
+        );
+        if (toast && isChangeSnapshotId(toast.snapshotId)) {
+          notifyUndoableChange({
+            snapshotId: toast.snapshotId,
+            summary: toast.summary,
+            apps: [...toast.apps],
+          });
+        }
+        if (app === "workbuddy" && enabled) {
+          onWorkBuddyConfirmed?.(server.id);
+        }
+        return;
+      }
+
+      if (authStatus === "unchanged") {
+        setServerFeedback(server.id, {
+          tone: "info",
+
+          text: preconfigureOnly
+            ? "预配置已是目标状态，无需更改。"
+            : "已保存的配置相同，无需更改。",
+        });
+        return;
+      }
+
+      if (authStatus === "pending_verification") {
+        setServerFeedback(server.id, null);
+        return;
+      }
+
+      if (authStatus === "conflict") {
+        setServerFeedback(server.id, {
+          tone: "warning",
+          text: "配置已变化，未覆盖写入：检测到配置冲突或目标受限，已刷新最新状态，请核对后再操作。",
+        });
+        return;
+      }
+
+      const uncommitted =
+        itemResult?.failureReason === "pre_read_failed" ||
+        itemResult?.failureReason === "uncommitted";
+      setServerFeedback(server.id, {
+        tone: "error",
+        text: uncommitted
+          ? "分配未完成：尚未写入更改，请刷新后重试。"
+          : "分配未完成：操作未完成，请刷新核对最新状态后再试。",
+      });
+    },
+    [
+      kind,
+      onWorkBuddyConfirmed,
+      ports,
+      readItems,
+      recovery,
+      refresh,
+      setServerFeedback,
+      toBulkItem,
+    ],
+  );
+
+  const toggleSingle = useCallback(
+    async (
+      server: T,
+      app: McpTargetId,
+      enabled: boolean,
+      intent: AssignmentIntent = "toggle",
+    ) => {
+      const lockKey = bulkAssignmentPendingLockKey(kind, app, server.id);
+      if (
+        Object.prototype.hasOwnProperty.call(
+          getBulkAssignmentPendingLocksSnapshot(),
+          lockKey,
+        ) ||
+        Object.prototype.hasOwnProperty.call(
+          getBulkAssignmentInFlightLocksSnapshot(),
+          lockKey,
+        )
+      ) {
+        setServerFeedback(server.id, {
+          tone: "warning",
+          text: `${assignmentTargetLabel(app)} 仍有未结操作，已锁定禁止重复写入；请先点击「刷新核对」。`,
+        });
+        return;
+      }
+      if (writeLockRef.current || recovery?.blocked) return;
+      writeLockRef.current = true;
+      setBusy(true);
+      try {
+        if (
+          intent === "revoke" &&
+          !enabled &&
+          server.preconfiguredTargets?.includes(app)
+        ) {
+          setPreconfigureConsent(false);
+          setPreconfigurePrompt({ server, app, enabled: false });
+          return;
+        }
+        const installState = await resolveFreshTargetInstallState(ports, app);
+        if (installState === "unknown") {
+          const targetLabel = assignmentTargetLabel(app);
+          setServerFeedback(server.id, {
+            tone: "warning",
+            text: `${targetLabel} 安装状态未知，暂不可切换。无法确认 ${targetLabel} 是否已安装，未写入任何配置。请等待状态检测完成后再试。`,
+          });
+          return;
+        }
+        if (
+          (intent === "save" && installState !== "uninstalled") ||
+          (intent === "apply" && installState !== "installed") ||
+          intent === "revoke" ||
+          (!enabled && installState === "uninstalled")
+        ) {
+          setServerFeedback(server.id, {
+            tone: "warning",
+            text: "软件状态已变化，请刷新确认后再操作。",
+          });
+          return;
+        }
+        if (installState === "uninstalled") {
+          setPreconfigureConsent(false);
+          setPreconfigurePrompt({ server, app, enabled });
+          return;
+        }
+        await executeSingleUnderLock(server, app, enabled, false);
+      } finally {
+        setBusy(false);
+        writeLockRef.current = false;
+      }
+    },
+    [
+      executeSingleUnderLock,
+      recovery,
+      kind,
+      ports,
+      setBusy,
+      setServerFeedback,
+      writeLockRef,
+    ],
+  );
+
+  const cancelPreconfigurePrompt = useCallback(() => {
+    setPreconfigureConsent(false);
+    setPreconfigurePrompt(null);
+  }, []);
+
+  const confirmPreconfigurePrompt = useCallback(async () => {
+    if (
+      !preconfigurePrompt ||
+      (preconfigurePrompt.enabled && !preconfigureConsent)
+    )
+      return;
+    if (writeLockRef.current || recovery?.blocked) return;
+    const { server, app, enabled } = preconfigurePrompt;
+    const lockKey = bulkAssignmentPendingLockKey(kind, app, server.id);
+    if (
+      Object.prototype.hasOwnProperty.call(
+        getBulkAssignmentPendingLocksSnapshot(),
+        lockKey,
+      ) ||
+      Object.prototype.hasOwnProperty.call(
+        getBulkAssignmentInFlightLocksSnapshot(),
+        lockKey,
+      )
+    ) {
+      setPreconfigureConsent(false);
+      setPreconfigurePrompt(null);
+      return;
+    }
+
+    writeLockRef.current = true;
+    setBusy(true);
+    setPreconfigureConsent(false);
+    setPreconfigurePrompt(null);
+    try {
+      const freshInstallState = enabled
+        ? await resolveFreshTargetInstallState(ports, app)
+        : null;
+      if (enabled && freshInstallState !== "uninstalled") {
+        const targetLabel = assignmentTargetLabel(app);
+        const text =
+          freshInstallState === "unknown"
+            ? `${targetLabel} 安装状态未知，当前预配置确认已失效，未写入任何配置。`
+            : `${targetLabel} 安装状态已变为已安装，当前预配置确认已失效，请直接重新切换。`;
+        setServerFeedback(server.id, { tone: "warning", text });
+        return;
+      }
+      await executeSingleUnderLock(server, app, enabled, true);
+    } finally {
+      setBusy(false);
+      writeLockRef.current = false;
+    }
+  }, [
+    executeSingleUnderLock,
+    recovery,
+    kind,
+    ports,
+    preconfigureConsent,
+    preconfigurePrompt,
+    setBusy,
+    setServerFeedback,
+    writeLockRef,
+  ]);
+
+  const verifyPendingForServer = useCallback(
+    async (serverId: string, currentItems: readonly BulkAssignmentItem[]) => {
+      if (verifyLockRef.current) return;
+      const allPending = Object.values(getBulkAssignmentPendingLocksSnapshot());
+      const serverPendingLocks = allPending.filter(
+        (lock) => lock.kind === kind && lock.itemId === serverId,
+      );
+      const inFlightLocks = Object.values(
+        getBulkAssignmentInFlightLocksSnapshot(),
+      ).filter((lock) => lock.kind === kind && lock.itemId === serverId);
+
+      if (serverPendingLocks.length === 0) {
+        if (inFlightLocks.length > 0) {
+          setServerFeedback(serverId, {
+            tone: "warning",
+            text: "当前仍有操作正在后台执行，暂未收到最终结果，已继续锁定禁止重复提交。",
+          });
+        }
+        return;
+      }
+
+      if (
+        recovery &&
+        serverPendingLocks.some((lock) => recovery.owns(lock.operationId))
+      ) {
+        await recovery.scan();
+        return;
+      }
+      const relevantOperationIds = new Set(
+        serverPendingLocks.map((lock) => lock.operationId),
+      );
+      const locksToVerify = allPending.filter(
+        (lock) =>
+          lock.kind === kind && relevantOperationIds.has(lock.operationId),
+      );
+
+      verifyLockRef.current = true;
+      setVerifyingPending(true);
+      setServerFeedback(serverId, null);
+      try {
+        const batches = reconstructBulkAssignmentVerificationPlans(
+          locksToVerify,
+          currentItems,
+        );
+        const locksByKey = new Map<string, BulkAssignmentPendingLock>();
+        for (const lock of locksToVerify) {
+          locksByKey.set(
+            `${lock.operationId}\u0000${lock.target}\u0000${lock.itemId}`,
+            lock,
+          );
+        }
+
+        let resolvedConfirmed = 0;
+        let resolvedPreconfigured = 0;
+        let resolvedUnchanged = 0;
+        let resolvedConflict = 0;
+        let resolvedFailed = 0;
+        let stillPending = 0;
+
+        for (const { plan: lockPlan, pendingIds: lockIds } of batches) {
+          const receiptBox: {
+            current: BackendOperationReconciliationReceipt | null;
+          } = { current: null };
+          const lookup = async (
+            operationId: string,
+          ): Promise<BackendOperationReconciliationReceipt | null> => {
+            // Propagate errors so unknown/unprovable lookup is never treated as uncommitted.
+            const receipt =
+              await ports.changeSnapshots.lookupAssignment(operationId);
+            receiptBox.current = receipt;
+            return receipt;
+          };
+          const verified = await reconcilePendingAssignment(
+            lockPlan,
+            lockIds,
+            readItems,
+            lookup,
+          );
+          const merged = mergeVerificationResultsByKey(
+            verified,
+            lockPlan.target,
+            new Set(lockIds),
+          );
+          const currentInFlight = getBulkAssignmentInFlightLocksSnapshot();
+          const keysToRelease: string[] = [];
+          const locksToRetain: BulkAssignmentPendingLock[] = [];
+          const batchActiveConfirmed: BulkAssignmentResult[] = [];
+          const returnedIds = new Set<string>();
+
+          for (const entry of merged.ordered) {
+            returnedIds.add(entry.id);
+            const lock = locksByKey.get(
+              `${lockPlan.operationId ?? ""}\u0000${lockPlan.target}\u0000${entry.id}`,
+            );
+            if (!lock) continue;
+
+            if (
+              Object.prototype.hasOwnProperty.call(currentInFlight, lock.key)
+            ) {
+              locksToRetain.push(lock);
+              if (entry.id === serverId) stillPending += 1;
+              continue;
+            }
+
+            const authStatus = toAuthoritativeAssignmentStatus(entry.status);
+            if (authStatus === "pending_verification") {
+              const nextReason: PendingVerificationReason =
+                merged.contradictedKeys.size > 0
+                  ? "response_lost"
+                  : (entry.verificationReason ?? lock.reason);
+              locksToRetain.push({ ...lock, reason: nextReason });
+              if (entry.id === serverId) stillPending += 1;
+              continue;
+            }
+
+            keysToRelease.push(lock.key);
+            if (authStatus === "confirmed") {
+              if (lock.preconfigureOnly) {
+                if (entry.id === serverId) resolvedPreconfigured += 1;
+              } else {
+                batchActiveConfirmed.push(entry);
+                if (entry.id === serverId) resolvedConfirmed += 1;
+              }
+            } else if (entry.id === serverId) {
+              if (authStatus === "unchanged") {
+                resolvedUnchanged += 1;
+              } else if (authStatus === "conflict") {
+                resolvedConflict += 1;
+              } else {
+                resolvedFailed += 1;
+              }
+            }
+          }
+
+          for (const lockId of lockIds) {
+            if (returnedIds.has(lockId)) continue;
+            if (lockId === serverId) stillPending += 1;
+          }
+
+          releaseBulkAssignmentPendingLocks(
+            keysToRelease,
+            lockPlan.operationId,
+          );
+          upsertBulkAssignmentPendingLocks(locksToRetain);
+          if (
+            lockPlan.operationId &&
+            keysToRelease.length === lockIds.length &&
+            !isBulkAssignmentOperationInFlight(lockPlan.operationId) &&
+            !Object.values(getBulkAssignmentPendingLocksSnapshot()).some(
+              (lock) => lock.operationId === lockPlan.operationId,
+            )
+          ) {
+            await recovery?.ack(lockPlan.operationId);
+          }
+
+          if (batchActiveConfirmed.length > 0 && !lockPlan.preconfigureOnly) {
+            const receipt = receiptBox.current;
+            if (
+              receipt !== null &&
+              receipt.operationId === lockPlan.operationId &&
+              isChangeSnapshotId(receipt.snapshotId)
+            ) {
+              notifyUndoableChange({
+                snapshotId: receipt.snapshotId,
+                summary: formatNamedUndoSummary(
+                  kind,
+                  lockPlan.target,
+                  lockPlan.enabled,
+                  batchActiveConfirmed,
+                ),
+                apps: [lockPlan.target],
+              });
+            }
+            if (lockPlan.target === "workbuddy" && lockPlan.enabled) {
+              for (const confirmed of batchActiveConfirmed) {
+                onWorkBuddyConfirmed?.(confirmed.id);
+              }
+            }
+          }
+        }
+
+        if (stillPending > 0) {
+          setServerFeedback(serverId, {
+            tone: "warning",
+            text: "只读核对已完成，但暂未确认最终状态，相关开关仍保持锁定，请稍后再次点击「刷新核对」。",
+          });
+        } else if (
+          resolvedPreconfigured > 0 &&
+          resolvedConflict === 0 &&
+          resolvedFailed === 0
+        ) {
+          setServerFeedback(serverId, {
+            tone: "info",
+            text: "已核对预配置，未更改软件中的分配。",
+          });
+        } else if (resolvedConflict > 0) {
+          setServerFeedback(serverId, {
+            tone: "warning",
+            text: "核对完成：配置已变化或目标受限，未覆盖写入，请检查最新状态后再操作。",
+          });
+        } else if (resolvedFailed > 0) {
+          setServerFeedback(serverId, {
+            tone: "error",
+            text: "核对完成：尚未写入更改，已解除锁定，可重新操作。",
+          });
+        } else if (resolvedUnchanged > 0 && resolvedConfirmed === 0) {
+          setServerFeedback(serverId, {
+            tone: "info",
+            text: "核对完成：已是目标状态，无需更改。",
+          });
+        } else {
+          setServerFeedback(serverId, null);
+        }
+      } catch {
+        setServerFeedback(serverId, {
+          tone: "warning",
+          text: "只读核对失败，暂未确认提交状态；相关开关仍保持锁定，请稍后再次点击「刷新核对」，严禁自动重试写入。",
+        });
+      } finally {
+        try {
+          await refresh();
+        } catch {
+          /* Keep reconciled status even if query invalidation fails. */
+        } finally {
+          verifyLockRef.current = false;
+          setVerifyingPending(false);
+        }
+      }
+    },
+    [
+      kind,
+      onWorkBuddyConfirmed,
+      ports,
+      readItems,
+      refresh,
+      recovery,
+      setServerFeedback,
+    ],
+  );
+
+  return {
+    toggleSingle,
+    toggleSingleMcp: toggleSingle,
+    preconfigurePrompt,
+    preconfigureConsent,
+    setPreconfigureConsent,
+    cancelPreconfigurePrompt,
+    confirmPreconfigurePrompt,
+    verifyingPending,
+    feedbackByServer,
+    getPendingLocksForServer,
+    getInFlightLocksForServer,
+    getLockedTargetsForServer,
+    verifyPendingForServer,
+  };
+}
+
+export const useSingleMcpAssignmentAction =
+  useSingleAssignmentAction<McpServer>;
+
+/** Matrix changes can only affect an installed target, never a stored preference. */
+export async function rejectUninstalledMatrixTargets<
+  T extends {
+    target: SkillTargetId;
+    change: { itemId: string; itemName: string; targetLabel: string };
+  },
+>(
+  ports: FeaturePorts,
+  pending: T[],
+  failed: {
+    itemId: string;
+    itemName?: string;
+    targetId: string;
+    targetLabel?: string;
+    reason?: string;
+  }[],
+) {
+  const states = new Map(
+    await Promise.all(
+      [...new Set(pending.map((row) => row.target))].map(
+        async (target) =>
+          [
+            target,
+            await resolveFreshTargetInstallState(ports, target),
+          ] as const,
+      ),
+    ),
+  );
+  return pending.filter(({ target, change }) => {
+    const state = states.get(target);
+    if (state === "installed") return true;
+    failed.push({
+      itemId: change.itemId,
+      itemName: change.itemName,
+      targetId: target,
+      targetLabel: change.targetLabel,
+      reason:
+        state === "uninstalled"
+          ? "软件未安装，未写入。请在列表详情中展开未安装软件，选择仅保存预配置。"
+          : "无法确认软件是否安装，未写入。请刷新后重试。",
+    });
+    return false;
+  });
+}

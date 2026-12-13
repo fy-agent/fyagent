@@ -6153,6 +6153,74 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn bulk_assignment_recorded_skill_rechecks_sources_and_undoes_only_the_saved_preference() {
+        use crate::services::{
+            batch_toggle::{recorded::Request, BatchToggleOperation},
+            change_snapshot::undo,
+        };
+        let temp = tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let state = crate::store::AppState::new(db.clone());
+        let managed = SkillService::get_ssot_dir().unwrap().join("managed");
+        write_skill(&managed, "Managed");
+        db.save_skill(&poisoned_skill("local:managed", "managed"))
+            .unwrap();
+        let dest = crate::codex_config::get_codex_config_dir();
+        assert!(!dest.exists());
+        let mut request = Request {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            target_id: "skill.bulk".into(),
+            preconfigure_only: true,
+            operations: vec![BatchToggleOperation {
+                id: "local:managed".into(),
+                target: "codex".into(),
+                enabled: true,
+                expected_identity: None,
+            }],
+        };
+        let enabled = || {
+            db.get_installed_skill("local:managed")
+                .unwrap()
+                .unwrap()
+                .apps
+                .codex
+        };
+        let preview = request.preview(&state).unwrap();
+        write_skill(&managed, "Edited");
+        assert_eq!(request.execute(&state, &preview).unwrap().conflict_count, 1);
+        assert!(!enabled());
+        request.operation_id = uuid::Uuid::new_v4().to_string();
+        let preview = request.preview(&state).unwrap();
+        let receipt = request.execute(&state, &preview).unwrap();
+        assert_eq!(receipt.confirmed_net_changed_count, 1);
+        assert!(!enabled(), "a preference cannot be an active skill");
+        assert!(!dest.exists());
+        assert_eq!(request.execute(&state, &preview).unwrap(), receipt);
+        let saved = || {
+            crate::services::batch_toggle::preferences::selected(
+                &db.assignment_preferences().unwrap(),
+                true,
+                "local:managed",
+                "codex",
+            )
+        };
+        assert!(saved());
+        let domain = crate::services::snapshot_domains::ManagedSnapshotDomain(&state);
+        assert_eq!(
+            undo(&receipt.snapshot_id.unwrap(), false, None, &domain)
+                .unwrap()
+                .status,
+            "undone"
+        );
+        assert!(!enabled());
+        assert!(!saved());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn bulk_assignment_undo_preserves_drift_then_restores_adopted_and_existing_skills() {
         use super::bulk_assignment::{apply, SkillAssignmentDomain};
         use crate::services::change_snapshot::undo;
@@ -6506,9 +6574,13 @@ mod tests {
                 write_skill(&dest, "User-created");
             }
             let original = SkillService::scan_vendor_tree(&dest).unwrap();
-            SkillService::toggle_target(&db, &id, &target, false).unwrap();
+            let error = SkillService::toggle_target(&db, &id, &target, false).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<crate::error::AppError>(),
+                Some(crate::error::AppError::Conflict(_))
+            ));
             assert_eq!(original, SkillService::scan_vendor_tree(&dest).unwrap());
-            assert!(!db
+            assert!(db
                 .get_installed_skill(&id)
                 .unwrap()
                 .unwrap()
@@ -7129,9 +7201,11 @@ mod tests {
         good.apps = SkillApps::only(&AppType::Claude);
         db.save_skill(&good).expect("seed good row");
 
+        let app_dir = SkillService::get_app_skills_dir(&AppType::Claude).expect("app dir");
+        // Background sync only operates on an existing application root.
+        fs::create_dir_all(app_dir.parent().unwrap()).unwrap();
         SkillService::sync_to_app(&db, &AppType::Claude).expect("sync must not abort");
 
-        let app_dir = SkillService::get_app_skills_dir(&AppType::Claude).expect("app dir");
         assert!(
             app_dir.join("good-skill").exists(),
             "the healthy skill must still be synced despite the poisoned row"

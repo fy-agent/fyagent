@@ -1,10 +1,82 @@
 //! Confirmation paths narrow an undo to conflicts shown by the client.
 //! The native snapshot ID determines the restore targets.
 use crate::error::AppError;
+use crate::services::batch_toggle::recorded::Request as AssignmentWrite;
 use crate::services::change_snapshot::{self, ChangeSnapshotSummary, UndoChangeSnapshotResult};
 use crate::services::snapshot_domains::ManagedSnapshotDomain;
 use crate::store::AppState;
 use tauri::{AppHandle, Manager};
+
+#[tauri::command]
+pub(crate) async fn preview_assignment_write(
+    app_handle: AppHandle,
+    request: AssignmentWrite,
+    verify_only: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        if verify_only==Some(true){
+            return Ok(serde_json::json!({"operationId":request.operation_id,"verified":request.verify(&state).unwrap_or(false)}));
+        }
+        request
+            .preview(&state)
+            .map(|ticket|serde_json::json!(ticket))
+            .map_err(|_| "无法核对当前配置，请刷新后重试".to_owned())
+    })
+    .await
+    .map_err(|_| "未能完成检查，尚未更改配置".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn apply_assignment_write(
+    app_handle: AppHandle,
+    request: AssignmentWrite,
+    write: change_snapshot::receipts::WriteRequest,
+) -> Result<change_snapshot::receipts::OperationReceipt, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        request
+            .execute(&state, &write)
+            .map_err(|_| "无法确认分配结果，请先核对当前配置".to_owned())
+    })
+    .await
+    .map_err(|_| "暂时无法核对结果，请勿重复提交".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn preview_user_config_write(
+    app_handle: AppHandle,
+    request: change_snapshot::config_write::UserConfigWrite,
+) -> Result<change_snapshot::receipts::WriteRequest, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        change_snapshot::config_write::preview_user_config_write(&state, request)
+            .map_err(|_| "无法核对当前配置，请刷新后重试".to_owned())
+    })
+    .await
+    .map_err(|_| "未能完成检查，尚未更改配置".to_owned())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub(crate) async fn get_write_operation_receipt(
+    app_handle: AppHandle,
+    operation_id: String,
+    resolve_assignment: Option<bool>,
+) -> Result<Option<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle
+            .try_state::<AppState>()
+            .ok_or_else(|| AppError::Config("应用状态不可用".into()))?;
+        crate::services::batch_toggle::recorded::lookup(
+            &state,
+            &operation_id,
+            resolve_assignment.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|_| "暂时无法核对结果，请勿重复提交".to_owned())?
+    .map_err(|_| "未能读取操作记录，请先核对当前配置".to_owned())
+}
 
 #[tauri::command]
 pub(crate) async fn preview_legacy_snapshot_cleanup(
@@ -46,13 +118,15 @@ pub(crate) async fn undo_change_snapshot(
     snapshot_id: String,
     force_overwrite_external: Option<bool>,
     expected_conflict_paths: Option<Vec<String>>,
+    expected_conflict_review_id: Option<String>,
 ) -> Result<UndoChangeSnapshotResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
-        let result = change_snapshot::undo(
+        let result = change_snapshot::undo_reviewed(
             &snapshot_id,
             force_overwrite_external.unwrap_or(false),
             expected_conflict_paths.as_deref(),
+            expected_conflict_review_id.as_deref(),
             &ManagedSnapshotDomain(&state),
         )
         .map_err(|error| match error {
@@ -93,4 +167,33 @@ mod tests {
         }
         assert_eq!(refreshes, 1);
     }
+}
+
+#[tauri::command]
+pub(crate) async fn list_pending_assignments(
+    app_handle: AppHandle,
+    kind: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        crate::services::batch_toggle::recorded::pending(&state, &kind)
+            .map_err(|_| "暂时无法核对上一次分配，请刷新后再试".to_owned())
+    })
+    .await
+    .map_err(|_| "未能读取分配记录".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn acknowledge_assignment(
+    app_handle: AppHandle,
+    operation_id: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        let record = crate::services::batch_toggle::recorded::acknowledge(&state, &operation_id)
+            .map_err(|_| "暂时无法核对上一次分配，请刷新后再试".to_owned())?;
+        Ok(serde_json::json!({"operationId":operation_id,"acknowledged":true,"record":record}))
+    })
+    .await
+    .map_err(|_| "未能确认分配记录".to_owned())?
 }

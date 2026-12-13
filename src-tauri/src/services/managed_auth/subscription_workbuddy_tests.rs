@@ -152,7 +152,11 @@ fn seed_provider(
             consumer: Some(ManagedAuthConsumer::FyagentProxy),
             legacy_account_id: account.into(),
             provider_subject: account.into(),
-            provider_tenant: String::new(),
+            provider_tenant: if provider == ManagedAuthProvider::Openai {
+                format!("member-v2:{}", "a".repeat(64))
+            } else {
+                String::new()
+            },
             login: format!("{account}@example.test"),
             display_name: None,
             avatar_url: None,
@@ -161,6 +165,7 @@ fn seed_provider(
                 "synthetic-refresh-{account}"
             ))),
             id_token: None,
+            access_expires_at: None,
             desired_status: CredentialStatus::Ready,
             refresh_owner: RefreshOwner::Fyagent,
             authenticated_at: 1_700_000_000,
@@ -591,6 +596,7 @@ async fn publish_probe(
     auth: &ManagedAuthService<MemorySecretBackend>,
     account_id: &str,
 ) -> WorkBuddySubscriptionSnapshot {
+    crate::services::experimental_subscriptions::grant_for_test(&state.db, account_id, "workbuddy");
     subscription::publish_workbuddy_subscription(state, auth, account_id, "probe-model")
         .await
         .unwrap()
@@ -1490,12 +1496,18 @@ fn subscription_workbuddy_deactivate_does_not_rewrite_other_agents() {
         let mut claude = state.db.get_proxy_config_for_app("claude").await.unwrap();
         claude.enabled = true;
         state.db.update_proxy_config_for_app(claude).await.unwrap();
-        let snapshot = subscription::deactivate_workbuddy_subscription(&state)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!snapshot.connected);
-        assert_eq!(snapshot.status, "inactive");
+        // The transport-only fixture never published a file preimage.
+        // Disconnection is verifiable, file restoration is not.
+        assert_eq!(
+            subscription::deactivate_workbuddy_subscription(&state)
+                .await
+                .unwrap_err()
+                .code(),
+            WorkBuddySubscriptionErrorCode::RecoveryRequired
+        );
+        let snapshot = binding_json(&state);
+        assert_eq!(snapshot["connected"], false);
+        assert_eq!(snapshot["status"], "inactive");
         assert!(state.proxy_service.is_running().await);
         assert_sentinels(&sentinels);
         assert_eq!(
@@ -1518,12 +1530,18 @@ fn subscription_workbuddy_deactivate_does_not_rewrite_other_agents() {
         claude.enabled = false;
         state.db.update_proxy_config_for_app(claude).await.unwrap();
         publish_probe(&state, &auth, &selected.identity_id).await;
-        let snapshot = subscription::deactivate_workbuddy_subscription(&state)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!snapshot.connected);
-        assert_eq!(snapshot.status, "inactive");
+        // The transport-only fixture never published a file preimage.
+        // Disconnection is verifiable, file restoration is not.
+        assert_eq!(
+            subscription::deactivate_workbuddy_subscription(&state)
+                .await
+                .unwrap_err()
+                .code(),
+            WorkBuddySubscriptionErrorCode::RecoveryRequired
+        );
+        let snapshot = binding_json(&state);
+        assert_eq!(snapshot["connected"], false);
+        assert_eq!(snapshot["status"], "inactive");
         assert!(!state.proxy_service.is_running().await);
         assert_sentinels(&sentinels);
         assert_eq!(
@@ -1577,6 +1595,7 @@ fn subscription_workbuddy_generic_bind_rejects_workbuddy_target() {
             &state,
             &auth,
             BindXaiManagedRequest {
+                consent_id: None,
                 app: app.into(),
                 account_id: selected.identity_id.clone(),
                 model_id: "probe-model".into(),
@@ -1584,7 +1603,10 @@ fn subscription_workbuddy_generic_bind_rejects_workbuddy_target() {
         )
         .unwrap_err();
         assert!(
-            matches!(error, BindXaiManagedError::InvalidRequest),
+            matches!(
+                error,
+                BindXaiManagedError::ExperimentalSubscriptionPolicyBlocked
+            ),
             "{app} {error:?}"
         );
     }
@@ -1871,4 +1893,79 @@ fn subscription_workbuddy_startup_invalid_account_fails_closed() {
         assert_eq!(stored["desired"], true);
         assert!(!restarted.proxy_service.is_running().await);
     });
+}
+
+#[test]
+#[serial]
+fn gate507_legacy_opencode_exit_keeps_the_workbuddy_listener_running() {
+    use crate::services::{
+        experimental_subscriptions::grant_for_test, provider::BindOpenCodeManagedProxyRequest,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    let (_home, _guard, state, auth) = open_fixture();
+    state.db.create_change_plan_tables_for_tests().unwrap();
+    let _auth = AuthGuard::arm(auth.clone());
+    let selected = seed_provider(&auth, "selected", ManagedAuthProvider::Xai);
+    rt.block_on(listen_loopback(&state, 0));
+    rt.block_on(publish_probe(&state, &auth, &selected.identity_id));
+    let request = BindOpenCodeManagedProxyRequest {
+        consent_id: Some(grant_for_test(&state.db, &selected.identity_id, "opencode")),
+        account_id: selected.identity_id,
+        model_id: "probe-model".into(),
+        expected_revision: crate::services::opencode_models::get_opencode_model_snapshot()
+            .unwrap()
+            .revision,
+    };
+    ProviderService::bind_opencode_managed_proxy(&state, &auth, request).unwrap();
+    rt.block_on(state.proxy_service.set_takeover_for_app("opencode", false))
+        .unwrap();
+    let running = rt.block_on(state.proxy_service.is_running());
+    let active = subscription::load_record(&state.db)
+        .unwrap()
+        .unwrap()
+        .is_servable();
+    if running {
+        rt.block_on(state.proxy_service.stop()).unwrap();
+    }
+    assert!(
+        running && active,
+        "a different application lost the shared listener"
+    );
+}
+
+#[test]
+#[serial]
+fn gate507_mode_exit_keeps_workbuddy_listening() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    let (_home, _guard, state, auth) = open_fixture();
+    state.db.create_change_plan_tables_for_tests().unwrap();
+    let _auth = AuthGuard::arm(auth.clone());
+    let selected = seed_provider(&auth, "selected", ManagedAuthProvider::Xai);
+    rt.block_on(listen_loopback(&state, 0));
+    rt.block_on(publish_probe(&state, &auth, &selected.identity_id));
+    let app = AppType::Claude;
+    let provider = crate::provider::Provider::with_id(
+        "ordinary".into(),
+        "Ordinary".into(),
+        json!({"env":{"ANTHROPIC_BASE_URL":"https://fixture.invalid",
+            "ANTHROPIC_AUTH_TOKEN":"fixture","ANTHROPIC_MODEL":"claude-sonnet-4-6"}}),
+        None,
+    );
+    state.db.save_provider(app.as_str(), &provider).unwrap();
+    state
+        .db
+        .set_current_provider(app.as_str(), &provider.id)
+        .unwrap();
+    crate::settings::set_current_provider(&app, Some(&provider.id)).unwrap();
+    rt.block_on(crate::mode::controller::enter(&state, &app, false))
+        .unwrap();
+    rt.block_on(crate::mode::controller::exit(&state, &app))
+        .unwrap();
+    let running = rt.block_on(state.proxy_service.is_running());
+    if running {
+        rt.block_on(state.proxy_service.stop()).unwrap();
+    }
+    assert!(running, "a mode change stopped WorkBuddy");
 }

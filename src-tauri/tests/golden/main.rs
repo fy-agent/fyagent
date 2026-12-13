@@ -13,7 +13,9 @@
 //! 上游快照已按 FyAgent 身份、深链草稿与 config-only 契约适配；原始行的凭据引用仍须在
 //! 支持的 Windows/macOS 环境执行验证，不能仅凭静态审查视作金标验收通过。
 //!
-//! 更新快照：`FYAGENT_UPDATE_GOLDEN=1 cargo test --test golden`，再逐个审 diff。
+//! 按 CI 入口运行 `cargo test --locked --features fyagent/test-hooks --test golden`，
+//! 保留磁盘数据库并使用内存凭据。确需更新快照时，给上述命令加上
+//! `FYAGENT_UPDATE_GOLDEN=1`，再逐个审 diff。
 //! 快照变了就意味着行为变了，要能说清楚为什么。
 
 #[allow(dead_code)]

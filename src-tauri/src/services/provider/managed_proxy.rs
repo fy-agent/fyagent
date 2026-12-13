@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BindXaiManagedRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_id: Option<String>,
     pub app: String,
     pub account_id: String,
     pub model_id: String,
@@ -39,6 +41,8 @@ pub type BindManagedProxyError = BindXaiManagedError;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BindOpenCodeManagedProxyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_id: Option<String>,
     pub account_id: String,
     pub model_id: String,
     // No serde default: an explicit null is required for an absent config.
@@ -56,6 +60,8 @@ where
 #[derive(Debug, Clone, Copy, Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum BindXaiManagedError {
+    #[error("experimental_subscription_policy_blocked")]
+    ExperimentalSubscriptionPolicyBlocked,
     #[error("invalid_request")]
     InvalidRequest,
     #[error("account_unavailable")]
@@ -299,6 +305,10 @@ impl ProviderService {
         else {
             return Ok(false);
         };
+        if !crate::services::experimental_subscriptions::allowed(&state.db, app.as_str(), &provider)
+        {
+            return Err(BindManagedProxyError::ExperimentalSubscriptionPolicyBlocked);
+        }
         if app == AppType::OpenCode {
             state
                 .proxy_service
@@ -314,6 +324,13 @@ impl ProviderService {
         auth: &ManagedAuthService<B>,
         request: BindOpenCodeManagedProxyRequest,
     ) -> Result<BindManagedProxyResult, BindManagedProxyError> {
+        crate::services::experimental_subscriptions::require(
+            &state.db,
+            &request.account_id,
+            "opencode",
+            request.consent_id.as_deref(),
+        )
+        .map_err(|_| BindManagedProxyError::ExperimentalSubscriptionPolicyBlocked)?;
         let account = request.account_id.as_bytes();
         if account.len() != 36
             || !account.starts_with(b"ma1:")
@@ -331,6 +348,7 @@ impl ProviderService {
         }
         // Share the reviewed model grammar without opening the generic app set.
         parse_request(&BindManagedProxyRequest {
+            consent_id: None,
             app: "codex".into(),
             account_id: request.account_id.clone(),
             model_id: request.model_id.clone(),
@@ -342,6 +360,13 @@ impl ProviderService {
         let _activation =
             futures::executor::block_on(state.proxy_service.lock_managed_activation(&app));
         let _config = crate::opencode_config::lock_opencode_config();
+        crate::services::experimental_subscriptions::require(
+            &state.db,
+            &request.account_id,
+            "opencode",
+            request.consent_id.as_deref(),
+        )
+        .map_err(|_| BindManagedProxyError::ExperimentalSubscriptionPolicyBlocked)?;
         let current_revision = crate::services::opencode_models::current_revision_locked()
             .map_err(|_| BindManagedProxyError::ApplyFailedRolledBack)?;
         if request.expected_revision != current_revision {
@@ -461,6 +486,7 @@ impl ProviderService {
                 })
             })
             && parse_request(&BindXaiManagedRequest {
+                consent_id: None,
                 app: "codex".into(),
                 account_id: "validation".into(),
                 model_id: model.into(),
@@ -532,12 +558,32 @@ impl ProviderService {
         request: BindManagedProxyRequest,
         expected_source: Option<ManagedAuthProvider>,
     ) -> Result<BindManagedProxyResult, BindManagedProxyError> {
+        if !matches!(request.app.as_str(), "claude" | "codex" | "grokbuild") {
+            return Err(BindManagedProxyError::ExperimentalSubscriptionPolicyBlocked);
+        }
+        let source = crate::services::experimental_subscriptions::require(
+            &state.db,
+            &request.account_id,
+            &request.app,
+            request.consent_id.as_deref(),
+        )
+        .map_err(|_| BindManagedProxyError::ExperimentalSubscriptionPolicyBlocked)?;
+        if expected_source.is_some_and(|p| p.as_str() != source) {
+            return Err(BindManagedProxyError::ExperimentalSubscriptionPolicyBlocked);
+        }
         let app = parse_request(&request)?;
         let _transaction = super::snapshot::supported(&app)
             .then(crate::services::change_snapshot::transaction_lock)
             .transpose()
             .map_err(|_| BindManagedProxyError::ApplyFailedRolledBack)?;
         let _guard = Self::lock_provider_mutation(state, &app);
+        crate::services::experimental_subscriptions::require(
+            &state.db,
+            &request.account_id,
+            &request.app,
+            request.consent_id.as_deref(),
+        )
+        .map_err(|_| BindManagedProxyError::ExperimentalSubscriptionPolicyBlocked)?;
         let credential = auth.proxy_account(&request.account_id).map_err(|err| {
             log_proxy_bind_unavailable(&app, managed_proxy_unavailable_reason(&err));
             BindXaiManagedError::AccountUnavailable

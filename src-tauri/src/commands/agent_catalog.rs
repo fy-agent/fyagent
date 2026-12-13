@@ -1678,6 +1678,8 @@ mod tests {
             "allow-change-plan",
             "allow-change-snapshots",
             "allow-batch-assignment",
+            "allow-mcp-runtime-check",
+            "allow-experimental-subscriptions",
             "allow-agent-install-readiness",
             "allow-session-migration",
             "allow-model-management-loop",
@@ -1738,6 +1740,8 @@ mod tests {
         for manifest in [
             include_str!("../../permissions/change-snapshots.toml"),
             include_str!("../../permissions/batch-assignment.toml"),
+            include_str!("../../permissions/mcp-runtime-check.toml"),
+            include_str!("../../permissions/experimental-subscriptions.toml"),
             include_str!("../../permissions/config-pack.toml"),
             include_str!("../../permissions/session-migration.toml"),
             include_str!("../../permissions/model-management-loop.toml"),
@@ -1834,8 +1838,21 @@ mod tests {
             "managed_auth_confirm_login",
             "preview_legacy_snapshot_cleanup",
             "confirm_legacy_snapshot_cleanup",
+            "preview_user_config_write",
+            "get_write_operation_receipt",
+            "get_experimental_subscriptions",
+            "set_experimental_subscriptions_visible",
+            "accept_experimental_subscription",
+            "disconnect_experimental_subscription",
+            "list_experimental_subscription_bindings",
+            "pause_experimental_subscription",
             "list_change_snapshots",
             "undo_change_snapshot",
+            "preview_assignment_write",
+            "apply_assignment_write",
+            "list_pending_assignments",
+            "acknowledge_assignment",
+            "probe_mcp_runtimes",
             "batch_toggle_skill_app",
             "batch_toggle_mcp_app",
             "get_provider_header_summary",
@@ -1846,7 +1863,7 @@ mod tests {
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 457, "review intentional handler changes");
+        assert_eq!(registered.len(), 470, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

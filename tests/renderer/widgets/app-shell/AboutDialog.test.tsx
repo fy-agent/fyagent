@@ -27,7 +27,7 @@ function fixture(readVersion = vi.fn(async () => "9.8.7")) {
       </FeatureProvider>
     </MemoryRouter>,
   );
-  return { readVersion, openExternal, user: userEvent.setup() };
+  return { ports, readVersion, openExternal, user: userEvent.setup() };
 }
 
 describe("About dialog via System & Safety drawer", () => {
@@ -104,4 +104,64 @@ describe("About dialog via System & Safety drawer", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
   });
+});
+
+it("从关于进入系统与安全，在展开前不读取策略，关闭实验功能不取模型与绑定", async () => {
+  const { ports, user } = fixture();
+  ports.experimentalSubscriptions.disconnect = vi.fn();
+  const policy = { visible: false, riskVersion: "v1", capabilities: [] };
+  ports.experimentalSubscriptions.get = vi.fn(async () => policy);
+  ports.experimentalSubscriptions.setVisible = vi.fn(async (visible) => ({
+    ...policy,
+    visible,
+  }));
+  ports.providers.fetchXaiManagedModels = vi.fn();
+  ports.workbuddy.getSubscriptionSource = vi.fn();
+  ports.managedAuth.getOverview = vi.fn();
+  await user.click(screen.getByRole("button", { name: "关于 FyAgent" }));
+  await act(async () => {
+    await vi.dynamicImportSettled();
+  });
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "关于 FyAgent" }),
+  );
+  expect(ports.experimentalSubscriptions.get).not.toHaveBeenCalled();
+  await user.click(dialog.getByText("系统与安全"));
+  expect(await dialog.findByText("实验功能")).toBeVisible();
+  const toggle = await dialog.findByRole("switch", { name: "显示实验性订阅" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(toggle).not.toBeChecked();
+  await user.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  await user.click(toggle);
+  await waitFor(() => expect(toggle).not.toBeChecked());
+  expect(ports.experimentalSubscriptions.setVisible).toHaveBeenCalledTimes(2);
+  expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+  expect(ports.workbuddy.getSubscriptionSource).not.toHaveBeenCalled();
+  expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+  const exit = dialog.getByRole("button", { name: "退出并恢复原配置" });
+  expect(exit).toBeDisabled();
+  await user.selectOptions(
+    dialog.getByRole("combobox", { name: "要退出的软件" }),
+    "opencode",
+  );
+  await user.click(exit);
+  const confirm = await screen.findByRole("dialog", {
+    name: "退出 OpenCode 实验性订阅",
+  });
+  await user.click(within(confirm).getByRole("button", { name: "取消" }));
+  expect(ports.experimentalSubscriptions.disconnect).not.toHaveBeenCalled();
+  await user.click(await dialog.findByRole("button", { name: "关闭" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const reads = vi.mocked(ports.experimentalSubscriptions.get).mock.calls
+    .length;
+  await user.click(screen.getByRole("button", { name: "关于 FyAgent" }));
+  const reopened = within(
+    await screen.findByRole("dialog", { name: "关于 FyAgent" }),
+  );
+  expect(
+    reopened.getByText("系统与安全").closest("details"),
+  ).not.toHaveAttribute("open");
+  expect(reopened.queryByText("实验功能")).toBeNull();
+  expect(ports.experimentalSubscriptions.get).toHaveBeenCalledTimes(reads);
 });

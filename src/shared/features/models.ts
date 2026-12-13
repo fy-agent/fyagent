@@ -1,4 +1,5 @@
 import type { FileWriteTarget } from "./file-writes";
+import type { HeaderDraft } from "./provider-headers";
 import type { TargetReceipt } from "./write-receipts";
 import type {
   ApiConfigTarget,
@@ -148,6 +149,7 @@ export interface BindManagedProxyRequest {
   app: "claude" | "codex" | "grokbuild";
   accountId: string;
   modelId: string;
+  consentId?: string;
 }
 
 export interface BindManagedProxyResult
@@ -159,6 +161,7 @@ export interface BindOpenCodeManagedRequest {
   accountId: string;
   modelId: string;
   expectedRevision: string | null;
+  consentId?: string;
 }
 
 export interface BindOpenCodeManagedResult
@@ -325,6 +328,7 @@ export interface WorkBuddySubscriptionPlanRequest {
   modelId: string;
   expectedRevision: string | null;
   expectedBindingVersion: number | null;
+  consentId?: string;
 }
 
 export interface WorkBuddySubscriptionSourceResult {
@@ -487,6 +491,21 @@ export interface CloneModelConfigRequest {
 
 export interface ApiKeyRotationPreviewRequest {
   targets: BatchSetupTargetId[];
+}
+
+export interface FetchModelsOptions {
+  readonly useSession?: true;
+  readonly requestHeaders?: Readonly<Record<string, string>>;
+  readonly requestHeaderDraft?: HeaderDraft;
+}
+
+export interface CodexDraftProbeRequest {
+  readonly useSession?: true;
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly modelId: string;
+  readonly protocol: Extract<ApiProtocol, "responses" | "chat">;
+  readonly requestHeaderDraft: HeaderDraft;
 }
 
 export interface ApiKeyRotationApplyRequest {

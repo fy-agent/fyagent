@@ -48,6 +48,7 @@ for (const choice of [
       firstUseGuideState: "pending",
     });
     const health = monitorPageHealth(page);
+    await page.setViewportSize({ width: 1232, height: 700 });
     await openRendererPage(page, "/agents");
     const guide = page.getByRole("region", { name: "首次使用引导" });
     await expect(
@@ -66,6 +67,21 @@ for (const choice of [
     await expectNoHorizontalOverflow(page);
     const complete = guide.getByRole("button", { name: "查看全部软件" });
     const reselect = guide.getByRole("button", { name: "重新选择" });
+    if (choice.label === "编程开发") {
+      for (const [name, state] of [
+        ["Codex", "已安装"],
+        ["OpenCode", "未检测到安装"],
+        ["Grok Build", "安装状态未确认"],
+      ]) {
+        await expect(guide.getByRole("article", { name })).toContainText(state);
+      }
+    }
+    await expect(reselect).toBeInViewport({ ratio: 1 });
+    await expect(complete).toBeInViewport({ ratio: 1 });
+    await expect(guide.getByRole("heading", { level: 1 })).toHaveCSS(
+      "outline-style",
+      "none",
+    );
     // Center scrolled content instead of leaving it on a fractional clip edge.
     for (const item of [
       ...choice.names.map((name) =>

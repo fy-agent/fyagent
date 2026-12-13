@@ -10,9 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
+pub(crate) mod config_write;
 mod legacy_cleanup;
 mod legacy_inspection;
 mod operation_journal;
+pub(crate) use operation_journal::inbox::{
+    acknowledge as acknowledge_assignment, pending_ids as pending_assignment_ids,
+};
 mod private_image;
 pub(crate) use legacy_cleanup::{
     confirm_legacy_cleanup, preview_legacy_cleanup, LegacyCleanupPreview, LegacyCleanupReceipt,
@@ -22,11 +26,14 @@ mod recovery;
 mod registry;
 mod storage;
 mod undo;
+pub(crate) mod workbuddy;
 pub(crate) use storage::{business_database_identity, verify_legacy_database_identity};
 pub(crate) use storage::{
     check_file as check_private_file, lease as private_lease, Lease as PrivateLease,
 };
-pub(crate) use undo::{undo, SnapshotDomain, UndoChangeSnapshotResult};
+pub(crate) use undo::{
+    assignment_current, undo, undo_reviewed, SnapshotDomain, UndoChangeSnapshotResult,
+};
 
 static TRANSACTION: Mutex<()> = Mutex::new(());
 pub(crate) fn transaction_lock() -> Result<MutexGuard<'static, ()>, AppError> {
@@ -359,6 +366,15 @@ impl SnapshotDraft {
         domain: Value,
         expected: &[(PathBuf, Option<String>)],
     ) -> Result<Option<ChangeSnapshotSummary>, AppError> {
+        self.publish_assignment(domain, expected, None)
+    }
+
+    pub(crate) fn publish_assignment(
+        &mut self,
+        domain: Value,
+        expected: &[(PathBuf, Option<String>)],
+        operation: Option<(&str, &[bool])>,
+    ) -> Result<Option<ChangeSnapshotSummary>, AppError> {
         as_user(|| {
             let known: BTreeMap<_, _> = expected.iter().cloned().collect();
             if known.len() != expected.len()
@@ -426,11 +442,23 @@ impl SnapshotDraft {
                 let encoded = self.protected_domain(&domain)?;
                 self.info.can_undo &= private_image::available(&encoded);
                 let updated = db.execute(
-                    "UPDATE history SET published=1,domain=?,paths=? WHERE id=? AND published IN (0,2)",
-                    params![encoded, affected, self.info.snapshot_id],
+                    "UPDATE history SET published=1,domain=?,paths=?,title=? WHERE id=? AND published IN (0,2)",
+                    params![encoded, affected, self.info.summary, self.info.snapshot_id],
                 )?;
                 if updated != 1 {
                     return Err(error("snapshot_stage_missing"));
+                }
+                if let Some((operation_id, changes)) = operation {
+                    if !self.info.can_undo {
+                        return Err(error("snapshot_receipt_unavailable"));
+                    }
+                    operation_journal::publish_assignment(
+                        &db,
+                        &self.cipher,
+                        operation_id,
+                        changes,
+                        &self.info.snapshot_id,
+                    )?;
                 }
                 recovery::trim_history(&db)?;
                 db.execute_batch("COMMIT")?;

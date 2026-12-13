@@ -35,6 +35,7 @@ fn input() -> LegacyCredentialInput {
         access_token: None,
         refresh_token: Some(Zeroizing::new("synthetic-refresh".into())),
         id_token: None,
+        access_expires_at: None,
         desired_status: CredentialStatus::Ready,
         refresh_owner: RefreshOwner::Fyagent,
         authenticated_at: 1_700_000_000,
@@ -582,14 +583,18 @@ fn manual_resume_only_clears_local_backoff_for_the_reviewed_attempt() {
         account_id: None,
     };
     service.apply_connection_action(&request, None).unwrap();
-    fence::require(&service.secrets, &credential, GrantState::Active).unwrap();
+    let resumed = fence::read_state(&service.secrets, &credential).unwrap();
+    assert!(
+        matches!(resumed, GrantState::Cooling{retry_at,attempts:2,server:false} if retry_at<=chrono::Utc::now().timestamp())
+    );
+    assert!(service.apply_connection_action(&request, None).is_err());
     let limited = GrantState::Cooling {
         retry_at: chrono::Utc::now().timestamp() + 3600,
         attempts: 0,
         server: true,
     };
     service
-        .publish_grant_state(&credential, GrantState::Active, limited)
+        .publish_grant_state(&credential, resumed, limited)
         .unwrap();
     assert!(service.apply_connection_action(&request, None).is_err());
     fence::require(&service.secrets, &credential, limited).unwrap();
@@ -618,6 +623,28 @@ fn a_rotating_grant_is_not_shareable_between_consumers() {
 
 #[test]
 fn relogin_interrupted_at_sql_publication_never_serves_the_old_grant() {
+    for (purpose, consumer) in [
+        (
+            CredentialPurpose::ProxyUpstream,
+            ManagedAuthConsumer::FyagentProxy,
+        ),
+        (
+            CredentialPurpose::OpencodeProvider,
+            ManagedAuthConsumer::Opencode,
+        ),
+    ] {
+        assert_interrupted_relogin_recovered(purpose, consumer);
+    }
+}
+
+fn assert_interrupted_relogin_recovered(purpose: CredentialPurpose, consumer: ManagedAuthConsumer) {
+    let material = || {
+        let mut sample = input();
+        sample.purpose = purpose;
+        sample.consumer = Some(consumer);
+        sample.make_default = purpose == CredentialPurpose::ProxyUpstream;
+        sample
+    };
     use crate::services::secret::MemoryFailureMode;
     let dir = tempfile::tempdir().unwrap();
     let vault = MemorySecretBackend::new();
@@ -627,7 +654,7 @@ fn relogin_interrupted_at_sql_publication_never_serves_the_old_grant() {
         SecretService::new(vault.clone()),
         dir.path().into(),
     );
-    let old = service.provision_legacy_credential(input()).unwrap();
+    let old = service.provision_legacy_credential(material()).unwrap();
     let injected = vault.clone();
     db.set_change_listener(move |table| {
         if table == "managed_auth_credentials" {
@@ -635,7 +662,7 @@ fn relogin_interrupted_at_sql_publication_never_serves_the_old_grant() {
         }
     })
     .unwrap();
-    let mut fresh = input();
+    let mut fresh = material();
     fresh.refresh_token = Some(Zeroizing::new("fixture-replacement".into()));
     let result = service.provision_confirmed_grant(Some(&old), fresh);
     assert!(result.is_err());
@@ -659,4 +686,435 @@ fn relogin_interrupted_at_sql_publication_never_serves_the_old_grant() {
     assert_eq!(current.refresh_token(), Some("fixture-replacement"));
     assert!(!vault.contains(old.secret_handle.secret_ref()));
     assert!(reopened.admitted_bundle(&old).is_err());
+}
+
+fn member_jwt(workspace: &str, member: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let claims = serde_json::json!({"chatgpt_account_id":workspace,"chatgpt_user_id":member});
+    format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()))
+}
+
+#[test]
+fn refresh_cannot_publish_a_different_member_or_workspace() {
+    use crate::services::managed_auth::providers::openai::{extract_identity, OpenAiTokenGrant};
+    for (workspace, member) in [("same", "other"), ("other", "original")] {
+        let dir = tempfile::tempdir().unwrap();
+        let service = ManagedAuthService::new(
+            Arc::new(Database::memory().unwrap()),
+            SecretService::new(MemorySecretBackend::new()),
+            dir.path().into(),
+        );
+        let mut initial = input();
+        let original = OpenAiTokenGrant {
+            access_token: member_jwt("same", "original"),
+            id_token: None,
+            refresh_token: None,
+            expires_in: None,
+        };
+        let identity = extract_identity(&original).unwrap();
+        initial.provider_subject = identity.subject;
+        initial.provider_tenant = identity.tenant;
+        let old = service.provision_legacy_credential(initial).unwrap();
+        let result = runtime().block_on(service.resolve_credential_access_with(
+            old.clone(),
+            None,
+            |_, _| async { Ok(grant(&member_jwt(workspace, member))) },
+        ));
+        assert!(matches!(result, Err(ManagedAuthCoreError::Conflict)));
+        let row = service
+            .repository
+            .get_credential(&old.credential_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.generation, old.generation);
+        assert_eq!(row.status, CredentialStatus::RequiresReauth);
+        assert!(service.admitted_bundle(&row).is_err());
+    }
+}
+
+#[test]
+fn mismatched_default_scope_is_not_used_or_treated_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::memory().unwrap());
+    let service = ManagedAuthService::new(
+        db.clone(),
+        SecretService::new(MemorySecretBackend::new()),
+        dir.path().into(),
+    );
+    let old = service.provision_legacy_credential(input()).unwrap();
+    runtime()
+        .block_on(
+            service.resolve_credential_access_with(old.clone(), None, |_, _| async {
+                Ok(grant("cached-fixture"))
+            }),
+        )
+        .unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE managed_auth_defaults SET provider='xai' WHERE credential_id=?1",
+            [&old.credential_id],
+        )
+        .unwrap();
+    let result =
+        runtime().block_on(service.resolve_access_material(ManagedAuthProvider::Xai, None));
+    assert!(matches!(result, Err(ManagedAuthCoreError::Conflict)));
+}
+
+#[test]
+fn restored_legacy_file_must_not_recreate_a_missing_rotated_slot() {
+    let (service, old, _dir) = fixture();
+    runtime()
+        .block_on(
+            service.resolve_credential_access_with(old.clone(), None, |_, _| async {
+                Ok(grant("cached-fixture"))
+            }),
+        )
+        .unwrap();
+    let rotated = service
+        .repository
+        .get_credential(&old.credential_id)
+        .unwrap()
+        .unwrap();
+    service
+        .secrets
+        .delete_grant(&rotated.secret_handle)
+        .unwrap();
+    let mut restored = input();
+    restored.migration_id = Some(CODEX_MIGRATION_ID);
+    assert!(service.provision_legacy_credential(restored).is_err());
+    assert!(service.readback_bundle(&rotated.secret_handle).is_err());
+}
+
+#[test]
+fn vault_interruption_after_refresh_sql_is_reconciled_without_a_second_exchange() {
+    use crate::services::secret::MemoryFailureMode;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let service = ManagedAuthService::new(
+        db.clone(),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    let old = service.provision_legacy_credential(input()).unwrap();
+    let injected = vault.clone();
+    db.set_change_listener(move |table| {
+        if table == "managed_auth_credentials" {
+            injected.set_mode(MemoryFailureMode::Locked);
+        }
+    })
+    .unwrap();
+    let result = runtime().block_on(service.resolve_credential_access_with(
+        old.clone(),
+        None,
+        |_, _| async { Ok(grant("cached-fixture")) },
+    ));
+    assert!(result.is_err());
+    vault.set_mode(MemoryFailureMode::Healthy);
+    db.set_change_listener(|_| {}).unwrap();
+    let committed = service
+        .repository
+        .get_credential(&old.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.generation, old.generation + 1);
+    drop(service);
+    let reopened = ManagedAuthService::new(db, SecretService::new(vault), dir.path().into());
+    reopened.startup().unwrap();
+    assert_eq!(
+        reopened
+            .admitted_bundle(&committed)
+            .unwrap()
+            .refresh_token(),
+        Some("synthetic-rotated-refresh")
+    );
+    assert!(reopened.admitted_bundle(&old).is_err());
+}
+
+#[test]
+fn deleting_an_unanchored_restored_row_cannot_delete_another_accounts_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::memory().unwrap());
+    let service = ManagedAuthService::new(
+        db.clone(),
+        SecretService::new(MemorySecretBackend::new()),
+        dir.path().into(),
+    );
+    let mut material = input();
+    material.make_default = false;
+    let owner = service.provision_legacy_credential(material).unwrap();
+    let foreign = stable_credential_id(
+        owner.provider,
+        owner.purpose,
+        owner.consumer,
+        "foreign-legacy",
+    );
+    db.conn.lock().unwrap().execute("UPDATE managed_auth_credentials SET credential_id=?1,legacy_account_id='foreign-legacy' WHERE credential_id=?2",rusqlite::params![foreign,owner.credential_id]).unwrap();
+    let row = service
+        .repository
+        .get_credential(&foreign)
+        .unwrap()
+        .unwrap();
+    assert!(service.remove_credential_record(&row).is_err());
+    assert!(service.readback_bundle(&owner.secret_handle).is_ok());
+}
+
+#[test]
+fn blocked_restore_cannot_return_to_legacy_refresh() {
+    let (service, old, dir) = fixture();
+    service.remove_credential_record(&old).unwrap();
+    let source = dir.path().join("codex_oauth_auth.json");
+    std::fs::write(&source,r#"{"version":2,"accounts":{"refresh-fixture":{"credential_id":"refresh-fixture","chatgpt_account_id":"fixture-subject","email":"fixture@example.test","refresh_token":"synthetic-refresh","authenticated_at":1700000000}}}"#).unwrap();
+    service.startup().unwrap();
+    assert!(source.exists());
+    assert!(service.legacy_store_sealed(CODEX_MIGRATION_ID));
+    assert!(service
+        .repository
+        .list_all_credentials()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn id_and_access_claims_must_agree_even_with_an_explicit_member() {
+    use crate::services::managed_auth::providers::openai::{
+        extract_identity, refresh_matches_identity, OpenAiTokenGrant,
+    };
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let jwt = |claims: serde_json::Value| {
+        format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()))
+    };
+    let mut grant = OpenAiTokenGrant {
+        id_token: Some(jwt(
+            serde_json::json!({"chatgpt_account_id":"work","chatgpt_user_id":"member-a","sub":"subject-a"}),
+        )),
+        access_token: jwt(serde_json::json!({"chatgpt_account_id":"work","sub":"subject-a"})),
+        refresh_token: None,
+        expires_in: None,
+    };
+    let a = extract_identity(&grant).unwrap();
+    grant.access_token = jwt(serde_json::json!({"chatgpt_account_id":"work","sub":"subject-b"}));
+    assert!(!refresh_matches_identity(
+        ManagedAuthProvider::Openai,
+        &a.subject,
+        &a.tenant,
+        &grant.access_token,
+        grant.id_token.as_deref()
+    ));
+    assert!(extract_identity(&grant).is_err());
+}
+
+#[test]
+fn ignored_rotation_can_be_retired_after_restart_without_reenabling_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let open = || {
+        ManagedAuthService::new(
+            db.clone(),
+            SecretService::new(vault.clone()),
+            dir.path().into(),
+        )
+    };
+    let service = open();
+    let old = service.provision_legacy_credential(input()).unwrap();
+    db.conn.lock().unwrap().execute_batch("CREATE TEMP TRIGGER refuse_version BEFORE UPDATE OF generation ON managed_auth_credentials BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let result = runtime().block_on(service.resolve_credential_access_with(
+        old.clone(),
+        None,
+        |_, _| async { Ok(grant("fixture-rotated")) },
+    ));
+    assert!(result.is_err());
+    db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_version")
+        .unwrap();
+    drop(service);
+    let recovered = open();
+    recovered.startup().unwrap();
+    let current = recovered
+        .repository
+        .get_credential(&old.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.generation, old.generation);
+    assert!(recovered.admitted_bundle(&current).is_err());
+    recovered.remove_credential_record(&current).unwrap();
+    assert!(!vault.contains(old.secret_handle.secret_ref()));
+}
+
+#[test]
+fn new_login_after_restoring_a_database_without_the_replacing_row_retires_both_slots() {
+    use crate::services::secret::MemoryFailureMode;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let service = ManagedAuthService::new(
+        db.clone(),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    let old = service.provision_legacy_credential(input()).unwrap();
+    let injected = vault.clone();
+    db.set_change_listener(move |table| {
+        if table == "managed_auth_credentials" {
+            injected.set_mode(MemoryFailureMode::Locked);
+        }
+    })
+    .unwrap();
+    let mut fresh = input();
+    fresh.refresh_token = Some(Zeroizing::new("synthetic-second".into()));
+    assert!(service
+        .provision_confirmed_grant(Some(&old), fresh)
+        .is_err());
+    vault.set_mode(MemoryFailureMode::Healthy);
+    db.set_change_listener(|_| {}).unwrap();
+    let second = service
+        .repository
+        .get_credential(&old.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        old.secret_handle.secret_ref(),
+        second.secret_handle.secret_ref()
+    );
+    drop(service);
+    let restored = ManagedAuthService::new(
+        Arc::new(Database::memory().unwrap()),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    restored.startup().unwrap();
+    let mut third = input();
+    third.refresh_token = Some(Zeroizing::new("synthetic-third".into()));
+    let current = restored.provision_confirmed_grant(None, third).unwrap();
+    assert!(restored.admitted_bundle(&current).is_ok());
+    restored.remove_credential_record(&current).unwrap();
+    assert!(!vault.contains(old.secret_handle.secret_ref()));
+    assert!(!vault.contains(second.secret_handle.secret_ref()));
+}
+
+#[test]
+fn ignored_rotation_then_unpublished_login_retains_the_retirement_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let open = || {
+        ManagedAuthService::new(
+            db.clone(),
+            SecretService::new(vault.clone()),
+            dir.path().into(),
+        )
+    };
+    let service = open();
+    let old = service.provision_legacy_credential(input()).unwrap();
+    db.conn.lock().unwrap().execute_batch("CREATE TEMP TRIGGER refuse_version BEFORE UPDATE OF generation ON managed_auth_credentials BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let result = runtime().block_on(service.resolve_credential_access_with(
+        old.clone(),
+        None,
+        |_, _| async { Ok(grant("fixture-rotated")) },
+    ));
+    assert!(result.is_err());
+    drop(service);
+    let retry = open();
+    retry.startup().unwrap();
+    let mut fresh = input();
+    fresh.refresh_token = Some(Zeroizing::new("synthetic-second".into()));
+    assert!(retry.provision_confirmed_grant(Some(&old), fresh).is_err());
+    drop(retry);
+    db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_version")
+        .unwrap();
+    let recovered = open();
+    recovered.startup().unwrap();
+    let current = recovered
+        .repository
+        .get_credential(&old.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.generation, old.generation);
+    assert!(recovered.admitted_bundle(&current).is_err());
+    recovered.remove_credential_record(&current).unwrap();
+    assert!(!vault.contains(old.secret_handle.secret_ref()));
+}
+
+#[test]
+fn new_login_after_empty_restore_retires_the_active_orphan() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let service = ManagedAuthService::new(
+        db.clone(),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    let old = service.provision_legacy_credential(input()).unwrap();
+    drop(service);
+    let restored = ManagedAuthService::new(
+        Arc::new(Database::memory().unwrap()),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    restored.startup().unwrap();
+    let mut third = input();
+    third.refresh_token = Some(Zeroizing::new("synthetic-third".into()));
+    let current = restored.provision_confirmed_grant(None, third).unwrap();
+    assert!(restored.admitted_bundle(&current).is_ok());
+    restored.remove_credential_record(&current).unwrap();
+    assert!(!vault.contains(old.secret_handle.secret_ref()));
+
+    assert!(!vault.contains(current.secret_handle.secret_ref()));
+}
+
+#[test]
+fn interrupted_first_login_never_loses_the_vault_handle_across_an_empty_restore() {
+    let mut interrupted = 0;
+    for n in 0..48 {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = MemorySecretBackend::new();
+        let open = || {
+            ManagedAuthService::new(
+                Arc::new(Database::memory().unwrap()),
+                SecretService::new(vault.clone()),
+                dir.path().into(),
+            )
+        };
+        let service = open();
+        vault.interrupt_after(n);
+        let result = service.provision_confirmed_grant(None, input());
+        if result.is_ok() {
+            break;
+        }
+        let Some(row) = service
+            .repository
+            .list_all_credentials()
+            .unwrap()
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        let handle = row.credential.secret_handle;
+        if !vault.contains(handle.secret_ref()) {
+            continue;
+        }
+        interrupted += 1;
+        drop(service);
+        let recovered = open();
+        recovered.startup().unwrap();
+        let mut fresh = input();
+        fresh.refresh_token = Some(Zeroizing::new("synthetic-recovery-login".into()));
+        let current = recovered.provision_confirmed_grant(None, fresh).unwrap();
+        recovered.remove_credential_record(&current).unwrap();
+        assert!(
+            !vault.contains(handle.secret_ref()),
+            "old login left in native store at interruption {n}"
+        );
+    }
+    assert!(interrupted > 0);
 }

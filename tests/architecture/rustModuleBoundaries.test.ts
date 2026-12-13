@@ -12,6 +12,11 @@ function read(relativePath: string): string {
   return fs.readFileSync(path.join(repositoryRoot, relativePath), "utf8");
 }
 
+function expectBlock(source: string, expected: string) {
+  const compact = (value: string) => value.trim().replace(/\s+/gu, " ");
+  expect(compact(source)).toContain(compact(expected));
+}
+
 describe("Rust modular architecture boundaries", () => {
   it("keeps backup and undo below ordinary configuration writers and bounds bypass owners", () => {
     const config = read("src-tauri/src/config.rs");
@@ -28,30 +33,63 @@ describe("Rust modular architecture boundaries", () => {
     expect(config).toContain("atomic_write(path, data.as_bytes())");
     expect(config).not.toMatch(/pub(?:\(crate\))? fn atomic_write_unbacked/u);
     const root = path.join(repositoryRoot, "src-tauri/src");
-    const bypassOwners = fs
+    const sources = fs
       .readdirSync(root, { recursive: true, encoding: "utf8" })
       .filter((entry) => entry.endsWith(".rs"))
-      .filter((entry) =>
-        /\b(?:atomic_write_unbacked|write_backup_file|restore_file_preimage)\b/u.test(
-          fs.readFileSync(path.join(root, entry), "utf8"),
-        ),
-      )
-      .map((entry) => entry.split(path.sep).join("/"))
-      .sort();
-    expect(bypassOwners).toEqual(
-      [
-        "codex_config/storage.rs",
-        "codex_history_migration.rs",
-        "config.rs",
-        "config/recovery.rs",
-        "database/backup.rs",
-        "hermes_config.rs",
-        "omp_config/mod.rs",
-        "openclaw_config.rs",
-        "services/managed_auth/codex_handoff.rs",
-        "services/provider/mod.rs",
-      ].sort(),
-    );
+      .map(
+        (entry) =>
+          [
+            entry.split(path.sep).join("/"),
+            fs.readFileSync(path.join(root, entry), "utf8"),
+          ] as const,
+      );
+    // Count references, including imports and declarations, so aliases and
+    // extra writers in an already reviewed module also require review.
+    function references(pattern: RegExp) {
+      return Object.fromEntries(
+        sources.flatMap(([file, source]) => {
+          const matches = source.match(pattern);
+          return matches ? [[file, matches.length]] : [];
+        }),
+      );
+    }
+    expect(references(/\batomic_write_unbacked\b/gu)).toEqual({
+      "config.rs": 4,
+    });
+    expect(references(/\brestore_file_preimage\b/gu)).toEqual({
+      "codex_config/storage.rs": 2,
+      "config.rs": 1,
+      "services/provider/mod.rs": 1,
+    });
+    expect(references(/\bwrite_backup_file\b/gu)).toEqual({
+      "codex_history_migration.rs": 1,
+      "config.rs": 2,
+      "database/backup.rs": 1,
+      "hermes_config.rs": 1,
+      "openclaw_config.rs": 1,
+      "services/managed_auth/codex_handoff.rs": 1,
+      "services/secret/local_vault/storage.rs": 1,
+    });
+    expect(references(/\bcreate_private_file\b/gu)).toEqual({
+      "config.rs": 1,
+      "services/provider/headers/store.rs": 1,
+    });
+    expect(references(/\brestore_file_preimage_if_owned\b/gu)).toEqual({
+      "config.rs": 1, // re-export
+      "config/recovery.rs": 3, // definition and two regression cases
+      "omp_config/mod.rs": 3,
+      "services/change_snapshot/undo.rs": 1,
+      "services/managed_auth/codex_handoff_target.rs": 1,
+      "services/managed_auth/consumers/codex/project.rs": 1,
+      "services/mcp_live_changes.rs": 1,
+      "services/provider/mod.rs": 1,
+      "services/proxy/legacy_recovery.rs": 1,
+      "services/proxy/managed_recovery.rs": 1,
+      "services/proxy/opencode.rs": 1,
+      "services/workbuddy/config.rs": 1,
+      "services/workbuddy/subscription.rs": 1,
+      "settings.rs": 1,
+    });
     const codexSwap = read(
       "src-tauri/src/services/managed_auth/consumers/codex/swap.rs",
     );
@@ -63,15 +101,9 @@ describe("Rust modular architecture boundaries", () => {
     expect(handoff.match(/write_backup_file\(/gu)).toHaveLength(1);
     expect(handoff).toContain("write_backup_file(&path, &encoded)");
     expect(handoff).toContain("serde_json::to_vec(&intent)");
-    const rotatingWriters = fs
-      .readdirSync(root, { recursive: true, encoding: "utf8" })
-      .filter((entry) => entry.endsWith(".rs"))
-      .filter((entry) =>
-        /\btry_replace_rotating_auth\s*\(/u.test(
-          fs.readFileSync(path.join(root, entry), "utf8"),
-        ),
-      )
-      .map((entry) => entry.split(path.sep).join("/"))
+    const rotatingWriters = sources
+      .filter(([, source]) => /\btry_replace_rotating_auth\s*\(/u.test(source))
+      .map(([file]) => file)
       .sort();
     expect(rotatingWriters).toEqual([
       "config/recovery/rotating_auth.rs",
@@ -81,10 +113,25 @@ describe("Rust modular architecture boundaries", () => {
     const omp = read("src-tauri/src/omp_config/mod.rs");
     expect(omp).toContain("atomic_write_private(path, bytes)");
     expect(omp).not.toMatch(
-      /\b(?:atomic_write_unbacked|restore_file_preimage)\s*\(/u,
+      /\b(?:atomic_write_unbacked|restore_file_preimage|write_backup_file)\b/u,
     );
-    expect(omp).toMatch(
-      /rolling_backup_path\(&snapshot\.path\);\s+crate::config::write_backup_file\(&backup, &snapshot\.bytes\)/u,
+    // The managed writer rotates the backups. Both sidecars must pass
+    // preflight before the first of the two private writes.
+    expectBlock(
+      omp,
+      `
+      receipt.stage = Stage::Backup;
+      for (changed, path) in [
+          (prepared.models_changed, &prepared.models_before.path),
+          (prepared.config_changed, &prepared.config_before.path),
+      ] {
+          if changed {
+              crate::config::read_user_file(&crate::config::rolling_backup_path(path))?;
+          }
+      }
+
+      receipt.stage = Stage::Write;
+    `,
     );
     expect(omp).toMatch(
       /restore_file_preimage_if_owned\(\s*&prepared\.models_before\.path,\s*prepared\.models_before\.preimage\(\),\s*Some\(&expected_models_hash\)/u,
@@ -92,6 +139,144 @@ describe("Rust modular architecture boundaries", () => {
     expect(
       read("src-tauri/src/services/managed_auth/consumers/codex/project.rs"),
     ).not.toMatch(/ProviderService|switch_with_lock|write_text_file/u);
+  });
+
+  it("creates only an absent private header ledger under the checked store lease", () => {
+    const config = read("src-tauri/src/config.rs");
+    expectBlock(
+      config,
+      `
+      pub(crate) fn create_private_file(path: &Path, data: &[u8]) -> Result<(), AppError> {
+          validate_user_file_path(path)?;
+          let parent = Parent::open(path.parent().ok_or_else(invalid_path)?, true)?;
+          let staged = stage_at(path, data, true, parent, None, None)?;
+          staged.publish().inspect_err(|_| staged.cleanup())
+      }
+    `,
+    );
+    expectBlock(
+      config,
+      `
+      self.verify()?;
+      if self.original.is_none() {
+          return publish_new(&self.tmp, &self.path, &self.parent);
+      }
+      rename_staged(&self.tmp, &self.path, &self.parent)
+    `,
+    );
+    const headers = read("src-tauri/src/services/provider/headers/store.rs");
+    expect(headers.match(/\binitialize_ledger\b/gu)).toHaveLength(3); // Owner, regression test, open_inner.
+    expectBlock(
+      headers,
+      `
+      pub(super) fn root() -> PathBuf {
+          config::get_app_config_dir().join("credentials-headers")
+      }
+
+      fn check(path: &Path) -> Result<(), HeaderError> {
+          for file in [
+              "headers.sqlite3",
+              "headers.sqlite3-wal",
+              "headers.sqlite3-shm",
+              "headers.sqlite3-journal",
+          ] {
+              check_private_file(&path.join(file)).map_err(|_| HeaderCode::Storage)?;
+          }
+          Ok(())
+      }
+
+      fn initialize_ledger(path: &Path) -> Result<(), HeaderError> {
+          config::create_private_file(path, &[]).map_err(|_| HeaderCode::Storage.into())
+      }
+    `,
+    );
+    expectBlock(
+      headers,
+      `
+      fn open_inner(write: bool, create: bool) -> Result<Option<Self>, HeaderError> {
+          let dir = config::resolved_parent(&root()).map_err(|_| HeaderCode::Storage)?;
+          let path = dir.join("headers.sqlite3");
+          config::validate_user_file_path(&path).map_err(|_| HeaderCode::Storage)?;
+          if !create && !path.try_exists().map_err(|_| HeaderCode::Storage)? {
+              return Ok(None);
+          }
+          let lease = private_lease(&dir).map_err(|_| HeaderCode::Storage)?;
+          check(&dir)?;
+          if create && !path.try_exists().map_err(|_| HeaderCode::Storage)? {
+              initialize_ledger(&path)?;
+          }
+          check(&dir)?;
+          let ledger = Ledger::open(&path, write)?;
+          check(&dir)?;
+          Ok(Some(Self {
+              ledger,
+              _lease: lease,
+          }))
+      }
+    `,
+    );
+  });
+
+  it("keeps vault writes private, leased, path-checked and byte-verified", () => {
+    const config = read("src-tauri/src/config.rs");
+    expectBlock(
+      config,
+      `
+      pub(crate) fn write_backup_file(path: &Path, data: &[u8]) -> Result<(), AppError> {
+          atomic_write_unbacked(path, data, true)
+      }
+    `,
+    );
+    expectBlock(
+      config,
+      `
+      fn atomic_write_unbacked(path: &Path, data: &[u8], private: bool) -> Result<(), AppError> {
+          let staged = stage_write(path, data, private.then_some(0o600), true)?;
+          staged.publish().inspect_err(|_| staged.cleanup())
+      }
+    `,
+    );
+    const vault = read("src-tauri/src/services/secret/local_vault/storage.rs");
+    expect(vault).toContain("let lease = private_lease(path)");
+    expect(vault).toContain("let parent = config::Parent::open(path, false)");
+    expectBlock(
+      vault,
+      `
+      fn checked(&self, name: &str) -> Result<PathBuf, VaultError> {
+          self.parent
+              .verify(&self.path)
+              .map_err(|_| VaultError::Storage)?;
+          let path = self.path.join(name);
+          check_private_file(&path).map_err(|_| VaultError::Storage)?;
+          Ok(path)
+      }
+      pub(in crate::services::secret) fn read(
+          &self,
+          name: &str,
+      ) -> Result<Option<Vec<u8>>, VaultError> {
+          let path = self.checked(name)?;
+          let data = config::read_user_file_limited(&path, LIMIT).map_err(|_| VaultError::Storage)?;
+          self.checked(name)?;
+          Ok(data)
+      }
+      pub(in crate::services::secret) fn set(
+          &self,
+          name: &str,
+          bytes: &[u8],
+      ) -> Result<(), VaultError> {
+          if bytes.len() as u64 > LIMIT {
+              return Err(VaultError::Storage);
+          }
+          let path = self.checked(name)?;
+          // Atomic, 0600 from creation, fsync, no rolling backup or undo sidecar.
+          config::write_backup_file(&path, bytes).map_err(|_| VaultError::Storage)?;
+          if self.read(name)?.as_deref() != Some(bytes) {
+              return Err(VaultError::Integrity);
+          }
+          Ok(())
+      }
+    `,
+    );
   });
 
   it("retires cloud commands and workers while keeping SQLite listener isolation", () => {

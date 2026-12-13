@@ -61,6 +61,7 @@ export function sameBulkAssignmentItem(
     Boolean(a.allowAdoption) === Boolean(b.allowAdoption) &&
     Boolean(a.readOnly) === Boolean(b.readOnly) &&
     sameStringSet(a.readOnlyTargets, b.readOnlyTargets) &&
+    sameStringSet(a.preconfiguredTargets, b.preconfiguredTargets) &&
     sameAssignmentApps(a.apps, b.apps) &&
     a.version === b.version &&
     a.sourceLabel === b.sourceLabel &&

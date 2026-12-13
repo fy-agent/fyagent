@@ -74,9 +74,10 @@ pub fn read_home_json(rel: &str) -> Value {
 pub fn provider(id: &str, settings: Value, common_config: Option<bool>) -> Provider {
     let mut provider = Provider::with_id(id.to_string(), id.to_string(), settings, None);
     if common_config.is_some() {
-        provider.meta = Some(ProviderMeta {
-            common_config_enabled: common_config,
-            ..Default::default()
+        provider.meta = Some({
+            let mut meta = ProviderMeta::default();
+            meta.common_config_enabled = common_config;
+            meta
         });
     }
     provider

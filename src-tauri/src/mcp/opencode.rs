@@ -26,7 +26,7 @@ use super::validation::validate_server_spec;
 // ============================================================================
 
 /// Check if OpenCode MCP sync should proceed
-fn should_sync_opencode_mcp() -> Result<bool, AppError> {
+pub(super) fn should_sync_opencode_mcp() -> Result<bool, AppError> {
     // Skip if OpenCode config directory doesn't exist
     let dir = opencode_config::get_opencode_dir();
     dir.try_exists().map_err(|e| AppError::io(&dir, e))

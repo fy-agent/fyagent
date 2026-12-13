@@ -150,8 +150,8 @@ Account quota observation:
 ```text
 ManagedAuthAccountQuota {
   contractVersion, accountId, provider, checkedAt,
-  status: available | unavailable | requires_reauth | native_refresh_required,
-  reasonCode?, windows: [{ windowId, remainingPercent, resetsAt? }]
+  status: available | stale | unavailable | requires_reauth | native_refresh_required,
+  reasonCode?, planSummary?, windows: [{ windowId, remainingPercent, resetsAt? }]
 }
 ```
 
@@ -168,7 +168,14 @@ refreshed, transferred, or written. Expired or missing native access returns
 remaining percent, a closed window identifier and a reset timestamp. Tokens,
 SecretRef, `quota.error`, `credential_message` and raw upstream bodies never
 enter the DTO. Non-finite utilization is skipped; a success with no usable
-window is unavailable. Subscription plan is not inferred.
+window is unavailable. A plan label must come from a recognized provider
+value. When the upstream check fails transiently, the only reusable reading
+is the last successful one for the same subject and exact grant binding.
+Return `stale` with the original timestamp and windows. An explicit plan
+change, reauthentication, removal or generation change invalidates it. Respect
+server retry times and serialize reads against refresh. Always recheck the
+grant after the request. The tray reads the same verified observation in
+memory without initiating another request or reading CLI credentials.
 
 ## 3. Contracts
 

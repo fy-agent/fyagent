@@ -196,18 +196,30 @@ impl Database {
 
     /// 删除 Skill
     pub fn delete_skill(&self, id: &str) -> Result<bool, AppError> {
-        let conn = lock_conn!(self.conn);
-        let affected = conn
-            .execute("DELETE FROM skills WHERE id = ?1", params![id])
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let affected = tx.execute("DELETE FROM skills WHERE id = ?1", params![id])?;
+        if affected > 0 {
+            Self::replace_assignment_preferences_on(&tx, true, id, &Default::default())?;
+        }
+        tx.commit()?;
         Ok(affected > 0)
     }
 
     /// 清空所有 Skills（用于迁移）
     pub fn clear_skills(&self) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
-        conn.execute("DELETE FROM skills", [])
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut query = tx.prepare("SELECT id FROM skills")?;
+        let ids = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        tx.execute("DELETE FROM skills", [])?;
+        for id in ids {
+            Self::replace_assignment_preferences_on(&tx, true, &id, &Default::default())?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

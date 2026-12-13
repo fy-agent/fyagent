@@ -2,12 +2,19 @@ import { isChangeSnapshotId } from "../../../features/change-snapshots";
 import {
   BatchSetupCommandError,
   classifyBatchSetupCommandError,
+  type CodexDraftProbeRequest,
+  type FetchModelsOptions,
   type OpenCodeSaveModelsResult,
   type ProviderMutationResult,
   type ProviderQuickSetupFailureCode,
   type ProviderSwitchResult,
   type WorkBuddySubscriptionSourceResult,
 } from "../../../features/models";
+import {
+  assertHeaderDraft,
+  hasHeaderControlChars,
+  parseHeaderSummary,
+} from "../../../features/provider-headers";
 import {
   WriteReceiptCommandError,
   isValidWriteMetadataValue,
@@ -1178,6 +1185,68 @@ function parseBatchApplyResult(
   return { outcomes };
 }
 
+const HEADER_PROVIDER_ID_REGEX = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u;
+
+function assertHeaderProviderId(providerId: string): string {
+  if (
+    typeof providerId !== "string" ||
+    !HEADER_PROVIDER_ID_REGEX.test(providerId)
+  ) {
+    throw new Error("Provider header target is invalid");
+  }
+  return providerId;
+}
+
+function assertLegacyRequestHeaders(headers: unknown): Record<string, string> {
+  if (!isRecord(headers)) {
+    throw new Error("Request headers are invalid");
+  }
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (
+      key.length === 0 ||
+      hasHeaderControlChars(key) ||
+      typeof value !== "string" ||
+      hasHeaderControlChars(value)
+    ) {
+      throw new Error("Request headers are invalid");
+    }
+    normalized[key] = value;
+  }
+  return normalized;
+}
+
+function assertCodexDraftProbeRequest(
+  request: CodexDraftProbeRequest,
+): CodexDraftProbeRequest {
+  if (
+    !isRecord(request) ||
+    !hasRequiredAndOptionalKeys(
+      request,
+      ["baseUrl", "apiKey", "modelId", "protocol", "requestHeaderDraft"],
+      ["useSession"],
+    ) ||
+    (request.useSession !== undefined &&
+      (request.useSession !== true || request.apiKey !== "")) ||
+    typeof request.baseUrl !== "string" ||
+    request.baseUrl.trim().length === 0 ||
+    typeof request.apiKey !== "string" ||
+    typeof request.modelId !== "string" ||
+    request.modelId.trim().length === 0 ||
+    (request.protocol !== "responses" && request.protocol !== "chat")
+  ) {
+    throw new Error("Codex draft probe request is invalid");
+  }
+  return {
+    baseUrl: request.baseUrl,
+    apiKey: request.apiKey,
+    modelId: request.modelId.trim(),
+    protocol: request.protocol,
+    requestHeaderDraft: assertHeaderDraft(request.requestHeaderDraft),
+    ...(request.useSession ? { useSession: true as const } : {}),
+  };
+}
+
 function assertSavedModelProbeRequest(
   request: SavedModelProbeRequest,
 ): SavedModelProbeRequest {
@@ -1345,12 +1414,45 @@ export function createModelFeaturePorts(): Pick<
         }
         return result;
       },
-      probeSavedModel: async (request: SavedModelProbeRequest) =>
-        parseSavedModelProbeResult(
-          await invoke<unknown>("probe_saved_model", {
-            request: assertSavedModelProbeRequest(request),
+      getProviderHeaderSummary: async (providerId: string) =>
+        parseHeaderSummary(
+          await invoke<unknown>("get_provider_header_summary", {
+            providerId: assertHeaderProviderId(providerId),
           }),
         ),
+      retryProviderHeaders: async () =>
+        parseHeaderSummary(await invoke<unknown>("retry_provider_headers", {})),
+      probeCodexDraft: async (request: CodexDraftProbeRequest) => {
+        const checked = assertCodexDraftProbeRequest(request);
+        return parseSavedModelProbeResult(
+          await invoke<unknown>("probe_codex_draft", {
+            baseUrl: checked.baseUrl,
+            apiKey: checked.apiKey,
+            modelId: checked.modelId,
+            protocol: checked.protocol,
+            requestHeaderDraft: checked.requestHeaderDraft,
+            ...(checked.useSession ? { useSession: true } : {}),
+          }),
+        );
+      },
+      probeSavedModel: async (
+        request: SavedModelProbeRequest,
+        requestHeaderDraft,
+      ) => {
+        const checkedRequest = assertSavedModelProbeRequest(request);
+        const checkedDraft =
+          requestHeaderDraft !== undefined
+            ? assertHeaderDraft(requestHeaderDraft)
+            : undefined;
+        return parseSavedModelProbeResult(
+          await invoke<unknown>(
+            "probe_saved_model",
+            checkedDraft !== undefined
+              ? { request: checkedRequest, requestHeaderDraft: checkedDraft }
+              : { request: checkedRequest },
+          ),
+        );
+      },
       getSummary: async (app) =>
         parseProviderSummary(
           await invoke("get_provider_summary", { app }),
@@ -1384,13 +1486,70 @@ export function createModelFeaturePorts(): Pick<
           },
         );
       },
-      fetchModels: async (baseUrl, apiKey) =>
-        parseFetchedModelRefs(
+      fetchModels: async (
+        baseUrl: string,
+        apiKey: string,
+        options?: FetchModelsOptions,
+      ) => {
+        if (options !== undefined) {
+          if (
+            !isRecord(options) ||
+            !hasRequiredAndOptionalKeys(
+              options,
+              [],
+              ["requestHeaders", "requestHeaderDraft", "useSession"],
+            )
+          ) {
+            throw new Error("Fetch models options are invalid");
+          }
+          if (
+            options.useSession !== undefined &&
+            (options.useSession !== true ||
+              apiKey !== "" ||
+              options.requestHeaders !== undefined)
+          ) {
+            throw new Error("Invalid temporary credential");
+          }
+          if (
+            options.requestHeaders !== undefined &&
+            options.requestHeaderDraft !== undefined
+          ) {
+            throw new Error(
+              "Cannot provide both requestHeaders and requestHeaderDraft",
+            );
+          }
+          if (options.requestHeaderDraft !== undefined) {
+            const checkedDraft = assertHeaderDraft(options.requestHeaderDraft);
+            return parseFetchedModelRefs(
+              await invoke<unknown>("fetch_models_for_config", {
+                baseUrl,
+                apiKey,
+                requestHeaderDraft: checkedDraft,
+                ...(options.useSession ? { useSession: true } : {}),
+              }),
+            );
+          }
+          if (options.requestHeaders !== undefined) {
+            const checkedHeaders = assertLegacyRequestHeaders(
+              options.requestHeaders,
+            );
+            return parseFetchedModelRefs(
+              await invoke<unknown>("fetch_models_for_config", {
+                baseUrl,
+                apiKey,
+                requestHeaders: checkedHeaders,
+              }),
+            );
+          }
+        }
+        return parseFetchedModelRefs(
           await invoke<unknown>("fetch_models_for_config", {
             baseUrl,
             apiKey,
+            ...(options?.useSession ? { useSession: true } : {}),
           }),
-        ),
+        );
+      },
       checkReachability: invokeReachability,
       checkModel: invokeModelProbe,
       getModelProbeStatus: invokeModelProbeStatus,
@@ -1400,13 +1559,13 @@ export function createModelFeaturePorts(): Pick<
           await import("./managedSubscriptions")
         ).managedProviderPorts.bindXaiManaged(request),
       bindManagedProxy: async (request) =>
+        (await import("./experimentalSubscriptions")).invokeBindManagedProxy(
+          request,
+        ),
+      fetchXaiManagedModels: async (accountId, scope) =>
         (
-          await import("./managedSubscriptions")
-        ).managedProviderPorts.bindManagedProxy(request),
-      fetchXaiManagedModels: async (accountId) =>
-        (
-          await import("./managedSubscriptions")
-        ).managedProviderPorts.fetchXaiManagedModels(accountId),
+          await import("./experimentalSubscriptions")
+        ).invokeFetchXaiManagedModels(accountId, scope),
     },
     workbuddy: {
       getSubscriptionSource: async () =>
@@ -1428,9 +1587,9 @@ export function createModelFeaturePorts(): Pick<
           await import("./managedSubscriptions")
         ).managedOpenCodePorts.restoreManagedProxy(),
       bindManagedProxy: async (request) =>
-        (
-          await import("./managedSubscriptions")
-        ).managedOpenCodePorts.bindManagedProxy(request),
+        (await import("./experimentalSubscriptions")).invokeBindOpenCodeManaged(
+          request,
+        ),
       getSnapshot: async () =>
         parseOpenCodeModelSnapshot(
           await invoke<unknown>("get_opencode_model_snapshot"),

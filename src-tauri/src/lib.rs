@@ -147,6 +147,7 @@ pub(crate) fn redact_known_secrets(text: &str, known_secrets: &[String]) -> Stri
 /// Exact-value redaction for user-visible error text. Unlike URL logging, a
 /// short known credential must still be hidden because the result reaches the
 /// UI rather than a diagnostic-only path.
+#[cfg(test)]
 pub(crate) fn redact_known_secrets_strict(text: &str, known_secrets: &[String]) -> String {
     redact_known_secrets_with_min_length(text, known_secrets, 1)
 }
@@ -2102,10 +2103,22 @@ pub fn run() {
             commands::cancel_change_job,
             commands::get_change_job,
             commands::list_recoverable_change_jobs,
+            commands::preview_user_config_write,
+            commands::get_write_operation_receipt,
+            commands::get_experimental_subscriptions,
+            commands::set_experimental_subscriptions_visible,
+            commands::accept_experimental_subscription,
+            commands::disconnect_experimental_subscription,
+            commands::list_experimental_subscription_bindings,
+            commands::pause_experimental_subscription,
             commands::list_change_snapshots,
             commands::preview_legacy_snapshot_cleanup,
             commands::confirm_legacy_snapshot_cleanup,
             commands::undo_change_snapshot,
+            commands::preview_assignment_write,
+            commands::apply_assignment_write,
+            commands::list_pending_assignments,
+            commands::acknowledge_assignment,
             commands::batch_toggle_skill_app,
             commands::batch_toggle_mcp_app,
             commands::get_external_agent_status,
@@ -2221,6 +2234,7 @@ pub fn run() {
             commands::set_mcp_enabled,
             // Unified MCP management
             commands::get_mcp_servers,
+            commands::probe_mcp_runtimes,
             commands::probe_remote_mcp_server,
             commands::upsert_mcp_server,
             commands::delete_mcp_server,

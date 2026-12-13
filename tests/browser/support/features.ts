@@ -2250,6 +2250,41 @@ export async function installRichTauriFeatureFixture(
             };
           case "install_skillhub":
             return [];
+          case "get_agent_installation_inventory": {
+            const agentId = String(payload.agentId);
+            const installed = agentId === "codex";
+            return {
+              contractVersion: 1,
+              inventoryId: `i1:${"a".repeat(32)}`,
+              agentId,
+              state: installed
+                ? "single"
+                : agentId === "opencode"
+                  ? "not_observed"
+                  : "unsupported",
+              candidates: installed
+                ? [
+                    {
+                      candidateId: `c1:${"b".repeat(32)}`,
+                      candidateRevision: `r1:${"c".repeat(64)}`,
+                      agentId,
+                      scope: "current_user",
+                      owner: "vendor_installer",
+                      packageKind: "app_bundle",
+                      localVersion: "1.0.0",
+                      launchEligible: true,
+                      installEligible: false,
+                      updateEligible: false,
+                      reasonCodes: [],
+                      evidenceCodes: ["bundle_identity"],
+                      locationLabel: "当前用户安装",
+                    },
+                  ]
+                : [],
+              freshDestinations: [],
+              reasonCodes: [],
+            };
+          }
           case "get_agent_install_readiness": {
             const agentId = String(payload.agentId);
             const grokCli =

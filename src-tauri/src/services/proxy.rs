@@ -723,6 +723,15 @@ impl ProxyService {
             {
                 continue;
             }
+            // A paused subscription keeps its file projection and shared
+            // listener. Only count routes that can still admit this account.
+            if !crate::services::experimental_subscriptions::allowed(
+                &self.db,
+                app.as_str(),
+                &provider,
+            ) {
+                continue;
+            }
             // OpenCode comparison needs the captured binding. Its general
             // lifecycle helper resolves (and can repair) current selection.
             let route = if app == AppType::OpenCode {
@@ -2213,7 +2222,7 @@ impl ProxyService {
             .await
             .map_err(|e| format!("检查接管状态失败: {e}"))?;
 
-        if !any_enabled {
+        if !any_enabled && !crate::services::workbuddy::subscription::needs_listener(&self.db) {
             let _ = self.db.set_live_takeover_active(false).await;
 
             if self.is_running().await {

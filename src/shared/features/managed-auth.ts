@@ -158,6 +158,7 @@ export type ManagedAuthMutationOutcome =
 
 export const MANAGED_AUTH_QUOTA_STATUSES = [
   "available",
+  "stale",
   "unavailable",
   "requires_reauth",
   "native_refresh_required",
@@ -191,7 +192,19 @@ export interface ManagedAuthQuotaWindow {
   resetsAt: string | null;
 }
 
+const ACCOUNT_PLANS = [
+  "ChatGPT Free",
+  "ChatGPT Go",
+  "ChatGPT Plus",
+  "ChatGPT Pro",
+  "ChatGPT Team",
+  "ChatGPT Business",
+  "ChatGPT Enterprise",
+  "ChatGPT Edu",
+] as const;
+
 export interface ManagedAuthAccountQuota {
+  planSummary?: (typeof ACCOUNT_PLANS)[number];
   contractVersion: typeof MANAGED_AUTH_CONTRACT_VERSION;
   accountId: string;
   provider: ManagedAuthQuotaProvider;
@@ -209,7 +222,15 @@ export interface ManagedAuthProviderSummary {
   reasonCodes: ManagedAuthReasonCode[];
 }
 
+export interface ManagedAuthBillingIdentity {
+  workspaceLabel: string;
+  memberTag: string;
+}
+
 export interface ManagedAuthAccountSummary {
+  billingIdentity?: ManagedAuthBillingIdentity;
+  proxyReady?: boolean;
+  quotaRevision?: string;
   reauthConsumers?: ManagedAuthConsumer[];
   accountId: string;
   revision: string;
@@ -561,10 +582,40 @@ function parseProviderSummary(value: unknown): ManagedAuthProviderSummary {
   };
 }
 
-function parseAccount(value: unknown): ManagedAuthAccountSummary {
+function parseBillingIdentity(
+  value: unknown,
+  accountId: string,
+): ManagedAuthBillingIdentity {
   if (
     !isRecord(value) ||
+    !hasExactKeys(value, ["workspaceLabel", "memberTag"]) ||
+    typeof value.workspaceLabel !== "string" ||
+    !/^[0-9a-f]{8}$/u.test(value.workspaceLabel) ||
+    value.memberTag !== accountId.slice(-8)
+  ) {
+    dataError();
+  }
+  return { workspaceLabel: value.workspaceLabel, memberTag: value.memberTag };
+}
+
+function parseAccount(value: unknown): ManagedAuthAccountSummary {
+  if (!isRecord(value)) dataError();
+  const hasBilling = Object.prototype.hasOwnProperty.call(
+    value,
+    "billingIdentity",
+  );
+  const hasProxy = Object.prototype.hasOwnProperty.call(value, "proxyReady");
+  if (
+    ((hasBilling || hasProxy) &&
+      value.provider !== "openai" &&
+      value.provider !== "xai") ||
+    (hasProxy && typeof value.proxyReady !== "boolean") ||
     !hasExactKeys(value, [
+      ...(hasBilling ? ["billingIdentity"] : []),
+      ...(hasProxy ? ["proxyReady"] : []),
+      ...(Object.prototype.hasOwnProperty.call(value, "quotaRevision")
+        ? ["quotaRevision"]
+        : []),
       ...(Object.prototype.hasOwnProperty.call(value, "reauthConsumers")
         ? ["reauthConsumers"]
         : []),
@@ -591,7 +642,19 @@ function parseAccount(value: unknown): ManagedAuthAccountSummary {
   ) {
     dataError();
   }
+  const accountId = parseAccountId(value.accountId);
   return {
+    ...(hasBilling
+      ? {
+          billingIdentity: parseBillingIdentity(
+            value.billingIdentity,
+            accountId,
+          ),
+        }
+      : {}),
+    ...(typeof value.proxyReady === "boolean"
+      ? { proxyReady: value.proxyReady }
+      : {}),
     ...(Object.prototype.hasOwnProperty.call(value, "reauthConsumers")
       ? {
           reauthConsumers: parseUniqueEnumList(
@@ -600,7 +663,10 @@ function parseAccount(value: unknown): ManagedAuthAccountSummary {
           ),
         }
       : {}),
-    accountId: parseAccountId(value.accountId),
+    ...(Object.prototype.hasOwnProperty.call(value, "quotaRevision")
+      ? { quotaRevision: parseRevision(value.quotaRevision) }
+      : {}),
+    accountId,
     revision: parseRevision(value.revision),
     provider: value.provider,
     login: parseBoundedText(value.login, 160),
@@ -1223,10 +1289,16 @@ export function parseManagedAuthAccountQuota(
       "status",
       "reasonCode",
       "windows",
+      ...(Object.prototype.hasOwnProperty.call(value, "planSummary")
+        ? ["planSummary"]
+        : []),
     ]) ||
     value.contractVersion !== MANAGED_AUTH_CONTRACT_VERSION ||
     value.accountId !== accountId ||
     !isOneOf(value.provider, MANAGED_AUTH_QUOTA_PROVIDERS) ||
+    (Object.prototype.hasOwnProperty.call(value, "planSummary") &&
+      (value.provider !== "openai" ||
+        !isOneOf(value.planSummary, ACCOUNT_PLANS))) ||
     !isIsoTimestamp(value.checkedAt) ||
     !isOneOf(value.status, MANAGED_AUTH_QUOTA_STATUSES) ||
     (value.reasonCode !== null &&
@@ -1245,6 +1317,10 @@ export function parseManagedAuthAccountQuota(
   if (
     (value.status === "available" &&
       (value.reasonCode !== null || windows.length === 0)) ||
+    (value.status === "stale" &&
+      (windows.length === 0 ||
+        (value.reasonCode !== "observer_unavailable" &&
+          value.reasonCode !== "refresh_rate_limited"))) ||
     (value.status === "native_refresh_required" &&
       (value.reasonCode !== null || windows.length > 0)) ||
     ((value.status === "unavailable" || value.status === "requires_reauth") &&
@@ -1259,6 +1335,9 @@ export function parseManagedAuthAccountQuota(
     checkedAt: value.checkedAt,
     status: value.status,
     reasonCode: value.reasonCode,
+    ...(isOneOf(value.planSummary, ACCOUNT_PLANS)
+      ? { planSummary: value.planSummary }
+      : {}),
     windows,
   };
 }

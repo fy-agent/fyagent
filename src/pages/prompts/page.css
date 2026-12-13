@@ -380,14 +380,6 @@
   gap: 12px;
 }
 
-.fy-prompts-dialog-description {
-  min-height: 38px;
-  max-height: 84px;
-  overflow: auto;
-  overscroll-behavior: contain;
-  resize: vertical;
-}
-
 .fy-prompts-dialog-content-field {
   display: flex;
   flex-direction: column;

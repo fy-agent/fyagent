@@ -15,7 +15,10 @@ import { EmptyState, InlineNotice, Spinner } from "../../shared/ui/primitives";
 import { AgentConfiguration } from "./AgentConfiguration";
 import { AgentDirectory } from "./AgentDirectory";
 import { AGENT_SECTION_IDS, type AgentSection } from "./agentSections";
-import { useAgentDirectoryScan } from "./useAgentDirectoryScan";
+import {
+  observeAgentDirectoryRow,
+  useAgentDirectoryScan,
+} from "./useAgentDirectoryScan";
 import "./Page.css";
 
 const FirstUseGuide = lazy(() =>
@@ -195,6 +198,10 @@ export function AgentsPage() {
           installReadiness={
             scanController.state.results[directoryEntry.agentId]
           }
+          installObservation={observeAgentDirectoryRow(
+            directoryEntry.agentId,
+            scanController.state,
+          )}
           section={section}
           keepingCurrent={searchParams.get("intent") === "keep"}
           onBack={returnToDirectory}

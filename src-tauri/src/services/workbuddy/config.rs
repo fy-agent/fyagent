@@ -669,7 +669,7 @@ fn load_config(path: &Path) -> Result<LoadedConfig, WorkBuddyError> {
     load_config_bytes(bytes)
 }
 
-fn load_config_bytes(bytes: Option<Vec<u8>>) -> Result<LoadedConfig, WorkBuddyError> {
+pub(super) fn load_config_bytes(bytes: Option<Vec<u8>>) -> Result<LoadedConfig, WorkBuddyError> {
     let Some(original_bytes) = bytes else {
         return Ok(LoadedConfig {
             exists: false,

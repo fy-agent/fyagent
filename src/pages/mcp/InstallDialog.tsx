@@ -8,7 +8,12 @@ import type {
 import { mcpInstallDestination } from "../../shared/features/helpers";
 import { MCP_IMPORT_SOURCES } from "../../shared/features/mcp";
 import { currentMcpLaunchPlatform } from "../../shared/features/mcpLaunch";
-import { redactMcpArgs, redactMcpUrl } from "../../shared/features/mcpSecurity";
+import {
+  mcpImpact,
+  requirementLabel,
+  writeScope,
+  type RuntimeCheck,
+} from "./mcpImpact";
 import {
   MCP_TARGETS,
   type McpServer,
@@ -56,12 +61,6 @@ function emptyValues(fields: readonly McpInstallField[]): McpInstallValues {
   );
 }
 
-function requirementLabel(item: McpCatalogItem): string {
-  if (item.requirements.includes("node")) return "需要 Node.js / npx";
-  if (item.requirements.includes("uv")) return "需要 uv / uvx";
-  return "无需本地运行时";
-}
-
 function isLowRiskDirectMcp(item: McpCatalogItem, overwrite: boolean): boolean {
   return (
     !overwrite &&
@@ -89,6 +88,8 @@ function initialTargetsFor(
 export function InstallDialog({
   originRef,
   item,
+  runtime,
+  installError,
   busy,
   overwrite,
   existingServer,
@@ -97,6 +98,8 @@ export function InstallDialog({
   onInstall,
 }: {
   item: McpCatalogItem;
+  runtime?: RuntimeCheck;
+  installError?: string;
   originRef?: DialogOriginRef;
   busy: boolean;
   overwrite: boolean;
@@ -156,8 +159,8 @@ export function InstallDialog({
     }
     try {
       item.build(values, chosenTargets, platform);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "安装参数校验失败");
+    } catch {
+      setError("请检查配置内容和必填项后重试。");
       return false;
     }
     setError(null);
@@ -186,21 +189,22 @@ export function InstallDialog({
       existingServer?.apps[id] && previewServer && !previewServer.apps[id],
   );
   const previewSpec = previewServer?.server;
-  const previewEnvKeys = previewSpec?.env ? Object.keys(previewSpec.env) : [];
-  const previewHeaderKeys = previewSpec?.headers
-    ? Object.keys(previewSpec.headers)
-    : [];
   const previewPlaintextHttp = isPlaintextRemoteHttpUrl(previewSpec?.url);
 
   const submit = (event: MouseEvent<HTMLButtonElement>) => {
     if (directInstall && !validateBeforeWrite()) return;
     try {
       onInstall(values, chosenTargets, event);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "安装失败");
+    } catch {
+      setError("无法添加服务，请核对配置和管理列表后重试。");
     }
   };
 
+  const close = () => {
+    setValues(emptyValues(item.fields));
+    setError(null);
+    onClose();
+  };
   const targetSummary = chosenTargets.map(skillTargetLabel).join("、");
 
   return (
@@ -210,7 +214,7 @@ export function InstallDialog({
       initialFocusRef={item.fields.length === 0 ? cancelRef : undefined}
       presentationKey={directInstall ? "direct" : step}
       onOpenChange={(next) => {
-        if (!next && !busy) onClose();
+        if (!next) close();
       }}
       title={overwrite ? `重新配置 ${item.name}` : `安装 ${item.name}`}
       description={
@@ -225,8 +229,8 @@ export function InstallDialog({
       actions={
         directInstall ? (
           <>
-            <Button ref={cancelRef} onClick={onClose} disabled={busy}>
-              取消
+            <Button ref={cancelRef} onClick={close}>
+              {busy ? "退出并在后台继续" : "取消"}
             </Button>
             <Button
               className="fy-control-button-primary"
@@ -238,8 +242,8 @@ export function InstallDialog({
           </>
         ) : picking ? (
           <>
-            <Button ref={cancelRef} onClick={onClose} disabled={busy}>
-              取消
+            <Button ref={cancelRef} onClick={close}>
+              {busy ? "退出并在后台继续" : "取消"}
             </Button>
             <Button
               className="fy-control-button-primary"
@@ -251,8 +255,8 @@ export function InstallDialog({
           </>
         ) : (
           <>
-            <Button disabled={busy} onClick={() => setStep("form")}>
-              返回
+            <Button onClick={busy ? close : () => setStep("form")}>
+              {busy ? "退出并在后台继续" : "返回"}
             </Button>
             <Button
               className="fy-control-button-primary"
@@ -265,11 +269,16 @@ export function InstallDialog({
         )
       }
     >
-      {error && <InlineNotice tone="error">{error}</InlineNotice>}
+      {(error || installError) && (
+        <InlineNotice tone="error">{error || installError}</InlineNotice>
+      )}
+      {writeScope(item) && (
+        <InlineNotice tone="warning">{writeScope(item)}</InlineNotice>
+      )}
       {picking ? (
         <>
           <p className="fy-feature-description">
-            {requirementLabel(item)} · 认证：{item.authLabel}
+            {requirementLabel(item, runtime)} · 认证：{item.authLabel}
           </p>
           {item.risk && <InlineNotice tone="warning">{item.risk}</InlineNotice>}
           <div className="fy-feature-form-grid">
@@ -365,61 +374,8 @@ export function InstallDialog({
               <dl className="fy-feature-definition">
                 <dt>目标工具</dt>
                 <dd>{targetSummary}</dd>
-                {previewSpec.command ? (
-                  <>
-                    <dt>启动命令</dt>
-                    <dd>
-                      <code className="fy-feature-code">
-                        {[
-                          previewSpec.command,
-                          ...redactMcpArgs(previewSpec.args ?? []),
-                        ].join(" ")}
-                      </code>
-                    </dd>
-                  </>
-                ) : null}
-                {previewSpec.url ? (
-                  <>
-                    <dt>远程地址</dt>
-                    <dd>
-                      <code className="fy-feature-code">
-                        {redactMcpUrl(previewSpec.url)}
-                      </code>
-                    </dd>
-                  </>
-                ) : null}
-                <dt>环境变量键名</dt>
-                <dd>
-                  {previewEnvKeys.length > 0 ? (
-                    <>
-                      {previewEnvKeys.map((key) => (
-                        <code className="fy-feature-code" key={key}>
-                          {key}
-                        </code>
-                      ))}{" "}
-                      <span className="fy-mcp-card-note">
-                        （仅显示键名，不回显敏感值）
-                      </span>
-                    </>
-                  ) : (
-                    "无"
-                  )}
-                </dd>
-                {previewHeaderKeys.length > 0 ? (
-                  <>
-                    <dt>请求头键名</dt>
-                    <dd>
-                      {previewHeaderKeys.map((key) => (
-                        <code className="fy-feature-code" key={key}>
-                          {key}
-                        </code>
-                      ))}{" "}
-                      <span className="fy-mcp-card-note">
-                        （仅显示键名，不回显敏感值）
-                      </span>
-                    </dd>
-                  </>
-                ) : null}
+                <dt>服务配置</dt>
+                <dd>{mcpImpact(previewSpec)}</dd>
               </dl>
             </section>
           ) : null}

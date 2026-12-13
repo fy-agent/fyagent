@@ -1,3 +1,8 @@
+import {
+  pendingAssignments,
+  acknowledgeAssignment,
+} from "./pendingAssignments";
+import { createAssignmentWrites, submitMatrix } from "./assignmentWrites";
 import { invoke } from "@tauri-apps/api/core";
 
 import { isChangeSnapshotId } from "../../../features/change-snapshots";
@@ -13,27 +18,64 @@ export function listChangeSnapshots(limit?: number) {
   return invoke<ChangeSnapshotSummary[]>("list_change_snapshots", { limit });
 }
 
-export function undoChangeSnapshot(
+export async function undoChangeSnapshot(
   snapshotId: string,
   forceOverwriteExternal = false,
   expectedConflictPaths?: readonly string[],
+  expectedConflictReviewId?: string,
 ) {
-  return invoke<UndoChangeSnapshotResult>("undo_change_snapshot", {
-    snapshotId,
-    forceOverwriteExternal,
-    ...(expectedConflictPaths !== undefined
-      ? { expectedConflictPaths: [...expectedConflictPaths] }
-      : {}),
-  });
+  if (
+    expectedConflictReviewId !== undefined &&
+    (!forceOverwriteExternal ||
+      !isChangeSnapshotId(expectedConflictReviewId) ||
+      !Array.isArray(expectedConflictPaths) ||
+      !expectedConflictPaths.every((path) => typeof path === "string"))
+  ) {
+    throw new Error("Invalid conflict review");
+  }
+  const result = await invoke<UndoChangeSnapshotResult>(
+    "undo_change_snapshot",
+    {
+      snapshotId,
+      forceOverwriteExternal,
+      ...(expectedConflictPaths !== undefined
+        ? { expectedConflictPaths: [...expectedConflictPaths] }
+        : {}),
+      ...(expectedConflictReviewId !== undefined
+        ? { expectedConflictReviewId }
+        : {}),
+    },
+  );
+  if (
+    result?.snapshot?.snapshotId !== snapshotId ||
+    !Array.isArray(result.conflictPaths) ||
+    !result.conflictPaths.every((path) => typeof path === "string") ||
+    (result.status !== "conflict" &&
+      result.status !== "undone" &&
+      result.status !== "already_undone") ||
+    (result.conflictReviewId !== undefined &&
+      (result.status !== "conflict" ||
+        !isChangeSnapshotId(result.conflictReviewId))) ||
+    (result.status === "conflict" &&
+      expectedConflictReviewId !== undefined &&
+      result.conflictReviewId === undefined)
+  ) {
+    throw new Error("Invalid undo receipt");
+  }
+  return result;
 }
 
 export function batchToggleSkillApp(args: BatchToggleAssignmentArgs) {
+  if (args.operations)
+    return submitMatrix("skill.bulk", args.operations, args.operationId);
   return invoke<BatchToggleAssignmentResult>("batch_toggle_skill_app", {
     ...args,
   });
 }
 
 export function batchToggleMcpApp(args: BatchToggleAssignmentArgs) {
+  if (args.operations)
+    return submitMatrix("mcp.bulk", args.operations, args.operationId);
   return invoke<BatchToggleAssignmentResult>("batch_toggle_mcp_app", {
     ...args,
   });
@@ -52,6 +94,9 @@ function fields(value: unknown): Record<string, unknown> {
 
 export function createChangeSnapshotsPort(): ChangeSnapshotsPort {
   return {
+    ...createAssignmentWrites(),
+    pendingAssignments,
+    acknowledgeAssignment,
     previewLegacyCleanup: async () => {
       const {
         previewId,

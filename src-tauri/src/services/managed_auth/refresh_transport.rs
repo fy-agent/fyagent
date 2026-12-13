@@ -10,7 +10,7 @@ pub(crate) enum SendFailure {
     RateLimited(i64),
 }
 
-fn retry_at(value: Option<&str>, now: i64) -> i64 {
+pub(crate) fn retry_at(value: Option<&str>, now: i64) -> i64 {
     let value = value.unwrap_or("").trim();
     if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) {
         return now.saturating_add(value.parse::<i64>().unwrap_or(i64::MAX).max(1));

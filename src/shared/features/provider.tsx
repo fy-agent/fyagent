@@ -1,5 +1,5 @@
 import {
-  QueryClient,
+  type QueryClient,
   QueryClientProvider,
   focusManager,
 } from "@tanstack/react-query";
@@ -14,6 +14,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { FeatureQueryClient } from "./queryReads";
 import { AppUpdaterContext } from "./app-updater";
 import { createAppUpdaterStore } from "./app-updater-store";
 import { createFeaturePorts } from "../platform/features";
@@ -45,14 +46,14 @@ const ExternalOpenContext = createContext<ExternalOpenContextValue | null>(
   null,
 );
 
-function createFeatureQueryClient(): QueryClient {
+function createFeatureQueryClient(ports: FeaturePorts): QueryClient {
   if (detectRuntime().isNative) {
     // The main WebView stays document.hidden until frontend-ready. TanStack
     // Query otherwise pauses retries on that visibility state and deadlocks
     // the native reveal watchdog.
     focusManager.setFocused(true);
   }
-  return new QueryClient({
+  return new FeatureQueryClient(ports, {
     defaultOptions: {
       queries: { staleTime: 15_000, retry: 1, refetchOnWindowFocus: false },
       mutations: { retry: 0 },
@@ -73,7 +74,7 @@ export function FeatureProvider({
   );
   const updater = useMemo(() => createAppUpdaterStore(ports), [ports]);
   useEffect(() => updater.connect(), [updater]);
-  const [queryClient] = useState(createFeatureQueryClient);
+  const queryClient = useMemo(() => createFeatureQueryClient(ports), [ports]);
   const [installTarget, setInstallTarget] = useState<SkillTargetId>("claude");
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastTimers = useRef(new Map<number, number>());

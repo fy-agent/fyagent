@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn review501_ssh_requires_handshake_and_never_echoes_local_errors() {
-        let good = connection_result(Ok((0, "FY_SSH_OK:/home/fixture".into(), String::new())));
+        let good = connection_result(Ok((0, "FY_SSH_OK:/Users/fixture".into(), String::new())));
         assert!(good.ok);
         assert!(serde_json::to_value(good).unwrap().get("reason").is_none());
         assert_eq!(

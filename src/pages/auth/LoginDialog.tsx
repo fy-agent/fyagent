@@ -678,15 +678,24 @@ export function LoginDialog({
           {session.review ? (
             <section aria-label="核对登录身份">
               <p>
-                登录成员　{session.review.memberLabel} · 成员标识{" "}
+                登录成员{"\u3000"}
+                {session.review.memberLabel} · 成员标识{" "}
                 {session.review.memberTag}
               </p>
               {session.provider === "openai" ? (
-                <p>工作区标识　{session.review.workspaceLabel}</p>
+                <p>
+                  工作区标识{"\u3000"}
+                  {session.review.workspaceLabel}
+                </p>
               ) : (
-                <p>账号标识　{session.review.workspaceLabel}</p>
+                <p>
+                  账号标识{"\u3000"}
+                  {session.review.workspaceLabel}
+                </p>
               )}
-              <p>费用归属尚未确认。请在官方页面核对工作区和付款账号。</p>
+              <p>
+                登录成功并不代表已确认费用归属。请在服务商官网核对工作区和付款账号。
+              </p>
               {!session.review.matchesExpected ? (
                 <InlineNotice tone="warning">
                   本次登录与原账号不符。请取消后改用原账号登录，或单独添加这个账号。

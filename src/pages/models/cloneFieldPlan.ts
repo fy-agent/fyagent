@@ -1,4 +1,8 @@
-import { API_PROTOCOL_LABELS, type ApiProtocol } from "../../domain/configuration/providerApi";
+import { BATCH_CONFIGURABLE_TARGETS } from "../../domain/configuration/presets/desktopPresetTemplates";
+import {
+  API_PROTOCOL_LABELS,
+  type ApiProtocol,
+} from "../../domain/configuration/providerApi";
 import type {
   BatchProviderPreviewItem,
   BatchSetupTargetId,
@@ -21,17 +25,9 @@ export interface CloneTargetFieldPlan {
   readonly isLossy: boolean;
 }
 
-const SINGLE_MODEL_TARGETS = new Set<BatchSetupTargetId>([
-  "claude",
-  "codex",
-  "grokbuild",
-]);
-
-function defaultProtocolForTarget(target: BatchSetupTargetId): ApiProtocol {
-  if (target === "claude") return "anthropic";
-  if (target === "codex" || target === "grokbuild") return "responses";
-  return "chat";
-}
+const cloneCapabilities = new Map(
+  BATCH_CONFIGURABLE_TARGETS.map((entry) => [entry.id, entry]),
+);
 
 function formatProtocol(protocol: ApiProtocol | null): string {
   if (!protocol) return "未指定";
@@ -105,7 +101,9 @@ export function buildCloneFieldPlans(
     const overwritten: string[] = [];
 
     const sourceProtocol = source?.protocol ?? null;
-    const destProtocol = defaultProtocolForTarget(item.target);
+    const capability = cloneCapabilities.get(item.target);
+    if (!capability) throw new Error("找不到目标软件，请刷新后重新选择");
+    const destProtocol = capability.defaultProtocol;
     const protocolChanged =
       sourceProtocol !== null && sourceProtocol !== destProtocol;
     if (protocolChanged) {
@@ -125,7 +123,7 @@ export function buildCloneFieldPlans(
     if (
       source &&
       source.modelCount > 1 &&
-      SINGLE_MODEL_TARGETS.has(item.target)
+      capability.modelSelection === "primary"
     ) {
       dropped.push(
         `仅同步主模型 ${item.modelId}，来源其余 ${source.modelCount - 1} 个模型列表不会带入 ${targetLabel}`,
@@ -155,10 +153,14 @@ export function buildCloneFieldPlans(
         `覆盖 ${targetLabel} 现有配置（${priorSummary || "已有第三方配置"}），写入前自动生成备份`,
       );
       if (dest.credentialSource === "oauth") {
-        overwritten.push("目标当前处于官方订阅模式，写入后活动配置将切换为第三方 API");
+        overwritten.push(
+          "目标当前处于官方订阅模式，写入后活动配置将切换为第三方 API",
+        );
       }
     } else {
-      overwritten.push(`在 ${targetLabel} 新建模型配置项（无已有第三方配置被覆盖）`);
+      overwritten.push(
+        `在 ${targetLabel} 新建模型配置项（无已有第三方配置被覆盖）`,
+      );
     }
 
     const isLossy =

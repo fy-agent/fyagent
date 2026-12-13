@@ -13,7 +13,10 @@ import {
   InlineNotice,
   Spinner,
 } from "../../ui/primitives";
-import type { ChangeSnapshotSummary } from "../change-snapshots";
+import {
+  confirmUndoConflict,
+  type ChangeSnapshotSummary,
+} from "../change-snapshots";
 import { useFeatures } from "../provider";
 import {
   formatFullTimestamp,
@@ -123,6 +126,7 @@ export function UndoConflictDialog({
 interface PendingConflict {
   snapshot: ChangeSnapshotSummary;
   conflictPaths: string[];
+  conflictReviewId?: string;
   notice: string | null;
 }
 
@@ -220,7 +224,7 @@ export function ChangeHistoryDialog({
             ? `已撤销「${updated.summary}」并恢复原配置。`
             : `「${updated.summary}」已撤销，无需重复操作。`,
       });
-      await invalidateAfterSnapshotUndo(queryClient);
+      await invalidateAfterSnapshotUndo(queryClient, updated);
     },
     [patchSnapshotInCache, queryClient],
   );
@@ -240,6 +244,7 @@ export function ChangeHistoryDialog({
         setConflict({
           snapshot: result.snapshot,
           conflictPaths: result.conflictPaths,
+          conflictReviewId: result.conflictReviewId,
           notice: null,
         });
       } catch (error) {
@@ -259,10 +264,10 @@ export function ChangeHistoryDialog({
     setForcePending(true);
     setConflictError(null);
     try {
-      const result = await ports.changeSnapshots.undo(
+      const result = await confirmUndoConflict(
+        ports.changeSnapshots,
         conflict.snapshot.snapshotId,
-        true,
-        conflict.conflictPaths,
+        conflict,
       );
       if (result.status === "undone" || result.status === "already_undone") {
         setConflict(null);
@@ -272,6 +277,7 @@ export function ChangeHistoryDialog({
       setConflict({
         snapshot: result.snapshot,
         conflictPaths: result.conflictPaths,
+        conflictReviewId: result.conflictReviewId,
         notice:
           "确认期间检测到新的外部修改，请核对更新后的文件列表后再决定是否恢复。",
       });

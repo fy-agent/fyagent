@@ -1,62 +1,164 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { featureKeys } from "@/shared/features/queries";
 import {
   act,
   fireEvent,
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
 import { WorkBuddySubscriptionSection } from "@/pages/models/WorkBuddySubscriptionSection";
 import {
   getUndoToastsSnapshot,
   resetUndoToastStore,
 } from "@/shared/features/change-snapshots-ui/undoToastStore";
+import {
+  EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+  type ExperimentalSubscriptionsSnapshot,
+} from "@/shared/features/experimental-subscriptions";
 import { FeatureProvider } from "@/shared/features/provider";
+import { featureKeys } from "@/shared/features/queries";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import { TooltipProvider } from "@/shared/ui/primitives";
+import {
+  changeJobWorkBuddyWire,
+  changePlanWorkBuddySubscriptionWire as plan,
+} from "../../fixtures/changePlans";
 import {
   managedAuthOverviewFixture,
   OPENAI_ACCOUNT_ID,
   XAI_ACCOUNT_ID,
 } from "../../fixtures/managedAuth";
-import {
-  changePlanWorkBuddySubscriptionWire as plan,
-  changeJobWorkBuddyWire,
-} from "../../fixtures/changePlans";
 
-function ExpireAccount() {
+const WORKBUDDY_SUB_SNAPSHOT_ID = "ffffffff-ffff-4fff-8fff-fffffffffff1";
+const CONSENT_ID = "44444444-4444-4444-8444-444444444444";
+const RISK_VERSION_V1 = "2026-04-v1";
+const RISK_VERSION_V2 = "2026-05-v2";
+
+function workBuddyPolicy(
+  visible = true,
+  riskVersion = RISK_VERSION_V1,
+  overrides?: Partial<
+    Record<
+      "openai" | "xai",
+      "opt_in_with_consent" | "paused_by_maintainer" | "hard_blocked"
+    >
+  >,
+): ExperimentalSubscriptionsSnapshot {
+  return {
+    visible,
+    riskVersion,
+    capabilities: [
+      {
+        provider: "openai",
+        target: "workbuddy",
+        policy: overrides?.openai ?? "opt_in_with_consent",
+      },
+      {
+        provider: "xai",
+        target: "workbuddy",
+        policy: overrides?.xai ?? "opt_in_with_consent",
+      },
+    ],
+  };
+}
+
+function eligibleOverviewFixture() {
+  const overview = managedAuthOverviewFixture();
+  overview.accounts = overview.accounts.map((account, index) => ({
+    ...account,
+    proxyReady: true,
+    billingIdentity: {
+      workspaceLabel: index === 0 ? "1000aaaa" : "2000bbbb",
+      memberTag: account.accountId.slice(-8),
+    },
+  }));
+  return overview;
+}
+
+function AuthorityControls() {
   const client = useQueryClient();
   return (
-    <button
-      onClick={() => {
-        const next = managedAuthOverviewFixture();
-        next.accounts = next.accounts.map((account) => ({
-          ...account,
-          health: "requires_reauth",
-        }));
-        client.setQueryData(featureKeys.managedAuthOverview, next);
-      }}
-    >
-      Expire account
-    </button>
+    <>
+      <button
+        onClick={() => {
+          const next = eligibleOverviewFixture();
+          next.accounts = next.accounts.map((account) => ({
+            ...account,
+            health: "requires_reauth",
+            proxyReady: false,
+          }));
+          client.setQueryData(featureKeys.managedAuthOverview, next);
+        }}
+      >
+        Expire account
+      </button>
+      <button
+        onClick={() =>
+          client.setQueryData(
+            featureKeys.managedAuthOverview,
+            eligibleOverviewFixture(),
+          )
+        }
+      >
+        Restore account
+      </button>
+      <button
+        data-testid="close-subscriptions"
+        onClick={() =>
+          client.setQueryData(
+            EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+            workBuddyPolicy(false),
+          )
+        }
+      >
+        Close subscriptions
+      </button>
+      <button
+        onClick={() => {
+          client.setQueryData(
+            EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY,
+            workBuddyPolicy(true, RISK_VERSION_V2),
+          );
+        }}
+      >
+        Upgrade risk version
+      </button>
+    </>
   );
 }
 
-const WORKBUDDY_SUB_SNAPSHOT_ID = "ffffffff-ffff-4fff-8fff-fffffffffff1";
 const elevatedPlan = {
   ...plan,
   risks: [
     ...plan.risks,
-    { code: "existing_model_ids_will_be_updated", severity: "warning" as const },
+    {
+      code: "existing_model_ids_will_be_updated",
+      severity: "warning" as const,
+    },
   ],
 };
 
-function setup(planOverride = plan) {
+function setup(
+  planOverride = plan,
+  policyOverride:
+    | ExperimentalSubscriptionsSnapshot
+    | "error" = workBuddyPolicy(),
+) {
   const ports = createBrowserFeaturePorts();
-  ports.managedAuth.getOverview = vi.fn(async () =>
-    managedAuthOverviewFixture(),
-  );
+  ports.experimentalSubscriptions.get =
+    policyOverride === "error"
+      ? vi.fn(async () => {
+          throw new Error("SENTINEL-POLICY-ERROR");
+        })
+      : vi.fn(async () => policyOverride);
+  ports.experimentalSubscriptions.accept = vi.fn(async (request) => ({
+    consentId: CONSENT_ID,
+    riskVersion: request.riskVersion,
+  }));
+  ports.managedAuth.getOverview = vi.fn(async () => eligibleOverviewFixture());
   ports.providers.fetchXaiManagedModels = vi.fn(async () => ({
     models: ["grok-test"],
     truncated: false,
@@ -103,20 +205,49 @@ function setup(planOverride = plan) {
     onUnconfirmed: vi.fn(),
     onSaved: vi.fn(),
   };
-  const view = render(
-    <FeatureProvider ports={ports}>
-      <ExpireAccount />
-      <WorkBuddySubscriptionSection {...props} />
-    </FeatureProvider>,
+  const tree = (active: boolean) => (
+    <TooltipProvider>
+      <FeatureProvider ports={ports}>
+        <AuthorityControls />
+        <WorkBuddySubscriptionSection {...props} active={active} />
+      </FeatureProvider>
+    </TooltipProvider>
   );
-  return { ports, props, view };
+  const view = render(tree(true));
+  return {
+    ports,
+    props,
+    view,
+    setActive: (active: boolean) => view.rerender(tree(active)),
+  };
 }
+
+async function confirmRisk() {
+  fireEvent.click(
+    await screen.findByRole("button", { name: "了解风险并继续" }),
+  );
+  const dialog = await screen.findByRole("dialog", {
+    name: "实验性订阅 · 风险确认",
+  });
+  fireEvent.click(within(dialog).getByRole("checkbox"));
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "确认风险并继续" }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "实验性订阅 · 风险确认" }),
+    ).toBeNull(),
+  );
+}
+
 async function chooseOpenAI() {
   fireEvent.click(await screen.findByRole("radio", { name: /ChatGPT/ }));
+  await confirmRisk();
   fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
     target: { value: "gpt-test" },
   });
 }
+
 async function previewElevated() {
   fireEvent.click(
     screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
@@ -124,19 +255,44 @@ async function previewElevated() {
   await screen.findByRole("region", { name: "保存 WorkBuddy 订阅设置" });
 }
 
-describe("WorkBuddy subscription selection and silent snapshot apply", () => {
+describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply (#507)", () => {
   beforeEach(() => {
     resetUndoToastStore();
   });
 
-  it("requires explicit selections and closes an elevated-risk preview with zero writes", async () => {
+  it("hides the positive setup form when visible=false or policy fetch fails, with zero side effects and no in-place switch", async () => {
+    const hidden = setup(plan, workBuddyPolicy(false));
+    expect(await screen.findByText(/系统与安全 → 实验功能/)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "账号订阅设置" })).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(hidden.ports.managedAuth.getOverview).not.toHaveBeenCalled();
+    expect(hidden.ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    hidden.view.unmount();
+
+    const failed = setup(plan, "error");
+    expect(await screen.findByText(/系统与安全 → 实验功能/)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "账号订阅设置" })).toBeNull();
+    expect(document.body).not.toHaveTextContent("SENTINEL-POLICY-ERROR");
+    expect(failed.ports.managedAuth.getOverview).not.toHaveBeenCalled();
+  });
+
+  it("makes zero fetch/accept/plan calls on account select before consent and requires explicit risk confirmation (AC-2)", async () => {
     const { ports, props } = setup(elevatedPlan);
-    await screen.findByRole("radio", { name: /ChatGPT/ });
+    const xaiRadio = await screen.findByRole("radio", { name: /xAI/ });
     for (const radio of screen.getAllByRole("radio"))
       expect(radio).not.toBeChecked();
     expect(
       screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
     ).toBeDisabled();
+
+    fireEvent.click(xaiRadio);
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+    expect(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("订阅模型 ID")).toBeDisabled();
+
     await chooseOpenAI();
     await previewElevated();
     expect(
@@ -146,6 +302,7 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
       modelId: "gpt-test",
       expectedRevision: "before",
       expectedBindingVersion: null,
+      consentId: CONSENT_ID,
     });
     expect(screen.getByText(/服务地址为 http:/)).toHaveTextContent(
       plan.targetProviderName,
@@ -157,6 +314,7 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
     expect(props.onEndWrite).toHaveBeenCalledOnce();
     expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("gpt-test");
   });
+
   it("rejects late catalog responses after changing account", async () => {
     const { ports } = setup();
     let resolve!: (value: { models: string[]; truncated: boolean }) => void;
@@ -166,22 +324,74 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
       }),
     );
     fireEvent.click(await screen.findByRole("radio", { name: /xAI/ }));
+    await confirmRisk();
+    await waitFor(() =>
+      expect(ports.providers.fetchXaiManagedModels).toHaveBeenCalledWith(
+        XAI_ACCOUNT_ID,
+        { target: "workbuddy", consentId: CONSENT_ID },
+      ),
+    );
     await chooseOpenAI();
     await act(async () =>
       resolve({ models: ["old-account-model"], truncated: false }),
     );
     expect(document.body).not.toHaveTextContent("old-account-model");
     expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("gpt-test");
-    expect(ports.providers.fetchXaiManagedModels).toHaveBeenCalledWith(
-      XAI_ACCOUNT_ID,
-    );
   });
+
+  it("invalidates consent and clears models when riskVersion changes or section becomes inactive (AC-3)", async () => {
+    const { setActive } = setup(elevatedPlan);
+    await chooseOpenAI();
+    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("gpt-test");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Upgrade risk version" }),
+    );
+    expect(await screen.findByText(/风险确认版本已更新/)).toBeVisible();
+    expect(screen.getByLabelText("订阅模型 ID")).toBeDisabled();
+    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
+    expect(
+      screen.getByRole("button", { name: "了解风险并继续" }),
+    ).toBeEnabled();
+
+    await confirmRisk();
+    fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
+      target: { value: "gpt-v2" },
+    });
+    setActive(false);
+    setActive(true);
+    expect(screen.getByLabelText("订阅模型 ID")).toBeDisabled();
+    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
+  });
+
+  it.each(["paused_by_maintainer", "hard_blocked"] as const)(
+    "blocks WorkBuddy subscription when policy is %s",
+    async (policy) => {
+      const { ports } = setup(
+        plan,
+        workBuddyPolicy(true, RISK_VERSION_V1, { openai: policy }),
+      );
+      fireEvent.click(await screen.findByRole("radio", { name: /ChatGPT/ }));
+      expect(
+        screen.queryByRole("button", { name: "了解风险并继续" }),
+      ).toBeNull();
+      expect(
+        screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+      ).toBeDisabled();
+      expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+      expect(
+        ports.changePlans.createWorkBuddySubscriptionPlan,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
   it("allows manual xAI input after catalog failure without leaking diagnostics", async () => {
     const { ports } = setup(elevatedPlan);
     vi.mocked(ports.providers.fetchXaiManagedModels).mockRejectedValue(
       new Error("oauth-secret-sentinel"),
     );
     fireEvent.click(await screen.findByRole("radio", { name: /xAI/ }));
+    await confirmRisk();
     await screen.findByText("无法加载模型选项");
     fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
       target: { value: "grok-manual" },
@@ -193,10 +403,12 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
       expect.objectContaining({
         accountId: XAI_ACCOUNT_ID,
         modelId: "grok-manual",
+        consentId: CONSENT_ID,
       }),
     );
     expect(document.body).not.toHaveTextContent("oauth-secret-sentinel");
   });
+
   it("auto-applies a ready non-elevated plan in one click, serializes clicks, verifies fresh source, and fires undo toast", async () => {
     const { ports, props } = setup();
     vi.mocked(ports.workbuddy.getSubscriptionSource)
@@ -244,6 +456,7 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
       }),
     ]);
   });
+
   it.each([
     "read-error",
     "wrong-account",
@@ -313,6 +526,7 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
     ).toBeDisabled();
     expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
   });
+
   it("rejects the current native label-only plan instead of inventing its service address", async () => {
     const { ports, props } = setup();
     vi.mocked(
@@ -332,17 +546,18 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
     expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
     expect(props.onEndWrite).toHaveBeenCalledOnce();
   });
+
   it("revokes confirmation when the selected account expires during preview", async () => {
     const { ports } = setup(elevatedPlan);
     await chooseOpenAI();
     await previewElevated();
     fireEvent.click(screen.getByRole("button", { name: "Expire account" }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "应用更改" })).toBeDisabled(),
+      expect(screen.queryByRole("button", { name: "应用更改" })).toBeNull(),
     );
-    fireEvent.click(screen.getByRole("button", { name: "应用更改" }));
     expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
   });
+
   it("withholds workspace success while fresh source readback is pending", async () => {
     const { ports } = setup(elevatedPlan);
     await chooseOpenAI();
@@ -378,6 +593,7 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
     await screen.findByText("WorkBuddy 订阅配置已保存");
     expect(screen.getByText("设置已保存，并已确认当前配置。")).toBeVisible();
   });
+
   it("never lets late source readback override a job refresh failure", async () => {
     const { ports, props } = setup(elevatedPlan);
     await chooseOpenAI();
@@ -416,6 +632,140 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
     expect(props.onSaved).not.toHaveBeenCalled();
     expect(props.onUnconfirmed).toHaveBeenCalled();
   });
+
+  it("策略关闭时仍保留已打开的退出确认，取消不写入", async () => {
+    const { ports, props } = setup();
+    ports.experimentalSubscriptions.disconnect = vi.fn();
+    await screen.findByRole("radio", { name: /xAI/ });
+    fireEvent.click(
+      screen.getByRole("button", { name: "退出 WorkBuddy 实验性订阅" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "退出 WorkBuddy 实验性订阅",
+    });
+    fireEvent.click(screen.getByTestId("close-subscriptions"));
+    await screen.findByText(/系统与安全 → 实验功能/);
+    expect(
+      screen.getByRole("dialog", { name: "退出 WorkBuddy 实验性订阅" }),
+    ).toBe(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(ports.experimentalSubscriptions.disconnect).not.toHaveBeenCalled();
+    expect(props.onBeginWrite).not.toHaveBeenCalled();
+  });
+
+  it("WorkBuddy 确认期间条款更新，失效窗口关闭后仍提示重新核对", async () => {
+    const { ports } = setup();
+    fireEvent.click(await screen.findByRole("radio", { name: /xAI/ }));
+    vi.mocked(ports.experimentalSubscriptions.accept).mockRejectedValueOnce({
+      code: "risk_version_mismatch",
+    });
+    vi.mocked(ports.experimentalSubscriptions.get).mockResolvedValueOnce(
+      workBuddyPolicy(true, RISK_VERSION_V2),
+    );
+    await confirmRisk();
+    expect(screen.getByText("风险确认版本已更新")).toBeVisible();
+    expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
+    expect(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).not.toHaveBeenCalled();
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+  });
+
+  it("取回预览前风险版本变化，旧预览不能自动应用", async () => {
+    const { ports, props } = setup();
+    let resolve!: (value: typeof plan) => void;
+    vi.mocked(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).mockReturnValueOnce(
+      new Promise((r) => {
+        resolve = r;
+      }),
+    );
+    await chooseOpenAI();
+    fireEvent.click(
+      screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+    );
+    await waitFor(() =>
+      expect(
+        ports.changePlans.createWorkBuddySubscriptionPlan,
+      ).toHaveBeenCalledOnce(),
+    );
+    fireEvent.click(screen.getByText("Upgrade risk version"));
+    await screen.findByText("风险确认版本已更新");
+    await act(async () => resolve(plan));
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    expect(props.onUnconfirmed).not.toHaveBeenCalled();
+    expect(props.onEndWrite).toHaveBeenCalledOnce();
+    expect(
+      screen.getByRole("button", { name: "了解风险并继续" }),
+    ).toBeEnabled();
+  });
+
+  it("读取本机订阅来源时账号失效，不再发送旧同意生成预览", async () => {
+    const { ports, props } = setup();
+    let resolve!: (
+      value: Awaited<ReturnType<typeof ports.workbuddy.getSubscriptionSource>>,
+    ) => void;
+    vi.mocked(ports.workbuddy.getSubscriptionSource).mockReturnValueOnce(
+      new Promise((r) => {
+        resolve = r;
+      }),
+    );
+    await chooseOpenAI();
+    fireEvent.click(
+      screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+    );
+    await waitFor(() =>
+      expect(ports.workbuddy.getSubscriptionSource).toHaveBeenCalledOnce(),
+    );
+    fireEvent.click(screen.getByText("Expire account"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("订阅模型 ID")).toHaveValue(""),
+    );
+    fireEvent.click(screen.getByText("Restore account"));
+    expect(
+      await screen.findByRole("button", { name: "了解风险并继续" }),
+    ).toBeDisabled();
+    await act(async () =>
+      resolve({ revision: "before", bindingVersion: null, source: null }),
+    );
+    expect(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).not.toHaveBeenCalled();
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    expect(props.onEndWrite).toHaveBeenCalledOnce();
+    expect(props.onUnconfirmed).not.toHaveBeenCalled();
+  });
+
+  it("WorkBuddy 预览因风险版本变化被拒绝时要求重新确认", async () => {
+    const { ports, props } = setup();
+    vi.mocked(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).mockRejectedValueOnce({ code: "risk_version_mismatch" });
+    await chooseOpenAI();
+    vi.mocked(ports.experimentalSubscriptions.get).mockResolvedValueOnce(
+      workBuddyPolicy(true, RISK_VERSION_V2),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+    );
+    await waitFor(() => expect(props.onEndWrite).toHaveBeenCalledOnce());
+    expect(screen.getByText("风险确认版本已更新")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "了解风险并继续" }),
+    ).toBeEnabled();
+    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    expect(props.onUnconfirmed).not.toHaveBeenCalled();
+    await confirmRisk();
+    expect(ports.experimentalSubscriptions.accept).toHaveBeenLastCalledWith(
+      expect.objectContaining({ riskVersion: RISK_VERSION_V2 }),
+    );
+    expect(screen.queryByText("风险确认版本已更新")).toBeNull();
+    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
+  });
+
   it("does not publish a late preview after unmount", async () => {
     const { ports, props, view } = setup();
     let resolve!: (value: typeof plan) => void;
@@ -441,5 +791,210 @@ describe("WorkBuddy subscription selection and silent snapshot apply", () => {
     expect(document.body).not.toHaveTextContent("设置已保存，并已确认当前配置");
     expect(document.body).not.toHaveTextContent("配置已应用");
     expect(props.onSaved).not.toHaveBeenCalled();
+  });
+});
+
+it("WorkBuddy 暂停后可独立退出，不保存普通配置或读取订阅来源", async () => {
+  const { ports, props } = setup(
+    plan,
+    workBuddyPolicy(true, RISK_VERSION_V1, {
+      openai: "paused_by_maintainer",
+      xai: "paused_by_maintainer",
+    }),
+  );
+  ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+    disconnected: true,
+    restored: true,
+  }));
+  ports.workbuddy.saveModels = vi.fn();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "退出 WorkBuddy 实验性订阅" }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "确认退出并恢复" }),
+  );
+  expect(await screen.findByText(/已退出.*并恢复原配置/)).toHaveTextContent(
+    "WorkBuddy",
+  );
+  expect(
+    ports.experimentalSubscriptions.disconnect,
+  ).toHaveBeenCalledExactlyOnceWith("workbuddy");
+  expect(props.onBeginWrite).toHaveBeenCalledOnce();
+  expect(props.onEndWrite).toHaveBeenCalledOnce();
+  expect(ports.workbuddy.getSubscriptionSource).not.toHaveBeenCalled();
+  expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
+  expect(
+    ports.changePlans.createWorkBuddySubscriptionPlan,
+  ).not.toHaveBeenCalled();
+});
+
+it("WorkBuddy 成功退出后先前选择的模型和风险确认立即失效", async () => {
+  const { ports } = setup();
+  ports.experimentalSubscriptions.disconnect = vi.fn(async () => ({
+    disconnected: true,
+    restored: true,
+  }));
+  await chooseOpenAI();
+  expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("gpt-test");
+  fireEvent.click(
+    screen.getByRole("button", { name: "退出 WorkBuddy 实验性订阅" }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "确认退出并恢复" }),
+  );
+  expect(await screen.findByText(/已退出.*并恢复原配置/)).toBeVisible();
+  await waitFor(() =>
+    expect(screen.getByLabelText("订阅模型 ID")).toBeDisabled(),
+  );
+  expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("");
+  expect(screen.getByRole("button", { name: "了解风险并继续" })).toBeEnabled();
+  expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
+});
+
+describe("WorkBuddy billing identity disambiguation and proxy eligibility (#507)", () => {
+  beforeEach(() => {
+    resetUndoToastStore();
+  });
+
+  it("disambiguates same-email, same-name, same-plan OpenAI accounts across options, risk gate, and pending plan summary", async () => {
+    const workspaceAId = `ma1:${"a".repeat(32)}`;
+    const workspaceBId = `ma1:${"b".repeat(32)}`;
+    const { ports } = setup(elevatedPlan);
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = [
+      {
+        ...overview.accounts[0],
+        accountId: workspaceAId,
+        login: "wb-shared@company.com",
+        displayName: "Shared Team",
+        planSummary: "ChatGPT Business",
+        health: "ready",
+        proxyReady: true,
+        billingIdentity: {
+          workspaceLabel: "5555aaaa",
+          memberTag: workspaceAId.slice(-8),
+        },
+      },
+      {
+        ...overview.accounts[0],
+        accountId: workspaceBId,
+        login: "wb-shared@company.com",
+        displayName: "Shared Team",
+        planSummary: "ChatGPT Business",
+        health: "ready",
+        isDefault: false,
+        proxyReady: true,
+        billingIdentity: {
+          workspaceLabel: "6666bbbb",
+          memberTag: workspaceBId.slice(-8),
+        },
+      },
+    ];
+    ports.managedAuth.getOverview = vi.fn(async () => overview);
+
+    const radioB = await screen.findByRole("radio", { name: /6666bbbb/ });
+    expect(screen.getByRole("radio", { name: /5555aaaa/ })).toBeEnabled();
+    expect(document.body).not.toHaveTextContent("wb-shared@company.com");
+    expect(document.body).toHaveTextContent("w•••@company.com");
+
+    fireEvent.click(radioB);
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+    expect(
+      ports.changePlans.createWorkBuddySubscriptionPlan,
+    ).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "了解风险并继续" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "实验性订阅 · 风险确认",
+    });
+    expect(dialog).toHaveTextContent("w•••@company.com");
+    expect(dialog).toHaveTextContent("6666bbbb");
+    expect(dialog).toHaveTextContent(workspaceBId.slice(-8));
+    expect(dialog).not.toHaveTextContent("wb-shared@company.com");
+    expect(dialog).not.toHaveTextContent("套餐 / 工作区说明");
+    fireEvent.click(within(dialog).getByRole("checkbox"));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "确认风险并继续" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "实验性订阅 · 风险确认" }),
+      ).toBeNull(),
+    );
+
+    fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
+      target: { value: "gpt-test" },
+    });
+    await previewElevated();
+    expect(document.body).not.toHaveTextContent("wb-shared@company.com");
+    expect(
+      screen.getByText(/6666bbbb.*gpt-test|gpt-test.*6666bbbb/),
+    ).toBeVisible();
+  });
+
+  it("blocks missing billingIdentity and native-only ready accounts, while allowing proxy-ready accounts despite native reauth", async () => {
+    const missingMarkerId = `ma1:${"e".repeat(32)}`;
+    const nativeOnlyId = `ma1:${"c".repeat(32)}`;
+    const proxyReadyExpiredNativeId = `ma1:${"d".repeat(32)}`;
+    const { ports } = setup(elevatedPlan);
+    const overview = managedAuthOverviewFixture();
+    overview.accounts = [
+      {
+        ...overview.accounts[0],
+        accountId: missingMarkerId,
+        login: "missing@company.com",
+        displayName: "Missing Marker",
+        health: "ready",
+        proxyReady: true,
+      },
+      {
+        ...overview.accounts[0],
+        accountId: nativeOnlyId,
+        login: "native@company.com",
+        displayName: "Native Only",
+        health: "ready",
+        proxyReady: false,
+        billingIdentity: {
+          workspaceLabel: "7777cccc",
+          memberTag: nativeOnlyId.slice(-8),
+        },
+      },
+      {
+        ...overview.accounts[0],
+        accountId: proxyReadyExpiredNativeId,
+        login: "proxy@company.com",
+        displayName: "Proxy Ready",
+        health: "requires_reauth",
+        proxyReady: true,
+        billingIdentity: {
+          workspaceLabel: "8888dddd",
+          memberTag: proxyReadyExpiredNativeId.slice(-8),
+        },
+      },
+    ];
+    ports.managedAuth.getOverview = vi.fn(async () => overview);
+
+    fireEvent.click(
+      await screen.findByRole("radio", { name: /Missing Marker/ }),
+    );
+    expect(screen.queryByRole("button", { name: "了解风险并继续" })).toBeNull();
+    expect(screen.getByText(/账号与认证/)).toBeVisible();
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("radio", { name: /7777cccc/ }));
+    expect(screen.queryByRole("button", { name: "了解风险并继续" })).toBeNull();
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+
+    const proxyRadio = screen.getByRole("radio", { name: /8888dddd/ });
+    expect(proxyRadio).toBeEnabled();
+    fireEvent.click(proxyRadio);
+    await confirmRisk();
+    fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
+      target: { value: "gpt-test" },
+    });
+    await previewElevated();
+    expect(screen.getByRole("button", { name: "应用更改" })).toBeEnabled();
   });
 });

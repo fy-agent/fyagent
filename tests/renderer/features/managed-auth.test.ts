@@ -254,6 +254,51 @@ describe("managed auth wire contract", () => {
     });
   });
 
+  it("accepts only closed billing tags and an explicit proxy readiness flag", () => {
+    const overview = managedAuthOverviewFixture();
+    const account = overview.accounts[0];
+    const billingIdentity = {
+      workspaceLabel: "1ff293a0",
+      memberTag: OPENAI_ACCOUNT_ID.slice(-8),
+    };
+    Object.assign(account, { billingIdentity, proxyReady: false });
+    expect(parseManagedAuthOverview(overview).accounts[0]).toMatchObject({
+      billingIdentity,
+      proxyReady: false,
+    });
+    for (const invalid of [
+      { ...billingIdentity, workspaceId: "private" },
+      { ...billingIdentity, workspaceLabel: "person@example.test" },
+      { ...billingIdentity, memberTag: "private-account" },
+      { ...billingIdentity, memberTag: "12345678" },
+      { workspaceLabel: "1ff293a0" },
+      null,
+    ]) {
+      Object.assign(account, { billingIdentity: invalid });
+      expect(() => parseManagedAuthOverview(overview)).toThrow(
+        "账号与认证数据不可用",
+      );
+    }
+    Object.assign(account, { billingIdentity, proxyReady: "false" });
+    expect(() => parseManagedAuthOverview(overview)).toThrow(
+      "账号与认证数据不可用",
+    );
+  });
+
+  it("accepts a separate quota revision without changing the action revision", () => {
+    const overview = managedAuthOverviewFixture();
+    const quotaRevision = `mr1:${"e".repeat(64)}`;
+    Object.assign(overview.accounts[0], { quotaRevision });
+    expect(parseManagedAuthOverview(overview).accounts[0]).toMatchObject({
+      quotaRevision,
+      revision: ACCOUNT_REVISION,
+    });
+    Object.assign(overview.accounts[0], { quotaRevision: "raw-secret" });
+    expect(() => parseManagedAuthOverview(overview)).toThrow(
+      "账号与认证数据不可用",
+    );
+  });
+
   it("binds quota DTO to the requested account and rejects leaks", () => {
     expect(
       parseManagedAuthAccountQuota(
@@ -300,6 +345,47 @@ describe("managed auth wire contract", () => {
         OPENAI_ACCOUNT_ID,
       ),
     ).toThrow("账号与认证数据不可用");
+  });
+
+  it("accepts only verified plan labels for the matching provider", () => {
+    const fresh = accountQuotaFixture(OPENAI_ACCOUNT_ID);
+    expect(
+      parseManagedAuthAccountQuota(
+        { ...fresh, planSummary: "ChatGPT Plus" },
+        OPENAI_ACCOUNT_ID,
+      ).planSummary,
+    ).toBe("ChatGPT Plus");
+    expect(() =>
+      parseManagedAuthAccountQuota(
+        { ...fresh, planSummary: "raw provider data" },
+        OPENAI_ACCOUNT_ID,
+      ),
+    ).toThrow("账号与认证数据不可用");
+    expect(() =>
+      parseManagedAuthAccountQuota(
+        { ...accountQuotaFixture(XAI_ACCOUNT_ID), planSummary: "ChatGPT Plus" },
+        XAI_ACCOUNT_ID,
+      ),
+    ).toThrow("账号与认证数据不可用");
+  });
+
+  it("accepts stale quota only with previous windows and a temporary failure", () => {
+    const stale = accountQuotaFixture(OPENAI_ACCOUNT_ID, {
+      status: "stale",
+      reasonCode: "observer_unavailable",
+    });
+    expect(parseManagedAuthAccountQuota(stale, OPENAI_ACCOUNT_ID)).toEqual(
+      stale,
+    );
+    for (const patch of [
+      { windows: [] },
+      { reasonCode: "requires_reauth" },
+      { reasonCode: null },
+    ]) {
+      expect(() =>
+        parseManagedAuthAccountQuota({ ...stale, ...patch }, OPENAI_ACCOUNT_ID),
+      ).toThrow("账号与认证数据不可用");
+    }
   });
 
   it("validates closed mutation requests before native IPC", () => {

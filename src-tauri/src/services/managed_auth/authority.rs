@@ -6,7 +6,7 @@ use std::fs::File;
 impl<B: SecretBackend> ManagedAuthService<B> {
     pub(super) fn authority_lock(&self) -> Result<File, ManagedAuthCoreError> {
         let lock = fence::open_authority_lock(&self.config_dir)?;
-        lock.lock().map_err(|_| ManagedAuthCoreError::Conflict)?;
+        fence::lock_file(&lock, true).map_err(|_| ManagedAuthCoreError::Conflict)?;
         Ok(lock)
     }
 
@@ -89,14 +89,32 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .ok_or(ManagedAuthCoreError::Stale)?;
         let c = &selected.credential;
         let state = fence::read_state(&self.secrets, c)?;
-        if !matches!(state, GrantState::Cooling { server: false, .. })
+        let GrantState::Cooling {
+            server: false,
+            retry_at,
+            attempts,
+        } = state
+        else {
+            return Err(ManagedAuthCoreError::Stale);
+        };
+        let now = chrono::Utc::now().timestamp();
+        if retry_at <= now
             || c.status != CredentialStatus::Ready
             || c.refresh_owner != RefreshOwner::Fyagent
             || request.expected_revision != pause_revision(selected, state)
         {
             return Err(ManagedAuthCoreError::Stale);
         }
-        self.publish_grant_state(c, state, GrantState::Active)?;
+        // Only release the wait. A previously rejected token still needs replacement.
+        self.publish_grant_state(
+            c,
+            state,
+            GrantState::Cooling {
+                retry_at: now,
+                attempts,
+                server: false,
+            },
+        )?;
         drop(lock);
         Ok(self.mutation_result(ManagedAuthMutationOutcome::Completed, None))
     }

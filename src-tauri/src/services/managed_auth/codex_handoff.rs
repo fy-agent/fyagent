@@ -85,7 +85,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .truncate(false)
             .open(path)
             .map_err(|_| UNKNOWN)?;
-        lock.try_lock().map_err(|_| Reason::OperationConflict)?;
+        fence::lock_file(&lock, false).map_err(|_| Reason::OperationConflict)?;
         Ok(lock)
     }
 
@@ -158,7 +158,13 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             token_type: Some("Bearer".into()),
             granted_scopes: Vec::new(),
             issued_at: Some(chrono::Utc::now().timestamp()),
-            expires_at: None,
+            expires_at: if previous.access_token() == Some(document.access_token()) {
+                previous.expires_at()
+            } else {
+                crate::services::managed_auth::providers::openai::native_access_expiry(
+                    document.access_token(),
+                )
+            },
         })
         .map_err(|e| e.reason_code())?;
         bundle
@@ -356,11 +362,6 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             generation: bundle.generation(),
             version: SecretVersion::generate().as_str().into(),
         });
-        if let (Some(bundle), Some(next)) = (&rotation, &next) {
-            let token = bundle.refresh_token().ok_or(STALE)?;
-            let version = SecretVersion::parse(&next.version).map_err(|_| STALE)?;
-            fence::claim_rotation(&self.secrets, token, &version).map_err(|_| STALE)?;
-        }
         let intent = Intent {
             operation: uuid::Uuid::new_v4(),
             home: target::identity(&home)?,
@@ -397,6 +398,16 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .map_err(|e| e.reason_code())?;
         if let (Some(bundle), Some(next), Some(old)) = (rotation, intent.rotated.as_ref(), outgoing)
         {
+            let token = bundle.refresh_token().ok_or(STALE)?;
+            let previous = self
+                .readback_bundle(&old.secret_handle)
+                .map_err(|_| Reason::SecretUnavailable)?;
+            if !bundle_matches_credential(&previous, old) {
+                return Err(STALE);
+            }
+            if previous.refresh_token() != Some(token) {
+                fence::claim_native_rotation(&self.secrets, token, old).map_err(|_| STALE)?;
+            }
             let handle = SecretHandle::new(
                 old.secret_handle.secret_ref().clone(),
                 SecretVersion::parse(&next.version).map_err(|_| STALE)?,

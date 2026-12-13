@@ -9,9 +9,21 @@ fn revision() -> Option<String> {
 
 pub(super) fn bind_request(identity: &str, model: &str) -> BindOpenCodeManagedProxyRequest {
     BindOpenCodeManagedProxyRequest {
+        consent_id: None,
         account_id: identity.into(),
         model_id: model.into(),
         expected_revision: revision(),
+    }
+}
+
+pub(super) fn consented_bind_request(
+    identity: &str,
+    model: &str,
+    consent_id: &str,
+) -> BindOpenCodeManagedProxyRequest {
+    BindOpenCodeManagedProxyRequest {
+        consent_id: Some(consent_id.into()),
+        ..bind_request(identity, model)
     }
 }
 
@@ -63,6 +75,7 @@ fn subscription_opencode_request_requires_explicit_revision_and_closed_keys() {
 fn subscription_opencode_snapshot_undo_restores_native_selection_and_listener() {
     let (_home, _guard, state, auth) = fixture();
     let selected = seed_provider(&auth, "selected", ManagedAuthProvider::Openai);
+    let consent = grant(&state, &selected.identity_id, "opencode");
     let (path, original, auth_path, auth_bytes) = write_native();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _entered = runtime.enter();
@@ -71,13 +84,20 @@ fn subscription_opencode_snapshot_undo_restores_native_selection_and_listener() 
         ProviderService::bind_opencode_managed_proxy(
             &state,
             &auth,
-            bind_request(&selected.identity_id, "selected-model"),
+            consented_bind_request(&selected.identity_id, "selected-model", &consent),
         )
         .unwrap()
     };
     let bound = bind();
     assert!(runtime.block_on(state.proxy_service.is_running()));
     assert!(bind().snapshot_id.is_none());
+    runtime
+        .block_on(crate::mode::controller::exit(&state, &AppType::Claude))
+        .unwrap();
+    assert!(
+        runtime.block_on(state.proxy_service.is_running()),
+        "a mode change stopped OpenCode"
+    );
     let undo = crate::services::change_snapshot::undo(
         bound.snapshot_id.as_deref().unwrap(),
         false,
@@ -106,6 +126,7 @@ fn subscription_opencode_both_sources_revision_isolation_secret_free_and_restore
         let (_home, _guard, state, auth) = fixture();
         let selected = seed_provider(&auth, "selected", source);
         let other = seed_provider(&auth, "other", source);
+        let selected_consent = grant(&state, &selected.identity_id, "opencode");
         let (path, original, auth_path, auth_bytes) = write_native();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
@@ -114,7 +135,7 @@ fn subscription_opencode_both_sources_revision_isolation_secret_free_and_restore
         let bound = ProviderService::bind_opencode_managed_proxy(
             &state,
             &auth,
-            bind_request(&selected.identity_id, "selected-model"),
+            consented_bind_request(&selected.identity_id, "selected-model", &selected_consent),
         )
         .unwrap();
         assert!(bound.activated && !bound.already_bound);
@@ -191,7 +212,8 @@ fn subscription_opencode_both_sources_revision_isolation_secret_free_and_restore
             serde_json::to_value(&row.meta).unwrap()
         );
         assert_eq!(std::fs::read(&auth_path).unwrap(), auth_bytes);
-        let mut stale = bind_request(&selected.identity_id, "selected-model");
+        let mut stale =
+            consented_bind_request(&selected.identity_id, "selected-model", &selected_consent);
         stale.expected_revision = before_revision;
         assert!(matches!(
             ProviderService::bind_opencode_managed_proxy(&state, &auth, stale),
@@ -200,14 +222,15 @@ fn subscription_opencode_both_sources_revision_isolation_secret_free_and_restore
         let again = ProviderService::bind_opencode_managed_proxy(
             &state,
             &auth,
-            bind_request(&selected.identity_id, "selected-model"),
+            consented_bind_request(&selected.identity_id, "selected-model", &selected_consent),
         )
         .unwrap();
         assert!(again.already_bound);
+        let other_consent = grant(&state, &other.identity_id, "opencode");
         let next = ProviderService::bind_opencode_managed_proxy(
             &state,
             &auth,
-            bind_request(&other.identity_id, "other-model"),
+            consented_bind_request(&other.identity_id, "other-model", &other_consent),
         )
         .unwrap();
         assert_ne!(next.provider_id, bound.provider_id);
@@ -268,14 +291,15 @@ fn activate_target(
     account: &str,
     model: &str,
 ) -> Result<crate::services::provider::BindManagedProxyResult, BindXaiManagedError> {
+    let consent = grant(state, account, app);
     if app == "opencode" {
         return ProviderService::bind_opencode_managed_proxy(
             state,
             auth,
-            bind_request(account, model),
+            consented_bind_request(account, model, &consent),
         );
     }
-    let mut req = request(app, account);
+    let mut req = consented_request(app, account, &consent);
     req.model_id = model.into();
     let bound = ProviderService::bind_managed_proxy(state, auth, req)?;
     if app == "codex" {
@@ -870,48 +894,53 @@ fn subscription_opencode_api_writer_and_backup_compensation_are_isolated() {
 fn subscription_opencode_invalid_admission_backup_and_commit_failures_do_not_mutate() {
     let (_home, _guard, state, auth) = fixture();
     let selected = seed(&auth, "selected");
+    let consent = grant(&state, &selected.identity_id, "opencode");
     let (path, original, _, _) = write_native();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _entered = runtime.enter();
     ephemeral(&runtime, &state);
-    for (account, model, expected_revision) in [
-        ("missing".to_string(), "model".to_string(), revision()),
-        (
-            selected.identity_id.to_uppercase(),
-            "model".into(),
-            revision(),
-        ),
-        (
-            selected.identity_id.clone(),
-            "invalid/model".into(),
-            revision(),
-        ),
-        (
-            selected.identity_id.clone(),
-            "model".into(),
-            Some("bad-revision".into()),
-        ),
+    // Missing or non-matching account IDs cannot receive consent and stop at the policy gate.
+    for account in ["missing".to_string(), selected.identity_id.to_uppercase()] {
+        assert!(matches!(
+            ProviderService::bind_opencode_managed_proxy(
+                &state,
+                &auth,
+                BindOpenCodeManagedProxyRequest {
+                    consent_id: None,
+                    account_id: account,
+                    model_id: "model".into(),
+                    expected_revision: revision(),
+                }
+            ),
+            Err(BindXaiManagedError::ExperimentalSubscriptionPolicyBlocked)
+        ));
+    }
+    for (model, expected_revision) in [
+        ("invalid/model".to_string(), revision()),
+        ("model".into(), Some("bad-revision".into())),
     ] {
         assert!(matches!(
             ProviderService::bind_opencode_managed_proxy(
                 &state,
                 &auth,
                 BindOpenCodeManagedProxyRequest {
-                    account_id: account,
+                    consent_id: Some(consent.clone()),
+                    account_id: selected.identity_id.clone(),
                     model_id: model,
-                    expected_revision
+                    expected_revision,
                 }
             ),
             Err(BindXaiManagedError::InvalidRequest)
         ));
     }
+    // Generic bind_managed_proxy never registers OpenCode and blocks before request parsing even with OpenCode consent.
     assert!(matches!(
         ProviderService::bind_managed_proxy(
             &state,
             &auth,
-            request("opencode", &selected.identity_id)
+            consented_request("opencode", &selected.identity_id, &consent)
         ),
-        Err(BindXaiManagedError::InvalidRequest)
+        Err(BindXaiManagedError::ExperimentalSubscriptionPolicyBlocked)
     ));
     let backup = crate::opencode_config::get_opencode_dir().join("opencode.json.backup");
     std::fs::create_dir(&backup).unwrap();
@@ -919,7 +948,7 @@ fn subscription_opencode_invalid_admission_backup_and_commit_failures_do_not_mut
         ProviderService::bind_opencode_managed_proxy(
             &state,
             &auth,
-            bind_request(&selected.identity_id, "model")
+            consented_bind_request(&selected.identity_id, "model", &consent)
         ),
         Err(BindXaiManagedError::ApplyFailedRolledBack)
     ));
@@ -929,7 +958,7 @@ fn subscription_opencode_invalid_admission_backup_and_commit_failures_do_not_mut
         ProviderService::bind_opencode_managed_proxy(
             &state,
             &auth,
-            bind_request(&selected.identity_id, "model")
+            consented_bind_request(&selected.identity_id, "model", &consent)
         ),
         Err(BindXaiManagedError::ApplyFailedRolledBack)
     ));
@@ -947,6 +976,7 @@ fn subscription_opencode_invalid_admission_backup_and_commit_failures_do_not_mut
 fn subscription_opencode_concurrent_revision_admission_only_commits_one_selection() {
     let (_home, _guard, state, auth) = fixture();
     let selected = seed(&auth, "selected");
+    let consent = grant(&state, &selected.identity_id, "opencode");
     write_native();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _entered = runtime.enter();
@@ -955,11 +985,12 @@ fn subscription_opencode_concurrent_revision_admission_only_commits_one_selectio
     let start = Arc::new(std::sync::Barrier::new(3));
     let mut jobs = Vec::new();
     for model in ["first", "second"] {
-        let (state, auth, start, account, revision, handle) = (
+        let (state, auth, start, account, consent, revision, handle) = (
             state.clone(),
             auth.clone(),
             start.clone(),
             selected.identity_id.clone(),
+            consent.clone(),
             captured_revision.clone(),
             runtime.handle().clone(),
         );
@@ -970,6 +1001,7 @@ fn subscription_opencode_concurrent_revision_admission_only_commits_one_selectio
                 &state,
                 &auth,
                 BindOpenCodeManagedProxyRequest {
+                    consent_id: Some(consent),
                     account_id: account,
                     model_id: model.into(),
                     expected_revision: revision,
@@ -998,6 +1030,7 @@ fn subscription_opencode_concurrent_revision_admission_only_commits_one_selectio
 fn subscription_opencode_stop_restart_and_crash_restore_preserve_native_bytes() {
     let (_home, _guard, state, auth) = fixture();
     let selected = seed(&auth, "selected");
+    let consent = grant(&state, &selected.identity_id, "opencode");
     let (path, original, auth_path, auth_bytes) = write_native();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _entered = runtime.enter();
@@ -1005,7 +1038,7 @@ fn subscription_opencode_stop_restart_and_crash_restore_preserve_native_bytes() 
     ProviderService::bind_opencode_managed_proxy(
         &state,
         &auth,
-        bind_request(&selected.identity_id, "model"),
+        consented_bind_request(&selected.identity_id, "model", &consent),
     )
     .unwrap();
     let projected = std::fs::read(&path).unwrap();
@@ -1050,6 +1083,7 @@ fn subscription_managed_shutdown_and_transaction_rollback_refuse_external_edits(
         for fail_during_commit in [false, true] {
             let (_home, _guard, state, auth) = fixture();
             let selected = seed(&auth, "selected");
+            let consent = grant(&state, &selected.identity_id, app);
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
             ephemeral(&runtime, &state);
@@ -1085,13 +1119,13 @@ fn subscription_managed_shutdown_and_transaction_rollback_refuse_external_edits(
                 ProviderService::bind_opencode_managed_proxy(
                     &state,
                     &auth,
-                    bind_request(&selected.identity_id, "model"),
+                    consented_bind_request(&selected.identity_id, "model", &consent),
                 )
             } else if app == "codex" {
                 let bound = ProviderService::bind_managed_proxy(
                     &state,
                     &auth,
-                    request(app, &selected.identity_id),
+                    consented_request(app, &selected.identity_id, &consent),
                 )
                 .unwrap();
                 let provider = state
@@ -1107,7 +1141,7 @@ fn subscription_managed_shutdown_and_transaction_rollback_refuse_external_edits(
                 ProviderService::bind_managed_proxy(
                     &state,
                     &auth,
-                    request(app, &selected.identity_id),
+                    consented_request(app, &selected.identity_id, &consent),
                 )
             };
             if fail_during_commit {
@@ -1223,4 +1257,45 @@ fn subscription_opencode_native_editor_round_trip_preserves_unrelated_changes() 
     expected["provider"]["ordinary"] = edited["provider"]["ordinary"].clone();
     assert_eq!(read(), expected);
     assert_eq!(std::fs::read(&auth_path).unwrap(), native_auth);
+}
+
+#[path = "subscription_gate_tests.rs"]
+mod gate_tests;
+
+#[test]
+#[serial]
+fn gate507_exit_restores_only_the_offline_opencode_slot() {
+    use crate::services::experimental_subscriptions as gate;
+    let (_home, _guard, state, auth) = fixture();
+    let selected = seed(&auth, "selected");
+    let (path, original, auth_path, original_auth) = write_native();
+    assert!(gate::disconnect(&state, "gemini").is_err());
+    assert!(!gate::disconnect(&state, "opencode").unwrap().disconnected);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    ephemeral(&rt, &state);
+    let mut request = bind_request(&selected.identity_id, "model");
+    let id = gate::grant_for_test(&state.db, &selected.identity_id, "opencode");
+    request.consent_id = Some(id.clone());
+    ProviderService::bind_opencode_managed_proxy(&state, &auth, request).unwrap();
+    let other = gate::grant_for_test(&state.db, &selected.identity_id, "codex");
+    rt.block_on(state.proxy_service.stop()).unwrap();
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let added = json!({"npm":"@ai-sdk/openai","models":{"later":{"name":"Later"}}});
+    config["provider"]["later"] = added.clone();
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let result = gate::disconnect(&state, "opencode").unwrap();
+    assert!(result.disconnected && result.restored);
+    assert!(!rt.block_on(state.proxy_service.is_running()));
+    assert!(gate::require(&state.db, &selected.identity_id, "opencode", Some(&id)).is_err());
+    assert!(gate::require(&state.db, &selected.identity_id, "codex", Some(&other)).is_ok());
+    let mut expected = original_config();
+    expected["provider"]["later"] = added;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(std::fs::read(&auth_path).unwrap(), original_auth);
+    assert!(state.db.get_live_backup_sync("opencode").unwrap().is_none());
 }

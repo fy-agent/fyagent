@@ -651,6 +651,7 @@ where
                 ManagedAuthReasonCode::Cancelled,
             ));
         }
+        let issued_at = Utc::now().timestamp();
         let identity_res = extract_identity(&grant);
         let mut identity = identity_res.map_err(map_openai_reason)?;
         let verified = identity.tenant.starts_with("member-v2:");
@@ -705,9 +706,10 @@ where
                     access_token: Some(Zeroizing::new(grant.access_token.clone())),
                     refresh_token: grant.refresh_token.clone().map(Zeroizing::new),
                     id_token: grant.id_token.clone().map(Zeroizing::new),
+                    access_expires_at: super::service::exchange_expiry(issued_at, grant.expires_in),
                     desired_status: CredentialStatus::Ready,
                     refresh_owner: RefreshOwner::Fyagent,
-                    authenticated_at: chrono::Utc::now().timestamp(),
+                    authenticated_at: issued_at,
                     // Saving a login never authorizes changing the default billing identity.
                     make_default: false,
                 },
@@ -1179,6 +1181,21 @@ mod tests {
         let rows = service.repository.list_all_credentials().expect("rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].credential.purpose, CredentialPurpose::CodexNative);
+        let expiry = rows[0]
+            .credential
+            .access_expires_at
+            .expect("access expiry returned by exchange");
+        assert!((3500..=3600).contains(&(expiry - chrono::Utc::now().timestamp())));
+        assert_eq!(
+            service
+                .readback_bundle(&rows[0].credential.secret_handle)
+                .unwrap()
+                .expires_at(),
+            Some(expiry)
+        );
+        service
+            .assert_exchange_quota(&rows[0].credential.identity_id)
+            .await;
         let json = serde_json::to_string(&finished)
             .unwrap()
             .to_ascii_lowercase();
@@ -1301,6 +1318,7 @@ mod tests {
                 access_token: None,
                 refresh_token: Some(Zeroizing::new("proxy-refresh".into())),
                 id_token: None,
+                access_expires_at: None,
                 desired_status: CredentialStatus::Ready,
                 refresh_owner: RefreshOwner::Fyagent,
                 authenticated_at: 1_700_000_000,
@@ -1322,6 +1340,7 @@ mod tests {
                 access_token: None,
                 refresh_token: Some(Zeroizing::new("codex-refresh".into())),
                 id_token: None,
+                access_expires_at: None,
                 desired_status: CredentialStatus::Ready,
                 refresh_owner: RefreshOwner::Fyagent,
                 authenticated_at: 1_700_000_000,

@@ -2,6 +2,7 @@ import { errorMessage } from "../../shared/features/helpers";
 import {
   MANAGED_AUTH_QUOTA_WINDOW_IDS,
   parseManagedAuthCommandError,
+  type ManagedAuthAccountQuota,
   type ManagedAuthAccountSummary,
   type ManagedAuthConnectionAction,
   type ManagedAuthConnectionState,
@@ -307,6 +308,48 @@ export function formatManagedAuthQuotaWindow(
     ? `，${formatAuthenticatedAt(window.resetsAt)} 重置`
     : "";
   return `${managedAuthQuotaWindowLabel(window.windowId)}剩余 ${window.remainingPercent}%${reset}`;
+}
+
+export function accountQuotaCopy({
+  quota,
+  pending,
+  reason,
+  compact = false,
+}: {
+  quota: ManagedAuthAccountQuota | null;
+  pending: boolean;
+  reason: ManagedAuthReasonCode | null;
+  compact?: boolean;
+}): string {
+  if (quota?.status === "available" || quota?.status === "stale") {
+    const stale =
+      quota.status === "stale" ||
+      reason !== null ||
+      Date.now() - Date.parse(quota.checkedAt) >= 900_000;
+    const windows = compact
+      ? quota.windows
+          .slice(0, 3)
+          .map((window) =>
+            formatManagedAuthQuotaWindow({ ...window, resetsAt: null }),
+          )
+          .join(" · ")
+      : quota.windows.map(formatManagedAuthQuotaWindow).join("；");
+    return stale ? `已过时 · ${windows}` : windows;
+  }
+  if (quota?.status === "native_refresh_required") {
+    return "请重新登录以读取额度";
+  }
+  if (quota?.status === "requires_reauth" || reason === "requires_reauth") {
+    return "登录已失效，请重新登录。";
+  }
+  if (pending && quota === null) return "正在读取额度";
+  if (
+    quota?.reasonCode === "refresh_rate_limited" ||
+    reason === "refresh_rate_limited"
+  ) {
+    return "查询频繁，请稍后再试";
+  }
+  return "暂不可查";
 }
 
 const accountHealthRank: Record<ManagedAuthHealth, number> = {

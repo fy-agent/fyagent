@@ -37,6 +37,10 @@ pub struct ObservedInstalledSkill {
     skill: InstalledSkill,
     read_only: bool,
     read_only_targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_revision: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    preconfigured_targets: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -53,6 +57,10 @@ pub fn get_installed_skills(
     app_state: State<'_, AppState>,
 ) -> Result<Vec<ObservedInstalledSkill>, String> {
     let skills = SkillService::get_all_installed(&app_state.db).map_err(|e| e.to_string())?;
+    let prefs = app_state
+        .db
+        .assignment_preferences()
+        .map_err(|_| "暂时无法读取 Skill 预配置".to_owned())?;
     Ok(skills
         .into_iter()
         .map(|skill| {
@@ -62,6 +70,18 @@ pub fn get_installed_skills(
                 .is_some_and(|path| SkillService::observed_read_only(std::path::Path::new(path)));
             let read_only_targets = SkillService::observed_read_only_targets(&skill.directory);
             ObservedInstalledSkill {
+                preconfigured_targets: crate::app_config::SkillTargetId::all()
+                    .filter(|t| {
+                        crate::services::batch_toggle::preferences::selected(
+                            &prefs,
+                            true,
+                            &skill.id,
+                            t.as_str(),
+                        )
+                    })
+                    .map(|t| t.as_str().to_string())
+                    .collect(),
+                source_revision: SkillService::assignment_source_revision(&skill).ok(),
                 skill,
                 read_only,
                 read_only_targets,

@@ -9,6 +9,7 @@ fn subscription_401_replays_once_with_same_lineage_and_never_uses_default_accoun
             let (_home, _guard, state, auth) = fixture();
             let selected = seed_provider(&auth, "selected", provider);
             seed_provider(&auth, "other-default", provider);
+            let consent = grant(&state, &selected.identity_id, "claude");
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
             let mut global = runtime
@@ -22,7 +23,7 @@ fn subscription_401_replays_once_with_same_lineage_and_never_uses_default_accoun
             let binding = ProviderService::bind_managed_proxy(
                 &state,
                 &auth,
-                request("claude", &selected.identity_id),
+                consented_request("claude", &selected.identity_id, &consent),
             )
             .unwrap();
             let port = runtime
@@ -186,10 +187,11 @@ fn subscription_observation_distinguishes_saved_stopped_adopted_and_unknown() {
     runtime
         .block_on(state.db.update_global_proxy_config(global))
         .unwrap();
+    let consent = grant(&state, &selected.identity_id, "claude");
     let binding = ProviderService::bind_managed_proxy(
         &state,
         &auth,
-        request("claude", &selected.identity_id),
+        consented_request("claude", &selected.identity_id, &consent),
     )
     .unwrap();
     assert_eq!(
@@ -280,6 +282,18 @@ fn subscription_observation_distinguishes_saved_stopped_adopted_and_unknown() {
         Some(false)
     );
     std::fs::write(&path, owned).unwrap();
+    // The physical projection and shared listener remain after Pause.
+    assert!(
+        crate::services::experimental_subscriptions::pause(&state, "claude")
+            .unwrap()
+            .paused
+    );
+    assert_eq!(
+        state
+            .proxy_service
+            .observe_managed_account_route("xai_oauth", "selected", true),
+        Some(false)
+    );
     runtime
         .block_on(state.proxy_service.stop_with_restore())
         .unwrap();
@@ -298,13 +312,18 @@ fn subscription_opencode_responses_stream_json_tool_roundtrip_and_no_api_key_fal
         let (_home, _guard, state, auth) = fixture();
         let selected = seed_provider(&auth, "selected", source);
         seed_provider(&auth, "default-other-account", source);
+        let consent = grant(&state, &selected.identity_id, "opencode");
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
         super::opencode_tests::ephemeral(&runtime, &state);
         let bound = ProviderService::bind_opencode_managed_proxy(
             &state,
             &auth,
-            super::opencode_tests::bind_request(&selected.identity_id, "selected-model"),
+            super::opencode_tests::consented_bind_request(
+                &selected.identity_id,
+                "selected-model",
+                &consent,
+            ),
         )
         .unwrap();
         let port = runtime

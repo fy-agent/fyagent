@@ -112,6 +112,7 @@ fn classify_http_failure(status: u16) -> ProbeVerdict {
     }
 }
 
+#[cfg(test)]
 pub async fn probe_saved_model(
     state: &AppState,
     request: SavedModelProbeRequest,

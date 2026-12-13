@@ -12,7 +12,13 @@ pub(crate) struct ManagedSnapshotDomain<'a>(pub &'a AppState);
 impl ManagedSnapshotDomain<'_> {
     fn owner(&self, record: &Value) -> Result<Box<dyn SnapshotDomain + '_>, AppError> {
         match record.get("kind").and_then(Value::as_str) {
+            Some("configWrite") => Ok(Box::new(
+                crate::services::change_snapshot::config_write::ConfigWriteDomain(self.0),
+            )),
             Some("provider") => Ok(Box::new(ProviderDomain(self.0))),
+            Some("assignmentPreference") => Ok(Box::new(
+                crate::services::batch_toggle::preferences::Domain(&self.0.db),
+            )),
             Some("skillAssignment") => Ok(Box::new(SkillAssignmentDomain(&self.0.db))),
             Some("mcpAssignment") => Ok(Box::new(McpAssignmentDomain(self.0))),
             _ => Err(AppError::Config("未知变更类型，无法安全撤销".to_owned())),

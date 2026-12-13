@@ -1,3 +1,4 @@
+import { writeConfig } from "./configWrites";
 import { invoke } from "@tauri-apps/api/core";
 
 import type { FeaturePorts } from "../../../features/ports";
@@ -14,6 +15,7 @@ import {
 import {
   MCP_IMPORT_SOURCES,
   REMOTE_MCP_PROBE_CATEGORIES,
+  isValidMcpPreconfiguredTargets,
   type McpImportReport,
   type McpImportSourceId,
   type McpServersMap,
@@ -165,6 +167,8 @@ function parseMcpImportReport(
 
 function parseMcpSourceMetadata(value: McpServersMap): McpServersMap {
   for (const server of Object.values(value)) {
+    if (!isValidMcpPreconfiguredTargets(server.preconfiguredTargets))
+      throw new Error("无法核对预配置，请刷新后重试");
     if (
       server.sources !== undefined &&
       (!Array.isArray(server.sources) ||
@@ -248,10 +252,39 @@ export function createSimpleFeaturePorts(): Pick<
         invoke("install_skills_from_zip", { filePath, currentApp }),
     },
     mcp: {
+      probeRuntimes: async () => {
+        const raw = await invoke<unknown>("probe_mcp_runtimes");
+        if (
+          !raw ||
+          typeof raw !== "object" ||
+          !("node" in raw) ||
+          !("npx" in raw) ||
+          typeof raw.node !== "boolean" ||
+          typeof raw.npx !== "boolean"
+        )
+          throw new Error("暂时无法核对本机环境");
+        return { node: raw.node, npx: raw.npx };
+      },
+      create: async (server) => {
+        await writeConfig("mcp.upsert", { server, createOnly: true }, (write) =>
+          invoke<unknown>("upsert_mcp_server", {
+            server,
+            createOnly: true,
+            write,
+          }),
+        );
+      },
       getAll: async () =>
         parseMcpSourceMetadata(await invoke<McpServersMap>("get_mcp_servers")),
-      upsert: (server) => invoke("upsert_mcp_server", { server }),
-      delete: (id) => invoke("delete_mcp_server", { id }),
+      upsert: async (server) => {
+        await writeConfig("mcp.upsert", { server }, (write) =>
+          invoke<unknown>("upsert_mcp_server", { server, write }),
+        );
+      },
+      delete: (id) =>
+        writeConfig("mcp.delete", { id }, (write) =>
+          invoke<unknown>("delete_mcp_server", { id, write }),
+        ),
       toggleApp: (serverId, app, enabled) =>
         invoke("toggle_mcp_app", { serverId, app, enabled }),
       importFromApps: async (selection) => {

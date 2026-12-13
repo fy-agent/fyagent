@@ -1,3 +1,4 @@
+pub(crate) mod auth_fence;
 pub(crate) mod backup_storage;
 pub(crate) mod balance;
 pub(crate) mod batch_toggle;
@@ -12,8 +13,8 @@ pub(crate) mod database_restore;
 pub mod delivery_contract;
 pub(crate) mod env_checker;
 pub(crate) mod env_manager;
+pub(crate) mod experimental_subscriptions;
 pub(crate) mod external_agents;
-pub(crate) mod auth_fence;
 pub(crate) mod managed_auth;
 pub(crate) mod mcp;
 pub(crate) mod mcp_remote_probe;

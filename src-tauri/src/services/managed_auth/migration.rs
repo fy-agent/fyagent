@@ -33,6 +33,7 @@ pub(crate) struct LegacyCredentialInput {
     pub(crate) display_name: Option<String>,
     pub(crate) avatar_url: Option<String>,
     pub(crate) access_token: Option<Zeroizing<String>>,
+    pub(crate) access_expires_at: Option<i64>,
     pub(crate) refresh_token: Option<Zeroizing<String>>,
     pub(crate) id_token: Option<Zeroizing<String>>,
     pub(crate) desired_status: CredentialStatus,
@@ -403,6 +404,7 @@ fn parse_codex_store(bytes: &[u8]) -> Result<Vec<LegacyCredentialInput>, Managed
             access_token: None,
             refresh_token: Some(Zeroizing::new(account.refresh_token)),
             id_token: None,
+            access_expires_at: None,
             desired_status: if verified {
                 CredentialStatus::Ready
             } else {
@@ -471,6 +473,7 @@ fn parse_xai_store(bytes: &[u8]) -> Result<Vec<LegacyCredentialInput>, ManagedAu
             access_token: None,
             refresh_token: Some(Zeroizing::new(account.refresh_token)),
             id_token: None,
+            access_expires_at: None,
             desired_status: if account.requires_reauth {
                 CredentialStatus::RequiresReauth
             } else {
@@ -546,6 +549,7 @@ fn parse_copilot_store(bytes: &[u8]) -> Result<Vec<LegacyCredentialInput>, Manag
             access_token: Some(Zeroizing::new(account.github_token)),
             refresh_token: None,
             id_token: None,
+            access_expires_at: None,
             desired_status: CredentialStatus::Ready,
             refresh_owner: RefreshOwner::Fyagent,
             authenticated_at: account.authenticated_at,

@@ -24,6 +24,40 @@
   color: var(--fy-text-secondary);
 }
 
+.fy-sessions-locations {
+  padding: 16px 24px;
+  overflow: auto;
+  text-align: start;
+  font-size: var(--fy-font-body);
+  overflow-wrap: anywhere;
+}
+
+.fy-sessions-locations h2 {
+  margin: 0;
+  font-size: var(--fy-font-section-title);
+}
+
+.fy-sessions-locations dl > div {
+  display: grid;
+  grid-template-columns: 7em minmax(0, 1fr);
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.fy-sessions-locations dd {
+  margin: 0;
+}
+
+/* Small text needs primary ink on the brighter composited dark-blue surfaces. */
+:root[data-theme="dark"] .fy-sessions-page .fy-mode-tab.active,
+:root[data-theme="dark"] .fy-sessions-page .fy-session-item-provider-tag,
+:root[data-theme="dark"] .fy-sessions-page .fy-session-item-time,
+:root[data-theme="dark"] .fy-sessions-page .fy-sessions-memory-link,
+:root[data-theme="dark"] .fy-sessions-page .fy-session-item-meta,
+:root[data-theme="dark"] .fy-sessions-page .fy-sessions-empty-state {
+  color: var(--fy-text);
+}
+
 /* ─── Top Bar ────────────────────────────────────────────────────── */
 
 .fy-sessions-topbar {

@@ -47,7 +47,12 @@ function managedPorts(
   const ports = createBrowserFeaturePorts();
   ports.managedAuth = {
     getOverview: vi.fn(async () => managedAuthOverviewFixture()),
-    getAccountQuota: vi.fn(async (accountId) => accountQuotaFixture(accountId)),
+    getAccountQuota: vi.fn(async (accountId) =>
+      accountQuotaFixture(
+        accountId,
+        accountId === OPENAI_ACCOUNT_ID ? { planSummary: "ChatGPT Plus" } : {},
+      ),
+    ),
     startLogin: vi.fn(async () => deviceLoginSessionFixture()),
     getLoginSession: vi.fn(async () => deviceLoginSessionFixture()),
     cancelLogin: vi.fn(async () =>
@@ -1206,7 +1211,7 @@ describe("AuthPage", () => {
     ).toBeVisible();
   });
 
-  it("reads quota for the selected account and refreshes without keeping a failed snapshot", async () => {
+  it("keeps only the selected account quota as stale after a temporary failure", async () => {
     const user = userEvent.setup();
     let failRefresh = false;
     const getAccountQuota = vi.fn(async (accountId: string) => {
@@ -1214,6 +1219,7 @@ describe("AuthPage", () => {
         throw { contractVersion: 1, reasonCode: "observer_unavailable" };
       }
       return accountQuotaFixture(accountId, {
+        checkedAt: new Date().toISOString(),
         windows: [
           {
             windowId: accountId === XAI_ACCOUNT_ID ? "monthly" : "five_hour",
@@ -1247,16 +1253,185 @@ describe("AuthPage", () => {
     ).not.toBeInTheDocument();
     expect(getAccountQuota).toHaveBeenCalledWith(XAI_ACCOUNT_ID);
 
+    expect(within(xaiDetail).queryByText(/过时/)).not.toBeInTheDocument();
     failRefresh = true;
     await user.click(
       within(xaiDetail).getByRole("button", { name: "刷新额度" }),
     );
     expect(
-      await within(xaiDetail).findByText("暂时无法读取额度"),
+      await within(xaiDetail).findByText(/过时.*每月剩余 41%/),
     ).toBeVisible();
     expect(
-      within(xaiDetail).queryByText(/每月剩余 41%/),
+      within(xaiDetail).queryByText(/5 小时剩余 88%/),
     ).not.toBeInTheDocument();
+  });
+
+  it("reads the verified plan and both subscription windows back into the account list", async () => {
+    const getAccountQuota = vi.fn(async (accountId: string) => {
+      return accountQuotaFixture(accountId, {
+        status: "stale",
+        planSummary: "ChatGPT Pro",
+        reasonCode: "observer_unavailable",
+        windows: [
+          { windowId: "five_hour", remainingPercent: 88, resetsAt: null },
+          { windowId: "seven_day", remainingPercent: 42, resetsAt: null },
+        ],
+      });
+    });
+    renderPage(
+      managedPorts({
+        getAccountQuota,
+      }),
+      `/auth?view=accounts&account=${OPENAI_ACCOUNT_ID}`,
+    );
+    const row = await screen.findByTestId(
+      `managed-auth-account-${OPENAI_ACCOUNT_ID}`,
+    );
+    await waitFor(() =>
+      expect(row).toHaveTextContent(/Pro.*过时.*5h余88%.*7d余42%/),
+    );
+    const detail = screen.getByRole("region", {
+      name: "person@example.com 账号详情",
+    });
+    expect(detail).toHaveTextContent("ChatGPT Pro");
+    expect(
+      within(detail).getByText(/过时.*5 小时剩余 88%.*7 天剩余 42%/),
+    ).toBeVisible();
+    expect(getAccountQuota).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a late quota result after switching accounts", async () => {
+    const user = userEvent.setup();
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const getAccountQuota = vi.fn(async (accountId: string) => {
+      if (accountId === OPENAI_ACCOUNT_ID) await slow;
+      return accountQuotaFixture(accountId, {
+        windows: [
+          {
+            windowId: "five_hour",
+            remainingPercent: accountId === OPENAI_ACCOUNT_ID ? 88 : 12,
+            resetsAt: null,
+          },
+        ],
+      });
+    });
+    renderPage(
+      managedPorts({ getAccountQuota }),
+      `/auth?view=accounts&account=${OPENAI_ACCOUNT_ID}`,
+    );
+    await waitFor(() =>
+      expect(getAccountQuota).toHaveBeenCalledWith(OPENAI_ACCOUNT_ID),
+    );
+    await user.click(
+      screen.getByTestId(`managed-auth-account-${XAI_ACCOUNT_ID}`),
+    );
+    const detail = await screen.findByRole("region", {
+      name: "xai@example.com 账号详情",
+    });
+    expect(await within(detail).findByText(/剩余 12%/)).toBeVisible();
+    await act(async () => {
+      release();
+      await slow;
+    });
+    expect(within(detail).queryByText(/剩余 88%/)).not.toBeInTheDocument();
+    expect(within(detail).getByText(/剩余 12%/)).toBeVisible();
+    expect(getAccountQuota).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not query a sibling for a removed selection and hides windows after reauthentication is required", async () => {
+    const user = userEvent.setup();
+    const getAccountQuota = vi.fn(async (id: string) =>
+      accountQuotaFixture(id, {
+        checkedAt: new Date().toISOString(),
+      }),
+    );
+    const removed = renderPage(
+      managedPorts({ getAccountQuota }),
+      `/auth?view=accounts&account=${COPILOT_ACCOUNT_ID}`,
+    );
+    await screen.findByTestId(`managed-auth-account-${OPENAI_ACCOUNT_ID}`);
+    expect(getAccountQuota).not.toHaveBeenCalled();
+    removed.unmount();
+
+    renderPage(
+      managedPorts({ getAccountQuota }),
+      `/auth?view=accounts&account=${OPENAI_ACCOUNT_ID}`,
+    );
+    const detail = await screen.findByRole("region", {
+      name: "person@example.com 账号详情",
+    });
+    expect(await within(detail).findByText(/5 小时剩余 88%/)).toBeVisible();
+    getAccountQuota.mockRejectedValueOnce({
+      contractVersion: 1,
+      reasonCode: "requires_reauth",
+    });
+    await user.click(within(detail).getByRole("button", { name: "刷新额度" }));
+    expect(
+      await within(detail).findByText("登录已失效，请重新登录。"),
+    ).toBeVisible();
+    expect(within(detail).queryByText(/剩余 88%/)).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId(`managed-auth-account-${OPENAI_ACCOUNT_ID}`),
+    ).not.toHaveTextContent("88%");
+  });
+
+  it("clears old quota on a sibling grant rotation without changing the action revision", async () => {
+    const user = userEvent.setup();
+    let changed = false;
+    const getOverview = vi.fn(async () => {
+      const overview = managedAuthOverviewFixture();
+      overview.reasonCodes = ["observer_unavailable"];
+      Object.assign(overview.accounts[0], {
+        quotaRevision: `mr1:${(changed ? "e" : "f").repeat(64)}`,
+        quotaSummary: null,
+      });
+      return overview;
+    });
+    let release!: () => void;
+    const slow = new Promise<void>((done) => {
+      release = done;
+    });
+    const getAccountQuota = vi.fn(async (id: string) => {
+      const current = changed;
+      if (current) await slow;
+      return accountQuotaFixture(id, {
+        windows: [
+          {
+            windowId: "five_hour",
+            remainingPercent: current ? 19 : 88,
+            resetsAt: null,
+          },
+        ],
+      });
+    });
+    const previewAccountRemoval = vi.fn(async () => removalPreviewFixture());
+    renderPage(
+      managedPorts({ getOverview, getAccountQuota, previewAccountRemoval }),
+      `/auth?view=accounts&account=${OPENAI_ACCOUNT_ID}`,
+    );
+    const detail = await screen.findByRole("region", {
+      name: "person@example.com 账号详情",
+    });
+    expect(await within(detail).findByText(/剩余 88%/)).toBeVisible();
+    changed = true;
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    await waitFor(() => expect(getAccountQuota).toHaveBeenCalledTimes(2));
+    expect(within(detail).queryByText(/剩余 88%/)).not.toBeInTheDocument();
+    await act(async () => {
+      release();
+      await slow;
+    });
+    expect(await within(detail).findByText(/剩余 19%/)).toBeVisible();
+    await user.click(within(detail).getByRole("button", { name: "移除账号" }));
+    await waitFor(() =>
+      expect(previewAccountRemoval).toHaveBeenCalledWith(
+        OPENAI_ACCOUNT_ID,
+        ACCOUNT_REVISION,
+      ),
+    );
   });
 
   it("offers account reauthentication when native quota access has expired", async () => {
@@ -1331,7 +1506,7 @@ describe("AuthPage", () => {
     const copilotDetail = await screen.findByRole("region", {
       name: "copilot@example.com 账号详情",
     });
-    expect(within(copilotDetail).getByText("暂时没有额度信息")).toBeVisible();
+    expect(within(copilotDetail).getByText("暂不可查")).toBeVisible();
     expect(
       within(copilotDetail).queryByRole("button", { name: "刷新额度" }),
     ).not.toBeInTheDocument();
@@ -1934,6 +2109,42 @@ describe("AuthPage", () => {
       await screen.findByText("账号状态待核验", {}, { timeout: 3_000 }),
     ).toBeVisible();
     expect(screen.queryByText("账号已保存")).not.toBeInTheDocument();
+  });
+
+  it("resumes reauthentication for the original account and rejects a different completed identity", async () => {
+    const user = userEvent.setup();
+    const overview = managedAuthOverviewFixture();
+    const active = deviceLoginSessionFixture({
+      purpose: "reauthenticate",
+      consumer: null,
+      accountId: OPENAI_ACCOUNT_ID,
+    });
+    overview.activeSessions = [active];
+    const startLogin = vi.fn();
+    const applyConnectionAction = vi.fn();
+    renderPage(
+      managedPorts({
+        getOverview: vi.fn(async () => overview),
+        getLoginSession: vi.fn(async () => ({
+          ...active,
+          stage: "completed" as const,
+          accountId: `ma1:${"e".repeat(32)}`,
+          terminal: true,
+          canCancel: false,
+        })),
+        startLogin,
+        applyConnectionAction,
+      }),
+      `/auth?view=accounts&account=${XAI_ACCOUNT_ID}`,
+    );
+    await user.click(await screen.findByRole("button", { name: "继续登录" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "重新登录 person@example.com",
+    });
+    expect(await within(dialog).findByText(/原账号不一致/)).toBeVisible();
+    expect(dialog).not.toHaveTextContent("账号已保存");
+    expect(startLogin).not.toHaveBeenCalled();
+    expect(applyConnectionAction).not.toHaveBeenCalled();
   });
 
   it("Review-3: does not let cached overview activeSessions regress a live session after stage advance or method switch", async () => {

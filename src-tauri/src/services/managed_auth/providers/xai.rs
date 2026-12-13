@@ -267,6 +267,7 @@ where
                 ManagedAuthReasonCode::Cancelled,
             ));
         }
+        let issued_at = Utc::now().timestamp();
         let identity = extract_xai_identity(&tokens).map_err(map_xai_reason)?;
         let refresh_token = required_refresh_token(&tokens).map_err(map_xai_reason)?;
         let (purpose, consumer) = purpose_for_xai_login(request);
@@ -309,9 +310,13 @@ where
                     access_token: Some(Zeroizing::new(tokens.access_token.clone())),
                     refresh_token: Some(Zeroizing::new(refresh_token)),
                     id_token: tokens.id_token.clone().map(Zeroizing::new),
+                    access_expires_at: super::super::service::exchange_expiry(
+                        issued_at,
+                        tokens.expires_in,
+                    ),
                     desired_status: CredentialStatus::Ready,
                     refresh_owner: RefreshOwner::Fyagent,
-                    authenticated_at: chrono::Utc::now().timestamp(),
+                    authenticated_at: issued_at,
                     // Saving a login never authorizes changing the default billing identity.
                     make_default: false,
                 },
@@ -873,6 +878,8 @@ mod tests {
         let rows = service.repository.list_all_credentials().expect("rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].credential.purpose, CredentialPurpose::ProxyUpstream);
+        let expiry = rows[0].credential.access_expires_at.expect("xAI lifetime");
+        assert!((3500..=3600).contains(&(expiry - Utc::now().timestamp())));
         assert_eq!(rows[0].credential.refresh_owner, RefreshOwner::Fyagent);
     }
 }

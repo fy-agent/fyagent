@@ -4,6 +4,12 @@ import type {
   WorkBuddySaveModelsRequest,
   WorkBuddySubscriptionPlanRequest,
 } from "./models";
+import {
+  parseHeaderPreview,
+  type HeaderApply,
+  type HeaderDraft,
+  type HeaderPreview,
+} from "./provider-headers";
 
 export const CHANGE_PLAN_CONTRACT_VERSION = "fyagent-change-plan/v2" as const;
 
@@ -88,6 +94,7 @@ export type ChangePlan = {
     readonly severity: string;
   }>;
   readonly evidenceNote: string;
+  readonly requestHeaderPreview?: HeaderPreview;
 };
 
 export type ChangeJobStep = {
@@ -192,6 +199,12 @@ export type CancelChangeJobOutcome = {
   readonly jobId: string;
 };
 
+export interface CredentialStorageIntent {
+  readonly kind: "localVault" | "wrapped";
+  readonly revision: number;
+  readonly plaintextConfirmed: true;
+}
+
 export interface ChangePlansPort {
   createWorkBuddySubscriptionPlan(
     request: WorkBuddySubscriptionPlanRequest,
@@ -199,6 +212,8 @@ export interface ChangePlansPort {
   createCodexProviderSwitchPlan(targetProviderId: string): Promise<ChangePlan>;
   createCodexProviderUpsertPlan(
     request: ProviderQuickSetupRequest,
+    requestHeaderDraft?: HeaderDraft,
+    credentialStorage?: CredentialStorageIntent,
   ): Promise<ChangePlan>;
   createWorkBuddySavePlan(
     request: WorkBuddySaveModelsRequest,
@@ -207,6 +222,7 @@ export interface ChangePlansPort {
   applyChangePlan(input: {
     readonly planId: string;
     readonly planDigest: string;
+    readonly requestHeaderApproval?: HeaderApply;
   }): Promise<ApplyChangePlanOutcome>;
   cancelChangeJob(jobId: string): Promise<CancelChangeJobOutcome>;
   getChangeJob(jobId: string): Promise<ChangeJobSnapshot>;
@@ -469,9 +485,16 @@ export function parseChangePlan(value: unknown): ChangePlan {
     "risks",
     "evidenceNote",
   ] as const;
+  const hasHeaderPreviewKey =
+    isRecord(value) &&
+    Object.prototype.hasOwnProperty.call(value, "requestHeaderPreview");
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, keys) ||
+    !(
+      hasExactKeys(value, keys) ||
+      (hasHeaderPreviewKey &&
+        hasExactKeys(value, [...keys, "requestHeaderPreview"]))
+    ) ||
     !isOneOf(value.operation, CHANGE_PLAN_OPERATIONS) ||
     typeof value.targetProviderId !== "string" ||
     !value.targetProviderId ||
@@ -517,10 +540,27 @@ export function parseChangePlan(value: unknown): ChangePlan {
   const adapter = parseAdapterDescriptor(value.adapter);
   if (adapter.operationType !== value.operation)
     throw new Error("Change Plan is unavailable");
+  let requestHeaderPreview: HeaderPreview | undefined;
+  if (
+    value.requestHeaderPreview !== undefined &&
+    value.requestHeaderPreview !== null
+  ) {
+    if (value.operation !== "codex_provider_upsert_and_switch") {
+      throw new Error("Change Plan is unavailable");
+    }
+    try {
+      requestHeaderPreview = parseHeaderPreview(value.requestHeaderPreview);
+    } catch {
+      throw new Error("Change Plan is unavailable");
+    }
+  }
+  const rest = { ...value };
+  delete rest.requestHeaderPreview;
   return {
-    ...value,
+    ...rest,
     adapter,
     risks,
+    ...(requestHeaderPreview !== undefined ? { requestHeaderPreview } : {}),
   } as unknown as ChangePlan;
 }
 
@@ -689,6 +729,12 @@ const ERROR_CODES = [
   "internal",
 ] as const;
 
+export function isChangePlanErrorCode(
+  value: unknown,
+): value is ChangePlanErrorCode {
+  return isOneOf(value, ERROR_CODES);
+}
+
 export function parseApplyChangePlanOutcome(
   value: unknown,
 ): ApplyChangePlanOutcome {
@@ -704,7 +750,7 @@ export function parseApplyChangePlanOutcome(
   }
   if (
     !hasExactKeys(value, ["kind", "errorCode"]) ||
-    !isOneOf(value.errorCode, ERROR_CODES)
+    !isChangePlanErrorCode(value.errorCode)
   )
     throw new Error("Change Plan Apply is unavailable");
   return { kind: "rejected", errorCode: value.errorCode };

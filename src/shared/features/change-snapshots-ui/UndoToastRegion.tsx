@@ -12,6 +12,7 @@ import {
 import { classNames } from "../../design-system/classNames";
 import { Button } from "../../ui/Button";
 import type { DialogOriginRef } from "../../ui/dialogOrigin";
+import { confirmUndoConflict } from "../change-snapshots";
 import { useOptionalFeatures } from "../provider";
 import {
   formatAppliedSummary,
@@ -48,6 +49,7 @@ interface ConflictState {
   snapshotId: string;
   summary: string;
   conflictPaths: string[];
+  conflictReviewId?: string;
   notice: string | null;
 }
 
@@ -285,7 +287,7 @@ export function UndoToastRegion() {
         );
         if (result.status === "undone" || result.status === "already_undone") {
           markSnapshotUndoneInToasts(toast.snapshotId, result.status);
-          await invalidateAfterSnapshotUndo(queryClient);
+          await invalidateAfterSnapshotUndo(queryClient, result.snapshot);
           return;
         }
         updateUndoToast(toast.id, { status: "ready" });
@@ -298,6 +300,7 @@ export function UndoToastRegion() {
           snapshotId: toast.snapshotId,
           summary: result.snapshot.summary || toast.summary,
           conflictPaths: result.conflictPaths,
+          conflictReviewId: result.conflictReviewId,
           notice: null,
         });
       } catch (error) {
@@ -321,23 +324,24 @@ export function UndoToastRegion() {
     setForcePending(true);
     setConflictError(null);
     try {
-      const result = await features.ports.changeSnapshots.undo(
+      const result = await confirmUndoConflict(
+        features.ports.changeSnapshots,
         currentConflict.snapshotId,
-        true,
-        currentConflict.conflictPaths,
+        currentConflict,
       );
       if (conflictSessionRef.current !== currentConflict.sessionId) return;
       if (result.status === "undone" || result.status === "already_undone") {
         markSnapshotUndoneInToasts(currentConflict.snapshotId, result.status);
         conflictOpenRef.current = false;
         setConflict(null);
-        await invalidateAfterSnapshotUndo(queryClient);
+        await invalidateAfterSnapshotUndo(queryClient, result.snapshot);
         return;
       }
       setConflict({
         ...currentConflict,
         summary: result.snapshot.summary || currentConflict.summary,
         conflictPaths: result.conflictPaths,
+        conflictReviewId: result.conflictReviewId,
         notice:
           "确认期间检测到新的外部修改，请核对更新后的文件列表后再决定是否恢复。",
       });

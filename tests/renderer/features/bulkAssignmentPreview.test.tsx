@@ -1894,12 +1894,15 @@ describe("BulkAssignment #499 independent review rework regression contracts (Is
     expect(screen.queryByText(/已保存预配置/)).not.toBeInTheDocument();
     emptyRender.unmount();
 
-    // 2. Uninstalled target with library true must NOT claim 已启用; all-failed submission must NOT claim 已保存预配置.
+    // Saved preference and active assignment are independent.
     const items = [
-      makePreviewItem({
-        id: "pre-saved-item",
-        apps: { codex: true, claude: true },
-      }),
+      {
+        ...makePreviewItem({
+          id: "pre-saved-item",
+          apps: { codex: true, claude: false },
+        }),
+        preconfiguredTargets: ["claude"],
+      },
       makePreviewItem({
         id: "ro-item",
         apps: { codex: false, claude: false },

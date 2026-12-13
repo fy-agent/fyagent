@@ -52,13 +52,18 @@ fn seed(
         consumer: Some(ManagedAuthConsumer::FyagentProxy),
         legacy_account_id: legacy.into(),
         provider_subject: subject.into(),
-        provider_tenant: String::new(),
+        provider_tenant: if provider == ManagedAuthProvider::Openai {
+            format!("member-v2:{}", "a".repeat(64))
+        } else {
+            String::new()
+        },
         login: format!("{subject}@example.test"),
         display_name: None,
         avatar_url: None,
         access_token: Some(Zeroizing::new(format!("synthetic-access-{legacy}"))),
         refresh_token: Some(Zeroizing::new(format!("synthetic-refresh-{legacy}"))),
         id_token: None,
+        access_expires_at: None,
         desired_status: CredentialStatus::Ready,
         refresh_owner: RefreshOwner::Fyagent,
         authenticated_at: 1_700_000_000,
@@ -104,6 +109,11 @@ fn subscription_overview_observes_nondefault_and_default_accounts_independently(
                 &state,
                 &auth,
                 BindManagedProxyRequest {
+                    consent_id: Some(crate::services::experimental_subscriptions::grant_for_test(
+                        &state.db,
+                        &account.identity_id,
+                        app,
+                    )),
                     app: app.into(),
                     account_id: account.identity_id.clone(),
                     model_id: if provider == ManagedAuthProvider::Openai {
@@ -368,4 +378,190 @@ fn release_integration_health_observes_all_proxy_accounts_without_persisting_slo
         };
         assert_eq!(rows(&state.db.export_sql_string().unwrap()), rows(&before));
     }
+}
+
+fn billing_row(
+    provider: ManagedAuthProvider,
+    subject: &str,
+    tenant: &str,
+) -> CredentialWithIdentity {
+    let id = stable_identity_id(provider, subject, tenant);
+    CredentialWithIdentity {
+        identity: IdentityRecord {
+            identity_id: id.clone(),
+            provider,
+            provider_subject: subject.into(),
+            provider_tenant: tenant.into(),
+            login: "person@example.test".into(),
+            display_name: None,
+            avatar_url: None,
+            created_at: 1,
+            updated_at: 1,
+        },
+        credential: CredentialRecord {
+            identity_id: id,
+            provider,
+            credential_id: "synthetic-proxy".into(),
+            purpose: CredentialPurpose::ProxyUpstream,
+            consumer: Some(ManagedAuthConsumer::FyagentProxy),
+            legacy_account_id: "private-alias".into(),
+            secret_handle: SecretHandle::new(SecretRef::generate(), SecretVersion::generate()),
+            refresh_owner: RefreshOwner::Fyagent,
+            generation: 1,
+            access_expires_at: None,
+            status: CredentialStatus::Ready,
+            authenticated_at: 1,
+            refreshed_at: None,
+            migration_id: None,
+            created_at: 1,
+            updated_at: 1,
+        },
+        is_default: false,
+    }
+}
+
+fn public_billing(rows: &[CredentialWithIdentity]) -> serde_json::Value {
+    serde_json::json!(account_summary(
+        &rows[0],
+        rows,
+        &[],
+        &FailClosedState {
+            secret_unavailable: false,
+            migration_blocked: false
+        }
+    ))
+}
+
+#[test]
+fn billing507_same_login_is_disambiguated_with_the_original_review_labels() {
+    let a = billing_row(
+        ManagedAuthProvider::Openai,
+        "private-workspace-a",
+        &format!("member-v2:{}", "a".repeat(64)),
+    );
+    let mut b = billing_row(
+        ManagedAuthProvider::Openai,
+        "private-workspace-b",
+        &format!("member-v2:{}", "b".repeat(64)),
+    );
+    let original = public_billing(std::slice::from_ref(&a));
+    let review = crate::services::managed_auth::login_review::LoginReview::new(
+        &a.identity.login,
+        &a.identity.identity_id,
+        &a.identity.provider_subject,
+        true,
+        true,
+        false,
+    );
+    assert_eq!(
+        original["billingIdentity"],
+        serde_json::json!({"workspaceLabel":review.workspace_label,"memberTag":review.member_tag})
+    );
+    let other = public_billing(std::slice::from_ref(&b));
+    assert_eq!(original["login"], other["login"]);
+    assert_ne!(
+        original["billingIdentity"]["workspaceLabel"],
+        other["billingIdentity"]["workspaceLabel"]
+    );
+    b.identity.display_name = Some("Shared".into());
+    b.credential.generation += 1;
+    assert_eq!(
+        other["billingIdentity"],
+        public_billing(&[b])["billingIdentity"]
+    );
+    for private in ["private-workspace", "member-v2:", "private-alias"] {
+        assert!(!original.to_string().contains(private));
+    }
+}
+
+#[test]
+fn billing507_proxy_readiness_is_not_the_default_or_native_status() {
+    for provider in [ManagedAuthProvider::Openai, ManagedAuthProvider::Xai] {
+        let tenant = if provider == ManagedAuthProvider::Openai {
+            format!("member-v2:{}", "c".repeat(64))
+        } else {
+            String::new()
+        };
+        let proxy = billing_row(provider, "subject-private", &tenant);
+        let mut native = proxy.clone();
+        native.credential.credential_id = "synthetic-native".into();
+        native.credential.purpose = CredentialPurpose::CodexNative;
+        native.credential.consumer = Some(ManagedAuthConsumer::Codex);
+        native.is_default = true;
+        assert_eq!(
+            public_billing(std::slice::from_ref(&native))["proxyReady"],
+            false
+        );
+        let mut stale = proxy.clone();
+        stale.credential.status = CredentialStatus::RequiresReauth;
+        assert_eq!(
+            public_billing(&[native.clone(), stale])["proxyReady"],
+            false
+        );
+        native.credential.status = CredentialStatus::RequiresReauth;
+        let visible = public_billing(&[native, proxy]);
+        assert_eq!(visible["proxyReady"], true);
+        assert!(visible.get("billingIdentity").is_some());
+    }
+}
+
+#[test]
+fn billing507_unverified_members_and_inconsistent_identity_are_not_labelled() {
+    for tenant in [
+        "",
+        "unverified-v2:legacy",
+        "member-v2:",
+        "member-v2:malformed",
+    ] {
+        let row = billing_row(ManagedAuthProvider::Openai, "subject-private", tenant);
+        assert!(public_billing(&[row]).get("billingIdentity").is_none());
+    }
+    let mut row = billing_row(ManagedAuthProvider::Xai, "subject-private", "");
+    row.identity.provider_subject = "other".into();
+    assert!(public_billing(&[row]).get("billingIdentity").is_none());
+}
+
+#[test]
+fn billing507_fallback_labels_never_expose_a_raw_subject_or_legacy_prefix() {
+    for provider in [ManagedAuthProvider::Openai, ManagedAuthProvider::Xai] {
+        let subject = "subject-identifier-must-not-leak";
+        let mut row = billing_row(provider, subject, "");
+        row.identity.display_name = Some(subject.into());
+        for login in [subject, "ChatGPT (subject-iden)", "xAI (subject-iden)"] {
+            row.identity.login = login.into();
+            let wire = public_billing(std::slice::from_ref(&row));
+            assert!(!wire.to_string().contains("subject-iden"));
+            assert!(wire["displayName"].is_null());
+        }
+    }
+}
+
+#[test]
+fn billing507_same_workspace_member_evidence_and_failure_are_independent() {
+    let rows = ["c", "d"].map(|member| {
+        let mut row = billing_row(
+            ManagedAuthProvider::Openai,
+            "private-workspace",
+            &format!("member-v2:{}", member.repeat(64)),
+        );
+        row.identity.display_name = Some("Shared".into());
+        row
+    });
+    let [first, second] = rows
+        .each_ref()
+        .map(|row| public_billing(std::slice::from_ref(row)));
+    assert_eq!(
+        first["billingIdentity"]["workspaceLabel"],
+        second["billingIdentity"]["workspaceLabel"]
+    );
+    assert_ne!(
+        first["billingIdentity"]["memberTag"],
+        second["billingIdentity"]["memberTag"]
+    );
+    let mut unowned = rows[0].clone();
+    unowned.credential.refresh_owner = RefreshOwner::CodexNative;
+    assert_eq!(
+        public_billing(&[unowned, rows[1].clone()])["proxyReady"],
+        false
+    );
 }
