@@ -121,6 +121,57 @@
   background: var(--fy-accent);
 }
 
+.fy-agent-directory-groups {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+}
+
+.fy-agent-directory-group {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fy-agent-directory-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fy-agent-directory-group-title {
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.fy-agent-directory-group-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  padding: 1px 7px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-pill);
+  background: var(--fy-surface-soft);
+  color: var(--fy-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.fy-agent-directory-group-empty {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--fy-border);
+  border-radius: var(--fy-radius-panel);
+  background: var(--fy-surface-soft);
+  color: var(--fy-text-secondary);
+  font-size: 12px;
+}
+
 .fy-agent-directory-list {
   display: grid;
   gap: 10px;
@@ -366,6 +417,7 @@
 
 .fy-agent-config-identity {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 11px;
   min-width: 0;
@@ -1147,25 +1199,21 @@
 }
 
 .fy-agent-directory-card[data-official-only="true"] {
-  border-style: dashed;
-  background: transparent;
-}
-
-.fy-agent-directory-card[data-official-only="true"]:hover,
-.fy-agent-directory-card[data-official-only="true"]:focus-within {
   border-style: solid;
+  background: var(--fy-surface-inset);
 }
 
 .fy-agent-official-only-badge {
   display: inline-flex;
   align-items: center;
+  min-height: 23px;
   padding: 2px 8px;
   border-radius: var(--fy-radius-pill);
-  border: 1px solid var(--fy-border);
-  background: var(--fy-surface-inset);
+  border: 1px solid var(--fy-border-emphasis);
+  background: var(--fy-surface-soft);
   color: var(--fy-text);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 650;
 }
 
 .fy-agent-overview-card {

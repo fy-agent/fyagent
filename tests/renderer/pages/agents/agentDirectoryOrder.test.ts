@@ -12,7 +12,9 @@ import {
 } from "@/shared/features/directory";
 import {
   applyCommittedAgentDirectoryOrder,
+  classifyAgentDirectoryGroup,
   classifyAgentDirectoryOrderBucket,
+  groupAgentDirectoryEntries,
   nextCommittedAgentDirectoryOrderIds,
   orderAgentDirectoryEntries,
   type AgentDirectoryOrderBucket,
@@ -121,20 +123,26 @@ function finishScan(
   states: Partial<
     Record<AgentCatalogId, AgentInstallReadiness["installState"]>
   >,
+  trigger: "auto" | "manual" = "manual",
+  requestId = 1,
 ): AgentDirectoryScanState {
-  let state = scanReducer(idleScanState(), { type: "start", requestId: 1 });
+  let state = scanReducer(idleScanState(), {
+    type: "start",
+    requestId,
+    trigger,
+  });
   for (const agentId of AGENT_CATALOG_IDS) {
     state = scanReducer(state, {
       type: "settled",
-      requestId: 1,
+      requestId,
       agentId,
       data: readiness(agentId, states[agentId] ?? "not_installed"),
     });
   }
   return scanReducer(state, {
     type: "finish",
-    requestId: 1,
-    finishedAt: 1,
+    requestId,
+    finishedAt: requestId,
   });
 }
 
@@ -152,51 +160,66 @@ describe("agentDirectoryPriority", () => {
 });
 
 describe("classifyAgentDirectoryOrderBucket", () => {
-  it("classifies configurable vs official-only entries into closed buckets", () => {
+  it("classifies configurable vs official-only entries into closed buckets aligned with the 3 groups", () => {
     const cases: Array<{
       agentId: AgentCatalogId;
       scan: AgentDirectoryScanView;
       bucket: AgentDirectoryOrderBucket;
+      group: "installed" | "installable" | "pending";
     }> = [
       {
         agentId: "workbuddy",
         scan: completeScan({ workbuddy: "installed" }),
         bucket: "installed_domestic",
+        group: "installed",
       },
       {
         agentId: "qoderwork",
         scan: completeScan({ qoderwork: "installed" }),
         bucket: "official_only_installed",
+        group: "installed",
       },
       {
         agentId: "trae-work",
         scan: completeScan({ "trae-work": "not_installed" }),
         bucket: "official_only_other",
+        group: "installable",
+      },
+      {
+        agentId: "trae-work",
+        scan: completeScan({ "trae-work": "unknown" }),
+        bucket: "official_only_unresolved",
+        group: "pending",
       },
       {
         agentId: "codex",
         scan: completeScan({ codex: "installed" }),
         bucket: "installed_other",
+        group: "installed",
       },
       {
         agentId: "omp",
         scan: completeScan({ omp: "installed_not_runnable" }),
         bucket: "installed_other",
+        group: "installed",
       },
       {
         agentId: "workbuddy",
         scan: completeScan({ workbuddy: "not_installed" }),
         bucket: "not_installed",
+        group: "installable",
       },
       {
         agentId: "claude-code",
         scan: completeScan({ "claude-code": "unavailable" }),
         bucket: "unresolved",
+        group: "pending",
       },
       {
         agentId: "codex",
         scan: completeScan({ codex: "stale_failure" }),
         bucket: "unresolved",
+        group: "pending",
       },
     ];
 
@@ -204,12 +227,15 @@ describe("classifyAgentDirectoryOrderBucket", () => {
       expect(classifyAgentDirectoryOrderBucket(item.agentId, item.scan)).toBe(
         item.bucket,
       );
+      expect(classifyAgentDirectoryGroup(item.agentId, item.scan)).toBe(
+        item.group,
+      );
     }
   });
 });
 
 describe("orderAgentDirectoryEntries", () => {
-  it("places configurable installed entries first and demotes official-only entries to the bottom", () => {
+  it("groups installed entries ahead of installable entries and places official-only after configurable within each group", () => {
     const scan = completeScan({
       qoderwork: "installed",
       "trae-work": "installed",
@@ -225,14 +251,14 @@ describe("orderAgentDirectoryEntries", () => {
       "codex",
       "opencode",
       "omp",
-      "claude-code",
-      "grokbuild",
       "qoderwork",
       "trae-work",
+      "claude-code",
+      "grokbuild",
     ]);
   });
 
-  it("keeps official-only installed above official-only missing, both below configurable missing", () => {
+  it("keeps installed official-only entries inside installed and missing official-only entries at the end of installable", () => {
     const scan = completeScan({
       qoderwork: "not_installed",
       "trae-work": "installed",
@@ -246,11 +272,11 @@ describe("orderAgentDirectoryEntries", () => {
     expect(orderedIds(scan)).toEqual([
       "codex",
       "grokbuild",
+      "trae-work",
       "workbuddy",
       "claude-code",
       "opencode",
       "omp",
-      "trae-work",
       "qoderwork",
     ]);
   });
@@ -263,15 +289,57 @@ describe("orderAgentDirectoryEntries", () => {
     ).toEqual([...AGENT_DISPLAY_ORDER]);
   });
 
-  it("preserves committed order across start and commits a new order on finish", () => {
-    let state = finishScan({
-      codex: "installed",
-      grokbuild: "installed",
-    });
+  it("does not reorder on automatic scan completion or applyReadiness, and commits a new 3-group layout only when manual refresh finishes", () => {
+    const autoDone = finishScan(
+      {
+        codex: "installed",
+        grokbuild: "installed",
+      },
+      "auto",
+      1,
+    );
+    expect(autoDone.status).toBe("complete");
+    expect(autoDone.committedOrderIds).toBeNull();
+    expect(
+      groupAgentDirectoryEntries(CATALOG, autoDone.committedLayout).map(
+        (group) => ({
+          id: group.id,
+          ids: group.entries.map((entry) => entry.id),
+        }),
+      ),
+    ).toEqual([
+      { id: "installed", ids: [] },
+      { id: "installable", ids: [] },
+      { id: "pending", ids: [...AGENT_DISPLAY_ORDER] },
+    ]);
+
+    let state = finishScan(
+      {
+        codex: "installed",
+        grokbuild: "installed",
+      },
+      "manual",
+      2,
+    );
     const firstCommit = state.committedOrderIds;
     expect(firstCommit?.[0]).toBe("codex");
+    expect(state.committedLayout?.groupById.codex).toBe("installed");
+    expect(state.committedLayout?.groupById.workbuddy).toBe("installable");
 
-    state = scanReducer(state, { type: "start", requestId: 4 });
+    // applyReadiness updates data in place without moving the committed order or groups.
+    const patched = scanReducer(state, {
+      type: "applyReadiness",
+      agentId: "workbuddy",
+      data: readiness("workbuddy", "installed"),
+    });
+    expect(patched.committedOrderIds).toBe(firstCommit);
+    expect(patched.committedLayout?.groupById.workbuddy).toBe("installable");
+
+    state = scanReducer(state, {
+      type: "start",
+      requestId: 4,
+      trigger: "manual",
+    });
     expect(state.status).toBe("scanning");
     expect(state.committedOrderIds).toBe(firstCommit);
 
@@ -296,10 +364,20 @@ describe("orderAgentDirectoryEntries", () => {
       "qoderwork",
       "trae-work",
     ]);
+    expect(state.committedLayout?.groupById.workbuddy).toBe("installed");
+    expect(state.committedLayout?.groupById.codex).toBe("installable");
     expect(
       nextCommittedAgentDirectoryOrderIds(
         scanView({ status: "scanning" }),
         state.committedOrderIds,
+        true,
+      ),
+    ).toEqual(state.committedOrderIds);
+    expect(
+      nextCommittedAgentDirectoryOrderIds(
+        completeScan({ codex: "installed" }),
+        state.committedOrderIds,
+        false,
       ),
     ).toEqual(state.committedOrderIds);
   });
