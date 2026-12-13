@@ -61,6 +61,64 @@ pub struct UndoChangeSnapshotResult {
     pub conflict_paths: Vec<String>,
 }
 
+/// The caller owns the assignment transaction, app locks and restore guard.
+/// Check the published postimage without preparing, recording or invoking undo.
+pub(crate) fn assignment_current(id: &str, domain: &dyn SnapshotDomain) -> Result<bool, AppError> {
+    let dir = storage::directory();
+    let Some(db) = storage::reader(&dir)? else {
+        return Ok(false);
+    };
+    let row: Option<(ChangeSnapshotSummary, String)> = db
+        .query_row(
+            &format!(
+                "SELECT {},domain FROM history WHERE id=? AND published=1 AND undone IS NULL",
+                storage::COLUMNS
+            ),
+            [id],
+            |row| Ok((storage::summary(row)?, row.get(7)?)),
+        )
+        .optional()?;
+    let Some((snapshot, encoded)) = row else {
+        return Ok(false);
+    };
+    let document = private_image::Cipher::load(&db)?.open_domain(id, &encoded)?;
+    if !matches!(
+        document.get("kind").and_then(Value::as_str),
+        Some("mcpAssignment" | "skillAssignment" | "assignmentPreference")
+    ) {
+        return Ok(false);
+    }
+    domain.verify_database_binding(&document, &snapshot.affected_paths)?;
+    if !domain.conflict_paths(&document)?.is_empty()
+        || domain.preflight(&document, &[])? == Value::Bool(false)
+    {
+        return Ok(false);
+    }
+    let mut stmt = db.prepare("SELECT path,posthash FROM files WHERE id=?")?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let path = row.get::<_, String>(0)?;
+        if newer_file_owner(&db, &path, id)? {
+            return Ok(false);
+        }
+        let current = Zeroizing::new(config::read_user_file(Path::new(&path))?);
+        if digest(current.as_deref()) != row.get::<_, Option<String>>(1)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn newer_file_owner(db: &rusqlite::Connection, path: &str, id: &str) -> Result<bool, AppError> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM files f JOIN history newer ON newer.id=f.id
+              WHERE f.path=?1 AND newer.seq>(SELECT seq FROM history WHERE id=?2)
+              AND newer.published IN (1,2) AND newer.undone IS NULL)",
+        rusqlite::params![path, id],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
 pub(crate) fn undo(
     id: &str,
     force: bool,
@@ -222,15 +280,7 @@ pub(super) fn undo_at(
             continue;
         }
         let observed = digest(current.as_deref());
-        if guarded_assignment
-            && db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM files f JOIN history newer ON newer.id=f.id
-              WHERE f.path=?1 AND newer.seq>(SELECT seq FROM history WHERE id=?2)
-              AND newer.published IN (1,2) AND newer.undone IS NULL)",
-                rusqlite::params![row.get::<_, String>(0)?, id],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
+        if guarded_assignment && newer_file_owner(&db, &row.get::<_, String>(0)?, id)? {
             // A later operation still owns this file, even when it reproduced
             // exactly the same bytes. Undo that operation first.
             conflicts.push(config::display_user_path(&path));

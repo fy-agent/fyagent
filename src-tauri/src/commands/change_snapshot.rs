@@ -54,10 +54,19 @@ pub(crate) async fn preview_user_config_write(
 
 #[tauri::command(rename_all = "camelCase")]
 pub(crate) async fn get_write_operation_receipt(
+    app_handle: AppHandle,
     operation_id: String,
-) -> Result<Option<change_snapshot::receipts::OperationReceipt>, String> {
+    resolve_assignment: Option<bool>,
+) -> Result<Option<serde_json::Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        change_snapshot::receipts::lookup_operation(&operation_id)
+        let state = app_handle
+            .try_state::<AppState>()
+            .ok_or_else(|| AppError::Config("应用状态不可用".into()))?;
+        crate::services::batch_toggle::recorded::lookup(
+            &state,
+            &operation_id,
+            resolve_assignment.unwrap_or(false),
+        )
     })
     .await
     .map_err(|_| "暂时无法核对结果，请勿重复提交".to_owned())?

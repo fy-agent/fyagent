@@ -82,8 +82,12 @@ fn scope(id: &str, binding: &[u8]) -> String {
 }
 
 fn seal(cipher: &Cipher, binding: &[u8], receipt: &OperationReceipt) -> Result<String, AppError> {
-    let value =
+    let mut value =
         serde_json::to_value(receipt).map_err(|_| super::error("snapshot_receipt_invalid"))?;
+    if let Some(proof) = &receipt.assignment {
+        value["assignmentProof"] =
+            serde_json::to_value(proof).map_err(|_| super::error("snapshot_receipt_invalid"))?;
+    }
     cipher.domain(&scope(&receipt.operation_id, binding), &value, true)
 }
 
@@ -135,9 +139,16 @@ pub(super) fn lookup(id: &str) -> Result<Option<OperationReceipt>, AppError> {
         if matches!(encoded.as_str(), "observed" | "pending") {
             return Err(super::error("snapshot_receipt_legacy"));
         }
-        let value = Cipher::load(&db)?.open_domain(&scope(id, &binding), &encoded)?;
-        let receipt: OperationReceipt =
+        let mut value = Cipher::load(&db)?.open_domain(&scope(id, &binding), &encoded)?;
+        let proof = value
+            .as_object_mut()
+            .and_then(|fields| fields.remove("assignmentProof"))
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| super::error("snapshot_receipt_invalid"))?;
+        let mut receipt: OperationReceipt =
             serde_json::from_value(value).map_err(|_| super::error("snapshot_receipt_invalid"))?;
+        receipt.assignment = proof;
         if receipt.operation_id != id {
             return Err(super::error("snapshot_receipt_invalid"));
         }

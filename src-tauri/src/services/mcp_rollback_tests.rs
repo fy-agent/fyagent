@@ -993,6 +993,17 @@ fn explicit_mcp_preconfiguration_never_creates_a_client_directory() {
             .clone()
     };
     assert_eq!(saved(), vec![Codex]);
+    let recover =
+        || crate::services::batch_toggle::recorded::lookup(&state, &request.operation_id, true);
+    let recovered = recover().unwrap().unwrap();
+    assert_eq!(recovered["ids"], serde_json::json!(["managed"]));
+    assert_eq!(recovered["preconfigureOnly"], true);
+    assert_eq!(
+        recovered["receipt"],
+        serde_json::to_value(&receipt).unwrap()
+    );
+    assert!(!recovered["receipt"].to_string().contains("managed"));
+    assert!(!recovered.to_string().contains("assignmentProof"));
     let id = receipt.snapshot_id.unwrap();
     crate::services::change_snapshot::undo(
         &id,
@@ -1001,6 +1012,7 @@ fn explicit_mcp_preconfiguration_never_creates_a_client_directory() {
         &crate::services::snapshot_domains::ManagedSnapshotDomain(&state),
     )
     .unwrap();
+    assert!(recover().is_err(), "undo invalidates postimage evidence");
     assert!(
         !state
             .db

@@ -1,6 +1,7 @@
 //! Bounded, process-local replay of native write results. The renderer's
 //! operation key alone is never sufficient: bind every typed input as well.
 use crate::error::AppError;
+use crate::services::batch_toggle::recorded::Proof as AssignmentProof;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::any::Any;
@@ -439,6 +440,9 @@ pub struct OperationResult {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OperationReceipt {
+    // Private index encrypted by operation_journal; never part of the IPC receipt.
+    #[serde(skip)]
+    pub(crate) assignment: Option<AssignmentProof>,
     pub operation_id: String,
     pub request_digest: String,
     pub preview_id: String,
@@ -498,6 +502,7 @@ impl OperationResult {
             .into_iter()
             .find(|s| tally(*s) > 0)?;
         Some(OperationReceipt {
+            assignment: None,
             operation_id: write.operation_id.clone(),
             request_digest: write.request_digest.clone(),
             preview_id: write.preview_id.clone(),
@@ -530,6 +535,16 @@ pub fn execute_recorded<I: Serialize>(
     target: &str,
     input: &[I],
     apply: impl FnOnce() -> Result<OperationResult, TargetReceipt>,
+) -> Result<OperationReceipt, TargetReceipt> {
+    execute_with_proof(write, target, input, None, |_| apply())
+}
+
+pub(crate) fn execute_with_proof<I: Serialize>(
+    write: &WriteRequest,
+    target: &str,
+    input: &[I],
+    mut assignment: Option<AssignmentProof>,
+    apply: impl FnOnce(&mut Option<AssignmentProof>) -> Result<OperationResult, TargetReceipt>,
 ) -> Result<OperationReceipt, TargetReceipt> {
     use super::operation_journal::{self, Admission};
     use ItemState::*;
@@ -575,9 +590,10 @@ pub fn execute_recorded<I: Serialize>(
     );
     let digest: [u8; 32] = Sha256::digest(&*encoded).into();
     drop(encoded);
-    let pending = OperationResult::uniform(count, PendingVerification)
+    let mut pending = OperationResult::uniform(count, PendingVerification)
         .checked(write, count)
         .ok_or_else(unknown)?;
+    pending.assignment = assignment.clone();
     let lookup = || {
         lookup_operation(&write.operation_id)
             .map_err(|_| unknown())?
@@ -590,7 +606,7 @@ pub fn execute_recorded<I: Serialize>(
         Admission::Reconcile => return lookup(),
         Admission::Accepted => (),
     }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(apply))
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(&mut assignment)))
         .map_err(|_| unknown())?
         .unwrap_or_else(|error| {
             let state = match error.outcome {
@@ -602,7 +618,8 @@ pub fn execute_recorded<I: Serialize>(
             };
             OperationResult::uniform(count, state)
         });
-    let reply = result.checked(write, count).ok_or_else(unknown)?;
+    let mut reply = result.checked(write, count).ok_or_else(unknown)?;
+    reply.assignment = assignment;
     operation_journal::persist(&reply, &digest).map_err(|_| unknown())?;
     let observed = lookup()?;
     if reply != observed {

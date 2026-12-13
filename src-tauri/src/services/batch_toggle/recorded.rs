@@ -1,5 +1,6 @@
 //! Signed, single-use assignment previews. The journal knows only digests,
 //! item indices and outcomes, never server specs, local paths or prompts.
+mod recovery;
 use super::{BatchToggleOperation as Cell, Observation};
 use crate::{
     app_config::{McpTargetId, SkillTargetId},
@@ -20,6 +21,7 @@ use crate::{
     },
     store::AppState,
 };
+pub(crate) use recovery::{lookup, Proof};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -160,8 +162,9 @@ impl Request {
             .iter()
             .map(|op| (self.preconfigure_only, op))
             .collect::<Vec<_>>();
-        receipts::execute_recorded(write, &self.target_id, &input, || {
-            self.locked(state, || self.commit(state, write))
+        let proof = Proof::new(self, state)?;
+        receipts::execute_with_proof(write, &self.target_id, &input, Some(proof), |evidence| {
+            self.locked(state, || self.commit(state, write, evidence))
                 .map_err(|e| {
                     TargetReceipt::from_error(
                         &self.target_id,
@@ -176,7 +179,12 @@ impl Request {
         .map_err(|_| AppError::Conflict("请检查原操作的结果".into()))
     }
 
-    fn commit(&self, state: &AppState, write: &WriteRequest) -> Result<OperationResult, AppError> {
+    fn commit(
+        &self,
+        state: &AppState,
+        write: &WriteRequest,
+        evidence: &mut Option<Proof>,
+    ) -> Result<OperationResult, AppError> {
         use ItemState::*;
         let count = self.operations.len();
         let before = self.inspect(state)?;
@@ -221,6 +229,9 @@ impl Request {
                 return Ok(OperationResult::uniform(count, status));
             }
         };
+        if let Some(evidence) = evidence {
+            evidence.snapshot = snapshot.clone();
+        }
         let after = if self.skill() && !self.preconfigure_only {
             skills::observe_after(&state.db, &self.operations, false, &before)
         } else {
