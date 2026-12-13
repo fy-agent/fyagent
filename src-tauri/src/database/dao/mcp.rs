@@ -188,7 +188,73 @@ fn row_to_mcp_server(row: &Row<'_>) -> rusqlite::Result<(String, McpServer)> {
     ))
 }
 
+type McpImage = (Option<McpServer>, Option<Vec<McpTargetId>>);
+
+fn read_mcp_image(conn: &Connection, id: &str) -> Result<McpImage, AppError> {
+    let server = conn
+        .query_row(&format!("{MCP_SERVER_SELECT} WHERE id=?1"), [id], |row| {
+            row_to_mcp_server(row).map(|v| v.1)
+        })
+        .optional()?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            [format!("{MCP_SOURCE_PREFIX}{id}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok((
+        server,
+        raw.as_deref().map(decode_import_sources).transpose()?,
+    ))
+}
+
 impl Database {
+    pub(crate) fn mcp_image(&self, id: &str) -> Result<McpImage, AppError> {
+        let conn = lock_conn!(self.conn);
+        read_mcp_image(&conn, id)
+    }
+
+    // A delete also removes import provenance. Restore both under one
+    // compare-and-swap, so a same-ID reimport cannot inherit a stale source.
+    pub(crate) fn swap_mcp_image(
+        &self,
+        id: &str,
+        before: &McpImage,
+        after: &McpImage,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let verify = |expected: &McpImage| -> Result<(), AppError> {
+            if serde_json::json!(read_mcp_image(&tx, id)?) != serde_json::json!(expected) {
+                return Err(AppError::Conflict("MCP 服务库".into()));
+            }
+            Ok(())
+        };
+        verify(before)?;
+        match &after.0 {
+            Some(server) if server.id == id => save_mcp_server_on(&tx, server)?,
+            None => {
+                tx.execute("DELETE FROM mcp_servers WHERE id=?1", [id])?;
+            }
+            _ => return Err(AppError::Config("snapshot_image_invalid".into())),
+        }
+        if before.1 != after.1 {
+            let key = format!("{MCP_SOURCE_PREFIX}{id}");
+            if let Some(sources) = &after.1 {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)",
+                    params![key, serde_json::json!(sources).to_string()],
+                )?;
+            } else {
+                tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
+            }
+        }
+        verify(after)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn get_mcp_import_sources(
         &self,
     ) -> Result<IndexMap<String, Vec<McpTargetId>>, AppError> {

@@ -745,3 +745,62 @@ fn cleanup_entrypoints_reject_unknown_tickets_without_deleting_anything() {
     assert_eq!(before.legacy_snapshots, after.legacy_snapshots);
     assert_eq!(before.affected_files, after.affected_files);
 }
+
+#[test]
+#[serial_test::serial]
+fn crud508_library_changes_are_reversible_and_do_not_record_same_value_writes() {
+    use crate::app_config::{AppType, McpServer};
+    use crate::prompt::Prompt;
+    use crate::services::{snapshot_domains::ManagedSnapshotDomain, McpService, PromptService};
+    let (_temp, root, _) = fixture();
+    let _guard = crate::config::TestHomeGuard::set(&root);
+    let state = crate::store::AppState::new(std::sync::Arc::new(
+        crate::database::Database::memory().unwrap(),
+    ));
+    let latest = || {
+        list(Some(1))
+            .unwrap()
+            .first()
+            .map(|v| v.snapshot_id.clone())
+    };
+    let start = latest();
+    let server = McpServer {
+        id: "mcp508".into(),
+        name: "mcp508".into(),
+        server: serde_json::json!({"command":"synthetic","env":{"TEST_SECRET":"PRIVATE-SENTINEL"}}),
+        apps: Default::default(),
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: vec![],
+    };
+    McpService::upsert_server(&state, server.clone()).unwrap();
+    let mcp = latest();
+    McpService::upsert_server(&state, server).unwrap();
+    assert_eq!(latest(), mcp);
+    let prompt = Prompt {
+        id: "prompt508".into(),
+        name: "synthetic".into(),
+        content: "PRIVATE-SENTINEL".into(),
+        description: None,
+        enabled: false,
+        created_at: Some(11),
+        updated_at: Some(11),
+    };
+    PromptService::upsert_prompt(&state, AppType::Claude, "prompt508", prompt.clone()).unwrap();
+    let prompt_id = latest();
+    PromptService::upsert_prompt(&state, AppType::Claude, "prompt508", prompt).unwrap();
+    assert_eq!(latest(), prompt_id);
+    assert_ne!(mcp, start, "MCP create needs a new snapshot");
+    assert_ne!(prompt_id, mcp, "Prompt create needs a new snapshot");
+    for id in [prompt_id.unwrap(), mcp.unwrap()] {
+        let result = undo(&id, false, None, &ManagedSnapshotDomain(&state)).unwrap();
+        assert_eq!(result.status, "undone");
+    }
+    assert!(state.db.get_mcp_server("mcp508").unwrap().is_none());
+    assert!(state.db.get_prompts("claude").unwrap().is_empty());
+    let bytes = fs::read(storage::directory().join("history.sqlite3")).unwrap();
+    assert!(!bytes
+        .windows(b"PRIVATE-SENTINEL".len())
+        .any(|s| s == b"PRIVATE-SENTINEL"));
+}

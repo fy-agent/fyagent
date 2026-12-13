@@ -6,7 +6,8 @@ use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::prompt::Prompt;
 use indexmap::IndexMap;
-use rusqlite::params;
+use rusqlite::{params, Connection};
+use std::collections::BTreeMap;
 
 impl Database {
     #[cfg(test)]
@@ -30,6 +31,10 @@ impl Database {
     /// 获取指定应用类型的所有提示词
     pub fn get_prompts(&self, app_type: &str) -> Result<IndexMap<String, Prompt>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::prompts_on(&conn, app_type)
+    }
+
+    fn prompts_on(conn: &Connection, app_type: &str) -> Result<IndexMap<String, Prompt>, AppError> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, content, description, enabled, created_at, updated_at
@@ -74,6 +79,10 @@ impl Database {
     /// 保存提示词
     pub fn save_prompt(&self, app_type: &str, prompt: &Prompt) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
+        Self::save_prompt_on(&conn, app_type, prompt)
+    }
+
+    fn save_prompt_on(conn: &Connection, app_type: &str, prompt: &Prompt) -> Result<(), AppError> {
         conn.execute(
             "INSERT OR REPLACE INTO prompts (
                 id, app_type, name, content, description, enabled, created_at, updated_at
@@ -101,24 +110,57 @@ impl Database {
             .transaction()
             .map_err(|e| AppError::Database(e.to_string()))?;
         for prompt in prompts {
-            tx.execute(
-                "INSERT OR REPLACE INTO prompts (
-                    id, app_type, name, content, description, enabled, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    prompt.id,
-                    app_type,
-                    prompt.name,
-                    prompt.content,
-                    prompt.description,
-                    prompt.enabled,
-                    prompt.created_at,
-                    prompt.updated_at,
-                ],
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
+            Self::save_prompt_on(&tx, app_type, prompt)?;
         }
         tx.commit().map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    // Guard only owned rows. When activating or deactivating a prompt we also
+    // own the app's enabled set, never its unrelated disabled templates.
+    pub(crate) fn swap_prompt_rows(
+        &self,
+        app: &str,
+        enabled_set: bool,
+        before: &BTreeMap<String, Option<Prompt>>,
+        after: &BTreeMap<String, Option<Prompt>>,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let verify = |images: &BTreeMap<String, Option<Prompt>>| -> Result<(), AppError> {
+            let rows = Self::prompts_on(&tx, app)?;
+            if enabled_set
+                && rows
+                    .values()
+                    .any(|p| p.enabled && !images.contains_key(&p.id))
+            {
+                return Err(AppError::Conflict("提示词库".into()));
+            }
+            for (id, row) in images {
+                if serde_json::json!(row) != serde_json::json!(rows.get(id)) {
+                    return Err(AppError::Conflict("提示词库".into()));
+                }
+            }
+            Ok(())
+        };
+        verify(before)?;
+        if !before.keys().eq(after.keys()) {
+            return Err(AppError::Config("snapshot_image_invalid".into()));
+        }
+        for (id, row) in after {
+            match row {
+                Some(prompt) if prompt.id == *id => Self::save_prompt_on(&tx, app, prompt)?,
+                None => {
+                    tx.execute(
+                        "DELETE FROM prompts WHERE id=?1 AND app_type=?2",
+                        params![id, app],
+                    )?;
+                }
+                _ => return Err(AppError::Config("snapshot_image_invalid".into())),
+            }
+        }
+        verify(after)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// 删除提示词

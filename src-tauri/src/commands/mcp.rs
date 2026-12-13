@@ -12,6 +12,7 @@ use crate::app_config::{AppType, McpTargetId};
 use crate::claude_mcp;
 use crate::mcp::{McpImportReport, McpServerView};
 use crate::services::batch_toggle::{self, BatchToggleOperation};
+use crate::services::change_snapshot::{config_write::UserConfigWrite, receipts::WriteRequest};
 use crate::services::mcp_remote_probe::{self, RemoteMcpProbeResult};
 use crate::services::McpService;
 use crate::store::AppState;
@@ -181,14 +182,23 @@ pub(crate) async fn probe_remote_mcp_server(
 pub async fn upsert_mcp_server(
     state: State<'_, AppState>,
     server: McpServer,
-) -> Result<(), String> {
-    McpService::upsert_server(&state, server).map_err(|e| e.to_string())
+    write: Option<WriteRequest>,
+) -> Result<serde_json::Value, String> {
+    UserConfigWrite::McpUpsert { server }
+        .command(&state, write)
+        .await
 }
 
 /// 删除 MCP 服务器
 #[tauri::command]
-pub async fn delete_mcp_server(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    McpService::delete_server(&state, &id).map_err(|e| e.to_string())
+pub async fn delete_mcp_server(
+    state: State<'_, AppState>,
+    id: String,
+    write: Option<WriteRequest>,
+) -> Result<serde_json::Value, String> {
+    UserConfigWrite::McpDelete { id }
+        .command(&state, write)
+        .await
 }
 
 /// 切换 MCP 服务器在指定应用的启用状态
