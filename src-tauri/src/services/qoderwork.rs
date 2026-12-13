@@ -2433,7 +2433,6 @@ mod tests {
     #[test]
     fn windows_missing_primary_create_race_is_concurrent_and_writes_no_backup() {
         let temp = tempfile::tempdir().unwrap();
-        let _home = HomeGuard::set(temp.path());
         let paths = paths(&temp);
         let mut storage = FixedDocumentStorage::open(&paths, true).unwrap();
         let mut snapshot = storage.snapshot_settings().unwrap();
