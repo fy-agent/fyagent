@@ -12,7 +12,7 @@ struct Reading {
     binding: [u8; 32],
     subject: String,
     quota: ManagedAuthAccountQuota,
-    details: QuotaDetails,
+    retry_at: Option<i64>,
 }
 
 fn subject(row: &CredentialWithIdentity) -> String {
@@ -27,6 +27,8 @@ impl Reading {
         row.identity.identity_id == self.quota.account_id
             && row.identity.provider == self.quota.provider
             && row.credential.status == CredentialStatus::Ready
+            && !(is_native_quota_session(&row.credential)
+                && access_expired(row.credential.access_expires_at))
             && fence::binding(&row.credential) == self.binding
             && subject(row) == self.subject
     }
@@ -66,6 +68,13 @@ impl Reading {
 }
 
 impl Readings {
+    pub(super) fn retain_current(&self, rows: &[CredentialWithIdentity]) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, reading| rows.iter().any(|row| reading.matches(row)));
+    }
+
     fn get(&self, id: &str) -> Option<Arc<Reading>> {
         self.0
             .lock()
@@ -99,7 +108,7 @@ impl Readings {
             .get(&account.account_id)
             .filter(|r| rows.iter().any(|row| r.matches(row)))
         {
-            account.plan_summary = reading.details.plan.map(str::to_owned);
+            account.plan_summary = reading.quota.plan_summary.map(str::to_owned);
             account.quota_summary = Some(reading.summary());
         }
     }
@@ -164,7 +173,6 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         if let Some(reading) = current.as_ref() {
             let joined = before.as_ref().is_none_or(|old| !Arc::ptr_eq(old, reading));
             let cooling = reading
-                .details
                 .retry_at
                 .is_some_and(|time| time > chrono::Utc::now().timestamp());
             if joined || cooling {
@@ -221,7 +229,10 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         let response = self
             .query_quota_serialized(access, query)
             .await
-            .map_err(ManagedAuthErrorDto::from_core)?;
+            .map_err(|error| {
+                self.quota.set(account_id, None);
+                ManagedAuthErrorDto::from_core(error)
+            })?;
         let (raw, mut details) = match response {
             Ok((quota, details)) => (Ok(quota), details),
             Err(error) => (Err(error), QuotaDetails::default()),
@@ -242,19 +253,19 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                     && !old.quota.windows.is_empty()
                     && details
                         .plan
-                        .is_none_or(|plan| old.details.plan == Some(plan))
+                        .is_none_or(|plan| old.quota.plan_summary == Some(plan))
             }) {
                 quota.status = Status::Stale;
                 quota.checked_at.clone_from(&old.quota.checked_at);
                 quota.windows.clone_from(&old.quota.windows);
-                details.plan = old.details.plan;
+                details.plan = old.quota.plan_summary;
             }
         }
         quota.plan_summary = details.plan;
         let reading = Reading {
             binding,
             subject,
-            details,
+            retry_at: details.retry_at,
             quota: quota.clone(),
         };
         if !credentials()?.iter().any(|row| reading.matches(row)) {
@@ -296,7 +307,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .get(&row.identity.identity_id)
             .filter(|r| r.matches(row))?;
         let summary = reading.summary();
-        Some(match reading.details.plan {
+        Some(match reading.quota.plan_summary {
             Some(plan) => format!("{plan} · {summary}"),
             None => summary,
         })

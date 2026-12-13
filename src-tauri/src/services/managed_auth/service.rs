@@ -1645,6 +1645,7 @@ where
     ) -> Result<ManagedAuthOverview, ManagedAuthCoreError> {
         let fail = self.fail_closed_snapshot();
         let rows = self.repository.list_all_credentials()?;
+        self.quota.retain_current(&rows);
         let mut connections = self.repository.list_connections()?;
         // Hide superseded/orphaned subscription slots without a persisted
         // mutation during projection. Management prunes them in its DAO.

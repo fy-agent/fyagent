@@ -715,3 +715,32 @@ fn quota_server_cooldown_blocks_only_the_bound_grant_without_blind_retries() {
         .unwrap();
     assert_eq!(other.status, ManagedAuthQuotaStatus::Available);
 }
+
+#[test]
+fn quota_deleted_during_refresh_cannot_restore_a_reading_or_a_tray_label() {
+    let (service, _dir) = service();
+    let provider = ManagedAuthProvider::Openai;
+    let c = seed_proxy(&service, "removed", "quota-removed", provider, true);
+    let rt = runtime();
+    rt.block_on(service.get_account_quota_with(&c.identity_id, |_| async { Ok(success_quota()) }))
+        .unwrap();
+    assert!(service.tray_quota_summary(provider, "removed").is_some());
+    let late = rt.block_on(service.get_account_quota_with(&c.identity_id, |_| async {
+        service
+            .repository
+            .remove_credential(&c.credential_id)
+            .unwrap()
+            .unwrap();
+        Ok(success_quota())
+    }));
+    assert_eq!(
+        late.unwrap_err().reason_code,
+        ManagedAuthReasonCode::ExternalChangeDetected
+    );
+    assert!(service
+        .observe_overview_inner_with_proxy_observer(|_, _, _| None)
+        .unwrap()
+        .accounts
+        .is_empty());
+    assert_eq!(service.tray_quota_summary(provider, "removed"), None);
+}
