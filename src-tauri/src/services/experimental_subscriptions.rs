@@ -440,6 +440,26 @@ mod tests {
     use crate::services::workbuddy::subscription::plan_tests::Fixture;
     #[test]
     #[serial_test::serial]
+    fn gate507_unverified_member_cannot_sign_or_reuse_consent() {
+        let f = Fixture::new();
+        let db = &f.state.db;
+        let id = grant_for_test(db, &f.account_id, "workbuddy");
+        db.conn.lock().unwrap().execute("UPDATE managed_auth_identities SET provider_tenant='unverified-v2:legacy' WHERE identity_id=?1",[&f.account_id]).unwrap();
+        assert!(require(db, &f.account_id, "workbuddy", Some(&id)).is_err());
+        let denied = accept(
+            db,
+            Accept {
+                provider: "openai".into(),
+                target: "workbuddy".into(),
+                account_id: f.account_id.clone(),
+                risk_version: RISK.into(),
+            },
+        );
+        assert!(denied.is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn gate507_consent_is_scoped_and_revocation_survives_reopening() {
         let f = Fixture::new();
         let db = &f.state.db;
