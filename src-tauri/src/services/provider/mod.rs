@@ -7035,9 +7035,15 @@ impl ProviderService {
                 .set_current_provider(app_type.as_str(), &provider.id)?;
 
             let mut result = SwitchResult::default();
-            // Palette changes are a targeted patch. Reprojecting a separate
-            // tool inventory would exceed the approved change.
-            if palette.is_none() && !should_prepare_takeover && !managed_subscription {
+            // Neither a palette patch nor a reviewed model switch authorizes
+            // replacing user-edited MCP entries from the tool inventory.
+            let reviewed_codex = app_type == AppType::Codex
+                && crate::config::is_reviewed_file(&crate::codex_config::get_codex_config_path());
+            if palette.is_none()
+                && !reviewed_codex
+                && !should_prepare_takeover
+                && !managed_subscription
+            {
                 let mcp_result = match claude_projection {
                     Some(projection) => projection.write_root(),
                     None => McpService::sync_enabled_for_app_inner(state, &app_type),

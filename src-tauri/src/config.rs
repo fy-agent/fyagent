@@ -16,7 +16,7 @@ pub(crate) use trusted_path::{resolved_parent, Identity, Parent};
 
 pub(crate) use recovery::{
     file_mutation_expected_hash, file_mutation_scope, file_recovery, file_restore_scope,
-    pin_reviewed_file, read_file as read_user_file_limited, read_user_file,
+    is_reviewed_file, pin_reviewed_file, read_file as read_user_file_limited, read_user_file,
     restore_file_preimage_if_owned, restore_file_recovery, validate_user_file_path,
     verified_file_recovery, verify_reviewed_input, FileRestoreScope, ReviewedFileScope,
 };

@@ -35,7 +35,7 @@ thread_local! {
 // files still use their own verification and recovery rules. Unlike restore,
 // this scope also binds the live transaction engine's initial plan and replan.
 thread_local! {
-    static REVIEWED:RefCell<Option<(PathBuf,Option<String>)>>=const{RefCell::new(None)};
+    static REVIEWED: RefCell<Option<(PathBuf, Option<String>)>> = const { RefCell::new(None) };
 }
 pub(crate) struct ReviewedFileScope(PhantomData<Rc<()>>);
 impl Drop for ReviewedFileScope {
@@ -59,6 +59,9 @@ pub(crate) fn pin_reviewed_file(
         *pinned = Some((path.to_owned(), expected));
         Ok(ReviewedFileScope(PhantomData))
     })
+}
+pub(crate) fn is_reviewed_file(path: &Path) -> bool {
+    REVIEWED.with(|slot| slot.borrow().as_ref().is_some_and(|(file, _)| file == path))
 }
 pub(crate) fn verify_reviewed_input(path: &Path, actual: Option<&str>) -> Result<(), AppError> {
     REVIEWED.with(|slot| {
@@ -396,7 +399,9 @@ pub(super) fn write_with(
     };
     let original = parent.identity(path)?;
     let before = Zeroizing::new(read_file(path, MAX_FILE_BYTES)?);
-    verify_reviewed_input(path, digest(before.as_deref()).as_deref())?;
+    if is_reviewed_file(path) {
+        verify_reviewed_input(path, digest(before.as_deref()).as_deref())?;
+    }
     RESTORE_EXPECTED.with(|state| {
         if let Some(expected) = state.borrow().as_ref() {
             if expected.get(path) != Some(&digest(before.as_deref())) {

@@ -2161,9 +2161,18 @@ pub fn patch_codex_quick_setup_live_config(
             AppError::Message("Codex quick setup provider table is missing".to_string())
         })?;
 
-    target["model_provider"] = toml_edit::value(&provider_id);
+    use crate::live::patch::toml::put_item;
+    put_item(
+        target.as_table_mut(),
+        "model_provider",
+        &toml_edit::value(&provider_id),
+    );
     if let Some(desired_model) = desired.get("model").and_then(Item::as_str) {
-        target["model"] = toml_edit::value(desired_model);
+        put_item(
+            target.as_table_mut(),
+            "model",
+            &toml_edit::value(desired_model),
+        );
     }
 
     if target.get("model_providers").is_none() {
@@ -2187,7 +2196,7 @@ pub fn patch_codex_quick_setup_live_config(
 
     for key in ["name", "base_url", "wire_api", "requires_openai_auth"] {
         if let Some(item) = desired_provider.get(key) {
-            target_provider.insert(key, item.clone());
+            put_item(target_provider, key, item);
         }
     }
 
@@ -2213,7 +2222,11 @@ pub fn patch_codex_quick_setup_live_config(
             .and_then(Item::as_bool)
             == Some(true)
         {
-            target_provider.insert("supports_websockets", toml_edit::value(true));
+            put_item(
+                target_provider,
+                "supports_websockets",
+                &toml_edit::value(true),
+            );
         } else {
             target_provider.remove("supports_websockets");
         }
@@ -2222,7 +2235,11 @@ pub fn patch_codex_quick_setup_live_config(
             .get("experimental_bearer_token")
             .and_then(Item::as_str)
         {
-            target_provider.insert("experimental_bearer_token", toml_edit::value(token));
+            put_item(
+                target_provider,
+                "experimental_bearer_token",
+                &toml_edit::value(token),
+            );
         } else {
             target_provider.remove("experimental_bearer_token");
         }
