@@ -43,6 +43,28 @@ export type ProjectFilePresence = (typeof PROJECT_FILE_PRESENCES)[number];
 
 export const PROJECT_HOME_CANCELLED_CODE = "cancelled" as const;
 
+export const PROJECT_NAME_MAX_LENGTH = 200;
+export const PROJECT_NEXT_STEP_MIN_LENGTH = 1;
+export const PROJECT_NEXT_STEP_MAX_LENGTH = 400;
+export const PROJECT_OUTCOME_MAX_UTF8_BYTES = 65536;
+
+export const PROJECT_HOME_LIMITS = {
+  maxProjects: 500,
+  maxSeatsPerProject: 100,
+  maxItemsPerProject: 2000,
+  maxPendingItemsPerProject: 500,
+  maxCapabilitiesPerSeat: 64,
+  maxPendingCount: 10_000,
+  maxNameChars: PROJECT_NAME_MAX_LENGTH,
+  maxLabelChars: 200,
+  maxCapabilityChars: 120,
+  maxTitleChars: 300,
+  maxTaskLabelChars: 200,
+  maxEvidenceNoteChars: 1000,
+  maxNextStepChars: PROJECT_NEXT_STEP_MAX_LENGTH,
+  maxTimestampMs: 253_402_300_799_999,
+} as const;
+
 export interface ProjectSummary {
   id: string;
   name: string;
@@ -108,6 +130,7 @@ export interface ProjectDetail {
 export interface ProjectHomeView {
   projects: ProjectSummary[];
   current: ProjectDetail | null;
+  scope?: string | null;
   offline?: boolean;
 }
 
@@ -115,6 +138,18 @@ export interface RemoveProjectIndexRequest {
   projectId: string;
   itemId: string;
   revision: string;
+}
+
+export interface SaveProjectNextStepRequest {
+  projectId: string;
+  nextStep: string;
+  revision: string;
+}
+
+export interface ProjectOutcomeContent {
+  projectId: string;
+  itemId: string;
+  outputText: string;
 }
 
 export interface ProjectExportReceipt {
@@ -131,7 +166,11 @@ export interface ProjectHomePort {
   create(name: string): Promise<ProjectHomeView>;
   select(projectId: string): Promise<ProjectHomeView>;
   removeIndex(request: RemoveProjectIndexRequest): Promise<ProjectHomeView>;
-  openItem(projectId: string, itemId: string): Promise<void>;
+  saveNextStep?(request: SaveProjectNextStepRequest): Promise<ProjectHomeView>;
+  openItem(
+    projectId: string,
+    itemId: string,
+  ): Promise<void | ProjectOutcomeContent>;
   exportHistory(projectId: string): Promise<void | ProjectExportReceipt>;
 }
 
@@ -418,6 +457,10 @@ export function parseExportHistoryReceipt(
     return "invalid";
   }
   const record = outcome as Record<string, unknown>;
+  const allowedKeys = new Set(["status", "exported", "cancelled", "projectId"]);
+  if (Object.keys(record).some((key) => !allowedKeys.has(key))) {
+    return "invalid";
+  }
   if (record.projectId !== undefined) {
     if (
       typeof record.projectId !== "string" ||
@@ -425,9 +468,6 @@ export function parseExportHistoryReceipt(
     ) {
       return "invalid";
     }
-  }
-  if (record.error !== undefined || record.canceled !== undefined) {
-    return "invalid";
   }
   if (record.cancelled !== undefined && typeof record.cancelled !== "boolean") {
     return "invalid";
@@ -507,4 +547,233 @@ export function verifyRemoveIndexReadback(
   );
   if (listed && listed.name.trim() !== view.current.name.trim()) return false;
   return !view.current.items.some((item) => item.id === request.itemId);
+}
+
+const LOWERCASE_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const LOWERCASE_HEX64_PATTERN = /^[0-9a-f]{64}$/;
+const UTF8_ENCODER = new TextEncoder();
+
+export function isLowercaseUuid(value: unknown): value is string {
+  return typeof value === "string" && LOWERCASE_UUID_PATTERN.test(value);
+}
+
+export function isRevisionHex64(value: unknown): value is string {
+  return typeof value === "string" && LOWERCASE_HEX64_PATTERN.test(value);
+}
+
+export function countUnicodeChars(text: string): number {
+  return Array.from(text).length;
+}
+
+export function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
+
+export function normalizeProjectNextStep(value: string): string | null {
+  if (typeof value !== "string" || value.includes("\0")) return null;
+  const trimmed = value.trim();
+  const count = countUnicodeChars(trimmed);
+  if (
+    count < PROJECT_NEXT_STEP_MIN_LENGTH ||
+    count > PROJECT_NEXT_STEP_MAX_LENGTH
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function parseProjectOutcomeContent(
+  value: unknown,
+  expectedProjectId: string,
+  expectedItemId: string,
+): ProjectOutcomeContent | null {
+  if (!isPlainObject(value)) return null;
+  const keys = Object.keys(value);
+  if (
+    keys.length !== 3 ||
+    !Object.prototype.hasOwnProperty.call(value, "projectId") ||
+    !Object.prototype.hasOwnProperty.call(value, "itemId") ||
+    !Object.prototype.hasOwnProperty.call(value, "outputText")
+  ) {
+    return null;
+  }
+  if (
+    typeof value.projectId !== "string" ||
+    value.projectId !== expectedProjectId ||
+    typeof value.itemId !== "string" ||
+    value.itemId !== expectedItemId ||
+    typeof value.outputText !== "string"
+  ) {
+    return null;
+  }
+  if (utf8ByteLength(value.outputText) > PROJECT_OUTCOME_MAX_UTF8_BYTES) {
+    return null;
+  }
+  return {
+    projectId: value.projectId,
+    itemId: value.itemId,
+    outputText: value.outputText,
+  };
+}
+
+function areStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((item, index) => item === b[index]);
+}
+
+function isEqualSeat(a: ProjectSeat, b: ProjectSeat): boolean {
+  return (
+    a.id === b.id &&
+    a.agentId === b.agentId &&
+    a.label === b.label &&
+    a.status === b.status &&
+    a.modelLabel === b.modelLabel &&
+    a.billingIdentity === b.billingIdentity &&
+    a.memoryScope === b.memoryScope &&
+    areStringArraysEqual(a.capabilities, b.capabilities) &&
+    a.pendingCount === b.pendingCount &&
+    a.updatedAtMs === b.updatedAtMs
+  );
+}
+
+function isEqualItem(a: ProjectOutcomeItem, b: ProjectOutcomeItem): boolean {
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.stage === b.stage &&
+    a.atMs === b.atMs &&
+    a.kind === b.kind &&
+    a.taskLabel === b.taskLabel &&
+    a.agentId === b.agentId &&
+    a.seatId === b.seatId &&
+    a.fileState === b.fileState &&
+    a.evidenceNote === b.evidenceNote &&
+    a.openable === b.openable
+  );
+}
+
+function isEqualPending(a: ProjectPendingItem, b: ProjectPendingItem): boolean {
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.atMs === b.atMs &&
+    a.agentId === b.agentId &&
+    a.seatId === b.seatId &&
+    a.itemId === b.itemId
+  );
+}
+
+function isEqualResume(
+  a: ProjectResumeSummary | null | undefined,
+  b: ProjectResumeSummary | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.atMs === b.atMs &&
+    a.lastCompletedItemId === b.lastCompletedItemId &&
+    a.lastCompletedTitle === b.lastCompletedTitle &&
+    a.nextStep === b.nextStep &&
+    a.source === b.source &&
+    a.pendingCount === b.pendingCount
+  );
+}
+
+export function isEqualProjectDetail(
+  a: ProjectDetail,
+  b: ProjectDetail,
+): boolean {
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.revision !== b.revision ||
+    a.updatedAtMs !== b.updatedAtMs ||
+    !isEqualResume(a.resume, b.resume) ||
+    a.seats.length !== b.seats.length ||
+    a.items.length !== b.items.length
+  ) {
+    return false;
+  }
+  const aPending = a.pendingItems;
+  const bPending = b.pendingItems;
+  if (aPending === undefined || bPending === undefined) {
+    if (aPending !== bPending) return false;
+  } else {
+    if (aPending.length !== bPending.length) return false;
+    for (let i = 0; i < aPending.length; i += 1) {
+      if (!isEqualPending(aPending[i], bPending[i])) return false;
+    }
+  }
+  for (let i = 0; i < a.seats.length; i += 1) {
+    if (!isEqualSeat(a.seats[i], b.seats[i])) return false;
+  }
+  for (let i = 0; i < a.items.length; i += 1) {
+    if (!isEqualItem(a.items[i], b.items[i])) return false;
+  }
+  return true;
+}
+
+export function verifySaveNextStepReadback(
+  view: ProjectHomeView,
+  request: SaveProjectNextStepRequest,
+  previousCurrent?: ProjectDetail | null,
+): boolean {
+  if (!hasValidProjectIdentity(view.current)) return false;
+  const normalizedNextStep = normalizeProjectNextStep(request.nextStep);
+  if (
+    !normalizedNextStep ||
+    !request.projectId.trim() ||
+    !request.revision.trim()
+  ) {
+    return false;
+  }
+  if (view.current.id !== request.projectId) return false;
+  const listed = view.projects.find(
+    (project) => project.id === request.projectId,
+  );
+  if (!listed || listed.name.trim() !== view.current.name.trim()) return false;
+  if (view.current.resume?.nextStep !== normalizedNextStep) return false;
+
+  // Verify seats, items, and resume references stay consistent within this project.
+  const seatMap = new Map<string, ProjectSeat>();
+  for (const seat of view.current.seats) {
+    if (seatMap.has(seat.id)) return false;
+    seatMap.set(seat.id, seat);
+  }
+  const itemIds = new Set<string>();
+  for (const item of view.current.items) {
+    if (itemIds.has(item.id)) return false;
+    itemIds.add(item.id);
+    if (item.seatId) {
+      const seat = seatMap.get(item.seatId);
+      if (!seat) return false;
+      if (item.agentId && seat.agentId !== item.agentId) return false;
+    }
+  }
+  if (
+    view.current.resume.lastCompletedItemId &&
+    !itemIds.has(view.current.resume.lastCompletedItemId)
+  ) {
+    return false;
+  }
+
+  if (view.current.revision === request.revision) {
+    return Boolean(
+      previousCurrent && isEqualProjectDetail(previousCurrent, view.current),
+    );
+  }
+  return true;
 }

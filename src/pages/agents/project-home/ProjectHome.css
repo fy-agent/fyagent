@@ -419,6 +419,28 @@
   gap: var(--fy-space-sm);
 }
 
+.fy-project-home-correction-error {
+  margin: 0;
+  color: var(--fy-danger-text);
+  font-size: var(--fy-font-caption);
+}
+
+.fy-project-home-outcome-preview {
+  margin: 0;
+  padding: var(--fy-space-md);
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-subtle);
+  color: var(--fy-text-primary);
+  font-family: var(--fy-font-mono, monospace);
+  font-size: var(--fy-font-caption);
+  line-height: var(--fy-line-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 60vh;
+  overflow: auto;
+}
+
 @media (max-width: 720px) {
   .fy-project-home {
     padding: var(--fy-space-md);

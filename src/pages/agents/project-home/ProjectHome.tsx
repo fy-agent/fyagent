@@ -14,6 +14,7 @@ import { isNativeOnlyError } from "../../../shared/features/helpers";
 import {
   agentDisplayName,
   countCompletedOutcomes,
+  countUnicodeChars,
   countUnknownOutcomes,
   filterProjectOutcomes,
   formatLocalDateTime,
@@ -21,13 +22,17 @@ import {
   isProjectHomeCancelledError,
   localCalendarDayKey,
   parseExportHistoryReceipt,
+  parseProjectOutcomeContent,
   PROJECT_ITEM_KIND_LABELS,
+  PROJECT_NEXT_STEP_MAX_LENGTH,
+  PROJECT_NEXT_STEP_MIN_LENGTH,
   PROJECT_OUTCOME_STAGE_META,
   PROJECT_OUTCOME_STAGES,
   PROJECT_SEAT_STATUS_META,
   resolveConfirmedCompletedOutcome,
   verifyCreateProjectReadback,
   verifyRemoveIndexReadback,
+  verifySaveNextStepReadback,
   verifySelectProjectReadback,
   type ProjectDetail,
   type ProjectHomePort,
@@ -37,10 +42,11 @@ import {
   type ProjectPendingItem,
   type ProjectSeat,
   type RemoveProjectIndexRequest,
+  type SaveProjectNextStepRequest,
 } from "../../../shared/features/project-home";
 import { Button, PressableButton } from "../../../shared/ui/Button";
 import { BrandIconFrame } from "../../../shared/ui/catalog";
-import { ConfirmDialog } from "../../../shared/ui/Dialog";
+import { ConfirmDialog, Dialog } from "../../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../../shared/ui/dialogOrigin";
 import { FeatureSearch } from "../../../shared/ui/FeatureSearch";
 import { PersistentSurface } from "../../../shared/ui/PersistentSurface";
@@ -58,6 +64,7 @@ import "./ProjectHome.css";
 export interface ProjectHomeProps {
   port: ProjectHomePort;
   active?: boolean;
+  onView?: (view: ProjectHomeView) => void;
   onSeatSettings?: (agentId: AgentCatalogId) => void;
   onHandoff?: (projectId: string, seatId: string) => void;
 }
@@ -88,6 +95,14 @@ interface PendingRemoveTarget {
 interface SelectedSeatTarget {
   projectId: string;
   seatId: string;
+}
+
+interface OutcomeViewerState {
+  projectId: string;
+  revision: string;
+  itemId: string;
+  title: string;
+  outputText: string;
 }
 
 type PendingResolution =
@@ -180,6 +195,7 @@ export function ProjectHome(props: ProjectHomeProps) {
 function ProjectHomeWorkspace({
   port,
   active = true,
+  onView,
   onSeatSettings,
   onHandoff,
 }: ProjectHomeProps) {
@@ -190,6 +206,8 @@ function ProjectHomeWorkspace({
 
   const seatOriginRef = useRef<HTMLElement | null>(null) as DialogOriginRef;
   const removeOriginRef = useRef<HTMLElement | null>(null) as DialogOriginRef;
+  const outcomeOriginRef = useRef<HTMLElement | null>(null) as DialogOriginRef;
+  const onViewRef = useRef(onView);
 
   const mountedRef = useRef(true);
   const hasLoadedRef = useRef(false);
@@ -200,6 +218,7 @@ function ProjectHomeWorkspace({
   const scopeEpochRef = useRef(0);
   const createTokenRef = useRef(0);
   const removeTokenRef = useRef(0);
+  const saveNextStepTokenRef = useRef(0);
   const exportTokenRef = useRef(0);
   const openTokenRef = useRef(0);
 
@@ -207,6 +226,7 @@ function ProjectHomeWorkspace({
   const isRefreshingRef = useRef(false);
   const isCreatingRef = useRef(false);
   const isRemovingRef = useRef(false);
+  const isSavingNextStepRef = useRef(false);
   const isExportingRef = useRef(false);
   const activeProjectIdRef = useRef<string | null>(null);
   const currentRevisionRef = useRef<string | null>(null);
@@ -221,6 +241,7 @@ function ProjectHomeWorkspace({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [isRemoving, setIsRemoving] = useState(false);
+  const [isSavingNextStep, setIsSavingNextStep] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [openingItemId, setOpeningItemId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
@@ -232,6 +253,9 @@ function ProjectHomeWorkspace({
   const [selectedSeatTarget, setSelectedSeatTarget] =
     useState<SelectedSeatTarget | null>(null);
   const [removeTarget, setRemoveTarget] = useState<PendingRemoveTarget | null>(
+    null,
+  );
+  const [outcomeViewer, setOutcomeViewer] = useState<OutcomeViewerState | null>(
     null,
   );
   const [locatedItemId, setLocatedItemId] = useState<string | null>(null);
@@ -246,8 +270,22 @@ function ProjectHomeWorkspace({
 
   const [correctionEditor, setCorrectionEditor] =
     useState<CorrectionEditorState | null>(null);
+  const [correctionError, setCorrectionError] = useState<string | null>(null);
   const [summaryCorrection, setSummaryCorrection] =
     useState<SummaryCorrection | null>(null);
+
+  const [prevActive, setPrevActive] = useState(active);
+  if (prevActive !== active) {
+    setPrevActive(active);
+    if (!active) {
+      setOpeningItemId(null);
+      setOutcomeViewer(null);
+    }
+  }
+
+  useEffect(() => {
+    onViewRef.current = onView;
+  }, [onView]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -272,6 +310,7 @@ function ProjectHomeWorkspace({
   const resetProjectScopedUi = useCallback(() => {
     setSelectedSeatTarget(null);
     updateRemoveTarget(null);
+    setOutcomeViewer(null);
     setLocatedItemId(null);
     setSearchQuery("");
     setAgentFilter("all");
@@ -279,6 +318,7 @@ function ProjectHomeWorkspace({
     setTaskFilter("");
     setStageFilter("all");
     updateCorrectionEditor(null);
+    setCorrectionError(null);
     setSummaryCorrection(null);
     setCreateError(null);
   }, [updateCorrectionEditor, updateRemoveTarget]);
@@ -301,9 +341,12 @@ function ProjectHomeWorkspace({
 
       if (projectChanged) {
         scopeEpochRef.current += 1;
+        saveNextStepTokenRef.current += 1;
         exportTokenRef.current += 1;
         openTokenRef.current += 1;
+        isSavingNextStepRef.current = false;
         isExportingRef.current = false;
+        setIsSavingNextStep(false);
         setIsExporting(false);
         setOpeningItemId(null);
         resetProjectScopedUi();
@@ -324,6 +367,21 @@ function ProjectHomeWorkspace({
         );
         setDayFilter((prev) => (prev && !validDays.has(prev) ? "" : prev));
         setTaskFilter((prev) => (prev && !validTasks.has(prev) ? "" : prev));
+
+        if (revisionChanged) {
+          openTokenRef.current += 1;
+          setOpeningItemId(null);
+          setOutcomeViewer(null);
+        } else {
+          setOutcomeViewer((prev) =>
+            prev &&
+            (prev.projectId !== nextCurrent.id ||
+              prev.revision !== nextCurrent.revision ||
+              !nextCurrent.items.some((item) => item.id === prev.itemId))
+              ? null
+              : prev,
+          );
+        }
 
         const boundRemove = removeTargetRef.current;
         if (
@@ -348,6 +406,7 @@ function ProjectHomeWorkspace({
             boundCorrection.revision !== nextCurrent.revision)
         ) {
           updateCorrectionEditor(null);
+          setCorrectionError(null);
         }
 
         setSummaryCorrection((prev) =>
@@ -371,10 +430,17 @@ function ProjectHomeWorkspace({
             ? null
             : prev,
         );
+      } else {
+        openTokenRef.current += 1;
+        setOpeningItemId(null);
+        setOutcomeViewer(null);
+        updateCorrectionEditor(null);
+        setCorrectionError(null);
       }
 
       setView(nextView);
       setLoading(false);
+      onViewRef.current?.(nextView);
     },
     [resetProjectScopedUi, updateCorrectionEditor, updateRemoveTarget],
   );
@@ -388,6 +454,7 @@ function ProjectHomeWorkspace({
         kind !== "initial" &&
         (isCreatingRef.current ||
           isRemovingRef.current ||
+          isSavingNextStepRef.current ||
           isExportingRef.current ||
           switchingProjectIdRef.current !== null)
       ) {
@@ -454,7 +521,10 @@ function ProjectHomeWorkspace({
   useEffect(() => {
     const prevActive = wasActiveRef.current;
     wasActiveRef.current = active;
-    if (!active) return;
+    if (!active) {
+      openTokenRef.current += 1;
+      return;
+    }
 
     if (!hasLoadedRef.current) {
       hasLoadedRef.current = true;
@@ -466,6 +536,7 @@ function ProjectHomeWorkspace({
       !prevActive &&
       !isCreatingRef.current &&
       !isRemovingRef.current &&
+      !isSavingNextStepRef.current &&
       !isExportingRef.current &&
       switchingProjectIdRef.current === null
     ) {
@@ -491,7 +562,8 @@ function ProjectHomeWorkspace({
   const projects = view?.projects ?? [];
 
   const isSwitching = switchingProjectId !== null;
-  const isWorkspaceLocked = isSwitching || isCreating || isRemoving;
+  const isWorkspaceLocked =
+    isSwitching || isCreating || isRemoving || isSavingNextStep;
   const isMutationLocked = isWorkspaceLocked || isExporting || isRefreshing;
 
   const selectedSeat: ProjectSeat | null = useMemo(() => {
@@ -518,7 +590,15 @@ function ProjectHomeWorkspace({
   }, [current, isSwitching, removeTarget]);
 
   const activeCorrectionEditor = useMemo(() => {
-    if (!current || !correctionEditor || isWorkspaceLocked) return null;
+    if (
+      !current ||
+      !correctionEditor ||
+      isSwitching ||
+      isCreating ||
+      isRemoving
+    ) {
+      return null;
+    }
     if (
       correctionEditor.projectId !== current.id ||
       correctionEditor.revision !== current.revision
@@ -526,9 +606,26 @@ function ProjectHomeWorkspace({
       return null;
     }
     return correctionEditor;
-  }, [correctionEditor, current, isWorkspaceLocked]);
+  }, [correctionEditor, current, isCreating, isRemoving, isSwitching]);
 
-  const hasOpenDialog = selectedSeat !== null || activeRemoveTarget !== null;
+  const activeOutcomeViewer = useMemo(() => {
+    if (!active || !current || !outcomeViewer || isWorkspaceLocked) return null;
+    if (
+      outcomeViewer.projectId !== current.id ||
+      outcomeViewer.revision !== current.revision
+    ) {
+      return null;
+    }
+    if (!current.items.some((item) => item.id === outcomeViewer.itemId)) {
+      return null;
+    }
+    return outcomeViewer;
+  }, [active, current, isWorkspaceLocked, outcomeViewer]);
+
+  const hasOpenDialog =
+    selectedSeat !== null ||
+    activeRemoveTarget !== null ||
+    activeOutcomeViewer !== null;
 
   useEffect(() => {
     if (!active || hasOpenDialog || isSwitching) return;
@@ -579,9 +676,16 @@ function ProjectHomeWorkspace({
   }, [active, hasOpenDialog, isSwitching, searchInputId]);
 
   const handleSelectProject = async (projectId: string) => {
-    if (isCreatingRef.current || isRemovingRef.current) return;
+    if (
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      isSavingNextStepRef.current
+    ) {
+      return;
+    }
     const reqId = ++viewRequestIdRef.current;
     scopeEpochRef.current += 1;
+    saveNextStepTokenRef.current += 1;
     exportTokenRef.current += 1;
     openTokenRef.current += 1;
 
@@ -589,6 +693,8 @@ function ProjectHomeWorkspace({
     setSwitchingProjectId(projectId);
     isRefreshingRef.current = false;
     setIsRefreshing(false);
+    isSavingNextStepRef.current = false;
+    setIsSavingNextStep(false);
     isExportingRef.current = false;
     setIsExporting(false);
     setOpeningItemId(null);
@@ -626,6 +732,7 @@ function ProjectHomeWorkspace({
     if (
       isCreatingRef.current ||
       isRemovingRef.current ||
+      isSavingNextStepRef.current ||
       isExportingRef.current ||
       isRefreshingRef.current ||
       switchingProjectIdRef.current !== null
@@ -641,8 +748,11 @@ function ProjectHomeWorkspace({
     const createToken = ++createTokenRef.current;
     viewRequestIdRef.current += 1;
     scopeEpochRef.current += 1;
+    openTokenRef.current += 1;
     isCreatingRef.current = true;
     setIsCreating(true);
+    setOpeningItemId(null);
+    setOutcomeViewer(null);
     setCreateError(null);
     setFeedback(null);
 
@@ -673,6 +783,7 @@ function ProjectHomeWorkspace({
       !current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
+      isSavingNextStepRef.current ||
       switchingProjectIdRef.current !== null ||
       item.fileState === "missing" ||
       item.openable === false
@@ -683,18 +794,57 @@ function ProjectHomeWorkspace({
       return;
     }
     const actionProjectId = current.id;
+    const actionRevision = current.revision;
+    const actionItemId = item.id;
+    const actionItemTitle = item.title;
     const scopeEpoch = scopeEpochRef.current;
     const openToken = ++openTokenRef.current;
-    setOpeningItemId(item.id);
+    setOutcomeViewer(null);
+    setOpeningItemId(actionItemId);
     setFeedback(null);
     try {
-      await port.openItem(actionProjectId, item.id);
+      const outcome: unknown = await port.openItem(
+        actionProjectId,
+        actionItemId,
+      );
+      if (
+        !mountedRef.current ||
+        openToken !== openTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current ||
+        activeProjectIdRef.current !== actionProjectId ||
+        currentRevisionRef.current !== actionRevision ||
+        switchingProjectIdRef.current !== null
+      ) {
+        return;
+      }
+      if (outcome !== undefined) {
+        const parsed = parseProjectOutcomeContent(
+          outcome,
+          actionProjectId,
+          actionItemId,
+        );
+        if (!parsed) {
+          setFeedback({
+            tone: "error",
+            text: "读取到的成果正文无效，无法展示，请稍后重试。",
+          });
+          return;
+        }
+        setOutcomeViewer({
+          projectId: parsed.projectId,
+          revision: actionRevision,
+          itemId: parsed.itemId,
+          title: actionItemTitle,
+          outputText: parsed.outputText,
+        });
+      }
     } catch (error) {
       if (
         !mountedRef.current ||
         openToken !== openTokenRef.current ||
         scopeEpoch !== scopeEpochRef.current ||
         activeProjectIdRef.current !== actionProjectId ||
+        currentRevisionRef.current !== actionRevision ||
         switchingProjectIdRef.current !== null
       ) {
         return;
@@ -778,6 +928,7 @@ function ProjectHomeWorkspace({
       !current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
+      isSavingNextStepRef.current ||
       isExportingRef.current ||
       isRefreshingRef.current ||
       switchingProjectIdRef.current !== null
@@ -798,6 +949,7 @@ function ProjectHomeWorkspace({
       !target ||
       isCreatingRef.current ||
       isRemovingRef.current ||
+      isSavingNextStepRef.current ||
       isExportingRef.current ||
       switchingProjectIdRef.current !== null
     ) {
@@ -917,6 +1069,7 @@ function ProjectHomeWorkspace({
       isExportingRef.current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
+      isSavingNextStepRef.current ||
       isRefreshingRef.current ||
       switchingProjectIdRef.current !== null
     ) {
@@ -1095,6 +1248,7 @@ function ProjectHomeWorkspace({
       !current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
+      isSavingNextStepRef.current ||
       switchingProjectIdRef.current !== null
     ) {
       return;
@@ -1133,6 +1287,7 @@ function ProjectHomeWorkspace({
       !current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
+      isSavingNextStepRef.current ||
       switchingProjectIdRef.current !== null
     ) {
       return;
@@ -1145,11 +1300,14 @@ function ProjectHomeWorkspace({
       !current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
+      isSavingNextStepRef.current ||
+      isExportingRef.current ||
       isRefreshingRef.current ||
       switchingProjectIdRef.current !== null
     ) {
       return;
     }
+    setCorrectionError(null);
     updateCorrectionEditor({
       projectId: current.id,
       revision: current.revision,
@@ -1157,7 +1315,7 @@ function ProjectHomeWorkspace({
     });
   };
 
-  const handleSubmitCorrection = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmitCorrection = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const editor = correctionEditorRef.current;
     if (
@@ -1165,6 +1323,8 @@ function ProjectHomeWorkspace({
       !editor ||
       isCreatingRef.current ||
       isRemovingRef.current ||
+      isSavingNextStepRef.current ||
+      isExportingRef.current ||
       isRefreshingRef.current ||
       switchingProjectIdRef.current !== null
     ) {
@@ -1175,20 +1335,98 @@ function ProjectHomeWorkspace({
       editor.revision !== current.revision
     ) {
       updateCorrectionEditor(null);
+      setCorrectionError(null);
       setFeedback({
         tone: "warning",
         text: "当前项目已更新，原摘要更正草稿已失效，请重新核对。",
       });
       return;
     }
+
     const nextText = editor.draft.trim();
-    if (!nextText) return;
-    setSummaryCorrection({
+    const charCount = countUnicodeChars(nextText);
+    if (charCount < PROJECT_NEXT_STEP_MIN_LENGTH) {
+      setCorrectionError("请输入下一步内容（1–400 字）。");
+      return;
+    }
+    if (charCount > PROJECT_NEXT_STEP_MAX_LENGTH) {
+      setCorrectionError("下一步内容最多 400 字，请精简后再试。");
+      return;
+    }
+    if (nextText.includes("\0")) {
+      setCorrectionError("下一步内容包含无效字符，请修改后再试。");
+      return;
+    }
+
+    // Legacy mock port without real saveNextStep: local view correction only, never claim saved.
+    if (typeof port.saveNextStep !== "function") {
+      setCorrectionError(null);
+      setSummaryCorrection({
+        projectId: editor.projectId,
+        revision: editor.revision,
+        nextStep: nextText,
+      });
+      updateCorrectionEditor(null);
+      return;
+    }
+
+    const request: SaveProjectNextStepRequest = {
       projectId: editor.projectId,
-      revision: editor.revision,
       nextStep: nextText,
-    });
-    updateCorrectionEditor(null);
+      revision: editor.revision,
+    };
+    const previousCurrent = current;
+    const saveToken = ++saveNextStepTokenRef.current;
+    const scopeEpoch = scopeEpochRef.current;
+    openTokenRef.current += 1;
+    isSavingNextStepRef.current = true;
+    setIsSavingNextStep(true);
+    setOutcomeViewer(null);
+    setOpeningItemId(null);
+    setCorrectionError(null);
+    setFeedback(null);
+
+    try {
+      const nextView = await port.saveNextStep(request);
+      if (
+        !mountedRef.current ||
+        saveToken !== saveNextStepTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current ||
+        activeProjectIdRef.current !== request.projectId ||
+        switchingProjectIdRef.current !== null
+      ) {
+        return;
+      }
+      if (!verifySaveNextStepReadback(nextView, request, previousCurrent)) {
+        setCorrectionError(
+          "保存回读未能确认新内容，已保留当前编辑，请核对后重试。",
+        );
+        return;
+      }
+      setCorrectionError(null);
+      setSummaryCorrection(null);
+      updateCorrectionEditor(null);
+      applyView(nextView);
+      setFeedback({ tone: "info", text: "下一步已保存。" });
+    } catch (error) {
+      if (
+        !mountedRef.current ||
+        saveToken !== saveNextStepTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current ||
+        activeProjectIdRef.current !== request.projectId ||
+        switchingProjectIdRef.current !== null
+      ) {
+        return;
+      }
+      setCorrectionError(
+        safeActionError(error, "未能保存下一步，已保留当前编辑，请稍后重试。"),
+      );
+    } finally {
+      if (mountedRef.current && saveToken === saveNextStepTokenRef.current) {
+        isSavingNextStepRef.current = false;
+        setIsSavingNextStep(false);
+      }
+    }
   };
 
   const renderCreateForm = (inline: boolean) => (
@@ -1286,7 +1524,7 @@ function ProjectHomeWorkspace({
                       key={project.id}
                       className="fy-project-home-project-btn"
                       aria-current={isCurrent ? "true" : undefined}
-                      disabled={isCreating || isRemoving}
+                      disabled={isCreating || isRemoving || isSavingNextStep}
                       onClick={() => void handleSelectProject(project.id)}
                     >
                       {project.name}
@@ -1418,6 +1656,7 @@ function ProjectHomeWorkspace({
                           <Button
                             aria-label={`直达原成果：${resumeCompletedItem.title}`}
                             title={`直达原成果：${resumeCompletedItem.title}`}
+                            dialogOriginRef={outcomeOriginRef}
                             disabled={
                               isWorkspaceLocked ||
                               resumeCompletedItem.fileState === "missing" ||
@@ -1439,7 +1678,10 @@ function ProjectHomeWorkspace({
                       {activeCorrectionEditor ? (
                         <form
                           className="fy-project-home-correction-form"
-                          onSubmit={handleSubmitCorrection}
+                          onSubmit={(event) =>
+                            void handleSubmitCorrection(event)
+                          }
+                          noValidate
                         >
                           <label
                             htmlFor={correctionInputId}
@@ -1450,25 +1692,39 @@ function ProjectHomeWorkspace({
                           <Input
                             id={correctionInputId}
                             value={activeCorrectionEditor.draft}
-                            disabled={isWorkspaceLocked || isRefreshing}
+                            disabled={isMutationLocked}
+                            aria-invalid={correctionError ? "true" : undefined}
                             onChange={(event) => {
                               const nextDraft = event.target.value;
+                              if (correctionError) setCorrectionError(null);
                               updateCorrectionEditor({
                                 ...activeCorrectionEditor,
                                 draft: nextDraft,
                               });
                             }}
                           />
+                          {correctionError ? (
+                            <p
+                              className="fy-project-home-correction-error"
+                              role="alert"
+                            >
+                              {correctionError}
+                            </p>
+                          ) : null}
                           <div className="fy-project-home-chips">
                             <Button
                               type="submit"
                               className="fy-control-button-primary"
-                              disabled={isWorkspaceLocked || isRefreshing}
+                              disabled={isMutationLocked}
                             >
-                              应用更正
+                              {isSavingNextStep ? "保存中…" : "应用更正"}
                             </Button>
                             <Button
-                              onClick={() => updateCorrectionEditor(null)}
+                              disabled={isSavingNextStep}
+                              onClick={() => {
+                                setCorrectionError(null);
+                                updateCorrectionEditor(null);
+                              }}
                             >
                               取消
                             </Button>
@@ -1479,10 +1735,11 @@ function ProjectHomeWorkspace({
                           <p className="fy-project-home-resume-value">
                             {displayedNextStep ?? "暂无预设下一步"}
                           </p>
-                          {current.resume?.source === "ai_inferred" ? (
+                          {current.resume?.source === "ai_inferred" ||
+                          typeof port.saveNextStep === "function" ? (
                             <div>
                               <Button
-                                disabled={isWorkspaceLocked || isRefreshing}
+                                disabled={isMutationLocked}
                                 onClick={handleStartCorrection}
                               >
                                 纠正摘要
@@ -1544,7 +1801,9 @@ function ProjectHomeWorkspace({
                                     dialogOriginRef={
                                       resolution.kind === "seat"
                                         ? seatOriginRef
-                                        : undefined
+                                        : resolution.kind === "open_item"
+                                          ? outcomeOriginRef
+                                          : undefined
                                     }
                                     disabled={
                                       isWorkspaceLocked ||
@@ -1827,6 +2086,7 @@ function ProjectHomeWorkspace({
                               <Button
                                 aria-label={`打开原成果：${itemHint}`}
                                 title={`打开原成果：${itemHint}`}
+                                dialogOriginRef={outcomeOriginRef}
                                 disabled={
                                   !canOpen ||
                                   isWorkspaceLocked ||
@@ -1884,6 +2144,38 @@ function ProjectHomeWorkspace({
           }}
           onConfirm={() => void handleConfirmRemoveIndex()}
         />
+
+        <Dialog
+          open={activeOutcomeViewer !== null}
+          onOpenChange={(open) => {
+            if (!open) setOutcomeViewer(null);
+          }}
+          title={
+            activeOutcomeViewer
+              ? `成果只读预览：${activeOutcomeViewer.title}`
+              : "成果只读预览"
+          }
+          description="原生核验返回的纯文本正文，关闭弹窗或切换项目后立即清除。"
+          size="wide"
+          originRef={outcomeOriginRef}
+          presentationKey={
+            activeOutcomeViewer
+              ? `${activeOutcomeViewer.projectId}:${activeOutcomeViewer.itemId}`
+              : undefined
+          }
+          exitContent="clear"
+          actions={<Button onClick={() => setOutcomeViewer(null)}>关闭</Button>}
+        >
+          {activeOutcomeViewer ? (
+            activeOutcomeViewer.outputText.length > 0 ? (
+              <pre className="fy-project-home-outcome-preview">
+                {activeOutcomeViewer.outputText}
+              </pre>
+            ) : (
+              <p className="fy-project-home-muted">该成果正文为空。</p>
+            )
+          ) : null}
+        </Dialog>
       </div>
     </PersistentSurface>
   );
