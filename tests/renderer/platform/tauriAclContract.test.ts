@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(236);
+    expect(renderer.commands.size).toBe(248);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -143,6 +143,18 @@ describe("Native ACL contract", () => {
       "preview_ssh_config_push",
       "apply_ssh_config_push",
       "probe_saved_model",
+      "get_workbench_source",
+      "submit_workbench_task",
+      "get_workbench_draft",
+      "save_workbench_draft",
+      "clear_workbench_draft",
+      "record_workbench_metric",
+      "get_selection_rewrite",
+      "save_selection_rewrite",
+      "prepare_selection_rewrite",
+      "generate_selection_rewrite",
+      "replace_selection_rewrite",
+      "undo_selection_rewrite",
       "get_byok_backup",
       "set_byok_backup",
       "get_provider_header_summary",
@@ -243,6 +255,22 @@ describe("Native ACL contract", () => {
       ]),
     );
 
+    expect(permissions.get("allow-workbench-task")).toEqual(
+      new Set([
+        "get_workbench_source",
+        "submit_workbench_task",
+        "get_workbench_draft",
+        "save_workbench_draft",
+        "clear_workbench_draft",
+        "record_workbench_metric",
+        "get_selection_rewrite",
+        "save_selection_rewrite",
+        "prepare_selection_rewrite",
+        "generate_selection_rewrite",
+        "replace_selection_rewrite",
+        "undo_selection_rewrite",
+      ]),
+    );
     const modelLoop = permissions.get("allow-model-management-loop");
     const workspaceTransfer = permissions.get("allow-workspace-transfer");
     const mcpRemoteProbe = permissions.get("allow-mcp-remote-probe");
