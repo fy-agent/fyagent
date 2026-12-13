@@ -150,7 +150,7 @@ for (const route of ["skills", "mcp"] as const) {
       await expect(bulk).toBeVisible();
       await expect(
         bulk.getByRole("combobox", { name: "目标软件" }).locator("option"),
-      ).toHaveText(targets);
+      ).toHaveText(targets.map((label) => label + "（已安装）"));
       await expect(
         bulk.getByRole("button", { name: "预览所选 · 0", exact: true }),
       ).toBeDisabled();
@@ -342,11 +342,16 @@ test("an MCP editor keeps its actual draft node across density breakpoints and r
   }
   // A kept-alive hidden route must clean its portal, without submitting the draft.
   await page
-    .locator('.fy-side-navigation a[href="#/skills"]')
+    .locator(
+      '.fy-workspace-subnav-panels a[href="#/connections/capabilities/skills"]',
+    )
     .evaluate((node) => (node as HTMLAnchorElement).click());
   await expect(page.getByTestId("skills-page")).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await page.getByRole("link", { name: "MCP 管理", exact: true }).click();
+  await page
+    .getByRole("group", { name: "能力与权限子视图" })
+    .getByRole("link", { name: "MCP 服务", exact: true })
+    .click();
   await expect(name).toHaveValue("Keep this unsaved density draft");
   // Route return remounts the portal. Wait for its normal keyboard focus;
   // a restored input value alone does not prove the modal is ready for Escape.

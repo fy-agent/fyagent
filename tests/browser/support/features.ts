@@ -2679,6 +2679,43 @@ export async function installRichTauriFeatureFixture(
                 readOnlyTargets: [],
               })),
             );
+          case "probe_mcp_runtimes":
+            return { node: true, npx: true };
+          case "preview_user_config_write": {
+            const request = payload.request as {
+              targetId: string;
+              createOnly?: boolean;
+              server: McpServer;
+            };
+            if (
+              request.targetId !== "mcp.upsert" ||
+              request.createOnly !== true ||
+              !request.server.id ||
+              request.server.id in mcpServers
+            )
+              throw Error("Expected a new fixture MCP server");
+            return previewWrite(request.targetId, request, mcpServers);
+          }
+          case "upsert_mcp_server": {
+            const { server, createOnly, write } = payload as {
+              server: McpServer;
+              createOnly: boolean;
+              write: WriteRequest;
+            };
+            if (
+              write.targetId !== "mcp.upsert" ||
+              !createOnly ||
+              server.id in mcpServers
+            )
+              throw Error("Unexpected fixture MCP update");
+            await consumePreview(
+              write,
+              { server, createOnly, targetId: write.targetId },
+              mcpServers,
+            );
+            mcpServers[server.id] = structuredClone(server);
+            return recordWrite(write, [true]);
+          }
           case "get_mcp_servers":
             return structuredClone(mcpServers);
           case "toggle_skill_app": {
