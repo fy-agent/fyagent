@@ -160,6 +160,14 @@ pub async fn set_mcp_enabled(
 
 use crate::app_config::McpServer;
 
+#[tauri::command]
+pub(crate) async fn probe_mcp_runtimes(
+) -> Result<crate::services::tooling::mcp_runtime::Availability, String> {
+    tauri::async_runtime::spawn_blocking(crate::services::tooling::mcp_runtime::probe)
+        .await
+        .map_err(|_| "暂时无法检查本机环境".into())
+}
+
 /// 获取所有 MCP 服务器（统一结构）
 #[tauri::command]
 pub async fn get_mcp_servers(
@@ -182,11 +190,15 @@ pub(crate) async fn probe_remote_mcp_server(
 pub async fn upsert_mcp_server(
     state: State<'_, AppState>,
     server: McpServer,
+    create_only: Option<bool>,
     write: Option<WriteRequest>,
 ) -> Result<serde_json::Value, String> {
-    UserConfigWrite::McpUpsert { server }
-        .command(&state, write)
-        .await
+    UserConfigWrite::McpUpsert {
+        server,
+        create_only: create_only.unwrap_or(false),
+    }
+    .command(&state, write)
+    .await
 }
 
 /// 删除 MCP 服务器

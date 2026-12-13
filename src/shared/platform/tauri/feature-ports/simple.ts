@@ -249,6 +249,28 @@ export function createSimpleFeaturePorts(): Pick<
         invoke("install_skills_from_zip", { filePath, currentApp }),
     },
     mcp: {
+      probeRuntimes: async () => {
+        const raw = await invoke<unknown>("probe_mcp_runtimes");
+        if (
+          !raw ||
+          typeof raw !== "object" ||
+          !("node" in raw) ||
+          !("npx" in raw) ||
+          typeof raw.node !== "boolean" ||
+          typeof raw.npx !== "boolean"
+        )
+          throw new Error("暂时无法核对本机环境");
+        return { node: raw.node, npx: raw.npx };
+      },
+      create: async (server) => {
+        await writeConfig("mcp.upsert", { server, createOnly: true }, (write) =>
+          invoke<unknown>("upsert_mcp_server", {
+            server,
+            createOnly: true,
+            write,
+          }),
+        );
+      },
       getAll: async () =>
         parseMcpSourceMetadata(await invoke<McpServersMap>("get_mcp_servers")),
       upsert: async (server) => {

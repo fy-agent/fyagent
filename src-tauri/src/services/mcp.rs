@@ -121,9 +121,12 @@ impl McpService {
 
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
-        UserConfigWrite::McpUpsert { server }
-            .apply(state, None)
-            .map(|_| ())
+        UserConfigWrite::McpUpsert {
+            server,
+            create_only: false,
+        }
+        .apply(state, None)
+        .map(|_| ())
     }
 
     /// Check replacement under the same writer lock as the DB and live-file changes.
@@ -201,19 +204,7 @@ impl McpService {
         target: McpTargetId,
         enabled: bool,
     ) -> Result<(), AppError> {
-        let lock_id = target.as_str();
-        let _guard = futures::executor::block_on(state.proxy_service.lock_switch_for_app(lock_id));
-        let Some(server) = state.db.get_mcp_server(server_id)? else {
-            return Ok(());
-        };
-        live_changes::apply_and_commit(&server, [(target, enabled)], false, None, || {
-            state
-                .db
-                .update_mcp_server_target_enabled(server_id, &target, enabled)?
-                .map(|_| ())
-                .ok_or_else(|| AppError::Database("MCP 服务器记录已变更，未保存启用状态".into()))
-        })
-        .map(|_| ())
+        bulk_assignment::toggle(state, server_id, target, enabled)
     }
 
     /// 将 MCP 服务器同步到指定应用
@@ -276,6 +267,22 @@ impl McpService {
     fn import_source(state: &AppState, target: McpTargetId) -> Result<McpImportCounts, AppError> {
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(target.as_str()));
+        let (servers, implicit_http) = Self::read_target(target)?;
+        let imported = servers.into_values().collect::<Vec<_>>();
+        state
+            .db
+            .import_mcp_servers_with_implicit_http(&imported, &target, &implicit_http)
+    }
+
+    fn read_target(
+        target: McpTargetId,
+    ) -> Result<
+        (
+            std::collections::HashMap<String, McpServer>,
+            HashSet<String>,
+        ),
+        AppError,
+    > {
         let mut config = crate::app_config::MultiAppConfig::default();
         let mut implicit_http = HashSet::new();
         match target {
@@ -291,15 +298,7 @@ impl McpService {
             McpTargetId::QoderWork => mcp::import_from_qoderwork(&mut config)?,
             McpTargetId::TraeWork => mcp::import_from_traework(&mut config)?,
         };
-        let imported = config
-            .mcp
-            .servers
-            .unwrap_or_default()
-            .into_values()
-            .collect::<Vec<_>>();
-        state
-            .db
-            .import_mcp_servers_with_implicit_http(&imported, &target, &implicit_http)
+        Ok((config.mcp.servers.unwrap_or_default(), implicit_http))
     }
 
     /// Each selected source keeps its own atomic DAO transaction. Failures do

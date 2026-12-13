@@ -2107,6 +2107,8 @@ pub fn run() {
             commands::preview_legacy_snapshot_cleanup,
             commands::confirm_legacy_snapshot_cleanup,
             commands::undo_change_snapshot,
+            commands::preview_assignment_write,
+            commands::apply_assignment_write,
             commands::batch_toggle_skill_app,
             commands::batch_toggle_mcp_app,
             commands::get_external_agent_status,
@@ -2222,6 +2224,7 @@ pub fn run() {
             commands::set_mcp_enabled,
             // Unified MCP management
             commands::get_mcp_servers,
+            commands::probe_mcp_runtimes,
             commands::probe_remote_mcp_server,
             commands::upsert_mcp_server,
             commands::delete_mcp_server,

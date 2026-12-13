@@ -548,11 +548,207 @@ pub(crate) fn apply_operations(
     check_limit(operations.len())?;
     let _tx = transaction_lock()?;
     let _guard = skill_state_write_guard();
+    project_locked(db, operations, None)
+}
+
+type Observation = crate::services::batch_toggle::Observation;
+
+pub(crate) fn observe(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+    preconfigure: bool,
+) -> std::result::Result<Observation, AppError> {
+    observe_inner(db, operations, preconfigure).map_err(err)
+}
+
+fn observe_inner(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+    preconfigure: bool,
+) -> Result<Observation> {
+    use crate::services::change_snapshot::config_write::proof;
+    let mut view = Observation::default();
+    let mut unmanaged = None;
+    for cell in operations {
+        let target = cell.target.parse::<SkillTargetId>()?;
+        let (skill, adopted, source) = match db.get_installed_skill(&cell.id)? {
+            Some(row) => {
+                let path = Resource::resolve(&row.directory, None)?;
+                (
+                    SkillService::with_skill_file_times(
+                        row,
+                        SkillService::get_ssot_dir().ok().as_deref(),
+                    ),
+                    false,
+                    path,
+                )
+            }
+            None if !preconfigure => {
+                if unmanaged.is_none() {
+                    unmanaged = Some(SkillService::scan_unmanaged_unlocked(db)?);
+                }
+                let Some(raw) = unmanaged
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|s| SkillService::observed_skill_id(&s.directory) == cell.id)
+                else {
+                    view.observe(false, true, None);
+                    continue;
+                };
+                let source = Resource::resolve(&raw.directory, None)?;
+                (
+                    SkillService::installed_from_unmanaged(
+                        raw.clone(),
+                        &super::parse_agents_lock(),
+                    ),
+                    true,
+                    if source.exists() {
+                        source
+                    } else {
+                        PathBuf::from(&raw.path)
+                    },
+                )
+            }
+            None => {
+                view.observe(false, true, None);
+                continue;
+            }
+        };
+        let enabled = skill.apps.is_enabled_for_target(&target);
+        let mut drift = cell
+            .expected_identity
+            .as_ref()
+            .is_some_and(|e| !skill_identity_matches(e, &skill));
+        let input = Tree::capture(&source, &source)?.content_digest()?;
+        if input.is_none() && cell.enabled {
+            drift = true;
+        }
+        if !preconfigure {
+            let dest = Resource::resolve(&skill.directory, Some(target))?;
+            let tree = Tree::capture(&dest, &Resource::resolve(&skill.directory, None)?)?;
+            if !adopted {
+                drift |= if enabled {
+                    match &tree {
+                        Tree::Missing | Tree::ProjectionAlias(_) => true,
+                        Tree::ProjectionLink => target.requires_copy() || input.is_none(),
+                        Tree::Directory(_) => tree.content_digest()? != input,
+                    }
+                } else {
+                    !matches!(tree, Tree::Missing | Tree::ProjectionLink)
+                };
+            } else if !cell.enabled && enabled {
+                drift = true;
+            }
+            view.files.insert(dest, Some(tree.digest()?));
+        }
+        view.observe(
+            enabled != cell.enabled,
+            drift,
+            Some(proof((&skill, &source, input, adopted))?),
+        );
+    }
+    Ok(view)
+}
+
+pub(crate) fn apply_locked(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+    preconfigure: bool,
+    observed: &Observation,
+) -> std::result::Result<Option<String>, AppError> {
+    if preconfigure {
+        preconfigure_locked(db, operations).map_err(err)
+    } else {
+        project_locked(db, operations, Some(observed)).map_err(err)
+    }
+}
+
+fn preconfigure_locked(
+    db: &Database,
+    operations: &[BatchToggleOperation],
+) -> Result<Option<String>> {
+    let mut selection = Selection {
+        target: None,
+        rows: Vec::new(),
+        paths: Vec::new(),
+    };
+    let mut flags = Vec::new();
+    for cell in operations {
+        let target = cell.target.parse::<SkillTargetId>()?;
+        let row = db
+            .get_installed_skill(&cell.id)?
+            .ok_or_else(|| anyhow!("条目已变化"))?;
+        if row.apps.is_enabled_for_target(&target) == cell.enabled {
+            continue;
+        }
+        selection.rows.push(Row {
+            id: row.id,
+            adopted: false,
+            directory: row.directory,
+            target: Some(target),
+        });
+        flags.push(json!(cell.enabled));
+    }
+    if flags.is_empty() {
+        return Ok(None);
+    }
+    let before = selection.read(db)?;
+    let after = State {
+        flags,
+        trees: vec![],
+    };
+    let apps = selection
+        .rows
+        .iter()
+        .filter_map(|r| r.target.map(|a| a.as_str().to_owned()))
+        .collect::<BTreeSet<_>>();
+    let mut draft = SnapshotDraft::capture(
+        "skill_batch_assign",
+        "更新 Skill 预配置",
+        apps.into_iter().collect(),
+        vec![],
+    )?;
+    draft.add_affected_paths(&[database_path()]);
+    let path = crate::services::change_snapshot::business_database_identity(db)?;
+    let domain = |flags: &[Value]| {
+        json!({"kind":"skillAssignment","assignment":{"selection":selection,"before":before,
+         "after_flags":flags,"after_trees":[],"database_path":path}})
+    };
+    draft.stage_recovery(&domain(&before.flags))?;
+    selection.replace(db, &before, &after)?;
+    match draft.publish(domain(&after.flags)) {
+        Ok(summary) => Ok(summary.filter(|s| s.can_undo).map(|s| s.snapshot_id)),
+        Err(e) => {
+            if let Err(compensation) = selection.replace(db, &after, &before) {
+                draft.preserve_staged();
+                return Err(compensation);
+            }
+            Err(e.into())
+        }
+    }
+}
+
+fn project_locked(
+    db: &Arc<Database>,
+    operations: &[BatchToggleOperation],
+    observed: Option<&Observation>,
+) -> Result<Option<String>> {
     let (selection, steps) = Selection::prepare(db, operations)?;
     if steps.is_empty() {
         return Ok(None);
     }
     let before = selection.read(db)?;
+    if let Some(view) = observed {
+        for (path, tree) in selection.paths.iter().zip(&before.trees) {
+            if let Some(digest) = view.files.get(&path.bound) {
+                ensure!(
+                    digest.as_deref() == Some(tree.digest()?.as_str()),
+                    "Skill 投影已被修改"
+                );
+            }
+        }
+    }
     let mut inputs = BTreeMap::new();
     for step in &steps {
         let row = &selection.rows[step.row];
@@ -718,7 +914,10 @@ pub(crate) fn apply_operations(
             "after_flags":after.flags,"after_trees":hashes,
             "database_path":db_identity,
         }});
-        Ok(draft.publish(domain)?.map(|item| item.snapshot_id))
+        Ok(draft
+            .publish(domain)?
+            .filter(|item| item.can_undo)
+            .map(|item| item.snapshot_id))
     })();
 
     #[cfg(test)]

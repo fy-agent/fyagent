@@ -1,10 +1,42 @@
 //! Confirmation paths narrow an undo to conflicts shown by the client.
 //! The native snapshot ID determines the restore targets.
 use crate::error::AppError;
+use crate::services::batch_toggle::recorded::Request as AssignmentWrite;
 use crate::services::change_snapshot::{self, ChangeSnapshotSummary, UndoChangeSnapshotResult};
 use crate::services::snapshot_domains::ManagedSnapshotDomain;
 use crate::store::AppState;
 use tauri::{AppHandle, Manager};
+
+#[tauri::command]
+pub(crate) async fn preview_assignment_write(
+    app_handle: AppHandle,
+    request: AssignmentWrite,
+) -> Result<change_snapshot::receipts::WriteRequest, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        request
+            .preview(&state)
+            .map_err(|_| "无法核对当前配置，请刷新后重试".to_owned())
+    })
+    .await
+    .map_err(|_| "未能完成检查，尚未更改配置".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn apply_assignment_write(
+    app_handle: AppHandle,
+    request: AssignmentWrite,
+    write: change_snapshot::receipts::WriteRequest,
+) -> Result<change_snapshot::receipts::OperationReceipt, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        request
+            .execute(&state, &write)
+            .map_err(|_| "无法确认分配结果，请先核对当前配置".to_owned())
+    })
+    .await
+    .map_err(|_| "暂时无法核对结果，请勿重复提交".to_owned())?
+}
 
 #[tauri::command]
 pub(crate) async fn preview_user_config_write(

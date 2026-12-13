@@ -120,3 +120,22 @@ it("binds the matrix operations to the preview and rejects contradictory replies
     "get_write_operation_receipt",
   ]);
 });
+
+it("reads only fixed local runtime flags and rejects an incomplete probe", async () => {
+  const { createSimpleFeaturePorts } = await import(
+    "@/shared/platform/tauri/feature-ports/simple"
+  );
+  const { mcp } = createSimpleFeaturePorts();
+  invoke
+    .mockResolvedValueOnce({ node: true, npx: false })
+    .mockResolvedValueOnce({ node: true, npx: "true" });
+  await expect(mcp.probeRuntimes()).resolves.toEqual({
+    node: true,
+    npx: false,
+  });
+  await expect(mcp.probeRuntimes()).rejects.toThrow();
+  expect(invoke.mock.calls).toEqual([
+    ["probe_mcp_runtimes"],
+    ["probe_mcp_runtimes"],
+  ]);
+});

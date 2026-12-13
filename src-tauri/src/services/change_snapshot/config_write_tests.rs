@@ -240,14 +240,25 @@ fn crud508_mcp_delete_undo_preserves_import_sources_and_live_config() {
     let insert = changed(
         &state,
         UserConfigWrite::McpUpsert {
+            create_only: true,
             server: server.clone(),
         },
     );
     let raw = fs::read(&path).unwrap();
     server.server["command"] = json!("edited");
+    assert!(preview_user_config_write(
+        &state,
+        UserConfigWrite::McpUpsert {
+            create_only: true,
+            server: server.clone()
+        }
+    )
+    .is_err());
+    assert_eq!(fs::read(&path).unwrap(), raw);
     let edit = changed(
         &state,
         UserConfigWrite::McpUpsert {
+            create_only: false,
             server: server.clone(),
         },
     );

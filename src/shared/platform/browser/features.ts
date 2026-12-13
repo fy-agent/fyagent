@@ -437,6 +437,8 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       installFromZip: rejectNativeOnly,
     },
     mcp: {
+      probeRuntimes: rejectNativeOnly,
+      create: rejectNativeOnly,
       getAll: async () => ({}),
       upsert: rejectNativeOnly,
       delete: rejectNativeOnly,

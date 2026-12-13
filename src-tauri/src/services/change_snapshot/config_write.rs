@@ -25,7 +25,11 @@ use zeroize::Zeroizing;
 #[serde(tag = "targetId", deny_unknown_fields)]
 pub(crate) enum UserConfigWrite {
     #[serde(rename = "mcp.upsert")]
-    McpUpsert { server: McpServer },
+    McpUpsert {
+        server: McpServer,
+        #[serde(default, rename = "createOnly")]
+        create_only: bool,
+    },
     #[serde(rename = "mcp.delete")]
     McpDelete { id: String },
     #[serde(rename = "prompt.upsert")]
@@ -211,7 +215,7 @@ fn lock(state: &AppState, is_mcp: bool) -> Result<Box<dyn Any>, AppError> {
     Ok(Box::new((resource, restore)))
 }
 
-fn proof(value: impl Serialize) -> Result<String, AppError> {
+pub(crate) fn proof(value: impl Serialize) -> Result<String, AppError> {
     static KEY: LazyLock<hmac::Key> = LazyLock::new(|| {
         let seed = Zeroizing::new([*Uuid::new_v4().as_bytes(), *Uuid::new_v4().as_bytes()]);
         hmac::Key::new(hmac::HMAC_SHA256, seed.as_flattened())
@@ -341,7 +345,7 @@ impl UserConfigWrite {
         let (before, after, summary) = match self {
             Self::McpUpsert { .. } | Self::McpDelete { .. } => {
                 let (id, next) = match self {
-                    Self::McpUpsert { server } => {
+                    Self::McpUpsert { server, .. } => {
                         mcp::validate_server_spec(&server.server)?;
                         (&server.id, Some(server.clone()))
                     }
@@ -349,6 +353,16 @@ impl UserConfigWrite {
                     _ => unreachable!(),
                 };
                 let row = db.mcp_image(id)?;
+                let creating = matches!(
+                    self,
+                    Self::McpUpsert {
+                        create_only: true,
+                        ..
+                    }
+                );
+                if creating && row.0.is_some() {
+                    return Err(AppError::Conflict("同名服务已存在，请重新选择".into()));
+                }
                 let summary = match (&row.0, &next) {
                     (_, None) => "删除 MCP 服务",
                     (None, _) => "新增 MCP 服务",
@@ -363,7 +377,17 @@ impl UserConfigWrite {
                     {
                         targets.push(target);
                         apps.push(target.as_str().to_owned());
-                        paths.push(mcp::live_config_path(target)?);
+                        let path = mcp::live_config_path(target)?;
+                        if creating {
+                            let original = Zeroizing::new(config::read_user_file(&path)?);
+                            if mcp::live_config_contains_id(target, &path, original.as_deref(), id)?
+                            {
+                                return Err(AppError::Conflict(
+                                    "目标已有同名服务，请先核对".into(),
+                                ));
+                            }
+                        }
+                        paths.push(path);
                     }
                 }
                 let sources = if next.is_some() || row.0.is_none() {

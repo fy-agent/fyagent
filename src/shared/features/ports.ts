@@ -363,6 +363,8 @@ export interface SkillsPort {
 }
 
 export interface McpPort {
+  probeRuntimes(): Promise<{ node: boolean; npx: boolean }>;
+  create(server: McpServer): Promise<void>;
   getAll(): Promise<McpServersMap>;
   upsert(server: McpServer): Promise<void>;
   delete(id: string): Promise<boolean>;

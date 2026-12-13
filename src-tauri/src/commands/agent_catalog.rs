@@ -1678,6 +1678,7 @@ mod tests {
             "allow-change-plan",
             "allow-change-snapshots",
             "allow-batch-assignment",
+            "allow-mcp-runtime-check",
             "allow-agent-install-readiness",
             "allow-session-migration",
             "allow-model-management-loop",
@@ -1738,6 +1739,7 @@ mod tests {
         for manifest in [
             include_str!("../../permissions/change-snapshots.toml"),
             include_str!("../../permissions/batch-assignment.toml"),
+            include_str!("../../permissions/mcp-runtime-check.toml"),
             include_str!("../../permissions/config-pack.toml"),
             include_str!("../../permissions/session-migration.toml"),
             include_str!("../../permissions/model-management-loop.toml"),
@@ -1838,6 +1840,9 @@ mod tests {
             "get_write_operation_receipt",
             "list_change_snapshots",
             "undo_change_snapshot",
+            "preview_assignment_write",
+            "apply_assignment_write",
+            "probe_mcp_runtimes",
             "batch_toggle_skill_app",
             "batch_toggle_mcp_app",
             "get_provider_header_summary",
@@ -1848,7 +1853,7 @@ mod tests {
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 459, "review intentional handler changes");
+        assert_eq!(registered.len(), 462, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"

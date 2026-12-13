@@ -203,7 +203,17 @@ fn sqlite_rejecting_toggle_restores_activation_and_deactivation_preimages() {
         let _guard = HomeGuard::new(home.path());
         let state = state();
         let codex = crate::codex_config::get_codex_config_path();
-        seed(&codex, HANDWRITTEN);
+        // Keep a hand-written sibling and exact formatting for rollback.
+        // A different command under the managed id is rejected before SQLite.
+        let original = if enable {
+            HANDWRITTEN.replace("servers.managed", "servers.local")
+        } else {
+            HANDWRITTEN.replace(
+                "command = 'manual'\r\nargs = ['one', 'two']",
+                "command = 'catalogue'",
+            )
+        };
+        seed(&codex, &original);
         state
             .db
             .save_mcp_server(&server("catalogue", if enable { &[] } else { &[Codex] }))
@@ -225,7 +235,7 @@ fn sqlite_rejecting_toggle_restores_activation_and_deactivation_preimages() {
                 .and_then(|entry| entry["command"].as_str()),
             enable.then_some("catalogue")
         );
-        assert_eq!(fs::read(codex).unwrap(), HANDWRITTEN.as_bytes());
+        assert_eq!(fs::read(codex).unwrap(), original.as_bytes());
         assert_eq!(catalogue(&state), previous);
     }
 }
@@ -826,4 +836,150 @@ fn legacy_mcp_snapshot_without_database_path_requires_matching_affected_db_path(
             .apps
             .codex
     );
+}
+
+#[test]
+#[serial_test::serial]
+fn single_target_toggle_records_a_real_change_only_once_and_does_not_undo_over_drift() {
+    use super::bulk_assignment::McpAssignmentDomain;
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# user configuration\n");
+    let item = server("echo", &[]);
+    state.db.save_mcp_server(&item).unwrap();
+    let before = snapshot_ids();
+    McpService::toggle_target(&state, &item.id, Codex, true).unwrap();
+    let snapshots = snapshot_ids();
+    let added: Vec<_> = snapshots.iter().filter(|id| !before.contains(id)).collect();
+    assert_eq!(added.len(), 1);
+    McpService::toggle_target(&state, &item.id, Codex, true).unwrap();
+    assert_eq!(snapshot_ids(), snapshots);
+    seed(&path, HANDWRITTEN);
+    let result =
+        crate::services::change_snapshot::undo(added[0], false, None, &McpAssignmentDomain(&state))
+            .unwrap();
+    assert_eq!(result.status, "conflict");
+    assert_eq!(fs::read_to_string(path).unwrap(), HANDWRITTEN);
+}
+
+#[test]
+#[serial_test::serial]
+fn single_target_toggle_will_not_erase_a_different_manual_definition() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, HANDWRITTEN);
+    let item = server("echo", &[Codex]);
+    state.db.save_mcp_server(&item).unwrap();
+    let before = snapshot_ids();
+    assert!(McpService::toggle_target(&state, &item.id, Codex, false).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), HANDWRITTEN);
+    assert_eq!(snapshot_ids(), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn reviewed_mcp_batches_recheck_files_and_replay_only_the_exact_operation() {
+    use crate::services::{
+        batch_toggle::recorded::Request,
+        change_snapshot::receipts::{lookup_operation, ItemState},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# prior\n");
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    let mut request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![operation(Codex, true, None), operation(Claude, false, None)],
+        preconfigure_only: false,
+    };
+    let before = snapshot_ids();
+    let ticket = request.preview(&state).unwrap();
+    seed(&path, "# changed by editor\n");
+    let blocked = request.execute(&state, &ticket).unwrap();
+    assert_eq!(blocked.conflict_count, 2);
+    assert_eq!(snapshot_ids(), before);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# changed by editor\n");
+    request.operation_id = uuid::Uuid::new_v4().to_string();
+    let ticket = request.preview(&state).unwrap();
+    let receipt = request.execute(&state, &ticket).unwrap();
+    assert_eq!(receipt.confirmed_net_changed_count, 1);
+    assert_eq!(receipt.items[0].state, ItemState::Confirmed);
+    assert_eq!(receipt.items[1].state, ItemState::Unchanged);
+    assert!(receipt.snapshot_id.is_some());
+    assert_eq!(request.execute(&state, &ticket).unwrap(), receipt);
+    assert_eq!(
+        lookup_operation(&request.operation_id).unwrap().unwrap(),
+        receipt
+    );
+    let snapshots = snapshot_ids();
+    let added: Vec<_> = snapshots.iter().filter(|id| !before.contains(id)).collect();
+    assert_eq!(added, vec![receipt.snapshot_id.as_ref().unwrap()]);
+    request.operations[0].enabled = false;
+    assert!(request.execute(&state, &ticket).is_err());
+    assert_eq!(snapshot_ids(), snapshots);
+}
+
+#[test]
+#[serial_test::serial]
+fn explicit_mcp_preconfiguration_never_creates_a_client_directory() {
+    use crate::services::batch_toggle::recorded::Request;
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let parent = crate::codex_config::get_codex_config_dir();
+    assert!(!parent.exists());
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    assert!(McpService::toggle_target(&state, "managed", Codex, true).is_err());
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![operation(Codex, true, None)],
+        preconfigure_only: true,
+    };
+    let ticket = request.preview(&state).unwrap();
+    let receipt = request.execute(&state, &ticket).unwrap();
+    assert_eq!(receipt.confirmed_net_changed_count, 1);
+    assert!(
+        state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+    let id = receipt.snapshot_id.unwrap();
+    crate::services::change_snapshot::undo(
+        &id,
+        false,
+        None,
+        &super::bulk_assignment::McpAssignmentDomain(&state),
+    )
+    .unwrap();
+    assert!(
+        !state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+    assert!(!parent.exists());
 }

@@ -10,6 +10,7 @@ pub(crate) mod grok_npm;
 mod install_preflight;
 pub(crate) use install_preflight::CliInstallPreflight;
 mod lifecycle;
+pub(crate) mod mcp_runtime;
 #[cfg(target_os = "macos")]
 mod npm_runtime;
 mod terminal;

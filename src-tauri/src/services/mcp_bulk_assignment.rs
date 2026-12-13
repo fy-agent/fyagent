@@ -184,13 +184,118 @@ pub(crate) fn apply_operations(
     state: &AppState,
     operations: &[BatchToggleOperation],
 ) -> Result<Option<String>, AppError> {
+    let _transaction = transaction_lock()?;
+    let _targets = lock_operations(state, operations)?;
+    apply_locked(state, operations, false, None)
+}
+
+pub(crate) fn lock_operations(
+    state: &AppState,
+    operations: &[BatchToggleOperation],
+) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, AppError> {
     check_limit(operations.len())?;
+    let targets = operations
+        .iter()
+        .map(|o| o.target.parse::<McpTargetId>())
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(lock_targets(state, targets))
+}
+
+pub(super) fn toggle(
+    state: &AppState,
+    id: &str,
+    target: McpTargetId,
+    enabled: bool,
+) -> Result<(), AppError> {
+    let operations = [BatchToggleOperation {
+        id: id.to_owned(),
+        target: target.as_str().into(),
+        enabled,
+        expected_identity: None,
+    }];
+    let _transaction = transaction_lock()?;
+    let _targets = lock_operations(state, &operations)?;
+    let _restore = crate::services::database_restore::restore_mutex()
+        .try_lock()
+        .map_err(|_| database_conflict())?;
+    let before = observe(state, &operations, false)?;
+    if before.drift[0] {
+        return Err(database_conflict());
+    }
+    apply_locked(state, &operations, false, Some(&before.files))?;
+    let after = observe(state, &operations, false)?;
+    if after.drift[0] || after.changes[0] {
+        return Err(database_conflict());
+    }
+    Ok(())
+}
+
+pub(crate) fn observe(
+    state: &AppState,
+    operations: &[BatchToggleOperation],
+    preconfigure: bool,
+) -> Result<crate::services::batch_toggle::Observation, AppError> {
+    use crate::services::change_snapshot::config_write::proof;
+    let mut view = crate::services::batch_toggle::Observation::default();
+    let mut catalogs = HashMap::new();
+    for op in operations {
+        let target = op.target.parse::<McpTargetId>()?;
+        let Some(server) = state.db.get_mcp_server(&op.id)? else {
+            view.observe(false, true, None);
+            continue;
+        };
+        let enabled = server.apps.is_enabled_for_target(&target);
+        let mut drift = op
+            .expected_identity
+            .as_ref()
+            .is_some_and(|e| !identity_matches(e, &server));
+        if !preconfigure {
+            if enabled != op.enabled
+                && target == McpTargetId::Codex
+                && !crate::codex_config::get_codex_config_dir().is_dir()
+            {
+                drift = true;
+            }
+            let path = mcp::live_config_path(target)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = catalogs.entry(target) {
+                let bytes = zeroize::Zeroizing::new(config::read_user_file(&path)?);
+                let before = bytes.as_ref().map(|b| format!("{:x}", Sha256::digest(b)));
+                let (catalog, _) = McpService::read_target(target)?;
+                if *bytes != config::read_user_file(&path)? {
+                    return Err(database_conflict());
+                }
+                view.files.insert(path.clone(), before);
+                entry.insert((catalog, bytes));
+            }
+            let (catalog, bytes) = &catalogs[&target];
+            let present = mcp::live_config_contains_id(target, &path, bytes.as_deref(), &op.id)?;
+            drift |= match catalog.get(&op.id) {
+                Some(live) => {
+                    (live.apps.is_enabled_for_target(&target)
+                        && mcp::source_server_is_enabled(&live.server))
+                        != enabled
+                        || !(mcp::server_specs_are_equivalent(&server.server, &live.server)
+                            || (target == McpTargetId::Codex
+                                && mcp::codex_import_matches(&server.server, &live.server)))
+                }
+                None => enabled || present,
+            };
+        }
+        view.observe(enabled != op.enabled, drift, Some(proof(&server)?));
+    }
+    Ok(view)
+}
+
+pub(crate) fn apply_locked(
+    state: &AppState,
+    operations: &[BatchToggleOperation],
+    preconfigure: bool,
+    baseline: Option<&BTreeMap<PathBuf, Option<String>>>,
+) -> Result<Option<String>, AppError> {
     let operations = operations
         .iter()
-        .map(|operation| Ok((operation.target.parse::<McpTargetId>()?, operation)))
+        .map(|o| Ok((o.target.parse::<McpTargetId>()?, o)))
         .collect::<Result<Vec<_>, AppError>>()?;
-    let _transaction = transaction_lock()?;
-    let _targets = lock_targets(state, operations.iter().map(|(target, _)| *target));
 
     let mut changes = HashMap::new();
     let mut projections = Vec::new();
@@ -241,6 +346,7 @@ pub(crate) fn apply_operations(
         .collect();
     let paths: HashMap<_, _> = assignments
         .iter()
+        .filter(|_| !preconfigure)
         .map(|item| Ok((item.target, mcp::live_config_path(item.target)?)))
         .collect::<Result<_, AppError>>()?;
     let tracked_paths: Vec<_> = paths
@@ -254,15 +360,29 @@ pub(crate) fn apply_operations(
         .map(|item| target_name(item.target))
         .collect::<Vec<_>>()
         .join("、");
+    let action = if preconfigure {
+        "MCP 预配置"
+    } else if projections.len() == 1 {
+        "MCP 分配"
+    } else {
+        "MCP 批量分配"
+    };
     let mut draft = SnapshotDraft::capture(
         "mcp_batch_assign",
-        &format!("{names} 的 MCP 批量分配（启用 {enable_count} 项，停用 {disable_count} 项）"),
+        &format!("{names} 的 {action}（启用 {enable_count} 项，停用 {disable_count} 项）"),
         assignments
             .iter()
             .map(|item| item.target.as_str().into())
             .collect(),
         tracked_paths.clone(),
     )?;
+    if let Some(expected) = baseline {
+        for path in &tracked_paths {
+            if draft.preimage_hash(path).as_ref() != expected.get(path) {
+                return Err(database_conflict());
+            }
+        }
+    }
     draft.add_affected_paths(&[database_path()]);
     let db_identity = crate::services::change_snapshot::business_database_identity(&state.db)?;
     // Before the flag transaction commits, the recorded flags are the known
@@ -290,7 +410,7 @@ pub(crate) fn apply_operations(
     let _operation = config::file_mutation_scope();
     let scope = config::file_restore_scope(baseline)?;
     let outcome = (|| {
-        for (target, server, enabled) in projections {
+        for (target, server, enabled) in projections.into_iter().filter(|_| !preconfigure) {
             if enabled {
                 McpService::sync_server_to_target(&server, &target)?;
             } else {
@@ -331,7 +451,9 @@ pub(crate) fn apply_operations(
         }),
         &expected,
     ) {
-        Ok(summary) => Ok(summary.map(|item| item.snapshot_id)),
+        Ok(summary) => Ok(summary
+            .filter(|item| item.can_undo)
+            .map(|item| item.snapshot_id)),
         Err(error) => {
             if let Err(compensation) = change_flags(
                 state,

@@ -26,6 +26,7 @@
     "allow-user-config-recovery",
     "allow-change-snapshots",
     "allow-batch-assignment",
+    "allow-mcp-runtime-check",
     "allow-config-pack",
     "allow-session-migration",
     "allow-model-management-loop",
