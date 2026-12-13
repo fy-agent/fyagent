@@ -45,6 +45,7 @@ import {
 } from "@/shared/features/write-receipts";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
+import { mockReadiness } from "../mcp/assignmentReadiness";
 
 const SNAPSHOT_ID = "cccccccc-cccc-4ccc-8ccc-ccccccccccc9";
 
@@ -100,6 +101,7 @@ describe("#500 independent review audit reproductions", () => {
   it("[Issue #1] preserves unresolved target A and API key when retrying only retryable target B in PresetBatchDrawer, and editing key does not clear block", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { "claude-code": "installed", codex: "installed" });
 
     let previewSeq = 0;
     ports.providers.previewBatchSetup = vi.fn(
@@ -204,6 +206,8 @@ describe("#500 independent review audit reproductions", () => {
 
     const keyInput = screen.getByPlaceholderText(/粘贴 .* API Key/);
     await user.type(keyInput, "sk-preserve-on-partial-block");
+    await user.click(screen.getByRole("checkbox", { name: "Claude Code" }));
+    await user.click(screen.getByRole("checkbox", { name: "Codex" }));
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
     await screen.findByText("即将改动的配置文件");
     await user.click(screen.getByRole("button", { name: "确认一键写入" }));
@@ -236,6 +240,7 @@ describe("#500 independent review audit reproductions", () => {
   it("[Issue #1 + #6] closing and reopening PresetBatchDrawer inside ModelsPage does not clear blocked targets", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { "claude-code": "installed", codex: "installed" });
     ports.providers.getSummary = vi.fn(async () => ({
       providers: {},
       currentId: "",
@@ -310,6 +315,8 @@ describe("#500 independent review audit reproductions", () => {
       await screen.findByPlaceholderText(/粘贴 .* API Key/),
       "sk-close-reopen-test",
     );
+    await user.click(screen.getByRole("checkbox", { name: "Claude Code" }));
+    await user.click(screen.getByRole("checkbox", { name: "Codex" }));
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
     await screen.findByText("即将改动的配置文件");
     await user.click(screen.getByRole("button", { name: "确认一键写入" }));
@@ -1142,6 +1149,7 @@ describe("#500 independent review audit reproductions", () => {
   it("[Round 2 #1] requires native previewId, blocks apply when any item is ready=false, and requires re-displaying new preview before retrying preview_stale", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", omp: "installed" });
 
     let previewCall = 0;
     ports.providers.previewBatchSetup = vi.fn(
@@ -1249,6 +1257,8 @@ describe("#500 independent review audit reproductions", () => {
       screen.getByPlaceholderText(/粘贴 .* API Key/),
       "sk-round2-ticket-key",
     );
+    await user.click(screen.getByRole("checkbox", { name: "Codex" }));
+    await user.click(screen.getByRole("checkbox", { name: "Oh My Pi (omp)" }));
 
     // 1. Missing native previewId -> rejected, no confirm button
     await user.click(screen.getByRole("button", { name: "预览改动范围" }));
