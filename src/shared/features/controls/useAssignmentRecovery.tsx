@@ -14,17 +14,23 @@ import {
 } from "../bulk-assignment";
 import {
   isChangeSnapshotId,
+  isConsistentPendingAssignment,
+  isValidPendingAssignment,
   type ChangeSnapshotsPort,
   type PendingAssignment,
 } from "../change-snapshots";
-import { SKILL_TARGET_IDS } from "../directory";
+import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
+import { SKILL_TARGET_IDS, SKILL_TARGETS } from "../directory";
 import { Button } from "../../ui/Button";
 import { usePersistentVisibility } from "../../ui/PersistentSurface";
 import { InlineNotice } from "../../ui/primitives";
 
-type State = PendingAssignment["state"];
 type ReadPage = () => Promise<BulkAssignmentItem[]>;
-const pending = "pending_verification";
+const pending = "pending_verification" as const;
+
+export type AssignmentAckOutcome =
+  | { readonly ok: true; readonly record: PendingAssignment | null }
+  | { readonly ok: false };
 
 // The native check covers identities and projections. Confirm the same cells in
 // the newly read page, including repeated resource IDs on different targets.
@@ -33,8 +39,21 @@ function matches(
   items: readonly BulkAssignmentItem[],
 ) {
   const byId = new Map(items.map((item) => [item.id, item]));
-  if (byId.size !== items.length || !record.operations.length) return false;
-  if (record.state === "confirmed" && !isChangeSnapshotId(record.snapshotId))
+  if (
+    byId.size !== items.length ||
+    !record.operations.length ||
+    record.missingCount !== 0
+  )
+    return false;
+  if (
+    record.state === "confirmed" &&
+    (!isChangeSnapshotId(record.snapshotId) || !record.changedIndices.length)
+  )
+    return false;
+  if (
+    record.state === "unchanged" &&
+    (record.snapshotId !== null || record.changedIndices.length !== 0)
+  )
     return false;
   return record.operations.every(({ id, target, enabled }) => {
     const item = byId.get(id);
@@ -45,26 +64,6 @@ function matches(
         : item.apps[target]) === enabled
     );
   });
-}
-
-function sameAssignment(
-  before: PendingAssignment | undefined,
-  next: PendingAssignment,
-) {
-  return (
-    !before ||
-    (before.targetId === next.targetId &&
-      before.preconfigureOnly === next.preconfigureOnly &&
-      before.operations.length === next.operations.length &&
-      before.operations.every((cell) =>
-        next.operations.some(
-          (other) =>
-            other.id === cell.id &&
-            other.target === cell.target &&
-            other.enabled === cell.enabled,
-        ),
-      ))
-  );
 }
 
 function lockCells(kind: BulkAssignmentKind, record: PendingAssignment) {
@@ -87,13 +86,97 @@ function lockCells(kind: BulkAssignmentKind, record: PendingAssignment) {
   });
 }
 
+function releaseOperationLocks(
+  kind: BulkAssignmentKind,
+  operationId: string,
+  records: readonly (PendingAssignment | undefined)[],
+) {
+  const keys = new Set<string>();
+  for (const record of records) {
+    if (!record) continue;
+    for (const lock of lockCells(kind, record)) {
+      keys.add(lock.key);
+    }
+  }
+  for (const lock of Object.values(getBulkAssignmentPendingLocksSnapshot())) {
+    if (lock.kind === kind && lock.operationId === operationId) {
+      keys.add(lock.key);
+    }
+  }
+  if (keys.size > 0) {
+    releaseBulkAssignmentPendingLocks([...keys], operationId);
+  }
+}
+
+function targetLabel(
+  target: PendingAssignment["operations"][number]["target"],
+) {
+  return SKILL_TARGETS.find((entry) => entry.id === target)?.label ?? target;
+}
+
+function formatRecoveredUndoSummary(
+  kind: BulkAssignmentKind,
+  changedOps: readonly PendingAssignment["operations"][number][],
+  items: readonly BulkAssignmentItem[],
+): string {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const first = changedOps[0];
+  const kindLabel = kind === "MCP" ? "MCP" : "Skill";
+  if (changedOps.length === 1) {
+    const actionLabel = first.enabled ? "启用" : "停用";
+    const name = byId.get(first.id)?.name ?? first.id;
+    return `已为 ${targetLabel(first.target)} ${actionLabel} ${name}`;
+  }
+  const sameTarget = changedOps.every((op) => op.target === first.target);
+  const sameEnabled = changedOps.every((op) => op.enabled === first.enabled);
+  if (sameTarget && sameEnabled) {
+    const actionLabel = first.enabled ? "启用" : "停用";
+    return `已为 ${targetLabel(first.target)} ${actionLabel} ${changedOps.length} 个 ${kindLabel}`;
+  }
+  return `批量更新 ${changedOps.length} 项 ${kindLabel} 分配`;
+}
+
+function notifyRecoveredUndo(
+  kind: BulkAssignmentKind,
+  record: PendingAssignment,
+  items: readonly BulkAssignmentItem[],
+  notifiedOperations: Set<string>,
+) {
+  if (
+    record.state !== "confirmed" ||
+    record.preconfigureOnly ||
+    !isChangeSnapshotId(record.snapshotId) ||
+    record.changedIndices.length === 0 ||
+    notifiedOperations.has(record.operationId)
+  ) {
+    return;
+  }
+  const changedOps = record.changedIndices
+    .map((index) => record.operations[index])
+    .filter((op): op is PendingAssignment["operations"][number] => Boolean(op));
+  if (
+    changedOps.length !== record.changedIndices.length ||
+    !changedOps.length
+  ) {
+    return;
+  }
+  notifiedOperations.add(record.operationId);
+  notifyUndoableChange({
+    snapshotId: record.snapshotId,
+    summary: formatRecoveredUndoSummary(kind, changedOps, items),
+    apps: [...new Set(changedOps.map((op) => op.target))],
+  });
+}
+
 export function useAssignmentRecovery(
   kind: BulkAssignmentKind,
   port: ChangeSnapshotsPort,
   readPage: ReadPage,
 ) {
+  const expectedKind = kind === "MCP" ? "mcp" : "skill";
   const visible = usePersistentVisibility();
   const tracked = useRef(new Map<string, PendingAssignment>());
+  const notifiedOperations = useRef(new Set<string>());
   const revision = useRef(0);
   const activePage = useRef(false);
   const [checking, setChecking] = useState(true);
@@ -102,15 +185,47 @@ export function useAssignmentRecovery(
   const [report, setReport] = useState<"conflict" | "checked" | null>(null);
   const [ackFailed, setAckFailed] = useState(false);
   const ack = useCallback(
-    async (operationId: string) => {
-      if (!activePage.current) return;
+    async (
+      operationId: string,
+      expected?: PendingAssignment,
+    ): Promise<AssignmentAckOutcome> => {
+      if (!activePage.current || !isChangeSnapshotId(operationId)) {
+        return { ok: false };
+      }
+      const prior = expected ?? tracked.current.get(operationId);
       try {
-        await port.acknowledgeAssignment(operationId);
+        const reply = await port.acknowledgeAssignment(operationId);
+        if (!activePage.current) return { ok: false };
+        // Never treat a void/undefined reply as a successful acknowledgement.
+        if (reply === undefined) {
+          setAckFailed(true);
+          return { ok: false };
+        }
+        // Only the browser mock fast-path (no tracked/expected pending record)
+        // may return null when no native pending ledger entry exists.
+        if (reply === null) {
+          if (prior) {
+            setAckFailed(true);
+            return { ok: false };
+          }
+          return { ok: true, record: null };
+        }
+        if (
+          !isValidPendingAssignment(reply, expectedKind) ||
+          reply.state === pending ||
+          reply.operationId !== operationId ||
+          !isConsistentPendingAssignment(prior, reply)
+        ) {
+          setAckFailed(true);
+          return { ok: false };
+        }
+        return { ok: true, record: reply };
       } catch {
-        setAckFailed(true);
+        if (activePage.current) setAckFailed(true);
+        return { ok: false };
       }
     },
-    [port],
+    [expectedKind, port],
   );
 
   const scan = useCallback(
@@ -128,16 +243,25 @@ export function useAssignmentRecovery(
       const generation = ++revision.current;
       const current = () =>
         activePage.current && generation === revision.current;
-      const states = new Map<string, State>();
-      if (!current()) return states;
+      const settled = new Map<string, PendingAssignment>();
+      if (!current()) return settled;
       setChecking(true);
       setReport(null);
       if (local) tracked.current.set(local.operationId, local);
       try {
-        const records = await port.pendingAssignments(
-          kind === "MCP" ? "mcp" : "skill",
-        );
-        if (!current()) return states;
+        const records = await port.pendingAssignments(expectedKind);
+        if (!current()) return settled;
+        const seenIds = new Set<string>();
+        for (const record of records) {
+          if (
+            !isValidPendingAssignment(record, expectedKind) ||
+            seenIds.has(record.operationId)
+          ) {
+            setUnavailable(true);
+            return settled;
+          }
+          seenIds.add(record.operationId);
+        }
         setUnavailable(false);
         setAckFailed(false);
         // A returned write and a readable mismatch can be reviewed again if
@@ -152,19 +276,31 @@ export function useAssignmentRecovery(
         const observed = records.filter(
           (record) =>
             (!only || record.operationId === only) &&
-            sameAssignment(tracked.current.get(record.operationId), record) &&
+            isConsistentPendingAssignment(
+              tracked.current.get(record.operationId),
+              record,
+            ) &&
             (!isBulkAssignmentOperationInFlight(record.operationId) ||
               record.operationId === defer),
         );
-        for (const record of observed)
-          tracked.current.set(record.operationId, record);
+        const priors = new Map<string, PendingAssignment | undefined>();
+        for (const record of observed) {
+          const prior = tracked.current.get(record.operationId);
+          priors.set(record.operationId, prior);
+          // Retain fuller known cells when a newer conflict record has more
+          // missing entries so all original locks stay held until ack succeeds.
+          if (!prior || record.missingCount <= prior.missingCount) {
+            tracked.current.set(record.operationId, record);
+          }
+        }
         const needsPage = observed.some(
           (r) => r.operationId !== defer && r.state !== pending,
         );
         const fresh = needsPage ? await readPage().catch(() => null) : null;
-        if (!current()) return states;
+        if (!current()) return settled;
         let conflicts = 0,
-          checked = 0;
+          checked = 0,
+          needsPostAckRefresh = false;
         for (const record of observed) {
           const { operationId, state } = record;
           if (
@@ -175,19 +311,41 @@ export function useAssignmentRecovery(
               !matches(record, fresh))
           )
             continue;
-          const keys = lockCells(kind, record).map((lock) => lock.key);
-          releaseBulkAssignmentPendingLocks(keys, operationId);
+          const prior = priors.get(operationId);
+          const ackResult = await ack(operationId, prior ?? record);
+          if (!current()) return settled;
+          if (!ackResult.ok || !ackResult.record) continue;
+          const acked = ackResult.record;
+          if (!isConsistentPendingAssignment(record, acked)) {
+            setAckFailed(true);
+            continue;
+          }
+          if (
+            (acked.state === "confirmed" || acked.state === "unchanged") &&
+            !matches(acked, fresh)
+          ) {
+            setAckFailed(true);
+            continue;
+          }
+          releaseOperationLocks(kind, operationId, [prior, record, acked]);
           tracked.current.delete(operationId);
-          states.set(operationId, state);
-          if (state === "conflict" || state === "failed") conflicts++;
-          else checked++;
+          settled.set(operationId, acked);
+          if (acked.state === "conflict" || acked.state === "failed") {
+            conflicts++;
+            if (state === "confirmed" || state === "unchanged") {
+              needsPostAckRefresh = true;
+            }
+          } else {
+            checked++;
+            notifyRecoveredUndo(kind, acked, fresh, notifiedOperations.current);
+          }
+        }
+        if (needsPostAckRefresh) {
+          await readPage().catch(() => null);
+          if (!current()) return settled;
         }
         if (conflicts) setReport("conflict");
         else if (checked) setReport("checked");
-        for (const id of states.keys()) {
-          if (!current()) break;
-          await ack(id);
-        }
       } catch {
         if (current()) setUnavailable(true);
       } finally {
@@ -205,9 +363,9 @@ export function useAssignmentRecovery(
           setChecking(false);
         }
       }
-      return states;
+      return settled;
     },
-    [ack, kind, port, readPage],
+    [ack, expectedKind, kind, port, readPage],
   );
 
   const cancelScan = useCallback(() => {
@@ -248,43 +406,106 @@ export function useAssignmentRecovery(
       ids: readonly string[],
     ): Promise<BulkAssignmentResult[]> => {
       const id = plan.operationId ?? "";
-      const record = tracked.current.get(id);
-      const state = (await scan({ only: id })).get(id) ?? pending;
+      const prior = tracked.current.get(id);
+      const planPreconfigure = Boolean(plan.preconfigureOnly);
+      const lockedIds = new Set(
+        Object.values(getBulkAssignmentPendingLocksSnapshot())
+          .filter(
+            (lock) =>
+              lock.kind === kind &&
+              lock.operationId === id &&
+              lock.target === plan.target &&
+              lock.enabled === plan.enabled &&
+              Boolean(lock.preconfigureOnly) === planPreconfigure,
+          )
+          .map((lock) => lock.itemId),
+      );
+      const settled = (await scan({ only: id })).get(id);
+      if (!settled || settled.preconfigureOnly !== planPreconfigure) {
+        return ids.map((itemId) => ({
+          id: itemId,
+          name: plan.items.find((item) => item.id === itemId)?.name ?? itemId,
+          target: plan.target,
+          status: pending,
+        }));
+      }
+      const changedSet = new Set(settled.changedIndices);
+      const priorIds = new Set(
+        (prior?.preconfigureOnly === planPreconfigure ? prior.operations : [])
+          .filter((o) => o.target === plan.target && o.enabled === plan.enabled)
+          .map((o) => o.id),
+      );
+      const missingCandidateIds = new Set(
+        ids.filter(
+          (itemId) =>
+            !settled.operations.some(
+              (o) =>
+                o.id === itemId &&
+                o.target === plan.target &&
+                o.enabled === plan.enabled,
+            ) &&
+            (priorIds.has(itemId) || lockedIds.has(itemId)),
+        ),
+      );
+      const canResolveMissingAsConflict =
+        settled.state === "conflict" &&
+        settled.missingCount > 0 &&
+        missingCandidateIds.size <= settled.missingCount;
       return ids.map((itemId) => {
-        const known = record?.operations.some(
+        const name =
+          plan.items.find((item) => item.id === itemId)?.name ?? itemId;
+        const opIndex = settled.operations.findIndex(
           (o) =>
             o.id === itemId &&
             o.target === plan.target &&
             o.enabled === plan.enabled,
         );
+        let status: BulkAssignmentResult["status"] = pending;
+        if (opIndex >= 0) {
+          status =
+            settled.state === "confirmed"
+              ? changedSet.has(opIndex)
+                ? "confirmed"
+                : "unchanged"
+              : settled.state;
+        } else if (
+          canResolveMissingAsConflict &&
+          missingCandidateIds.has(itemId)
+        ) {
+          status = "conflict";
+        }
         return {
           id: itemId,
-          name: plan.items.find((item) => item.id === itemId)?.name ?? itemId,
+          name,
           target: plan.target,
-          status: known ? state : pending,
-          ...(record?.preconfigureOnly ? { preconfiguredOnly: true } : {}),
+          status,
+          ...(status === "confirmed" && settled.preconfigureOnly
+            ? { preconfiguredOnly: true }
+            : {}),
         };
       });
     },
-    [scan],
+    [kind, scan],
   );
 
   const recoverMatrix = async (
     operationId: string,
-    snapshotId: string | null,
+    _snapshotId: string | null,
     cells: readonly {
       target: PendingAssignment["operations"][number]["target"];
       change: { itemId: string; enabled: boolean };
     }[],
     received: boolean,
-  ) => {
+  ): Promise<PendingAssignment | "pending_verification" | null> => {
     const result = await scan({
       local: {
         operationId,
-        snapshotId,
+        snapshotId: null,
         targetId: kind === "MCP" ? "mcp.bulk" : "skill.bulk",
         state: pending,
         preconfigureOnly: false,
+        changedIndices: [],
+        missingCount: 0,
         operations: cells.map(({ change, target }) => ({
           id: change.itemId,
           target,
@@ -310,14 +531,17 @@ export function useAssignmentRecovery(
         {report === "checked" && <p>已核对上次分配，页面已更新。</p>}
         {unavailable ? (
           <p>暂时无法读取上次的分配结果，已暂停分配。请重新读取后再操作。</p>
-        ) : count > 0 ? (
-          <p>
-            上次有 {count}{" "}
-            次分配仍待核对，相关开关已锁定。重新读取不会重复提交。
-          </p>
-        ) : ackFailed ? (
-          <p>未能保存核对结果，请重新读取。</p>
-        ) : null}
+        ) : (
+          <>
+            {count > 0 && (
+              <p>
+                上次有 {count}{" "}
+                次分配仍待核对，相关开关已锁定。重新读取不会重复提交。
+              </p>
+            )}
+            {ackFailed && <p>未能保存核对结果，请重新读取。</p>}
+          </>
+        )}
         {retry && (
           <Button disabled={checking} onClick={() => void scan()}>
             重新读取分配结果

@@ -3,6 +3,7 @@ import type {
   BatchAssignmentMutationArgs,
   BatchAssignmentMutationResponse,
 } from "./bulk-assignment";
+import { MCP_TARGET_IDS, SKILL_TARGET_IDS } from "./directory";
 
 export interface ChangeSnapshotSummary {
   snapshotId: string;
@@ -72,6 +73,8 @@ export interface PendingAssignment {
   operationId: string;
   targetId: AssignmentKind;
   operations: BatchToggleOperation[];
+  changedIndices: number[];
+  missingCount: number;
   preconfigureOnly: boolean;
   state:
     | "confirmed"
@@ -83,7 +86,7 @@ export interface PendingAssignment {
 }
 export interface ChangeSnapshotsPort {
   pendingAssignments(kind: "mcp" | "skill"): Promise<PendingAssignment[]>;
-  acknowledgeAssignment(operationId: string): Promise<void>;
+  acknowledgeAssignment(operationId: string): Promise<PendingAssignment | null>;
   verifyAssignment(
     targetId: AssignmentKind,
     args: BatchAssignmentMutationArgs,
@@ -132,6 +135,140 @@ export function isChangeSnapshotId(value: unknown): value is string {
     typeof value === "string" &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
       value,
+    )
+  );
+}
+
+const MAX_PENDING_ASSIGNMENT_OPERATIONS = 512;
+const PENDING_ASSIGNMENT_STATES = new Set<string>([
+  "pending_verification",
+  "confirmed",
+  "conflict",
+  "failed",
+  "unchanged",
+]);
+const MCP_TARGETS_SET = new Set<string>(MCP_TARGET_IDS);
+const SKILL_TARGETS_SET = new Set<string>(SKILL_TARGET_IDS);
+
+export function isValidPendingAssignment(
+  value: unknown,
+  kind?: "mcp" | "skill",
+): value is PendingAssignment {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  if (!isChangeSnapshotId(row.operationId)) return false;
+  if (
+    row.targetId !== "mcp.bulk" &&
+    row.targetId !== "mcp.toggle" &&
+    row.targetId !== "skill.bulk"
+  ) {
+    return false;
+  }
+  const isSkill = row.targetId === "skill.bulk";
+  if (kind !== undefined && (kind === "skill") !== isSkill) return false;
+  if (typeof row.preconfigureOnly !== "boolean") return false;
+  if (
+    typeof row.state !== "string" ||
+    !PENDING_ASSIGNMENT_STATES.has(row.state)
+  ) {
+    return false;
+  }
+  if (row.state === "confirmed") {
+    if (!isChangeSnapshotId(row.snapshotId)) return false;
+  } else if (row.snapshotId !== null) {
+    return false;
+  }
+  if (
+    typeof row.missingCount !== "number" ||
+    !Number.isSafeInteger(row.missingCount) ||
+    row.missingCount < 0 ||
+    row.missingCount > MAX_PENDING_ASSIGNMENT_OPERATIONS
+  ) {
+    return false;
+  }
+  if (row.missingCount > 0 && row.state !== "conflict") return false;
+  if (!Array.isArray(row.operations) || !Array.isArray(row.changedIndices)) {
+    return false;
+  }
+  const total = row.operations.length + row.missingCount;
+  if (total < 1 || total > MAX_PENDING_ASSIGNMENT_OPERATIONS) return false;
+  if (row.targetId === "mcp.toggle" && total !== 1) return false;
+
+  const allowedTargets = isSkill ? SKILL_TARGETS_SET : MCP_TARGETS_SET;
+  const cells = new Set<string>();
+  for (const op of row.operations) {
+    if (!op || typeof op !== "object" || Array.isArray(op)) return false;
+    const cell = op as Record<string, unknown>;
+    if (
+      typeof cell.id !== "string" ||
+      cell.id.length > 1024 ||
+      !cell.id.trim() ||
+      typeof cell.target !== "string" ||
+      !allowedTargets.has(cell.target) ||
+      typeof cell.enabled !== "boolean"
+    ) {
+      return false;
+    }
+    const key = JSON.stringify([cell.id, cell.target]);
+    if (cells.has(key)) return false;
+    cells.add(key);
+  }
+
+  if (row.state === "confirmed") {
+    if (row.changedIndices.length === 0) return false;
+    let previous = -1;
+    for (const idx of row.changedIndices) {
+      if (
+        typeof idx !== "number" ||
+        !Number.isSafeInteger(idx) ||
+        idx <= previous ||
+        idx >= row.operations.length
+      ) {
+        return false;
+      }
+      previous = idx;
+    }
+  } else if (row.changedIndices.length !== 0) {
+    return false;
+  }
+  return true;
+}
+
+function samePendingCell(
+  a: BatchToggleOperation,
+  b: BatchToggleOperation,
+): boolean {
+  return a.id === b.id && a.target === b.target && a.enabled === b.enabled;
+}
+
+export function isConsistentPendingAssignment(
+  before: PendingAssignment | undefined,
+  next: PendingAssignment,
+): boolean {
+  if (!before) return true;
+  if (
+    before.operationId !== next.operationId ||
+    before.targetId !== next.targetId ||
+    before.preconfigureOnly !== next.preconfigureOnly
+  ) {
+    return false;
+  }
+  const beforeTotal = before.operations.length + before.missingCount;
+  const nextTotal = next.operations.length + next.missingCount;
+  if (beforeTotal !== nextTotal) return false;
+  if (next.missingCount === before.missingCount) {
+    return (
+      before.operations.length === next.operations.length &&
+      before.operations.every((cell) =>
+        next.operations.some((other) => samePendingCell(cell, other)),
+      )
+    );
+  }
+  return (
+    next.state === "conflict" &&
+    next.missingCount > before.missingCount &&
+    next.operations.every((cell) =>
+      before.operations.some((other) => samePendingCell(cell, other)),
     )
   );
 }

@@ -105,7 +105,18 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
       },
     );
     ports.changeSnapshots.assign = assign;
-    ports.changeSnapshots.acknowledgeAssignment = vi.fn(async () => {});
+    ports.changeSnapshots.acknowledgeAssignment = vi.fn(async (opId) => ({
+      operationId: opId,
+      targetId: "mcp.toggle" as const,
+      preconfigureOnly: false,
+      state: "confirmed" as const,
+      snapshotId: SNAPSHOT_ID,
+      changedIndices: [0],
+      missingCount: 0,
+      operations: [
+        { id: "memory-demo", target: "codex" as const, enabled: true },
+      ],
+    }));
 
     render(
       <FeatureProvider ports={ports}>
@@ -495,7 +506,19 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
       },
     );
     ports.changeSnapshots.assign = assign;
-    ports.changeSnapshots.acknowledgeAssignment = vi.fn(async () => {});
+    ports.changeSnapshots.acknowledgeAssignment = vi.fn(async (opId) => ({
+      operationId: opId,
+      targetId: "mcp.bulk" as const,
+      preconfigureOnly: false,
+      state: "confirmed" as const,
+      snapshotId: SNAPSHOT_ID,
+      changedIndices: [0],
+      missingCount: 0,
+      operations: [
+        { id: "memory-demo", target: "workbuddy" as const, enabled: true },
+        { id: "filesystem", target: "workbuddy" as const, enabled: true },
+      ],
+    }));
 
     render(
       <FeatureProvider ports={ports}>
@@ -1016,4 +1039,143 @@ it("前一次只读结果迟到时不能覆盖下一次预览", async () => {
     dialog.queryByText("已保存的配置相同，无需更改"),
   ).not.toBeInTheDocument();
   expect(assign).not.toHaveBeenCalled();
+});
+
+it("same-session lookup reconciliation waits for ack, treats void/failed ack as retryable without unlocking, and reports conflict when ack flips to conflict", async () => {
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  const SNAPSHOT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  let servers: Record<string, McpServer> = {
+    "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+  };
+  mockReadiness(ports, { codex: "installed" });
+  ports.mcp.getAll = vi.fn(async () =>
+    Object.fromEntries(
+      Object.entries(servers).map(([key, server]) => [
+        key,
+        { ...server, apps: { ...server.apps } },
+      ]),
+    ),
+  );
+  const assign = vi.fn(
+    async (
+      _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
+      args: BatchAssignmentMutationArgs,
+    ): Promise<BatchAssignmentMutationResponse> => {
+      servers = {
+        ...servers,
+        "memory-demo": {
+          ...servers["memory-demo"],
+          apps: { ...servers["memory-demo"].apps, [args.target]: args.enabled },
+        },
+      };
+      throw new Error("reply dropped");
+    },
+  );
+  ports.changeSnapshots.assign = assign;
+  ports.changeSnapshots.lookupAssignment = vi.fn(async (opId) => ({
+    operationId: opId,
+    snapshotId: SNAPSHOT_ID,
+    submittedCount: 1,
+    confirmedNetChangedCount: 1,
+    pendingVerificationCount: 0,
+    conflictCount: 0,
+    failedCount: 0,
+    items: [{ id: "memory-demo", status: "confirmed" as const }],
+  }));
+  const ack = vi.fn<typeof ports.changeSnapshots.acknowledgeAssignment>();
+  ports.changeSnapshots.acknowledgeAssignment = ack;
+
+  render(
+    <FeatureProvider ports={ports}>
+      <McpPage />
+    </FeatureProvider>,
+  );
+
+  await screen.findByRole("heading", { name: "memory-demo" });
+  await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
+  const verifyBtn = await screen.findByRole("button", { name: "刷新核对" });
+
+  // Void reply must never be treated as ack success; lock remains and no undo toast fires.
+  ack.mockImplementationOnce(async () => undefined as never);
+  await user.click(verifyBtn);
+  await waitFor(() => expect(ack).toHaveBeenCalledTimes(1));
+  expect(screen.getByRole("button", { name: "刷新核对" })).toBeVisible();
+  expect(getUndoToastsSnapshot()).toHaveLength(0);
+  expect(assign).toHaveBeenCalledTimes(1);
+
+  // Native ack returns conflict -> releases lock, reports conflict, zero undo toast, zero rewrite.
+  ack.mockImplementationOnce(async (opId) => ({
+    operationId: opId,
+    targetId: "mcp.toggle" as const,
+    preconfigureOnly: false,
+    state: "conflict" as const,
+    snapshotId: null,
+    changedIndices: [],
+    missingCount: 0,
+    operations: [
+      { id: "memory-demo", target: "codex" as const, enabled: true },
+    ],
+  }));
+  await user.click(screen.getByRole("button", { name: "刷新核对" }));
+  await waitFor(() =>
+    expect(screen.getByText(/配置已变化或目标受限/)).toBeVisible(),
+  );
+  expect(ack).toHaveBeenCalledTimes(2);
+  expect(
+    screen.queryByRole("button", { name: "刷新核对" }),
+  ).not.toBeInTheDocument();
+  expect(getUndoToastsSnapshot()).toHaveLength(0);
+  expect(assign).toHaveBeenCalledTimes(1);
+});
+
+it("normal fast-path ack never treats void reply as success", async () => {
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  const SNAPSHOT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  let servers: Record<string, McpServer> = {
+    "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+  };
+  mockReadiness(ports, { codex: "installed" });
+  ports.mcp.getAll = vi.fn(async () =>
+    Object.fromEntries(
+      Object.entries(servers).map(([key, server]) => [
+        key,
+        { ...server, apps: { ...server.apps } },
+      ]),
+    ),
+  );
+  ports.changeSnapshots.assign = vi.fn(async (_kind, args) => {
+    servers = {
+      ...servers,
+      "memory-demo": {
+        ...servers["memory-demo"],
+        apps: { ...servers["memory-demo"].apps, [args.target]: args.enabled },
+      },
+    };
+    return {
+      snapshotId: SNAPSHOT_ID,
+      contractVersion: 2,
+      operationId: args.operationId,
+      submittedCount: 1,
+      confirmedNetChangedCount: 1,
+      pendingVerificationCount: 0,
+      conflictCount: 0,
+      failedCount: 0,
+      items: [{ id: "memory-demo", status: "confirmed" as const }],
+    };
+  });
+  ports.changeSnapshots.acknowledgeAssignment = vi.fn(
+    async () => undefined as never,
+  );
+
+  render(
+    <FeatureProvider ports={ports}>
+      <McpPage />
+    </FeatureProvider>,
+  );
+
+  await screen.findByRole("heading", { name: "memory-demo" });
+  await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
+  expect(await screen.findByText(/未能保存核对结果，请重新读取/)).toBeVisible();
 });
