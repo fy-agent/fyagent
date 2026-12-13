@@ -804,3 +804,48 @@ fn crud508_library_changes_are_reversible_and_do_not_record_same_value_writes() 
         .windows(b"PRIVATE-SENTINEL".len())
         .any(|s| s == b"PRIVATE-SENTINEL"));
 }
+
+#[test]
+#[serial_test::parallel]
+fn diff508_lists_verified_file_changes_without_reading_live_contents_or_exporting_values() {
+    let (_temp, root, history) = fixture();
+    let add = root.join("a.json");
+    let edit = root.join("b.json");
+    let remove = root.join("c.json");
+    let same = root.join("d.json");
+    fs::write(&edit, br#"{"apiKey":"synthetic-before"}"#).unwrap();
+    fs::write(&remove, b"synthetic-removed").unwrap();
+    fs::write(&same, b"same").unwrap();
+    let pending = draft(
+        &history,
+        vec![edit.clone(), remove.clone(), same.clone(), add.clone()],
+    );
+    fs::write(&add, b"synthetic-added").unwrap();
+    fs::write(&edit, b"synthetic-after").unwrap();
+    fs::remove_file(&remove).unwrap();
+    let changes = [
+        (add.clone(), digest(Some(b"synthetic-added"))),
+        (edit.clone(), digest(Some(b"synthetic-after"))),
+        (remove.clone(), None),
+        (same, digest(Some(b"same"))),
+    ];
+    pending
+        .commit_expected(Value::Null, &changes)
+        .unwrap()
+        .unwrap();
+    // The timeline describes a past commit even after a manual edit.
+    fs::remove_file(&add).unwrap();
+    fs::write(&remove, b"outside").unwrap();
+    let listed = serde_json::to_value(list_at(&history, None).unwrap()).unwrap();
+    assert!(!listed.to_string().contains("synthetic-"));
+    assert_eq!(
+        listed[0]["fileChanges"],
+        serde_json::json!([
+            {"path":config::display_user_path(&add),"kind":"created"},
+            {"path":config::display_user_path(&edit),"kind":"updated"},
+            {"path":config::display_user_path(&remove),"kind":"removed"}
+        ])
+    );
+    assert_eq!(fs::read(&remove).unwrap(), b"outside");
+    assert!(!add.exists());
+}
