@@ -1,11 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   FIRST_USE_ENVIRONMENTS,
   FIRST_USE_READY_MEDIAN_TARGET_MS,
   FIRST_USE_READY_P90_TARGET_MS,
+  readLocalFirstUseKpi,
   summarizeFirstUseKpi,
   type FirstUseKpiSample,
+  type FirstUseLocalKpiPort,
+  type WorkbenchFirstUseSample,
 } from "@/pages/agents/first-use/metrics";
 
 describe("AC-5E first-use KPI aggregation & sample exclusion", () => {
@@ -72,13 +75,15 @@ describe("AC-5E first-use KPI aggregation & sample exclusion", () => {
     expect(summary.overall.totalRealSessions).toBe(5);
     expect(summary.overall.completedRealSessions).toBe(4);
     expect(summary.overall.completionRate).toBeCloseTo(0.8);
-    expect(summary.overall.sevenDayReuseRate).toBeCloseTo(0.6);
+    // 4 completed mature sessions (3 ready + 1 missing_account), 3 reused; the uncompleted ready session stays out of the 7-day reuse denominator.
+    expect(summary.overall.sevenDayReuseRate).toBeCloseTo(0.75);
 
     const ready = summary.byEnvironment.ready;
     expect(ready.totalRealSessions).toBe(4);
     expect(ready.completedRealSessions).toBe(3);
     expect(ready.completionRate).toBeCloseTo(0.75);
-    expect(ready.sevenDayReuseRate).toBeCloseTo(0.5);
+    // 3 completed mature ready sessions, 2 reused; the uncompleted ready session with boolean reusedWithin7Days=false must not dilute the reuse denominator.
+    expect(ready.sevenDayReuseRate).toBeCloseTo(2 / 3);
     expect(ready.medianMs).toBe(24_000);
     expect(ready.p90Ms).toBe(95_000);
 
@@ -301,7 +306,8 @@ describe("AC-5E first-use KPI aggregation & sample exclusion", () => {
     expect(exactMet.byEnvironment.ready.totalRealSessions).toBe(11);
     expect(exactMet.byEnvironment.ready.completedRealSessions).toBe(10);
     expect(exactMet.byEnvironment.ready.completionRate).toBeCloseTo(10 / 11);
-    expect(exactMet.byEnvironment.ready.sevenDayReuseRate).toBeCloseTo(10 / 11);
+    // Immediate completion rate keeps all 11 real sessions in its denominator, whereas 7-day reuse counts only the 10 completed mature sessions.
+    expect(exactMet.byEnvironment.ready.sevenDayReuseRate).toBe(1);
     expect(exactMet.readyTargetCompliance).toEqual({
       medianTargetMs: FIRST_USE_READY_MEDIAN_TARGET_MS,
       p90TargetMs: FIRST_USE_READY_P90_TARGET_MS,
@@ -427,12 +433,12 @@ describe("AC-5E first-use KPI aggregation & sample exclusion", () => {
       },
     ]);
 
-    expect(invalidNumericTimings.byEnvironment.ready.completedRealSessions).toBe(
-      4,
-    );
-    expect(invalidNumericTimings.readyTargetCompliance.completedSampleCount).toBe(
-      1,
-    );
+    expect(
+      invalidNumericTimings.byEnvironment.ready.completedRealSessions,
+    ).toBe(4);
+    expect(
+      invalidNumericTimings.readyTargetCompliance.completedSampleCount,
+    ).toBe(1);
     expect(invalidNumericTimings.readyTargetCompliance.medianMet).toBeNull();
     expect(invalidNumericTimings.readyTargetCompliance.p90Met).toBeNull();
 
@@ -479,5 +485,346 @@ describe("AC-5E first-use KPI aggregation & sample exclusion", () => {
     expect(untimedOtherEnv.readyTargetCompliance.medianMet).toBe(true);
     expect(untimedOtherEnv.readyTargetCompliance.p90Met).toBe(true);
     expect(untimedOtherEnv.byEnvironment.missing_account.medianMs).toBeNull();
+  });
+
+  it("excludes uncompleted real sessions carrying boolean reusedWithin7Days from 7-day reuse while preserving immediate completion denominator", () => {
+    const samples: FirstUseKpiSample[] = [
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 12_000,
+        reusedWithin7Days: true,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 15_000,
+        reusedWithin7Days: true,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 18_000,
+        reusedWithin7Days: false,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 24_000,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: false,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: false,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: true,
+      },
+      // Completed mature false + uncompleted true -> reuse rate must stay 0, never inflated by uncompleted true
+      {
+        kind: "real",
+        environment: "offline",
+        completed: true,
+        elapsedMs: 30_000,
+        reusedWithin7Days: false,
+      },
+      {
+        kind: "real",
+        environment: "offline",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: true,
+      },
+      // Environment with only uncompleted sessions carrying boolean reuse values -> completionRate is 0, sevenDayReuseRate is null
+      {
+        kind: "real",
+        environment: "missing_account",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: true,
+      },
+      {
+        kind: "real",
+        environment: "missing_account",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: false,
+      },
+    ];
+
+    const summary = summarizeFirstUseKpi(samples);
+
+    expect(summary.byEnvironment.ready.totalRealSessions).toBe(7);
+    expect(summary.byEnvironment.ready.completedRealSessions).toBe(4);
+    expect(summary.byEnvironment.ready.completionRate).toBeCloseTo(4 / 7);
+    expect(summary.byEnvironment.ready.sevenDayReuseRate).toBeCloseTo(2 / 3);
+
+    expect(summary.byEnvironment.offline.totalRealSessions).toBe(2);
+    expect(summary.byEnvironment.offline.completedRealSessions).toBe(1);
+    expect(summary.byEnvironment.offline.completionRate).toBeCloseTo(1 / 2);
+    expect(summary.byEnvironment.offline.sevenDayReuseRate).toBe(0);
+
+    expect(summary.byEnvironment.missing_account.totalRealSessions).toBe(2);
+    expect(summary.byEnvironment.missing_account.completedRealSessions).toBe(0);
+    expect(summary.byEnvironment.missing_account.completionRate).toBe(0);
+    expect(summary.byEnvironment.missing_account.sevenDayReuseRate).toBeNull();
+
+    expect(summary.overall.totalRealSessions).toBe(11);
+    expect(summary.overall.completedRealSessions).toBe(5);
+    expect(summary.overall.completionRate).toBeCloseTo(5 / 11);
+    expect(summary.overall.sevenDayReuseRate).toBeCloseTo(2 / 4);
+
+    const onlyUncompletedWithBooleans = summarizeFirstUseKpi([
+      {
+        kind: "real",
+        environment: "offline",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: true,
+      },
+      {
+        kind: "real",
+        environment: "not_installed",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: false,
+      },
+    ]);
+    expect(onlyUncompletedWithBooleans.overall.totalRealSessions).toBe(2);
+    expect(onlyUncompletedWithBooleans.overall.completedRealSessions).toBe(0);
+    expect(onlyUncompletedWithBooleans.overall.completionRate).toBe(0);
+    expect(onlyUncompletedWithBooleans.overall.sevenDayReuseRate).toBeNull();
+  });
+});
+
+describe("readLocalFirstUseKpi", () => {
+  it("treats a null local sample as an empty cohort via summarizeFirstUseKpi", async () => {
+    const readFirstUseSample = vi.fn<
+      () => Promise<WorkbenchFirstUseSample | null>
+    >(() => Promise.resolve(null));
+
+    const summary = await readLocalFirstUseKpi({ readFirstUseSample });
+
+    expect(readFirstUseSample).toHaveBeenCalledTimes(1);
+    expect(readFirstUseSample).toHaveBeenCalledWith();
+    expect(summary).toEqual(summarizeFirstUseKpi([]));
+  });
+
+  it("summarizes valid local samples without extra requests or caching across reads", async () => {
+    const samplesQueue: Array<WorkbenchFirstUseSample | null> = [
+      null,
+      {
+        kind: "real",
+        environment: "not_installed",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 0,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 25_000,
+        reusedWithin7Days: true,
+      },
+    ];
+
+    let index = 0;
+    const observeFirstUse = vi.fn(() => Promise.resolve(null));
+    const submitTask = vi.fn();
+    const recordMetric = vi.fn();
+    const getSource = vi.fn();
+
+    const port = {
+      isProjectBound: true,
+      marker: "project-port",
+      observeFirstUse,
+      submitTask,
+      recordMetric,
+      getSource,
+      readFirstUseSample(this: { marker?: string }) {
+        expect(this.marker).toBe("project-port");
+        const next = samplesQueue[index] ?? null;
+        index += 1;
+        return Promise.resolve(next);
+      },
+    };
+
+    const first = await readLocalFirstUseKpi(port);
+    expect(first).toEqual(summarizeFirstUseKpi([]));
+
+    const second = await readLocalFirstUseKpi(port);
+    expect(second).toEqual(
+      summarizeFirstUseKpi([
+        {
+          kind: "real",
+          environment: "not_installed",
+          completed: false,
+          elapsedMs: null,
+          reusedWithin7Days: null,
+        },
+      ]),
+    );
+    expect(second.overall.completionRate).toBe(0);
+    expect(second.overall.sevenDayReuseRate).toBeNull();
+
+    const third = await readLocalFirstUseKpi(port);
+    expect(third.overall.completionRate).toBe(1);
+    expect(third.overall.sevenDayReuseRate).toBeNull();
+    expect(third.readyTargetCompliance.medianMs).toBe(0);
+    expect(third.readyTargetCompliance.medianMet).toBe(true);
+
+    const fourth = await readLocalFirstUseKpi(port);
+    expect(fourth.overall.completionRate).toBe(1);
+    expect(fourth.overall.sevenDayReuseRate).toBe(1);
+    expect(fourth.byEnvironment.ready.medianMs).toBe(25_000);
+
+    expect(observeFirstUse).not.toHaveBeenCalled();
+    expect(submitTask).not.toHaveBeenCalled();
+    expect(recordMetric).not.toHaveBeenCalled();
+    expect(getSource).not.toHaveBeenCalled();
+  });
+
+  it("rejects missing capability, unbound ports, port failures, and malformed samples instead of faking empty data", async () => {
+    await expect(readLocalFirstUseKpi({})).rejects.toThrow("unavailable");
+    await expect(
+      readLocalFirstUseKpi({ readFirstUseSample: undefined }),
+    ).rejects.toThrow("unavailable");
+    await expect(
+      readLocalFirstUseKpi(null as unknown as FirstUseLocalKpiPort),
+    ).rejects.toThrow("unavailable");
+
+    const unboundReader = vi.fn(() => Promise.resolve(null));
+    await expect(
+      readLocalFirstUseKpi({
+        isProjectBound: false,
+        readFirstUseSample: unboundReader,
+      }),
+    ).rejects.toThrow("unavailable");
+    expect(unboundReader).not.toHaveBeenCalled();
+
+    const storageError = new Error("storage");
+    await expect(
+      readLocalFirstUseKpi({
+        readFirstUseSample: () => Promise.reject(storageError),
+      }),
+    ).rejects.toBe(storageError);
+
+    await expect(
+      readLocalFirstUseKpi({
+        readFirstUseSample: () => {
+          throw new Error("sync_port_failure");
+        },
+      }),
+    ).rejects.toThrow("sync_port_failure");
+
+    const malformedPayloads: unknown[] = [
+      undefined,
+      {
+        kind: "real",
+        environment: "ready",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: null,
+        extra: true,
+      },
+      {
+        kind: "sample_demo",
+        environment: "ready",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "unconfirmed",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: false,
+        elapsedMs: 0,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: false,
+        elapsedMs: null,
+        reusedWithin7Days: false,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: null,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: -1,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 12.5,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: Number.MAX_SAFE_INTEGER + 1,
+        reusedWithin7Days: null,
+      },
+      {
+        kind: "real",
+        environment: "ready",
+        completed: true,
+        elapsedMs: 1000,
+        reusedWithin7Days: "yes",
+      },
+    ];
+
+    for (const payload of malformedPayloads) {
+      await expect(
+        readLocalFirstUseKpi({
+          readFirstUseSample: () =>
+            Promise.resolve(payload as WorkbenchFirstUseSample),
+        }),
+      ).rejects.toThrow("invalid_result");
+    }
   });
 });
