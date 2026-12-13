@@ -406,3 +406,207 @@ mod tests {
             .any(|bytes| bytes == b"private-secret"));
     }
 }
+
+#[cfg(test)]
+#[path = "recorded_tests.rs"]
+mod recorded_tests;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemState {
+    Unchanged,
+    Confirmed,
+    PendingVerification,
+    Conflict,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OperationItem {
+    pub index: usize,
+    pub state: ItemState,
+    pub committed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+}
+
+pub struct OperationResult {
+    pub snapshot_id: Option<String>,
+    pub items: Vec<OperationItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OperationReceipt {
+    pub operation_id: String,
+    pub request_digest: String,
+    pub preview_id: String,
+    pub target_id: String,
+    pub state: ItemState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub submitted_count: usize,
+    pub confirmed_net_changed_count: usize,
+    pub pending_verification_count: usize,
+    pub conflict_count: usize,
+    pub failed_count: usize,
+    pub items: Vec<OperationItem>,
+}
+
+fn uuid_v4(value: &str) -> bool {
+    uuid::Uuid::try_parse(value)
+        .is_ok_and(|id| id.get_version() == Some(uuid::Version::Random) && id.to_string() == value)
+}
+
+impl OperationResult {
+    pub fn uniform(count: usize, state: ItemState) -> Self {
+        Self {
+            snapshot_id: None,
+            items: (0..count)
+                .map(|index| OperationItem {
+                    index,
+                    state,
+                    committed: state == ItemState::Confirmed,
+                    snapshot_id: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn checked(self, write: &WriteRequest, count: usize) -> Option<OperationReceipt> {
+        use ItemState::*;
+        if self.items.len() != count || self.snapshot_id.as_deref().is_some_and(|s| !uuid_v4(s)) {
+            return None;
+        }
+        for (index, item) in self.items.iter().enumerate() {
+            if item.index != index
+                || item.snapshot_id.as_deref().is_some_and(|s| !uuid_v4(s))
+                || (item.state != Confirmed && item.snapshot_id.is_some())
+                || (item.state != PendingVerification
+                    && item.committed != (item.state == Confirmed))
+            {
+                return None;
+            }
+        }
+        let tally = |state| self.items.iter().filter(|i| i.state == state).count();
+        let confirmed = tally(Confirmed);
+        if self.snapshot_id.is_some() && confirmed == 0 {
+            return None;
+        }
+        let state = [PendingVerification, Conflict, Failed, Confirmed, Unchanged]
+            .into_iter()
+            .find(|s| tally(*s) > 0)?;
+        Some(OperationReceipt {
+            operation_id: write.operation_id.clone(),
+            request_digest: write.request_digest.clone(),
+            preview_id: write.preview_id.clone(),
+            target_id: write.target_id.clone(),
+            state,
+            snapshot_id: self.snapshot_id,
+            submitted_count: count,
+            confirmed_net_changed_count: confirmed,
+            pending_verification_count: tally(PendingVerification),
+            conflict_count: tally(Conflict),
+            failed_count: tally(Failed),
+            items: self.items,
+        })
+    }
+}
+
+/// Read-only lookup. A missing, legacy, unreadable or pending record never
+/// grants permission to invoke a writer.
+pub fn lookup_operation(id: &str) -> Result<Option<OperationReceipt>, AppError> {
+    if !uuid_v4(id) {
+        return Err(super::error("snapshot_operation_invalid"));
+    }
+    super::operation_journal::lookup(id)
+}
+
+/// Persist only the closed result shape. Sensitive native inputs participate
+/// in the binding and are dropped before the native writer runs.
+pub fn execute_recorded<I: Serialize>(
+    write: &WriteRequest,
+    target: &str,
+    input: &[I],
+    apply: impl FnOnce() -> Result<OperationResult, TargetReceipt>,
+) -> Result<OperationReceipt, TargetReceipt> {
+    use super::operation_journal::{self, Admission};
+    use ItemState::*;
+    let reject =
+        |reason| TargetReceipt::failure(target, Stage::PathPolicy, reason, Outcome::NotWritten);
+    let unknown = || {
+        TargetReceipt::failure(
+            target,
+            Stage::Readback,
+            "reconciliation_required",
+            Outcome::Unknown,
+        )
+    };
+    let count = input.len();
+    if !matches!(
+        target,
+        "mcp.bulk"
+            | "skill.bulk"
+            | "mcp.toggle"
+            | "mcp.upsert"
+            | "mcp.delete"
+            | "prompt.upsert"
+            | "prompt.enable"
+            | "prompt.delete"
+    ) || target != write.target_id
+        || !uuid_v4(&write.operation_id)
+        || !uuid_v4(&write.preview_id)
+        || write.request_digest.len() != 64
+        || !write
+            .request_digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || write.expected_revision.trim().is_empty()
+        || write.expected_revision.len() > 512
+        || write.expected_revision.chars().any(char::is_control)
+        || !(1..=512).contains(&count)
+    {
+        return Err(reject("invalid_request"));
+    }
+    let encoded = Zeroizing::new(
+        serde_json::to_vec(&("recorded/v1", write, input))
+            .map_err(|_| reject("invalid_request"))?,
+    );
+    let digest: [u8; 32] = Sha256::digest(&*encoded).into();
+    drop(encoded);
+    let pending = OperationResult::uniform(count, PendingVerification)
+        .checked(write, count)
+        .ok_or_else(unknown)?;
+    let lookup = || {
+        lookup_operation(&write.operation_id)
+            .map_err(|_| unknown())?
+            .ok_or_else(unknown)
+    };
+    match operation_journal::reserve_with_record(&write.operation_id, &digest, Some(&pending))
+        .map_err(|_| unknown())?
+    {
+        Admission::Conflict => return Err(reject("operation_conflict")),
+        Admission::Reconcile => return lookup(),
+        Admission::Accepted => (),
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(apply))
+        .map_err(|_| unknown())?
+        .unwrap_or_else(|error| {
+            let state = match error.outcome {
+                Outcome::RollbackFailed | Outcome::Unknown | Outcome::Confirmed => {
+                    PendingVerification
+                }
+                _ if error.reason == "external_change" => Conflict,
+                _ => Failed,
+            };
+            OperationResult::uniform(count, state)
+        });
+    let reply = result.checked(write, count).ok_or_else(unknown)?;
+    operation_journal::persist(&reply, &digest).map_err(|_| unknown())?;
+    let observed = lookup()?;
+    if reply != observed {
+        return Err(unknown());
+    }
+    Ok(observed)
+}
