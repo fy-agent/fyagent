@@ -223,6 +223,7 @@ export function isExperimentalSubscriptionPolicy(
 export function experimentalSubscriptionErrorCode(
   value: unknown,
 ): ExperimentalSubscriptionErrorCode | null {
+  if (isOneOf(value, EXPERIMENTAL_SUBSCRIPTION_ERROR_CODES)) return value;
   if (!isRecord(value)) return null;
   const keys = Object.keys(value);
   if (keys.length !== 1 || keys[0] !== "code") return null;

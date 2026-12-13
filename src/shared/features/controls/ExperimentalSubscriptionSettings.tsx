@@ -77,6 +77,15 @@ export function ExperimentalSubscriptionSettings({
         exact: true,
       });
       queryClient.setQueryData(EXPERIMENTAL_SUBSCRIPTIONS_QUERY_KEY, updated);
+      // Closing revokes consent. Only an open management view needs a new list.
+      void queryClient.cancelQueries({
+        queryKey: bindingKeys.list,
+        exact: true,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: bindingKeys.list,
+        exact: true,
+      });
       if (mounted.current && updated.visible !== nextVisible) {
         setFeedback({
           tone: "warning",
@@ -106,7 +115,7 @@ export function ExperimentalSubscriptionSettings({
         <div>
           <h3 className="fy-models-section-title">显示实验性订阅</h3>
           <p className="fy-models-muted">
-            默认关闭。开启后可在模型页选择账号，了解非官方接入的风险后再决定是否使用。关闭只隐藏入口，已有订阅仍需单独退出。
+            默认关闭。开启后可在模型页了解非官方接入的风险。关闭会停止所有实验性订阅的本机转发，已有确认随即失效。重新开启后需重新确认风险。各软件仍需单独退出订阅才能恢复原配置。
           </p>
         </div>
         <Switch
@@ -236,6 +245,7 @@ export function ExperimentalSubscriptionExit({
     setBusy(true);
     setNotice(null);
     let mayHaveChanged = true;
+    let restored = false;
     try {
       const result = await ports.experimentalSubscriptions.disconnect(pending);
       mayHaveChanged = result.disconnected;
@@ -251,6 +261,7 @@ export function ExperimentalSubscriptionExit({
         });
         onUnconfirmed?.();
       } else {
+        restored = true;
         const message = `已退出 ${label} 实验性订阅并恢复原配置。请重新打开 ${label}。`;
         // The model page can remove its restore controls on the next preview.
         if (target) notify({ tone: "success", title: message });
@@ -280,7 +291,7 @@ export function ExperimentalSubscriptionExit({
           void queries.invalidateQueries({
             queryKey,
             exact: true,
-            refetchType: "none",
+            refetchType: restored ? "active" : "none",
           });
         }
       }

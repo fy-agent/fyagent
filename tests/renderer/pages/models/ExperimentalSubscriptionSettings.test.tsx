@@ -43,10 +43,65 @@ function renderSettings(ports = createBrowserFeaturePorts(), active = true) {
 }
 
 describe("ExperimentalSubscriptionSettings", () => {
+  it("开关说明区分停用转发、重新确认与恢复原配置", async () => {
+    const ports = createBrowserFeaturePorts();
+    ports.experimentalSubscriptions.get = vi.fn(async () => snapshot(true));
+    renderSettings(ports);
+    await waitFor(() => expect(screen.getByRole("switch")).toBeChecked());
+    expect(document.body).toHaveTextContent(
+      /关闭.*停止.*所有实验性订阅.*转发.*确认.*失效.*重新开启.*重新确认.*单独退出.*恢复原配置/,
+    );
+    expect(document.body).not.toHaveTextContent("关闭只隐藏入口");
+  });
+
+  it("已展开连接列表时关闭开关，同一页面读回已暂停，重新开启不恢复旧同意", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    let active = true;
+    ports.experimentalSubscriptions.get = vi.fn(async () => snapshot(true));
+    ports.experimentalSubscriptions.setVisible = vi.fn(async (visible) => {
+      if (!visible) active = false;
+      return snapshot(visible);
+    });
+    ports.experimentalSubscriptions.listBindings = vi.fn<
+      typeof ports.experimentalSubscriptions.listBindings
+    >(async () => [
+      {
+        target: "workbuddy",
+        provider: "openai",
+        status: active ? "active" : "paused",
+      },
+    ]);
+    ports.experimentalSubscriptions.pause = vi.fn();
+    ports.experimentalSubscriptions.accept = vi.fn();
+    ports.managedAuth.getOverview = vi.fn();
+    ports.workbuddy.getSubscriptionSource = vi.fn();
+    renderSettings(ports);
+    const toggle = screen.getByRole("switch");
+    await waitFor(() => expect(toggle).toBeChecked());
+    await user.click(screen.getByRole("button", { name: "管理已有订阅" }));
+    expect(
+      await screen.findByRole("button", { name: "暂停 WorkBuddy 实验性订阅" }),
+    ).toBeEnabled();
+    await user.click(toggle);
+    expect(await screen.findByText(/WorkBuddy.*已被暂停/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "暂停 WorkBuddy 实验性订阅" }),
+    ).toBeNull();
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(await screen.findByText(/WorkBuddy.*已被暂停/)).toBeVisible();
+    expect(ports.experimentalSubscriptions.accept).not.toHaveBeenCalled();
+    expect(ports.experimentalSubscriptions.pause).not.toHaveBeenCalled();
+    expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+    expect(ports.workbuddy.getSubscriptionSource).not.toHaveBeenCalled();
+  });
+
   it("stays off by default and persists explicit visibility changes", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     ports.experimentalSubscriptions.get = vi.fn(async () => snapshot(false));
+    ports.experimentalSubscriptions.listBindings = vi.fn();
     ports.experimentalSubscriptions.setVisible = vi.fn(async (visible) =>
       snapshot(visible),
     );
@@ -72,6 +127,7 @@ describe("ExperimentalSubscriptionSettings", () => {
     await waitFor(() =>
       expect(toggle).toHaveAttribute("aria-checked", "false"),
     );
+    expect(ports.experimentalSubscriptions.listBindings).not.toHaveBeenCalled();
   });
 
   it("fails closed when policy read fails or runs in browser without leaking raw errors, and allows retry", async () => {

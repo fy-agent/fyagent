@@ -549,3 +549,67 @@ it("OpenCode 主动查看已绑定条目时可暂停，暂停不调用旧恢复�
   expect(ports.opencodeModels.saveModels).not.toHaveBeenCalled();
   expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
 });
+
+it.each(["success", "read-error"] as const)(
+  "退出成功后刷新当前 OpenCode 页面，读回 %s 均不重发写入",
+  async (mode) => {
+    const user = userEvent.setup();
+    const ports = configuredPorts();
+    let disconnected = false;
+    ports.experimentalSubscriptions.disconnect = vi.fn(async () => {
+      disconnected = true;
+      return { disconnected: true, restored: true };
+    });
+    ports.opencodeModels.getSnapshot = vi.fn(async () => {
+      if (!disconnected)
+        return {
+          ...snapshot([managedProvider, apiProvider]),
+          revision: "managed",
+          canEditProviders: true,
+        };
+      if (mode === "read-error") throw new Error("PRIVATE-READ");
+      return snapshot([apiProvider]);
+    });
+    renderWithPorts(
+      <OpenCodeModelsPanel
+        active
+        writesBlocked={false}
+        onBlockWrites={vi.fn()}
+      />,
+      ports,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "确认退出并恢复" }),
+    );
+    expect(
+      await screen.findByText(/已退出 OpenCode 实验性订阅并恢复原配置/),
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(ports.opencodeModels.getSnapshot).toHaveBeenCalledTimes(2),
+    );
+    if (mode === "success") {
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+        ).toBeNull(),
+      );
+      expect(screen.getByLabelText("供应商名称")).toHaveValue(apiProvider.name);
+    } else {
+      expect(
+        await screen.findByText(/暂时无法读取 OpenCode 配置/),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "退出 OpenCode 实验性订阅" }),
+      ).toBeDisabled();
+      expect(document.body).not.toHaveTextContent("PRIVATE-READ");
+    }
+    expect(
+      ports.experimentalSubscriptions.disconnect,
+    ).toHaveBeenCalledExactlyOnceWith("opencode");
+    expect(ports.opencodeModels.restoreManagedProxy).not.toHaveBeenCalled();
+    expect(ports.opencodeModels.saveModels).not.toHaveBeenCalled();
+  },
+);

@@ -247,6 +247,49 @@ describe("Experimental subscriptions transport", () => {
     ).rejects.toEqual({ code: "experimental_subscription_policy_blocked" });
   });
 
+  it.each([
+    "experimental_subscription_policy_blocked",
+    "risk_version_mismatch",
+    "account_unavailable",
+    "invalid_request",
+  ])("按原样识别原生字符串和旧对象错误码 %s", async (code) => {
+    const { experimentalSubscriptions: port } = await tauriPorts();
+    for (const nativeError of [code, { code }]) {
+      invoke.mockRejectedValueOnce(nativeError);
+      await expect(
+        port.accept({
+          provider: "xai",
+          target: "claude",
+          accountId: XAI_ACCOUNT_ID,
+          riskVersion: "2026-04-v1",
+        }),
+      ).rejects.toStrictEqual({ code });
+    }
+  });
+
+  it("错误码不猜测前后缀，不返回额外字段或原始内容", async () => {
+    const { experimentalSubscriptions: port } = await tauriPorts();
+    for (const nativeError of [
+      " risk_version_mismatch",
+      "RISK_VERSION_MISMATCH",
+      "experimental_subscription_policy_blocked PRIVATE",
+      { code: "risk_version_mismatch", message: "PRIVATE" },
+      { message: "risk_version_mismatch" },
+      new Error("risk_version_mismatch"),
+      "PRIVATE",
+    ]) {
+      invoke.mockRejectedValueOnce(nativeError);
+      await expect(
+        port.accept({
+          provider: "xai",
+          target: "claude",
+          accountId: XAI_ACCOUNT_ID,
+          riskVersion: "2026-04-v1",
+        }),
+      ).rejects.toStrictEqual({ code: "consent_unavailable" });
+    }
+  });
+
   it("passes optional UUID v4 consentId on createWorkBuddySubscriptionPlan through Tauri ports and rejects invalid consentId", async () => {
     const ports = await tauriPorts();
     const requestWithConsent = {
