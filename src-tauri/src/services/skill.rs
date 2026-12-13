@@ -4919,8 +4919,23 @@ mod tests {
             .unwrap()
             .join(&installed.directory);
         assert!(!projection.exists());
-        let service = SkillService::new();
+        let local = SkillService::get_ssot_dir()
+            .unwrap()
+            .join(&installed.directory)
+            .join("SKILL.md");
+        let bytes = fs::read(&local).unwrap();
+        let snapshots = || crate::services::change_snapshot::list(None).unwrap().len();
+        let before = snapshots();
+        // Even if matching regresses, a fallback download must stay offline.
+        let remote = tempdir().unwrap();
+        write_skill(&remote.path().join(&source.directory), "replacement");
+        let service = SkillService {
+            repo_fixture: Some(remote.path().to_path_buf()),
+            ..SkillService::new()
+        };
         assert!(service.install(&db, &source, &target).await.is_err());
+        assert_eq!(fs::read(&local).unwrap(), bytes);
+        assert_eq!(snapshots(), before);
         assert_eq!(
             fs::symlink_metadata(&projection).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -4933,7 +4948,7 @@ mod tests {
         let reused = service.install(&db, &source, &target).await.unwrap();
         assert_eq!(reused.id, installed.id);
         assert!(reused.apps.workbuddy);
-        assert!(projection.join("SKILL.md").is_file());
+        assert_eq!(fs::read(projection.join("SKILL.md")).unwrap(), bytes);
     }
 
     #[test]
