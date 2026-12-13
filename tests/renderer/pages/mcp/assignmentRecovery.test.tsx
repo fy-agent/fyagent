@@ -922,7 +922,7 @@ it.each(["timeout", "disputed"] as const)(
   },
 );
 
-it.each(["confirmed", "failed"] as const)(
+it.each(["confirmed", "failed", "rescanned"] as const)(
   "Skills afterBatch 核对在途遇到无关扫描跳过后，原生回复 %s 必须完成交付或保留重试身份",
   async (outcome) => {
     const { ports, list, ack, skill, pending, user } = fixture("skill");
@@ -964,7 +964,7 @@ it.each(["confirmed", "failed"] as const)(
       () =>
         new Promise((resolve, reject) => {
           finish = () =>
-            outcome === "confirmed"
+            outcome !== "failed"
               ? resolve(confirmed)
               : reject(new Error("synthetic-ack-timeout"));
         }),
@@ -1004,7 +1004,7 @@ it.each(["confirmed", "failed"] as const)(
     });
     expect(isBulkAssignmentOperationInFlight(operationId)).toBe(false);
 
-    if (outcome === "confirmed") {
+    if (outcome !== "failed") {
       expect(settled?.pendingVerificationCount).toBe(0);
       expect(settled?.results[0]?.status).toBe("confirmed");
       expect(settled?.snapshotId).toBe(snapshotId);
@@ -1012,11 +1012,22 @@ it.each(["confirmed", "failed"] as const)(
       expect(settled?.present).toEqual(expect.any(Function));
       expect(deliver).not.toHaveBeenCalled();
 
+      // The write lock is already gone while the detail pane refreshes.
+      // A second read of the same inbox row can finish before presentation.
+      if (outcome === "rescanned") {
+        ack.mockResolvedValueOnce(confirmed);
+        await act(async () => {
+          await api.scan();
+        });
+      }
       const feedback = vi.fn(() => null);
       await act(async () => {
         settled?.present?.(feedback);
       });
-      expect(feedback).toHaveBeenCalledOnce();
+      expect(feedback.mock.calls.length + getUndoToastsSnapshot().length).toBe(
+        1,
+      );
+      if (outcome === "confirmed") expect(feedback).toHaveBeenCalledOnce();
       await waitFor(() =>
         expect(deliver).toHaveBeenCalledExactlyOnceWith(confirmed),
       );
@@ -1028,12 +1039,13 @@ it.each(["confirmed", "failed"] as const)(
       expect(screen.queryByText(/未能保存核对结果/)).toBeNull();
 
       // Confirm no stale awaiting entry re-locks the operation on a later empty scan.
+      const callsBefore = ack.mock.calls.length;
       list.mockResolvedValue([]);
       ack.mockResolvedValue(null);
       await act(async () => {
         await api.scan();
       });
-      expect(ack).toHaveBeenCalledTimes(1);
+      expect(ack).toHaveBeenCalledTimes(callsBefore);
       expect(api.owns(operationId)).toBe(false);
       expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({});
       expect(
