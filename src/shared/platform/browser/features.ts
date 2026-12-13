@@ -1,4 +1,5 @@
 import { createIdleUpdaterSnapshot } from "../../features/app-updater-contract";
+import { createBrowserPaletteImportPort } from "./paletteImport";
 import {
   isChangeSnapshotId,
   type ChangeSnapshotsPort,
@@ -588,6 +589,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
     },
     workbenchContext: { inspect: rejectNativeOnly },
     stateDiagnostics: { read: rejectNativeOnly },
+    paletteImport: createBrowserPaletteImportPort(),
     workbenchRules: { preview: rejectNativeOnly, confirm: rejectNativeOnly },
     workbenchHandoff: { preview: rejectNativeOnly, prepare: rejectNativeOnly },
     workbenchTeam: {

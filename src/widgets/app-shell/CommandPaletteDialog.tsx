@@ -7,6 +7,7 @@ import {
 } from "react";
 import { useInRouterContext, useNavigate } from "react-router-dom";
 
+import { useOptionalFeatures } from "../../shared/features/provider";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
@@ -16,8 +17,13 @@ import {
   looksLikeSecretPlaintext,
   type CommandPaletteAction,
 } from "./commandPaletteCatalog";
+import { PaletteImportSection } from "./PaletteImportSection";
 import { SearchIcon } from "./ShellIcons";
 import type { ShellDialogKind } from "./shellState";
+
+const PASTE_BLOCKED_NOTICE =
+  "为防止误粘贴敏感内容，快捷导航已阻止粘贴，请直接键入关键词或用方向键选择。";
+const DROP_BLOCKED_NOTICE = "快捷导航已阻止拖放文本，请直接键入关键词。";
 
 type OpenShellDialog = (
   kind: ShellDialogKind,
@@ -62,7 +68,11 @@ function CommandPaletteInner({
   onOpenShellDialog: OpenShellDialog;
   routerNavigate: ReturnType<typeof useNavigate> | null;
 }) {
+  const features = useOptionalFeatures();
+  const paletteImport = features?.ports.paletteImport;
+  const canImportFromClipboard = Boolean(paletteImport?.isSupported);
   const inputRef = useRef<HTMLInputElement>(null);
+  const [paletteNode, setPaletteNode] = useState<HTMLDivElement | null>(null);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [securityNotice, setSecurityNotice] = useState<string | null>(null);
@@ -166,6 +176,55 @@ function CommandPaletteInner({
       ?.scrollIntoView?.({ block: "nearest" });
   }, [activeOptionId, open]);
 
+  useEffect(() => {
+    if (!paletteNode) return;
+    const handlePaste = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setQuery("");
+      setSecurityNotice(PASTE_BLOCKED_NOTICE);
+    };
+    const handleDrop = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setQuery("");
+      setSecurityNotice(DROP_BLOCKED_NOTICE);
+    };
+    const handleDragOver = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const handleBeforeInput = (event: Event) => {
+      const inputType = (event as InputEvent).inputType;
+      if (
+        inputType === "insertFromPaste" ||
+        inputType === "insertFromPasteAsQuotation"
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        setQuery("");
+        setSecurityNotice(PASTE_BLOCKED_NOTICE);
+      } else if (inputType === "insertFromDrop") {
+        event.preventDefault();
+        event.stopPropagation();
+        setQuery("");
+        setSecurityNotice(DROP_BLOCKED_NOTICE);
+      }
+    };
+    // Attach native capture listeners directly so neither our code nor React's
+    // SyntheticEvent wrapper ever inspects clipboard or drag payloads.
+    paletteNode.addEventListener("paste", handlePaste, true);
+    paletteNode.addEventListener("drop", handleDrop, true);
+    paletteNode.addEventListener("dragover", handleDragOver, true);
+    paletteNode.addEventListener("beforeinput", handleBeforeInput, true);
+    return () => {
+      paletteNode.removeEventListener("paste", handlePaste, true);
+      paletteNode.removeEventListener("drop", handleDrop, true);
+      paletteNode.removeEventListener("dragover", handleDragOver, true);
+      paletteNode.removeEventListener("beforeinput", handleBeforeInput, true);
+    };
+  }, [paletteNode]);
+
   return (
     <Dialog
       open={open}
@@ -177,9 +236,17 @@ function CommandPaletteInner({
       size="comfortable"
       title="全局导航与命令"
       description="仅支持本机页面与软件目录快速跳转，不向外发送输入内容。"
-      actions={<Button onClick={handleClose}>关闭</Button>}
+      actions={
+        <Button tabIndex={0} onClick={handleClose}>
+          关闭
+        </Button>
+      }
     >
-      <div className="fy-cmd-palette" data-testid="command-palette">
+      <div
+        ref={setPaletteNode}
+        className="fy-cmd-palette"
+        data-testid="command-palette"
+      >
         <div className="fy-cmd-input-wrap">
           <SearchIcon size={16} className="fy-cmd-input-icon" />
           <input
@@ -196,21 +263,6 @@ function CommandPaletteInner({
             className="fy-control-input fy-cmd-input"
             placeholder="输入页面或软件名称，如 工作台、Codex、MCP…"
             value={query}
-            onPaste={(event) => {
-              event.preventDefault();
-              setQuery("");
-              setSecurityNotice(
-                "为防止误粘贴敏感内容，快捷导航已阻止粘贴，请直接键入关键词或用方向键选择。",
-              );
-            }}
-            onDrop={(event) => {
-              event.preventDefault();
-              setQuery("");
-              setSecurityNotice("快捷导航已阻止拖放文本，请直接键入关键词。");
-            }}
-            onDragOver={(event) => {
-              event.preventDefault();
-            }}
             onChange={(event) => {
               const raw = event.target.value;
               if (looksLikeSecretPlaintext(raw)) {
@@ -265,6 +317,30 @@ function CommandPaletteInner({
             })
           )}
         </ul>
+
+        {canImportFromClipboard && paletteImport ? (
+          <PaletteImportSection
+            open={open}
+            port={paletteImport}
+            onStartPreview={() => setSecurityNotice(null)}
+            onInspectModels={
+              routerNavigate
+                ? () => {
+                    handleClose();
+                    void routerNavigate(
+                      "/connections/sources/models?target=codex",
+                    );
+                  }
+                : undefined
+            }
+            onInspectChangeHistory={() => {
+              setQuery("");
+              setActiveIndex(0);
+              setSecurityNotice(null);
+              onOpenShellDialog("change-history", originRef.current);
+            }}
+          />
+        ) : null}
       </div>
     </Dialog>
   );

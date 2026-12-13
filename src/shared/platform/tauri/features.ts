@@ -1,4 +1,5 @@
 import { createStateDiagnosticsPort } from "./feature-ports/stateDiagnostics";
+import { createPaletteImportPort } from "./feature-ports/paletteImport";
 import { createWorkbenchRulesPort } from "./feature-ports/workbenchRules";
 import { createWorkbenchHandoffPort } from "./feature-ports/workbenchHandoff";
 import { createWorkbenchTeamPort } from "./feature-ports/workbenchTeam";
@@ -497,6 +498,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
     tooling: createGrokToolingPort(),
     workbenchContext: createContextPort(),
     stateDiagnostics: createStateDiagnosticsPort(),
+    paletteImport: createPaletteImportPort(),
     workbenchRules: createWorkbenchRulesPort(),
     workbenchMemory: createWorkbenchMemoryPort(),
     workbenchMethods: createWorkbenchMethodsPort(),

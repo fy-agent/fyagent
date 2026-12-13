@@ -1,4 +1,5 @@
 import type { StateDiagnosticsPort } from "./state-diagnostics";
+import type { PaletteImportPort } from "./palette-import";
 import type { WorkbenchRulesPort } from "./workbench-rules";
 import type { WorkbenchHandoffPort } from "./workbench-handoff";
 import type { WorkbenchTeamPort } from "./workbench-team";
@@ -462,6 +463,7 @@ export interface FeaturePorts {
   tooling: GrokToolingPort;
   workbenchContext: WorkbenchContextPort;
   stateDiagnostics: StateDiagnosticsPort;
+  paletteImport: PaletteImportPort;
   workbenchRules: WorkbenchRulesPort;
   workbenchMemory: WorkbenchMemoryPort;
   workbenchMethods: WorkbenchMethodsPort;
