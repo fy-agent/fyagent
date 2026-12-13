@@ -36,6 +36,7 @@ apply_change_plan(planId, planDigest) -> ApplyChangePlanOutcome
 cancel_change_job(jobId) -> CancelChangeJobOutcome
 get_change_job(jobId) -> ChangeJobSnapshot
 list_recoverable_change_jobs() -> ChangeJobSnapshot[]
+read_change_plan_receipts(input: { operation, planId?, beforePlanId? }) -> ChangeReceiptPage
 ```
 
 Apply accepts exactly `planId + planDigest`. Cancel accepts exactly `jobId`.
