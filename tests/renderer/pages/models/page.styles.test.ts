@@ -13,6 +13,12 @@ const pageSource = readFileSync(
 );
 
 describe("Models management layout", () => {
+  it("reserves space above focused preview headings only with the sticky save bar", () => {
+    expect(pageCss).toMatch(
+      /@media \(min-width: 541px\) and \(min-height: 421px\)\s*\{\s*@container fy-detail \(min-width: 501px\)\s*\{[^}]*\.fy-models-commit-heading[^}]*\.fy-apply-header h2[^}]*\.fy-apply-summary-header h3[^}]*scroll-margin-top:\s*96px;/,
+    );
+  });
+
   it("keeps the management title above the application catalog", () => {
     const header = pageSource.match(
       /<header className="fy-models-page-heading">\s*<h1>模型管理<\/h1>([\s\S]*?)<\/header>/,

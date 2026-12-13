@@ -75,6 +75,16 @@
   scroll-margin-top: 96px;
 }
 
+/* Keep the heading visible below WorkBuddy's sticky save bar. */
+@media (min-width: 541px) and (min-height: 421px) {
+  @container fy-detail (min-width: 501px) {
+    .fy-models-config-panel:has(> .fy-models-commit-heading)
+      :is(.fy-apply-header h2, .fy-apply-summary-header h3) {
+      scroll-margin-top: 96px;
+    }
+  }
+}
+
 .fy-models-config-heading {
   display: flex;
   flex-wrap: wrap;

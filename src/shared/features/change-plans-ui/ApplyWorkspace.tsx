@@ -2,7 +2,7 @@ import {
   type KeyboardEvent,
   type RefObject,
   useId,
-  useLayoutEffect,
+  useEffect,
   useRef,
   useState,
 } from "react";
@@ -92,7 +92,9 @@ export function ApplyWorkspace({
       : error || !threeLineSummary
         ? id + "-title"
         : id + "-summary";
-  useLayoutEffect(() => {
+  // The Codex save button follows the preview in DOM order. Its forwarded
+  // ref is attached by a sibling layout effect in this same commit.
+  useEffect(() => {
     if (!focusId) return;
     const active = document.activeElement;
     // A preview may arrive after the user has moved on to a different field.

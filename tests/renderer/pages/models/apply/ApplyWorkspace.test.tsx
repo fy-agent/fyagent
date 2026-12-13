@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { StrictMode } from "react";
+import { createRef, StrictMode } from "react";
+import { Button } from "@/shared/ui/Button";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -376,6 +377,29 @@ describe("Apply view model", () => {
 });
 
 describe("ApplyWorkspace", () => {
+  it("moves focus from the save button following a newly inserted Codex preview", () => {
+    const save = createRef<HTMLButtonElement>();
+    const renderForm = (ready: boolean) => (
+      <>
+        {ready && (
+          <ApplyWorkspace
+            {...baseProps}
+            plan={changePlanUpsertWire}
+            saveButtonRef={save}
+          />
+        )}
+        <Button ref={save} disabled={ready}>
+          保存并设为当前配置
+        </Button>
+      </>
+    );
+    const { rerender } = render(renderForm(false));
+    save.current?.focus();
+    expect(save.current).toHaveFocus();
+    rerender(renderForm(true));
+    expect(screen.getByRole("heading", { name: "本次变更摘要" })).toHaveFocus();
+  });
+
   it("does not submit while rendering a preview", () => {
     const onConfirm = vi.fn();
     render(<ApplyWorkspace {...baseProps} onConfirm={onConfirm} />);
