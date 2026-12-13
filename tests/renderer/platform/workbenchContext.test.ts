@@ -549,3 +549,225 @@ it("rejects unknown fields, missing required fields, duplicate keys, replacement
     port.inspect(scope, { ...request, toolIds: [toolIdA, toolIdB] }),
   ).rejects.toThrow("invalid_result");
 });
+it("validates optional toolBudget boundaries with BigInt precision and keeps requests/approvals budget-free", async () => {
+  const port = createContextPort();
+  const maxSafe = Number.MAX_SAFE_INTEGER;
+  const maxBelow80 = 7_205_759_403_792_792;
+  const maxAt80 = 7_205_759_403_792_793;
+  const withToolBudget = (
+    estimatedTokens: number,
+    limit: number,
+    status: string,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    ...view,
+    toolTokens: estimatedTokens,
+    availableTools: [{ ...selectedToolA, estimatedTokens }],
+    toolBudget: { estimatedTokens, limit, status },
+    ...extra,
+  });
+
+  // Valid boundary cases across dynamic limits, native 8192 limit, and MAX_SAFE_INTEGER.
+  const validCases = [
+    withToolBudget(79, 100, "within"),
+    withToolBudget(80, 100, "warning"),
+    withToolBudget(99, 100, "warning"),
+    withToolBudget(100, 100, "requires_confirmation", { blocked: true }),
+    withToolBudget(101, 100, "requires_confirmation", {
+      blocked: true,
+      tooLarge: true,
+    }),
+    withToolBudget(6553, 8192, "within"),
+    withToolBudget(6554, 8192, "warning"),
+    withToolBudget(8191, 8192, "warning", { blocked: true, tooLarge: true }),
+    withToolBudget(8192, 8192, "requires_confirmation", {
+      blocked: true,
+      tooLarge: true,
+    }),
+    withToolBudget(8193, 8192, "requires_confirmation", { blocked: true }),
+    withToolBudget(1, 1, "requires_confirmation", { blocked: true }),
+    withToolBudget(maxBelow80, maxSafe, "within"),
+    withToolBudget(maxAt80, maxSafe, "warning"),
+    withToolBudget(maxSafe, maxSafe, "requires_confirmation", {
+      blocked: true,
+    }),
+  ];
+  for (const reply of validCases) {
+    invoke.mockResolvedValueOnce(reply);
+    await expect(
+      port.inspect(scope, { ...request, toolIds: [toolIdA] }),
+    ).resolves.toEqual(reply);
+  }
+
+  // Multi-tool sum matches toolBudget.estimatedTokens.
+  const multiToolBudgetView = {
+    ...view,
+    toolTokens: selectedToolA.estimatedTokens + selectedToolB.estimatedTokens,
+    availableTools: [selectedToolA, selectedToolB, unselectedToolC],
+    toolBudget: {
+      estimatedTokens:
+        selectedToolA.estimatedTokens + selectedToolB.estimatedTokens,
+      limit: 75,
+      status: "warning" as const,
+    },
+  };
+  invoke.mockResolvedValueOnce(multiToolBudgetView);
+  await expect(
+    port.inspect(scope, { ...request, toolIds: [toolIdA, toolIdB] }),
+  ).resolves.toEqual(multiToolBudgetView);
+
+  // Rejects toolBudget when no tool is selected.
+  for (const reply of [
+    {
+      ...view,
+      toolBudget: { estimatedTokens: 1, limit: 8192, status: "within" },
+    },
+    {
+      ...view,
+      availableTools: [],
+      toolBudget: { estimatedTokens: 1, limit: 8192, status: "within" },
+    },
+    {
+      ...view,
+      availableTools: [unselectedToolC],
+      toolBudget: {
+        estimatedTokens: unselectedToolC.estimatedTokens,
+        limit: 8192,
+        status: "within",
+      },
+    },
+  ]) {
+    invoke.mockResolvedValueOnce(reply);
+    await expect(port.inspect(scope, request)).rejects.toThrow(
+      "invalid_result",
+    );
+  }
+
+  // Rejects malformed fields, mismatches, boundary status errors, and unblocked >=100%.
+  const invalidRepliesForToolA: unknown[] = [
+    {
+      ...view,
+      toolTokens: selectedToolA.estimatedTokens,
+      availableTools: [selectedToolA],
+      toolBudget: null,
+    },
+    {
+      ...view,
+      toolTokens: selectedToolA.estimatedTokens,
+      availableTools: [selectedToolA],
+      toolBudget: {
+        estimatedTokens: selectedToolA.estimatedTokens,
+        limit: 8192,
+        status: "within",
+        extra: true,
+      },
+    },
+    {
+      ...view,
+      toolTokens: selectedToolA.estimatedTokens,
+      availableTools: [selectedToolA],
+      toolBudget: {
+        estimatedTokens: selectedToolA.estimatedTokens,
+        limit: 8192,
+        status: "unknown",
+      },
+    },
+    {
+      ...view,
+      toolTokens: selectedToolA.estimatedTokens,
+      availableTools: [selectedToolA],
+      toolBudget: {
+        estimatedTokens: selectedToolA.estimatedTokens + 1,
+        limit: 8192,
+        status: "within",
+      },
+    },
+    {
+      ...view,
+      toolTokens: selectedToolA.estimatedTokens,
+      availableTools: [selectedToolA],
+      toolBudget: { estimatedTokens: 0, limit: 8192, status: "within" },
+    },
+    {
+      ...view,
+      toolTokens: selectedToolA.estimatedTokens,
+      availableTools: [selectedToolA],
+      toolBudget: {
+        estimatedTokens: selectedToolA.estimatedTokens,
+        limit: 0,
+        status: "requires_confirmation",
+      },
+      blocked: true,
+    },
+    {
+      ...view,
+      toolTokens: selectedToolA.estimatedTokens,
+      availableTools: [selectedToolA],
+      toolBudget: {
+        estimatedTokens: selectedToolA.estimatedTokens,
+        limit: -1,
+        status: "within",
+      },
+    },
+    {
+      ...view,
+      toolTokens: selectedToolA.estimatedTokens,
+      availableTools: [selectedToolA],
+      toolBudget: {
+        estimatedTokens: selectedToolA.estimatedTokens,
+        limit: 8192.5,
+        status: "within",
+      },
+    },
+    {
+      ...view,
+      toolTokens: selectedToolA.estimatedTokens,
+      availableTools: [selectedToolA],
+      toolBudget: {
+        estimatedTokens: selectedToolA.estimatedTokens,
+        limit: maxSafe + 1,
+        status: "within",
+      },
+    },
+    withToolBudget(79, 100, "warning"),
+    withToolBudget(80, 100, "within"),
+    withToolBudget(80, 100, "requires_confirmation", { blocked: true }),
+    withToolBudget(100, 100, "warning", { blocked: true }),
+    withToolBudget(100, 100, "requires_confirmation", { blocked: false }),
+    withToolBudget(6553, 8192, "warning"),
+    withToolBudget(6554, 8192, "within"),
+    withToolBudget(8191, 8192, "requires_confirmation", { blocked: true }),
+    withToolBudget(8192, 8192, "warning", { blocked: true }),
+    withToolBudget(8192, 8192, "requires_confirmation", { blocked: false }),
+    withToolBudget(8193, 8192, "requires_confirmation", { blocked: false }),
+    withToolBudget(maxBelow80, maxSafe, "warning"),
+    withToolBudget(maxAt80, maxSafe, "within"),
+    withToolBudget(maxSafe, maxSafe, "requires_confirmation", {
+      blocked: false,
+    }),
+  ];
+  for (const reply of invalidRepliesForToolA) {
+    invoke.mockResolvedValueOnce(reply);
+    await expect(
+      port.inspect(scope, { ...request, toolIds: [toolIdA] }),
+    ).rejects.toThrow("invalid_result");
+  }
+
+  // Requests and approvals must never carry toolBudget.
+  await expect(
+    port.inspect(scope, {
+      ...request,
+      toolIds: [toolIdA],
+      toolBudget: { estimatedTokens: 42, limit: 8192, status: "within" },
+    } as typeof request),
+  ).rejects.toThrow("unsafe_input");
+  expect(
+    contextApproval.safeParse({
+      digest: "a".repeat(64),
+      excludedIds: [],
+      preferProject: [],
+      toolIds: [toolIdA],
+      toolBudget: { estimatedTokens: 42, limit: 8192, status: "within" },
+    }).success,
+  ).toBe(false);
+});

@@ -58,6 +58,12 @@ const availableTool = z
     }
   });
 
+const toolBudget = z.strictObject({
+  estimatedTokens: z.int().positive(),
+  limit: z.int().positive(),
+  status: z.enum(["within", "warning", "requires_confirmation"]),
+});
+
 const decision = { excludedIds: ids, preferProject: keys, toolIds };
 export const contextApproval = z.strictObject({
   digest,
@@ -96,16 +102,21 @@ export const contextView = z
       }),
     ),
     availableTools: z.array(availableTool).optional(),
+    toolBudget: toolBudget.optional(),
   })
   .superRefine((view, ctx) => {
     if (view.availableTools === undefined) {
       if (view.toolTokens !== 0) {
         ctx.addIssue({ code: "custom", message: "tool_tokens_mismatch" });
       }
+      if (view.toolBudget !== undefined) {
+        ctx.addIssue({ code: "custom", message: "unexpected_tool_budget" });
+      }
       return;
     }
     const seenIds = new Set<string>();
     const seenKeys = new Set<string>();
+    let selectedCount = 0;
     let selectedTokens = 0n;
     for (const tool of view.availableTools) {
       const key = `${tool.serverId}\u0000${tool.toolName}`;
@@ -116,11 +127,42 @@ export const contextView = z
       seenIds.add(tool.id);
       seenKeys.add(key);
       if (tool.selected) {
+        selectedCount += 1;
         selectedTokens += BigInt(tool.estimatedTokens);
       }
     }
     if (BigInt(view.toolTokens) !== selectedTokens) {
       ctx.addIssue({ code: "custom", message: "tool_tokens_mismatch" });
+    }
+    if (view.toolBudget === undefined) {
+      return;
+    }
+    if (selectedCount === 0) {
+      ctx.addIssue({ code: "custom", message: "unexpected_tool_budget" });
+      return;
+    }
+    if (
+      view.toolBudget.estimatedTokens !== view.toolTokens ||
+      BigInt(view.toolBudget.estimatedTokens) !== selectedTokens
+    ) {
+      ctx.addIssue({ code: "custom", message: "tool_budget_mismatch" });
+    }
+    const estimated = BigInt(view.toolBudget.estimatedTokens);
+    const limit = BigInt(view.toolBudget.limit);
+    const expectedStatus =
+      estimated >= limit
+        ? "requires_confirmation"
+        : estimated * 5n >= limit * 4n
+          ? "warning"
+          : "within";
+    if (view.toolBudget.status !== expectedStatus) {
+      ctx.addIssue({ code: "custom", message: "tool_budget_status_mismatch" });
+    }
+    if (expectedStatus === "requires_confirmation" && !view.blocked) {
+      ctx.addIssue({
+        code: "custom",
+        message: "tool_budget_requires_blocked",
+      });
     }
   });
 export type ContextPreview = z.infer<typeof contextView>;

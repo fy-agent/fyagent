@@ -4,6 +4,19 @@ import { Checkbox, InlineNotice, Spinner } from "../../../shared/ui/primitives";
 import { Button } from "../../../shared/ui/Button";
 
 type State = NonNullable<ReturnType<typeof useTaskContext>>;
+
+function formatBudgetPercent(estimatedTokens: number, limit: number): string {
+  if (
+    !Number.isSafeInteger(estimatedTokens) ||
+    !Number.isSafeInteger(limit) ||
+    estimatedTokens <= 0 ||
+    limit <= 0
+  ) {
+    return "";
+  }
+  return `（${(BigInt(estimatedTokens) * 100n) / BigInt(limit)}%）`;
+}
+
 export function TaskContextInspector({
   state,
   onRedact,
@@ -25,6 +38,10 @@ export function TaskContextInspector({
         )}
       </InlineNotice>
     );
+  const toolBudget = preview.toolBudget;
+  const showToolBudgetWarning = toolBudget?.status === "warning";
+  const showToolBudgetBlocked = toolBudget?.status === "requires_confirmation";
+  const showTooLarge = Boolean(preview.tooLarge) && !showToolBudgetBlocked;
   return (
     <section aria-label="本次发送内容" className="fy-task-context">
       <p>
@@ -33,7 +50,25 @@ export function TaskContextInspector({
           ? "本次不附带工具说明。"
           : "工具说明约 " + preview.toolTokens + " 个 Token。"}
       </p>
-      {preview.tooLarge && (
+      {showToolBudgetWarning && toolBudget && (
+        <InlineNotice tone="warning">
+          工具说明已占项目预算 {toolBudget.estimatedTokens} / {toolBudget.limit}{" "}
+          个 Token
+          {formatBudgetPercent(toolBudget.estimatedTokens, toolBudget.limit)}
+          ，接近上限；可在下方取消不需要的工具说明。
+        </InlineNotice>
+      )}
+      {showToolBudgetBlocked && toolBudget && (
+        <InlineNotice tone="warning">
+          工具说明已
+          {toolBudget.estimatedTokens > toolBudget.limit ? "超出" : "达到"}
+          项目预算上限，当前 {toolBudget.estimatedTokens} / {toolBudget.limit}{" "}
+          个 Token
+          {formatBudgetPercent(toolBudget.estimatedTokens, toolBudget.limit)}
+          ，已暂停发送；请先取消部分工具说明后再发送。
+        </InlineNotice>
+      )}
+      {showTooLarge && (
         <InlineNotice tone="warning">
           {preview.toolTokens > 0
             ? "本次内容过长，请取消部分记忆、工具说明或返回缩短草稿。"
