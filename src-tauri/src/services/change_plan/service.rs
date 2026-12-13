@@ -1,4 +1,5 @@
 pub(crate) mod palette;
+use super::codex_review::Review;
 use super::workbuddy_merge::Draft as WorkBuddyDraft;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -142,34 +143,6 @@ fn active_execution_gate(job_id: &str) -> Option<Arc<ExecutionGate>> {
         .lock()
         .ok()
         .and_then(|executions| executions.get(job_id).cloned())
-}
-
-fn upsert_drafts() -> &'static Mutex<HashMap<String, Provider>> {
-    static DRAFTS: OnceLock<Mutex<HashMap<String, Provider>>> = OnceLock::new();
-    DRAFTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn store_upsert_draft(plan_id: String, provider: Provider) -> Result<(), ChangePlanErrorCode> {
-    upsert_drafts()
-        .lock()
-        .map_err(|_| ChangePlanErrorCode::Internal)?
-        .insert(plan_id, provider);
-    Ok(())
-}
-
-fn clone_upsert_draft(plan_id: &str) -> Result<Option<Provider>, ChangePlanErrorCode> {
-    Ok(upsert_drafts()
-        .lock()
-        .map_err(|_| ChangePlanErrorCode::Internal)?
-        .get(plan_id)
-        .cloned())
-}
-
-fn take_upsert_draft(plan_id: &str) -> Result<Option<Provider>, ChangePlanErrorCode> {
-    Ok(upsert_drafts()
-        .lock()
-        .map_err(|_| ChangePlanErrorCode::Internal)?
-        .remove(plan_id))
 }
 
 fn subscription_drafts() -> &'static Mutex<HashMap<String, SubscriptionDraft>> {
@@ -361,7 +334,7 @@ impl ChangePlanService {
             contract_digest: CHANGE_PLAN_CONTRACT_VERSION.to_string(),
         };
         if intent == CodexSwitchIntent::Provider {
-            inspection.review.register(&plan.public.plan_id)?;
+            inspection.review.register(&plan.public.plan_id, None)?;
         }
         Ok(plan)
     }
@@ -434,7 +407,7 @@ impl ChangePlanService {
             approval.check_replay(state, &context, plan_id)?;
             return Ok(existing);
         }
-        let provider = clone_upsert_draft(plan_id)
+        let provider = Review::clone_draft(plan_id)
             .map_err(|_| HeaderCode::Storage)?
             .ok_or(HeaderCode::PreviewExpired)?;
         let plan = provider
@@ -456,13 +429,12 @@ impl ChangePlanService {
         }
 
         let _provider_guard = ProviderService::lock_provider_mutation(state, &AppType::Codex);
-        let (plan, provider) =
-            Self::codex_upsert_locked(state, provider, now, CodexSwitchIntent::Provider)?;
+        let (plan, provider, review) = Self::codex_upsert_locked(state, provider, now)?;
         state
             .db
             .insert_change_plan(&plan)
             .map_err(|_| ChangePlanErrorCode::Internal)?;
-        store_upsert_draft(plan.public.plan_id.clone(), provider)?;
+        review.register(&plan.public.plan_id, Some(provider))?;
         Ok(plan.public)
     }
 
@@ -470,8 +442,7 @@ impl ChangePlanService {
         state: &AppState,
         provider: Provider,
         now: i64,
-        intent: CodexSwitchIntent,
-    ) -> Result<(StoredChangePlan, Provider), ChangePlanErrorCode> {
+    ) -> Result<(StoredChangePlan, Provider, Arc<Review>), ChangePlanErrorCode> {
         let existing_reserved_row = state
             .db
             .get_provider_by_id(&provider.id, AppType::Codex.as_str())
@@ -546,10 +517,7 @@ impl ChangePlanService {
                 CHANGE_PLAN_CONTRACT_VERSION.to_owned()
             },
         };
-        if intent == CodexSwitchIntent::Provider {
-            inspection.review.register(&plan.public.plan_id)?;
-        }
-        Ok((plan, provider))
+        Ok((plan, provider, inspection.review))
     }
 
     pub fn plan_workbuddy_save(
@@ -912,6 +880,16 @@ impl ChangePlanService {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
 
+        // Every genuine attempt retires this confirmation, even if a broken
+        // file prevents the precheck from constructing a fresh projection.
+        let (previous_review, private_draft) = if approved.is_none() {
+            match super::codex_review::Review::claim(plan_id) {
+                Ok((review, draft)) => (Some(review), draft),
+                Err(code) => return Ok(ApplyChangePlanOutcome::rejected(code)),
+            }
+        } else {
+            (None, None)
+        };
         let mut adapter = match stored.public.operation {
             ChangeOperation::CodexProviderSwitch => {
                 drop(upsert_writer);
@@ -928,10 +906,10 @@ impl ChangePlanService {
             }
             ChangeOperation::CodexProviderUpsertAndSwitch => {
                 drop(switch_writer);
-                let draft = match approved.as_mut().and_then(|a| a.provider.take()) {
-                    Some(provider) => Some(provider),
-                    None => clone_upsert_draft(&stored.public.plan_id)?,
-                };
+                let draft = approved
+                    .as_mut()
+                    .and_then(|a| a.provider.take())
+                    .or(private_draft);
                 let Some(provider) = draft else {
                     return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
                 };
@@ -952,16 +930,6 @@ impl ChangePlanService {
                     ChangePlanErrorCode::Internal,
                 ));
             }
-        };
-        // Every genuine attempt retires this confirmation, even if a broken
-        // file prevents the precheck from constructing a fresh projection.
-        let previous_review = if approved.is_none() {
-            match super::codex_review::Review::claim(plan_id) {
-                Ok(review) => Some(review),
-                Err(code) => return Ok(ApplyChangePlanOutcome::rejected(code)),
-            }
-        } else {
-            None
         };
         let observed = match adapter.precheck() {
             Ok(observed) => observed,
@@ -1009,9 +977,6 @@ impl ChangePlanService {
         }
 
         let mut job = admitted.job.ok_or(ChangePlanErrorCode::Internal)?;
-        if stored.public.operation == ChangeOperation::CodexProviderUpsertAndSwitch {
-            let _ = take_upsert_draft(&stored.public.plan_id);
-        }
         normalize_job_projection(&mut job);
         let execution = ActiveExecutionRegistration::register(&job.job_id)?;
         observer(job_hint(&job));
@@ -2852,7 +2817,11 @@ fn classify_job(
             ChangeStepStatus::Succeeded,
             "target_matched",
         );
-    } else if baseline_db && baseline_device && baseline_live && definition_target {
+    } else if baseline_db && baseline_device && baseline_live && definition_target
+        // Routing alone cannot establish that the reviewed file was restored.
+        // Losing the process-local version also loses that proof.
+        && readback.baseline_digest == stored.public.baseline_digest
+    {
         job.status = ChangeJobStatus::Failed;
         job.result_code = ChangeResultCode::WriterFailedBaselineRestored;
         job.restart_requirement = RestartRequirement::NotRequired;
@@ -3766,7 +3735,7 @@ mod tests {
         let order = uuid::Uuid::new_v4();
         let id = order.to_string();
         assert!(db.get_stored_change_plan(&id).unwrap().is_none());
-        assert!(clone_upsert_draft(&id).unwrap().is_none());
+        assert!(Review::clone_draft(&id).unwrap().is_none());
         let path = crate::codex_config::get_codex_config_path();
         let mut drift = std::fs::read_to_string(&path).unwrap();
         drift.push_str("\n# user edit after review\n");
@@ -3798,7 +3767,7 @@ mod tests {
         .unwrap();
         let job = result.job.unwrap();
         assert_eq!(job.status, ChangeJobStatus::Succeeded);
-        assert!(clone_upsert_draft(&id).unwrap().is_none());
+        assert!(Review::clone_draft(&id).unwrap().is_none());
         let plan = db.get_stored_change_plan(&id).unwrap().unwrap();
         assert!(!serde_json::to_string(&plan.public)
             .unwrap()
@@ -5647,7 +5616,7 @@ args = ["also local"]
         .unwrap();
         assert_eq!(outcome.error_code, Some(ChangePlanErrorCode::Stale));
         assert_eq!(writer_calls.load(Ordering::SeqCst), 0);
-        assert!(clone_upsert_draft(&plan.plan_id).unwrap().is_none());
+        assert!(Review::clone_draft(&plan.plan_id).unwrap().is_none());
     }
 
     #[test]
@@ -5657,11 +5626,11 @@ args = ["also local"]
         let mut intended = provider(QUICK_SETUP_CODEX_PROVIDER_ID, "Gateway", "gpt-upsert");
         intended.category = Some("custom".to_string());
         let plan = ChangePlanService::plan_codex_upsert(&state, intended).unwrap();
-        assert!(clone_upsert_draft(&plan.plan_id).unwrap().is_some());
+        assert!(Review::clone_draft(&plan.plan_id).unwrap().is_some());
         for _ in 0..32 {
             ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
         }
-        assert!(clone_upsert_draft(&plan.plan_id).unwrap().is_none());
+        assert!(Review::clone_draft(&plan.plan_id).unwrap().is_none());
     }
 
     #[test]
@@ -5691,7 +5660,7 @@ args = ["also local"]
         let mut intended = provider(QUICK_SETUP_CODEX_PROVIDER_ID, "Gateway", "gpt-upsert");
         intended.category = Some("custom".to_string());
         let plan = ChangePlanService::plan_codex_upsert(&state, intended).unwrap();
-        upsert_drafts().lock().unwrap().clear();
+        super::super::codex_review::forget(&plan.plan_id);
         let outcome = ChangePlanService::apply_with_writers(
             &state,
             &plan.plan_id,

@@ -32,6 +32,7 @@ contract does not redefine native execution authority.
 create_codex_provider_switch_plan(targetProviderId) -> ChangePlan
 create_codex_provider_upsert_plan(request) -> ChangePlan
 create_workbuddy_save_plan(request) -> ChangePlan
+create_workbuddy_subscription_plan(request) -> ChangePlan
 apply_change_plan(planId, planDigest) -> ApplyChangePlanOutcome
 cancel_change_job(jobId) -> CancelChangeJobOutcome
 get_change_job(jobId) -> ChangeJobSnapshot
@@ -138,6 +139,30 @@ catalog to obtain a preview. A reviewed palette selection uses the narrow
 quick-setup patch even for an existing non-reserved row. Check the same intent
 again at preflight and readback. Preserve the subscription and takeover
 branches. Do not erase an authentication-mode difference to force a match.
+
+### Bind GUI confirmation to the reviewed Codex file
+
+Keep one bounded, process-private ticket per GUI preview. A ticket owns the
+optional save draft, the file path, the exact byte version including absence,
+and protected structural views of the base and proposal. Protect TOML keys and
+values with a process-only key. Only an opaque random revision participates
+in the durable baseline. Never persist the raw document, credentials or a
+standalone digest of the input file for this comparison. Expire tickets with
+the plan, evict oldest first at capacity and discard the draft with the ticket.
+Header approval also requires its native authorization. Palette approvals
+retain their own project scope and narrower file checks.
+
+Resolve a consumed plan from its receipt first. Claim a valid, unused ticket
+before parsing live inputs, including when parsing fails. A missing ticket or
+conflicting edit requires a new preview. If disjoint edits can be preserved,
+offer a fresh preview based on the current file. An old approval never
+authorizes writing the merged proposal. Never infer array identity by position.
+
+Check the same file version after admission, during writer planning and before
+publication. A reviewed quick setup must preserve unrelated MCP edits and
+comments on existing fields. Do not run tool inventory synchronization as a
+side effect. A separate process can still edit a file after the last check.
+Verify the resulting state and never claim rollback from route equality alone.
 
 ### Recovering a missing first response
 

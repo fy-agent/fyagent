@@ -3,6 +3,7 @@
 //! Losing the local reference makes an unconsumed plan stale. Admitted jobs
 //! use the durable receipt instead and never need the original reference.
 use super::{merge, ChangePlanErrorCode as Error, CHANGE_PLAN_TTL_SECONDS};
+use crate::provider::Provider;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::{hmac, rand::SystemRandom};
 use serde_json::Value;
@@ -17,6 +18,8 @@ use zeroize::{Zeroize, Zeroizing};
 struct Ticket {
     created: Instant,
     evidence: Arc<Review>,
+    // Eviction, expiry and claim drop this material together with its approval.
+    draft: Option<Provider>,
 }
 fn tickets() -> &'static Mutex<HashMap<String, Ticket>> {
     static TICKETS: OnceLock<Mutex<HashMap<String, Ticket>>> = OnceLock::new();
@@ -112,7 +115,11 @@ impl Review {
             .or_insert_with(uuid::Uuid::new_v4))
     }
 
-    pub(super) fn register(self: &Arc<Self>, id: &str) -> Result<(), Error> {
+    pub(super) fn register(
+        self: &Arc<Self>,
+        id: &str,
+        draft: Option<Provider>,
+    ) -> Result<(), Error> {
         let mut map = tickets().lock().map_err(|_| Error::Internal)?;
         map.retain(|_, t| {
             t.created.elapsed() < Duration::from_secs(CHANGE_PLAN_TTL_SECONDS as u64)
@@ -131,11 +138,24 @@ impl Review {
             Ticket {
                 created: Instant::now(),
                 evidence: Arc::clone(self),
+                draft,
             },
         );
         Ok(())
     }
-    pub(super) fn claim(id: &str) -> Result<Arc<Self>, Error> {
+    // Header review validates the private draft before consuming the ticket.
+    pub(super) fn clone_draft(id: &str) -> Result<Option<Provider>, Error> {
+        let mut map = tickets().lock().map_err(|_| Error::Internal)?;
+        if map.get(id).is_some_and(|ticket| {
+            ticket.created.elapsed() >= Duration::from_secs(CHANGE_PLAN_TTL_SECONDS as u64)
+        }) {
+            map.remove(id);
+            return Ok(None);
+        }
+        Ok(map.get(id).and_then(|t| t.draft.clone()))
+    }
+
+    pub(super) fn claim(id: &str) -> Result<(Arc<Self>, Option<Provider>), Error> {
         let old = tickets()
             .lock()
             .map_err(|_| Error::Internal)?
@@ -144,7 +164,7 @@ impl Review {
         if old.created.elapsed() >= Duration::from_secs(CHANGE_PLAN_TTL_SECONDS as u64) {
             return Err(Error::Expired);
         }
-        Ok(old.evidence)
+        Ok((old.evidence, old.draft))
     }
 
     pub(super) fn check(&self, old: &Self) -> Result<(), Error> {
