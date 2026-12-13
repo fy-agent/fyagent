@@ -5,10 +5,12 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { WorkbenchHandoff } from "@/pages/agents/handoff";
+import { SeatDrawer } from "@/pages/agents/project-home/SeatDrawer";
 import type {
   Draft,
   Preview,
@@ -94,7 +96,7 @@ async function fill() {
   edit("涉及文件", "docs/记录.md");
   edit("下一步", "核对意见");
   fireEvent.click(rule);
-  fireEvent.click(screen.getByRole("checkbox", { name: "已核对的清单" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: /已核对的清单/ }));
   fireEvent.click(review());
   await waitFor(() => expect(confirm()).toBeEnabled());
 }
@@ -109,7 +111,7 @@ it("invalidates a reviewed choice exactly at expiry, even without another keystr
   const port = ports();
   render(show(port));
   await fill();
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   await act(async () => {
     fireEvent.click(review());
   });
@@ -183,15 +185,145 @@ it("stops waiting for a stalled preparation and ignores its late result", async 
   );
   render(show(port));
   await fill();
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   fireEvent.click(confirm());
   act(() => {
     vi.advanceTimersByTime(30000);
   });
   await act(async () => resolve(draft));
   expect(screen.getByRole("alert")).toHaveTextContent("重新检查");
+  expect(screen.getByRole("alert")).toHaveTextContent(/重新打开.*核对/);
+  expect(screen.getByRole("combobox")).toBeEnabled();
   expect(screen.queryByRole("textbox", { name: "交接包" })).toBeNull();
   expect(port.prepare).toHaveBeenCalledTimes(1);
+});
+
+it("locks the seat dialog and fields until preparation settles, then restores Esc and focus", async () => {
+  const user = userEvent.setup();
+  const port = ports();
+  let finish!: (result: Draft) => void;
+  port.prepare.mockReturnValueOnce(
+    new Promise((done) => {
+      finish = done;
+    }),
+  );
+  render(
+    <SeatDrawer
+      projectId={scope}
+      seat={{ id: scope, agentId: "codex", status: "ready" }}
+      originRef={undefined}
+      onClose={vi.fn()}
+      handoff={{ scope, port }}
+    />,
+  );
+  const origin = await screen.findByRole("button", { name: "检查会话交接" });
+  await user.click(origin);
+  const dialog = await screen.findByRole("dialog", { name: "检查会话交接" });
+  await fill();
+  await user.click(confirm());
+  await user.keyboard("{Escape}");
+  expect(dialog).toBeVisible();
+  expect(
+    within(dialog).getByRole("button", { name: "关闭窗口" }),
+  ).toBeDisabled();
+  expect(screen.getByRole("combobox")).toBeDisabled();
+  expect(screen.getByRole("button", { name: "清除选择" })).toBeDisabled();
+  for (const field of [
+    ...screen.getAllByRole("textbox"),
+    ...screen.getAllByRole("checkbox"),
+  ])
+    expect(field).toBeDisabled();
+  await act(async () => finish(draft));
+  expect(await screen.findByRole("textbox", { name: "交接包" })).toHaveValue(
+    draft.content,
+  );
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(origin).toHaveFocus());
+  expect(port.prepare).toHaveBeenCalledTimes(1);
+});
+
+it("retires generated text at the native deadline but keeps the author's own notes", async () => {
+  const port = ports();
+  render(show(port));
+  await fill();
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  await act(async () => {
+    fireEvent.click(confirm());
+  });
+  expect(screen.getByRole("textbox", { name: "交接包" })).toHaveValue(
+    draft.content,
+  );
+  act(() => {
+    vi.advanceTimersByTime(60_000);
+  });
+  expect(screen.queryByRole("textbox", { name: "交接包" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "选中全文" })).toBeNull();
+  expect(screen.queryByText(/使用中文/)).toBeNull();
+  expect(screen.getByRole("textbox", { name: "交接目标" })).toHaveValue(
+    "编辑报告",
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("已过期");
+  expect(confirm()).toBeDisabled();
+});
+
+it("restores only the same recipient's own notes on request and requires fresh permission checks", async () => {
+  const port = ports();
+  const previousPacket = {
+    goal: "上次的提纲",
+    confirmedDecisions: ["第一项", "第二项"],
+    openQuestions: ["日期"],
+    touchedFiles: ["docs/报告.md"],
+    nextStep: "审阅",
+  };
+  port.preview.mockImplementation(async (_, req) => ({
+    ...inspect(req),
+    ...(req.targetAgent === "claude-code" ? { previousPacket } : {}),
+  }));
+  render(show(port));
+  await fill();
+  const goal = screen.getByRole("textbox", { name: "交接目标" });
+  expect(goal).toHaveValue("编辑报告");
+  expect(screen.getByText(/生成.*替换.*上次.*草稿/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: /恢复上次要点/ }));
+  expect(goal).toHaveValue("上次的提纲");
+  expect(screen.getByRole("textbox", { name: "已确认事项" })).toHaveValue(
+    "第一项\n第二项",
+  );
+  expect(confirm()).toBeDisabled();
+  expect(port.prepare).not.toHaveBeenCalled();
+  fireEvent.click(review());
+  expect(await screen.findByText(/请勾选.*必需/)).toBeVisible();
+  expect(port.preview.mock.calls.at(-1)?.[1].input).toEqual({
+    packet: previousPacket,
+    ruleIds: [],
+    artifactIds: [],
+  });
+  target("omp");
+  await screen.findByRole("checkbox", { name: /使用中文/ });
+  expect(screen.queryByRole("button", { name: /恢复上次要点/ })).toBeNull();
+  expect(port.preview.mock.calls.at(-1)?.[1].input.packet.goal).toBe("");
+  expect(port.prepare).not.toHaveBeenCalled();
+});
+
+it("identifies same-minute results before selection and gives an actionable team restriction", async () => {
+  const port = ports();
+  port.preview.mockImplementationOnce(async (_, req) => {
+    const result = inspect(req);
+    result.artifacts.push({ ...result.artifacts[0], id: scope });
+    return result;
+  });
+  render(show(port));
+  target();
+  expect(
+    await screen.findByRole("checkbox", { name: /已核对的清单.*50000000/ }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("checkbox", { name: /已核对的清单.*c0000000/ }),
+  ).toBeVisible();
+  port.preview.mockRejectedValueOnce(new Error("ruleUnavailable"));
+  target("omp");
+  expect(await screen.findByRole("alert")).toHaveTextContent(/团队.*允许/);
+  expect(screen.queryByRole("button", { name: "清除选择" })).toBeNull();
 });
 
 it("starts empty and requires the exact checked input before providing a keyboard-selectable manual packet", async () => {

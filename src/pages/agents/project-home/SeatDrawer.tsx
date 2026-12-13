@@ -151,6 +151,7 @@ function HandoffAction({
   disabled: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [preparing, setPreparing] = useState(false);
   const origin = useRef<HTMLButtonElement>(null);
   return (
     <>
@@ -164,13 +165,24 @@ function HandoffAction({
       </Button>
       <Dialog
         open={open}
-        onOpenChange={setOpen}
+        dismissible={!preparing}
+        onEscapeKeyDown={(event) => {
+          if (preparing) event.preventDefault();
+        }}
+        onOpenChange={(next) => {
+          if (!preparing) setOpen(next);
+        }}
         size="wide"
         title="检查会话交接"
         originRef={origin}
       >
         {open && (
-          <WorkbenchHandoff scope={scope} active={!disabled} port={port} />
+          <WorkbenchHandoff
+            scope={scope}
+            active={!disabled}
+            port={port}
+            onPreparingChange={setPreparing}
+          />
         )}
       </Dialog>
     </>

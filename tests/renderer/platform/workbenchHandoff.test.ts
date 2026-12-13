@@ -65,6 +65,56 @@ it("submits only the exact project, recipient, editable packet, selections and a
   ]);
 });
 
+it("accepts only a strictly validated previous packet and never sends it back implicitly", async () => {
+  const port = createWorkbenchHandoffPort();
+  const previousPacket = { ...packet, goal: "上一次任务" };
+  const view = { ...preview(), previousPacket };
+  invoke.mockResolvedValueOnce(view);
+  await expect(port.preview(scope, request)).resolves.toEqual(view);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("preview_workbench_handoff", {
+    scope,
+    request,
+  });
+  for (const invalid of [
+    null,
+    { ...packet, rules: [] },
+    { ...packet, ruleIds: [] },
+    { ...packet, approval: approval() },
+    { ...packet, nextStep: "" },
+    { ...packet, openQuestions: ["token: fixture"] },
+    { ...packet, touchedFiles: ["../记录.md"] },
+    { ...packet, goal: "字".repeat(22_000) },
+  ]) {
+    invoke.mockResolvedValueOnce({ ...preview(), previousPacket: invalid });
+    await expect(port.preview(scope, request)).rejects.toThrow("stale");
+  }
+});
+
+it("accepts a numeric countToken metric in an unselected rule while rejecting credential fields", async () => {
+  const port = createWorkbenchHandoffPort();
+  const withOptionalRule = (text: string) => ({
+    ...preview(),
+    rules: [
+      rule,
+      { ...rule, id: "optional", required: false, selected: false, text },
+    ],
+  });
+  const valid = withOptionalRule("countToken: 100");
+  invoke.mockResolvedValueOnce(valid);
+  await expect(port.preview(scope, request)).resolves.toEqual(valid);
+  for (const text of [
+    "token: 123",
+    "accessToken: fixture",
+    "password=abc",
+    "Authorization: basic",
+    "countToken: fixture",
+    "countToken: 100 token: example",
+  ]) {
+    invoke.mockResolvedValueOnce(withOptionalRule(text));
+    await expect(port.preview(scope, request)).rejects.toThrow("stale");
+  }
+});
+
 it("blocks malformed authority, arbitrary locators, extra fields and old deadlines before IPC", async () => {
   const port = createWorkbenchHandoffPort();
   await expect(port.preview("invalid", request)).rejects.toBeDefined();

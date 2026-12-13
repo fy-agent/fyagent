@@ -30,6 +30,7 @@ interface Props {
   scope: string;
   active: boolean;
   port: WorkbenchHandoffPort;
+  onPreparingChange?: (preparing: boolean) => void;
 }
 
 const fields = [
@@ -46,7 +47,8 @@ const reasons: Record<Gap, string> = {
   missingGoal: "请填写交接目标。",
   missingNextStep: "请填写下一步。",
   missingRule: "请勾选必需的规则。若列表中没有，请先核对目标软件的使用权限。",
-  ruleUnavailable: "部分规则已不可用，请清除选择并重新检查。",
+  ruleUnavailable:
+    "规则已不可用，或团队未允许向此软件交接。请核对权限，或改选其他软件。",
   ruleConflict: "选中的规则有冲突，请取消冲突的可选项，或先修改规则。",
   artifactUnavailable: "部分成果已不可用，请清除选择并重新检查。",
   billingUnclear: "计费账号未确认，请先核对目标软件的账号。",
@@ -88,20 +90,28 @@ function request(
 type Status =
   | { kind: "editing" | "checking" | "preparing" }
   | { kind: "checked"; serial: number; request: HandoffRequest }
-  | { kind: "failed"; error: Gap | null }
+  | { kind: "failed"; error: Gap | null; uncertain: boolean }
   | { kind: "ready"; draft: Draft };
 
-export function WorkbenchHandoff({ scope, active, port }: Props) {
+export function WorkbenchHandoff({ active, ...editor }: Props) {
   const visible = usePersistentVisibility();
   if (!active || !visible) return null;
-  if (!handoffScope.safeParse(scope).success)
+  if (!handoffScope.safeParse(editor.scope).success)
     return <InlineNotice tone="warning">请先选择当前项目。</InlineNotice>;
-  return <Editor key={scope} scope={scope} port={port} />;
+  return <Editor key={editor.scope} {...editor} />;
 }
 
-function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
+function Editor({ scope, port, onPreparingChange }: Omit<Props, "active">) {
   const [target, setTarget] = useState<HandoffTarget | null>(null);
-  const [form, setForm] = useState(initial);
+  const [forms, setForms] = useState<
+    Partial<Record<HandoffTarget | "unspecified", Edits>>
+  >({});
+  const formFor = (id: HandoffTarget | null) =>
+    forms[id ?? "unspecified"] ?? forms.unspecified ?? initial;
+  const form = formFor(target);
+  function setForm(next: Edits) {
+    setForms({ ...forms, [target ?? "unspecified"]: next });
+  }
   const [selection, setSelection] = useState(empty);
   const [view, setView] = useState<Preview | null>(null);
   const [status, setStatus] = useState<Status>({ kind: "editing" });
@@ -112,10 +122,18 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
   const [owner, setOwner] = useState(port);
   if (owner !== port) {
     setOwner(port);
+    setTarget(null);
+    setForms({});
     setView(null);
     setSelection(empty);
     setStatus({ kind: "editing" });
   }
+  const preparing = status.kind === "preparing";
+  useLayoutEffect(() => {
+    if (!preparing || !onPreparingChange) return;
+    onPreparingChange(true);
+    return () => onPreparingChange(false);
+  }, [preparing, onPreparingChange]);
   useLayoutEffect(
     () => () => {
       serial.current++;
@@ -126,16 +144,16 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
     serial.current++;
     setStatus(next);
   }
-  const failed = useCallback((error: unknown) => {
+  const failed = useCallback((error: unknown, uncertain = false) => {
     serial.current++;
+    const code = handoffError(error);
+    if (code === "expired" || uncertain) setSelection(empty);
     setView(null);
-    setStatus({ kind: "failed", error: handoffError(error) });
+    setStatus({ kind: "failed", error: code, uncertain });
   }, []);
   useEffect(() => {
-    if (status.kind === "ready" || status.kind === "failed") return;
-    const pending = status.kind === "checking" || status.kind === "preparing";
-    const deadline =
-      view && status.kind !== "checking" ? view.expiresAtMs : undefined;
+    const pending = status.kind === "checking" || preparing;
+    const deadline = view?.expiresAtMs;
     if (!pending && !deadline) return;
     const limit = Math.min(
       pending ? 30_000 : Infinity,
@@ -145,12 +163,16 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
     const timer = setTimeout(
       () => {
         if (current !== serial.current) return;
-        failed(deadline && Date.now() >= deadline ? "expired" : "unavailable");
+        if (status.kind === "ready") focusRecipient.current = true;
+        failed(
+          deadline && Date.now() >= deadline ? "expired" : "unavailable",
+          preparing,
+        );
       },
       Math.max(0, limit),
     );
     return () => clearTimeout(timer);
-  }, [failed, status, view]);
+  }, [failed, preparing, status, view]);
   useLayoutEffect(() => {
     if (status.kind === "ready") output.current?.focus();
     else if (focusRecipient.current) {
@@ -161,6 +183,7 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
 
   async function inspect(next: HandoffRequest) {
     const current = ++serial.current;
+    setView(null);
     setStatus({ kind: "checking" });
     try {
       const result = await port.preview(scope, next);
@@ -179,7 +202,19 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
     setSelection(empty);
     setView(null);
     invalidate({ kind: "editing" });
-    if (next) void inspect(request(next, form, empty));
+    if (next) void inspect(request(next, formFor(next), empty));
+  }
+  function restore(packet: HandoffPacket) {
+    setForm({
+      goal: packet.goal,
+      nextStep: packet.nextStep,
+      confirmedDecisions: packet.confirmedDecisions.join("\n"),
+      openQuestions: packet.openQuestions.join("\n"),
+      touchedFiles: packet.touchedFiles.join("\n"),
+    });
+    setSelection(empty);
+    setView(null);
+    invalidate({ kind: "editing" });
   }
   function choose(group: keyof Selection, id: string, checked: boolean) {
     const ids = selection[group];
@@ -207,19 +242,21 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
         approval: { contextManifestDigest, grantGeneration, expiresAtMs },
       });
       if (current !== serial.current) return;
-      if (!currentApproval(view)) return failed("expired");
+      if (!currentApproval(view)) return failed("expired", true);
       if (!matchesDraft(status.request.input, draft, view))
-        return failed("stale");
+        return failed("stale", true);
       setStatus({ kind: "ready", draft });
     } catch (error) {
-      if (current === serial.current) failed(error);
+      const code = handoffError(error);
+      if (current === serial.current) failed(error, !code || code === "stale");
     }
   }
 
   const name = target ? directoryEntry(target).displayName : "";
   const ready = status.kind === "ready";
-  const busy = status.kind === "checking" || status.kind === "preparing";
+  const busy = status.kind === "checking" || preparing;
   const checked = status.kind === "checked" && !!view;
+  const previous = view?.previousPacket;
   const billing =
     view &&
     (view.verifyBilling ? (
@@ -239,6 +276,7 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
           className="fy-control-select"
           ref={recipient}
           value={target ?? ""}
+          disabled={preparing}
           onChange={(e) => changeTarget(e.currentTarget.value)}
         >
           <option value="">请选择目标软件</option>
@@ -268,6 +306,7 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
           <div className="fy-handoff-actions">
             <Button
               onClick={() => {
+                if (!view || !currentApproval(view)) return failed("expired");
                 output.current?.focus();
                 output.current?.select();
               }}
@@ -277,6 +316,8 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
             <Button
               onClick={() => {
                 focusRecipient.current = true;
+                setView(null);
+                setSelection(empty);
                 invalidate({ kind: "editing" });
               }}
             >
@@ -289,6 +330,19 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
           <p>
             来源为本地工作台。只交接填写的要点和勾选的内容，原对话不会自动带入。
           </p>
+          {previous && (
+            <>
+              <p>
+                生成交接包会替换 {name}{" "}
+                上次的交接草稿。恢复上次要点会替换当前填写的内容，请重新勾选并检查。
+              </p>
+              <div className="fy-handoff-actions">
+                <Button disabled={busy} onClick={() => restore(previous)}>
+                  恢复上次要点
+                </Button>
+              </div>
+            </>
+          )}
           <div className="fy-handoff-fields">
             {fields.map(([key, label]) => (
               <label key={key}>
@@ -297,6 +351,7 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
                   className="fy-control-textarea"
                   rows={2}
                   value={form[key]}
+                  disabled={preparing}
                   required={key === "goal" || key === "nextStep"}
                   placeholder={
                     key === "touchedFiles"
@@ -319,6 +374,7 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
               {view.rules.map((item) => (
                 <label key={item.id}>
                   <Checkbox
+                    disabled={preparing}
                     checked={selection.ruleIds.includes(item.id)}
                     onCheckedChange={(checked) =>
                       choose("ruleIds", item.id, checked)
@@ -338,12 +394,15 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
               {view.artifacts.map((item) => (
                 <label key={item.id}>
                   <Checkbox
+                    disabled={preparing}
                     checked={selection.artifactIds.includes(item.id)}
                     onCheckedChange={(checked) =>
                       choose("artifactIds", item.id, checked)
                     }
                   />
-                  <span>{item.title}</span>
+                  <span>
+                    {item.title} · {item.id.slice(0, 8)}
+                  </span>
                 </label>
               ))}
             </fieldset>
@@ -375,9 +434,11 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
           )}
           {status.kind === "failed" && (
             <InlineNotice tone="error">
-              {status.error
-                ? reasons[status.error]
-                : "暂时无法核对交接内容，请重新检查。"}
+              {status.uncertain
+                ? "暂时无法确认交接草稿是否已保存。请重新打开交接窗口，选择同一软件核对上次要点，再重新检查。"
+                : status.error
+                  ? reasons[status.error]
+                  : "暂时无法核对交接内容，请重新检查。"}
             </InlineNotice>
           )}
           <div className="fy-handoff-actions">
@@ -398,6 +459,7 @@ function Editor({ scope, port }: Pick<Props, "scope" | "port">) {
             </Button>
             {selection.artifactIds.length + selection.ruleIds.length > 0 && (
               <Button
+                disabled={preparing}
                 onClick={() => {
                   setSelection(empty);
                   invalidate({ kind: "editing" });

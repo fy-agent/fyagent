@@ -80,10 +80,16 @@ export const handoffPreparation = z.strictObject({
 // The native veto is authoritative. Also refuse to display unexpected raw
 // turns, paths or credentials if a host returns a malformed response.
 function portable(value: string) {
+  // A numeric token count is a metric. Keep checking all other fields,
+  // including any credential on the same line and non-numeric countToken.
+  const checked = value.replace(
+    /\bcountToken(?=["']?\s*[:=：]\s*\d+(?:$|[\s,，;；。}]))/giu,
+    "count",
+  );
   return (
     !containsSuspectedSensitiveContent(value) &&
     !/[\p{Cf}\p{Cs}]|(?:authorization|cookie|password|token|api[_-]?key|密钥|密码|令牌)["']?\s*[:=：]|(?:^|[\s"'<>])(?:assistant|user|system|用户|助手)\s*[:：>]|(?:role|messages|history|transcript)["']?\s*[:=：]/iu.test(
-      value,
+      checked,
     ) &&
     !/(?:^|[^a-z0-9_./-])(?:[a-z]:[\\/]|\\\S|~[\\/]|\.\.[\\/]|\/[^\s/])|\bfile:\/|%(?:2f|5c|2e)/iu.test(
       value,
@@ -142,6 +148,14 @@ const rule = z.strictObject({
 export const handoffPreview = z.strictObject({
   ...approvalFields,
   packet,
+  previousPacket: z.optional(
+    packet.check(
+      z.refine(
+        (p) =>
+          !!p.goal.trim() && !!p.nextStep.trim() && packetProblem(p) === null,
+      ),
+    ),
+  ),
   sourceSessionRef: z.nullable(handoffScope),
   targetSeatRef: handoffScope,
   targetAgent: target,
