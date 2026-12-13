@@ -2,262 +2,304 @@
 
 ## 1. Scope / Trigger
 
-Read this contract before changing Renderer primary-route registration, sidebar
-groups, hash-router redirects, lazy loading/prefetch, keep-alive page behavior,
-hidden-page query isolation, route-leave blocking, keyboard navigation, or the
-closed Agent return descriptor.
+Read this before changing hash routes, workspace controls, bookmarks,
+initial loading, readiness, persistent views, leave confirmation or Agent
+return state. Follow [Session Keyboard](./session-keyboard.md) for localized
+shortcuts and [Renderer Window Shell and Interaction](./window-shell.md) for
+window presentation, selection geometry and motion.
 
-Localized Sessions shortcut context and its production-page regressions are
-owned by [Session Keyboard](./session-keyboard.md).
-
-Primary owners are:
-
-- `src/shared/config/navigation.ts` for the route/group registry;
-- `src/app/router.tsx` and `src/app/primaryPages.tsx` for routing and
-  literal page loaders;
-- `src/app/PersistentPrimaryOutlet.tsx`,
-  `src/shared/ui/PersistentSurface.tsx`, and
-  `src/shared/ui/usePersistentSearchParams.ts` for visited-page lifetime and
-  route-owned query state;
-- `src/widgets/app-shell/SideNavigation.tsx` for visible navigation;
-- `src/shared/features/agent-navigation.ts` for Agent return semantics;
-- `src/shared/ui/PrimaryBlocker.tsx` for one shell-level leave blocker.
-
-Visual material, native title-bar behavior, shared selection-lens geometry and
-motion are owned by [Renderer Window Shell and Interaction](./window-shell.md).
-Feature-specific URL state remains in each feature contract.
+- `src/shared/config/navigation.ts` owns destinations, page metadata, section
+  slots and the closed bookmark resolver. `src/app/router.tsx` registers
+  canonical routes and replacement redirects inside `FeatureProvider` and
+  `AppShell`.
+- `src/main.tsx` and `src/app/primaryPages.tsx` own startup and cached loaders.
+  `src/app/PersistentPrimaryOutlet.tsx` owns the home import, section links,
+  visited pages and fallback notices. `src/pages/agents/WorkbenchHome.tsx`
+  selects the task or project view.
+- `src/widgets/app-shell/` owns desktop navigation and `useNavDestinations`.
+  `src/shared/ui/` owns `PersistentSurface`, `usePersistentSearchParams` and
+  `PrimaryBlocker`. `src/shared/features/agent-navigation.ts` owns Agent returns.
+- `src/shared/platform/useFrontendReady.ts` gates the lifecycle signal.
+  `scripts/verify-route-chunks.mjs` checks built assets. See
+  [Quality Guidelines](./quality-guidelines.md) for production browser gates.
 
 ## 2. Signatures
 
-The primary registry is a closed literal union:
+Use the exported types and registries in `navigation.ts`. Each `NavigationItem`
+has a `PageId`, canonical path, legacy path, primary owner, section ID, page
+label and section label. The path and ID sets appear in the table below.
 
 ```ts
-type NavigationItem = {
-  id:
-    | "agents"
-    | "auth"
-    | "models"
-    | "skills"
-    | "mcp"
-    | "prompts"
-    | "memory"
-    | "sessions";
-  path:
-    | "/agents"
-    | "/auth"
-    | "/models"
-    | "/skills"
-    | "/mcp"
-    | "/prompts"
-    | "/memory"
-    | "/sessions";
-  label: string;
-};
+type PrimaryNavId = "workbench" | "knowledge" | "connections";
+type RouteFallbackReason = "unknown-target" | "unknown-route";
 
-type NavigationGroup = {
-  id:
-    | "agent-configuration"
-    | "configuration-management"
-    | "sessions"
-    | "auxiliary"
-    | "memory";
-  label: string;
-  collapsible: boolean;
-  items: readonly NavigationItem[];
-};
-```
-
-Routing/lifetime boundaries are:
-
-```ts
+resolveCanonicalPageId(pathname: string): PageId | null
+resolvePrimaryNavId(pathname: string): PrimaryNavId | null
+resolveLegacyRoute(pathname: string, search?: string): string | null
+parseRouteFallbackReason(search: string): RouteFallbackReason | null
+softwareDestinationFromReturn(agentId: AgentCatalogId, section: AgentSection): string
 createAppRouter(): ReturnType<typeof createHashRouter>
-initialPrimaryPageId(hash: string): NavigationItem["id"]
+initialPrimaryPageId(hash: string): PageId
 preloadInitialPrimaryRoute(hash: string): Promise<void>
 prefetchPrimaryRoutes(): void
+useFrontendReady(ready?: boolean): void
+signalFrontendReady(): Promise<void>
+emitFrontendDeeplinkReady(): Promise<void>
 PersistentPrimaryOutlet(): JSX.Element
-PersistentSurface({ active, children, className }): JSX.Element
+PersistentSurface(props: {
+  active: boolean;
+  children: ReactNode;
+  className?: string;
+}): JSX.Element
 usePersistentVisibility(): boolean
 usePersistentSearchParams(): {
   visible: boolean;
   searchParams: URLSearchParams;
   setSearchParams: SetURLSearchParams;
 }
-useStickyVisibleValue<T>(visible, explicit, fallback): T
-usePrimaryBlocker(rule): ReturnType<typeof useBlocker>
+useStickyVisibleValue<T>(visible: boolean, explicit: T | null, fallback: T): T
+usePrimaryBlocker(rule: boolean | BlockerFunction): ReturnType<typeof useBlocker>
 usePrimaryNavigationOrigin(): (element: HTMLElement, destination: string) => void
 usePrimaryBlockerOrigin(): DialogOriginRef
 ```
 
-The only cross-page Agent return value is:
+Agent returns have a single shape.
 
 ```ts
-type AgentReturnDescriptor = {
+type AgentReturnDescriptor = Readonly<{
   agentId: AgentCatalogId;
-  section: "models" | "skills" | "mcp" | "prompts";
-};
+  section: AgentSection; // "models" | "skills" | "mcp" | "prompts"
+}>;
 
-agentReturnPath(descriptor): string
-agentReturnDescriptorFromSearch(search): AgentReturnDescriptor | null
-agentReturnDescriptorFromManagementSearch(search): AgentReturnDescriptor | null
-appendAgentReturnToPath(path, descriptor): string
+agentReturnPath(descriptor: AgentReturnDescriptor): string
+agentReturnDescriptorFromSearch(search: string): AgentReturnDescriptor | null
+agentReturnDescriptorFromManagementSearch(search: string): AgentReturnDescriptor | null
+appendAgentReturnToPath(path: string, descriptor: AgentReturnDescriptor): string
 ```
-
-The descriptor is represented by closed query tuples (`target`/`section` on
-the Agent page, `agentReturn`/`agentSection` on management pages). It is not an
-arbitrary return URL, serialized history entry, or free-form navigation state.
 
 ## 3. Contracts
 
-### Registry and router
+### Destinations, pages and workspace sections
 
-- `navigationGroups` is the single production owner of primary IDs, paths,
-  labels, grouping, and collapsibility. Memory remains an auxiliary entry in
-  `auxiliaryNavigationItems`; `navigationItems` combines both registries;
-  the router and sidebar do not maintain separate route arrays.
-- The root index and unknown production paths redirect with replacement to
-  `/agents`. The eight registered paths (seven primary and auxiliary Memory)
-  remain hash-router paths so browser and Tauri startup share one routing model.
-  Retired `/projects` and `/health` hashes use the same unknown-path redirect.
-- `__dev/ui-lab` exists only when `import.meta.env.DEV` is true. It must not
-  enter production navigation, production bundles as an eager route, or
-  release acceptance as an end-user surface.
-- Every primary route has one literal dynamic import in `primaryPages.tsx`.
-  Literal loaders are required for reviewable chunk ownership and architecture
-  tests; do not replace them with a computed import path or page-side registry.
-- `prefetchPrimaryRoutes` warms those same cached loaders. Prefetch must not
-  create a second module map, render a page, start native queries, or turn a
-  failed optional preload into a false successful route transition.
-- Startup awaits only the initial hash route's cached module before mounting
-  the router, then prefetches the other literal loaders. Unknown paths warm
-  Agents, leaving the router's existing redirect authority unchanged. Query
-  parameters never become module paths. No new eager bundle or fixed delay.
-- Optional prefetch catches rejection and clears only its failed cached
-  promise so actual navigation may try loading the module. Actual route or
-  initial-load failure renders `RootError` with a reload action; it is not
-  silently replaced with a successful page. Readiness comes from the committed
-  surface, never the outer shell/Suspense fallback (see Window Shell).
+`primaryNavigationItems` declares three top-level links. 工作台 defaults to
+`/workbench`, 资料与记忆 to `/knowledge/instructions` and 连接与能力 to
+`/connections/software`. `navigationItems` contains eight feature pages.
+`CANONICAL_PRIMARY_PATHS` adds the independent workbench home for nine paths.
+The old `navigationGroups` and auxiliary Memory grouping are retired.
+
+| Page ID | Legacy path | Canonical path | Primary owner | Visible page |
+| --- | --- | --- | --- | --- |
+| Home (separate) | — | `/workbench` | `workbench` | 项目 / 处理文字 |
+| `sessions` | `/sessions` | `/workbench/sessions` | `workbench` | 会话 |
+| `prompts` | `/prompts` | `/knowledge/instructions` | `knowledge` | 指令 |
+| `memory` | `/memory` | `/knowledge/memory` | `knowledge` | 高级资料 |
+| `agents` | `/agents` | `/connections/software` | `connections` | 软件列表 |
+| `auth` | `/auth` | `/connections/sources/auth` | `connections` | 账号与认证 |
+| `models` | `/models` | `/connections/sources/models` | `connections` | 模型配置 |
+| `skills` | `/skills` | `/connections/capabilities/skills` | `connections` | Skills |
+| `mcp` | `/mcp` | `/connections/capabilities/mcp` | `connections` | MCP 服务 |
+
+`WORKSPACE_SECTION_SLOTS` groups Auth and Models under 来源与账号 and Skills
+and MCP under 能力与权限审计. `WorkspaceSubNav` adds 项目 and 处理文字 to
+the workbench session link. `resolvePrimaryNavId` uses path prefixes for
+selection. Use the exact canonical list to validate a route.
+
+At home, `view=projects` and `view=task` explicitly select a view. Without
+either value, wait for the guide query to settle before marking a section
+current. The saved value `pending` selects the task. A dismissed guide or
+unavailable guide state selects projects. Keep project-scoped task state
+separate when the active project changes.
+
+### Replacement and compatibility
+
+- Browser and Tauri use `createHashRouter`. The index redirects to
+  `/workbench` with history replacement.
+  Canonical matches normalize case and trailing slashes with replacement and
+  retain the search string for feature-owned validation. `__dev/ui-lab` stays
+  lazy and restricted to `import.meta.env.DEV`.
+- For the eight old paths, normalize the pathname and use `resolveLegacyRoute`.
+  The prefixes `/knowledge`, `/connections`, `/connections/sources` and
+  `/connections/capabilities` reuse the `/prompts`, `/agents`, `/auth` and
+  `/skills` resolvers respectively. Use the same mapping for initial preload.
+  Rebuild the search from reviewed fields. Replace the old history entry so
+  Back can leave the destination. Resolving a bookmark performs zero writes.
+- On `/agents` allow at most one each of `target` and `setup` from
+  `AGENT_CATALOG_IDS` and `section` from `AGENT_SECTION_IDS`. Keep the first
+  `intent` only if it is `keep`, `configure` or `install`. An intent selects
+  UI context and grants no permission to install or configure.
+- On `/auth` allow at most one `consumer` and one `view`. Consumers are
+  `fyagent_proxy` and entries with `auth === "managed"` in `PRODUCT_DIRECTORY`.
+  Views are `accounts` and `connections`. Keep the first `account` only if it
+  matches `/^[\w:.-]{1,128}$/`. Keep runtime Managed Auth parsers deferred.
+- On `/models` and `/prompts` allow one optional `target` from
+  `MODEL_DIRECTORY_IDS` and `PROMPT_APP_IDS` respectively. Any `target` on
+  `/auth`, `/skills`, `/mcp`, `/memory` or `/sessions` is invalid.
+- Invalid or duplicate constrained selectors lead to `unknown-target`.
+  Unsupported `intent`, malformed `account` and malformed return tuples are
+  dropped. The six management paths retain a valid return tuple. `/sessions`
+  drops all remaining fields.
+- Unrecognized paths, including retired `/projects` and [`/health`](./health.md),
+  redirect to `/workbench?fallback=unknown-route` with history replacement.
+  Home displays a `ROUTE_FALLBACK_COPY` notice only for a recognized first
+  `fallback` value. Never echo raw paths or arguments. 知道了 replaces the
+  current entry with `/workbench` without the reason.
+
+### Startup and readiness
+
+1. Initialize appearance. `initialPrimaryPageId` separates the query from the
+   hash path, normalizes the path and resolves canonical or migrated IDs.
+   `resolveCanonicalPageId("/workbench")` returns `"sessions"` for loader
+   compatibility. The root, unknown paths and invalid old targets also warm
+   Sessions. Only the router determines the visible destination.
+2. Await one cached loader with `preloadInitialPrimaryRoute` before creating
+   the router. After scheduling the root render, `prefetchPrimaryRoutes` warms
+   all eight literal `pages/<id>/Page` imports through those same promises.
+   Prefetch alone never mounts a view or starts a feature query. A rejected
+   loader clears only its cached promise. Optional warm-up absorbs the error
+   so a later visit can retry.
+3. `PersistentPrimaryOutlet` lazy-loads `pages/agents/WorkbenchHome.tsx`
+   separately and remembers its first visit independently of the page set.
+   A direct home visit renders the home surface. Warming Sessions alone
+   cannot select the session list or signal readiness.
+4. Initial preload failure renders `RootError`. Child route failures use the
+   boundary inside the shell. The usable error surface offers 重新加载界面
+   and signals readiness. Shell chrome and loading placeholders never signal.
+
+`useFrontendReady(ready = true)` requires a committed, persistently visible
+surface. `CommittedPrimaryPage` handles the six page IDs with usable local
+controls at commit. The other readiness owners have explicit conditions.
+
+| Owner | Earliest usable commit |
+| --- | --- |
+| Auth | The overview query has left its initial pending state. |
+| Software | Catalog and the applicable guide decision have settled. The page signals if the guide is hidden or the catalog is empty. A displayed guide signals for itself. |
+| Workbench task | `FirstUseGuide` signals on commit. Home may signal the retry UI once catalog and project have settled and the project read failed or there are no available catalog entries. |
+| Workbench projects | `ProjectHome` requires `active && !loading`. |
+
+A valid Software `target` or `setup` bypasses guide presentation. Keep the
+directory scan inactive while hidden, waiting on the guide decision or
+displaying the guide. See [First-use Guide](./first-use-guide.md).
+
+Decode marked `img[data-fy-startup-image]` assets only for same-origin or
+data URLs. Skip hidden, inert, lazy or undecodable images. Decode failure
+must allow reveal. Ignore stale completion after cleanup. Avoid waiting for
+animation frames, native window visibility or a fixed delay in a hidden
+WebView. `signalFrontendReady` caches a single promise per renderer. The
+native adapter emits `frontend-deeplink-ready` without a payload. Browser
+mode resolves locally. A failed signal logs a fixed diagnostic. The native
+host owns recovery and actual window visibility. Readiness establishes no
+account validity, remote access or completion of optional background queries.
 
 ### Persistent primary pages
 
-- `CommittedPrimaryPage` is memoized at the stable route-ID boundary. A parent
-  route change must not re-render an unrelated hidden page solely by creating
-  a fresh JSX element. Visibility, actual route-context consumers, Query state
-  and local state still update normally; this is not a frozen router context.
-
-- A primary page is lazy until its first visit. Once visited, it remains
-  mounted behind `PersistentSurface` so draft/UI state can survive switching
-  among primary routes.
-- An unvisited route is not mounted merely because it exists in navigation.
-  Persistent mounting is not permission for hidden pages to poll, mutate URL
-  state, retain focus, or expose interactive accessibility descendants.
-- An inactive surface is `hidden`, `aria-hidden`, and `inert`, and it blurs a
-  focused descendant when becoming hidden. Visibility propagates through
-  `usePersistentVisibility` so nested persistent owners cannot treat an
-  inactive ancestor as active.
-- `usePersistentSearchParams` snapshots the route's last visible query. While
-  hidden, it returns that snapshot and its setter is a no-op; a hidden page must
-  never read or overwrite the active route's query string.
-- `useStickyVisibleValue` may preserve the last explicit visible selection when
-  a keep-alive route returns without that query field. It must not invent an
-  unsupported ID or override a new valid explicit value.
-- Query/data hooks that can poll, launch work, or refetch on focus must consume
-  visibility deliberately. Component mount alone is not an active-page signal.
+- Memoize `CommittedPrimaryPage` by stable page ID. A parent route change
+  alone must not re-render a hidden page by creating fresh JSX. Context,
+  Query state, visibility and local state can still update it.
+- Keep visited surfaces mounted across canonical switches so drafts survive
+  within the outlet. Keep nested project and task surfaces isolated. A reload
+  or a redirect outside the persistent outlet may replace that tree.
+- An inactive `PersistentSurface` is `hidden`, `aria-hidden` and `inert` and
+  blurs a focused descendant. `usePersistentVisibility` combines local and
+  ancestor visibility. Gate active-only polling, observers, scans and focus
+  refetches on that value.
+- `usePersistentSearchParams` returns the last visible query while hidden
+  and ignores hidden writes. `useStickyVisibleValue` recalls the last explicit
+  valid selection when a field is omitted. New valid visible input wins.
 
 ### Sidebar and route blocking
 
-The shared blocker may carry one explicit sidebar control/destination intent
-for confirmation animation. It consumes that intent on the next transition,
-matches the exact destination and otherwise exposes no source. This does not
-alter blocker rules or router authority. Native/history/programmatic changes
-without a matching intent use neutral presentation; see
-[Dialog Lifecycle](./dialog-lifecycle.md).
-
-- `SideNavigation` renders semantic links from the registry and derives active
-  state from the router. Exactly one primary link is `aria-current="page"` for
-  a valid primary path.
-- The AI software group exposes `/agents` and `/auth` as direct controls. Account status is summarized by the existing authentication page; installation, models and proxy diagnostics remain with their existing owners. The configuration group is the only collapsible primary group. Collapsing it
-  may retain a visually active group trigger, but must not leave hidden child
-  links keyboard-focusable or produce a second current page.
-- Arrow Up/Down wrap through currently available navigation controls; Home and
-  End move to the first/last available control. Hidden collapsed children are
-  excluded from the focus sequence.
-- `PrimaryBlockerProvider` owns one router blocker for the shell. Feature pages
-  register bounded rules through `usePrimaryBlocker`; they do not mount
-  independent global blockers or bypass confirmation after a blocked
-  transition.
+- `SideNavigation` derives one `aria-current="page"` link within the primary
+  set from the URL. Section and panel sets have their own current items.
+  系统与安全 and the theme control are actions outside the route table.
+- Keep accessible names in `wide` and `icon-rail`. In `compact-menu` use
+  `CompactNavMenuDialog` with focus on the active link or first available
+  link. Close after navigation or when leaving compact mode. Restore focus
+  to a live control on dismissal across layout changes.
+- Arrow Up/Down wrap through available controls including eligible footer
+  controls. Home/End select the first/last. Exclude hidden, inert and
+  aria-hidden descendants. Leave Alt, Ctrl and Meta combinations alone.
+- `PrimaryBlockerProvider` owns one router blocker. `usePrimaryBlocker`
+  registers a feature rule, disables it while hidden and unregisters on
+  cleanup. Preserve proceed/reset behavior. Consume a captured sidebar
+  intent once on the next transition. Only a blocked exact pathname plus
+  search match can supply a confirmation origin. History, native and
+  programmatic transitions without a match use neutral presentation.
+  See [Dialog Lifecycle](./dialog-lifecycle.md).
 
 ### Closed Agent return flow
 
-- Returning from Models/Skills/MCP/Prompts to an Agent preserves only a closed
-  catalog ID and section. The parser rejects unknown IDs/sections, duplicates,
-  missing members, and extra Agent-page query keys.
-- Management routes may keep their own query fields when
-  `appendAgentReturnToPath` adds the closed tuple. The helper owns encoding and
-  replacement of the two return keys.
-- The Agent page accepts `target` plus `section` only for this return shape.
-  No caller supplies a pathname, hash, external URL, command, secret, or opaque
-  JSON blob as return state.
-- Sidebar transitions preserve a valid return tuple while moving among the
-  management pages and map the Agents link back to the corresponding closed
-  Agent path. Invalid tuples are ignored instead of partially repaired.
+- `agentReturnDescriptorFromSearch` accepts exactly two unique keys on the
+  software page, `target` and `section`. Both must be present and valid.
+  This is stricter than migrating an old directory bookmark.
+- `agentReturnDescriptorFromManagementSearch` accepts one `agentReturn` and
+  one `agentSection` alongside route-owned fields. `appendAgentReturnToPath`
+  sets both encoded keys while preserving destination fields. Ignore an
+  invalid tuple in full. Never carry a caller-supplied URL, command, secret,
+  history object or opaque JSON as return state.
+- `useNavDestinations` carries a valid descriptor into Knowledge and
+  reconstructs the canonical Software destination from another page via
+  `softwareDestinationFromReturn`. Workbench uses its default route.
+  `agentReturnPath` still emits the compatible `/agents?target=…&section=…`
+  alias for existing callers. The router migrates that alias.
 
 ## 4. Validation & Error Matrix
 
-| Condition                                                                                | Required result                                                                                        |
-| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| root index or unknown production route is opened                                         | Replace with `/agents`; do not leave a blank shell or add the path to persistence.                     |
-| a new primary item lacks a literal page loader or route match                            | Architecture tests fail; do not ship a navigation-only or loader-only entry.                           |
-| a primary page has never been visited                                                    | Keep it unmounted even after global prefetch.                                                          |
-| a visited primary page becomes inactive                                                  | Keep it mounted but hidden, inert, aria-hidden, and without retained descendant focus.                 |
-| a hidden page calls its persistent search setter                                         | Ignore the write; preserve the active route's query.                                                   |
-| a hidden page receives a global focus/refetch signal                                     | Its visibility-aware owner must suppress active-only work.                                             |
-| configuration navigation is collapsed                                                    | Remove child links from the available keyboard sequence while preserving one honest active indication. |
-| Arrow/Home/End is pressed in sidebar navigation                                          | Move among currently available navigation controls with the reviewed wrap/boundary behavior.           |
-| a feature has an active unsaved-change blocker                                           | Hold the transition until the owning confirmation proceeds or resets it.                               |
-| Agent return tuple is incomplete, duplicated, unknown, or contains extra Agent-page keys | Return `null`/ignore it; never construct a partial or arbitrary return path.                           |
-| a valid Agent return tuple crosses management pages                                      | Preserve the two closed fields and each destination's unrelated route-owned query fields.              |
+| Condition | Required result |
+| --- | --- |
+| Empty or root hash | Replace with `/workbench` without a notice. |
+| `#/projects`, `#/health?agent=codex` or an unknown route | Replace with `/workbench?fallback=unknown-route` and drop the old query. |
+| `#/models?target=unknown` or `#/connections/sources?target=codex` | Replace with `/workbench?fallback=unknown-target`. |
+| `#/agents?target=codex&intent=other` | Replace with `/connections/software?target=codex`. |
+| Unknown `fallback` value | Show no fallback notice. |
+| Duplicated or incomplete management return | Drop both return fields. Preserve independently valid route fields. |
+| Missing loader, shared route entry file or an eager deferred entry | Fail the relevant registry or manifest checks. |
+| Optional prefetch fails | Leave the visible page alone and permit a loader retry. |
+| Initial module or active child fails | Show the reload action and signal the committed error surface. Keep the shell for child errors. |
+| Hidden page receives focus, query or navigation events | Retain its draft and snapshot. Suppress active work, URL writes and hidden focus. |
+| Visible feature blocks leaving | Wait for explicit proceed/reset. Never reuse an unrelated confirmation origin. |
 
 ## 5. Good / Base / Bad Cases
 
-- Good: visit Models, edit an unsaved form, switch to Skills, then return. The
-  Models tree remains mounted but inert while hidden, its query snapshot stays
-  isolated, and its draft is still present.
-- Good: an Agent detail links to MCP with `{ agentId: "workbuddy", section:
-"mcp" }`; sidebar navigation among management pages retains the closed tuple,
-  and the Agents link reconstructs only the reviewed Agent path.
-- Base: route chunks are prefetched at startup, but no unvisited page component
-  mounts and no feature query starts until the route is visited.
-- Base: an unknown hash route redirects to `/agents` with exactly one current
-  sidebar link.
-- Bad: derive imports from arbitrary route strings, render all registered pages at
-  startup, let a hidden page call the live `setSearchParams`, put a full return
-  URL in query state, or leave collapsed child links focusable.
+- **Good.** An Agent opens MCP with `{ agentId: "workbuddy", section: "mcp" }`.
+  Knowledge can carry that pair. Connections returns to
+  `/connections/software?target=workbuddy&section=mcp`.
+- **Base.** A Models draft remains intact after switching to Skills and back
+  within the persistent outlet. Hidden Models cannot rewrite the Skills URL.
+- **Bad.** Building an import path from a hash, starting a query on prefetch,
+  signaling readiness from a spinner, or restoring an arbitrary `returnTo`
+  bypasses a contract above.
 
 ## 6. Tests Required
 
-- `tests/renderer/app/router-shell.test.tsx` covers route/active-link behavior,
-  persistence, lazy/prefetch boundaries, redirects, and sidebar integration.
-- `tests/renderer/widgets/app-shell/SideNavigation.test.tsx` covers grouping,
-  collapsed availability, active semantics, Agent return preservation, and
-  Arrow/Home/End focus behavior.
-- `tests/renderer/shared/usePersistentSearchParams.test.tsx` covers visible snapshots,
-  hidden reads, hidden setter suppression, reactivation, and sticky values.
-- `tests/renderer/features/agentNavigation.test.ts` covers exact accepted tuples,
-  duplicate/unknown/extra-key rejection, destination query preservation, and
-  deterministic return paths.
-- Feature tests that use `usePrimaryBlocker` cover blocked transition,
-  proceed/reset, cleanup, and multiple-feature registration through the one
-  provider.
-- `tests/renderer/app/architecture.test.ts` asserts the closed route registry,
-  literal imports, Renderer boundaries, and the development-only UI Lab rule.
-- Browser coverage in `tests/browser/shell.spec.ts` and affected feature
-  flows proves actual hash navigation and persisted page behavior. Run the
-  focused tests plus `mise run check:contracts`; browser mocks do not prove
-  native window behavior.
+- `tests/renderer/app/router-shell.test.tsx` and
+  `tests/renderer/app/shellNavigation509.test.tsx`
+  cover root, canonical and fallback matching, selected controls, redirects,
+  Back without loops or implicit writes, prefix preloads, child errors,
+  compact focus, draft retention and hidden query isolation.
+- `tests/renderer/app/architecture.test.ts` checks literal imports, Renderer
+  boundaries and the development-only UI Lab. Keep the eight-loader check
+  separate from the nine dynamic page entries checked by
+  `tests/renderer/scripts/verify-route-chunks.test.ts`.
+- `tests/renderer/widgets/app-shell/SideNavigation.test.tsx` covers three
+  primary links, return preservation, accessible names and keyboard movement.
+  `tests/renderer/features/agentNavigation.test.ts` covers exact tuples,
+  malformed inputs, destination query preservation and encoded return paths.
+- `tests/renderer/shared/usePersistentSearchParams.test.tsx` covers hidden
+  reads/writes, reactivation and sticky selections. Keep single-use origin
+  tests in `tests/renderer/shared/PrimaryBlockerOrigin.test.tsx` and feature
+  cases for proceed/reset, cleanup and multiple registrations.
+- Under `tests/renderer/platform/` run `frontendReady.test.tsx`,
+  `lifecycle.native.test.ts` and `lifecycle.browser.test.ts` for visibility,
+  artwork, duplicate signals, the exact native event and browser behavior.
+- Run the focused cases, `mise run check:contracts`, the built manifest
+  verifier and the production browser checks in
+  [Quality Guidelines](./quality-guidelines.md). Use `tests/browser/shell.spec.ts`
+  and affected feature flows for real hash navigation and persistence.
+  Browser fixtures cannot establish native WebView behavior.
 
 ## 7. Wrong vs Correct
 
-Wrong:
+Avoid dynamic paths and unchecked return strings.
 
 ```ts
 const Page = lazy(() => import(`../pages/${route}/Page`));
@@ -265,22 +307,26 @@ const returnTo = new URLSearchParams(location.search).get("returnTo");
 navigate(returnTo ?? "/agents");
 ```
 
-Correct:
+Select a registered feature and reconstruct its closed destination.
 
 ```ts
 const Page = primaryPages[item.id]; // closed literal loader registry
 const descriptor = agentReturnDescriptorFromManagementSearch(location.search);
-navigate(descriptor ? agentReturnPath(descriptor) : "/agents");
+navigate(
+  descriptor
+    ? softwareDestinationFromReturn(descriptor.agentId, descriptor.section)
+    : "/connections/software",
+);
 ```
 
-Wrong:
+Avoid effects that write to a different visible route.
 
 ```ts
 useEffect(() => setSearchParams({ target: selected }), [selected]);
 // runs while the keep-alive page is hidden and rewrites another route
 ```
 
-Correct:
+Use the visibility-aware snapshot and setter.
 
 ```ts
 const { visible, searchParams, setSearchParams } = usePersistentSearchParams();
