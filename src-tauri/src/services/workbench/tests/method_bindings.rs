@@ -117,6 +117,94 @@ fn methods516_rebinding_is_explicit_versioned_and_revocable() {
     assert!(w
         .instructions(prompt, &source, confirmed.context.as_ref())
         .is_err());
-    assert!(preview(false).is_err() || preview(false).unwrap()["runToken"].is_null());
-    assert!(bind(json!([binding])).is_err());
+    let stale = preview(false).unwrap();
+    assert!(stale["runToken"].is_null());
+    assert_eq!(stale["requiresRebind"], true);
+    let withdrawn = json!({"op":"bindContext","id":id,"expectedRevision":2,"bindings":[binding]});
+    assert!(change(&w, withdrawn).is_err());
+}
+
+#[test]
+#[serial_test::serial]
+fn methods516_conflicting_required_bindings_are_impossible_but_excludable_ones_are_allowed() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://offline.invalid");
+    let id = Uuid::new_v4();
+    change(&w, method(id, json!([]))).unwrap();
+    memory::tests::add(&w, "personal", "简洁");
+    let memory = memory::tests::add(&w, "project", "详细");
+    let refs: Vec<_> = memory["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| json!({"id":m["id"],"version":m["version"]}))
+        .collect();
+    let bind = |items: &[Value]| {
+        change(
+            &w,
+            json!({
+                "op":"bindContext","id":id,"expectedRevision":1,"bindings":items
+            }),
+        )
+    };
+    assert!(bind(&refs).is_err());
+    let view = bind(&refs[1..]).unwrap();
+    assert_eq!(view["items"][0]["revisions"][1]["requiresRebind"], false);
+}
+
+#[test]
+#[serial_test::serial]
+fn methods516_list_and_edit_must_reflect_stale_context_revisions() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://offline.invalid");
+    let id = Uuid::new_v4();
+    change(&w, method(id, json!([]))).unwrap();
+    let mut memory = memory::tests::add(&w, "project", "只写结论");
+    let key = memory["items"][0]["id"].clone();
+    change(
+        &w,
+        json!({"op":"bindContext","id":id,"expectedRevision":1,
+        "bindings":[{"id":key,"version":memory["items"][0]["version"]}]}),
+    )
+    .unwrap();
+    for paused in [true, false] {
+        let pause = json!({"expectedRevision":memory["revision"],"change":{
+            "kind":"pause","id":key,"version":memory["items"][0]["version"],"paused":paused
+        }});
+        memory = w
+            .edit_memory(serde_json::from_value(pause).unwrap())
+            .unwrap();
+    }
+    let mut edit = method(id, json!([key]));
+    edit["expectedRevision"] = json!(2);
+    edit["content"]["title"] = json!("月报");
+    let saved = change(&w, edit).unwrap();
+    let list = w.methods_view().unwrap();
+    assert_eq!(list, saved);
+    for i in [1, 2] {
+        assert_eq!(list["items"][0]["revisions"][i]["requiresRebind"], true);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn methods516_same_personal_book_in_other_project_requires_rebinding() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let mut w = workspace("https://offline.invalid");
+    let id = Uuid::new_v4();
+    change(&w, method(id, json!([]))).unwrap();
+    let memory = memory::tests::add(&w, "personal", "简洁");
+    let entry = &memory["items"][0];
+    change(
+        &w,
+        json!({"op":"bindContext","id":id,"expectedRevision":1,
+        "bindings":[{"id":entry["id"],"version":entry["version"]}]}),
+    )
+    .unwrap();
+    w.id = Uuid::new_v4();
+    let list = w.methods_view().unwrap();
+    assert_eq!(list["items"][0]["revisions"][1]["requiresRebind"], true);
 }
