@@ -252,7 +252,9 @@ impl Workspace {
             .collect();
         Ok((state.revision, records))
     }
-    fn read_state(&self) -> Result<State> {
+    /// The database incarnation alone cannot detect switching projects,
+    /// including a round trip to the same project with a fresh scope.
+    pub(super) fn checked_project_book(&self) -> Result<Book> {
         let book = load(self.tenant)?;
         if book.value.selected != self.id
             || Some(Self::scope_id(self.route, book.value.epoch)) != self.scope
@@ -260,6 +262,11 @@ impl Workspace {
         {
             return Err(Stale);
         }
+        Ok(book)
+    }
+
+    fn read_state(&self) -> Result<State> {
+        let book = self.checked_project_book()?;
         let index = book
             .value
             .projects

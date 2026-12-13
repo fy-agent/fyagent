@@ -1161,16 +1161,24 @@ async fn catalog514_selection_invalidates_across_project_ttl_change_and_supersed
         json!({"digest":picked["digest"],"toolIds":[old_id],"excludedIds":[],"preferProject":[]}),
     )
     .unwrap();
-    let approved_input = w.task_input("列出字段", &rev_of(&w), Some(&approval)).unwrap();
+    let approved_input = w
+        .task_input("列出字段", &rev_of(&w), Some(&approval))
+        .unwrap();
     assert_eq!(approved_input.schemas.len(), 1);
     let mut assert_invalidated = |ctx: &Workspace| {
         let s = ctx.team_policy().unwrap().stamp;
         assert!(ctx.task_tools(&[], s).unwrap().options.is_empty());
         let plain = inspect(ctx, json!([])).unwrap();
-        assert_eq!((&plain["availableTools"], &plain["toolTokens"]), (&json!([]), &json!(0)));
+        assert_eq!(
+            (&plain["availableTools"], &plain["toolTokens"]),
+            (&json!([]), &json!(0))
+        );
         assert!(matches!(ctx.task_tools(&[old_id], s), Err(Stale)));
         assert!(matches!(inspect(ctx, json!([old_id])), Err(Stale)));
-        assert!(matches!(ctx.task_input("列出字段", &rev_of(ctx), Some(&approval)), Err(Stale)));
+        assert!(matches!(
+            ctx.task_input("列出字段", &rev_of(ctx), Some(&approval)),
+            Err(Stale)
+        ));
         assert_eq!(hits.load(Ordering::SeqCst), 4);
         assert!(rx.try_recv().is_err());
     };
@@ -1197,7 +1205,11 @@ async fn catalog514_selection_invalidates_across_project_ttl_change_and_supersed
     assert_invalidated(&w);
     save_http_server(&w, "fixture", &url);
     assert_eq!(w.task_tools(&[old_id], stamp).unwrap().options.len(), 2);
-    let proj = w.project(projects::Read { project_id: Some(w.id) }).unwrap();
+    let proj = w
+        .project(projects::Read {
+            project_id: Some(w.id),
+        })
+        .unwrap();
     let rev = proj["current"]["revision"].as_str().unwrap().to_owned();
     w.create(projects::Create {
         name: "项目 B".into(),
@@ -1209,5 +1221,10 @@ async fn catalog514_selection_invalidates_across_project_ttl_change_and_supersed
     let project_b = Workspace::open(w.db.clone()).unwrap();
     assert_ne!(project_b.id, w.id);
     assert_invalidated(&project_b);
-    assert!(matches!(w.task_input("列出字段", &rev_of(&w), Some(&approval)), Err(Stale)));
+    assert!(matches!(w.task_tools(&[], stamp), Err(Stale)));
+    assert!(matches!(inspect(&w, json!([old_id])), Err(Stale)));
+    assert!(matches!(
+        w.task_input("列出字段", &rev_of(&w), Some(&approval)),
+        Err(Stale)
+    ));
 }

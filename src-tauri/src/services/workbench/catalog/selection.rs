@@ -100,7 +100,8 @@ impl Selection {
             return Ok(Vec::new());
         }
         let team = w.team_policy()?;
-        if team.stamp != authority || !w.active() {
+        w.checked_project_book()?;
+        if team.stamp != authority {
             return Err(Stale);
         }
         let mut schemas = Vec::new();
@@ -146,6 +147,10 @@ impl Workspace {
         let project = self.id.to_string();
         let doc = self.catalog_storage()?;
         let rows = doc.value.project_rows(&project)?;
+        if rows.is_empty() && wanted.is_empty() {
+            return Ok(selection);
+        }
+        self.checked_project_book()?;
         let now = chrono::Utc::now().timestamp_millis();
         let team = self.team_policy()?;
         if team.stamp != authority {
