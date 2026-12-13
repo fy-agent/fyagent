@@ -32,6 +32,7 @@ import type {
   ProviderAppId,
 } from "../../shared/features/models";
 import { useExperimentalExitRevision } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
+import { useSubscriptionSessionEpoch } from "../../shared/features/controls/ExperimentalSubscriptionBindings";
 import { useFeatures } from "../../shared/features/provider";
 import {
   featureKeys,
@@ -164,15 +165,14 @@ export function XaiSubscriptionSection(props: Props) {
     ? resolveExperimentalPolicy(policyData, selectedProvider, props.app)
     : null;
 
-  const [sessionEpoch, setSessionEpoch] = useState(0);
   const exitRevision = useExperimentalExitRevision(props.app);
   const authorizationKey = `${selectedProvider ?? ""}|${selectedEligibility.billingIdentity?.workspaceLabel ?? ""}|${selectedEligibility.billingIdentity?.memberTag ?? ""}|${accountReady ? "1" : "0"}|${selectedPolicy ?? ""}|${policyData?.riskVersion ?? ""}`;
   const liveSessionKey = `${exitRevision}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${authorizationKey}`;
-  const [prevSessionKey, setPrevSessionKey] = useState(liveSessionKey);
-  if (prevSessionKey !== liveSessionKey) {
-    setPrevSessionKey(liveSessionKey);
-    setSessionEpoch((epoch) => epoch + 1);
-  }
+  const sessionEpoch = useSubscriptionSessionEpoch(
+    liveSessionKey,
+    props.app,
+    selectedProvider,
+  );
 
   const panelScopeKey = `${sessionEpoch}|${props.active ? "1" : "0"}|${experimentalVisible ? "1" : "0"}|${props.app}|${showBody ? "1" : "0"}|${accountId}`;
   const consentScopeKey = `${panelScopeKey}|${authorizationKey}`;

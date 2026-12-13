@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ExperimentalSubscriptionBindings } from "@/shared/features/controls/ExperimentalSubscriptionBindings";
 import { WorkBuddySubscriptionSection } from "@/pages/models/WorkBuddySubscriptionSection";
 import {
   getUndoToastsSnapshot,
@@ -146,6 +147,7 @@ function setup(
   policyOverride:
     | ExperimentalSubscriptionsSnapshot
     | "error" = workBuddyPolicy(),
+  withManagement = false,
 ) {
   const ports = createBrowserFeaturePorts();
   ports.experimentalSubscriptions.get =
@@ -209,6 +211,9 @@ function setup(
     <TooltipProvider>
       <FeatureProvider ports={ports}>
         <AuthorityControls />
+        {withManagement && (
+          <ExperimentalSubscriptionBindings disabled={false} />
+        )}
         <WorkBuddySubscriptionSection {...props} active={active} />
       </FeatureProvider>
     </TooltipProvider>
@@ -823,6 +828,38 @@ it("WorkBuddy 暂停后可独立退出，不保存普通配置或读取订阅来
   expect(props.onEndWrite).toHaveBeenCalledOnce();
   expect(ports.workbuddy.getSubscriptionSource).not.toHaveBeenCalled();
   expect(ports.workbuddy.saveModels).not.toHaveBeenCalled();
+  expect(
+    ports.changePlans.createWorkBuddySubscriptionPlan,
+  ).not.toHaveBeenCalled();
+});
+
+it("手动刷新后读到 WorkBuddy 暂停，清空同目标的旧模型和确认，不受其他目标暂停影响", async () => {
+  const { ports } = setup(plan, workBuddyPolicy(), true);
+  let paused = false;
+  ports.experimentalSubscriptions.listBindings = vi.fn<
+    typeof ports.experimentalSubscriptions.listBindings
+  >(async () => [
+    {
+      target: "workbuddy",
+      provider: paused ? "openai" : "xai",
+      status: "paused",
+    },
+    { target: "codex", provider: "openai", status: "paused" },
+  ]);
+  await chooseOpenAI();
+  expect(ports.experimentalSubscriptions.listBindings).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "管理已有订阅" }));
+  expect(await screen.findByText(/Codex.*已被暂停/)).toBeVisible();
+  expect(screen.getByLabelText("订阅模型 ID")).toHaveValue("gpt-test");
+  paused = true;
+  fireEvent.click(screen.getByRole("button", { name: "刷新订阅状态" }));
+  expect(await screen.findByText(/WorkBuddy.*ChatGPT.*已被暂停/)).toBeVisible();
+  await waitFor(() =>
+    expect(screen.getByLabelText("订阅模型 ID")).toHaveValue(""),
+  );
+  expect(screen.getByLabelText("订阅模型 ID")).toBeDisabled();
+  expect(screen.getByRole("button", { name: "了解风险并继续" })).toBeEnabled();
+  expect(ports.experimentalSubscriptions.accept).toHaveBeenCalledOnce();
   expect(
     ports.changePlans.createWorkBuddySubscriptionPlan,
   ).not.toHaveBeenCalled();

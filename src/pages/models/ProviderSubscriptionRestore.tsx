@@ -5,7 +5,10 @@ import type {
   ProviderAppId,
   ProviderProxyRestorePreview,
 } from "../../shared/features/models";
-import { ExperimentalSubscriptionBindings } from "../../shared/features/controls/ExperimentalSubscriptionBindings";
+import {
+  ExperimentalSubscriptionBindings,
+  restoreSubscriptionProxy,
+} from "../../shared/features/controls/ExperimentalSubscriptionBindings";
 import { CopyablePath } from "../../shared/features/controls/CopyablePath";
 import { ExperimentalSubscriptionExit } from "../../shared/features/controls/ExperimentalSubscriptionSettings";
 import { useFeatures } from "../../shared/features/provider";
@@ -169,7 +172,9 @@ export function ProviderSubscriptionRestore({
         return;
       }
       attempted = true;
-      await ports.providers.restoreManagedProxy(app);
+      await restoreSubscriptionProxy(queries, app, () =>
+        ports.providers.restoreManagedProxy(app),
+      );
       await confirmRestored();
     } catch {
       if (mounted.current) setNotice(attempted ? "unconfirmed" : "changed");

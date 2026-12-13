@@ -331,7 +331,7 @@ describe("本机现有实验性订阅", () => {
       name: "暂停 WorkBuddy 实验性订阅",
     });
     expect(
-      screen.getByText(/Claude Code.*已被暂停并阻断转发.*重新确认/),
+      screen.getByText(/Claude Code.*已被暂停并阻断转发.*如需重新确认/),
     ).toBeVisible();
     expect(screen.getByText(/OpenCode.*无法确认/)).toBeVisible();
     expect(
