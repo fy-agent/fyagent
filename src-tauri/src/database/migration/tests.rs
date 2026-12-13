@@ -190,3 +190,91 @@ fn migration504_protects_source_archive_and_intervening_database() {
     assert!(std::fs::read(&path).unwrap() == changed);
     assert!(!Database::import_on_first_open(dir).unwrap());
 }
+
+#[test]
+fn migration504_same_tool_preserves_complementary_metadata_and_refuses_conflicts() {
+    let mut source = MultiAppConfig::default();
+    source.mcp.servers = None;
+    source.mcp.claude.servers.insert("x".into(),json!({
+        "enabled":false, "server":{"command":"a"}, "homepage":"https://home.invalid", "tags":["a"]
+    }));
+    source.mcp.codex.servers.insert(
+        "x".into(),
+        json!({
+            "name":"项目工具", "enabled":true,"server":{"command":"a"}, "tags":["b","a"],
+            "docs":"https://docs.invalid", "description":"只读"
+        }),
+    );
+    let mut conflict = source.clone();
+    source.migrate_mcp_to_unified().unwrap();
+    let all = source.mcp.servers.unwrap();
+    let kept = &all["x"];
+    assert!(!kept.apps.claude && kept.apps.codex);
+    assert_eq!(kept.description.as_deref(), Some("只读"));
+    assert_eq!(kept.homepage.as_deref(), Some("https://home.invalid"));
+    assert_eq!(kept.docs.as_deref(), Some("https://docs.invalid"));
+    assert_eq!(kept.name, "项目工具");
+    assert_eq!(kept.tags, ["a", "b"]);
+    conflict.mcp.claude.servers.get_mut("x").unwrap()["description"] = json!("另一条说明");
+    let before = serde_json::to_value(&conflict).unwrap();
+    assert!(conflict.migrate_mcp_to_unified().is_err());
+    assert_eq!(before, serde_json::to_value(&conflict).unwrap());
+}
+
+#[test]
+#[serial_test::serial]
+fn migration504_user_removed_all_repositories_stays_empty_after_startup_seed_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let path = get_app_config_path();
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(&path, br#"{"version":2,"skills":{"skills":{},"repos":[]}}"#).unwrap();
+    assert!(Database::import_on_first_open(dir).unwrap());
+    for _ in 0..2 {
+        let db = Database::init_with_provider_secrets(Box::new(
+            crate::services::secret::MemorySecretBackend::new(),
+        ))
+        .unwrap();
+        assert_eq!(db.init_default_skill_repos().unwrap(), 0);
+        assert!(db.get_skill_repos().unwrap().is_empty());
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn migration504_external_skill_store_appearance_or_changed_opt_in_stops_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let path = get_app_config_path();
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    let secondary = dir.join("skills.json");
+    std::fs::write(&path, br#"{"version":2}"#).unwrap();
+    let edit = |enabled: bool| {
+        let store = json!({"skills":{},"repos":[{"owner":"org","name":"x","branch":"main","enabled":enabled}]});
+        std::fs::write(&secondary, serde_json::to_vec(&store).unwrap()).unwrap();
+    };
+    edit(true);
+    let external_edit = |enabled| {
+        Database::stage_legacy(dir, |_| {
+            edit(enabled);
+            Ok(())
+        })
+    };
+    assert!(external_edit(false).is_err());
+    assert!(!dir.join("fyagent.db").exists());
+    std::fs::remove_file(&secondary).unwrap();
+    assert!(external_edit(false).is_err());
+    assert!(!dir.join("fyagent.db").exists());
+    assert!(Database::import_on_first_open(dir).unwrap());
+    let db = Database::init_with_provider_secrets(Box::new(
+        crate::services::secret::MemorySecretBackend::new(),
+    ))
+    .unwrap();
+    assert_eq!(db.init_default_skill_repos().unwrap(), 0);
+    let repos = db.get_skill_repos().unwrap();
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].name, "x");
+    assert!(!repos[0].enabled);
+}
