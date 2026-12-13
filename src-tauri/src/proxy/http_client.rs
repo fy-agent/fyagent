@@ -325,7 +325,9 @@ fn build_client_with_policy(proxy_url: Option<&str>, forwarding: bool) -> Result
         .no_deflate()
         .no_zstd();
     if forwarding {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
     }
 
     // 有代理地址则使用代理，否则跟随系统代理

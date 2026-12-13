@@ -24,7 +24,7 @@ pub(crate) fn provider_supports_failover(app_type: &str, provider: &Provider) ->
 /// 供应商路由器
 pub struct ProviderRouter {
     /// 数据库连接
-    db: Arc<Database>,
+    pub(super) db: Arc<Database>,
     /// 熔断器管理器 - key 格式: "app_type:provider_id"
     circuit_breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
 }

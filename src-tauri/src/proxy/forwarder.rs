@@ -3378,7 +3378,7 @@ impl RequestForwarder {
         }
 
         match error {
-            // 网络和上游错误：都应该尝试下一个供应商
+            // Retryable is a health classification only, never permission to resend.
             ProxyError::Timeout(_) => ErrorCategory::Retryable,
             ProxyError::ForwardFailed(_) => ErrorCategory::Retryable,
             ProxyError::ProviderUnhealthy(_) => ErrorCategory::Retryable,
@@ -3393,7 +3393,7 @@ impl RequestForwarder {
             //   501 Not Implemented                           ← 上游协议确实不支持
             //
             // 其他 4xx（401/403/404/408/409/429/451 等）和全部 5xx 都保留
-            // Retryable —— 换一家 provider 可能持有不同的 key、配额、地域或模型映射。
+            // Retryable 只登记来源健康度，绝不因为错误码授权重发。
             ProxyError::UpstreamError { status, .. } => match *status {
                 400 | 405 | 406 | 413 | 414 | 415 | 422 | 501 => ErrorCategory::NonRetryable,
                 _ => ErrorCategory::Retryable,
@@ -7490,6 +7490,10 @@ mod tests {
             let primary = upstream(vec![]).await;
             let alternate = upstream(vec![ok()]).await;
             let fwd = forwarder(2, "p1");
+            fwd.router
+                .db
+                .save_provider("claude", &provider("p1", &primary))
+                .unwrap();
             for _ in 0..20 {
                 fwd.router
                     .record_result("p1", "claude", false, false, Some("seed".into()))
