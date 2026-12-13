@@ -509,3 +509,12 @@ pub(crate) fn finish(id: &str, outcome: Outcome) -> Result<(), AppError> {
         Ok(())
     })
 }
+
+impl Overview {
+    pub(crate) fn revocation(self) -> Option<Update> {
+        self.policy.map(|_| Update {
+            expected_version: self.version,
+            policy: None,
+        })
+    }
+}

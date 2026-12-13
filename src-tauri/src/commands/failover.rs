@@ -157,12 +157,9 @@ pub async fn get_auto_failover_enabled(
     app_type: String,
 ) -> Result<bool, String> {
     require_failover_app(&app_type)?;
-    // Legacy queue membership is not a domain-bound authorization.
-    state
-        .db
-        .get_proxy_config_for_app(&app_type)
-        .await
-        .map_err(|e| e.to_string())?;
+    if app_type == "codex" {
+        return Ok(byok_state(&state, None).await?.eligible);
+    }
     Ok(false)
 }
 
@@ -177,6 +174,11 @@ pub async fn set_auto_failover_enabled(
     require_failover_app(&app_type)?;
     if enabled {
         return Err("请先核对主备来源的费用归属、使用范围和有效期。".into());
+    }
+    if app_type == "codex" {
+        if let Some(request) = byok_state(&state, None).await?.revocation() {
+            byok_state(&state, Some(request)).await?;
+        }
     }
     let mut config = state
         .db
@@ -198,4 +200,33 @@ pub async fn set_auto_failover_enabled(
     }
 
     Ok(())
+}
+
+use crate::services::change_snapshot::byok;
+
+async fn byok_state(
+    state: &AppState,
+    request: Option<byok::Update>,
+) -> Result<byok::Overview, String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || match request {
+        None => byok::read(&db),
+        Some(change) => byok::update(&db, change),
+    })
+    .await
+    .map_err(|_| "无法确认备用设置的结果，请重新读取。".to_owned())?
+    .map_err(|_| "无法确认备用设置，请重新读取并核对来源和授权。".to_owned())
+}
+
+#[tauri::command]
+pub async fn get_byok_backup(state: tauri::State<'_, AppState>) -> Result<byok::Overview, String> {
+    byok_state(&state, None).await
+}
+
+#[tauri::command]
+pub async fn set_byok_backup(
+    state: tauri::State<'_, AppState>,
+    request: byok::Update,
+) -> Result<byok::Overview, String> {
+    byok_state(&state, Some(request)).await
 }

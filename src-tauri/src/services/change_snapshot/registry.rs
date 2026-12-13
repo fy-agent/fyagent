@@ -506,6 +506,8 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     read_only("get_available_providers_for_failover"),
     write("add_to_failover_queue", WriteDomain::SettingsPathsAndConnections, UndoTier::Guarded),
     write("remove_from_failover_queue", WriteDomain::SettingsPathsAndConnections, UndoTier::Guarded),
+    read_only("get_byok_backup"),
+    write("set_byok_backup", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
     read_only("get_auto_failover_enabled"),
     write("set_auto_failover_enabled", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
 

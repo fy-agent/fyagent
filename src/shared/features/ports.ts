@@ -436,6 +436,7 @@ export interface FeaturePorts {
   externalMcp: ExternalMcpPort;
   traeWork: TraeWorkPort;
   codexDesktop: CodexDesktopPort;
+  byokBackup: import("./byok-backup").ByokBackupPort;
   providers: ProvidersPort;
   workbuddy: WorkBuddyPort;
   opencodeModels: OpenCodeModelsPort;

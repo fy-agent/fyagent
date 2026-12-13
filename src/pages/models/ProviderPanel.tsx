@@ -1,3 +1,4 @@
+import { ByokBackupPanel } from "./ByokBackupPanel";
 import type { AppMode } from "../../domain/configuration/types/proxy";
 import type { ClaudeQuickSetupOutcome } from "../../shared/features/claude-quick-setup";
 import {
@@ -2098,6 +2099,7 @@ export function ProviderPanel({
           />
         </Suspense>
       )}
+      {app === "codex" && <ByokBackupPanel port={ports.byokBackup} />}
       <div className="fy-models-direct-content" hidden={modeView !== "direct"}>
         {queryPending && <Spinner label={`正在读取 ${label} 配置`} />}
         {queryUnavailable && (

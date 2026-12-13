@@ -361,6 +361,34 @@ function catalogFixture(): AgentCatalogResult {
 }
 
 describe("Renderer feature ports", () => {
+  it("keeps backup consent native-only and versioned and rejects malformed readbacks", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const port = createTauriFeaturePorts().byokBackup;
+    const view = {
+      version: null,
+      policy: null,
+      sources: [],
+      activeId: null,
+      eligible: false,
+      usedUsdMicros: 0,
+      attempts: [],
+    };
+    invoke.mockResolvedValueOnce(view);
+    expect(await port.read()).toEqual(view);
+    expect(invoke).toHaveBeenLastCalledWith("get_byok_backup");
+    const request = { expectedVersion: "current", policy: null };
+    invoke.mockResolvedValueOnce({ ...view, version: "revoked" });
+    expect((await port.update(request)).version).toBe("revoked");
+    expect(invoke).toHaveBeenLastCalledWith("set_byok_backup", { request });
+    invoke.mockResolvedValueOnce({ ...view, attempts: [{ outcome: "???" }] });
+    await expect(port.read()).rejects.toThrow();
+    const demo = createBrowserFeaturePorts().byokBackup;
+    await expect(demo.read()).rejects.toThrow(NATIVE_ONLY_ERROR);
+    await expect(demo.update(request)).rejects.toThrow(NATIVE_ONLY_ERROR);
+  });
+
   it("uses closed Claude preview/apply commands and refuses new apply authority", async () => {
     const { createTauriFeaturePorts } = await import(
       "@/shared/platform/tauri/features"

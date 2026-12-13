@@ -262,6 +262,10 @@ export function createTauriFeaturePorts(): FeaturePorts {
       subscribeJobUpdates: async (...args) =>
         (await codexDesktop()).subscribeJobUpdates(...args),
     },
+    byokBackup: {
+      read: async () => (await models()).byokBackup.read(),
+      update: async (request) => (await models()).byokBackup.update(request),
+    },
     providers: {
       getAll: async (...args) => (await models()).providers.getAll(...args),
       add: async (...args) => (await models()).providers.add(...args),

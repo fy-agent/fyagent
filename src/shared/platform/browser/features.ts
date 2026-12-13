@@ -407,6 +407,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       openLogDirectory: rejectNativeOnly,
       subscribeJobUpdates: rejectNativeOnly,
     },
+    byokBackup: { read: rejectNativeOnly, update: rejectNativeOnly },
     providers: {
       getAll: rejectNativeOnly,
       add: rejectNativeOnly,

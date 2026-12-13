@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(234);
+    expect(renderer.commands.size).toBe(236);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -143,6 +143,8 @@ describe("Native ACL contract", () => {
       "preview_ssh_config_push",
       "apply_ssh_config_push",
       "probe_saved_model",
+      "get_byok_backup",
+      "set_byok_backup",
       "get_provider_header_summary",
       "retry_provider_headers",
       "get_credential_vault_status",
@@ -292,7 +294,9 @@ describe("Native ACL contract", () => {
         "acknowledge_assignment",
       ]),
     );
-    expect(modelLoop?.size).toBe(21);
+    expect(modelLoop?.size).toBe(23);
+    expect(modelLoop?.has("get_byok_backup")).toBe(true);
+    expect(modelLoop?.has("set_byok_backup")).toBe(true);
     expect(workspaceTransfer?.size).toBe(16);
     expect(mcpRemoteProbe?.size).toBe(1);
     expect(mcpRemoteProbe?.has("probe_remote_mcp_server")).toBe(true);

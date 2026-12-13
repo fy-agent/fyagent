@@ -1,3 +1,4 @@
+import { parseBackupOverview } from "../../../features/byok-backup";
 import { isChangeSnapshotId } from "../../../features/change-snapshots";
 import {
   BatchSetupCommandError,
@@ -1316,12 +1317,24 @@ function parseSavedModelProbeResult(value: unknown): SavedModelProbeResult {
   };
 }
 
+function backupReadback(raw: unknown) {
+  const parsed = parseBackupOverview(raw);
+  if (!parsed) throw new Error("backup_readback_unavailable");
+  return parsed;
+}
+
 export function createModelFeaturePorts(): Pick<
   FeaturePorts,
-  "providers" | "workbuddy" | "opencodeModels" | "ompModels"
+  "byokBackup" | "providers" | "workbuddy" | "opencodeModels" | "ompModels"
 > {
   return {
     ompModels: createOmpModelsPort(),
+    byokBackup: {
+      read: async () =>
+        backupReadback(await invoke<unknown>("get_byok_backup")),
+      update: async (request) =>
+        backupReadback(await invoke<unknown>("set_byok_backup", { request })),
+    },
     providers: {
       ...providerAggregationPorts,
       previewClaudeQuickSetup: async (request) =>
