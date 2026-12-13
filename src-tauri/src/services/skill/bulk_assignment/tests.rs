@@ -974,3 +974,59 @@ fn review_499_auto_link_confirms_creation_without_losing_future_read_only_protec
     );
     assert!(fs::symlink_metadata(&dest).is_err());
 }
+
+#[test]
+#[serial_test::serial]
+fn review_499_skill_copy_force_rejects_a_second_edit_at_the_same_path() {
+    let f = Fixture::new();
+    review_copy_mode();
+    let id = f.install("review-copy");
+    let target = SkillTargetId::Claude;
+    let path = Resource::resolve("review-copy", Some(target))
+        .unwrap()
+        .join("SKILL.md");
+    let snapshot = apply_operations(&f.db, &[operation(&id, target, true)])
+        .unwrap()
+        .unwrap();
+    let domain = SkillAssignmentDomain(&f.db);
+    fs::write(&path, "first edit").unwrap();
+    let first = undo(&snapshot, false, None, &domain).unwrap();
+    assert_eq!(first.status, "conflict");
+    fs::write(&path, "second edit").unwrap();
+    let second = undo(&snapshot, true, Some(&first.conflict_paths), &domain).unwrap();
+    assert_eq!(second.status, "conflict");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second edit");
+    assert!(f.apps(&id).claude);
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_skill_copy_undo_rejects_identical_newer_owner() {
+    let f = Fixture::new();
+    review_copy_mode();
+    let id = f.install("owner-copy");
+    let target = SkillTargetId::Claude;
+    let path = Resource::resolve("owner-copy", Some(target))
+        .unwrap()
+        .join("SKILL.md");
+    let change = |on| {
+        apply_operations(&f.db, &[operation(&id, target, on)])
+            .unwrap()
+            .unwrap()
+    };
+    let first = change(true);
+    let original = fs::read(&path).unwrap();
+    change(false);
+    change(true);
+    let domain = SkillAssignmentDomain(&f.db);
+    let conflict = undo(&first, false, None, &domain).unwrap();
+    assert_eq!(conflict.status, "conflict");
+    assert_eq!(
+        undo(&first, true, Some(&conflict.conflict_paths), &domain)
+            .unwrap()
+            .status,
+        "conflict"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(f.apps(&id).claude);
+}
