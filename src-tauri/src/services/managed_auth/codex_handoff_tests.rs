@@ -314,12 +314,13 @@ fn codex_handoff_selector_only_interruption_never_replays_auth() {
         "IGNORE",
     );
     assert!(f.switch().is_err());
+    assert!(std::fs::read(&path).unwrap() != old, "B was published");
     f.db.conn
         .lock()
         .unwrap()
         .execute_batch("DROP TRIGGER handoff_fault;")
         .unwrap();
-    // Reconstruct the durable cut after selector commit but before auth replacement.
+    // The files now look like an interruption after selector commit, but B was exposed.
     std::fs::write(&path, &old).unwrap();
     f.service.recover_codex_handoff().unwrap();
     assert!(std::fs::read(&path).unwrap() == old);
@@ -336,6 +337,15 @@ fn codex_handoff_selector_only_interruption_never_replays_auth() {
             .refresh_owner,
         RefreshOwner::CodexNative
     );
+    assert!(fence::require(&f.service.secrets, &f.target.credential, GrantState::Active).is_err());
+    f.service.recover_codex_handoff().unwrap();
+    let selected = f
+        .service
+        .repository
+        .get_credential(&f.target.credential.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.status, CredentialStatus::RequiresReauth);
 }
 
 #[test]
@@ -1481,4 +1491,34 @@ fn codex_drift_kept_native_session_has_an_explicit_preservation_receipt() {
     let current = f.codex_connection();
     assert_eq!(current.official_session_preserved, Some(true));
     assert!(current.account_id.is_none());
+}
+
+#[test]
+fn codex_drift_ambiguous_external_member_gives_blocked_preview_without_mutation() {
+    let f = Switch::new();
+    let path = auth_path_in(&f.service.codex_home());
+    let original = std::fs::read(&path).unwrap();
+    f.switch().unwrap();
+    std::fs::write(&path, &original).unwrap();
+    for reapply in [false, true] {
+        let request = f.drift_request(reapply);
+        let preview = f.service.preview_connection_action(&request).unwrap();
+        assert!(!preview.can_apply);
+        assert!(preview
+            .reason_codes
+            .contains(&ManagedAuthReasonCode::ExternalChangeDetected));
+        assert!(f
+            .service
+            .apply_connection_action(&request, Some(&preview.preview_id))
+            .is_err());
+        assert!(std::fs::read(&path).unwrap() == original);
+        assert_eq!(
+            f.credential(&f.target.credential).status,
+            CredentialStatus::Ready
+        );
+        assert_eq!(
+            f.credential(&f.outgoing).refresh_owner,
+            RefreshOwner::Fyagent
+        );
+    }
 }

@@ -283,6 +283,26 @@ describe("Codex external login changes", () => {
     expect(preview).toHaveBeenCalledTimes(2);
   });
 
+  it("offers sign-out guidance instead of reopening a blocked adoption", async () => {
+    const next = changed();
+    const { user, getOverview, preview, apply } = setup(next, next);
+    preview.mockImplementationOnce(async (request) => ({
+      ...connectionPreviewFixture(request),
+      canApply: false,
+      writeTargets: [],
+      reasonCodes: ["external_change_detected"],
+    }));
+    await user.click(await findButton("采用外部登录"));
+    expect(await screen.findByText(/在 Codex .*退出.*外部登录/)).toBeVisible();
+    expect(button("确认")).toBeDisabled();
+    expect(getOverview).toHaveBeenCalledTimes(1);
+    await user.click(button("重新读取连接"));
+    await findButton("取消并保持现状");
+    expect(getOverview).toHaveBeenCalledTimes(2);
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it("requires a direct choice when opened without a remembered account and waits for a manual reread after logout", async () => {
     const next = changed(["reapply_account"]);
     const { user, getOverview, preview, apply } = setup(next, next);
