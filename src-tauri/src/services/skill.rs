@@ -6195,7 +6195,7 @@ mod tests {
         let preview = request.preview(&state).unwrap();
         let receipt = request.execute(&state, &preview).unwrap();
         assert_eq!(receipt.confirmed_net_changed_count, 1);
-        assert!(enabled());
+        assert!(!enabled(), "a preference cannot be an active skill");
         assert!(!dest.exists());
         assert_eq!(request.execute(&state, &preview).unwrap(), receipt);
         let domain = super::bulk_assignment::SkillAssignmentDomain(&db);

@@ -979,7 +979,7 @@ fn explicit_mcp_preconfiguration_never_creates_a_client_directory() {
     let receipt = request.execute(&state, &ticket).unwrap();
     assert_eq!(receipt.confirmed_net_changed_count, 1);
     assert!(
-        state
+        !state
             .db
             .get_mcp_server("managed")
             .unwrap()
