@@ -774,3 +774,864 @@ describe("#502 ProviderPanel custom HTTP headers end-to-end integration", () => 
     view2.unmount();
   });
 });
+
+describe("#506 temporary trials and local-only copies", () => {
+  beforeEach(() => {
+    resetUndoToastStore();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  async function trial() {
+    const user = userEvent.setup();
+    const ports = makeBaseCodexPorts({ version: 0, origin: "", rules: [] });
+    ports.providers.getSummary = vi.fn(async () => ({
+      providers: {},
+      currentId: "",
+      writeTargets: [...WRITE_TARGETS],
+    }));
+    const status: import("@/shared/features/credential-vault").CredentialVaultStatus =
+      {
+        native: "unavailable",
+        vault: {
+          state: "unlocked",
+          revision: 4,
+          epoch: 1,
+          entries: 0,
+          retryAfterSeconds: 0,
+          idleSeconds: 900,
+        },
+        wrappingRevision: null,
+        hasSession: false,
+        connections: [],
+        reset: null,
+        pendingMigration: null,
+      };
+    ports.credentialVault.status = vi.fn(async () => ({
+      ...status,
+      vault: { ...status.vault },
+      connections: [...status.connections],
+    }));
+    ports.credentialVault.perform = vi.fn(async (action) => {
+      if (action.kind === "sessionOnly") status.hasSession = true;
+      if (action.kind === "clearSession") status.hasSession = false;
+      if (action.kind === "saveOnly") {
+        status.connections.push({
+          providerId: "local-" + action.operationId,
+          name: action.request.name,
+          storage: "localVault",
+          canMigrate: false,
+        });
+      }
+      return {
+        ...status,
+        vault: { ...status.vault },
+        connections: [...status.connections],
+      };
+    });
+    ports.changePlans.createCodexProviderUpsertPlan = vi.fn(
+      async () => changePlanUpsertWire,
+    );
+    ports.changePlans.applyChangePlan = vi.fn();
+    const view = renderModels(ports, "codex");
+    await screen.findByTestId("provider-status");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://gateway.example.com/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "trial-fixture-529");
+    await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
+    return { user, ports, view, status };
+  }
+
+  it("retains a cancelled draft, then removes the key from the field and cache for a trial", async () => {
+    const { user, ports, view } = await trial();
+    await user.click(
+      await screen.findByRole("button", { name: "取消并保留草稿" }),
+    );
+    expect(ports.credentialVault.perform).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("API Key")).toHaveValue("trial-fixture-529");
+    await user.click(screen.getByRole("button", { name: "选择密钥保存方式" }));
+    await user.click(
+      await screen.findByRole("button", { name: "仅本次运行试用" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("API Key")).toHaveValue(""),
+    );
+    await user.click(screen.getByRole("button", { name: "拉取模型" }));
+    expect(ports.providers.fetchModels).toHaveBeenCalledWith(
+      "https://gateway.example.com/v1",
+      "",
+      { useSession: true },
+    );
+    expect(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    ).toBeDisabled();
+    expect(
+      ports.changePlans.createCodexProviderUpsertPlan,
+    ).not.toHaveBeenCalled();
+    assertSecretNotLeaked(view.getQueryClient(), "trial-fixture-529");
+  });
+
+  it("keeps a local copy without applying or writing the client's plaintext key", async () => {
+    const { user, ports, view } = await trial();
+    await user.click(
+      await screen.findByRole("button", { name: "使用本地加密仓" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    ).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "仅保存到 FyAgent" }));
+    await screen.findByText(/已保存到 FyAgent，未更改 Codex/);
+    expect(ports.credentialVault.perform).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "saveOnly", revision: 4 }),
+    );
+    expect(screen.getByLabelText("API Key")).toHaveValue("");
+    expect(screen.getByLabelText("服务地址")).toHaveValue(
+      "https://gateway.example.com/v1",
+    );
+    expect(screen.getByLabelText("模型 ID")).toHaveValue("gpt-5");
+    expect(
+      ports.changePlans.createCodexProviderUpsertPlan,
+    ).not.toHaveBeenCalled();
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    assertSecretNotLeaked(view.getQueryClient(), "trial-fixture-529");
+  });
+
+  it("separates storage choice from permission to write a plaintext key", async () => {
+    const { user, ports } = await trial();
+    await user.click(
+      await screen.findByRole("button", { name: "使用本地加密仓" }),
+    );
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /允许 Codex 在本机配置文件中保存明文密钥/,
+      }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    );
+    await waitFor(() =>
+      expect(
+        ports.changePlans.createCodexProviderUpsertPlan,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({ apiKey: "trial-fixture-529" }),
+        undefined,
+        { kind: "localVault", revision: 4, plaintextConfirmed: true },
+      ),
+    );
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+  });
+
+  it("reads vault status only on codex and keeps normal ready path untouched", async () => {
+    const user = userEvent.setup();
+    const claudePorts = createBrowserFeaturePorts();
+    claudePorts.providers.getSummary = vi.fn(async () => ({
+      providers: {},
+      currentId: "",
+      writeTargets: [],
+    }));
+    claudePorts.credentialVault.status = vi.fn();
+    const claudeView = renderModels(claudePorts, "claude");
+    await screen.findByTestId("provider-status");
+    expect(claudePorts.credentialVault.status).not.toHaveBeenCalled();
+    claudeView.unmount();
+
+    const readyPorts = makeBaseCodexPorts({
+      version: 0,
+      origin: "",
+      rules: [],
+    });
+    readyPorts.providers.getSummary = vi.fn(async () => ({
+      providers: {},
+      currentId: "",
+      writeTargets: [...WRITE_TARGETS],
+    }));
+    readyPorts.credentialVault.status = vi.fn(async () => ({
+      native: "ready" as const,
+      vault: {
+        state: "absent" as const,
+        revision: 0,
+        epoch: 0,
+        entries: 0,
+        retryAfterSeconds: 0,
+        idleSeconds: 900,
+      },
+      wrappingRevision: 1,
+      hasSession: false,
+      connections: [],
+      reset: null,
+      pendingMigration: null,
+    }));
+    const job = succeededCodexJob();
+    readyPorts.changePlans.createCodexProviderUpsertPlan = vi.fn(
+      async () => changePlanUpsertWire,
+    );
+    readyPorts.changePlans.applyChangePlan = vi.fn(async () => ({
+      kind: "admitted" as const,
+      job,
+    }));
+    readyPorts.changePlans.getChangeJob = vi.fn(async () => job);
+
+    const readyView = renderModels(readyPorts, "codex");
+    await screen.findByTestId("provider-status");
+    await waitFor(() =>
+      expect(readyPorts.credentialVault.status).toHaveBeenCalledTimes(1),
+    );
+    expect(screen.queryByRole("button", { name: "取消并保留草稿" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "仅保存到 FyAgent" }),
+    ).toBeNull();
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://gateway.example.com/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "sk-normal-ready-1");
+    await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
+    await user.click(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    );
+    await waitFor(() =>
+      expect(
+        readyPorts.changePlans.createCodexProviderUpsertPlan,
+      ).toHaveBeenCalledTimes(1),
+    );
+    expect(
+      vi.mocked(readyPorts.changePlans.createCodexProviderUpsertPlan).mock
+        .calls[0]!,
+    ).toHaveLength(1);
+    readyView.unmount();
+  });
+
+  it("blocks bypass for native locked/denied/missing or native-bound connections, while allowing unlock and selection for localVault-bound connections", async () => {
+    const user = userEvent.setup();
+
+    for (const nativeState of ["locked", "denied", "missing"] as const) {
+      const ports = makeBaseCodexPorts({ version: 0, origin: "", rules: [] });
+      ports.providers.getSummary = vi.fn(async () => ({
+        providers: {},
+        currentId: "",
+        writeTargets: [...WRITE_TARGETS],
+      }));
+      ports.credentialVault.status = vi.fn(async () => ({
+        native: nativeState,
+        vault: {
+          state: "unlocked" as const,
+          revision: 2,
+          epoch: 1,
+          entries: 0,
+          retryAfterSeconds: 0,
+          idleSeconds: 900,
+        },
+        wrappingRevision: null,
+        hasSession: false,
+        connections: [],
+        reset: null,
+        pendingMigration: null,
+      }));
+      const view = renderModels(ports, "codex");
+      await screen.findByRole("button", { name: "重试系统钥匙串" });
+      expect(
+        screen.queryByRole("button", { name: /使用本地加密仓|创建本地加密仓/ }),
+      ).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: "仅本次运行试用" }),
+      ).toBeNull();
+      await user.type(
+        screen.getByLabelText("服务地址"),
+        "https://gateway.example.com/v1",
+      );
+      await user.type(screen.getByLabelText("API Key"), "sk-blocked");
+      await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
+      expect(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      ).toBeDisabled();
+      view.unmount();
+    }
+
+    // Bound to native keychain under unavailable -> cannot bypass
+    const boundNativePorts = makeBaseCodexPorts({
+      version: 0,
+      origin: "",
+      rules: [],
+    });
+    boundNativePorts.credentialVault.status = vi.fn(async () => ({
+      native: "unavailable" as const,
+      vault: {
+        state: "unlocked" as const,
+        revision: 3,
+        epoch: 1,
+        entries: 0,
+        retryAfterSeconds: 0,
+        idleSeconds: 900,
+      },
+      wrappingRevision: null,
+      hasSession: false,
+      connections: [
+        {
+          providerId: QUICK_SETUP_PROVIDER_IDS.codex,
+          name: "FyAgent Codex",
+          storage: "native" as const,
+          canMigrate: false,
+        },
+      ],
+      reset: null,
+      pendingMigration: null,
+    }));
+    const boundNativeView = renderModels(boundNativePorts, "codex");
+    await screen.findByText("保留已有凭据绑定");
+    expect(screen.queryByRole("button", { name: "使用本地加密仓" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "仅本次运行试用" })).toBeNull();
+    boundNativeView.unmount();
+
+    // Bound to localVault (locked) -> can unlock and select localVault, but sessionOnly & saveOnly are disabled
+    const boundVaultStatus: import("@/shared/features/credential-vault").CredentialVaultStatus =
+      {
+        native: "unavailable",
+        vault: {
+          state: "locked",
+          revision: 6,
+          epoch: 2,
+          entries: 1,
+          retryAfterSeconds: 0,
+          idleSeconds: 900,
+        },
+        wrappingRevision: null,
+        hasSession: false,
+        connections: [
+          {
+            providerId: QUICK_SETUP_PROVIDER_IDS.codex,
+            name: "FyAgent Codex",
+            storage: "localVault",
+            canMigrate: false,
+          },
+        ],
+        reset: null,
+        pendingMigration: null,
+      };
+    const boundLocalPorts = makeBaseCodexPorts({
+      version: 0,
+      origin: "",
+      rules: [],
+    });
+    boundLocalPorts.credentialVault.status = vi.fn(async () => ({
+      ...boundVaultStatus,
+      vault: { ...boundVaultStatus.vault },
+      connections: [...boundVaultStatus.connections],
+    }));
+    boundLocalPorts.credentialVault.perform = vi.fn(async (action) => {
+      if (action.kind === "unlock") {
+        boundVaultStatus.vault.state = "unlocked";
+      }
+      return {
+        ...boundVaultStatus,
+        vault: { ...boundVaultStatus.vault },
+        connections: [...boundVaultStatus.connections],
+      };
+    });
+    const boundLocalView = renderModels(boundLocalPorts, "codex");
+    await screen.findByRole("button", { name: "解锁本地加密仓" });
+    expect(
+      screen.getByRole("button", { name: "仅本次运行试用" }),
+    ).toBeDisabled();
+    await user.type(screen.getByLabelText("主口令"), "correct-horse-battery");
+    await user.click(screen.getByRole("button", { name: "解锁本地加密仓" }));
+    await user.click(
+      await screen.findByRole("button", { name: "使用本地加密仓" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "仅保存到 FyAgent" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    ).toBeDisabled();
+    boundLocalView.unmount();
+  });
+
+  it("supports sessionOnly probeCodexDraft, disables checkModel, clears session on URL/key/leave changes, and fences late responses", async () => {
+    const { user, ports, view } = await trial();
+
+    // Start sessionOnly
+    await user.click(
+      await screen.findByRole("button", { name: "仅本次运行试用" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("API Key")).toHaveValue(""),
+    );
+
+    // checkModel ("测试连通") and save are disabled
+    expect(screen.getByRole("button", { name: "测试连通" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    ).toBeDisabled();
+
+    // probeCodexDraft uses apiKey:"" and useSession:true
+    await user.click(
+      screen.getByRole("button", { name: /高级选项 · 自定义请求头/ }),
+    );
+    await user.click(screen.getByRole("button", { name: "试调当前草稿" }));
+    await user.click(screen.getByRole("button", { name: "确认发起试调" }));
+    await waitFor(() =>
+      expect(ports.providers.probeCodexDraft).toHaveBeenCalledWith(
+        expect.objectContaining({
+          baseUrl: "https://gateway.example.com/v1",
+          apiKey: "",
+          modelId: "gpt-5",
+          useSession: true,
+        }),
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+
+    // Late fetchModels response after changing baseUrl must NOT cross-contaminate
+    let resolveLateFetch!: (value: Array<{ id: string }>) => void;
+    ports.providers.fetchModels = vi.fn(
+      () =>
+        new Promise<Array<{ id: string }>>((resolve) => {
+          resolveLateFetch = resolve;
+        }),
+    );
+    await user.click(screen.getByRole("button", { name: "拉取模型" }));
+    await waitFor(() =>
+      expect(ports.providers.fetchModels).toHaveBeenCalledTimes(1),
+    );
+
+    // Changing baseUrl immediately clears session
+    await user.type(screen.getByLabelText("服务地址"), "/extra");
+    await waitFor(() =>
+      expect(ports.credentialVault.perform).toHaveBeenCalledWith({
+        kind: "clearSession",
+      }),
+    );
+
+    resolveLateFetch([{ id: "stale-model-from-old-session" }]);
+    await waitFor(() =>
+      expect(screen.queryByText("stale-model-from-old-session")).toBeNull(),
+    );
+
+    // Unmount while sessionOnly is active also clears session
+    await user.clear(screen.getByLabelText("服务地址"));
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://gateway.example.com/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "trial-second-key-99");
+    await user.click(
+      await screen.findByRole("button", { name: "仅本次运行试用" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("API Key")).toHaveValue(""),
+    );
+    const clearCallsBeforeUnmount = vi
+      .mocked(ports.credentialVault.perform)
+      .mock.calls.filter(([arg]) => arg.kind === "clearSession").length;
+    view.unmount();
+    await waitFor(() =>
+      expect(
+        vi
+          .mocked(ports.credentialVault.perform)
+          .mock.calls.filter(([arg]) => arg.kind === "clearSession").length,
+      ).toBe(clearCallsBeforeUnmount + 1),
+    );
+  });
+
+  it("does not clear key if sessionOnly returns hasSession:false, and validates URL/key strictly", async () => {
+    const user = userEvent.setup();
+    const ports = makeBaseCodexPorts({ version: 0, origin: "", rules: [] });
+    ports.providers.getSummary = vi.fn(async () => ({
+      providers: {},
+      currentId: "",
+      writeTargets: [...WRITE_TARGETS],
+    }));
+    const status: import("@/shared/features/credential-vault").CredentialVaultStatus =
+      {
+        native: "unavailable",
+        vault: {
+          state: "unlocked",
+          revision: 4,
+          epoch: 1,
+          entries: 0,
+          retryAfterSeconds: 0,
+          idleSeconds: 900,
+        },
+        wrappingRevision: null,
+        hasSession: false,
+        connections: [],
+        reset: null,
+        pendingMigration: null,
+      };
+    ports.credentialVault.status = vi.fn(async () => ({ ...status }));
+    ports.credentialVault.perform = vi.fn(async () => ({
+      ...status,
+      hasSession: false,
+    }));
+
+    const view = renderModels(ports, "codex");
+    await screen.findByRole("button", { name: "仅本次运行试用" });
+
+    // Invalid URL -> blocks before perform
+    await user.type(screen.getByLabelText("服务地址"), "ftp://invalid.example");
+    await user.type(screen.getByLabelText("API Key"), "sk-stay-1");
+    await user.click(screen.getByRole("button", { name: "仅本次运行试用" }));
+    expect(ports.credentialVault.perform).not.toHaveBeenCalled();
+
+    // Valid URL + key, but host responds with hasSession:false -> key MUST remain
+    await user.clear(screen.getByLabelText("服务地址"));
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://gateway.example.com/v1",
+    );
+    await user.click(screen.getByRole("button", { name: "仅本次运行试用" }));
+    await screen.findByText(/未能启用仅本次运行/);
+    expect(screen.getByLabelText("API Key")).toHaveValue("sk-stay-1");
+    view.unmount();
+  });
+
+  it("handles saveOnly exception via single status readback without blind resend, and disables saveOnly when headers exist", async () => {
+    const { user, ports, status } = await trial();
+
+    // Adding a header draft disables saveOnly
+    await user.click(
+      await screen.findByRole("button", { name: "使用本地加密仓" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: /高级选项 · 自定义请求头/ }),
+    );
+    await user.click(screen.getByRole("button", { name: "添加请求头" }));
+    expect(
+      screen.getByRole("button", { name: "仅保存到 FyAgent" }),
+    ).toBeDisabled();
+
+    // Remove the header row -> saveOnly re-enabled
+    await user.click(screen.getByRole("button", { name: /删除请求头/ }));
+    expect(
+      screen.getByRole("button", { name: "仅保存到 FyAgent" }),
+    ).toBeEnabled();
+
+    // Case 1: saveOnly throws after backend actually persisted -> single status() confirms without resending
+    ports.credentialVault.perform = vi.fn(async (action) => {
+      if (action.kind === "saveOnly") {
+        status.connections.push({
+          providerId: "local-" + action.operationId,
+          name: action.request.name,
+          storage: "localVault",
+          canMigrate: false,
+        });
+      }
+      throw new Error("IPC_TIMEOUT_RAW_SECRET_PATH");
+    });
+    const statusCallsBefore = vi.mocked(ports.credentialVault.status).mock.calls
+      .length;
+    await user.click(screen.getByRole("button", { name: "仅保存到 FyAgent" }));
+    await screen.findByText(/已保存到 FyAgent，未更改 Codex/);
+    expect(ports.credentialVault.perform).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ports.credentialVault.status).mock.calls.length).toBe(
+      statusCallsBefore + 1,
+    );
+    expect(screen.getByLabelText("API Key")).toHaveValue("");
+
+    // Case 2: saveOnly throws and backend did NOT persist -> keeps key & shows closed error copy
+    await user.type(screen.getByLabelText("API Key"), "sk-keep-on-fail-77");
+    ports.credentialVault.perform = vi.fn(async () => {
+      throw new Error("storage");
+    });
+    await user.click(screen.getByRole("button", { name: "仅保存到 FyAgent" }));
+    await screen.findByText(/无法读写本地加密仓/);
+    expect(ports.credentialVault.perform).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("API Key")).toHaveValue("sk-keep-on-fail-77");
+    expect(document.body.textContent ?? "").not.toContain(
+      "IPC_TIMEOUT_RAW_SECRET_PATH",
+    );
+  });
+
+  it("clears plaintext confirmation on sensitive draft edits and keeps storage intent across preview refresh and plan regeneration", async () => {
+    const { user, ports } = await trial();
+    await user.click(
+      await screen.findByRole("button", { name: "使用本地加密仓" }),
+    );
+    const consentBox = screen.getByRole("checkbox", {
+      name: /允许 Codex 在本机配置文件中保存明文密钥/,
+    });
+    await user.click(consentBox);
+    expect(consentBox).toBeChecked();
+
+    // Editing API key clears plaintext confirmation and disables save
+    await user.type(screen.getByLabelText("API Key"), "x");
+    expect(consentBox).not.toBeChecked();
+    expect(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    ).toBeDisabled();
+
+    // Re-confirm, edit baseUrl -> clears plaintext confirmation again
+    await user.click(consentBox);
+    expect(consentBox).toBeChecked();
+    await user.type(screen.getByLabelText("服务地址"), "/v2");
+    expect(consentBox).not.toBeChecked();
+
+    // Re-confirm -> create plan -> apply returns stale -> regenerate keeps storage intent!
+    await user.click(consentBox);
+    ports.changePlans.applyChangePlan = vi.fn(async () => ({
+      kind: "rejected" as const,
+      errorCode: "stale" as const,
+    }));
+    await user.click(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    );
+    const applyBtn = await screen.findByRole("button", { name: "应用更改" });
+    await user.click(applyBtn);
+    const regenBtn = await screen.findByRole("button", {
+      name: "重新生成预览",
+    });
+    await user.click(regenBtn);
+    await waitFor(() =>
+      expect(
+        ports.changePlans.createCodexProviderUpsertPlan,
+      ).toHaveBeenCalledTimes(2),
+    );
+    expect(
+      vi.mocked(ports.changePlans.createCodexProviderUpsertPlan).mock.calls[1],
+    ).toEqual([
+      expect.objectContaining({ apiKey: "trial-fixture-529x" }),
+      undefined,
+      { kind: "localVault", revision: 4, plaintextConfirmed: true },
+    ]);
+  });
+
+  it("preserves storage intent on header preview refresh and clears orphaned late sessionOnly responses", async () => {
+    const { user, ports, status } = await trial();
+
+    // 1. Late sessionOnly resolving after baseUrl changed -> must call clearSession and keep user's new key
+    type VaultStatus =
+      import("@/shared/features/credential-vault").CredentialVaultStatus;
+    let resolveLateSession!: (value: VaultStatus) => void;
+    ports.credentialVault.perform = vi.fn((action): Promise<VaultStatus> => {
+      if (action.kind === "sessionOnly") {
+        return new Promise<VaultStatus>((resolve) => {
+          resolveLateSession = resolve;
+        });
+      }
+      if (action.kind === "clearSession") status.hasSession = false;
+      return Promise.resolve({
+        ...status,
+        vault: { ...status.vault },
+        connections: [...status.connections],
+      });
+    });
+
+    await user.click(
+      await screen.findByRole("button", { name: "仅本次运行试用" }),
+    );
+    await waitFor(() =>
+      expect(ports.credentialVault.perform).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: "sessionOnly" }),
+      ),
+    );
+    await user.type(screen.getByLabelText("服务地址"), "/changed");
+    await user.clear(screen.getByLabelText("API Key"));
+    await user.type(screen.getByLabelText("API Key"), "fresh-key-after-edit");
+
+    resolveLateSession({
+      ...status,
+      hasSession: true,
+      vault: { ...status.vault },
+      connections: [...status.connections],
+    });
+    await waitFor(() =>
+      expect(ports.credentialVault.perform).toHaveBeenCalledWith({
+        kind: "clearSession",
+      }),
+    );
+    expect(screen.getByLabelText("API Key")).toHaveValue(
+      "fresh-key-after-edit",
+    );
+
+    // 2. With custom headers + localVault + plaintext consent, refreshing header preview keeps 3rd arg storage intent
+    const headerPreview: HeaderPreview = {
+      previewId: "hpv_local_1",
+      expectedVersion: 0,
+      origin: "https://gateway.example.com",
+      client: "codex",
+      file: "config.toml",
+      added: ["X-Team"],
+      changed: [],
+      removed: [],
+      preserved: [],
+      plaintext: [],
+      externalRedirectRisk: false,
+    };
+    ports.changePlans.createCodexProviderUpsertPlan = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ...changePlanUpsertWire,
+        requestHeaderPreview: headerPreview,
+      })
+      .mockResolvedValueOnce({
+        ...changePlanUpsertWire,
+        planId: "plan-upsert-2",
+        requestHeaderPreview: { ...headerPreview, previewId: "hpv_local_2" },
+      });
+    ports.changePlans.applyChangePlan = vi
+      .fn()
+      .mockRejectedValueOnce({ code: "preview_expired" });
+
+    await user.click(
+      screen.getByRole("button", { name: /高级选项 · 自定义请求头/ }),
+    );
+    await user.click(screen.getByRole("button", { name: "添加请求头" }));
+    const nameInputs = screen.getAllByLabelText("请求头名称");
+    await user.type(nameInputs[nameInputs.length - 1]!, "X-Team");
+    await user.type(screen.getByPlaceholderText("输入公开请求头值"), "team-z");
+
+    await user.click(
+      await screen.findByRole("button", { name: "使用本地加密仓" }),
+    );
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /允许 Codex 在本机配置文件中保存明文密钥/,
+      }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "保存并设为当前配置" }),
+    );
+    const previewEl = await screen.findByTestId("codex-header-save-preview");
+    await user.click(
+      within(previewEl).getByRole("button", { name: "确认并保存" }),
+    );
+    await user.click(await screen.findByRole("button", { name: "刷新预览" }));
+    await waitFor(() =>
+      expect(
+        ports.changePlans.createCodexProviderUpsertPlan,
+      ).toHaveBeenCalledTimes(2),
+    );
+    expect(
+      vi.mocked(ports.changePlans.createCodexProviderUpsertPlan).mock.calls[1],
+    ).toEqual([
+      expect.objectContaining({ apiKey: "fresh-key-after-edit" }),
+      expect.objectContaining({ rules: expect.any(Array) }),
+      { kind: "localVault", revision: 4, plaintextConfirmed: true },
+    ]);
+  });
+
+  it("supports create -> unlock -> select localVault, sessionOnly fetchModels with header draft, and clearing session on end/key edit", async () => {
+    const user = userEvent.setup();
+    const ports = makeBaseCodexPorts({ version: 0, origin: "", rules: [] });
+    ports.providers.getSummary = vi.fn(async () => ({
+      providers: {},
+      currentId: "",
+      writeTargets: [...WRITE_TARGETS],
+    }));
+    const status: import("@/shared/features/credential-vault").CredentialVaultStatus =
+      {
+        native: "unavailable",
+        vault: {
+          state: "absent",
+          revision: 0,
+          epoch: 0,
+          entries: 0,
+          retryAfterSeconds: 0,
+          idleSeconds: 900,
+        },
+        wrappingRevision: null,
+        hasSession: false,
+        connections: [],
+        reset: null,
+        pendingMigration: null,
+      };
+    ports.credentialVault.status = vi.fn(async () => ({
+      ...status,
+      vault: { ...status.vault },
+      connections: [...status.connections],
+    }));
+    ports.credentialVault.perform = vi.fn(async (action) => {
+      if (action.kind === "create") {
+        status.vault.state = "locked";
+        status.vault.revision = 1;
+        status.vault.epoch = 1;
+      } else if (action.kind === "unlock") {
+        status.vault.state = "unlocked";
+      } else if (action.kind === "sessionOnly") {
+        status.hasSession = true;
+      } else if (action.kind === "clearSession") {
+        status.hasSession = false;
+      }
+      return {
+        ...status,
+        vault: { ...status.vault },
+        connections: [...status.connections],
+      };
+    });
+
+    const view = renderModels(ports, "codex");
+    await screen.findByTestId("provider-status");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://gateway.example.com/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "sk-session-header-1");
+    await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
+
+    // 1. sessionOnly + header draft sends useSession:true and requestHeaderDraft to fetchModels
+    await user.click(
+      screen.getByRole("button", { name: /高级选项 · 自定义请求头/ }),
+    );
+    await user.click(screen.getByRole("button", { name: "添加请求头" }));
+    const nameInputs = screen.getAllByLabelText("请求头名称");
+    await user.type(nameInputs[nameInputs.length - 1]!, "X-Session-Tag");
+    await user.type(screen.getByPlaceholderText("输入公开请求头值"), "alpha");
+
+    await user.click(
+      await screen.findByRole("button", { name: "仅本次运行试用" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("API Key")).toHaveValue(""),
+    );
+    await user.click(screen.getByRole("button", { name: "拉取模型" }));
+    expect(ports.providers.fetchModels).toHaveBeenCalledWith(
+      "https://gateway.example.com/v1",
+      "",
+      expect.objectContaining({
+        useSession: true,
+        requestHeaderDraft: expect.objectContaining({
+          rules: expect.arrayContaining([
+            expect.objectContaining({ name: "X-Session-Tag" }),
+          ]),
+        }),
+      }),
+    );
+
+    // 2. Typing a new API key exits sessionOnly and calls clearSession while keeping the typed key
+    await user.type(screen.getByLabelText("API Key"), "sk-replacement");
+    await waitFor(() =>
+      expect(ports.credentialVault.perform).toHaveBeenCalledWith({
+        kind: "clearSession",
+      }),
+    );
+    expect(screen.getByLabelText("API Key")).toHaveValue("sk-replacement");
+
+    // 3. Create local vault -> locked -> unlock -> select localVault
+    await user.click(
+      await screen.findByRole("button", { name: "创建本地加密仓" }),
+    );
+    await user.type(screen.getByLabelText("主口令"), "correct-horse-battery");
+    await user.type(
+      screen.getByLabelText("确认主口令"),
+      "correct-horse-battery",
+    );
+    await user.click(screen.getByRole("checkbox", { name: /无法找回/ }));
+    await user.click(
+      screen.getByRole("button", { name: "确认创建本地加密仓" }),
+    );
+    await screen.findByRole("button", { name: "解锁本地加密仓" });
+    await user.type(screen.getByLabelText("主口令"), "correct-horse-battery");
+    await user.click(screen.getByRole("button", { name: "解锁本地加密仓" }));
+    await user.click(
+      await screen.findByRole("button", { name: "使用本地加密仓" }),
+    );
+    expect(
+      screen.getByRole("checkbox", {
+        name: /允许 Codex 在本机配置文件中保存明文密钥/,
+      }),
+    ).not.toBeChecked();
+    view.unmount();
+  });
+});

@@ -67,6 +67,68 @@ describe("CredentialVault native and browser ports", () => {
     expect(invoke).toHaveBeenCalledTimes(1);
   });
 
+  it("validates saveOnly strictly using assertUpsertRequest and invokes manage_credential_vault", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const vault = createTauriFeaturePorts().credentialVault;
+    const action = {
+      kind: "saveOnly" as const,
+      operationId: VALID_UUID,
+      revision: 4,
+      request: {
+        name: "FyAgent Codex",
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "local-copy-fixture",
+        modelId: "gpt-5",
+        protocol: "responses" as const,
+      },
+    };
+    const expected = {
+      ...validStatus(),
+      connections: [
+        {
+          providerId: `local-${VALID_UUID}`,
+          name: "FyAgent Codex",
+          storage: "localVault" as const,
+          canMigrate: false,
+        },
+      ],
+    };
+    invoke.mockResolvedValueOnce(expected);
+
+    await expect(vault.perform(action)).resolves.toEqual(expected);
+    expect(invoke).toHaveBeenCalledWith("manage_credential_vault", {
+      request: action,
+    });
+
+    await expect(
+      vault.perform({
+        ...action,
+        request: { ...action.request, apiKey: "" },
+      }),
+    ).rejects.toMatchObject({
+      name: "CredentialVaultPortError",
+      code: "invalid_input",
+    });
+    await expect(
+      vault.perform({
+        ...action,
+        request: { ...action.request, extraField: "nope" } as never,
+      }),
+    ).rejects.toMatchObject({
+      name: "CredentialVaultPortError",
+      code: "invalid_input",
+    });
+    await expect(
+      vault.perform({ ...action, refreshToken: "forbidden" } as never),
+    ).rejects.toMatchObject({
+      name: "CredentialVaultPortError",
+      code: "invalid_input",
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
   it("invokes get_credential_vault_status and parses strict status", async () => {
     const expected = validStatus();
     invoke.mockResolvedValueOnce(expected);
