@@ -8,7 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef } from "react";
+import { createRef, StrictMode } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -17,6 +17,7 @@ import {
   type FirstUseClock,
   type FirstUseDraftSnapshot,
   type FirstUseDraftStoragePort,
+  type FirstUseEnvironmentState,
   type FirstUseMetricEvent,
   type FirstUseMetricsSink,
   type FirstUseNetworkMonitor,
@@ -2450,10 +2451,17 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(await screen.findByText(/轮换后的个人 API Key 结算/)).toBeVisible();
   });
 
+  interface ObservableWorkbenchTaskPort extends WorkbenchTaskPort {
+    observeFirstUse?: (request: {
+      environment: FirstUseEnvironmentState;
+      interactiveAtMs: number;
+    }) => Promise<null>;
+  }
+
   function createProjectBoundTaskPort(
     scope: string,
-    overrides: Partial<WorkbenchTaskPort> = {},
-  ): WorkbenchTaskPort {
+    overrides: Partial<ObservableWorkbenchTaskPort> = {},
+  ): ObservableWorkbenchTaskPort {
     const base = ports.workbenchTask.forProject(scope);
     return {
       ...base,
@@ -3505,5 +3513,1037 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(sent).not.toMatch(
       /RAW_DESC_NO_ECHO|RAW_KEY_NO_ECHO|description|schema|availableTools|search_docs|docs-mcp/i,
     );
+  });
+
+  it.each([
+    ["ready", "已就绪", true],
+    ["missing_account", "缺账号/模型", true],
+    ["not_installed", "未检测到已装软件", true],
+    ["offline", "离线模式", false],
+  ] as const)(
+    "AC-5E observes real first-use intent on first non-whitespace input in %s environment without completion, prompt text, or extra keys",
+    async (expectedEnv, badgeLabel, online) => {
+      const user = userEvent.setup();
+      let nowMs = 10_000;
+      const clock: FirstUseClock = { now: () => nowMs };
+      const network = createControllableNetwork(online);
+      const observeFirstUse = vi.fn<
+        NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+      >(async () => null);
+
+      ports.agentInstallReadiness.get = vi.fn(async (agentId) => {
+        if (expectedEnv === "not_installed") {
+          return makeReadiness(agentId, "not_installed");
+        }
+        return agentId === "codex"
+          ? makeReadiness("codex", "installed")
+          : makeReadiness(agentId, "not_installed");
+      });
+      ports.providers.getSummary = vi.fn(async (app) => ({
+        currentId: "",
+        providers: {},
+        writeTargets: [],
+        live:
+          expectedEnv === "ready" && app === "codex"
+            ? configuredLive
+            : missingLive(app),
+      }));
+
+      const boundPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+        getSource: vi.fn(async () =>
+          expectedEnv === "ready" ? verifiedCodexSource : null,
+        ),
+        observeFirstUse,
+      });
+      ports.workbenchTask.forProject = () => boundPort;
+
+      render(
+        <MemoryRouter initialEntries={["/workbench"]}>
+          <QueryClientProvider client={queryClient}>
+            <FeatureProvider ports={ports}>
+              <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+                <FirstUseGuide
+                  entries={mockCatalogEntries}
+                  inWorkbench
+                  clock={clock}
+                  networkMonitor={network.monitor}
+                />
+              </ProjectTaskScope>
+            </FeatureProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByText(badgeLabel)).toBeVisible();
+      // Auto-mount & idle probe settle MUST NOT trigger observeFirstUse
+      expect(observeFirstUse).not.toHaveBeenCalled();
+
+      const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+      nowMs = 14_000;
+      // Whitespace-only input MUST NOT trigger observeFirstUse
+      await user.type(textarea, "   \n  ");
+      expect(observeFirstUse).not.toHaveBeenCalled();
+
+      nowMs = 18_500;
+      await user.type(textarea, "机密任务正文 SECRET_OBSERVE_BODY");
+      await waitFor(() => expect(observeFirstUse).toHaveBeenCalledTimes(1));
+
+      const payload = observeFirstUse.mock.calls[0]![0];
+      expect(payload).toEqual({
+        environment: expectedEnv,
+        interactiveAtMs: 10_000,
+      });
+      expect(Object.keys(payload).sort()).toEqual([
+        "environment",
+        "interactiveAtMs",
+      ]);
+      expect(JSON.stringify(observeFirstUse.mock.calls)).not.toContain(
+        "SECRET_OBSERVE_BODY",
+      );
+
+      // Subsequent edits in the same session are deduplicated
+      nowMs = 22_000;
+      await user.type(textarea, " 继续补充");
+      expect(observeFirstUse).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("AC-5E preserves initial missing_account/not_installed probe environment even after rescan becomes ready", async () => {
+    const user = userEvent.setup();
+    let nowMs = 30_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    let stage: "missing_account" | "ready" = "missing_account";
+
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? makeReadiness("codex", "installed")
+        : makeReadiness(agentId, "not_installed"),
+    );
+    ports.providers.getSummary = vi.fn(async (app) => ({
+      currentId: "",
+      providers: {},
+      writeTargets: [],
+      live:
+        stage === "ready" && app === "codex"
+          ? configuredLive
+          : missingLive(app),
+    }));
+
+    const observeFirstUse = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const boundPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      getSource: vi.fn(async () =>
+        stage === "ready" ? verifiedCodexSource : null,
+      ),
+      observeFirstUse,
+    });
+    ports.workbenchTask.forProject = () => boundPort;
+
+    const makeView = (active: boolean) => (
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PersistentSurface active={active}>
+              <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+                <FirstUseGuide
+                  entries={mockCatalogEntries}
+                  inWorkbench
+                  clock={clock}
+                />
+              </ProjectTaskScope>
+            </PersistentSurface>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const rendered = render(makeView(true));
+    expect(await screen.findByText("缺账号/模型")).toBeVisible();
+    expect(observeFirstUse).not.toHaveBeenCalled();
+
+    // User leaves to configure model (surface hidden), finishes setup, returns -> rescan becomes ready
+    rendered.rerender(makeView(false));
+    stage = "ready";
+    nowMs = 45_000;
+    rendered.rerender(makeView(true));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    expect(observeFirstUse).not.toHaveBeenCalled();
+
+    // First real input AFTER rescan -> MUST still report initial "missing_account" & original interactiveAtMs
+    nowMs = 52_000;
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "接通后的首条任务",
+    );
+    await waitFor(() => expect(observeFirstUse).toHaveBeenCalledTimes(1));
+    expect(observeFirstUse).toHaveBeenCalledWith({
+      environment: "missing_account",
+      interactiveAtMs: 30_000,
+    });
+  });
+
+  it("AC-5E waits for initial probe when typing during probing and never substitutes probing or unconfirmed", async () => {
+    const user = userEvent.setup();
+    let nowMs = 5_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    const probeGate = deferred<AgentInstallReadiness>();
+    let failFirstProbe = false;
+
+    ports.agentInstallReadiness.get = vi.fn((agentId) => {
+      if (failFirstProbe) {
+        return Promise.reject(new Error("probe temporary failure"));
+      }
+      if (agentId === "codex") {
+        return probeGate.promise;
+      }
+      return Promise.resolve(makeReadiness(agentId, "not_installed"));
+    });
+
+    const observeFirstUse = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const boundPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      getSource: vi.fn(async () => null),
+      observeFirstUse,
+    });
+    ports.workbenchTask.forProject = () => boundPort;
+
+    const firstRender = render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                clock={clock}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("探测中")).toBeVisible();
+    nowMs = 5_800;
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "探测未完先写的任务",
+    );
+    // Must wait for probe settlement; never submit "probing"
+    expect(observeFirstUse).not.toHaveBeenCalled();
+
+    nowMs = 6_400;
+    await act(async () => {
+      probeGate.resolve(makeReadiness("codex", "not_installed"));
+    });
+    expect(await screen.findByText("未检测到已装软件")).toBeVisible();
+    await waitFor(() => expect(observeFirstUse).toHaveBeenCalledTimes(1));
+    expect(observeFirstUse).toHaveBeenCalledWith({
+      environment: "not_installed",
+      interactiveAtMs: 5_000,
+    });
+    firstRender.unmount();
+
+    // Unconfirmed probe MUST NOT trigger observeFirstUse until a subsequent confirmed probe settles
+    failFirstProbe = true;
+    nowMs = 20_000;
+    const observeUnconfirmed = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const unconfirmedPort = createProjectBoundTaskPort(PROJECT_SCOPE_B, {
+      getSource: vi.fn(async () => null),
+      observeFirstUse: observeUnconfirmed,
+    });
+    ports.workbenchTask.forProject = () => unconfirmedPort;
+
+    render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_B}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                clock={clock}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("状态待确认")).toBeVisible();
+    nowMs = 21_500;
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "待确认状态输入的正文",
+    );
+    expect(observeUnconfirmed).not.toHaveBeenCalled();
+
+    // Rescan now succeeds with missing_account -> records first confirmed environment
+    failFirstProbe = false;
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? makeReadiness("codex", "installed")
+        : makeReadiness(agentId, "not_installed"),
+    );
+    nowMs = 25_000;
+    await user.click(screen.getByRole("button", { name: "重新探测" }));
+    expect(await screen.findByText("缺账号/模型")).toBeVisible();
+    await waitFor(() => expect(observeUnconfirmed).toHaveBeenCalledTimes(1));
+    expect(observeUnconfirmed).toHaveBeenCalledWith({
+      environment: "missing_account",
+      interactiveAtMs: 20_000,
+    });
+  });
+
+  it("AC-5E ignores sample demos, restored drafts, revisit, injected taskDelivery, and unbound scope, but observes explicit real dispatch of a restored draft", async () => {
+    const user = userEvent.setup();
+    let nowMs = 40_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+
+    // 1. Restored draft + sample demo switching + idle MUST NOT observe; clicking "发送任务" (even if cancelled) MUST observe
+    const observeRestored = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const restoredPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      getDraft: vi.fn(async () => ({
+        draft: {
+          content: "上次保存的旧草稿内容",
+          updatedAtMs: 1_000,
+          preferredAgentId: "codex" as const,
+        },
+        revision: DRAFT_REV_1,
+      })),
+      observeFirstUse: observeRestored,
+    });
+    ports.workbenchTask.forProject = () => restoredPort;
+
+    const restoredView = render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                clock={clock}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+    await waitFor(() => expect(textarea).toHaveValue("上次保存的旧草稿内容"));
+    expect(observeRestored).not.toHaveBeenCalled();
+
+    // Open sample demo & switch sample scenarios -> MUST NOT observe
+    await user.click(screen.getByRole("button", { name: "查看示例演示" }));
+    const sampleRegion = await screen.findByRole("region", {
+      name: "示例演示预览",
+    });
+    const sampleButtons = within(
+      within(sampleRegion).getByRole("group", { name: "选择示例演示场景" }),
+    ).getAllByRole("button");
+    if (sampleButtons[1]) {
+      await user.click(sampleButtons[1]);
+    }
+    expect(observeRestored).not.toHaveBeenCalled();
+
+    // User initiates real dispatch on restored draft without editing, then cancels confirmation (incomplete task)
+    nowMs = 49_000;
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "取消" }),
+    );
+    await waitFor(() => expect(observeRestored).toHaveBeenCalledTimes(1));
+    expect(observeRestored).toHaveBeenCalledWith({
+      environment: "ready",
+      interactiveAtMs: 40_000,
+    });
+    restoredView.unmount();
+
+    // 2. revisit=true MUST NEVER observe
+    const observeRevisit = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const revisitPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      observeFirstUse: observeRevisit,
+    });
+    ports.workbenchTask.forProject = () => revisitPort;
+    const revisitView = render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                revisit
+                clock={clock}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "回访模式任务",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(observeRevisit).not.toHaveBeenCalled();
+    revisitView.unmount();
+
+    // 3. Injected taskDelivery MUST NEVER observe
+    const observeInjected = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const injectedPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      observeFirstUse: observeInjected,
+    });
+    ports.workbenchTask.forProject = () => injectedPort;
+    const injectedView = render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                clock={clock}
+                taskDelivery={{
+                  submitTask: vi.fn(async () => ({
+                    status: "completed" as const,
+                    outputText: "测试注入结果",
+                    modelUsed: "file-model",
+                    billingDisclosure: verifiedCodexSource.billingDisclosure,
+                    deliveredAtMs: 55_000,
+                  })),
+                }}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "测试注入模式任务",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(observeInjected).not.toHaveBeenCalled();
+    injectedView.unmount();
+
+    // 4. Unbound root port (isProjectBound=false) MUST NEVER observe
+    const observeUnbound = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const unboundPort: ObservableWorkbenchTaskPort = {
+      ...ports.workbenchTask,
+      isProjectBound: false,
+      getSource: vi.fn(async () => verifiedCodexSource),
+      getDraft: vi.fn(async () => ({ draft: null, revision: null })),
+      observeFirstUse: observeUnbound,
+    };
+    ports.workbenchTask = unboundPort;
+    renderGuide({ clock });
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "无项目作用域正文",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(observeUnbound).not.toHaveBeenCalled();
+  });
+
+  it("AC-5E prevents cross-session leaks across hide/late-probe, project switch, and StrictMode remounts", async () => {
+    const user = userEvent.setup();
+    const nowMs = 60_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+
+    // 1. Typing during probing -> hide before probe settles -> late probe MUST NOT fire while hidden or leak on return
+    const hiddenProbeGate = deferred<AgentInstallReadiness>();
+    let probeCallCount = 0;
+    ports.agentInstallReadiness.get = vi.fn((agentId) => {
+      if (agentId === "codex") {
+        probeCallCount += 1;
+        if (probeCallCount === 1) return hiddenProbeGate.promise;
+        return Promise.resolve(makeReadiness("codex", "installed"));
+      }
+      return Promise.resolve(makeReadiness(agentId, "not_installed"));
+    });
+
+    const observeHidden = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const hiddenPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      getSource: vi.fn(async () => null),
+      observeFirstUse: observeHidden,
+    });
+    ports.workbenchTask.forProject = () => hiddenPort;
+
+    const makeHiddenView = (active: boolean) => (
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PersistentSurface active={active}>
+              <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+                <FirstUseGuide
+                  entries={mockCatalogEntries}
+                  inWorkbench
+                  clock={clock}
+                />
+              </ProjectTaskScope>
+            </PersistentSurface>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const hiddenRendered = render(makeHiddenView(true));
+    expect(screen.getByText("探测中")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "隐藏前输入的内容",
+    );
+    expect(observeHidden).not.toHaveBeenCalled();
+
+    // Hide before initial probe settles, then let late probe resolve while hidden
+    hiddenRendered.rerender(makeHiddenView(false));
+    await act(async () => {
+      hiddenProbeGate.resolve(makeReadiness("codex", "not_installed"));
+    });
+    expect(observeHidden).not.toHaveBeenCalled();
+
+    // Return to visible -> new probe settles as missing_account; MUST NOT fire without fresh real user action
+    hiddenRendered.rerender(makeHiddenView(true));
+    expect(await screen.findByText("缺账号/模型")).toBeVisible();
+    expect(observeHidden).not.toHaveBeenCalled();
+
+    // Fresh user edit now records the visible session's confirmed environment
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      " 返回后继续写",
+    );
+    await waitFor(() => expect(observeHidden).toHaveBeenCalledTimes(1));
+    expect(observeHidden).toHaveBeenCalledWith({
+      environment: "missing_account",
+      interactiveAtMs: 60_000,
+    });
+    hiddenRendered.unmount();
+
+    // 2. Project switch during slow probe A -> late probe A MUST NOT fire on portA or leak into portB
+    const slowProbeA = deferred<AgentInstallReadiness>();
+    let activeProject: "A" | "B" = "A";
+    ports.agentInstallReadiness.get = vi.fn((agentId) => {
+      if (agentId === "codex" && activeProject === "A") {
+        return slowProbeA.promise;
+      }
+      return Promise.resolve(makeReadiness(agentId, "not_installed"));
+    });
+
+    const observeA = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const observeB = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const portA = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      getSource: vi.fn(async () => null),
+      observeFirstUse: observeA,
+    });
+    const portB = createProjectBoundTaskPort(PROJECT_SCOPE_B, {
+      getSource: vi.fn(async () => verifiedCodexSource),
+      observeFirstUse: observeB,
+    });
+    ports.workbenchTask.forProject = (scope: string) =>
+      scope === PROJECT_SCOPE_A ? portA : portB;
+
+    const makeProjectView = (scope: string) => (
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={scope}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                clock={clock}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const switchedView = render(makeProjectView(PROJECT_SCOPE_A));
+    expect(screen.getByText("探测中")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "项目A未结算先输入",
+    );
+    expect(observeA).not.toHaveBeenCalled();
+
+    activeProject = "B";
+    switchedView.rerender(makeProjectView(PROJECT_SCOPE_B));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+
+    // Late probe A settles after switching to B -> MUST NOT call portA or portB
+    await act(async () => {
+      slowProbeA.resolve(makeReadiness("codex", "not_installed"));
+    });
+    expect(observeA).not.toHaveBeenCalled();
+    expect(observeB).not.toHaveBeenCalled();
+
+    // User types in project B -> observes only on portB with project B's "ready" environment
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "项目B新输入",
+    );
+    await waitFor(() => expect(observeB).toHaveBeenCalledTimes(1));
+    expect(observeB).toHaveBeenCalledWith({
+      environment: "ready",
+      interactiveAtMs: 60_000,
+    });
+    expect(observeA).not.toHaveBeenCalled();
+    switchedView.unmount();
+
+    // 3. StrictMode double-mount deduplicates cleanly to a single observation
+    const observeStrict = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const strictPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      getSource: vi.fn(async () => verifiedCodexSource),
+      observeFirstUse: observeStrict,
+    });
+    ports.workbenchTask.forProject = () => strictPort;
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      makeReadiness(agentId, "not_installed"),
+    );
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={["/workbench"]}>
+          <QueryClientProvider client={queryClient}>
+            <FeatureProvider ports={ports}>
+              <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+                <FirstUseGuide
+                  entries={mockCatalogEntries}
+                  inWorkbench
+                  clock={clock}
+                />
+              </ProjectTaskScope>
+            </FeatureProvider>
+          </QueryClientProvider>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "严格模式多次键入去重",
+    );
+    await waitFor(() => expect(observeStrict).toHaveBeenCalledTimes(1));
+  });
+
+  it("AC-5E never blocks task dispatch when observeFirstUse fails, retries on subsequent real actions, deduplicates after success, and preserves recordMetric", async () => {
+    const user = userEvent.setup();
+    let nowMs = 70_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+
+    const observeFirstUse = vi
+      .fn<NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>>()
+      .mockRejectedValueOnce("storage")
+      .mockRejectedValueOnce(new Error("transient write lock"))
+      .mockResolvedValueOnce(null);
+    const recordMetric = vi.fn<WorkbenchTaskPort["recordMetric"]>(
+      async () => null,
+    );
+    const submitTask = vi.fn<WorkbenchTaskPort["submitTask"]>(async () => ({
+      status: "completed" as const,
+      outputText: "写入失败不阻断的真实结果",
+      modelUsed: "file-model",
+      billingDisclosure: verifiedCodexSource.billingDisclosure,
+      deliveredAtMs: 79_000,
+    }));
+
+    const taskPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      observeFirstUse,
+      submitTask,
+      recordMetric,
+    });
+    ports.workbenchTask.forProject = () => taskPort;
+    ports.workbenchContext.inspect = vi.fn(async (_scope, request) => ({
+      digest: "a".repeat(64),
+      agentId: "codex" as const,
+      sourceRevision: request.sourceRevision,
+      modelLabel: "file-model",
+      billingDisclosure: verifiedCodexSource.billingDisclosure,
+      estimatedTokens: 32,
+      toolTokens: 0,
+      conflicts: [],
+      sensitive: false,
+      redactedPrompt: null,
+      blocked: false,
+      memories: [],
+    }));
+
+    render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                clock={clock}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+
+    // 1. First real input -> observeFirstUse attempt #1 fails without blocking or showing raw error
+    nowMs = 72_000;
+    fireEvent.change(textarea, { target: { value: "整理季度目标" } });
+    await waitFor(() => expect(observeFirstUse).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/transient write lock/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeEnabled();
+
+    // 2. Clicking "发送任务" retries observeFirstUse (attempt #2 fails) and STILL opens confirmation
+    nowMs = 74_000;
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    await waitFor(() => expect(observeFirstUse).toHaveBeenCalledTimes(2));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    const confirmSend = within(confirmRegion).getByRole("button", {
+      name: "确认发送",
+    });
+    await waitFor(() => expect(confirmSend).toBeEnabled());
+
+    // 3. Clicking "确认发送" retries observeFirstUse (attempt #3 succeeds) and submits task normally
+    nowMs = 76_000;
+    await user.click(confirmSend);
+    expect(
+      await screen.findByDisplayValue("写入失败不阻断的真实结果"),
+    ).toBeVisible();
+    await waitFor(() => expect(observeFirstUse).toHaveBeenCalledTimes(3));
+    expect(observeFirstUse).toHaveBeenNthCalledWith(1, {
+      environment: "ready",
+      interactiveAtMs: 70_000,
+    });
+    expect(observeFirstUse).toHaveBeenNthCalledWith(2, {
+      environment: "ready",
+      interactiveAtMs: 70_000,
+    });
+    expect(observeFirstUse).toHaveBeenNthCalledWith(3, {
+      environment: "ready",
+      interactiveAtMs: 70_000,
+    });
+
+    // 4. Subsequent edits & real confirmation do NOT call observeFirstUse again; recordMetric remains intact
+    fireEvent.change(textarea, { target: { value: "整理季度目标（修订）" } });
+    expect(observeFirstUse).toHaveBeenCalledTimes(3);
+
+    nowMs = 83_000;
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() => expect(recordMetric).toHaveBeenCalledTimes(1));
+    const submittedRequestId = submitTask.mock.calls[0]![0].requestId;
+    expect(recordMetric).toHaveBeenCalledWith({
+      type: "real_task_confirmed",
+      requestId: submittedRequestId,
+      environment: "ready",
+      interactiveAtMs: 70_000,
+      confirmedAtMs: 83_000,
+    });
+    expect(observeFirstUse).toHaveBeenCalledTimes(3);
+  });
+
+  it("AC-5E deduplicates concurrent in-flight observeFirstUse without blocking task submission", async () => {
+    const user = userEvent.setup();
+    const clock: FirstUseClock = { now: () => 88_000 };
+    const observeGate = deferred<null>();
+    const observeFirstUse = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(() => observeGate.promise);
+    const submitTask = vi.fn<WorkbenchTaskPort["submitTask"]>(async () => ({
+      status: "completed" as const,
+      outputText: "并发观察不阻塞的真实输出",
+      modelUsed: "file-model",
+      billingDisclosure: verifiedCodexSource.billingDisclosure,
+      deliveredAtMs: 91_000,
+    }));
+
+    const taskPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      observeFirstUse,
+      submitTask,
+    });
+    ports.workbenchTask.forProject = () => taskPort;
+    ports.workbenchContext.inspect = vi.fn(async (_scope, request) => ({
+      digest: "b".repeat(64),
+      agentId: "codex" as const,
+      sourceRevision: request.sourceRevision,
+      modelLabel: "file-model",
+      billingDisclosure: verifiedCodexSource.billingDisclosure,
+      estimatedTokens: 20,
+      toolTokens: 0,
+      conflicts: [],
+      sensitive: false,
+      redactedPrompt: null,
+      blocked: false,
+      memories: [],
+    }));
+
+    render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                clock={clock}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(textarea, "第一行继续输入");
+    expect(observeFirstUse).toHaveBeenCalledTimes(1);
+
+    // While observeFirstUse is still pending, user can prepare and confirm submit without waiting or duplicating
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    const confirmSend = within(confirmRegion).getByRole("button", {
+      name: "确认发送",
+    });
+    await waitFor(() => expect(confirmSend).toBeEnabled());
+    await user.click(confirmSend);
+
+    expect(
+      await screen.findByDisplayValue("并发观察不阻塞的真实输出"),
+    ).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(observeFirstUse).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      observeGate.resolve(null);
+    });
+    fireEvent.change(textarea, { target: { value: "完成后再编辑" } });
+    expect(observeFirstUse).toHaveBeenCalledTimes(1);
+  });
+
+  it("AC-5E keeps initial offline/not_installed/missing_account environment across network reconnect, install rescan, and retry after failure", async () => {
+    const user = userEvent.setup();
+    let nowMs = 100_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    const network = createControllableNetwork(false);
+
+    // 1. Offline initial probe -> reconnect becomes ready -> first input still reports "offline"
+    const observeOffline = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const offlinePort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      getSource: vi.fn(async () => verifiedCodexSource),
+      observeFirstUse: observeOffline,
+    });
+    ports.workbenchTask.forProject = () => offlinePort;
+
+    const offlineView = render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                clock={clock}
+                networkMonitor={network.monitor}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText("离线模式")).toBeVisible();
+    act(() => {
+      network.setOnline(true);
+    });
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    expect(observeOffline).not.toHaveBeenCalled();
+
+    nowMs = 115_000;
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "恢复联网后的首条真实任务",
+    );
+    await waitFor(() => expect(observeOffline).toHaveBeenCalledTimes(1));
+    expect(observeOffline).toHaveBeenCalledWith({
+      environment: "offline",
+      interactiveAtMs: 100_000,
+    });
+    offlineView.unmount();
+
+    // 2. missing_account initial input fails -> user connects model & rescans to ready -> retry on send still reports "missing_account"
+    nowMs = 120_000;
+    let connected = false;
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? makeReadiness("codex", "installed")
+        : makeReadiness(agentId, "not_installed"),
+    );
+    ports.providers.getSummary = vi.fn(async (app) => ({
+      currentId: "",
+      providers: {},
+      writeTargets: [],
+      live: connected && app === "codex" ? configuredLive : missingLive(app),
+    }));
+    const observeRetry = vi
+      .fn<NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>>()
+      .mockRejectedValueOnce("storage")
+      .mockResolvedValueOnce(null);
+    const retryPort = createProjectBoundTaskPort(PROJECT_SCOPE_B, {
+      getSource: vi.fn(async () => (connected ? verifiedCodexSource : null)),
+      observeFirstUse: observeRetry,
+    });
+    ports.workbenchTask.forProject = () => retryPort;
+
+    render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_B}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                clock={clock}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText("缺账号/模型")).toBeVisible();
+
+    fireEvent.change(screen.getByRole("textbox", { name: /任务内容/ }), {
+      target: { value: "先写草稿但首次观测写入失败" },
+    });
+    await waitFor(() => expect(observeRetry).toHaveBeenCalledTimes(1));
+    expect(observeRetry).toHaveBeenNthCalledWith(1, {
+      environment: "missing_account",
+      interactiveAtMs: 120_000,
+    });
+
+    // Connect model & rescan -> becomes ready; rescan itself MUST NOT auto-retry without user action
+    connected = true;
+    await user.click(screen.getByRole("button", { name: "重新探测" }));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    expect(observeRetry).toHaveBeenCalledTimes(1);
+
+    // Subsequent real dispatch retries and MUST preserve initial "missing_account"
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    await waitFor(() => expect(observeRetry).toHaveBeenCalledTimes(2));
+    expect(observeRetry).toHaveBeenNthCalledWith(2, {
+      environment: "missing_account",
+      interactiveAtMs: 120_000,
+    });
+  });
+
+  it("AC-5E isolates in-flight observeFirstUse across project switches and waits for initial visibility before stamping interactiveAtMs", async () => {
+    const user = userEvent.setup();
+    let nowMs = 200_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+
+    // 1. In-flight observeFirstUse on project A resolves after switching to project B -> MUST NOT deduplicate project B
+    const inFlightA = deferred<null>();
+    const observeA = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(() => inFlightA.promise);
+    const observeB = vi.fn<
+      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+    >(async () => null);
+    const portA = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      observeFirstUse: observeA,
+    });
+    const portB = createProjectBoundTaskPort(PROJECT_SCOPE_B, {
+      observeFirstUse: observeB,
+    });
+    ports.workbenchTask.forProject = (scope: string) =>
+      scope === PROJECT_SCOPE_A ? portA : portB;
+
+    const makeScoped = (scope: string, active: boolean) => (
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PersistentSurface active={active}>
+              <ProjectTaskScope scope={scope}>
+                <FirstUseGuide
+                  entries={mockCatalogEntries}
+                  inWorkbench
+                  clock={clock}
+                />
+              </ProjectTaskScope>
+            </PersistentSurface>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const view = render(makeScoped(PROJECT_SCOPE_A, false));
+    // Hidden initial mount MUST NOT observe or stamp interactiveAtMs early
+    expect(observeA).not.toHaveBeenCalled();
+
+    nowMs = 212_000;
+    view.rerender(makeScoped(PROJECT_SCOPE_A, true));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "项目A开始输入",
+    );
+    expect(observeA).toHaveBeenCalledTimes(1);
+    expect(observeA).toHaveBeenCalledWith({
+      environment: "ready",
+      interactiveAtMs: 212_000,
+    });
+
+    // Switch to project B while A's observeFirstUse is still in flight, then settle A
+    view.rerender(makeScoped(PROJECT_SCOPE_B, true));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await act(async () => {
+      inFlightA.resolve(null);
+    });
+    expect(observeB).not.toHaveBeenCalled();
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "项目B独立首次输入",
+    );
+    await waitFor(() => expect(observeB).toHaveBeenCalledTimes(1));
+    expect(observeB).toHaveBeenCalledWith({
+      environment: "ready",
+      interactiveAtMs: 212_000,
+    });
   });
 });

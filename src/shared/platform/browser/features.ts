@@ -265,6 +265,8 @@ function createBrowserWorkbenchTaskPort(
     saveDraft: rejectNativeOnly,
     clearDraft: rejectNativeOnly,
     recordMetric: rejectNativeOnly,
+    observeFirstUse: rejectNativeOnly,
+    readFirstUseSample: rejectNativeOnly,
     selectionRewrite: {
       read: rejectNativeOnly,
       save: rejectNativeOnly,

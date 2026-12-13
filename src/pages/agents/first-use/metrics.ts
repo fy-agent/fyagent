@@ -1,3 +1,8 @@
+import {
+  parseWorkbenchFirstUseSampleResult,
+  type WorkbenchTaskPort,
+} from "../../../shared/features/workbench-task";
+export type { WorkbenchFirstUseSample } from "../../../shared/features/workbench-task";
 import type { FirstUseEnvironmentState } from "./contracts";
 
 export const FIRST_USE_READY_MEDIAN_TARGET_MS = 30_000 as const;
@@ -11,10 +16,10 @@ export const FIRST_USE_ENVIRONMENTS: readonly FirstUseEnvironmentState[] = [
 ] as const;
 
 /**
- * Outcome of a completed 7-day reuse observation window:
- * - `true` / `false`: full 7-day window has elapsed and reuse was observed / not observed.
- * - `null`: 7-day observation window is not yet complete (immature / pending) and must be
- *   excluded from the 7-day reuse denominator.
+ * Outcome of a completed 7-day reuse observation window after first valid completion:
+ * - `true` / `false`: full 7-day window after first valid completion has elapsed and reuse was observed / not observed.
+ * - `null`: session is not yet completed or its 7-day observation window is not yet complete (immature / pending)
+ *   and must be excluded from the 7-day reuse denominator.
  */
 export type FirstUseSevenDayReuseObservation = boolean | null;
 
@@ -25,11 +30,16 @@ export interface FirstUseRealKpiSample {
   /** Elapsed time from canvas interactive to manual user confirmation of real result. */
   readonly elapsedMs: number | null;
   /**
-   * 7-day reuse outcome after a complete 7-day observation window, or `null` when
-   * the sample does not yet have a full 7-day observation window.
+   * 7-day reuse outcome after a complete 7-day observation window following first valid completion,
+   * or `null` when uncompleted or not yet mature.
    */
   readonly reusedWithin7Days: FirstUseSevenDayReuseObservation;
 }
+
+export type FirstUseLocalKpiPort = Pick<
+  WorkbenchTaskPort,
+  "isProjectBound" | "readFirstUseSample"
+>;
 
 export interface FirstUseSampleDemoKpiRecord {
   readonly kind: "sample_demo";
@@ -122,7 +132,7 @@ function summarizeGroup(
   let reusedCount = 0;
 
   for (const sample of realSamples) {
-    if (typeof sample.reusedWithin7Days === "boolean") {
+    if (sample.completed && typeof sample.reusedWithin7Days === "boolean") {
       matureSevenDaySessions += 1;
       if (sample.reusedWithin7Days) {
         reusedCount += 1;
@@ -148,8 +158,8 @@ function summarizeGroup(
  * Pure AC-5E KPI summarizer.
  * Strictly excludes 100% of `kind === "sample_demo"` records from completion rate,
  * latency percentiles, and 7-day reuse rate across all environments.
- * Immature 7-day observations (`reusedWithin7Days: null`) stay out of the reuse denominator
- * without affecting immediate completion rate or latency.
+ * Only completed real sessions (`completed: true`) with a mature boolean `reusedWithin7Days`
+ * enter the 7-day reuse denominator, while immediate completion rate keeps `totalRealSessions`.
  * Ready target compliance stays indeterminate (`null`) whenever any completed ready session
  * lacks a valid non-negative finite duration.
  */
@@ -204,4 +214,21 @@ export function summarizeFirstUseKpi(
     },
     excludedSampleCount,
   };
+}
+
+/** Read the current local observation without uploading or caching it. */
+export async function readLocalFirstUseKpi(
+  port: FirstUseLocalKpiPort,
+): Promise<FirstUseKpiSummary> {
+  if (
+    port?.isProjectBound === false ||
+    typeof port?.readFirstUseSample !== "function"
+  ) {
+    throw new Error("unavailable");
+  }
+  const sample = parseWorkbenchFirstUseSampleResult(
+    await port.readFirstUseSample(),
+  );
+  if (!sample.ok) throw new Error(sample.error);
+  return summarizeFirstUseKpi(sample.value === null ? [] : [sample.value]);
 }
