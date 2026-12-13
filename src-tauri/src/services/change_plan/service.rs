@@ -3724,12 +3724,14 @@ mod tests {
         assert!(changed.get());
         let job = result.job.unwrap();
         assert_ne!(job.status, ChangeJobStatus::Succeeded);
-        assert_ne!(
-            ChangePlanService::get_job(&state, &job.job_id)
-                .unwrap()
-                .status,
-            ChangeJobStatus::Succeeded
-        );
+        assert!(matches!(
+            ChangePlanService::get_job(&state, &job.job_id),
+            Err(ChangePlanErrorCode::JobNotFound)
+        ));
+        let history = db.palette_receipts(&palette_contract()).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].job_id, job.job_id);
+        assert_ne!(history[0].status, ChangeJobStatus::Succeeded);
     }
 
     #[test]
