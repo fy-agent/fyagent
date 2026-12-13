@@ -554,7 +554,7 @@ impl Workspace {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::workspace;
     use super::*;
     use crate::config::TestHomeGuard;

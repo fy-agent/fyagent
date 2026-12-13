@@ -36,7 +36,9 @@ import {
   type WorkbenchRulesPreview,
 } from "../../../shared/features/workbench-rules";
 import { Button } from "../../../shared/ui/Button";
-import { ConfirmDialog } from "../../../shared/ui/Dialog";
+import { WorkbenchTeam } from "../team";
+import type { WorkbenchTeamPort } from "../../../shared/features/workbench-team";
+import { ConfirmDialog, Dialog } from "../../../shared/ui/Dialog";
 import { usePersistentVisibility } from "../../../shared/ui/PersistentSurface";
 import {
   Badge,
@@ -65,6 +67,7 @@ import "./workbench-memory.css";
 export interface WorkbenchMemoryProps {
   readonly port: WorkbenchMemoryPort;
   readonly rules?: WorkbenchRulesPort;
+  readonly team?: WorkbenchTeamPort;
   readonly scope: string;
   readonly active: boolean;
   readonly onDirtyChange?: (dirty: boolean) => void;
@@ -87,6 +90,7 @@ const REQUEST_TIMEOUT_MS = 60_000;
 function WorkbenchMemoryWorkspace({
   port,
   rules,
+  team,
   scope,
   visible,
   onDirtyChange,
@@ -94,6 +98,7 @@ function WorkbenchMemoryWorkspace({
   readonly onDirtyChange?: (dirty: boolean) => void;
   readonly port: WorkbenchMemoryPort;
   readonly rules?: WorkbenchRulesPort;
+  readonly team?: WorkbenchTeamPort;
   readonly scope: string;
   readonly visible: boolean;
 }) {
@@ -852,6 +857,9 @@ function WorkbenchMemoryWorkspace({
           ) : null}
         </div>
         <div className="fy-wm-toolbar-actions">
+          {team && visible && (
+            <TeamEntry port={team} scope={scope} disabled={isBusy} />
+          )}
           <Button disabled={isBusy} onClick={() => void runRead(true)}>
             重新读取
           </Button>
@@ -1201,6 +1209,7 @@ function WorkbenchMemoryWorkspace({
 export function WorkbenchMemory({
   port,
   rules,
+  team,
   scope,
   active,
   onDirtyChange,
@@ -1224,9 +1233,39 @@ export function WorkbenchMemory({
       key={validatedScope.value}
       port={port}
       rules={rules}
+      team={team}
       scope={validatedScope.value}
       visible={visible}
       onDirtyChange={onDirtyChange}
     />
+  );
+}
+
+function TeamEntry({
+  port,
+  scope,
+  disabled,
+}: {
+  port: WorkbenchTeamPort;
+  scope: string;
+  disabled: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const origin = useRef<HTMLButtonElement>(null);
+  return (
+    <>
+      <Button ref={origin} disabled={disabled} onClick={() => setOpen(true)}>
+        团队规范与撤权
+      </Button>
+      <Dialog
+        open={open}
+        originRef={origin}
+        title="团队规范与撤权"
+        size="wide"
+        onOpenChange={setOpen}
+      >
+        {open && <WorkbenchTeam scope={scope} active={open} port={port} />}
+      </Dialog>
+    </>
   );
 }

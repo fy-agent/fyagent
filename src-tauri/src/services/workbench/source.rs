@@ -37,7 +37,17 @@ impl Workspace {
         if !self.active() {
             return Err(Stale);
         }
-        Ok(workbench_source(&self.db).map(|src| {
+        let policy = self.team_policy()?;
+        let Some(src) = workbench_source(&self.db) else {
+            return Ok(None);
+        };
+        if policy
+            .authorize("codex", &src.id, &src.origin, false)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some({
             let official = src.origin == "https://api.openai.com";
             Summary {
                 agent_id: "codex",
@@ -55,7 +65,7 @@ impl Workspace {
                 source_id: src.id,
                 model_id: src.model,
                 base_url: src.origin,
-                revision: src.revision,
+                revision: policy.revision(&src.revision),
                 is_local_model: false,
             }
         }))
@@ -70,7 +80,9 @@ impl Workspace {
         deadline: Instant,
     ) -> Result<(String, String)> {
         let target = workbench_source(&self.db).ok_or(Unavailable)?;
-        if target.revision != revision || !self.active() {
+        let policy = self.team_policy()?;
+        policy.authorize("codex", &target.id, &target.origin, rewrite)?;
+        if policy.revision(&target.revision) != revision || !self.active() {
             return Err(SourceChanged);
         }
         let mut body = json!({"input":text,"model":target.model,"store":false,"stream":false});
@@ -86,6 +98,9 @@ impl Workspace {
         }
         if Instant::now() >= deadline {
             return Err(Expired);
+        }
+        if self.team_policy()?.stamp != policy.stamp {
+            return Err(Stale);
         }
         // Never replay on read errors, timeouts or an ambiguous status.
         let response = tokio::time::timeout_at(deadline.into(), async {

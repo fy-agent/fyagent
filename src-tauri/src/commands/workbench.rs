@@ -180,6 +180,10 @@ pub(crate) async fn generate_selection_rewrite(
     request: ConfirmRequest,
 ) -> Result<Snapshot> {
     run(window, scope, move |window, host, ctx| {
+        let _dispatch = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
         host.generate(&ctx, focus(&window, true)?, request)
     })
     .await
@@ -406,6 +410,74 @@ pub(crate) async fn import_workbench_method(
             focus(&window, false)?,
             &file.into_path().map_err(|_| UnsafeInput)?,
         )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn read_workbench_team(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<Value> {
+    run(window, scope, move |_, host, ctx| {
+        let _gate = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        ctx.read_team()
+    })
+    .await
+}
+#[tauri::command]
+pub(crate) async fn preview_team_package(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<Value> {
+    run(window, scope, move |window, host, ctx| {
+        focus(&window, false)?;
+        let Some(file) = window
+            .dialog()
+            .file()
+            .add_filter("团队规范", &["json"])
+            .blocking_pick_file()
+        else {
+            return Ok(Value::Null);
+        };
+        ctx.preview_team(
+            host,
+            focus(&window, false)?,
+            &file.into_path().map_err(|_| UnsafeInput)?,
+        )
+    })
+    .await
+}
+#[tauri::command]
+pub(crate) async fn accept_team_package(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: team::Accept,
+) -> Result<Value> {
+    run(window, scope, move |window, host, ctx| {
+        let _gate = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        ctx.accept_team(host, focus(&window, false)?, request)
+    })
+    .await
+}
+#[tauri::command]
+pub(crate) async fn revoke_workbench_team(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: team::Revoke,
+) -> Result<Value> {
+    run(window, scope, move |window, host, ctx| {
+        let _gate = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        ctx.revoke_team(focus(&window, false)?, request)
     })
     .await
 }

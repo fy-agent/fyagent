@@ -1854,7 +1854,11 @@ pub fn run() {
                 let Ok(_project)=host.project_gate.read() else{return;};
                 let Ok(_review)=host.review_gate.lock() else{return;};
                 let db=recovery_app.state::<AppState>().db.clone();
-                if services::workbench::Workspace::open(db).and_then(|ctx|ctx.resume_cleanup()).is_err(){
+                if services::workbench::Workspace::open(db).and_then(|ctx|{
+                    let team=ctx.read_team();
+                    ctx.resume_cleanup()?;
+                    team.map(|_|())
+                }).is_err(){
                     log::warn!("workbench_cleanup_pending");
                 }
             });
@@ -2445,6 +2449,10 @@ pub fn run() {
             commands::preview_method_export,
             commands::export_workbench_method,
             commands::import_workbench_method,
+            commands::read_workbench_team,
+            commands::preview_team_package,
+            commands::accept_team_package,
+            commands::revoke_workbench_team,
             commands::read_tool_catalog,
             commands::probe_tool_catalog,
             commands::update_workbench_memory,

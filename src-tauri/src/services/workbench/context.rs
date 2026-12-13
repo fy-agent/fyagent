@@ -51,13 +51,14 @@ impl Workspace {
         let doc = self.load_memory()?;
         let id = self.id.to_string();
         let excluded: BTreeSet<_> = req.excluded_ids.iter().map(Uuid::to_string).collect();
+        let team = self.team_policy()?;
         let context = policy::Context {
             project_id: Some(&id),
             agent: "codex",
             now: chrono::Utc::now().timestamp(),
             excluded: &excluded,
             prefer_project: &req.prefer_project,
-            team: None,
+            team: team.lease(),
         };
         let inspection = policy::inspect(&doc.library.items, &doc.library.floors, &context)
             .map_err(|_| Stale)?;
@@ -107,6 +108,7 @@ impl Workspace {
                     self.scope,
                     self.id,
                     doc.revision,
+                    team.stamp,
                     &req.prompt_text,
                     &source.revision,
                     &req.excluded_ids,

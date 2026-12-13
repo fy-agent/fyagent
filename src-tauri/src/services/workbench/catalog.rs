@@ -50,6 +50,7 @@ struct Library {
 struct Ticket {
     issued: Instant,
     scope: Option<Uuid>,
+    authority: Option<Uuid>,
     reviewed: policy::Snapshot,
 }
 #[derive(Default)]
@@ -162,7 +163,9 @@ impl Workspace {
         if !self.active() {
             return Err(Stale);
         }
+        let team = self.team_policy()?;
         let token = if info.supports_catalog {
+            team.authorize("fyagent", id, destination(server).ok_or(Stale)?, false)?;
             let token = Uuid::new_v4();
             let mut pending = host.catalog_tickets.lock().map_err(|_| Storage)?;
             pending.0.retain(|_, t| {
@@ -178,6 +181,7 @@ impl Workspace {
                 Ticket {
                     issued: Instant::now(),
                     scope: self.scope,
+                    authority: team.stamp,
                     reviewed: snapshot(self, server, now + TICKET_LIFETIME.as_millis() as i64),
                 },
             );
@@ -209,6 +213,13 @@ impl Workspace {
             .get_mcp_server(&req.server_id)
             .map_err(storage)?
             .ok_or(Unavailable)?;
+        let team = self.team_policy()?;
+        if ticket.authority != team.stamp {
+            return Err(Stale);
+        }
+        let origin = destination(&server).ok_or(Stale)?;
+        team.authorize("fyagent", &server.id, origin, false)?;
+        let bans = team.catalog_bans(origin);
         let live = snapshot(self, &server, ticket.reviewed.expires_at);
         let now = chrono::Utc::now().timestamp_millis();
         // This connection carries no configuration values, client environment,
@@ -218,7 +229,7 @@ impl Workspace {
             now,
             revoked: false,
             isolated: true,
-            bans: Some(&[]),
+            bans: Some(&bans),
             active: Some(&[]),
         };
         let confirmation = req.token.to_string();
@@ -250,7 +261,8 @@ impl Workspace {
             .get_mcp_server(&req.server_id)
             .map_err(storage)?
             .ok_or(Stale)?;
-        if list::source_digest(&fresh) != *digest
+        if self.team_policy()?.stamp != ticket.authority
+            || list::source_digest(&fresh) != *digest
             || !current(&f)
             || report.source_digest != *digest
             || !self.active()

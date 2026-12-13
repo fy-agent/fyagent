@@ -1,0 +1,211 @@
+use super::super::tests::{main_focus, workspace};
+use super::*;
+use crate::config::TestHomeGuard;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn signed(
+    seed: u8,
+    org: Uuid,
+    generation: u64,
+    expires: u64,
+    revoked: bool,
+    blocked: bool,
+) -> Vec<u8> {
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+    let mut body = json!({"schema":1,"organizationId":org,"generation":generation,"issuedAtMs":now()-120_000,"expiresAtMs":expires,"revoked":revoked,"rules":[],"bans":[]});
+    if !revoked {
+        body["rules"] =
+            json!([{"id":Uuid::new_v4(),"key":"保密","text":"勿包含姓名","required":true}]);
+        if blocked {
+            body["bans"] = json!([{"kind":"external","target":null,"tool":null}]);
+        }
+    }
+    let content = body.to_string();
+    let sig = pair.sign(&[verified::DOMAIN, content.as_bytes()].concat());
+    serde_json::to_vec(&json!({"publicKey":hex(pair.public_key().as_ref()),"signature":hex(sig.as_ref()),"content":content})).unwrap()
+}
+fn review(w: &Workspace, host: &Host, b: &[u8]) -> Result<Accept> {
+    let p = w.preview_bytes(host, &main_focus(), b, now())?;
+    Ok(Accept {
+        token: serde_json::from_value(p["token"].clone()).unwrap(),
+        fingerprint: p["proposed"]["fingerprint"].as_str().unwrap().into(),
+    })
+}
+fn apply(w: &Workspace, host: &Host, b: &[u8]) -> Result<Value> {
+    w.accept_team(host, main_focus(), review(w, host, b)?)
+}
+#[test]
+#[serial_test::serial]
+fn team516_verified_import_is_not_an_execution_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let org = Uuid::new_v4();
+    let expires = now() + 60000;
+    let active = signed(1, org, 1, expires, false, false);
+    let mut wrong = review(&w, &host, &active).unwrap();
+    let token = wrong.token;
+    let right = std::mem::replace(&mut wrong.fingerprint, "0".repeat(64));
+    assert!(w.accept_team(&host, main_focus(), wrong).is_err());
+    assert!(w
+        .accept_team(
+            &host,
+            main_focus(),
+            Accept {
+                token,
+                fingerprint: right
+            }
+        )
+        .is_err());
+    assert_eq!(w.read_team().unwrap()["state"], "none");
+    let mut tampered: Value = serde_json::from_slice(&active).unwrap();
+    tampered["content"] = json!(format!("{} ", tampered["content"].as_str().unwrap()));
+    assert!(review(&w, &host, &serde_json::to_vec(&tampered).unwrap()).is_err());
+    assert_eq!(apply(&w, &host, &active).unwrap()["state"], "active");
+    for bytes in [
+        active,
+        signed(1, org, 2, now() - 2000, false, false),
+        signed(2, org, 2, expires, false, false),
+        signed(1, Uuid::new_v4(), 2, expires, false, false),
+    ] {
+        assert!(review(&w, &host, &bytes).is_err());
+    }
+    let source = w.source().unwrap().unwrap().revision;
+    let ctx=w.inspect_context(serde_json::from_value(json!({"promptText":"简写","sourceRevision":source,"excludedIds":[],"preferProject":[]})).unwrap()).unwrap();
+    assert_eq!(ctx["memories"][0]["scope"], "team");
+    assert_eq!(ctx["memories"][0]["required"], true);
+    assert_eq!(
+        apply(&w, &host, &signed(1, org, 2, expires, false, true)).unwrap()["state"],
+        "active"
+    );
+    assert!(w.source().is_err() || w.source().unwrap().is_none());
+}
+#[test]
+#[serial_test::serial]
+fn team516_offline_expiry_restart_and_interrupted_local_revoke_preserve_personal_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    memory::tests::add(&w, "personal", "偏好清晰");
+    w.update_methods(main_focus(),serde_json::from_value(json!({"op":"save","id":Uuid::new_v4(),"expectedRevision":0,"content":{"kind":"instruction","title":"简写","inputs":["正文"],"template":"简写 {{正文}}","shortcutTag":"简写"}})).unwrap()).unwrap();
+    let personal = w.personal_revisions().unwrap();
+    let data = || {
+        (
+            serde_json::to_vec(&w.load_memory().unwrap().library).unwrap(),
+            serde_json::to_vec(&w.book().unwrap().value).unwrap(),
+        )
+    };
+    let before = data();
+    let org = Uuid::new_v4();
+    let expires = now() + 60000;
+    let active = signed(3, org, 1, expires, false, false);
+    apply(&w, &host, &active).unwrap();
+    let after = Workspace::open(w.db.clone()).unwrap();
+    let view = after.team_at(expires).unwrap();
+    assert_eq!(view["state"], "expired");
+    assert_eq!(view["rules"], json!([]));
+    assert!(review(&after, &host, &active).is_err());
+    apply(
+        &after,
+        &host,
+        &signed(3, org, 2, expires + 60000, false, false),
+    )
+    .unwrap();
+    let pending = after.authority().unwrap();
+    let mut head = pending.value.unwrap();
+    head.state = State::Pending;
+    head.generation += 1;
+    store::write(&after.team_key(), pending.stamp, &Some(&head), || true).unwrap();
+    let restarted = Workspace::open(w.db.clone()).unwrap();
+    assert_eq!(restarted.read_team().unwrap()["state"], "revoked");
+    assert!(store::read::<Option<Envelope>>(&head.path(&w))
+        .unwrap()
+        .value
+        .is_none());
+    assert!(review(
+        &w,
+        &host,
+        &signed(3, org, 4, expires + 120000, false, false)
+    )
+    .is_err());
+    assert_eq!(personal, w.personal_revisions().unwrap());
+    assert_eq!(before, data());
+}
+
+// Independently generated with Node's Ed25519 implementation. The fixed
+// instant is inside the signed interval, not a bypass of expiry checking.
+#[test]
+#[serial_test::serial]
+fn team516_independent_wire_import_and_signed_revocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let fixtures: Value = serde_json::from_str(include_str!("tests/interop.json")).unwrap();
+    let fingerprint = "00f8ab4591b0ac2dd4603d9dc4bf811901dbdd889e398bdc5a65919271fff55e";
+    let preview = |name: &str| {
+        let path = tmp.path().join(format!("{name}.json"));
+        std::fs::write(&path, serde_json::to_vec(&fixtures[name]).unwrap()).unwrap();
+        w.preview_team(&host, main_focus(), &path)
+    };
+    let install = |name: &str| {
+        let p = preview(name).unwrap();
+        assert_eq!(p["firstTrust"], name == "active");
+        assert_eq!(p["proposed"]["fingerprint"], fingerprint);
+        let token = serde_json::from_value(p["token"].clone()).unwrap();
+        w.accept_team(
+            &host,
+            main_focus(),
+            Accept {
+                token,
+                fingerprint: fingerprint.into(),
+            },
+        )
+        .unwrap()
+    };
+    with_clock(1_797_145_760_000, || {
+        assert_eq!(install("active")["generation"], 1);
+        assert!(w.source().unwrap().is_none());
+        for name in ["expired", "tampered", "replacement-key"] {
+            assert!(preview(name).is_err(), "{name}");
+            assert_eq!(w.read_team().unwrap()["generation"], 1);
+        }
+        assert_eq!(install("update")["generation"], 2);
+        assert!(preview("active").is_err());
+        assert_eq!(install("revoke")["state"], "revoked");
+        assert!(preview("update").is_err());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn team516_manual_revoke_requires_current_generation_and_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let org = Uuid::new_v4();
+    apply(&w, &host, &signed(7, org, 5, now() + 60000, false, false)).unwrap();
+    let revoke = |generation, explicit_consent| {
+        w.revoke_team(
+            main_focus(),
+            Revoke {
+                organization_id: org,
+                generation,
+                explicit_consent,
+            },
+        )
+    };
+    assert!(revoke(5, false).is_err());
+    assert!(revoke(4, true).is_err());
+    let retired = revoke(5, true).unwrap();
+    assert_eq!(retired["generation"], 6);
+    assert_eq!(retired["state"], "revoked");
+    assert!(retired["rules"].as_array().unwrap().is_empty());
+    assert!(revoke(5, true).is_err());
+    assert!(w.team_policy().unwrap().lease().is_none());
+}

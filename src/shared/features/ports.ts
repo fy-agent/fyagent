@@ -1,5 +1,6 @@
 import type { StateDiagnosticsPort } from "./state-diagnostics";
 import type { WorkbenchRulesPort } from "./workbench-rules";
+import type { WorkbenchTeamPort } from "./workbench-team";
 import type { WorkbenchMethodsPort } from "./workbench-methods";
 import type { ToolCatalogPort } from "./tool-catalog";
 import type { WorkbenchMemoryPort } from "./workbench-memory";
@@ -463,6 +464,7 @@ export interface FeaturePorts {
   workbenchRules: WorkbenchRulesPort;
   workbenchMemory: WorkbenchMemoryPort;
   workbenchMethods: WorkbenchMethodsPort;
+  workbenchTeam: WorkbenchTeamPort;
   toolCatalog: ToolCatalogPort;
   projectHome: ProjectHomePort;
   workbenchTask: WorkbenchTaskPort;
