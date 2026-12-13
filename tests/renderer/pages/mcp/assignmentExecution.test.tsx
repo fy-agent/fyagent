@@ -435,7 +435,7 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
     await waitFor(() => expect(lookupAssignment).toHaveBeenCalledTimes(1));
     expect(lookupAssignment).toHaveBeenCalledWith(capturedOpId);
     expect(
-      await screen.findByText(/只读核对失败，暂未确认提交状态/),
+      await screen.findByText("这次没能查到结果，请稍后再点「刷新核对」。"),
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "刷新核对" })).toBeVisible();
     expect(assign).toHaveBeenCalledTimes(1);

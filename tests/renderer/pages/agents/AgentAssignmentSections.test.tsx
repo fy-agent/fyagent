@@ -42,7 +42,13 @@ afterEach(() => {
 });
 
 describe("AgentSkillsSection error reporting and recovery state", () => {
-  it.each(["mutation error", "plain rejection", "read failure", "mismatch"])(
+  it.each([
+    "mutation error",
+    "plain rejection",
+    "read failure",
+    "mismatch",
+    "still pending",
+  ])(
     "keeps %s locked pending verification and omits private backend details",
     async (failure) => {
       const user = userEvent.setup();
@@ -64,9 +70,21 @@ describe("AgentSkillsSection error reporting and recovery state", () => {
         },
       );
       ports.changeSnapshots.assign = assign;
-      ports.changeSnapshots.lookupAssignment = vi
-        .fn()
-        .mockRejectedValue(new Error("PRIVATE-SENTINEL"));
+      ports.changeSnapshots.lookupAssignment = vi.fn<
+        typeof ports.changeSnapshots.lookupAssignment
+      >(async (operationId) => {
+        if (failure !== "still pending") throw new Error("PRIVATE-SENTINEL");
+        return {
+          operationId,
+          snapshotId: null,
+          submittedCount: 1,
+          confirmedNetChangedCount: 0,
+          pendingVerificationCount: 1,
+          conflictCount: 0,
+          failedCount: 0,
+          items: [{ id: "skill-test", status: "pending_verification" }],
+        };
+      });
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
       });
@@ -101,7 +119,18 @@ describe("AgentSkillsSection error reporting and recovery state", () => {
       );
       expect(assign).toHaveBeenCalledTimes(1);
       expect(ports.changeSnapshots.lookupAssignment).toHaveBeenCalledTimes(1);
-      expect(await screen.findByText(/只读核对失败/)).toBeVisible();
+      expect(
+        screen.getByText(
+          failure === "still pending"
+            ? "结果还没确认，请稍后再点「刷新核对」。"
+            : "这次没能查到结果，请稍后再点「刷新核对」。",
+        ),
+      ).toBeVisible();
+      expect(toggle).toBeDisabled();
+      expect(document.body.textContent?.match(/锁定/g)).toHaveLength(1);
+      expect(document.body).not.toHaveTextContent(
+        /只读核对|严禁自动重试|提交状态/,
+      );
       expect(document.body).toHaveTextContent(/锁定.*不会重复/);
       expect(document.body).not.toHaveTextContent("PRIVATE-SENTINEL");
       expect(document.body).not.toHaveTextContent(

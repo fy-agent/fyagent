@@ -1271,7 +1271,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         if (stillPending > 0) {
           setServerFeedback(serverId, {
             tone: "warning",
-            text: "只读核对已完成，但暂未确认最终状态，相关开关仍保持锁定，请稍后再次点击「刷新核对」。",
+            text: "结果还没确认，请稍后再点「刷新核对」。",
           });
         } else if (
           resolvedPreconfigured > 0 &&
@@ -1303,7 +1303,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
       } catch {
         setServerFeedback(serverId, {
           tone: "warning",
-          text: "只读核对失败，暂未确认提交状态；相关开关仍保持锁定，请稍后再次点击「刷新核对」，严禁自动重试写入。",
+          text: "这次没能查到结果，请稍后再点「刷新核对」。",
         });
       } finally {
         try {
