@@ -7041,6 +7041,36 @@ model_catalog_json = "fyagent-model-catalog.json"
     }
 
     #[test]
+    fn quick_setup515_preserves_inline_comments_when_patching_approved_fields() {
+        let old = r#"model_provider = 'custom' # target
+model = 'old' # UI hint
+[model_providers.custom]
+name = 'Original' # local label
+base_url = 'https://old.test/v1' # local route
+wire_api = 'responses' # protocol
+"#;
+        let desired = r#"model_provider = "custom"
+model = "new"
+[model_providers.custom]
+name = "New"
+base_url = "https://new.test/v1"
+wire_api = "responses"
+"#;
+        let written = patch_codex_quick_setup_live_config(old, desired).unwrap();
+        let actual: toml::Value = toml::from_str(&written).unwrap();
+        assert_eq!(actual, toml::from_str::<toml::Value>(desired).unwrap());
+        for comment in [
+            "# UI hint",
+            "# local route",
+            "# local label",
+            "# protocol",
+            "# target",
+        ] {
+            assert_eq!(written.matches(comment).count(), 1, "lost {comment}");
+        }
+    }
+
+    #[test]
     fn read_limited_string_rejects_oversized_file() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("huge.json");
