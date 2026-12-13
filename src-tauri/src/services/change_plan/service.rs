@@ -3392,6 +3392,45 @@ mod tests {
 
     #[test]
     #[serial]
+    fn codex515_external_edit_during_publication_cannot_attest_restoration() {
+        use crate::mode::operation::failpoint;
+        let (_home, _guard, _db, state, _, target) = setup_switch_state();
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let changed = format!(
+            "{}\n[tui]\nspinner = 'dots'\n",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        let (file, contents) = (path.clone(), changed.clone());
+        failpoint::on_before_publish(Some(Box::new(move |at, _| {
+            if at == 0 {
+                std::fs::write(&file, &contents).unwrap();
+            }
+        })));
+        let result = ChangePlanService::apply_codex_switch_at_with_writer(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            101,
+            |id| switch_test_target(&state, id),
+        );
+        failpoint::on_before_publish(None);
+        let job = result.unwrap().job.unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap() == changed);
+        assert_eq!(job.status, ChangeJobStatus::Failed);
+        assert_ne!(
+            job.result_code,
+            ChangeResultCode::WriterFailedBaselineRestored
+        );
+        assert!(!job
+            .steps
+            .iter()
+            .any(|step| step.status == ChangeStepStatus::Compensated));
+        assert_ne!(job.recovery_state, RecoveryState::Succeeded);
+    }
+
+    #[test]
+    #[serial]
     fn codex515_parser_rejection_also_retires_the_review() {
         let (_home, _guard, db, state, _, target) = setup_switch_state();
         let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
@@ -5608,6 +5647,21 @@ args = ["also local"]
         .unwrap();
         assert_eq!(outcome.error_code, Some(ChangePlanErrorCode::Stale));
         assert_eq!(writer_calls.load(Ordering::SeqCst), 0);
+        assert!(clone_upsert_draft(&plan.plan_id).unwrap().is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn codex515_evicted_review_discards_its_private_draft() {
+        let (_home, _guard, _db, state, _, target) = setup_switch_state();
+        let mut intended = provider(QUICK_SETUP_CODEX_PROVIDER_ID, "Gateway", "gpt-upsert");
+        intended.category = Some("custom".to_string());
+        let plan = ChangePlanService::plan_codex_upsert(&state, intended).unwrap();
+        assert!(clone_upsert_draft(&plan.plan_id).unwrap().is_some());
+        for _ in 0..32 {
+            ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+        }
+        assert!(clone_upsert_draft(&plan.plan_id).unwrap().is_none());
     }
 
     #[test]
