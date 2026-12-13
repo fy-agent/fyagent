@@ -1454,3 +1454,6 @@ fn receipt508_pending_assignment_blocks_old_and_new_mcp_entries_until_review() {
         1
     );
 }
+
+#[path = "mcp_assignment_restart_tests.rs"]
+mod assignment_restart_tests;
