@@ -63,6 +63,19 @@ async fn catalog514_one_use_project_consent_real_loopback_and_persistent_schema_
         )
     };
     let first = w.catalog(&host, "fixture").unwrap();
+    // A matrix read must not spend, revoke or mint the user's probe ticket.
+    let projection = |context: &Workspace, expected: &str| {
+        let view = context.catalog_drift().unwrap();
+        let entries = view["entries"].as_array().unwrap();
+        assert_eq!(view["scope"], json!(context.scope));
+        assert_eq!(view.as_object().unwrap().len(), 2);
+        assert_eq!(
+            entries.iter().find(|e| e["serverId"] == "fixture").unwrap(),
+            &json!({"serverId":"fixture","state":expected})
+        );
+        assert!(!view.to_string().contains("synthetic-marker"));
+    };
+    projection(&w, "unknown");
     assert_eq!(first["state"], "unverified");
     assert_eq!(first["destination"], url.strip_suffix("/mcp").unwrap());
     assert!(first["budget"]["single"].is_null());
@@ -71,6 +84,7 @@ async fn catalog514_one_use_project_consent_real_loopback_and_persistent_schema_
     assert!(rx.try_recv().is_err());
     let checked = probe(&host, token(&first), true).unwrap();
     assert_eq!(checked["state"], "verified", "{checked}");
+    projection(&w, "current");
     assert_eq!(checked["report"]["toolCount"], 2);
     assert_eq!(
         checked["budget"]["single"],
@@ -101,6 +115,7 @@ async fn catalog514_one_use_project_consent_real_loopback_and_persistent_schema_
     let mut other = w.clone();
     other.id = Uuid::new_v4();
     other.scope = Some(Uuid::new_v4());
+    projection(&other, "unknown");
     let fresh = other.catalog(&host, "fixture").unwrap();
     let check = other
         .probe_catalog(
@@ -114,6 +129,8 @@ async fn catalog514_one_use_project_consent_real_loopback_and_persistent_schema_
         )
         .unwrap();
     assert_eq!(check["state"], "schema_changed");
+    projection(&w, "changed");
+    projection(&other, "changed");
     let checked = w.catalog(&host, "fixture").unwrap();
     assert_eq!(checked["state"], "schema_changed");
     assert!(checked["budget"]["single"].is_null());
@@ -153,6 +170,7 @@ async fn catalog514_one_use_project_consent_real_loopback_and_persistent_schema_
     assert!(probe(&host, token(&reread), true).is_err());
     let invalidated = w.catalog(&host, "fixture").unwrap();
     assert_eq!(invalidated["state"], "source_changed");
+    projection(&w, "changed");
     assert!(invalidated["report"].is_null());
     assert!(invalidated["budget"]["single"].is_null());
     assert!(invalidated["token"].is_null());
