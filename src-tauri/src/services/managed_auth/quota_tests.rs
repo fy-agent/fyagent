@@ -717,6 +717,18 @@ fn quota_server_cooldown_blocks_only_the_bound_grant_without_blind_retries() {
         stale.reason_code,
         Some(ManagedAuthReasonCode::RefreshRateLimited)
     );
+    // A shorter local pause ending cannot cancel the server's quota window.
+    service
+        .publish_grant_state(
+            &a,
+            GrantState::Active,
+            GrantState::Cooling {
+                retry_at: chrono::Utc::now().timestamp() - 1,
+                attempts: 1,
+                server: false,
+            },
+        )
+        .unwrap();
     let cached = rt
         .block_on(service.get_account_quota_with(&a.identity_id, |_| async {
             panic!("cooldown must not query")
@@ -762,7 +774,7 @@ fn quota_deleted_during_refresh_cannot_restore_a_reading_or_a_tray_label() {
     assert_eq!(service.tray_quota_summary(provider, "removed"), None);
 }
 
-fn quota_access_failure(server: bool) {
+fn quota_access_failure(server: bool, manual: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (service, _dir) = service();
     let c = seed_proxy(
@@ -830,21 +842,40 @@ fn quota_access_failure(server: bool) {
     assert!(account.quota_summary.unwrap().contains("已过时"));
     // A rejected access token may still have time left on its clock. The
     // first request after the pause must renew it rather than reuse it.
-    let old = fence::read_state(&service.secrets, &c).unwrap();
-    let GrantState::Cooling { attempts, .. } = old else {
-        panic!("expected an active pause")
-    };
-    service
-        .publish_grant_state(
-            &c,
-            old,
-            GrantState::Cooling {
-                retry_at: chrono::Utc::now().timestamp() - 1,
-                attempts,
-                server,
-            },
-        )
-        .unwrap();
+    if manual {
+        let connection = service
+            .overview()
+            .connections
+            .into_iter()
+            .find(|c| c.consumer == ManagedAuthConsumer::FyagentProxy)
+            .unwrap();
+        assert!(connection
+            .reason_codes
+            .contains(&ManagedAuthReasonCode::RefreshPaused));
+        let request = ManagedAuthConnectionActionRequest {
+            connection_id: connection.connection_id,
+            expected_revision: connection.revision,
+            action: ManagedAuthConnectionAction::Refresh,
+            account_id: None,
+        };
+        service.apply_connection_action(&request, None).unwrap();
+    } else {
+        let old = fence::read_state(&service.secrets, &c).unwrap();
+        let GrantState::Cooling { attempts, .. } = old else {
+            panic!("expected an active pause")
+        };
+        service
+            .publish_grant_state(
+                &c,
+                old,
+                GrantState::Cooling {
+                    retry_at: chrono::Utc::now().timestamp() - 1,
+                    attempts,
+                    server,
+                },
+            )
+            .unwrap();
+    }
     let resumed = rt
         .block_on(service.observe_quota_using(
             &c.identity_id,
@@ -874,13 +905,18 @@ fn quota_access_failure(server: bool) {
 }
 
 #[test]
+fn quota_manual_resume_renews_rejected_access_before_reuse() {
+    quota_access_failure(false, true);
+}
+
+#[test]
 fn quota_preserves_windows_when_access_refresh_returns_429() {
-    quota_access_failure(true);
+    quota_access_failure(true, false);
 }
 
 #[test]
 fn quota_preserves_windows_when_access_refresh_temporarily_fails() {
-    quota_access_failure(false);
+    quota_access_failure(false, false);
 }
 
 #[test]
