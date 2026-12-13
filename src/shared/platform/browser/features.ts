@@ -581,6 +581,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       installOfficialNpm: rejectNativeOnly,
       installNative: rejectNativeOnly,
     },
+    workbenchContext: { inspect: rejectNativeOnly },
     projectHome: {
       read: rejectNativeOnly,
       create: rejectNativeOnly,

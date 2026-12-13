@@ -1,0 +1,48 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  contextId,
+  contextView,
+  inspectInput,
+  type WorkbenchContextPort,
+} from "../../../features/workbench-context";
+
+export function createContextPort(): WorkbenchContextPort {
+  return {
+    async inspect(scope, request) {
+      const input = inspectInput.safeParse(request);
+      if (!contextId.safeParse(scope).success || !input.success)
+        throw new Error("unsafe_input");
+      let raw: unknown;
+      try {
+        raw = await invoke<unknown>("inspect_workbench_context", {
+          scope,
+          request: input.data,
+        });
+      } catch {
+        throw new Error("unavailable");
+      }
+      const reply = contextView.safeParse(raw);
+      if (!reply.success) throw new Error("invalid_result");
+      const v = reply.data;
+      const entries = new Map(v.memories.map((m) => [m.id, m]));
+      if (
+        v.sourceRevision !== input.data.sourceRevision ||
+        entries.size !== v.memories.length ||
+        input.data.excludedIds.some((id) => {
+          const m = entries.get(id);
+          return !m || m.required || m.selected;
+        }) ||
+        (!v.blocked &&
+          (v.sensitive ||
+            v.conflicts.length > 0 ||
+            v.memories.some(
+              (m) => (m.required && !m.selected) || (m.selected && m.sensitive),
+            ))) ||
+        (v.redactedPrompt !== null && !v.sensitive) ||
+        v.memories.some((m) => m.required && m.scope !== "team")
+      )
+        throw new Error("stale");
+      return v;
+    },
+  };
+}

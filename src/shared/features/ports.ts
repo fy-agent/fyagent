@@ -1,3 +1,4 @@
+import type { WorkbenchContextPort } from "./workbench-context";
 import type { Provider } from "../../domain/configuration/types";
 import type {
   AppModeView,
@@ -451,6 +452,7 @@ export interface FeaturePorts {
   workspaceTransfer: import("./workspace-transfer").WorkspaceTransferPort;
   settings: SettingsPort;
   tooling: GrokToolingPort;
+  workbenchContext: WorkbenchContextPort;
   projectHome: ProjectHomePort;
   workbenchTask: WorkbenchTaskPort;
 }

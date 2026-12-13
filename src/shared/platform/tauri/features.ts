@@ -1,3 +1,4 @@
+import { createContextPort } from "./feature-ports/workbenchContext";
 import { withSharedReads } from "./feature-ports/queryReads";
 import type { FeaturePorts } from "../../features/ports";
 import { createAgentAuthPort } from "./feature-ports/agentAuth";
@@ -487,6 +488,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await workspaceTransfer()).applyWslSync(...args),
     },
     tooling: createGrokToolingPort(),
+    workbenchContext: createContextPort(),
     projectHome: createProjectHomePort(),
     workbenchTask: createWorkbenchTaskPort(),
   });
