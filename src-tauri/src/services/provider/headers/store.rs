@@ -142,6 +142,21 @@ fn check(path: &Path) -> Result<(), HeaderError> {
     Ok(())
 }
 
+fn initialize_ledger(path: &Path) -> Result<(), HeaderError> {
+    config::write_backup_file(path, &[]).map_err(|_| HeaderCode::Storage.into())
+}
+
+#[test]
+fn header_creation_preserves_a_file_that_appeared_after_the_existence_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("headers.sqlite3");
+    assert!(!path.try_exists().unwrap());
+    std::fs::write(&path, b"concurrent version").unwrap();
+    let result = initialize_ledger(&path);
+    assert_eq!(std::fs::read(&path).unwrap(), b"concurrent version");
+    assert!(result.is_err());
+}
+
 pub(super) struct Store {
     pub ledger: Ledger,
     _lease: PrivateLease,
@@ -163,7 +178,7 @@ impl Store {
         let lease = private_lease(&dir).map_err(|_| HeaderCode::Storage)?;
         check(&dir)?;
         if create && !path.try_exists().map_err(|_| HeaderCode::Storage)? {
-            config::write_backup_file(&path, &[]).map_err(|_| HeaderCode::Storage)?;
+            initialize_ledger(&path)?;
         }
         check(&dir)?;
         let ledger = Ledger::open(&path, write)?;
