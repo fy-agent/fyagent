@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type Ref } from "react";
+import { useLayoutEffect, useRef, useState, type Ref } from "react";
 
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
@@ -69,7 +69,11 @@ export function ChangePlanReceipts({
   if (!active || !visible) return null;
   return (
     <ReceiptLookup
-      key={JSON.stringify([operation, current && identity(current)])}
+      key={JSON.stringify([
+        operation,
+        current?.planId,
+        current?.targetProviderId,
+      ])}
       operation={operation}
       current={current}
       buttonRef={buttonRef}
@@ -90,7 +94,21 @@ function ReceiptLookup({
   // Reject stale refreshes without retaining provider labels, jobs or draft data.
   const seen = useRef(new Map<string, Identity>());
   const [view, setView] = useState<View | null>(null);
-  useEffect(
+  const latest = useRef(current);
+  useLayoutEffect(() => {
+    latest.current = current;
+    if (!current || !("jobId" in current)) return;
+    // An exact read can outlive both plan admission and a newer job event.
+    // Neither a late prop nor a fallback to the plan can lower either bound.
+    const prior = seen.current.get(current.planId);
+    if (prior?.jobId && prior.jobId !== current.jobId) return;
+    seen.current.set(current.planId, {
+      ...identity(current),
+      revision: Math.max(prior?.revision ?? 0, current.revision),
+      eventSeq: Math.max(prior?.eventSeq ?? 0, current.eventSeq),
+    });
+  }, [current]);
+  useLayoutEffect(
     () => () => {
       serial.current++;
     },
@@ -118,13 +136,14 @@ function ReceiptLookup({
     try {
       const page = await ports.changePlans.readChangePlanReceipts(input);
       if (attempt !== serial.current) return;
+      const expected = latest.current;
       const rows = page.items.map(presentPlanReceipt);
       if (
         (selected && rows.length > 1) ||
         page.items.some(
           (item) =>
             item.operation !== operation ||
-            (current && !matchesChangeJob(item.job, current)),
+            (expected && !matchesChangeJob(item.job, expected)),
         ) ||
         rows.some((row) => {
           const previous = seen.current.get(row.planId);
@@ -148,6 +167,16 @@ function ReceiptLookup({
     }
   };
 
+  // Invalidate the old result in place, preserving the dialog and the user's
+  // current focus. A new read must still be requested explicitly.
+  if (
+    current &&
+    view &&
+    typeof view.result === "object" &&
+    view.result.rows.some((row) => !matches(row, current))
+  ) {
+    setView({ ...view, result: "failed" });
+  }
   const result = view?.result;
   const rows = typeof result === "object" ? result.rows : [];
   const next = typeof result === "object" ? result.next : null;

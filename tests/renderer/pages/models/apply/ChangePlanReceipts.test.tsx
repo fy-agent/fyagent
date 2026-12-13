@@ -222,6 +222,93 @@ describe("read-only receipt selection and isolation", () => {
     expect(terminal).not.toHaveBeenCalled();
   });
 
+  it("keeps the pending dialog open across plan admission and rejects replies older than its current execution", async () => {
+    const { ports, read, apply, get, terminal } = setup();
+    let reply!: (value: unknown) => void;
+    read.mockReturnValueOnce(
+      new Promise((done) => {
+        reply = done;
+      }),
+    );
+    const renderLookup = (value: typeof changePlanWire | ChangeJobSnapshot) => (
+      <FeatureProvider ports={ports}>
+        <ChangePlanReceipts active operation={operation} current={value} />
+      </FeatureProvider>
+    );
+    const { rerender } = render(renderLookup(changePlanWire));
+    const trigger = screen.getByRole("button", { name: "查看本次结果" });
+    await click("查看本次结果");
+    const dialog = await screen.findByRole("dialog");
+    const pending = await screen.findByText("正在读取记录…");
+    await waitFor(() => expect(pending).toHaveFocus());
+    const newer = {
+      ...job,
+      revision: job.revision + 2,
+      eventSeq: job.eventSeq + 2,
+    };
+    rerender(renderLookup({ ...job, status: "running" }));
+    rerender(renderLookup(newer));
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    expect(pending).toHaveFocus();
+    expect(read).toHaveBeenCalledOnce();
+    await act(async () => reply(exact));
+    await screen.findByText(/无法核对记录/);
+    expect(screen.queryByText("已保存到本机")).toBeNull();
+    rerender(renderLookup(changePlanWire));
+    for (const stale of [
+      { ...newer, revision: newer.revision - 1, eventSeq: newer.eventSeq + 1 },
+      { ...newer, revision: newer.revision + 1, eventSeq: newer.eventSeq - 1 },
+      { ...newer, jobId: "different", executionId: "different" },
+    ]) {
+      read.mockResolvedValueOnce({
+        ...exact,
+        items: [{ ...current, job: stale }],
+      });
+      await click("刷新记录");
+      await screen.findByText(/无法核对记录/);
+      expect(screen.queryByText("已保存到本机")).toBeNull();
+    }
+    read.mockResolvedValueOnce({
+      ...exact,
+      items: [{ ...current, job: newer }],
+    });
+    await click("刷新记录");
+    await screen.findByText("已保存到本机");
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(read.mock.calls).toEqual(
+      Array.from({ length: 5 }, () => [{ operation, planId: job.planId }]),
+    );
+    for (const fn of [apply, get, terminal]) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("withdraws an out-of-date row without losing the focused action or reopening a closed dialog", async () => {
+    const { ports, read, apply } = setup();
+    read.mockResolvedValue(exact);
+    const lookup = (value: ChangeJobSnapshot) => (
+      <FeatureProvider ports={ports}>
+        <ChangePlanReceipts active operation={operation} current={value} />
+      </FeatureProvider>
+    );
+    const { rerender } = render(lookup(job));
+    await click("查看本次结果");
+    await screen.findByText("已保存到本机");
+    const refresh = screen.getByRole("button", { name: "刷新记录" });
+    refresh.focus();
+    rerender(lookup({ ...job, eventSeq: job.eventSeq + 1 }));
+    expect(refresh).toHaveFocus();
+    expect(screen.getByText(/无法核对记录/)).toBeVisible();
+    expect(screen.queryByText("已保存到本机")).toBeNull();
+    rerender(lookup(job));
+    expect(screen.queryByText("已保存到本机")).toBeNull();
+    expect(read).toHaveBeenCalledOnce();
+    rerender(lookup(other.job));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(read).toHaveBeenCalledOnce();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it("reads older pages, checks the selected plan again and returns to the same page", async () => {
     const { read, source, apply, get } = setup();
     const items = Array.from({ length: 10 }, (_, i) => ({
