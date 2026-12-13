@@ -4011,6 +4011,69 @@ mod tests {
 
     #[test]
     #[serial]
+    fn codex515_quick_switch_keeps_reconfirmed_mcp_edits_even_for_known_servers() {
+        let (_home, _guard, db, state, _, _) = setup_switch_state();
+        let quick = provider("fyagent-v2-quick-setup-codex", "FyAgent Codex", "gpt-quick");
+        db.save_provider("codex", &quick).unwrap();
+        for (id, enabled) in [("demo", true), ("paused", false)] {
+            db.save_mcp_server(
+                &serde_json::from_value(json!({
+                    "id": id, "name": id, "apps": {"codex": enabled},
+                    "server": {"command": "echo", "args": ["database"]}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &quick.id, 100).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let extra = r#"
+[mcp_servers.demo]
+command = "echo"
+args = ["local"] # user changed this
+[mcp_servers.paused]
+command = "echo"
+args = ["also local"]
+"#;
+        std::fs::write(&path, format!("{original}{extra}")).unwrap();
+        let apply = |id: &str, digest: &str| {
+            ChangePlanService::apply_codex_switch_at_with_writer(
+                &state,
+                id,
+                digest,
+                103,
+                |target| switch_test_target(&state, target),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            apply(&plan.plan_id, &plan.plan_digest).error_code,
+            Some(ChangePlanErrorCode::RepreviewRequired)
+        );
+        let fresh = ChangePlanService::plan_codex_switch_at(&state, &quick.id, 102).unwrap();
+        assert_eq!(
+            apply(&fresh.plan_id, &fresh.plan_digest)
+                .job
+                .unwrap()
+                .status,
+            ChangeJobStatus::Succeeded
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&written).unwrap();
+        assert_eq!(
+            parsed["mcp_servers"]["demo"]["args"][0].as_str(),
+            Some("local")
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["paused"]["args"][0].as_str(),
+            Some("also local")
+        );
+        assert!(written.contains("# user changed this"));
+    }
+
+    #[test]
+    #[serial]
     fn quick_setup_target_projection_matches_targeted_live_patch_writer() {
         let (_home, _guard, db, state, current, _target) = setup_switch_state();
         let quick_setup = provider("fyagent-v2-quick-setup-codex", "FyAgent Codex", "gpt-quick");
