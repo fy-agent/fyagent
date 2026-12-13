@@ -177,7 +177,7 @@ pub(crate) fn connection_summary(
     let official_session_preserved = matches!(
         &observation.auth_state,
         CodexNativeAuthState::ChatGptKnown { .. }
-    ) && !observation.provider_route.is_official();
+    ) && (accepted || !observation.provider_route.is_official());
 
     let mut allowed_actions = vec![ManagedAuthConnectionAction::Refresh];
     if live_matches_bound {

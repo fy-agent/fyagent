@@ -68,8 +68,6 @@ struct Intent {
     after_auth: String,
     incoming: Lineage,
     outgoing: Option<Lineage>,
-    #[serde(default)]
-    external_preimage: bool,
 }
 
 impl<B: SecretBackend> ManagedAuthService<B> {
@@ -389,7 +387,6 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             after_auth: codex::revision_for_bytes(&bytes),
             incoming: Lineage::new(&target.credential),
             outgoing: outgoing.map(Lineage::new),
-            external_preimage: resolution.is_some(),
         };
         if let Some(resolution) = resolution {
             self.detach_replaced_codex(resolution, expected)?;
@@ -551,13 +548,12 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         // login was never published: the client could already have used it
         // and restored the prior file (including the logged-out state).
         if recovery
-            && intent.external_preimage
             && intent.outgoing.is_none()
             && live.auth_revision == intent.before_auth
             && (live.config_revision == intent.before_config
                 || live.config_revision == intent.after_config)
         {
-            return self.retire_uncertain_projection(intent, &rows);
+            return self.retire_uncertain_projection(intent, &rows, home, &live);
         }
         let incoming = intent.incoming.resolve(&rows)?;
         let outgoing = intent

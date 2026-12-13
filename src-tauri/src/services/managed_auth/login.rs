@@ -1353,6 +1353,7 @@ mod tests {
                 make_default: true,
             })
             .expect("proxy");
+        let token = jwt(r#"{"chatgpt_account_id":"acct-1","email":"person@example.com"}"#);
         let codex = service
             .provision_legacy_credential(LegacyCredentialInput {
                 migration_id: None,
@@ -1365,9 +1366,9 @@ mod tests {
                 login: "person@example.com".into(),
                 display_name: None,
                 avatar_url: None,
-                access_token: None,
+                access_token: Some(Zeroizing::new(token.clone())),
                 refresh_token: Some(Zeroizing::new("codex-refresh".into())),
-                id_token: None,
+                id_token: Some(Zeroizing::new(token)),
                 access_expires_at: None,
                 desired_status: CredentialStatus::Ready,
                 refresh_owner: RefreshOwner::Fyagent,
@@ -1377,6 +1378,25 @@ mod tests {
             .expect("codex");
         assert_eq!(proxy.identity_id, codex.identity_id);
         assert_ne!(proxy.credential_id, codex.credential_id);
+        // A saved grant is not a connection. Keep both identity and count
+        // assertions after a real projection into the isolated Codex home.
+        let saved = service.overview();
+        assert_eq!(saved.accounts[0].connected_consumer_count, 1);
+        let observed = saved
+            .connections
+            .iter()
+            .find(|c| c.consumer == ManagedAuthConsumer::Codex)
+            .unwrap();
+        assert!(observed.account_id.is_none());
+        let selected = service
+            .credentials_for_account(&codex.identity_id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.credential.credential_id == codex.credential_id)
+            .unwrap();
+        service
+            .apply_codex_handoff(&selected, &observed.revision, || false)
+            .unwrap();
         let overview = service.overview();
         assert_eq!(overview.accounts.len(), 1);
         let account_id = overview.accounts[0].account_id.as_str();

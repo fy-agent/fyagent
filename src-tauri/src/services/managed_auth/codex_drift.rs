@@ -67,6 +67,8 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         &self,
         intent: &Intent,
         rows: &[CredentialWithIdentity],
+        home: &Path,
+        live: &CodexManagedAuthObservation,
     ) -> Result<(), Reason> {
         let c = &rows
             .iter()
@@ -85,11 +87,33 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         original.refresh_owner = RefreshOwner::Fyagent;
         let pending = GrantState::Transferring(intent.operation);
         let state = fence::read_state(&self.secrets, &original).map_err(|_| STALE)?;
-        if c.refresh_owner == RefreshOwner::Unavailable && c.status == CredentialStatus::Ready {
+        if state == GrantState::Active
+            && c.status == CredentialStatus::Ready
+            && c.refresh_owner == RefreshOwner::Fyagent
+            && live.connection_revision() == intent.before
+        {
+            // No durable reservation was ever made. Never promote a grant
+            // based on the journal or the presence of the old file alone.
+            return fs::remove_file(self.codex_intent_path()).map_err(|_| UNKNOWN);
+        }
+        if matches!(
+            c.refresh_owner,
+            RefreshOwner::Unavailable | RefreshOwner::Fyagent
+        ) && c.status == CredentialStatus::Ready
+        {
             if state == pending {
                 self.publish_grant_state(&original, pending, GrantState::Suspended)
                     .map_err(|e| e.reason_code())?;
             } else if state != GrantState::Suspended {
+                return Err(STALE);
+            }
+            if live.config_revision != intent.before_config {
+                if c.refresh_owner != RefreshOwner::Unavailable {
+                    return Err(STALE);
+                }
+                target::restore_selector(home, &intent.before_config, &intent.after_config)?;
+            }
+            if codex::observe_codex_home(home).connection_revision() != intent.before {
                 return Err(STALE);
             }
             if !self

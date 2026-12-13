@@ -1023,7 +1023,8 @@ impl Database {
                 "UPDATE managed_auth_credentials
                 SET refresh_owner='fyagent', status='requires_reauth', updated_at=?1
              WHERE credential_id=?2 AND identity_id=?3 AND generation=?4 AND secret_ref=?5
-                AND secret_version=?6 AND status='ready' AND refresh_owner='unavailable'
+                AND secret_version=?6 AND status='ready' AND refresh_owner=?7
+                AND refresh_owner IN ('unavailable','fyagent')
                 AND purpose='codex_native' AND provider='openai' AND consumer='codex'
                 AND NOT EXISTS (SELECT 1 FROM managed_auth_connections WHERE credential_id=?2)",
                 params![
@@ -1032,7 +1033,8 @@ impl Database {
                     prior.identity_id,
                     prior.generation,
                     prior.secret_handle.secret_ref().as_str(),
-                    prior.secret_handle.version().as_str()
+                    prior.secret_handle.version().as_str(),
+                    prior.refresh_owner.as_str()
                 ],
             )
             .map_err(|e| database_error("retire uncertain Codex projection", e))?;

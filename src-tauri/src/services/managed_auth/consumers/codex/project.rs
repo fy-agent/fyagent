@@ -170,6 +170,12 @@ pub(crate) fn restore_unofficial_codex_selector(
     let Some(next) = uncomment_top_level_model_provider(&config_text) else {
         return Ok(false);
     };
+    use sha2::{Digest, Sha256};
+    let _guard = crate::config::file_restore_scope(vec![(
+        config_path.clone(),
+        Some(format!("{:x}", Sha256::digest(config_text.as_bytes()))),
+    )])
+    .map_err(|_| ManagedAuthReasonCode::OperationConflict)?;
     crate::config::atomic_write(&config_path, next.as_bytes())
         .map_err(|_| ManagedAuthReasonCode::PartialCompletion)?;
     Ok(true)
