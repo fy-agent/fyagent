@@ -4274,85 +4274,98 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(observeFirstUse).toHaveBeenCalledTimes(3);
   });
 
-  it("AC-5E deduplicates concurrent in-flight observeFirstUse without blocking task submission", async () => {
-    const user = userEvent.setup();
-    const clock: FirstUseClock = { now: () => 88_000 };
-    const observeGate = deferred<null>();
-    const observeFirstUse = vi.fn<
-      NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
-    >(() => observeGate.promise);
-    const submitTask = vi.fn<WorkbenchTaskPort["submitTask"]>(async () => ({
-      status: "completed" as const,
-      outputText: "并发观察不阻塞的真实输出",
-      modelUsed: "file-model",
-      billingDisclosure: verifiedCodexSource.billingDisclosure,
-      deliveredAtMs: 91_000,
-    }));
+  it.each(["success", "failure"] as const)(
+    "AC-5E coalesces later real input during an in-flight observation (%s) without resending a task",
+    async (outcome) => {
+      const user = userEvent.setup();
+      const clock: FirstUseClock = { now: () => 88_000 };
+      const observeGate = deferred<null>();
+      const observeFirstUse = vi
+        .fn<
+          NonNullable<ObservableWorkbenchTaskPort["observeFirstUse"]>
+        >(async () => null)
+        .mockImplementationOnce(() => observeGate.promise);
+      const submitTask = vi.fn<WorkbenchTaskPort["submitTask"]>(async () => ({
+        status: "completed" as const,
+        outputText: "并发观察不阻塞的真实输出",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 91_000,
+      }));
 
-    const taskPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
-      observeFirstUse,
-      submitTask,
-    });
-    ports.workbenchTask.forProject = () => taskPort;
-    ports.workbenchContext.inspect = vi.fn(async (_scope, request) => ({
-      digest: "b".repeat(64),
-      agentId: "codex" as const,
-      sourceRevision: request.sourceRevision,
-      modelLabel: "file-model",
-      billingDisclosure: verifiedCodexSource.billingDisclosure,
-      estimatedTokens: 20,
-      toolTokens: 0,
-      conflicts: [],
-      sensitive: false,
-      redactedPrompt: null,
-      blocked: false,
-      memories: [],
-    }));
+      const taskPort = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+        observeFirstUse,
+        submitTask,
+      });
+      ports.workbenchTask.forProject = () => taskPort;
+      ports.workbenchContext.inspect = vi.fn(async (_scope, request) => ({
+        digest: "b".repeat(64),
+        agentId: "codex" as const,
+        sourceRevision: request.sourceRevision,
+        modelLabel: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        estimatedTokens: 20,
+        toolTokens: 0,
+        conflicts: [],
+        sensitive: false,
+        redactedPrompt: null,
+        blocked: false,
+        memories: [],
+      }));
 
-    render(
-      <MemoryRouter initialEntries={["/workbench"]}>
-        <QueryClientProvider client={queryClient}>
-          <FeatureProvider ports={ports}>
-            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
-              <FirstUseGuide
-                entries={mockCatalogEntries}
-                inWorkbench
-                clock={clock}
-              />
-            </ProjectTaskScope>
-          </FeatureProvider>
-        </QueryClientProvider>
-      </MemoryRouter>,
-    );
+      render(
+        <MemoryRouter initialEntries={["/workbench"]}>
+          <QueryClientProvider client={queryClient}>
+            <FeatureProvider ports={ports}>
+              <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+                <FirstUseGuide
+                  entries={mockCatalogEntries}
+                  inWorkbench
+                  clock={clock}
+                />
+              </ProjectTaskScope>
+            </FeatureProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
 
-    expect(await screen.findByText("已就绪")).toBeVisible();
-    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
-    await user.type(textarea, "第一行继续输入");
-    expect(observeFirstUse).toHaveBeenCalledTimes(1);
+      expect(await screen.findByText("已就绪")).toBeVisible();
+      const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+      await user.type(textarea, "第一行继续输入");
+      expect(observeFirstUse).toHaveBeenCalledTimes(1);
 
-    // While observeFirstUse is still pending, user can prepare and confirm submit without waiting or duplicating
-    await user.click(screen.getByRole("button", { name: "发送任务" }));
-    const confirmRegion = await screen.findByRole("region", {
-      name: "发送前确认",
-    });
-    const confirmSend = within(confirmRegion).getByRole("button", {
-      name: "确认发送",
-    });
-    await waitFor(() => expect(confirmSend).toBeEnabled());
-    await user.click(confirmSend);
+      // While observeFirstUse is still pending, user can prepare and confirm submit without waiting or duplicating
+      await user.click(screen.getByRole("button", { name: "发送任务" }));
+      const confirmRegion = await screen.findByRole("region", {
+        name: "发送前确认",
+      });
+      const confirmSend = within(confirmRegion).getByRole("button", {
+        name: "确认发送",
+      });
+      await waitFor(() => expect(confirmSend).toBeEnabled());
+      await user.click(confirmSend);
 
-    expect(
-      await screen.findByDisplayValue("并发观察不阻塞的真实输出"),
-    ).toBeVisible();
-    expect(submitTask).toHaveBeenCalledTimes(1);
-    expect(observeFirstUse).toHaveBeenCalledTimes(1);
+      expect(
+        await screen.findByDisplayValue("并发观察不阻塞的真实输出"),
+      ).toBeVisible();
+      expect(submitTask).toHaveBeenCalledTimes(1);
+      expect(observeFirstUse).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      observeGate.resolve(null);
-    });
-    fireEvent.change(textarea, { target: { value: "完成后再编辑" } });
-    expect(observeFirstUse).toHaveBeenCalledTimes(1);
-  });
+      await act(async () => {
+        if (outcome === "failure") observeGate.reject(new Error("storage"));
+        else observeGate.resolve(null);
+      });
+      const expected = outcome === "failure" ? 2 : 1;
+      expect(observeFirstUse).toHaveBeenCalledTimes(expected);
+      expect(observeFirstUse).toHaveBeenLastCalledWith({
+        interactiveAtMs: 88_000,
+        environment: "ready",
+      });
+      fireEvent.change(textarea, { target: { value: "完成后再编辑" } });
+      expect(observeFirstUse).toHaveBeenCalledTimes(expected);
+      expect(submitTask).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("AC-5E keeps initial offline/not_installed/missing_account environment across network reconnect, install rescan, and retry after failure", async () => {
     const user = userEvent.setup();

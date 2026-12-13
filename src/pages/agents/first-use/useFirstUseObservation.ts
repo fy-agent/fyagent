@@ -18,7 +18,7 @@ interface ObservationOptions {
 interface Session {
   environment?: FirstUseEnvironmentState;
   intent: boolean;
-  sent: boolean;
+  status: "idle" | "pending" | "saved";
   visibility?: symbol;
 }
 
@@ -41,7 +41,7 @@ export function useFirstUseObservation({
 
   useLayoutEffect(() => {
     if (!enabled) return;
-    current.current = { intent: false, sent: false };
+    current.current = { intent: false, status: "idle" };
     return () => {
       current.current = null;
     };
@@ -63,7 +63,7 @@ export function useFirstUseObservation({
       if (
         !session.visibility ||
         !session.intent ||
-        session.sent ||
+        session.status !== "idle" ||
         !session.environment ||
         !port.observeFirstUse ||
         interactiveAtMs === null ||
@@ -71,17 +71,21 @@ export function useFirstUseObservation({
         !Number.isSafeInteger(interactiveAtMs)
       )
         return;
-      session.sent = true;
+      session.status = "pending";
       session.intent = false;
       try {
         await port.observeFirstUse({
           environment: session.environment,
           interactiveAtMs,
         });
+        session.status = "saved";
+        session.intent = false;
       } catch {
-        // A later real action may retry. Never delay dispatch on measurement.
-        // A replaced session owns a different object and cannot be reset here.
-        session.sent = false;
+        session.status = "idle";
+        // Coalesce later edits made during this write. A failure by itself
+        // never triggers a retry or holds up delivery of the user's task.
+        if (session.intent && session.visibility && current.current === session)
+          void observe(session);
       }
     }
     return {
@@ -100,7 +104,7 @@ export function useFirstUseObservation({
       },
       notifyRealTaskIntent() {
         const session = current.current;
-        if (!session?.visibility || session.sent) return;
+        if (!session?.visibility || session.status === "saved") return;
         session.intent = true;
         void observe(session);
       },
