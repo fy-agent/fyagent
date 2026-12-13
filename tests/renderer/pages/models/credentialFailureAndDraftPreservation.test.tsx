@@ -117,18 +117,24 @@ function renderModels(ports: FeaturePorts, target = "codex") {
 
 function assertSecretNotLeaked(queryClient: QueryClient, secret: string) {
   const queriesDump = JSON.stringify(
-    queryClient.getQueryCache().getAll().map((q) => ({
-      key: q.queryKey,
-      data: q.state.data,
-      error: q.state.error,
-    })),
+    queryClient
+      .getQueryCache()
+      .getAll()
+      .map((q) => ({
+        key: q.queryKey,
+        data: q.state.data,
+        error: q.state.error,
+      })),
   );
   const mutationsDump = JSON.stringify(
-    queryClient.getMutationCache().getAll().map((m) => ({
-      variables: m.state.variables,
-      data: m.state.data,
-      error: m.state.error,
-    })),
+    queryClient
+      .getMutationCache()
+      .getAll()
+      .map((m) => ({
+        variables: m.state.variables,
+        data: m.state.data,
+        error: m.state.error,
+      })),
   );
   expect(queriesDump).not.toContain(secret);
   expect(mutationsDump).not.toContain(secret);
@@ -240,6 +246,16 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
         }
         await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
 
+        const atFocus: (string | null)[] = [];
+        const field = screen.getByLabelText("API Key");
+        field.addEventListener("focus", () => {
+          const messageId = field.getAttribute("aria-describedby");
+          atFocus.push(
+            messageId
+              ? (document.getElementById(messageId)?.textContent ?? null)
+              : null,
+          );
+        });
         await user.click(
           screen.getByRole("button", { name: "保存并设为当前配置" }),
         );
@@ -257,6 +273,7 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
 
         if (code === "missing_api_key") {
           expect(document.activeElement).toBe(screen.getByLabelText("API Key"));
+          expect(atFocus).toContain("尚未填写 API Key，请补充后再保存。");
           // User can immediately fill API Key in place and retry without closing anything
           await user.type(screen.getByLabelText("API Key"), "sk-fixed-key-1");
           expect(
@@ -402,21 +419,21 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       let resolveReread!: (
         value: Awaited<ReturnType<FeaturePorts["providers"]["getSummary"]>>,
       ) => void;
-      ports.providers.getSummary = vi.fn<FeaturePorts["providers"]["getSummary"]>(
-        () => {
-          summaryCall += 1;
-          if (summaryCall === 1) {
-            return Promise.resolve({
-              providers: {},
-              currentId: "",
-              writeTargets: [...WRITE_TARGETS],
-            });
-          }
-          return new Promise((resolve) => {
-            resolveReread = resolve;
+      ports.providers.getSummary = vi.fn<
+        FeaturePorts["providers"]["getSummary"]
+      >(() => {
+        summaryCall += 1;
+        if (summaryCall === 1) {
+          return Promise.resolve({
+            providers: {},
+            currentId: "",
+            writeTargets: [...WRITE_TARGETS],
           });
-        },
-      );
+        }
+        return new Promise((resolve) => {
+          resolveReread = resolve;
+        });
+      });
       const job = succeededCodexJob();
       ports.changePlans.createCodexProviderUpsertPlan = vi.fn(
         async () => changePlanUpsertWire,
@@ -439,7 +456,9 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
         screen.getByRole("button", { name: "保存并设为当前配置" }),
       );
 
-      await waitFor(() => expect(ports.providers.getSummary).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(ports.providers.getSummary).toHaveBeenCalledTimes(2),
+      );
 
       // Concurrent edit while reread is still in flight
       fireEvent.change(screen.getByLabelText("API Key"), {
@@ -653,7 +672,9 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
 
       // 3. Unknown receipt -> blocks writes AND preserves API key
       const portsUnknownOc = createBrowserFeaturePorts();
-      portsUnknownOc.opencodeModels.getSnapshot = vi.fn(async () => baseSnapshot);
+      portsUnknownOc.opencodeModels.getSnapshot = vi.fn(
+        async () => baseSnapshot,
+      );
       portsUnknownOc.opencodeModels.saveModels = vi.fn().mockRejectedValueOnce(
         new WriteReceiptCommandError({
           code: "OPENCODE_WRITE_FAILED",
@@ -733,7 +754,9 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       expect(screen.getByLabelText("API Key")).toHaveValue(secret);
       assertSecretNotLeaked(getQueryClient(), secret);
 
-      await user.click(within(feedback).getByRole("button", { name: "重新验证" }));
+      await user.click(
+        within(feedback).getByRole("button", { name: "重新验证" }),
+      );
       const nextFeedback = await screen.findByTestId("workbuddy-save-feedback");
       await waitFor(() =>
         expect(nextFeedback).toHaveTextContent("受管账号连接不可用"),
@@ -808,7 +831,10 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
             connection: {
               baseUrl: "https://one.example/v1",
               modelId: "gpt-5",
-              protocol: app === "claude" ? ("anthropic" as const) : ("responses" as const),
+              protocol:
+                app === "claude"
+                  ? ("anthropic" as const)
+                  : ("responses" as const),
             },
           },
         },
