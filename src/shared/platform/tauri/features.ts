@@ -2,6 +2,7 @@ import type { FeaturePorts } from "../../features/ports";
 import { createAgentAuthPort } from "./feature-ports/agentAuth";
 import { createAgentFeaturePorts } from "./feature-ports/agents";
 import { createAgentInstallReadinessPort } from "./feature-ports/agentInstallReadiness";
+import { createCredentialVaultPort } from "./feature-ports/credentialVault";
 import { createGrokToolingPort } from "./feature-ports/grokTooling";
 import { createSimpleFeaturePorts } from "./feature-ports/simple";
 
@@ -125,6 +126,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
       saveExport: async (...args) => (await configPack()).saveExport(...args),
       cancel: async (...args) => (await configPack()).cancel(...args),
     },
+    credentialVault: createCredentialVaultPort(),
     databaseRecovery: {
       list: async () => (await databaseRecovery()).list(),
       restore: async (filename) => (await databaseRecovery()).restore(filename),
