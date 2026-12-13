@@ -42,11 +42,22 @@ async function destinationLink(page: Page, route: Route) {
 async function installBootFixture(
   page: Page,
   firstUseGuideState: "pending" | "dismissed",
+  stall:
+    | "read_workbench_project"
+    | "get_first_use_guide_state"
+    | "get_agent_catalog"
+    | null = null,
 ) {
   await installRichTauriFeatureFixture(page, { firstUseGuideState });
-  await page.addInitScript(() => {
+  await page.addInitScript((blocked) => {
+    let hold = true;
     const original = window.__TAURI_INTERNALS__.invoke;
     window.__TAURI_INTERNALS__.invoke = async (command, payload = {}) => {
+      if (hold && command === blocked) {
+        window.__FYAGENT_FEATURE_FIXTURE__.calls.push({ command, payload });
+        if (command !== "get_agent_catalog") hold = false;
+        return new Promise<never>(() => {});
+      }
       if (
         command === "read_workbench_project" ||
         command === "get_workbench_draft"
@@ -64,11 +75,66 @@ async function installBootFixture(
           ? "task"
           : document.querySelector(".fy-project-home-create-form")
             ? "projects"
-            : "loading";
+            : /暂时无法读取当前项目|暂未读取到项目数据|暂时无法读取软件列表/u.test(
+                  document.body.innerText,
+                )
+              ? "retry"
+              : "loading";
         performance.mark("boot-ready:" + surface);
       }
       return original(command, payload);
     };
+  }, stall);
+}
+
+for (const [state, command, action] of [
+  ["pending", "read_workbench_project", "重新读取项目"],
+  ["dismissed", "read_workbench_project", "重新读取"],
+  ["pending", "get_agent_catalog", "重试"],
+  ["pending", "get_first_use_guide_state", null],
+] as const) {
+  test(`production boots through a stalled ${command} with guide state ${state}`, async ({
+    page,
+  }) => {
+    await installBootFixture(page, state, command);
+    await page.goto("/#/workbench");
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            performance
+              .getEntriesByType("mark")
+              .map(({ name }) => name)
+              .filter((name) => name.startsWith("boot-ready:")),
+          ),
+        { timeout: 12_000 },
+      )
+      .toEqual([action ? "boot-ready:retry" : "boot-ready:projects"]);
+    if (action) {
+      const retry = page.getByRole("button", { name: action, exact: true });
+      await expect(retry).toBeEnabled();
+      if (command === "read_workbench_project") {
+        await retry.click();
+        if (state === "pending") {
+          await expect(
+            page.getByRole("heading", { name: "直接开始你的第一件任务" }),
+          ).toBeVisible();
+        } else {
+          await expect(
+            page.getByText("还没有项目", { exact: true }),
+          ).toBeVisible();
+        }
+      }
+    } else {
+      await expect(page.getByText("还没有项目", { exact: true })).toBeVisible();
+    }
+    const calls = await featureFixtureCalls(page);
+    expect(calls.filter((call) => call.command === command)).toHaveLength(
+      command === "get_first_use_guide_state" ? 1 : 2,
+    );
+    expect(
+      calls.some((call) => call.command === "dismiss_first_use_guide"),
+    ).toBe(false);
   });
 }
 

@@ -176,6 +176,37 @@ describe("createProjectHomePort (native Tauri port)", () => {
     invoke.mockReset();
   });
 
+  it("leaves a stalled opening read uncommitted and ignores its late reply after retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const port = createProjectHomePort();
+      let release!: (view: ProjectHomeView) => void;
+      invoke.mockReturnValueOnce(
+        new Promise<ProjectHomeView>((resolve) => {
+          release = resolve;
+        }),
+      );
+      const first = port.read();
+      const rejected = expect(first).rejects.toThrow(
+        "Project home read failed",
+      );
+      await vi.advanceTimersByTimeAsync(4_000);
+      await rejected;
+      expect(invoke).toHaveBeenCalledTimes(1);
+      invoke.mockResolvedValueOnce(makeViewB());
+      await expect(port.read()).resolves.toEqual(makeViewB());
+      release(makeViewA());
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(port.read(PROJ_A_ID)).rejects.toThrow(
+        "Project home request is invalid",
+      );
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("uses only the 7 fixed commands with strict camelCase request payloads and tracks authoritative scope/revision", async () => {
     const port = createProjectHomePort();
     const viewA = makeViewA();
