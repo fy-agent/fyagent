@@ -1236,6 +1236,61 @@ describe("Models page", () => {
       );
     });
 
+    it.each(["idle", "moved"] as const)(
+      "keeps one Codex interruption result and respects %s focus after readback",
+      async (focus) => {
+        const ports = setupPlan("codex");
+        const job: ChangeJobSnapshot = {
+          ...changeJobWire,
+          targetProviderId: changePlanUpsertWire.targetProviderId,
+          status: "failed",
+          resultCode: "interrupted_before_write",
+          recoveryState: "not_needed",
+          steps: changeJobWire.steps.map((step) =>
+            step.kind === "managed_write" || step.kind === "readback"
+              ? { ...step, status: "skipped", code: "interrupted_before_write" }
+              : { ...step, status: "succeeded" },
+          ),
+        };
+        stubCodexSavePlan(ports, job);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        vi.mocked(ports.changePlans.getChangeJob).mockImplementationOnce(
+          async () => {
+            await gate;
+            return job;
+          },
+        );
+        const confirm = await preview(ports, "codex");
+        confirm.focus();
+        fireEvent.click(confirm);
+        await waitFor(() =>
+          expect(ports.changePlans.getChangeJob).toHaveBeenCalledOnce(),
+        );
+        const other = screen.getByTestId("model-target-claude");
+        if (focus === "moved") other.focus();
+        await act(async () => release());
+        const title = await screen.findByRole("heading", {
+          name: "本次未写入配置",
+        });
+        expect.soft(screen.queryByText("未能保存设置")).toBeNull();
+        expect.soft(screen.queryByText("请检查输入后重试。")).toBeNull();
+        expect(focus === "idle" ? title : other).toHaveFocus();
+        expect(title).toHaveAccessibleDescription(
+          /核对当前配置.*重新预览并确认/,
+        );
+        expect(screen.getByLabelText("模型 ID")).toHaveValue("model-a");
+        expect(screen.getByLabelText("API Key")).toHaveValue("synthetic-key");
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+        expect(
+          ports.changePlans.createCodexProviderUpsertPlan,
+        ).toHaveBeenCalledOnce();
+        expect(screen.queryByRole("button", { name: "应用更改" })).toBeNull();
+      },
+    );
+
     it.each(["apply", "read", "running"])(
       "prevents Codex draft edits from unlocking a pending %s",
       async (stage) => {

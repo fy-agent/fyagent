@@ -1848,11 +1848,18 @@ export function ProviderPanel({
           return;
         }
         writeLock.current = false;
+        // The plan already explains the interruption. It is not a form error.
+        if (
+          job.status === "failed" &&
+          job.resultCode === "interrupted_before_write"
+        )
+          return;
         if (job.status === "failed" || job.status === "cancelled") {
           setNotice({
             tone: "error",
             title:
-              job.resultCode === "writer_failed_baseline_restored"
+              job.resultCode === "writer_failed_baseline_restored" &&
+              job.recoveryState === "succeeded"
                 ? "未能保存设置，已还原之前的状态"
                 : "未能保存设置",
             description: "请检查输入后重试。",

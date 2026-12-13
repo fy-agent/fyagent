@@ -96,8 +96,15 @@ export function ApplyWorkspace({
       : null;
 
   const workspace = useRef<HTMLElement>(null);
+  const interruptedSave =
+    plan?.operation === "codex_provider_upsert_and_switch" &&
+    job?.planId === plan.planId &&
+    job.status === "failed" &&
+    job.resultCode === "interrupted_before_write" &&
+    view.mode === "failed" &&
+    !error;
   const focusId =
-    !saveButtonRef || busy || job
+    !saveButtonRef || busy || (job && !(interruptedSave && confirmLocked))
       ? null
       : error || !threeLineSummary
         ? id + "-title"
@@ -107,6 +114,7 @@ export function ApplyWorkspace({
   useEffect(() => {
     if (!focusId) return;
     const active = document.activeElement;
+    if (interruptedSave && active !== document.body) return;
     // A preview may arrive after the user has moved on to a different field.
     if (
       active !== document.body &&
@@ -117,7 +125,7 @@ export function ApplyWorkspace({
     const heading = document.getElementById(focusId);
     heading?.focus({ preventScroll: true });
     heading?.scrollIntoView?.({ block: "start", inline: "nearest" });
-  }, [focusId, planKey, saveButtonRef]);
+  }, [focusId, interruptedSave, planKey, saveButtonRef]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (
@@ -164,10 +172,15 @@ export function ApplyWorkspace({
       <header className="fy-apply-header">
         <div>
           <p className="fy-apply-eyebrow">配置确认</p>
-          <h2 id={`${id}-title`} tabIndex={saveButtonRef ? -1 : undefined}>
+          <h2
+            id={`${id}-title`}
+            tabIndex={saveButtonRef ? -1 : undefined}
+            aria-describedby={interruptedSave ? `${id}-description` : undefined}
+          >
             {view.title}
           </h2>
           <p
+            id={`${id}-description`}
             aria-live={
               view.mode === "blocked" || error || authoritativeNoChange
                 ? "polite"
