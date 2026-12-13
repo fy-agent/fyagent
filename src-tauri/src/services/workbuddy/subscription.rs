@@ -391,9 +391,8 @@ fn restore_offline(
     use zeroize::Zeroizing;
     let paths = super::config::current_paths();
     let (live, _) = super::config::load_workbuddy_files(&paths).map_err(|_| recovery_required())?;
-    if !live.exists {
-        return Ok(());
-    }
+    let missing = !live.exists;
+    let mut originally_absent = false;
     let current = Zeroizing::new(live.original_bytes);
     let mut output = Zeroizing::new(Some(current.to_vec()));
     let mut expected = record.clone();
@@ -416,7 +415,13 @@ fn restore_offline(
         {
             return Err(conflict());
         }
-        if !snapshot.post_hash.is_empty() {
+        if missing {
+            // The user may have moved a pre-existing file. Only a verified
+            // empty preimage of the first managed write proves restoration.
+            if !snapshot.post_hash.is_empty() {
+                originally_absent = snapshot.before.is_none();
+            }
+        } else if !snapshot.post_hash.is_empty() {
             let before = super::config::load_config_bytes((*snapshot.before).clone())
                 .map_err(|_| conflict())?;
             let request = super::types::SaveWorkBuddyModelsRequest {
@@ -450,6 +455,11 @@ fn restore_offline(
         Ok(!expected.desired || expected.status == STATUS_INACTIVE)
     })
     .map_err(|_| recovery_required())?;
+    if missing {
+        return originally_absent
+            .then_some(())
+            .ok_or_else(recovery_required);
+    }
     if output.as_deref() == Some(current.as_slice()) {
         return Ok(());
     }
@@ -476,7 +486,7 @@ pub(crate) async fn deactivate_workbuddy_subscription(
     }
     crate::services::experimental_subscriptions::revoke_target(&state.db, "workbuddy")
         .map_err(|_| internal())?;
-    let summary = {
+    let (summary, restored) = {
         let _tx = crate::services::change_snapshot::transaction_lock().map_err(|_| internal())?;
         let _write = super::config::write_lock()
             .try_lock()
@@ -499,13 +509,25 @@ pub(crate) async fn deactivate_workbuddy_subscription(
             return Err(stale());
         }
         // A conflict leaves the deactivated record available for a repair retry.
-        restore_offline(state, &record)?;
-        record.snapshot()
+        (record.snapshot(), restore_offline(state, &record))
     };
-    if !other_agent_proxy_enabled(&state.db).await && state.proxy_service.is_running().await {
+    let _activation = state
+        .proxy_service
+        .lock_managed_activation(&crate::app_config::AppType::OpenCode)
+        .await;
+    if !other_agent_proxy_enabled(&state.db).await
+        && !needs_listener(&state.db)
+        && state.proxy_service.is_running().await
+    {
         let _ = state.proxy_service.stop().await;
     }
+    restored?;
     Ok(Some(summary))
+}
+
+// A read error cannot prove that stopping the shared listener is safe.
+pub(crate) fn needs_listener(db: &Database) -> bool {
+    load_record(db).map_or(true, |record| record.is_some_and(|r| r.is_servable()))
 }
 
 pub(crate) fn build_provider(record: &WorkBuddySubscriptionRecord) -> Option<Provider> {

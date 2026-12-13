@@ -105,7 +105,11 @@ fn subscription_overview_observes_nondefault_and_default_accounts_independently(
                 &state,
                 &auth,
                 BindManagedProxyRequest {
-                    consent_id: None,
+                    consent_id: Some(crate::services::experimental_subscriptions::grant_for_test(
+                        &state.db,
+                        &account.identity_id,
+                        app,
+                    )),
                     app: app.into(),
                     account_id: account.identity_id.clone(),
                     model_id: if provider == ManagedAuthProvider::Openai {

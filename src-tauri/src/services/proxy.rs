@@ -2213,7 +2213,7 @@ impl ProxyService {
             .await
             .map_err(|e| format!("检查接管状态失败: {e}"))?;
 
-        if !any_enabled {
+        if !any_enabled && !crate::services::workbuddy::subscription::needs_listener(&self.db) {
             let _ = self.db.set_live_takeover_active(false).await;
 
             if self.is_running().await {

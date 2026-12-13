@@ -1492,12 +1492,18 @@ fn subscription_workbuddy_deactivate_does_not_rewrite_other_agents() {
         let mut claude = state.db.get_proxy_config_for_app("claude").await.unwrap();
         claude.enabled = true;
         state.db.update_proxy_config_for_app(claude).await.unwrap();
-        let snapshot = subscription::deactivate_workbuddy_subscription(&state)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!snapshot.connected);
-        assert_eq!(snapshot.status, "inactive");
+        // The transport-only fixture never published a file preimage.
+        // Disconnection is verifiable, file restoration is not.
+        assert_eq!(
+            subscription::deactivate_workbuddy_subscription(&state)
+                .await
+                .unwrap_err()
+                .code(),
+            WorkBuddySubscriptionErrorCode::RecoveryRequired
+        );
+        let snapshot = binding_json(&state);
+        assert_eq!(snapshot["connected"], false);
+        assert_eq!(snapshot["status"], "inactive");
         assert!(state.proxy_service.is_running().await);
         assert_sentinels(&sentinels);
         assert_eq!(
@@ -1520,12 +1526,18 @@ fn subscription_workbuddy_deactivate_does_not_rewrite_other_agents() {
         claude.enabled = false;
         state.db.update_proxy_config_for_app(claude).await.unwrap();
         publish_probe(&state, &auth, &selected.identity_id).await;
-        let snapshot = subscription::deactivate_workbuddy_subscription(&state)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!snapshot.connected);
-        assert_eq!(snapshot.status, "inactive");
+        // The transport-only fixture never published a file preimage.
+        // Disconnection is verifiable, file restoration is not.
+        assert_eq!(
+            subscription::deactivate_workbuddy_subscription(&state)
+                .await
+                .unwrap_err()
+                .code(),
+            WorkBuddySubscriptionErrorCode::RecoveryRequired
+        );
+        let snapshot = binding_json(&state);
+        assert_eq!(snapshot["connected"], false);
+        assert_eq!(snapshot["status"], "inactive");
         assert!(!state.proxy_service.is_running().await);
         assert_sentinels(&sentinels);
         assert_eq!(
