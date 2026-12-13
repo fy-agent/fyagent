@@ -1,4 +1,11 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -12,6 +19,10 @@ import {
   type StateDiagnosticsSnapshot,
 } from "@/shared/features/state-diagnostics";
 import { PersistentSurface } from "@/shared/ui/PersistentSurface";
+import { FeatureProvider } from "@/shared/features/provider";
+import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import { SystemSafetyDialog } from "@/widgets/app-shell/SystemSafetyDialog";
+import { TopBar } from "@/widgets/app-shell/TopBar";
 
 const BASE_TIME_MS = 1_765_600_000_000;
 
@@ -78,6 +89,387 @@ describe("<StateDiagnosticsPanel />", () => {
     vi.unstubAllGlobals();
   });
 
+  it("opens the diagnostic choice from the command palette without running a check or changing ordinary drawer focus", async () => {
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    const user = userEvent.setup();
+    const { port, read } = createMockPort(makeSnapshot("opencode"));
+    const ports = createBrowserFeaturePorts();
+    render(
+      <FeatureProvider ports={{ ...ports, stateDiagnostics: port }}>
+        <TopBar />
+      </FeatureProvider>,
+    );
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const input = await screen.findByRole("combobox", {
+      name: "输入本地页面或软件名称",
+    });
+    await user.type(input, "诊断");
+    expect(screen.getByRole("option", { name: /状态诊断/ })).toBeVisible();
+    await user.keyboard("{Enter}");
+    const choice = await screen.findByRole("button", { name: "诊断 Codex" });
+    await waitFor(() => expect(choice).toHaveFocus());
+    expect(read).not.toHaveBeenCalled();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "诊断 OpenCode" })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(
+      await screen.findByRole("list", { name: "四层状态诊断" }),
+    ).toBeVisible();
+    expect(read.mock.calls).toEqual([["opencode"]]);
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    await user.type(
+      await screen.findByRole("combobox", { name: "输入本地页面或软件名称" }),
+      "系统与安全",
+    );
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "暖纸白（浅色）" }),
+      ).toHaveFocus(),
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers a fresh read-only repair order in the actual System & Safety drawer", async () => {
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    const user = userEvent.setup();
+    const { port, read } = createMockPort(
+      makeSnapshot("codex", {
+        configuration: makeLayer({
+          status: "drift",
+          evidence: "fields_changed",
+        }),
+        credentials: makeLayer({ status: "locked", evidence: "vault_locked" }),
+        adoption: makeLayer({ status: "unknown", evidence: "pending_reload" }),
+      }),
+    );
+    const ports = createBrowserFeaturePorts();
+    const open = vi.fn();
+    const close = vi.fn();
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    render(
+      <FeatureProvider ports={{ ...ports, stateDiagnostics: port }}>
+        <SystemSafetyDialog
+          open
+          onOpenChange={close}
+          originRef={{ current: null }}
+          onOpenChildDialog={open}
+        />
+      </FeatureProvider>,
+    );
+    expect(read).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "诊断 Codex" }));
+    expect(await screen.findByText("已偏离")).toBeVisible();
+    const button = screen.getByRole("button", { name: "预览修复方案" });
+    button.focus();
+    await user.keyboard("{Enter}");
+    expect(read.mock.calls).toEqual([["codex"], ["codex"]]);
+    const plan = await screen.findByRole("region", {
+      name: "修复变更单 · Codex",
+    });
+    expect(plan).toHaveTextContent("待确认");
+    expect(plan).toHaveTextContent("未写入");
+    expect(plan).toHaveTextContent("仅核对了状态");
+    expect(plan).toHaveTextContent("合并");
+    expect(plan).toHaveTextContent("解锁");
+    expect(plan).toHaveTextContent("重新打开 Codex");
+    const summary = within(plan).getByTestId("change-plan-three-line-summary");
+    expect(summary.querySelectorAll("dt")).toHaveLength(3);
+    expect(summary).toHaveTextContent("影响哪些软件");
+    expect(summary).toHaveTextContent("将开放哪些权限");
+    expect(summary).toHaveTextContent("将走哪份计费来源");
+    expect(within(plan).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(plan).queryByRole("link")).not.toBeInTheDocument();
+    expect(open).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("requires another review on changed identity or evidence and never exposes the revision", async () => {
+    const user = userEvent.setup();
+    const changed = makeSnapshot("opencode", {
+      evidenceRevision: "b".repeat(64),
+      configuration: makeLayer({ status: "drift", evidence: "fields_changed" }),
+    });
+    const missing = {
+      ...changed,
+      configuration: makeLayer({ status: "drift", evidence: "file_missing" }),
+    };
+    const { port, read } = createMockPort(missing);
+    read
+      .mockResolvedValueOnce({ ...changed, evidenceRevision: "a".repeat(64) })
+      .mockResolvedValueOnce(changed)
+      .mockResolvedValueOnce(missing)
+      .mockResolvedValueOnce({
+        ...missing,
+        configuration: {
+          ...missing.configuration,
+          checkedAtMs: BASE_TIME_MS + 1,
+        },
+      });
+    render(
+      <StateDiagnosticsPanel
+        agentId="opencode"
+        active
+        port={port}
+        allowRepairPreview
+      />,
+    );
+    const button = await screen.findByRole("button", { name: "预览修复方案" });
+    for (let i = 0; i < 2; i++) {
+      await user.click(button);
+      expect(await screen.findByText(/检查结果有变化/)).toBeVisible();
+      expect(
+        screen.queryByTestId("change-plan-three-line-summary"),
+      ).not.toBeInTheDocument();
+    }
+    expect(screen.getByText(/未找到该软件的目标配置文件/)).toBeVisible();
+    await user.click(button);
+    const plan = await screen.findByRole("region", {
+      name: "修复变更单 · OpenCode",
+    });
+    expect(plan).toHaveTextContent("重新写入配置");
+    expect(plan).not.toHaveTextContent("仅核对了状态");
+    expect(document.body.innerHTML).not.toContain("b".repeat(64));
+    expect(read.mock.calls).toEqual(
+      Array.from({ length: 4 }, () => ["opencode"]),
+    );
+    await user.click(screen.getByRole("button", { name: "收起修复方案" }));
+    expect(plan).not.toBeInTheDocument();
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("drops duplicate previews, stale responses on target switches and invalid second observations", async () => {
+    const user = userEvent.setup();
+    const first = makeSnapshot("codex", {
+      credentials: makeLayer({ status: "locked", evidence: "vault_locked" }),
+    });
+    const late = createDeferred<StateDiagnosticsSnapshot>();
+    const { port, read } = createMockPort(first);
+    read
+      .mockResolvedValueOnce(first)
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(
+        makeSnapshot("opencode", {
+          adoption: makeLayer({
+            status: "unknown",
+            evidence: "pending_reload",
+          }),
+        }),
+      );
+    const panel = (agentId: AgentCatalogId) => (
+      <StateDiagnosticsPanel
+        agentId={agentId}
+        active
+        port={port}
+        allowRepairPreview
+      />
+    );
+    const { rerender } = render(panel("codex"));
+    const preview = await screen.findByRole("button", { name: "预览修复方案" });
+    await user.dblClick(preview);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "重新检查" })).toBeDisabled();
+    expect(
+      screen.queryByTestId("change-plan-three-line-summary"),
+    ).not.toBeInTheDocument();
+    rerender(panel("opencode"));
+    await act(async () => {
+      late.resolve(first);
+      await late.promise;
+    });
+    expect(
+      screen.queryByTestId("change-plan-three-line-summary"),
+    ).not.toBeInTheDocument();
+    await user.click(
+      await screen.findByRole("button", { name: "预览修复方案" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "与当前目标软件不一致",
+    );
+    expect(read.mock.calls).toEqual([
+      ["codex"],
+      ["codex"],
+      ["opencode"],
+      ["opencode"],
+    ]);
+    expect(
+      screen.queryByTestId("change-plan-three-line-summary"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("proposes a restart on positive local evidence alone and retires it on manual recheck", async () => {
+    const user = userEvent.setup();
+    const { port, read } = createMockPort(
+      makeSnapshot("codex", {
+        adoption: makeLayer({ status: "unknown", evidence: "pending_reload" }),
+      }),
+    );
+    render(
+      <StateDiagnosticsPanel
+        agentId="codex"
+        active
+        port={port}
+        allowRepairPreview
+      />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "预览修复方案" }),
+    );
+    const plan = await screen.findByRole("region", {
+      name: "修复变更单 · Codex",
+    });
+    expect(plan).toHaveTextContent("重新打开 Codex");
+    expect(plan).not.toHaveTextContent(/已采用|已生效|合并|重新写入/);
+    expect(within(plan).getAllByRole("listitem")).toHaveLength(1);
+    read.mockResolvedValueOnce(makeSnapshot());
+    await user.click(screen.getByRole("button", { name: "重新检查" }));
+    expect(plan).not.toBeInTheDocument();
+    expect(await screen.findByText("未直接观测")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "预览修复方案" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("rejects a stale second observation and keeps the keyboard on the surviving check button", async () => {
+    const user = userEvent.setup();
+    const first = makeSnapshot("codex", {
+      credentials: makeLayer({
+        status: "expired",
+        evidence: "credential_expired",
+      }),
+    });
+    const { port, read } = createMockPort(first);
+    read.mockResolvedValueOnce(first).mockResolvedValueOnce({
+      ...first,
+      adoption: { ...first.adoption, checkedAtMs: BASE_TIME_MS - 1 },
+    });
+    render(
+      <StateDiagnosticsPanel
+        agentId="codex"
+        active
+        port={port}
+        allowRepairPreview
+      />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "预览修复方案" }),
+    );
+    expect(
+      screen.queryByRole("list", { name: "四层状态诊断" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("更新时间无效");
+    expect(screen.getByRole("button", { name: "重新检查" })).toHaveFocus();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps keyboard focus after the issue disappears while preparing the order", async () => {
+    const user = userEvent.setup();
+    const { port, read } = createMockPort(makeSnapshot());
+    read.mockResolvedValueOnce(
+      makeSnapshot("codex", {
+        credentials: makeLayer({ status: "locked", evidence: "vault_locked" }),
+      }),
+    );
+    render(
+      <StateDiagnosticsPanel
+        agentId="codex"
+        active
+        port={port}
+        allowRepairPreview
+      />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "预览修复方案" }),
+    );
+    expect(await screen.findByText(/检查结果有变化/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "重新检查" })).toHaveFocus();
+    expect(
+      screen.queryByRole("button", { name: "预览修复方案" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps recovery of broken local bindings and credentials separate from unsafe file writes", async () => {
+    const user = userEvent.setup();
+    const { port } = createMockPort(
+      makeSnapshot("codex", {
+        database: makeLayer({ status: "error", evidence: "binding_missing" }),
+        credentials: makeLayer({
+          status: "error",
+          evidence: "credential_revoked",
+        }),
+        configuration: makeLayer({
+          status: "unknown",
+          evidence: "file_missing",
+        }),
+      }),
+    );
+    render(
+      <StateDiagnosticsPanel
+        agentId="codex"
+        active
+        port={port}
+        allowRepairPreview
+      />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "预览修复方案" }),
+    );
+    const plan = await screen.findByRole("region", {
+      name: "修复变更单 · Codex",
+    });
+    const steps = within(plan).getAllByRole("listitem");
+    expect(steps).toHaveLength(2);
+    expect(steps[0]).toHaveTextContent("本机记录");
+    expect(steps[1]).toHaveTextContent("凭据状态");
+    expect(plan).toHaveTextContent("重新关联");
+    expect(plan).not.toHaveTextContent("重新写入");
+  });
+
+  it("cannot infer a repair from unreadable metadata or unstable state", async () => {
+    for (const data of [
+      {
+        configuration: makeLayer({
+          status: "unknown",
+          evidence: "syntax_only",
+        }),
+        credentials: makeLayer({
+          status: "unknown",
+          evidence: "metadata_unavailable",
+        }),
+      },
+      {
+        database: makeLayer({ status: "unknown", evidence: "state_changed" }),
+        credentials: makeLayer({
+          status: "expired",
+          evidence: "credential_expired",
+        }),
+      },
+    ]) {
+      const { port } = createMockPort(makeSnapshot("codex", data));
+      const view = render(
+        <StateDiagnosticsPanel
+          agentId="codex"
+          active
+          port={port}
+          allowRepairPreview
+        />,
+      );
+      expect(
+        await screen.findByRole("list", { name: "四层状态诊断" }),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "预览修复方案" }),
+      ).not.toBeInTheDocument();
+      view.unmount();
+    }
+  });
+
   it("renders all four read-only layers with Chinese copy, timestamps, and zero internal enum leakage", async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
@@ -101,6 +493,8 @@ describe("<StateDiagnosticsPanel />", () => {
     expect(within(items[0]).getByText("本机记录")).toBeInTheDocument();
     expect(within(items[1]).getByText("配置文件")).toBeInTheDocument();
     expect(within(items[2]).getByText("凭据状态")).toBeInTheDocument();
+    expect(within(items[2]).getByText("仅见关联记录")).toBeInTheDocument();
+    expect(items[2]).toHaveTextContent("尚无法确认凭据是否可用");
     expect(within(items[3]).getByText("软件生效")).toBeInTheDocument();
 
     const times = list.querySelectorAll("time");
@@ -150,7 +544,7 @@ describe("<StateDiagnosticsPanel />", () => {
         agentId="codex"
         port={port}
         active={true}
-        onPlanRepair={vi.fn()}
+        allowRepairPreview
       />,
     );
 
@@ -402,7 +796,7 @@ describe("<StateDiagnosticsPanel />", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
-  it("shows 预览修复方案 only when risky and onPlanRepair is provided, invokes it without claiming fixed", async () => {
+  it("rechecks on keyboard activation only when repair previews are enabled, without claiming fixed", async () => {
     const user = userEvent.setup();
     const riskySnapshot = makeSnapshot("codex", {
       credentials: makeLayer({
@@ -412,7 +806,7 @@ describe("<StateDiagnosticsPanel />", () => {
     });
     const { port } = createMockPort(riskySnapshot);
 
-    // Without onPlanRepair: no repair button even when risky
+    // A read-only status consumer can omit previews.
     const { rerender } = render(
       <StateDiagnosticsPanel agentId="codex" port={port} active={true} />,
     );
@@ -421,14 +815,13 @@ describe("<StateDiagnosticsPanel />", () => {
       screen.queryByRole("button", { name: "预览修复方案" }),
     ).not.toBeInTheDocument();
 
-    // With onPlanRepair: shows repair preview button
-    const onPlanRepair = vi.fn();
+    // Enabling repair starts a separate observation for that workspace.
     rerender(
       <StateDiagnosticsPanel
         agentId="codex"
         port={port}
         active={true}
-        onPlanRepair={onPlanRepair}
+        allowRepairPreview
       />,
     );
 
@@ -445,23 +838,28 @@ describe("<StateDiagnosticsPanel />", () => {
     expect(repairBtn).toHaveFocus();
     await user.keyboard("{Enter}");
 
-    expect(onPlanRepair).toHaveBeenCalledTimes(1);
-    expect(onPlanRepair).toHaveBeenCalledWith("codex");
-    expect(port.read).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByRole("region", { name: "修复变更单 · Codex" }),
+    ).toHaveTextContent("重新登录");
+    expect(port.read).toHaveBeenCalledTimes(3);
+    expect(repairBtn).toHaveFocus();
+    await user.tab();
+    expect(
+      screen.getByRole("region", { name: "修复变更单 · Codex" }),
+    ).toHaveFocus();
 
-    // Rerendering with a new callback or window focus never triggers auto re-read
-    const nextPlanRepair = vi.fn();
+    // Rerendering or window focus never triggers auto re-read
     rerender(
       <StateDiagnosticsPanel
         agentId="codex"
         port={port}
         active={true}
-        onPlanRepair={nextPlanRepair}
+        allowRepairPreview
       />,
     );
     window.dispatchEvent(new Event("focus"));
     document.dispatchEvent(new Event("visibilitychange"));
-    expect(port.read).toHaveBeenCalledTimes(1);
+    expect(port.read).toHaveBeenCalledTimes(3);
 
     // Must never claim already repaired or clear the risk status
     const bodyText = document.body.textContent ?? "";

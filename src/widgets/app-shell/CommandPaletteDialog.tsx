@@ -19,14 +19,17 @@ import {
 import { SearchIcon } from "./ShellIcons";
 import type { ShellDialogKind } from "./shellState";
 
+type OpenShellDialog = (
+  kind: ShellDialogKind,
+  origin?: HTMLElement | null,
+  initialSection?: CommandPaletteAction["initialSection"],
+) => void;
+
 function CommandPaletteWithRouter(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   originRef: DialogOriginRef;
-  onOpenShellDialog: (
-    kind: ShellDialogKind,
-    origin?: HTMLElement | null,
-  ) => void;
+  onOpenShellDialog: OpenShellDialog;
 }) {
   const routerNavigate = useNavigate();
   return <CommandPaletteInner {...props} routerNavigate={routerNavigate} />;
@@ -36,10 +39,7 @@ function CommandPaletteRouterBridge(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   originRef: DialogOriginRef;
-  onOpenShellDialog: (
-    kind: ShellDialogKind,
-    origin?: HTMLElement | null,
-  ) => void;
+  onOpenShellDialog: OpenShellDialog;
 }) {
   const inRouter = useInRouterContext();
   return inRouter ? (
@@ -59,10 +59,7 @@ function CommandPaletteInner({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   originRef: DialogOriginRef;
-  onOpenShellDialog: (
-    kind: ShellDialogKind,
-    origin?: HTMLElement | null,
-  ) => void;
+  onOpenShellDialog: OpenShellDialog;
   routerNavigate: ReturnType<typeof useNavigate> | null;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -111,7 +108,11 @@ function CommandPaletteInner({
       return;
     }
     if (action.kind === "dialog" && action.dialogKind) {
-      onOpenShellDialog(action.dialogKind, originRef.current);
+      onOpenShellDialog(
+        action.dialogKind,
+        originRef.current,
+        action.initialSection,
+      );
     }
   };
 
@@ -273,10 +274,7 @@ export function CommandPaletteDialog(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   originRef: DialogOriginRef;
-  onOpenShellDialog: (
-    kind: ShellDialogKind,
-    origin?: HTMLElement | null,
-  ) => void;
+  onOpenShellDialog: OpenShellDialog;
 }) {
   return <CommandPaletteRouterBridge {...props} />;
 }

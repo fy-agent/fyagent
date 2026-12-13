@@ -54,6 +54,8 @@ export interface StateDiagnosticsLayer {
 
 export interface StateDiagnosticsSnapshot {
   readonly agentId: AgentCatalogId;
+  /** Native opaque observation, independent of the time of the check. */
+  readonly evidenceRevision?: string;
   readonly database: StateDiagnosticsLayer;
   readonly configuration: StateDiagnosticsLayer;
   readonly credentials: StateDiagnosticsLayer;
@@ -107,6 +109,7 @@ const ROOT_KEYS = [
   "credentials",
   "adoption",
 ] as const;
+const REVISED_KEYS = [...ROOT_KEYS, "evidenceRevision"] as const;
 const LAYER_KEYS = ["status", "evidence", "checkedAtMs"] as const;
 
 const RISK_STATUSES: ReadonlySet<StateDiagnosticsStatus> = new Set([
@@ -210,7 +213,16 @@ export function parseStateDiagnosticsOutcome(
   if (expectedAgentId !== undefined && !isAgentCatalogId(expectedAgentId)) {
     return { ok: false, error: "invalid_target" };
   }
-  if (!isPlainRecord(value) || !hasExactOwnKeys(value, ROOT_KEYS)) {
+  if (!isPlainRecord(value)) {
+    return { ok: false, error: "invalid_payload" };
+  }
+  const revised = hasExactOwnKeys(value, REVISED_KEYS);
+  const revision = revised ? value.evidenceRevision : undefined;
+  if (
+    revised
+      ? typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision)
+      : !hasExactOwnKeys(value, ROOT_KEYS)
+  ) {
     return { ok: false, error: "invalid_payload" };
   }
   if (!isAgentCatalogId(value.agentId)) {
@@ -236,6 +248,7 @@ export function parseStateDiagnosticsOutcome(
     ok: true,
     value: {
       agentId: value.agentId,
+      ...(typeof revision === "string" ? { evidenceRevision: revision } : {}),
       database: database.value,
       configuration: configuration.value,
       credentials: credentials.value,

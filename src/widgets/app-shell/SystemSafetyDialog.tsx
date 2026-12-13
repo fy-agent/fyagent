@@ -30,12 +30,14 @@ const THEME_OPTIONS: ReadonlyArray<{
 
 function SystemSafetyInner({
   open,
+  focusDiagnostics,
   onOpenChange,
   originRef,
   onOpenChildDialog,
   navigate,
 }: {
   open: boolean;
+  focusDiagnostics?: boolean;
   onOpenChange: (open: boolean) => void;
   originRef: DialogOriginRef;
   onOpenChildDialog: (
@@ -49,6 +51,7 @@ function SystemSafetyInner({
     null,
   );
   const firstThemeRef = useRef<HTMLButtonElement>(null);
+  const firstDiagnosticRef = useRef<HTMLButtonElement>(null);
   const { hasUpdateBadge, latestVersion } = useAppUpdaterBadge();
   const [preference, setPreference] = useState<ThemePreference>(() =>
     readThemePreference(),
@@ -100,7 +103,9 @@ function SystemSafetyInner({
       open={open}
       onOpenChange={onOpenChange}
       originRef={originRef}
-      initialFocusRef={firstThemeRef}
+      initialFocusRef={
+        focusDiagnostics && features ? firstDiagnosticRef : firstThemeRef
+      }
       presentation="drawer"
       title="系统与安全"
       description="统一管理外观与无障碍、凭据安全入口、变更历史、本机备份、换机迁移与应用信息。"
@@ -244,6 +249,15 @@ function SystemSafetyInner({
                   <Button
                     tabIndex={0}
                     key={id}
+                    ref={id === "codex" ? firstDiagnosticRef : undefined}
+                    onFocus={
+                      focusDiagnostics
+                        ? (event) =>
+                            event.currentTarget.scrollIntoView?.({
+                              block: "nearest",
+                            })
+                        : undefined
+                    }
                     aria-pressed={diagnostics === id}
                     onClick={() =>
                       showDiagnostics(diagnostics === id ? null : id)
@@ -256,6 +270,7 @@ function SystemSafetyInner({
               {diagnostics && (
                 <StateDiagnosticsPanel
                   active={open}
+                  allowRepairPreview
                   agentId={diagnostics}
                   port={features.ports.stateDiagnostics}
                 />
@@ -284,6 +299,7 @@ function SystemSafetyInner({
 
 function SystemSafetyWithRouter(props: {
   open: boolean;
+  focusDiagnostics?: boolean;
   onOpenChange: (open: boolean) => void;
   originRef: DialogOriginRef;
   onOpenChildDialog: (
@@ -297,6 +313,7 @@ function SystemSafetyWithRouter(props: {
 
 export function SystemSafetyDialog(props: {
   open: boolean;
+  focusDiagnostics?: boolean;
   onOpenChange: (open: boolean) => void;
   originRef: DialogOriginRef;
   onOpenChildDialog: (

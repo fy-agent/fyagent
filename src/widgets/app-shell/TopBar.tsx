@@ -1,5 +1,5 @@
 import { formatPrimaryShortcut } from "../../shared/platform/shortcuts";
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { classNames } from "../../shared/design-system/classNames";
 import { useAppUpdaterBadge } from "../../shared/features/app-updater";
@@ -105,6 +105,10 @@ export function TopBar({
   } = shell ?? localShell;
 
   const commandTriggerRef = useRef<HTMLButtonElement>(null);
+  const [focusDiagnostics, setFocusDiagnostics] = useState(false);
+  if (focusDiagnostics && activeDialog !== "system-safety") {
+    setFocusDiagnostics(false);
+  }
 
   useEffect(
     () =>
@@ -280,7 +284,10 @@ export function TopBar({
             open={activeDialog === "command-palette"}
             onOpenChange={(next) => !next && closeDialog("command-palette")}
             originRef={originRefs["command-palette"]}
-            onOpenShellDialog={(kind, origin) => openDialog(kind, origin)}
+            onOpenShellDialog={(kind, origin, section) => {
+              setFocusDiagnostics(section === "diagnostics");
+              openDialog(kind, origin);
+            }}
           />
         </Suspense>
       ) : null}
@@ -289,6 +296,7 @@ export function TopBar({
         <Suspense fallback={null}>
           <SystemSafetyDialog
             open={activeDialog === "system-safety"}
+            focusDiagnostics={focusDiagnostics}
             onOpenChange={(next) => !next && closeDialog("system-safety")}
             originRef={originRefs["system-safety"]}
             onOpenChildDialog={(kind, origin) => openDialog(kind, origin)}

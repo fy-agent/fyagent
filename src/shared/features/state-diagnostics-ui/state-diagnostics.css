@@ -126,6 +126,30 @@
   overflow-wrap: anywhere;
 }
 
+.fy-sd-repair,
+.fy-sd-steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--fy-space-md);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fy-sd-steps {
+  margin: 0;
+  padding-inline-start: 1.4em;
+  font-size: var(--fy-font-control);
+}
+
+.fy-sd-repair .fy-apply-summary {
+  gap: var(--fy-space-sm);
+  padding: var(--fy-space-md);
+}
+
+.fy-sd-repair .fy-apply-summary-row {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 @media (max-width: 640px) {
   .fy-state-diagnostics {
     padding: var(--fy-space-md);

@@ -68,6 +68,28 @@ describe("createStateDiagnosticsPort Tauri read-only contract", () => {
     invoke.mockReset();
   });
 
+  it("passes only a bounded opaque evidence revision alongside legacy four-layer snapshots", async () => {
+    const port = createStateDiagnosticsPort();
+    const expected = { ...makeSnapshot(), evidenceRevision: "a".repeat(64) };
+    invoke.mockResolvedValueOnce(expected);
+    await expect(port.read("codex")).resolves.toEqual(expected);
+    for (const evidenceRevision of [
+      null,
+      undefined,
+      "",
+      "a".repeat(63),
+      "a".repeat(65),
+      "G".repeat(64),
+      "private-location",
+      123,
+    ]) {
+      invoke.mockResolvedValueOnce({ ...expected, evidenceRevision });
+      await expect(port.read("codex")).rejects.toMatchObject({
+        code: "invalid_payload",
+      });
+    }
+  });
+
   it("exposes strictly a read-only port surface with static read_state_diagnostics invoke", async () => {
     const port = createStateDiagnosticsPort();
     expect(Object.keys(port)).toEqual(["read"]);

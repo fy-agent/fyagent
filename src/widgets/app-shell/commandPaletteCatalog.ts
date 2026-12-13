@@ -13,6 +13,7 @@ export interface CommandPaletteAction {
   readonly kind: "route" | "dialog";
   readonly destination?: string;
   readonly dialogKind?: ShellDialogKind;
+  readonly initialSection?: "diagnostics";
 }
 
 /** Extension point reserved for #515 vetted local command providers. */
@@ -117,6 +118,15 @@ function buildLocalCommandCatalog(): readonly CommandPaletteAction[] {
       keywords: ["关于", "版本", "更新", "许可"],
       kind: "dialog",
       dialogKind: "about",
+    },
+    {
+      id: "dialog:state-diagnostics",
+      title: "状态诊断",
+      group: "系统工具",
+      keywords: ["诊断", "体检", "排障", "diagnostics"],
+      kind: "dialog",
+      dialogKind: "system-safety",
+      initialSection: "diagnostics",
     },
   ];
 

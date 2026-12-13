@@ -112,6 +112,13 @@ export function describeLayerBadge(
   layerKey: StateDiagnosticsLayerKey,
   layer: StateDiagnosticsLayer,
 ): DiagnosticsBadgeMeta {
+  if (
+    layerKey === "credentials" &&
+    layer.status === "normal" &&
+    layer.evidence === "source_present"
+  ) {
+    return { label: "仅见关联记录", tone: "neutral" };
+  }
   if (layerKey === "adoption") {
     if (layer.evidence === "pending_reload") {
       return { label: "待重启", tone: "warning" };
@@ -141,12 +148,15 @@ export function describeLayerEvidence(
   layerKey: StateDiagnosticsLayerKey,
   layer: StateDiagnosticsLayer,
 ): string {
+  if (layerKey === "credentials" && layer.evidence === "metadata_unavailable") {
+    return "仅凭本机记录无法确认凭据是否可用。检查不会刷新登录状态。";
+  }
   if (layer.evidence === "source_present") {
     if (layerKey === "database") {
       return "本机数据库中存在该软件的受管来源记录。";
     }
     if (layerKey === "credentials") {
-      return "已检测到该软件所需的可用凭据。";
+      return "已找到凭据关联记录，尚无法确认凭据是否可用。";
     }
   }
   return EVIDENCE_COPY_MAP[layer.evidence];
