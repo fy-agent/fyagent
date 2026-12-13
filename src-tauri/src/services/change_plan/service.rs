@@ -52,6 +52,7 @@ struct BaselineDigestInput<'a> {
     target_provider_id: &'a str,
     target_definition_digest: &'a str,
     live_projection_digest: &'a str,
+    reviewed_input_revision: uuid::Uuid,
     switch_mode_code: &'a str,
 }
 
@@ -952,12 +953,22 @@ impl ChangePlanService {
                 ));
             }
         };
+        // Every genuine attempt retires this confirmation, even if a broken
+        // file prevents the precheck from constructing a fresh projection.
+        let previous_review = if approved.is_none() {
+            match super::codex_review::Review::claim(plan_id) {
+                Ok(review) => Some(review),
+                Err(code) => return Ok(ApplyChangePlanOutcome::rejected(code)),
+            }
+        } else {
+            None
+        };
         let observed = match adapter.precheck() {
             Ok(observed) => observed,
             Err(error) => return Ok(ApplyChangePlanOutcome::rejected(error)),
         };
-        if approved.is_none() {
-            if let Err(code) = observed.review.check(plan_id) {
+        if let Some(previous) = previous_review {
+            if let Err(code) = observed.review.check(&previous) {
                 let code = if header_order && code == ChangePlanErrorCode::RepreviewRequired {
                     ChangePlanErrorCode::Stale
                 } else {
@@ -2243,6 +2254,8 @@ pub(crate) fn inspect_codex_intended_provider(
     let target_projection = credential_neutral_codex_projection(&target_live_projection)
         .map_err(|_| ChangePlanErrorCode::InvalidConfiguration)?;
     let target_projection_digest = codex_live_projection_digest(&codex_home, &target_projection);
+    let review =
+        super::codex_review::Review::capture(&environment.live_settings, &target_live_projection)?;
     let baseline_digest = digest_serializable(
         "fyagent.change-plan.baseline.v2",
         &BaselineDigestInput {
@@ -2253,6 +2266,7 @@ pub(crate) fn inspect_codex_intended_provider(
             target_provider_id: &target.id,
             target_definition_digest: &target_definition_digest,
             live_projection_digest: &live_projection_digest,
+            reviewed_input_revision: review.revision()?,
             switch_mode_code: environment.mode_code(),
         },
     )?;
@@ -2266,10 +2280,7 @@ pub(crate) fn inspect_codex_intended_provider(
         baseline_digest
     };
     Ok(CodexSwitchInspection {
-        review: super::codex_review::Review::capture(
-            &environment.live_settings,
-            &target_live_projection,
-        )?,
+        review,
         db_current_provider_id,
         device_current_provider_id,
         target,

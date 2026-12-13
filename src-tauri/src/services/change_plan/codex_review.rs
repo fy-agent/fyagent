@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -98,6 +98,20 @@ impl Review {
             proposed: protect(desired)?,
         }))
     }
+    /// Assign a random version to the whole reviewed input. Never use a
+    /// value-derived hash as the public or durable approval discriminator.
+    pub(super) fn revision(&self) -> Result<uuid::Uuid, Error> {
+        static REVISIONS: LazyLock<Mutex<HashMap<Option<String>, uuid::Uuid>>> =
+            LazyLock::new(Default::default);
+        let mut versions = REVISIONS.lock().map_err(|_| Error::Internal)?;
+        if versions.len() >= 256 && !versions.contains_key(&self.exact) {
+            versions.clear();
+        }
+        Ok(*versions
+            .entry(self.exact.clone())
+            .or_insert_with(uuid::Uuid::new_v4))
+    }
+
     pub(super) fn register(self: &Arc<Self>, id: &str) -> Result<(), Error> {
         let mut map = tickets().lock().map_err(|_| Error::Internal)?;
         map.retain(|_, t| {
@@ -121,7 +135,7 @@ impl Review {
         );
         Ok(())
     }
-    pub(super) fn check(&self, id: &str) -> Result<(), Error> {
+    pub(super) fn claim(id: &str) -> Result<Arc<Self>, Error> {
         let old = tickets()
             .lock()
             .map_err(|_| Error::Internal)?
@@ -130,7 +144,10 @@ impl Review {
         if old.created.elapsed() >= Duration::from_secs(CHANGE_PLAN_TTL_SECONDS as u64) {
             return Err(Error::Expired);
         }
-        let old = old.evidence;
+        Ok(old.evidence)
+    }
+
+    pub(super) fn check(&self, old: &Self) -> Result<(), Error> {
         if old.path != self.path {
             return Err(Error::Stale);
         }
