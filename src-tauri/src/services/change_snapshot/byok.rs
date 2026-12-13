@@ -588,10 +588,23 @@ pub(crate) fn workbench_source(db: &Database) -> Option<WorkbenchTarget> {
         return None;
     }
     let mode = current::mode_state(&app);
-    let id = current::provider_in_use(db, &app).ok()??.id;
-    if mode.is_proxy() && (!mode.attached || !mode.routes_to(&id)) {
-        return None;
-    }
+    // Do not use provider_in_use here. It repairs stale direct pointers
+    // and falls back to a different account on read.
+    let id = if mode.is_proxy() {
+        if !mode.attached {
+            return None;
+        }
+        mode.proxy_route?
+    } else {
+        let saved = crate::settings::snapshot_current_provider(&app).ok()?;
+        if saved != crate::settings::get_current_provider(&app) {
+            return None;
+        }
+        match saved {
+            Some(id) => id,
+            None => db.get_current_provider("codex").ok()??,
+        }
+    };
     let candidate = source(db, &id)?;
     let key = candidate
         .provider

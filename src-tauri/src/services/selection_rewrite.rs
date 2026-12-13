@@ -22,6 +22,8 @@ type Result<T> = std::result::Result<T, RewriteError>;
 pub(crate) struct Checkpoint {
     version: u8,
     snapshot: Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_selection: Option<ConfirmRequest>,
 }
 
 #[derive(Clone)]
@@ -60,6 +62,7 @@ pub(crate) struct SelectionRewrite {
     undo: Option<(Focus, Range<usize>)>,
     last_action: Option<Action>,
     sending: bool,
+    pending_selection: Option<ConfirmRequest>,
 }
 
 fn check_focus(focus: &Focus) -> Result<()> {
@@ -165,6 +168,7 @@ impl SelectionRewrite {
         Checkpoint {
             version: 1,
             snapshot: self.snapshot(),
+            pending_selection: self.pending_selection.clone(),
         }
     }
 
@@ -189,10 +193,49 @@ impl SelectionRewrite {
         {
             return Err(Storage);
         }
+        if let Some(ref request) = saved.pending_selection {
+            if s.pending_id.as_ref() != Some(&request.draft_id)
+                || request.document_revision != s.document_revision
+                || !(1..=MAX_REVISION).contains(&request.draft_version)
+                || selected_range(&s.text, request.start, request.end).is_err()
+            {
+                return Err(Storage);
+            }
+        }
         Ok(Self {
+            pending_selection: saved.pending_selection,
             snapshot: s,
             ..Self::default()
         })
+    }
+
+    pub(crate) fn recoverable(&self) -> Option<&ConfirmRequest> {
+        if self.sending {
+            return None;
+        }
+        self.pending_selection.as_ref()
+    }
+    /// Recovery restores only a copy. The original grant, focus proof and
+    /// permission to replace must never survive a restart.
+    pub(crate) fn recover_preview(&mut self, answer: String) -> Result<()> {
+        let request = self.recoverable().ok_or(Stale)?;
+        let range = selected_range(&self.snapshot.text, request.start, request.end)?;
+        let proposed = answer.replace("\r\n", "\n");
+        if proposed.trim().is_empty() || check_text(&proposed).is_err() {
+            return Err(PendingVerification);
+        }
+        self.snapshot.draft = Some(Draft {
+            draft_id: request.draft_id.clone(),
+            draft_version: request.draft_version,
+            original: self.snapshot.text[range].to_owned(),
+            proposed,
+        });
+        self.pending_selection = None;
+        self.snapshot.pending_id = None;
+        self.preview = None;
+        self.grant = None;
+        self.undo = None;
+        Ok(())
     }
 
     fn write_body(&mut self, text: String, revision: u64) -> Result<()> {
@@ -222,6 +265,7 @@ impl SelectionRewrite {
         }
         self.write_body(req.text, req.document_revision)?;
         self.snapshot.pending_id = None;
+        self.pending_selection = None;
         Ok(self.snapshot())
     }
 
@@ -290,6 +334,7 @@ impl SelectionRewrite {
         if source != &target.source {
             return Err(SourceChanged);
         }
+        self.pending_selection = Some(req.clone());
         self.snapshot.pending_id = Some(req.draft_id);
         self.sending = true;
         Ok(Delivery {
@@ -313,6 +358,7 @@ impl SelectionRewrite {
             return Err(PendingVerification);
         }
         self.snapshot.pending_id = None;
+        self.pending_selection = None;
         let proposed = result?.replace("\r\n", "\n");
         if proposed.trim().is_empty() || check_text(&proposed).is_err() {
             return Err(InvalidResult);

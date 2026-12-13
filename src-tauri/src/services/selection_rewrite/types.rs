@@ -53,7 +53,7 @@ pub(crate) struct SelectionRequest {
     pub end: usize,
 }
 
-#[derive(Deserialize, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ConfirmRequest {
     pub draft_id: String,

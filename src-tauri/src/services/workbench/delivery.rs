@@ -83,6 +83,32 @@ impl Workspace {
         DeliveryService::open(Box::new(Authority(self.clone(), action.clone())))
             .map_err(|_| Storage)
     }
+    // Only an authenticated local task record may supply the original
+    // outcome. Reading this path never resolves a provider or starts a send.
+    pub(crate) fn lookup(
+        &self,
+        id: Uuid,
+        rewrite_version: Option<u64>,
+    ) -> Result<Option<Completed>> {
+        if id.get_version_num() != 4 || !self.active() {
+            return Err(Stale);
+        }
+        let Some(record) = store::read::<Option<Record>>(&self.entry(id))
+            .map_err(storage)?
+            .value
+        else {
+            return Ok(None);
+        };
+        if record.action.project_id != self.id
+            || record.action.idempotency_key != id
+            || record.action.kind != ActionKind::Task
+            || record.rewrite != rewrite_version.is_some()
+            || rewrite_version.is_some_and(|v| record.action.draft_revision.get() != v)
+        {
+            return Err(Stale);
+        }
+        Ok(record.result)
+    }
     pub(crate) fn submit(&self, f: Focus, req: Submission) -> Result<Completed> {
         if !req.explicit_user_dispatch {
             return Err(UnsafeInput);
@@ -358,7 +384,7 @@ impl DeliveryAdapter for Adapter {
                     delivered_at_ms: now(),
                 })
             }
-            Err(PendingVerification) => return unknown,
+            Err(PendingVerification | InvalidResult) => return unknown,
             Err(e) => record.error = Some(e),
         }
         if store::write(&key, doc.stamp, &Some(record), || self.ctx.active()).is_err() {

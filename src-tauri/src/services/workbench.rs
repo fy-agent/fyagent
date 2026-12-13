@@ -154,6 +154,12 @@ impl Host {
                     .unwrap_or_default(),
             },
         };
+        if let Some(req) = editor.state.recoverable() {
+            let id = Uuid::parse_str(&req.draft_id).map_err(|_| Storage)?;
+            if let Some(reply) = ctx.lookup(id, Some(req.draft_version))? {
+                editor.state.recover_preview(reply.output_text)?;
+            }
+        }
         let result = change(&mut editor.state);
         if persist {
             // finish can clear a pending send on an explicit rejection even
