@@ -3185,7 +3185,83 @@ mod tests {
             .get_change_job_by_plan_id(&plan.plan_id)
             .unwrap()
             .unwrap();
-        assert!(!saved.needs_reconcile());
+        let inspection = inspect_codex_switch(&state, &target.id);
+        let persisted = db.get_stored_change_plan(&plan.plan_id).unwrap().unwrap();
+        let authority = inspection.as_ref().map(|observed| {
+            (
+                definition_matches_after_first_secretref(&persisted, observed),
+                observed.live_projection_digest == persisted.target_projection_digest,
+                observed.live_projection_digest == observed.target_projection_digest,
+                observed.live_projection_available,
+            )
+        });
+        assert!(
+            !saved.needs_reconcile(),
+            "result={:?}, resources={:?}, authority={authority:?}",
+            saved.result_code,
+            saved.resources
+        );
+        let path = crate::codex_config::get_codex_config_path();
+        let before = std::fs::read(&path).unwrap();
+        let reopened = AppState::new(db.clone());
+        let visible =
+            ChangePlanService::list_recoverable_jobs_with_observer(&reopened, |_| {}).unwrap();
+        assert_eq!(
+            visible
+                .iter()
+                .find(|job| job.idempotency_key == plan.plan_id)
+                .map(|job| &job.job_id),
+            Some(&saved.job_id)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(before, std::fs::read(path).unwrap());
+    }
+
+    #[test]
+    #[serial]
+    fn receipt515_saved_quick_setup_after_lost_admission_reply() {
+        let (_home, _guard, db, state, _, _) = setup_switch_state();
+        let target = provider("fyagent-v2-quick-setup-codex", "FyAgent Codex", "gpt-quick");
+        db.save_provider("codex", &target).unwrap();
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+        let calls = AtomicUsize::new(0);
+        let discarded = ChangePlanService::apply_codex_switch_at_with_writer(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            101,
+            |id| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ProviderService::with_live_config_result(AppType::Codex, || {
+                    ProviderService::switch_with_lock_held(&state, AppType::Codex, id).map(|_| true)
+                })
+                .map(|result| WriterReceipt {
+                    live_config_changed: result.live_config_changed,
+                })
+            },
+        )
+        .unwrap();
+        drop(discarded);
+        let saved = db
+            .get_change_job_by_plan_id(&plan.plan_id)
+            .unwrap()
+            .unwrap();
+        let inspection = inspect_codex_switch(&state, &target.id);
+        let persisted = db.get_stored_change_plan(&plan.plan_id).unwrap().unwrap();
+        let authority = inspection.as_ref().map(|observed| {
+            (
+                definition_matches_after_first_secretref(&persisted, observed),
+                observed.live_projection_digest == persisted.target_projection_digest,
+                observed.live_projection_digest == observed.target_projection_digest,
+                observed.live_projection_available,
+            )
+        });
+        assert!(
+            !saved.needs_reconcile(),
+            "result={:?}, resources={:?}, authority={authority:?}",
+            saved.result_code,
+            saved.resources
+        );
         let path = crate::codex_config::get_codex_config_path();
         let before = std::fs::read(&path).unwrap();
         let reopened = AppState::new(db.clone());
