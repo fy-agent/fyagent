@@ -76,6 +76,7 @@ export interface WorkbenchMethodsProps {
 }
 
 interface NoticeState {
+  readonly bindingResult?: boolean;
   readonly tone: "info" | "warning" | "error";
   readonly text: string;
 }
@@ -175,10 +176,9 @@ export function WorkbenchMethods({
   const onDirtyChangeRef = useRef(onDirtyChange);
   const lastReportedDirtyRef = useRef(false);
   const exportOriginRef = useRef<HTMLElement | null>(null) as DialogOriginRef;
-  const [bindContextOriginRef] = useState<DialogOriginRef>(() => ({
-    current: null,
-    revealOnReturn: true,
-  }));
+  const bindContextOriginRef = useRef<HTMLElement | null>(
+    null,
+  ) as DialogOriginRef;
   const listRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   // Reset UI state synchronously when switching project scope or port instance.
@@ -1316,6 +1316,7 @@ export function WorkbenchMethods({
     ) {
       return;
     }
+    bindContextOriginRef.revealOnReturn = true;
     setActivePreview(null);
     loadBindContextMemory({
       itemId: selectedItem.id,
@@ -1517,9 +1518,10 @@ export function WorkbenchMethods({
         setActivePreview(null);
         setExportPreview(null);
         setNotice({
+          bindingResult: true,
           tone: latestRev.requiresRebind ? "warning" : "info",
           text: latestRev.requiresRebind
-            ? `已保存为新版本 v${String(latestRev.revision)}（已绑定 ${String(boundCount)} 条本机资料），但可能仍有未授权能力；重新绑定完成前仍仅支持样例试算，不会恢复原有工具权限。`
+            ? `已保存为新版本 v${String(latestRev.revision)}。请核对这 ${String(boundCount)} 条资料是否仍可用，以及工具是否已获授权。目前只能试算。`
             : `已保存为新版本 v${String(latestRev.revision)}（已绑定 ${String(boundCount)} 条本机资料）。运行前仍需在工作台核对上下文，不会恢复原有工具权限。`,
         });
       },
@@ -1648,11 +1650,18 @@ export function WorkbenchMethods({
         </div>
       )}
 
-      {unverified ? (
-        <InlineNotice tone="warning">
-          {notice?.text ??
-            "上次写入的结果不明确，已暂停后续写入以避免重复修改。请先重新核对本机内容。"}
-        </InlineNotice>
+      {unverified || notice?.bindingResult ? (
+        <div
+          tabIndex={-1}
+          ref={(node) => {
+            bindContextOriginRef.returnTarget = node;
+          }}
+        >
+          <InlineNotice tone={unverified ? "warning" : notice?.tone}>
+            {notice?.text ??
+              "上次写入的结果不明确，已暂停后续写入以避免重复修改。请先重新核对本机内容。"}
+          </InlineNotice>
+        </div>
       ) : (
         notice && <InlineNotice tone={notice.tone}>{notice.text}</InlineNotice>
       )}
@@ -1787,6 +1796,7 @@ export function WorkbenchMethods({
                             </Badge>
                           )}
                         {selectedRevision.content.kind === "method" &&
+                          !selectedRevision.requiresRebind &&
                           selectedRevision.content.contextRefs.length > 0 && (
                             <Badge tone="neutral">
                               {`已绑定 ${String(selectedRevision.content.contextRefs.length)} 条本机资料`}
@@ -1815,6 +1825,7 @@ export function WorkbenchMethods({
                                 ? "fy-control-button-primary"
                                 : undefined
                             }
+                            key={selectedRevision.revision}
                             dialogOriginRef={bindContextOriginRef}
                             disabled={detailActionsBlocked}
                             title={topbarLockReason || undefined}

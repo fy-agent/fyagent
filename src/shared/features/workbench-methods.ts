@@ -975,14 +975,22 @@ function parseItem(value: unknown): WorkbenchMethodItem | null {
         return null;
       }
     }
-    if (rawRev.requiresRebind && rawRev.completedRuns !== 0) {
-      return null;
-    }
     if (rawRev.verified !== rawRev.completedRuns >= 2) {
       return null;
     }
     const content = parseContent(rawRev.content, { checkSensitive: false });
     if (!content.ok) {
+      return null;
+    }
+    // A saved local binding can expire after a successful run. Its history
+    // remains valid, but an unbound import cannot claim any prior runs.
+    if (
+      rawRev.requiresRebind &&
+      rawRev.completedRuns > 0 &&
+      (content.value.kind !== "method" ||
+        content.value.contextRefs.length === 0 ||
+        content.value.capabilityLockRefs.length > 0)
+    ) {
       return null;
     }
     if (expectedKind === null) {

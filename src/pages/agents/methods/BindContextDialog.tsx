@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef } from "react";
+import { useEffect, useId, useMemo, useRef } from "react";
 
 import type { Item as WorkbenchMemoryItem } from "../../../shared/features/workbench-memory";
 import { WORKBENCH_METHODS_MAX_CONTEXT_BINDINGS } from "../../../shared/features/workbench-methods";
@@ -53,6 +53,16 @@ export function BindContextDialog({
 }: BindContextDialogProps) {
   const dialogId = useId();
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open || !(loadError || submitError)) return;
+    const frame = window.requestAnimationFrame(() => {
+      bodyRef.current
+        ?.querySelector<HTMLElement>('[role="alert"]')
+        ?.scrollIntoView?.({ block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, loadError, submitError]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const atLimit = selectedIds.length >= WORKBENCH_METHODS_MAX_CONTEXT_BINDINGS;
   const canConfirm =
@@ -101,6 +111,7 @@ export function BindContextDialog({
     >
       {open && (
         <div
+          ref={bodyRef}
           className="fy-methods-bind-body"
           data-workbench-methods-dialog="true"
         >

@@ -273,14 +273,16 @@ describe("createWorkbenchMethodsPort Tauri contract", () => {
     it("保留资料过期前已完成的历史次数，并允许从同一本方法库重新绑定", async () => {
       const book = {
         ...emptySnapshot,
-        items: [{
-          ...methodItem,
-          revisions: methodItem.revisions.map((rev) => ({
-            ...rev,
-            requiresRebind: true,
-            content: { ...methodContent, contextRefs: [REF_ID] },
-          })),
-        }],
+        items: [
+          {
+            ...methodItem,
+            revisions: methodItem.revisions.map((rev) => ({
+              ...rev,
+              requiresRebind: true,
+              content: { ...methodContent, contextRefs: [REF_ID] },
+            })),
+          },
+        ],
       };
       invoke.mockResolvedValueOnce(book);
       await expect(port.read(SCOPE_A)).resolves.toEqual(book);

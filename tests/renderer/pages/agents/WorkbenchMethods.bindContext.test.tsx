@@ -451,7 +451,7 @@ describe("WorkbenchMethods 本机资料重绑 (AC-P1)", () => {
     expect(within(dialog).getByText(/不会恢复.*工具权限/)).toBeVisible();
   });
 
-  it("限制单次选择 1–8 条，通过 bindContext 保存新版本；若返回 requiresRebind=false 可正式预览，若仍为 true 则保留试算限制并提示可能仍有未授权能力", async () => {
+  it("限制单次选择 1–8 条，通过 bindContext 保存新版本；若返回 requiresRebind=false 可正式预览，若仍为 true 则保留试算限制并提示工具是否已获授权", async () => {
     const nineItems = Array.from({ length: 9 }, (_, i) =>
       makeMemoryItem(i + 1),
     );
@@ -512,7 +512,7 @@ describe("WorkbenchMethods 本机资料重绑 (AC-P1)", () => {
     // Dialog closes and advances to v2, but since requiresRebind is STILL true:
     // formal preview stays disabled, sample preview works, and notice warns about ungranted capabilities
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(screen.getAllByText(/可能仍有未授权能力/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/工具是否已获授权/).length).toBeGreaterThan(0);
     const warning = await screen.findByText(/已保存为新版本 v2/);
     await waitFor(() => expect(warning.closest("[tabindex]")).toHaveFocus());
     expect(warning).toHaveTextContent(/核对.*资料/);
