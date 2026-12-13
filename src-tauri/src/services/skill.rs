@@ -5822,6 +5822,78 @@ mod tests {
         );
     }
 
+    fn assert_install_source(db: &Arc<Database>, result: &impl Serialize) {
+        let receipt = serde_json::to_value(result).unwrap();
+        let current = || {
+            SkillService::get_all_installed(db)
+                .unwrap()
+                .into_iter()
+                .find(|skill| skill.id == receipt["id"].as_str().unwrap())
+                .unwrap()
+        };
+        let loaded = current();
+        let signature = SkillService::assignment_source_revision(&loaded).unwrap();
+        let original = PathBuf::from(loaded.path.as_ref().unwrap());
+        let old_record = db.get_installed_skill(&loaded.id).unwrap().unwrap();
+        fs::write(original.join("SKILL.md"), b"other source").unwrap();
+        let changed = current();
+        assert_eq!(old_record.content_hash, changed.content_hash);
+        assert_ne!(
+            SkillService::assignment_source_revision(&changed).unwrap(),
+            signature
+        );
+        assert_eq!(receipt["sourceRevision"].as_str(), Some(signature.as_str()));
+        assert!(serde_json::to_value(old_record)
+            .unwrap()
+            .get("sourceRevision")
+            .is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn install499_archive_pins_source_before_the_first_catalogue_read() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let home = tempdir().unwrap();
+        let _home = TestHomeGuard::set(home.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let path = home.path().join("input.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        archive
+            .start_file("pinned/SKILL.md", SimpleFileOptions::default())
+            .unwrap();
+        archive
+            .write_all(b"---\nname: pinned\n---\noriginal source")
+            .unwrap();
+        archive.finish().unwrap();
+        let installed =
+            SkillService::install_from_zip(&db, &path, &SkillTargetId::WorkBuddy).unwrap();
+        assert_eq!(installed.len(), 1);
+        assert_install_source(&db, &installed[0]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install499_repository_reuse_binds_the_actual_local_source() {
+        let home = tempdir().unwrap();
+        let _home = TestHomeGuard::set(home.path());
+        let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
+        let db = Arc::new(Database::memory().unwrap());
+        let skill = sample_installed("existing-skill", Some("owner"), Some("repo"));
+        db.save_skill(&skill).unwrap();
+        write_skill(
+            &SkillService::get_ssot_dir().unwrap().join(&skill.directory),
+            "initial",
+        );
+        let source = sample_discoverable("existing", "Existing-Skill", "owner", "repo", "");
+        let installed = SkillService::new()
+            .install(&db, &source, &SkillTargetId::WorkBuddy)
+            .await
+            .unwrap();
+        assert_install_source(&db, &installed);
+    }
+
     #[test]
     #[serial_test::serial]
     fn local_zip_installs_a_large_skill_to_a_vendor_copy_target() {
