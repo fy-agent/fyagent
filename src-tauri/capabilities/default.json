@@ -30,6 +30,7 @@
     "allow-experimental-subscriptions",
     "allow-config-pack",
     "allow-session-migration",
+    "allow-workbench-task",
     "allow-model-management-loop",
     "allow-workspace-transfer",
     "allow-usage-quota-dashboard",

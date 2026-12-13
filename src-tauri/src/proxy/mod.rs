@@ -11,6 +11,7 @@ pub mod error;
 pub mod error_mapper;
 pub(crate) mod failover_switch;
 mod forwarder;
+pub(crate) use forwarder::RequestForwarder;
 #[cfg(test)]
 pub(crate) use forwarder::{set_xai_integration_fixture, XaiIntegrationFixture};
 pub mod gemini_url;

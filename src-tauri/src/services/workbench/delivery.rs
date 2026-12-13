@@ -1,0 +1,372 @@
+use super::*;
+use crate::services::delivery_contract::{
+    graph::{Artifact, RevisionRef},
+    Action, ActionKind, Capabilities, DeliveryAdapter, DeliveryError, DeliveryService, Evidence,
+    Inspection, Proof, Receipt, ReceiptAuthority, TargetLock, TargetVersion, VersionKind,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::time::Instant;
+use tokio::runtime::Handle;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Submission {
+    pub request_id: Uuid,
+    pub prompt_text: String,
+    pub source_revision: String,
+    pub explicit_user_dispatch: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Completed {
+    status: String,
+    pub output_text: String,
+    model_used: String,
+    billing_disclosure: String,
+    delivered_at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Event {
+    RealTaskConfirmed,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Environment {
+    Ready,
+    MissingAccount,
+    NotInstalled,
+    Offline,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Metric {
+    r#type: Event,
+    request_id: Uuid,
+    environment: Environment,
+    interactive_at_ms: u64,
+    confirmed_at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    action: Action,
+    rewrite: bool,
+    started: u64,
+    result: Option<Completed>,
+    error: Option<RewriteError>,
+}
+impl Record {
+    fn proof(&self) -> Proof {
+        if self.result.is_some() {
+            Proof::TerminalArtifact(self.action.idempotency_key)
+        } else if self.error.is_some() {
+            Proof::Rejected
+        } else {
+            Proof::Unknown
+        }
+    }
+}
+
+impl Workspace {
+    fn entry(&self, id: Uuid) -> String {
+        self.key(&format!("tasks/{id}"))
+    }
+    fn record(&self, action: &Action) -> Result<Record> {
+        let entry =
+            store::read::<Option<Record>>(&self.entry(action.idempotency_key)).map_err(storage)?;
+        entry.value.filter(|r| r.action == *action).ok_or(Storage)
+    }
+    fn service(&self, action: &Action) -> Result<DeliveryService> {
+        DeliveryService::open(Box::new(Authority(self.clone(), action.clone())))
+            .map_err(|_| Storage)
+    }
+    pub(crate) fn submit(&self, f: Focus, req: Submission) -> Result<Completed> {
+        if !req.explicit_user_dispatch {
+            return Err(UnsafeInput);
+        }
+        self.send(
+            f,
+            req.request_id,
+            NonZeroU64::MIN,
+            req.prompt_text,
+            req.source_revision,
+            false,
+        )
+    }
+    pub(super) fn send(
+        &self,
+        f: Focus,
+        id: Uuid,
+        version: NonZeroU64,
+        text: String,
+        revision: String,
+        rewrite: bool,
+    ) -> Result<Completed> {
+        if id.get_version_num() != 4 || text.trim().is_empty() || text.contains('\0') {
+            return Err(UnsafeInput);
+        }
+        if text.len() > 65536 {
+            return Err(TooLong);
+        }
+        if !current(&f) {
+            return Err(NotFocused);
+        }
+        let src = self.source()?.ok_or(Unavailable)?;
+        if src.revision != revision {
+            return Err(SourceChanged);
+        }
+        let grant_digest = Sha256::digest(
+            serde_json::to_vec(&(self.id, id, version, rewrite, &revision, &text))
+                .map_err(|_| Storage)?,
+        )
+        .into();
+        // The original target lock is immutable, including when a caller
+        // reopens the view and checks an existing request after focus changed.
+        let key = self.entry(id);
+        let action = match store::read::<Option<Record>>(&key).map_err(storage)?.value {
+            Some(existing) => {
+                if existing.action.grant_digest != grant_digest {
+                    return Err(Stale);
+                }
+                let action = existing.action;
+                let mut service = self.service(&action)?;
+                let state = service
+                    .query_receipt(&Observer(self.clone()), &action)
+                    .map_err(|_| PendingVerification)?;
+                return self.result(&action, state);
+            }
+            None => Action {
+                project_id: self.id,
+                target_lock: TargetLock {
+                    instance_id: self.id,
+                    version_kind: VersionKind::WindowFocus,
+                    revision: NonZeroU64::new(f.epoch),
+                    adapter_version: "1.0.0".into(),
+                },
+                draft_id: id,
+                draft_revision: version,
+                grant_digest,
+                idempotency_key: id,
+                kind: ActionKind::Task,
+            },
+        };
+        let mut service = self.service(&action)?;
+        let mut adapter = Adapter {
+            ctx: self.clone(),
+            focus: f,
+            action: action.clone(),
+            text: Arc::new(text),
+            revision,
+            billing: src.billing_disclosure,
+            rewrite,
+            runtime: Handle::try_current().map_err(|_| Unavailable)?,
+        };
+        let prepared = service
+            .prepare(&adapter, &action)
+            .map_err(|_| SourceChanged)?;
+        let record = Record {
+            action: action.clone(),
+            rewrite,
+            started: now(),
+            result: None,
+            error: None,
+        };
+        store::write(&key, None, &Some(record), || {
+            current(&adapter.focus) && self.active()
+        })
+        .map_err(storage)?;
+        let state = service
+            .deliver(&mut adapter, prepared)
+            .map_err(|_| PendingVerification)?;
+        self.result(&action, state)
+    }
+    fn result(&self, action: &Action, state: Receipt) -> Result<Completed> {
+        let record = self.record(action).map_err(|_| PendingVerification)?;
+        match state {
+            Receipt::Completed => record.result.ok_or(PendingVerification),
+            Receipt::Failed => Err(record.error.unwrap_or(Failed)),
+            _ => Err(PendingVerification),
+        }
+    }
+    pub(crate) fn confirm(&self, metric: Metric) -> Result<()> {
+        let id = metric.request_id;
+        let record = store::read::<Option<Record>>(&self.entry(id))
+            .map_err(storage)?
+            .value
+            .ok_or(Stale)?;
+        if record.rewrite
+            || record.action.idempotency_key != id
+            || record.action.project_id != self.id
+        {
+            return Err(Stale);
+        }
+        let Some(ref completed) = record.result else {
+            return Err(PendingVerification);
+        };
+        if metric.interactive_at_ms == 0
+            || metric.interactive_at_ms > record.started
+            || metric.confirmed_at_ms < completed.delivered_at_ms
+            || metric.confirmed_at_ms > now() + 1000
+        {
+            return Err(Stale);
+        }
+        let mut service = self.service(&record.action)?;
+        if service.query_receipt(&Observer(self.clone()), &record.action) != Ok(Receipt::Completed)
+        {
+            return Err(PendingVerification);
+        }
+        // One encrypted, metadata-only event per real action. No prompt or result.
+        let key = self.key(&format!("confirmed/{id}"));
+        if store::read::<Option<Metric>>(&key)
+            .map_err(storage)?
+            .value
+            .is_some()
+        {
+            return Ok(());
+        }
+        store::write(&key, None, &Some(metric), || self.active()).map_err(storage)?;
+        Ok(())
+    }
+}
+
+struct Authority(Workspace, Action);
+impl ReceiptAuthority for Authority {
+    fn authorize_read(&self, action: &Action) -> std::result::Result<(), DeliveryError> {
+        if self.1 == *action && self.0.active() && self.0.record(action).is_ok() {
+            Ok(())
+        } else {
+            Err(DeliveryError::Revoked)
+        }
+    }
+    fn artifact(&self, id: Uuid) -> Option<Artifact> {
+        if id != self.1.idempotency_key || !self.0.active() {
+            return None;
+        }
+        let record = self.0.record(&self.1).ok()?;
+        let output = record.result?.output_text;
+        if output.trim().is_empty() {
+            return None;
+        }
+        Some(Artifact {
+            artifact: RevisionRef {
+                id,
+                revision: NonZeroU64::MIN,
+            },
+            project_id: self.1.project_id,
+            source_action: id,
+            location_ref: id,
+            content_digest: Sha256::digest(output.as_bytes()).into(),
+            verified: true,
+        })
+    }
+    fn consume_user_confirmation(&mut self, _: &Action) -> bool {
+        false
+    }
+}
+
+// History lookups hold neither a request body nor a credential. They cannot
+// recreate a delivery, even if the original request ended abruptly.
+#[derive(Clone)]
+struct Observer(Workspace);
+impl DeliveryAdapter for Observer {
+    fn inspect(&self, _: &Action) -> std::result::Result<Inspection, DeliveryError> {
+        Err(DeliveryError::Unsupported)
+    }
+    fn prepare(&self, _: &Action) -> std::result::Result<(), DeliveryError> {
+        Err(DeliveryError::Unsupported)
+    }
+    fn deliver(&mut self, a: &Action, _: Instant) -> Evidence {
+        Evidence {
+            action: a.clone(),
+            proof: Proof::Unknown,
+        }
+    }
+    fn query_receipt(&self, a: &Action) -> Option<Evidence> {
+        Some(Evidence {
+            action: a.clone(),
+            proof: self.0.record(a).ok()?.proof(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Adapter {
+    ctx: Workspace,
+    focus: Focus,
+    action: Action,
+    text: Arc<String>,
+    revision: String,
+    billing: String,
+    rewrite: bool,
+    runtime: Handle,
+}
+impl DeliveryAdapter for Adapter {
+    fn inspect(&self, a: &Action) -> std::result::Result<Inspection, DeliveryError> {
+        self.prepare(a)?;
+        Ok(Inspection {
+            current: self.action.clone(),
+            capabilities: Capabilities {
+                can_send: true,
+                has_receipt: true,
+                can_cancel: false,
+                supports_dedup: true,
+                target_version: TargetVersion {
+                    kind: VersionKind::WindowFocus,
+                    min_supported_version: Some("1.0.0".into()),
+                },
+            },
+        })
+    }
+    fn prepare(&self, a: &Action) -> std::result::Result<(), DeliveryError> {
+        if a != &self.action || !current(&self.focus) || !self.ctx.active() {
+            return Err(DeliveryError::Revoked);
+        }
+        Ok(())
+    }
+    fn deliver(&mut self, a: &Action, deadline: Instant) -> Evidence {
+        let unknown = Evidence {
+            action: a.clone(),
+            proof: Proof::Unknown,
+        };
+        let key = self.ctx.entry(a.idempotency_key);
+        let Ok(doc) = store::read::<Option<Record>>(&key) else {
+            return unknown;
+        };
+        let Some(mut record) = doc.value else {
+            return unknown;
+        };
+        if record.action != *a || record.proof() != Proof::Unknown {
+            return unknown;
+        }
+        let result = self.runtime.block_on(self.ctx.call(
+            &self.focus,
+            &self.revision,
+            &self.text,
+            self.rewrite,
+            deadline,
+        ));
+        match result {
+            Ok((output_text, model_used)) => {
+                record.result = Some(Completed {
+                    status: "completed".into(),
+                    output_text,
+                    model_used,
+                    billing_disclosure: self.billing.clone(),
+                    delivered_at_ms: now(),
+                })
+            }
+            Err(PendingVerification) => return unknown,
+            Err(e) => record.error = Some(e),
+        }
+        if store::write(&key, doc.stamp, &Some(record), || self.ctx.active()).is_err() {
+            return unknown;
+        }
+        self.query_receipt(a).unwrap_or(unknown)
+    }
+    fn query_receipt(&self, a: &Action) -> Option<Evidence> {
+        Observer(self.ctx.clone()).query_receipt(a)
+    }
+}

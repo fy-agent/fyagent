@@ -921,7 +921,7 @@ impl RequestForwarder {
 
     // A complete transport is not a completed Responses result. A stream of
     // bytes, a pending job or an unrelated protocol has no terminal evidence.
-    async fn checked_text_reply(
+    pub(crate) async fn checked_text_reply(
         response: ProxyResponse,
         request: &Value,
     ) -> Result<ProxyResponse, ProxyError> {

@@ -1032,6 +1032,16 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         // 拦截窗口关闭：根据设置决定是否最小化到托盘
         .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Focused(_)
+                        | tauri::WindowEvent::Destroyed
+                        | tauri::WindowEvent::CloseRequested { .. }
+                )
+            {
+                services::workbench::focus_changed();
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 // 数据库版本过新的恢复模式下没有托盘可唤回，关闭即退出，避免应用隐身后台
                 let in_db_recovery = crate::init_status::get_init_error()
@@ -1833,6 +1843,7 @@ pub fn run() {
 
             let _tray = tray_builder.build(app)?;
             // 将同一个实例注入到全局状态，避免重复创建导致的不一致
+            app.manage(services::workbench::Host::default());
             app.manage(commands::ConfigPackState::default());
             app_state.app_updater.attach(app.handle());
             crate::services::secret::lifecycle::install(app.handle(), &app_state.db);
@@ -2406,6 +2417,18 @@ pub fn run() {
             commands::get_available_providers_for_failover,
             commands::add_to_failover_queue,
             commands::remove_from_failover_queue,
+            commands::get_workbench_source,
+            commands::submit_workbench_task,
+            commands::get_workbench_draft,
+            commands::save_workbench_draft,
+            commands::clear_workbench_draft,
+            commands::record_workbench_metric,
+            commands::get_selection_rewrite,
+            commands::save_selection_rewrite,
+            commands::prepare_selection_rewrite,
+            commands::generate_selection_rewrite,
+            commands::replace_selection_rewrite,
+            commands::undo_selection_rewrite,
             commands::get_byok_backup,
             commands::set_byok_backup,
             commands::get_auto_failover_enabled,

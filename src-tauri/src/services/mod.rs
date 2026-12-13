@@ -50,6 +50,7 @@ pub(crate) mod traework;
 pub(crate) mod traework_models;
 pub(crate) mod usage_cache;
 pub(crate) mod usage_stats;
+pub(crate) mod workbench;
 pub(crate) mod workbuddy;
 pub(crate) mod workspace_pack;
 

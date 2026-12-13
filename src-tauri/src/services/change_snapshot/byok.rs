@@ -562,3 +562,48 @@ pub(crate) fn primary_unknown(ticket: &Ticket, primary: &str) -> String {
     }
     id
 }
+// Native workbench requests share the sealed provider checks with BYOK,
+// never its backup authorization or any failover queue.
+pub(crate) struct WorkbenchTarget {
+    pub id: String,
+    pub revision: String,
+    pub model: String,
+    pub origin: String,
+    pub url: String,
+    pub key: zeroize::Zeroizing<String>,
+}
+
+pub(crate) fn workbench_source(db: &Database) -> Option<WorkbenchTarget> {
+    use crate::{
+        live::engine::DeviceStore,
+        mode::{current, stack, state},
+    };
+    let app = AppType::Codex;
+    if stack::stack_mode_now(&app)
+        || state::pending(&DeviceStore::for_device(), "codex")
+            .ok()?
+            .is_some()
+        || crate::proxy::http_client::get_current_proxy_url().is_some()
+    {
+        return None;
+    }
+    let mode = current::mode_state(&app);
+    let id = current::provider_in_use(db, &app).ok()??.id;
+    if mode.is_proxy() && (!mode.attached || !mode.routes_to(&id)) {
+        return None;
+    }
+    let candidate = source(db, &id)?;
+    let key = candidate
+        .provider
+        .settings_config
+        .pointer("/auth/OPENAI_API_KEY")?
+        .as_str()?;
+    Some(WorkbenchTarget {
+        id,
+        revision: candidate.info.revision,
+        model: candidate.info.model,
+        origin: candidate.info.origin,
+        url: candidate.url,
+        key: zeroize::Zeroizing::new(key.to_owned()),
+    })
+}

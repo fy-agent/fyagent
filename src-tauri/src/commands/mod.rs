@@ -53,6 +53,7 @@ mod updater;
 mod usage;
 #[cfg(test)]
 mod usage_ipc_tests;
+mod workbench;
 mod workbuddy;
 mod workspace;
 mod workspace_transfer;
@@ -109,6 +110,7 @@ pub use lightweight::*;
 pub use managed_auth::*;
 pub(crate) use updater::*;
 pub use usage::*;
+pub(crate) use workbench::*;
 pub use workbuddy::*;
 pub use workspace::*;
 pub(crate) use workspace_transfer::*;

@@ -1,0 +1,222 @@
+//! Private desktop authoring. Only an explicit submit/generate can reach a
+//! transport. An interrupted delivery leaves the durable pending marker intact.
+mod delivery;
+mod draft;
+mod source;
+#[cfg(test)]
+mod tests;
+
+use super::{change_snapshot::workbench as store, selection_rewrite::*};
+use crate::{database::Database, error::AppError};
+use std::{
+    num::NonZeroU64,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+use uuid::Uuid;
+use RewriteError::*;
+
+pub(crate) use delivery::{Completed, Metric, Submission};
+pub(crate) use draft::FirstDraft;
+pub(crate) use source::Summary;
+pub(crate) type Result<T> = std::result::Result<T, RewriteError>;
+static EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn focus_changed() {
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_sequence() -> Option<u64> {
+    // Read only the counter, never pasteboard types or contents.
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: both selectors take no arguments. The pasteboard is retained
+        // within this pool and never transferred across threads.
+        let count = unsafe { objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() };
+        u64::try_from(count).ok()
+    })
+}
+#[cfg(target_os = "windows")]
+fn clipboard_sequence() -> Option<u64> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    // SAFETY: reads a change counter only. Zero indicates no read permission.
+    let count = unsafe { GetClipboardSequenceNumber() };
+    (count != 0).then_some(u64::from(count))
+}
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn clipboard_sequence() -> Option<u64> {
+    None
+}
+
+pub(crate) fn focus(window: &tauri::Window, selection: bool) -> Result<Focus> {
+    if window.label() != "main" {
+        return Err(UnsafeInput);
+    }
+    let epoch = EPOCH.load(Ordering::SeqCst);
+    if !window.is_visible().unwrap_or(false) || !window.is_focused().unwrap_or(false) {
+        return Err(NotFocused);
+    }
+    let window_id = if selection {
+        format!("main/{}", clipboard_sequence().ok_or(UnsafeInput)?)
+    } else {
+        "main".into()
+    };
+    let focus = Focus {
+        window_id,
+        epoch,
+        focused: true,
+        safe_input: true,
+    };
+    if !current(&focus) {
+        return Err(NotFocused);
+    }
+    Ok(focus)
+}
+
+fn current(focus: &Focus) -> bool {
+    focus.focused
+        && focus.safe_input
+        && (focus.window_id == "main"
+            || clipboard_sequence().is_some_and(|n| focus.window_id == format!("main/{n}")))
+        && EPOCH.load(Ordering::SeqCst) == focus.epoch
+}
+
+fn storage(e: AppError) -> RewriteError {
+    match e {
+        AppError::Conflict(_) => Stale,
+        _ => Storage,
+    }
+}
+
+fn now() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+#[derive(Clone)]
+pub(crate) struct Workspace {
+    db: Arc<Database>,
+    id: Uuid,
+}
+impl Workspace {
+    pub(crate) fn open(db: Arc<Database>) -> Result<Self> {
+        let id = Uuid::parse_str(&db.route_incarnation().map_err(storage)?).map_err(|_| Storage)?;
+        if id.is_nil() {
+            return Err(Storage);
+        }
+        Ok(Self { db, id })
+    }
+    fn key(&self, key: &str) -> String {
+        format!("{}/{key}", self.id)
+    }
+    fn active(&self) -> bool {
+        self.db
+            .route_incarnation()
+            .is_ok_and(|id| id == self.id.to_string())
+    }
+}
+
+struct Editor {
+    scope: Uuid,
+    stamp: Option<Uuid>,
+    state: SelectionRewrite,
+}
+#[derive(Default)]
+pub(crate) struct Host {
+    editor: Mutex<Option<Editor>>,
+    drafts: Mutex<Option<draft::Cursor>>,
+}
+
+impl Host {
+    fn edit<T>(
+        &self,
+        ctx: &Workspace,
+        guard: Option<&Focus>,
+        persist: bool,
+        change: impl FnOnce(&mut SelectionRewrite) -> Result<T>,
+    ) -> Result<T> {
+        let key = ctx.key("selection");
+        let mut cell = self.editor.lock().map_err(|_| Storage)?;
+        let loaded = store::read::<Option<Checkpoint>>(&key).map_err(storage)?;
+        let mut editor = match cell.take() {
+            Some(c) if c.scope == ctx.id && c.stamp == loaded.stamp => c,
+            _ => Editor {
+                scope: ctx.id,
+                stamp: loaded.stamp,
+                state: loaded
+                    .value
+                    .map(SelectionRewrite::restore)
+                    .transpose()?
+                    .unwrap_or_default(),
+            },
+        };
+        let result = change(&mut editor.state);
+        if persist {
+            // finish can clear a pending send on an explicit rejection even
+            // when it returns an error. Keep the cache empty on failed commit.
+            let valid = || guard.is_none_or(current) && ctx.active();
+            if !valid() {
+                return Err(NotFocused);
+            }
+            editor.stamp = Some(
+                store::write(&key, editor.stamp, &Some(editor.state.checkpoint()), valid)
+                    .map_err(storage)?,
+            );
+        }
+        *cell = Some(editor);
+        result
+    }
+    pub(crate) fn read(&self, ctx: &Workspace) -> Result<Snapshot> {
+        self.edit(ctx, None, false, |s| Ok(s.snapshot()))
+    }
+    pub(crate) fn save(&self, ctx: &Workspace, f: Focus, req: SaveRequest) -> Result<Snapshot> {
+        self.edit(ctx, Some(&f), true, |s| s.save(f.clone(), req))
+    }
+    pub(crate) fn prepare(
+        &self,
+        ctx: &Workspace,
+        f: Focus,
+        req: SelectionRequest,
+    ) -> Result<Review> {
+        let src = ctx.source()?.ok_or(Unavailable)?.selection();
+        self.edit(ctx, Some(&f), true, |s| s.prepare(f.clone(), req, src))
+    }
+    pub(crate) fn generate(
+        &self,
+        ctx: &Workspace,
+        f: Focus,
+        req: ConfirmRequest,
+    ) -> Result<Snapshot> {
+        let source = ctx.source()?.ok_or(Unavailable)?.selection();
+        let id = Uuid::parse_str(&req.draft_id).map_err(|_| Stale)?;
+        let version = NonZeroU64::new(req.draft_version).ok_or(Stale)?;
+        let ticket = self.edit(ctx, Some(&f), true, |s| s.begin(f.clone(), req, &source))?;
+        let answer = ctx
+            .send(
+                f,
+                id,
+                version,
+                ticket.selection().to_owned(),
+                source.revision,
+                true,
+            )
+            .map(|r| r.output_text);
+        // No replace capability is restored after focus loss or restart.
+        self.edit(ctx, None, true, |s| s.finish(ticket, answer))
+    }
+    pub(crate) fn replace(
+        &self,
+        ctx: &Workspace,
+        f: Focus,
+        req: ReplaceRequest,
+    ) -> Result<Snapshot> {
+        self.edit(ctx, Some(&f), true, |s| s.replace(f.clone(), req))
+    }
+    pub(crate) fn undo(&self, ctx: &Workspace, f: Focus, req: UndoRequest) -> Result<Snapshot> {
+        self.edit(ctx, Some(&f), true, |s| s.undo(f.clone(), req))
+    }
+}
