@@ -262,6 +262,14 @@
   }
 }
 
+/* At high zoom WebKit can keep the sticky bar even when the detail
+   container is narrow. A wrapped header can cover the entire focused row. */
+@media (max-width: 540px), (max-height: 420px) {
+  .fy-models-commit-heading {
+    position: static;
+  }
+}
+
 @container fy-detail (max-width: 500px) {
   .fy-models-commit-heading {
     position: static;

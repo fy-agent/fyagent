@@ -1351,3 +1351,39 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
     await expectHealthyPage(page, health);
   });
 });
+
+test("AC-1: short OMP form keeps the focused address clear of the commit header", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 450, height: 300 });
+  await installRichTauriFeatureFixture(page);
+  const health = monitorPageHealth(page);
+  await openRendererPage(page, "/models?target=omp");
+  const models = page.getByTestId("models-page");
+  const address = models.getByRole("textbox", { name: "Base URL" }).first();
+  await expect(
+    models.locator(".fy-models-commit-heading:visible").first(),
+  ).toHaveCSS("position", "static");
+  await expect(address).toBeVisible();
+
+  await address.evaluate((input) => {
+    input.scrollIntoView({ block: "center" });
+  });
+  await address.focus();
+  await expect(address).toBeFocused();
+  await expect
+    .poll(() =>
+      address.evaluate((input) => {
+        const rect = input.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        return [
+          rect.top + 2,
+          rect.top + rect.height / 2,
+          rect.bottom - 2,
+        ].every((y) => document.elementFromPoint(x, y) === input);
+      }),
+    )
+    .toBe(true);
+  await expectHealthyPage(page, health);
+});
