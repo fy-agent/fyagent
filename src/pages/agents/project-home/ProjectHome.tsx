@@ -296,8 +296,10 @@ function ProjectHomeWorkspace({
   const [isSavingNextStep, setIsSavingNextStep] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [needsTargetlessRead, setNeedsTargetlessRead] = useState(false);
-  const [unverifiedExport, setUnverifiedExport] =
-    useState<UnverifiedExportState | null>(null);
+  const exportsInFlight = useRef(new Set<string>());
+  const [exportWarnings, setExportWarnings] = useState(
+    new Map<string, UnverifiedExportState>(),
+  );
   const [openingItemId, setOpeningItemId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
 
@@ -413,12 +415,12 @@ function ProjectHomeWorkspace({
         pageTokenRef.current += 1;
         isPagingRef.current = false;
         isSavingNextStepRef.current = false;
-        isExportingRef.current = false;
+        isExportingRef.current =
+          nextProjectId !== null && exportsInFlight.current.has(nextProjectId);
         setIsPaging(false);
         setIsSavingNextStep(false);
-        setIsExporting(false);
+        setIsExporting(isExportingRef.current);
         setOpeningItemId(null);
-        setUnverifiedExport(null);
         resetProjectScopedUi();
       } else if (nextCurrent) {
         const validAgents = new Set<AgentCatalogId>();
@@ -673,6 +675,7 @@ function ProjectHomeWorkspace({
   }, [locatedItemId]);
 
   const current = view?.current ?? null;
+  const unverifiedExport = current ? exportWarnings.get(current.id) : undefined;
   const projects = view?.projects ?? [];
 
   const isSwitching = switchingProjectId !== null;
@@ -871,8 +874,6 @@ function ProjectHomeWorkspace({
     setIsPaging(false);
     isSavingNextStepRef.current = false;
     setIsSavingNextStep(false);
-    isExportingRef.current = false;
-    setIsExporting(false);
     setOpeningItemId(null);
     setShowCreateForm(false);
     setFeedback(null);
@@ -1584,76 +1585,74 @@ function ProjectHomeWorkspace({
     const actionProjectId = current.id;
     const scopeEpoch = scopeEpochRef.current;
     const exportToken = ++exportTokenRef.current;
+    if (exportsInFlight.current.has(actionProjectId)) return;
+    exportsInFlight.current.add(actionProjectId);
     isExportingRef.current = true;
     setIsExporting(true);
     setFeedback(null);
-
+    // The native save dialog may outlive a switch attempt. Keep an uncertain
+    // outcome on its originating project, even if the switch failed or the
+    // user returned before the dialog finished. Never post notices across tabs.
+    const currentAction = () =>
+      mountedRef.current &&
+      exportToken === exportTokenRef.current &&
+      scopeEpoch === scopeEpochRef.current &&
+      activeProjectIdRef.current === actionProjectId &&
+      switchingProjectIdRef.current === null;
+    const remember = (kind: UnverifiedExportState["kind"] | null) => {
+      if (!mountedRef.current) return;
+      setExportWarnings((previous) => {
+        const next = new Map(previous);
+        if (kind)
+          next.set(actionProjectId, { projectId: actionProjectId, kind });
+        else next.delete(actionProjectId);
+        return next;
+      });
+    };
     try {
       const outcome: unknown = await port.exportHistory(actionProjectId);
-      if (
-        !mountedRef.current ||
-        exportToken !== exportTokenRef.current ||
-        scopeEpoch !== scopeEpochRef.current ||
-        activeProjectIdRef.current !== actionProjectId ||
-        switchingProjectIdRef.current !== null
-      ) {
-        return;
-      }
       const receiptKind = parseExportHistoryReceipt(outcome, actionProjectId);
-      if (receiptKind === "cancelled") {
-        setFeedback({ tone: "info", text: "已取消导出。" });
-        return;
-      }
       if (receiptKind === "invalid") {
-        setUnverifiedExport({
-          projectId: actionProjectId,
-          kind: "invalid_receipt",
-        });
+        remember("invalid_receipt");
         return;
       }
-      setUnverifiedExport(null);
-      setFeedback({ tone: "info", text: "本地历史已导出。" });
+      if (receiptKind === "cancelled") {
+        if (currentAction())
+          setFeedback({ tone: "info", text: "已取消导出。" });
+        return;
+      }
+      remember(null);
+      if (currentAction())
+        setFeedback({ tone: "info", text: "本地历史已导出。" });
     } catch (error) {
-      if (
-        !mountedRef.current ||
-        exportToken !== exportTokenRef.current ||
-        scopeEpoch !== scopeEpochRef.current ||
-        activeProjectIdRef.current !== actionProjectId ||
-        switchingProjectIdRef.current !== null
-      ) {
-        return;
-      }
       if (isProjectHomeCancelledError(error)) {
-        setFeedback({ tone: "info", text: "已取消导出。" });
-        return;
+        if (currentAction())
+          setFeedback({ tone: "info", text: "已取消导出。" });
+      } else if (isNativeOnlyError(error)) {
+        if (currentAction())
+          setFeedback({
+            tone: "error",
+            text: "此功能仅在 FyAgent 桌面应用中可用。",
+          });
+      } else if (isProjectHomeExportNotWrittenError(error)) {
+        if (currentAction())
+          setFeedback({
+            tone: "error",
+            text: "未能导出本地历史，未写入目标文件，请稍后重试。",
+          });
+      } else {
+        remember(
+          isProjectHomeInvalidReceiptError(error)
+            ? "invalid_receipt"
+            : "pending_verification",
+        );
       }
-      if (isNativeOnlyError(error)) {
-        setFeedback({
-          tone: "error",
-          text: "此功能仅在 FyAgent 桌面应用中可用。",
-        });
-        return;
-      }
-      if (isProjectHomeExportNotWrittenError(error)) {
-        setFeedback({
-          tone: "error",
-          text: "未能导出本地历史，未写入目标文件，请稍后重试。",
-        });
-        return;
-      }
-      if (isProjectHomeInvalidReceiptError(error)) {
-        setUnverifiedExport({
-          projectId: actionProjectId,
-          kind: "invalid_receipt",
-        });
-        return;
-      }
-      setUnverifiedExport({
-        projectId: actionProjectId,
-        kind: "pending_verification",
-      });
     } finally {
-      if (mountedRef.current && exportToken === exportTokenRef.current) {
+      exportsInFlight.current.delete(actionProjectId);
+      if (
+        mountedRef.current &&
+        activeProjectIdRef.current === actionProjectId
+      ) {
         isExportingRef.current = false;
         setIsExporting(false);
       }
