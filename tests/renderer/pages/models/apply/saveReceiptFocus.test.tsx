@@ -56,6 +56,18 @@ describe("confirmed receipt focus", () => {
     expect(entry).not.toHaveFocus();
   });
 
+  it("keeps the saved record control clear of the undo notice", () => {
+    const { focus } = harness();
+    const entry = screen.getByRole("button");
+    entry.scrollIntoView = vi.fn();
+    focus.focusSavedReceipt(done);
+    vi.advanceTimersByTime(40);
+    expect(entry.scrollIntoView).toHaveBeenCalledExactlyOnceWith({
+      block: "end",
+      inline: "nearest",
+    });
+  });
+
   it("keeps the user's later focus during the frame following readback", () => {
     const { focus } = harness();
     focus.focusSavedReceipt(done);

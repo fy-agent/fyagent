@@ -71,7 +71,8 @@ export function useSaveReceiptFocus() {
       )
         return;
       button.focus({ preventScroll: true });
-      button.scrollIntoView?.({ block: "center", inline: "nearest" });
+      // The undo notice leaves the bottom of this pane clear, even when zoomed.
+      button.scrollIntoView?.({ block: "end", inline: "nearest" });
     });
   }, []);
   return { receiptButtonRef, rememberSave, focusSavedReceipt };
