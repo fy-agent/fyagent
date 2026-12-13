@@ -1,11 +1,4 @@
-import {
-  useCallback,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  type RefObject,
-} from "react";
-
+import { useLayoutEffect, useMemo, useRef, type RefObject } from "react";
 import {
   isValidUuid,
   type FirstUseEnvironmentState,
@@ -13,53 +6,24 @@ import {
   type WorkbenchTaskPort,
 } from "../../../shared/features/workbench-task";
 
-export interface FirstUseProbeToken {
-  readonly sessionEpoch: number;
-  readonly visibilityEpoch: number;
+interface ObservationOptions {
+  port: WorkbenchTaskPort;
+  taskScope: string | null;
+  revisit: boolean;
+  visible: boolean;
+  hasInjectedTaskDelivery: boolean;
+  interactiveAtRef: RefObject<number | null>;
 }
 
-export interface UseFirstUseObservationParams {
-  readonly port: WorkbenchTaskPort;
-  readonly taskScope: string | null;
-  readonly revisit: boolean;
-  readonly visible: boolean;
-  readonly hasInjectedTaskDelivery: boolean;
-  readonly interactiveAtRef: RefObject<number | null>;
+interface Session {
+  environment?: FirstUseEnvironmentState;
+  intent: boolean;
+  sent: boolean;
+  visibility?: symbol;
 }
 
-export interface FirstUseObservationController {
-  captureProbeToken(): FirstUseProbeToken;
-  recordProbePhase(
-    phase: Exclude<FirstUseProbePhase, "probing">,
-    token: FirstUseProbeToken,
-  ): void;
-  notifyRealTaskIntent(): void;
-}
-
-interface SessionIdentity {
-  readonly port: WorkbenchTaskPort;
-  readonly taskScope: string | null;
-  readonly eligible: boolean;
-}
-
-type ObservationStatus = "idle" | "in_flight" | "recorded";
-
-function isConfirmedEnvironment(
-  phase: FirstUseProbePhase,
-): phase is FirstUseEnvironmentState {
-  return (
-    phase === "ready" ||
-    phase === "missing_account" ||
-    phase === "not_installed" ||
-    phase === "offline"
-  );
-}
-
-/**
- * Tracks a single native project-scoped first-use session's initial confirmed
- * environment and dispatches `workbenchTask.observeFirstUse` once on the first
- * real user task intent (non-whitespace input or explicit task dispatch).
- */
+// Probing is read-only. A real edit may arrive before a confirmed environment
+// or after a rescan. Join the two events once within the same visible session.
 export function useFirstUseObservation({
   port,
   taskScope,
@@ -67,186 +31,79 @@ export function useFirstUseObservation({
   visible,
   hasInjectedTaskDelivery,
   interactiveAtRef,
-}: UseFirstUseObservationParams): FirstUseObservationController {
-  const eligible =
+}: ObservationOptions) {
+  const current = useRef<Session | null>(null);
+  const enabled =
     !revisit &&
     !hasInjectedTaskDelivery &&
     port.isProjectBound === true &&
     (taskScope === null || isValidUuid(taskScope));
 
-  const mountedRef = useRef(false);
-  const portRef = useRef(port);
-  const eligibleRef = useRef(eligible);
-  const visibleRef = useRef(visible);
-  const interactiveAtRefRef = useRef(interactiveAtRef);
-  const identityRef = useRef<SessionIdentity | null>(null);
-  const sessionEpochRef = useRef(0);
-  const visibilityEpochRef = useRef(0);
-  const initialEnvironmentRef = useRef<FirstUseEnvironmentState | null>(null);
-  const pendingIntentRef = useRef(false);
-  const statusRef = useRef<ObservationStatus>("idle");
-
   useLayoutEffect(() => {
-    mountedRef.current = true;
+    if (!enabled) return;
+    current.current = { intent: false, sent: false };
     return () => {
-      mountedRef.current = false;
-      identityRef.current = null;
-      sessionEpochRef.current += 1;
-      visibilityEpochRef.current += 1;
-      initialEnvironmentRef.current = null;
-      pendingIntentRef.current = false;
-      statusRef.current = "idle";
+      current.current = null;
     };
-  }, []);
+  }, [enabled, port, taskScope]);
 
   useLayoutEffect(() => {
-    const prev = identityRef.current;
-    const identityChanged =
-      prev === null ||
-      prev.port !== port ||
-      prev.taskScope !== taskScope ||
-      prev.eligible !== eligible;
+    const session = current.current;
+    if (!session || !visible) return;
+    session.visibility = Symbol();
+    return () => {
+      session.visibility = undefined;
+      session.intent = false;
+    };
+  }, [enabled, port, taskScope, visible]);
 
-    portRef.current = port;
-    eligibleRef.current = eligible;
-    visibleRef.current = visible;
-    interactiveAtRefRef.current = interactiveAtRef;
-    identityRef.current = { port, taskScope, eligible };
-
-    if (identityChanged) {
-      sessionEpochRef.current += 1;
-      visibilityEpochRef.current += 1;
-      initialEnvironmentRef.current = null;
-      pendingIntentRef.current = false;
-      statusRef.current = "idle";
-      return;
-    }
-
-    if (!visible) {
-      visibilityEpochRef.current += 1;
-      pendingIntentRef.current = false;
-    }
-  }, [eligible, interactiveAtRef, port, taskScope, visible]);
-
-  const tryObserve = useCallback(() => {
-    if (
-      !mountedRef.current ||
-      !visibleRef.current ||
-      !eligibleRef.current ||
-      statusRef.current !== "idle"
-    ) {
-      return;
-    }
-
-    const environment = initialEnvironmentRef.current;
-    if (environment === null) {
-      return;
-    }
-
-    const interactiveAtMs = interactiveAtRefRef.current.current;
-    if (
-      interactiveAtMs === null ||
-      !Number.isSafeInteger(interactiveAtMs) ||
-      interactiveAtMs < 0
-    ) {
-      return;
-    }
-
-    const activePort = portRef.current;
-    if (typeof activePort.observeFirstUse !== "function") {
-      pendingIntentRef.current = false;
-      return;
-    }
-
-    const callEpoch = sessionEpochRef.current;
-    statusRef.current = "in_flight";
-    pendingIntentRef.current = false;
-
-    let pending: Promise<null>;
-    try {
-      pending = activePort.observeFirstUse({
-        environment,
-        interactiveAtMs,
-      });
-    } catch {
-      if (sessionEpochRef.current === callEpoch) {
-        statusRef.current = "idle";
-      }
-      return;
-    }
-
-    void Promise.resolve(pending).then(
-      () => {
-        if (sessionEpochRef.current === callEpoch) {
-          statusRef.current = "recorded";
-        }
-      },
-      () => {
-        if (sessionEpochRef.current === callEpoch) {
-          statusRef.current = "idle";
-        }
-      },
-    );
-  }, []);
-
-  const captureProbeToken = useCallback(
-    (): FirstUseProbeToken => ({
-      sessionEpoch: sessionEpochRef.current,
-      visibilityEpoch: visibilityEpochRef.current,
-    }),
-    [],
-  );
-
-  const recordProbePhase = useCallback(
-    (
-      phase: Exclude<FirstUseProbePhase, "probing">,
-      token: FirstUseProbeToken,
-    ) => {
+  return useMemo(() => {
+    async function observe(session: Session) {
+      const interactiveAtMs = interactiveAtRef.current;
       if (
-        !mountedRef.current ||
-        !visibleRef.current ||
-        !eligibleRef.current ||
-        token.sessionEpoch !== sessionEpochRef.current ||
-        token.visibilityEpoch !== visibilityEpochRef.current
-      ) {
+        !session.visibility ||
+        !session.intent ||
+        session.sent ||
+        !session.environment ||
+        !port.observeFirstUse ||
+        interactiveAtMs === null ||
+        interactiveAtMs <= 0 ||
+        !Number.isSafeInteger(interactiveAtMs)
+      )
         return;
+      session.sent = true;
+      session.intent = false;
+      try {
+        await port.observeFirstUse({
+          environment: session.environment,
+          interactiveAtMs,
+        });
+      } catch {
+        // A later real action may retry. Never delay dispatch on measurement.
+        // A replaced session owns a different object and cannot be reset here.
+        session.sent = false;
       }
-
-      if (!isConfirmedEnvironment(phase)) {
-        return;
-      }
-
-      if (initialEnvironmentRef.current === null) {
-        initialEnvironmentRef.current = phase;
-      }
-
-      if (pendingIntentRef.current) {
-        tryObserve();
-      }
-    },
-    [tryObserve],
-  );
-
-  const notifyRealTaskIntent = useCallback(() => {
-    if (!mountedRef.current || !visibleRef.current || !eligibleRef.current) {
-      return;
     }
-    if (statusRef.current !== "idle") {
-      return;
-    }
-    if (initialEnvironmentRef.current === null) {
-      pendingIntentRef.current = true;
-      return;
-    }
-    tryObserve();
-  }, [tryObserve]);
-
-  return useMemo(
-    () => ({
-      captureProbeToken,
-      recordProbePhase,
-      notifyRealTaskIntent,
-    }),
-    [captureProbeToken, notifyRealTaskIntent, recordProbePhase],
-  );
+    return {
+      captureProbeToken: () => current.current?.visibility,
+      recordProbePhase(phase: FirstUseProbePhase, token: symbol | undefined) {
+        const session = current.current;
+        if (
+          !token ||
+          token !== session?.visibility ||
+          phase === "probing" ||
+          phase === "unconfirmed"
+        )
+          return;
+        session.environment ??= phase;
+        void observe(session);
+      },
+      notifyRealTaskIntent() {
+        const session = current.current;
+        if (!session?.visibility || session.sent) return;
+        session.intent = true;
+        void observe(session);
+      },
+    };
+  }, [interactiveAtRef, port]);
 }

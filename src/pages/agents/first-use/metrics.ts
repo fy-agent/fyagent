@@ -1,3 +1,8 @@
+import {
+  parseWorkbenchFirstUseSampleResult,
+  type WorkbenchTaskPort,
+} from "../../../shared/features/workbench-task";
+export type { WorkbenchFirstUseSample } from "../../../shared/features/workbench-task";
 import type { FirstUseEnvironmentState } from "./contracts";
 
 export const FIRST_USE_READY_MEDIAN_TARGET_MS = 30_000 as const;
@@ -31,18 +36,10 @@ export interface FirstUseRealKpiSample {
   readonly reusedWithin7Days: FirstUseSevenDayReuseObservation;
 }
 
-export interface WorkbenchFirstUseSample {
-  readonly kind: "real";
-  readonly environment: FirstUseEnvironmentState;
-  readonly completed: boolean;
-  readonly elapsedMs: number | null;
-  readonly reusedWithin7Days: boolean | null;
-}
-
-export interface FirstUseLocalKpiPort {
-  readonly isProjectBound?: boolean;
-  readonly readFirstUseSample?: () => Promise<WorkbenchFirstUseSample | null>;
-}
+export type FirstUseLocalKpiPort = Pick<
+  WorkbenchTaskPort,
+  "isProjectBound" | "readFirstUseSample"
+>;
 
 export interface FirstUseSampleDemoKpiRecord {
   readonly kind: "sample_demo";
@@ -219,123 +216,19 @@ export function summarizeFirstUseKpi(
   };
 }
 
-const WORKBENCH_FIRST_USE_SAMPLE_KEYS = [
-  "kind",
-  "environment",
-  "completed",
-  "elapsedMs",
-  "reusedWithin7Days",
-] as const;
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function hasExactOwnKeys(
-  record: Record<string, unknown>,
-  expectedKeys: readonly string[],
-): boolean {
-  if (Object.getOwnPropertySymbols(record).length !== 0) {
-    return false;
-  }
-  const actual = Object.getOwnPropertyNames(record);
-  if (actual.length !== expectedKeys.length) {
-    return false;
-  }
-  return expectedKeys.every((key) =>
-    Object.prototype.hasOwnProperty.call(record, key),
-  );
-}
-
-function isFirstUseEnvironmentState(
-  value: unknown,
-): value is FirstUseEnvironmentState {
-  return (
-    typeof value === "string" &&
-    FIRST_USE_ENVIRONMENTS.some((environment) => environment === value)
-  );
-}
-
-function isNonNegativeSafeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function parseWorkbenchFirstUseSample(
-  value: unknown,
-): WorkbenchFirstUseSample | null {
-  if (value === null) {
-    return null;
-  }
-  if (
-    !isPlainRecord(value) ||
-    !hasExactOwnKeys(value, WORKBENCH_FIRST_USE_SAMPLE_KEYS) ||
-    value.kind !== "real" ||
-    !isFirstUseEnvironmentState(value.environment) ||
-    typeof value.completed !== "boolean"
-  ) {
-    throw new Error("invalid_result");
-  }
-
-  if (!value.completed) {
-    if (value.elapsedMs !== null || value.reusedWithin7Days !== null) {
-      throw new Error("invalid_result");
-    }
-    return {
-      kind: "real",
-      environment: value.environment,
-      completed: false,
-      elapsedMs: null,
-      reusedWithin7Days: null,
-    };
-  }
-
-  if (
-    !isNonNegativeSafeInteger(value.elapsedMs) ||
-    (value.reusedWithin7Days !== null &&
-      typeof value.reusedWithin7Days !== "boolean")
-  ) {
-    throw new Error("invalid_result");
-  }
-
-  return {
-    kind: "real",
-    environment: value.environment,
-    completed: true,
-    elapsedMs: value.elapsedMs === 0 ? 0 : value.elapsedMs,
-    reusedWithin7Days: value.reusedWithin7Days,
-  };
-}
-
-function hasSampleReader(port: unknown): port is FirstUseLocalKpiPort & {
-  readonly readFirstUseSample: () => Promise<unknown>;
-} {
-  if (typeof port !== "object" || port === null) {
-    return false;
-  }
-  const candidate = port as FirstUseLocalKpiPort;
-  if (candidate.isProjectBound === false) {
-    return false;
-  }
-  return typeof candidate.readFirstUseSample === "function";
-}
-
-/**
- * Reads the read-only local project first-use sample via `port.readFirstUseSample()`
- * and summarizes it through `summarizeFirstUseKpi` without extra requests or caching.
- * Treats `null` as an empty sample set and rejects missing capability, unbound ports,
- * read errors, or malformed samples rather than faking empty data.
- */
+/** Read the current local observation without uploading or caching it. */
 export async function readLocalFirstUseKpi(
   port: FirstUseLocalKpiPort,
 ): Promise<FirstUseKpiSummary> {
-  if (!hasSampleReader(port)) {
+  if (
+    port?.isProjectBound === false ||
+    typeof port?.readFirstUseSample !== "function"
+  ) {
     throw new Error("unavailable");
   }
-  const rawSample = await port.readFirstUseSample();
-  const sample = parseWorkbenchFirstUseSample(rawSample);
-  return summarizeFirstUseKpi(sample === null ? [] : [sample]);
+  const sample = parseWorkbenchFirstUseSampleResult(
+    await port.readFirstUseSample(),
+  );
+  if (!sample.ok) throw new Error(sample.error);
+  return summarizeFirstUseKpi(sample.value === null ? [] : [sample.value]);
 }
