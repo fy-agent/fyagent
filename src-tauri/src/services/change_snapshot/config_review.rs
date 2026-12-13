@@ -324,6 +324,35 @@ fn inspect(
     ))
 }
 
+// Preference snapshots intentionally contain only one-way keys. Match the
+// protected keys without requiring a deleted server to still be in the DB.
+// The undo caller already owns the history lease and restore guard.
+pub(crate) fn check_preference_undo<'a>(
+    database: &str,
+    keys: impl IntoIterator<Item = &'a String>,
+) -> Result<(), AppError> {
+    let keys = keys.into_iter().collect::<std::collections::BTreeSet<_>>();
+    config_head::with_heads(|db, cipher| {
+        for snapshot in config_head::pending(db)?.into_keys() {
+            let action: String =
+                db.query_row("SELECT action FROM history WHERE id=?", [&snapshot], |r| {
+                    r.get(0)
+                })?;
+            if !matches!(action.as_str(), "mcp.upsert" | "mcp.delete") {
+                continue;
+            }
+            let witness = load(db, cipher, &snapshot)?;
+            let Selector::Mcp { preferences, .. } = witness.selector else {
+                return Err(invalid());
+            };
+            if witness.database == key(database) && preferences.iter().any(|k| keys.contains(k)) {
+                return Err(error("snapshot_config_review_required"));
+            }
+        }
+        Ok(())
+    })
+}
+
 fn mcp_record(id: &str) -> Result<bool, AppError> {
     if Uuid::parse_str(id).is_err() {
         return Err(invalid());

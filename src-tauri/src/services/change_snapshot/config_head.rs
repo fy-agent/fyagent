@@ -92,7 +92,7 @@ fn slot(database: &str, domain: &str, key: &str) -> Result<[u8; 32], AppError> {
     Ok(Sha256::digest(input).into())
 }
 
-fn with_heads<T: Default>(
+pub(super) fn with_heads<T: Default>(
     run: impl FnOnce(&Connection, &Cipher) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
     as_user(|| {
@@ -289,7 +289,9 @@ fn has_index(db: &Connection) -> Result<bool, AppError> {
 // The signed head is authoritative even if a review row is missing. Older
 // heads have no search hint. Read those once per scan, never treat an absent
 // hint as a completed operation. New settled heads use the empty string.
-fn pending(db: &Connection) -> Result<std::collections::BTreeMap<String, Vec<u8>>, AppError> {
+pub(super) fn pending(
+    db: &Connection,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, AppError> {
     let mut found = std::collections::BTreeMap::new();
     if !has_table(db, "config_heads")? {
         return Ok(found);

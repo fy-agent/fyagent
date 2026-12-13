@@ -594,10 +594,17 @@ impl McpAssignmentDomain<'_> {
 impl SnapshotDomain for McpAssignmentDomain<'_> {
     fn lock_for_undo(&self, domain: &Value) -> Result<Box<dyn std::any::Any>, AppError> {
         let decoded = Self::decode(domain)?;
-        Ok(Box::new(lock_targets(
-            self.0,
-            decoded.assignments.iter().map(|item| item.target),
-        )))
+        let locks = lock_targets(self.0, decoded.assignments.iter().map(|item| item.target));
+        let ids = decoded
+            .assignments
+            .iter()
+            .flat_map(|item| item.before.keys().map(String::as_str));
+        if !crate::services::change_snapshot::pending_mcp_heads(&self.0.db, ids)?.is_empty() {
+            return Err(AppError::Conflict(
+                "服务更改尚未核对，请先检查变更历史。".into(),
+            ));
+        }
+        Ok(Box::new(locks))
     }
 
     fn verify_database_binding(

@@ -131,10 +131,15 @@ impl Domain<'_> {
     }
 }
 impl SnapshotDomain for Domain<'_> {
-    fn lock_for_undo(&self, _: &Value) -> Result<Box<dyn std::any::Any>, AppError> {
+    fn lock_for_undo(&self, record: &Value) -> Result<Box<dyn std::any::Any>, AppError> {
         let guard = database_restore::restore_mutex()
             .try_lock()
             .map_err(|_| conflict())?;
+        let change = self.decode(record)?;
+        crate::services::change_snapshot::config_write::check_preference_undo(
+            &change.database_path,
+            change.before.keys(),
+        )?;
         Ok(Box::new(guard))
     }
     fn preflight(&self, record: &Value, _: &[String]) -> Result<Value, AppError> {

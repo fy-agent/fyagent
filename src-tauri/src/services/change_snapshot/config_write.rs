@@ -16,7 +16,9 @@ use crate::{
     services::{database_restore, prompt, McpService, PromptService},
     store::AppState,
 };
-pub(crate) use review::{keep_interrupted_config, preview_interrupted_config};
+pub(crate) use review::{
+    check_preference_undo, keep_interrupted_config, preview_interrupted_config,
+};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
