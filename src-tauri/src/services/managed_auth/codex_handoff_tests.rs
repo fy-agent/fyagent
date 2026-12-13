@@ -895,3 +895,75 @@ fn codex_handoff_new_access_with_same_refresh_does_not_claim_the_token_twice() {
             == Some(next_access.as_str())
     );
 }
+
+#[test]
+fn codex_handoff_inactive_store_cannot_identify_a_suspended_file_binding() {
+    use crate::services::managed_auth::{
+        ManagedAuthConnectionAction, ManagedAuthConnectionState, ManagedAuthCredentialManager,
+    };
+    let f = Switch::new();
+    f.switch().unwrap();
+    let home = f.service.codex_home();
+    let auth = auth_path_in(&home);
+    let original = std::fs::read(&auth).unwrap();
+    let connection = || {
+        f.service
+            .overview()
+            .connections
+            .into_iter()
+            .find(|c| c.consumer == ManagedAuthConsumer::Codex)
+            .unwrap()
+    };
+    assert!(connection().account_id.is_some());
+    for store in [
+        "keyring",
+        "auto",
+        "ephemeral",
+        "unsupported",
+        "invalid",
+        "unreadable",
+    ] {
+        let config = home.join("config.toml");
+        match store {
+            "invalid" => std::fs::write(&config, "cli_auth_credentials_store = [").unwrap(),
+            "unreadable" => std::fs::write(&config, [0xff, 0xfe]).unwrap(),
+            _ => std::fs::write(&config, format!("cli_auth_credentials_store = '{store}'\n"))
+                .unwrap(),
+        }
+        let current = connection();
+        assert!(current.account_id.is_none(), "{store} inferred an account");
+        assert_eq!(
+            current.auth_status,
+            ManagedAuthConnectionState::Unavailable,
+            "{store}"
+        );
+        assert_eq!(
+            current.credential_manager,
+            ManagedAuthCredentialManager::Unavailable
+        );
+        assert_eq!(
+            current.allowed_actions,
+            vec![ManagedAuthConnectionAction::Refresh]
+        );
+        assert!(current
+            .reason_codes
+            .contains(&ManagedAuthReasonCode::NativeProjectionUnavailable));
+        assert!(!current.pending_restart);
+        assert!(current.official_session_preserved.is_none());
+        assert!(std::fs::read(&auth).unwrap() == original);
+        std::fs::write(&auth, b"unused file changed").unwrap();
+        let changed = connection();
+        assert_eq!(
+            changed.revision, current.revision,
+            "{store} included stale bytes"
+        );
+        assert_eq!(changed.reason_codes, current.reason_codes);
+        std::fs::write(&auth, &original).unwrap();
+    }
+    std::fs::write(
+        home.join("config.toml"),
+        "cli_auth_credentials_store = 'file'\n",
+    )
+    .unwrap();
+    assert!(connection().account_id.is_some());
+}
