@@ -275,7 +275,7 @@
     ],
     [
       "src-tauri/src/panic_hook.rs",
-      "7e2bcc0ffb4c075c4e395ad8ae38971e8cb892dcbaf60176e0538ddb7be18e99"
+      "123a1145b53f9aab218edc59539875fbbef16f02e981a396560098053495cbfa"
     ],
     [
       "src-tauri/src/pi_config/mod.rs",
@@ -307,7 +307,7 @@
     ],
     [
       "src-tauri/src/services/auth_fence.rs",
-      "be81ab253a7dcaaba2ac06b29e359d2c25485a6e2658d4758d337b8ef354a1bc"
+      "1a78127a599a8a2c7261eb0fcd6d37f9e52e645b09dca2b612a48fa126348f9a"
     ],
     [
       "src-tauri/src/services/backup_storage.rs",
