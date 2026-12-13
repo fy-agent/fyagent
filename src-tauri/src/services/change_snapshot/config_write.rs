@@ -776,7 +776,7 @@ impl UserConfigWrite {
         draft.add_affected_paths(&[PathBuf::from(&change.database)]);
         draft.config = Some(plan.head.checkpoint(
             write.map(|w| w.operation_id.as_str()),
-            review::evidence(change, &draft)?,
+            review::evidence(change, &draft, &state.db)?,
         ));
         if let Err(err) = draft.stage_recovery(&json!(change)) {
             draft.config = None;

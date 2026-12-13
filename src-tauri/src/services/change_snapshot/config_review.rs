@@ -26,6 +26,8 @@ struct Witness {
     database: String,
     incarnation: Option<String>,
     rows: String,
+    #[serde(default)]
+    backups: Option<String>,
     files: Vec<(String, Option<String>)>,
 }
 
@@ -54,12 +56,19 @@ fn row_digest(image: &Image) -> Result<String, AppError> {
     hash(&normalized)
 }
 
-pub(super) fn evidence(change: &Change, draft: &SnapshotDraft) -> Result<Value, AppError> {
-    witness(change, |path| draft.preimage_hash(path).ok_or_else(invalid))
+pub(super) fn evidence(
+    change: &Change,
+    draft: &SnapshotDraft,
+    db: &Database,
+) -> Result<Value, AppError> {
+    witness(change, Some(db), |path| {
+        draft.preimage_hash(path).ok_or_else(invalid)
+    })
 }
 
 fn witness(
     change: &Change,
+    db: Option<&Database>,
     mut before: impl FnMut(&std::path::Path) -> Result<Option<String>, AppError>,
 ) -> Result<Value, AppError> {
     let selector = match &change.before {
@@ -81,12 +90,18 @@ fn witness(
             live: !change.paths.is_empty(),
         },
     };
-    let files = change
+    let files: Vec<_> = change
         .paths
         .iter()
         .map(|path| Ok((path_digest(path)?, before(path)?)))
         .collect::<Result<_, AppError>>()?;
+    let backups = if let Some(db) = db {
+        backup_revision(db, &selector, &files)?
+    } else {
+        None
+    };
     serde_json::to_value(Witness {
+        backups,
         selector,
         database: key(&change.database),
         incarnation: change.incarnation.as_deref().map(key),
@@ -94,6 +109,66 @@ fn witness(
         files,
     })
     .map_err(|_| invalid())
+}
+
+// An external Prompt backup is an independent, durable insertion. It can
+// survive a rejected edit or a process exit before the primary row changes.
+// Bind only disabled backups of the captured live bytes, never their content.
+fn backup_revision(
+    db: &Database,
+    selector: &Selector,
+    files: &[(String, Option<String>)],
+) -> Result<Option<String>, AppError> {
+    let (
+        Selector::Prompts {
+            app, live: true, ..
+        },
+        [(_, Some(preimage))],
+    ) = (selector, files)
+    else {
+        return Ok(None);
+    };
+    let rows: BTreeMap<_, _> = db
+        .get_prompts(app.as_str())?
+        .into_iter()
+        .filter(|(id, row)| {
+            id.starts_with("backup-") && !row.enabled && key(&row.content) == *preimage
+        })
+        .collect();
+    let encoded = Zeroizing::new(serde_json::to_vec(&rows).map_err(|_| invalid())?);
+    Ok(digest(Some(&encoded)))
+}
+
+impl Witness {
+    // The preferred OpenCode file can change without moving the original.
+    // Re-resolve both names from native policy only, never from stored text.
+    fn checked_paths(&self, mut current: Vec<PathBuf>) -> Result<Vec<PathBuf>, AppError> {
+        if current.len() != self.files.len() {
+            return Err(invalid());
+        }
+        for (index, (original, _)) in self.files.iter().enumerate() {
+            let path = &current[index];
+            if path_digest(path)? == *original {
+                continue;
+            }
+            let Selector::Mcp { targets, .. } = &self.selector else {
+                return Err(invalid());
+            };
+            if targets.get(index) != Some(&McpTargetId::OpenCode) {
+                return Err(invalid());
+            }
+            let prior = match path.file_name().and_then(|name| name.to_str()) {
+                Some("opencode.jsonc") => path.with_file_name("opencode.json"),
+                Some("opencode.json") => path.with_file_name("opencode.jsonc"),
+                _ => return Err(invalid()),
+            };
+            if path_digest(&prior)? != *original {
+                return Err(invalid());
+            }
+            current.push(prior);
+        }
+        Ok(current)
+    }
 }
 
 impl Selector {
@@ -191,7 +266,7 @@ fn load(db: &rusqlite::Connection, cipher: &Cipher, id: &str) -> Result<Witness,
         if !config_head::matches_slot(db, cipher, id, &change.database, family, target)? {
             return Err(invalid());
         }
-        witness(&change, |path| {
+        witness(&change, None, |path| {
             let path = path.to_str().ok_or_else(invalid)?;
             let raw: Vec<u8> = db.query_row(
                 "SELECT preimage FROM files WHERE id=? AND path=?",
@@ -216,6 +291,8 @@ fn inspect(
     let generation = db.get_setting(Database::ROUTE_INCARNATION)?;
     let (rows, paths) = witness.selector.current(db)?;
     let current = hash(&rows)?;
+    let paths = witness.checked_paths(paths)?;
+    let backups = backup_revision(db, &witness.selector, &witness.files)?;
     let files = paths
         .iter()
         .map(|path| {
@@ -223,7 +300,15 @@ fn inspect(
             Ok((path_digest(path)?, digest(raw.as_deref())))
         })
         .collect::<Result<Vec<_>, AppError>>()?;
-    let bound = proof(("keep-config/v1", id, witness, &generation, &current, &files))?;
+    let bound = proof((
+        "keep-config/v2",
+        id,
+        witness,
+        &generation,
+        &current,
+        &files,
+        &backups,
+    ))?;
     let bytes = *Uuid::parse_str(&bound[..32])
         .map_err(|_| invalid())?
         .as_bytes();
@@ -233,7 +318,9 @@ fn inspect(
     Ok((
         review_id,
         files != witness.files,
-        current != witness.rows || generation.as_deref().map(key) != witness.incarnation,
+        current != witness.rows
+            || backups != witness.backups
+            || generation.as_deref().map(key) != witness.incarnation,
     ))
 }
 
