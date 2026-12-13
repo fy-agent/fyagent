@@ -3776,7 +3776,16 @@ mod tests {
             ChangePlanService::idempotent_replay_if_consumed(&state, &id, &plan.public.plan_digest)
                 .unwrap()
                 .unwrap();
-        assert_eq!(replay.job.unwrap().job_id, job.job_id);
+        assert_eq!(replay.error_code, Some(ChangePlanErrorCode::Stale));
+        let owned = ChangePlanService::replay_with_contract(
+            &state,
+            &id,
+            &plan.public.plan_digest,
+            &palette_contract(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(owned.job.unwrap().job_id, job.job_id);
         let persisted = db
             .get_provider_by_id(QUICK_SETUP_CODEX_PROVIDER_ID, "codex")
             .unwrap()
@@ -4953,6 +4962,8 @@ args = ["also local"]
 
         let first_review = ChangePlanService::get_job(&state, &mixed.job_id).unwrap();
         let second_review = ChangePlanService::get_job(&state, &mixed.job_id).unwrap();
+        assert_eq!(mixed.revision, first_review.revision);
+        assert_eq!(mixed.events, first_review.events);
         assert_eq!(first_review.revision, second_review.revision);
         assert_eq!(first_review.events, second_review.events);
 

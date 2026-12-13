@@ -717,6 +717,98 @@ mod tests {
     }
 
     #[test]
+    fn receipt515_gui_recovery_does_not_advance_project_jobs() {
+        use crate::services::change_plan::{
+            palette, ChangeCancelCode, ChangePlanErrorCode, ChangePlanService,
+        };
+        let db = database();
+        let id = uuid::Uuid::nil();
+        let scope = palette::contract(id, id, id);
+        let original = receipt_record(
+            &db,
+            "project-job",
+            ChangeOperation::CodexProviderSwitch,
+            &scope,
+        );
+        let state = crate::store::AppState::new(std::sync::Arc::new(db));
+        let listed =
+            ChangePlanService::list_recoverable_jobs_with_observer(&state, |_| {}).unwrap();
+        assert!(listed.is_empty(), "GUI listed another scope");
+        assert!(matches!(
+            ChangePlanService::get_job(&state, &original.job_id),
+            Err(ChangePlanErrorCode::JobNotFound)
+        ));
+        assert_eq!(
+            ChangePlanService::cancel_job(&state, &original.job_id)
+                .unwrap()
+                .code,
+            ChangeCancelCode::JobNotFound
+        );
+        let observed = state.db.palette_receipts(&scope).unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].revision, original.revision);
+        assert_eq!(observed[0].events, original.events);
+    }
+
+    #[test]
+    fn receipt515_rejects_mismatched_approval_on_a_known_operation() {
+        use crate::services::change_plan::ChangePlanService;
+        let db = database();
+        let op = ChangeOperation::CodexProviderSwitch;
+        receipt_record(&db, "approval", op, CHANGE_PLAN_CONTRACT_VERSION);
+        let state = crate::store::AppState::new(std::sync::Arc::new(db));
+        let read = || {
+            ChangePlanService::read_receipts(
+                &state,
+                ChangeReceiptQuery {
+                    operation: op,
+                    plan_id: Some("approval".into()),
+                    before_plan_id: None,
+                },
+            )
+        };
+        assert_eq!(read().unwrap().items.len(), 1);
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE change_plans SET plan_digest='unrelated' WHERE plan_id='approval'",
+                [],
+            )
+            .unwrap();
+        assert!(read().is_err());
+    }
+
+    #[test]
+    fn receipt515_rejects_permuted_resource_rows_before_presentation() {
+        use crate::services::change_plan::ChangePlanService;
+        let db = database();
+        let op = ChangeOperation::CodexProviderSwitch;
+        let mut original = receipt_record(&db, "resources", op, CHANGE_PLAN_CONTRACT_VERSION);
+        original.resources.swap(0, 1);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE change_jobs SET resources_json=?1 WHERE plan_id='resources'",
+                params![serde_json::to_string(&original.resources).unwrap()],
+            )
+            .unwrap();
+        let state = crate::store::AppState::new(std::sync::Arc::new(db));
+        assert!(ChangePlanService::read_receipts(
+            &state,
+            ChangeReceiptQuery {
+                operation: op,
+                plan_id: Some("resources".into()),
+                before_plan_id: None
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
     fn receipt515_index_is_exact_ordered_and_never_crosses_the_command_palette() {
         use crate::services::change_plan::{ChangePlanService, ChangeReceiptQuery};
         let db = database();
