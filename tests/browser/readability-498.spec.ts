@@ -524,7 +524,7 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
       sessionStorage.removeItem("fy-test-usage-mode");
     });
 
-    // 2. Change history dialog separates destructive .db restore from Close
+    // 2. Change history never offers a database restore.
     await page.getByTestId("system-safety-trigger").click();
     const safetyDrawer2 = page.getByRole("dialog", { name: "系统与安全" });
     await expect(safetyDrawer2).toBeVisible();
@@ -532,20 +532,19 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
       .getByRole("button", { name: "变更历史", exact: true })
       .click();
     const historyDialog = page.getByRole("dialog", {
-      name: "变更历史与备份恢复",
+      name: "变更历史",
+      exact: true,
     });
     await expect(historyDialog).toBeVisible();
-    const dbBtn = historyDialog.getByRole("button", {
-      name: "数据库整库恢复（.db）",
-    });
-    await expect(dbBtn).toHaveClass(/fy-control-button-danger/);
+    await expect(
+      historyDialog.getByRole("button", { name: /恢复/u }),
+    ).toHaveCount(0);
+    await expect(historyDialog).not.toContainText(/整库|数据库|\.db/u);
     const closeBtn = historyDialog.getByRole("button", {
       name: "关闭",
       exact: true,
     });
-    const dbBox = (await dbBtn.boundingBox())!;
-    const closeBox = (await closeBtn.boundingBox())!;
-    expect(closeBox.x - (dbBox.x + dbBox.width)).toBeGreaterThan(80);
+    await expect(closeBtn).toBeFocused();
     await closeBtn.click();
     await expect(historyDialog).toHaveCount(0);
 
@@ -558,6 +557,9 @@ test.describe("Issue #498 readability, opaque surfaces, contrast and narrow layo
       .click();
     const aboutDialog = page.getByRole("dialog", { name: "关于 FyAgent" });
     await expect(aboutDialog).toBeVisible();
+    await expect(
+      aboutDialog.getByRole("button", { name: "本机备份与恢复", exact: true }),
+    ).toBeEnabled();
     const disclosure = aboutDialog.getByRole("button", {
       name: /更新源与缓存设置/,
     });

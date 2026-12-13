@@ -328,13 +328,6 @@ export function TopBar({
             open={activeDialog === "change-history"}
             originRef={originRefs["change-history"]}
             onClose={() => closeDialog("change-history")}
-            databaseRecoveryOriginRef={originRefs["database-recovery"]}
-            onOpenDatabaseRecovery={() =>
-              openDialog(
-                "database-recovery",
-                originRefs["change-history"].current,
-              )
-            }
           />
         </Suspense>
       ) : null}

@@ -130,20 +130,29 @@ interface PendingConflict {
   notice: string | null;
 }
 
+function fileChangeLabel(item: ChangeSnapshotSummary, path: string) {
+  const matches = item.fileChanges?.filter((entry) => entry.path === path);
+  if (matches?.length !== 1) return "";
+  switch (matches[0].kind) {
+    case "created":
+      return "新增 ";
+    case "updated":
+      return "修改 ";
+    case "removed":
+      return "删除 ";
+  }
+}
+
 export interface ChangeHistoryDialogProps {
   open: boolean;
   originRef?: DialogOriginRef;
   onClose: () => void;
-  onOpenDatabaseRecovery?: () => void;
-  databaseRecoveryOriginRef?: DialogOriginRef;
 }
 
 export function ChangeHistoryDialog({
   open,
   originRef,
   onClose,
-  onOpenDatabaseRecovery,
-  databaseRecoveryOriginRef,
 }: ChangeHistoryDialogProps) {
   const { ports } = useFeatures();
   const isBrowserPreview = !detectRuntime().isNative;
@@ -308,29 +317,16 @@ export function ChangeHistoryDialog({
           if (!next && undoingId === null && !forcePending) onClose();
         }}
         size="wide"
-        title="变更历史与备份恢复"
-        description="按时间查看最近的模型配置与批量分配记录，支持文件级撤销；如需恢复整套应用数据，可切换至数据库整库恢复。"
+        title="变更历史"
+        description="按时间查看最近的配置变更。撤销只恢复相关配置和记录，不影响云端登录、已发出的请求和已产生的费用。"
         actions={
-          <>
-            {onOpenDatabaseRecovery ? (
-              <Button
-                className="fy-control-button-danger"
-                aria-haspopup="dialog"
-                dialogOriginRef={databaseRecoveryOriginRef}
-                disabled={undoingId !== null || forcePending}
-                onClick={onOpenDatabaseRecovery}
-              >
-                数据库整库恢复（.db）
-              </Button>
-            ) : null}
-            <Button
-              ref={closeRef}
-              disabled={undoingId !== null || forcePending}
-              onClick={onClose}
-            >
-              关闭
-            </Button>
-          </>
+          <Button
+            ref={closeRef}
+            disabled={undoingId !== null || forcePending}
+            onClick={onClose}
+          >
+            关闭
+          </Button>
         }
       >
         <div className="fy-change-history" data-testid="change-history-dialog">
@@ -386,7 +382,7 @@ export function ChangeHistoryDialog({
               description={
                 allItems.length === 0
                   ? "保存模型配置、切换模型或批量分配后，变更记录会自动出现在这里。"
-                  : "取消勾选「仅看可撤销」可查看已撤销的历史记录。"
+                  : "取消勾选「仅看可撤销」可查看全部记录。"
               }
             />
           ) : (
@@ -397,7 +393,8 @@ export function ChangeHistoryDialog({
             >
               {visibleItems.map((item) => {
                 const action = formatSnapshotActionLabel(item.actionType);
-                const isUndone = !item.canUndo || item.undoneAt !== null;
+                const { undoneAt } = item;
+                const isUndone = undoneAt !== null;
                 const isExpanded = expandedIds.has(item.snapshotId);
                 const isBusy = undoingId === item.snapshotId;
                 const fullTime = formatFullTimestamp(item.createdAt);
@@ -433,12 +430,11 @@ export function ChangeHistoryDialog({
                         <p className="fy-snapshot-summary">{item.summary}</p>
                       </div>
                       <div className="fy-snapshot-entry-action">
-                        {isUndone ? (
+                        {isUndone || !item.canUndo ? (
                           <span className="fy-snapshot-undone-tag">
-                            已撤销
-                            {item.undoneAt
-                              ? ` · ${formatFullTimestamp(item.undoneAt)}`
-                              : ""}
+                            {isUndone
+                              ? `已撤销 · ${formatFullTimestamp(undoneAt)}`
+                              : "无法自动撤销"}
                           </span>
                         ) : (
                           <Button
@@ -466,6 +462,7 @@ export function ChangeHistoryDialog({
                           <ul className="fy-snapshot-path-list">
                             {item.affectedPaths.map((filePath) => (
                               <li key={filePath}>
+                                {fileChangeLabel(item, filePath)}
                                 <code>{filePath}</code>
                               </li>
                             ))}
@@ -488,14 +485,6 @@ export function ChangeHistoryDialog({
                 })
               }
             />
-          ) : null}
-          {onOpenDatabaseRecovery ? (
-            <div className="fy-change-history-recovery-hint">
-              <span>
-                以上撤销仅恢复对应配置文件与记录，不会撤销云端账号登录态。如需回滚整库数据，请使用本机
-                .db 副本恢复。
-              </span>
-            </div>
           ) : null}
         </div>
       </Dialog>

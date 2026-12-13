@@ -9,8 +9,7 @@
   pointer-events: none;
 }
 
-body:has([role="dialog"]:not([aria-label="变更历史与备份恢复"]))
-  .fy-undo-toast-region {
+body:has([role="dialog"]:not([aria-label="变更历史"])) .fy-undo-toast-region {
   z-index: 190;
 }
 
@@ -361,20 +360,6 @@ body:has([role="dialog"]:not([aria-label="变更历史与备份恢复"]))
 
 .fy-change-history-conflict-body p {
   margin: 0;
-}
-
-.fy-change-history-recovery-hint {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--fy-divider);
-  border-radius: var(--fy-radius-control);
-  background: var(--fy-surface-soft);
-  color: var(--fy-text-secondary);
-  font-size: var(--fy-font-caption);
 }
 
 @media (prefers-reduced-motion: reduce) {

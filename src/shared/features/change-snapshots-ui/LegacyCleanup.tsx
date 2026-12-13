@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../ui/Button";
 import type { LegacyCleanupPreview } from "../change-snapshots";
 import { useFeatures } from "../provider";
@@ -17,6 +17,24 @@ export function LegacyCleanup({
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
+  const warningId = useId();
+  const safeAction = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+
+  useLayoutEffect(() => {
+    if (busy || !returnFocus.current) return;
+    returnFocus.current = false;
+    // The dialog takes focus when the pending action disappears. Respect
+    // any control the user has selected in the meantime.
+    const active = document.activeElement;
+    const action = safeAction.current;
+    if (
+      active === document.body ||
+      active === action?.closest('[role="dialog"]')
+    )
+      action?.focus();
+  }, [busy, preview, notice]);
+
   const run = async (confirmation: LegacyCleanupPreview | null) => {
     if (running.current || disabled) return;
     running.current = true;
@@ -37,7 +55,7 @@ export function LegacyCleanup({
       switch (receipt.status) {
         case "cleaned":
           setNotice(
-            `本机已清理 ${receipt.removedSnapshots} 条旧版记录。其他备份未改动。`,
+            `本机已清理 ${receipt.removedSnapshots} 条旧版记录。你已自行导出的副本未改动。`,
           );
           break;
         case "empty":
@@ -57,6 +75,7 @@ export function LegacyCleanup({
           : "暂时无法读取本机记录，请稍后重试。",
       );
     } finally {
+      returnFocus.current = true;
       running.current = false;
       setBusy(false);
       if (confirmation) onChange();
@@ -71,11 +90,22 @@ export function LegacyCleanup({
             {preview.legacySnapshots} 条旧版记录、{preview.affectedFiles}{" "}
             个文件，约 {Math.ceil(preview.bytes / 1024)} KB。
           </p>
-          <p>
-            这些记录可能含有敏感信息。清理后无法再用它们撤销更改。当前配置和其他备份保持不变。
+          <p id={warningId}>
+            这些记录可能含有敏感信息。仅清理本机旧版记录，当前配置不变。清理后无法再用这些记录撤销更改。FyAgent
+            无法清理你已自行导出的副本。
           </p>
-          <Button onClick={() => setPreview(null)}>取消</Button>{" "}
           <Button
+            ref={safeAction}
+            aria-describedby={warningId}
+            onClick={() => {
+              returnFocus.current = true;
+              setPreview(null);
+            }}
+          >
+            取消
+          </Button>{" "}
+          <Button
+            aria-describedby={warningId}
             className="fy-control-button-danger"
             disabled={disabled || busy}
             onClick={() => void run(preview)}
@@ -84,7 +114,11 @@ export function LegacyCleanup({
           </Button>
         </>
       ) : (
-        <Button disabled={disabled || busy} onClick={() => void run(null)}>
+        <Button
+          ref={safeAction}
+          disabled={disabled || busy}
+          onClick={() => void run(null)}
+        >
           {busy ? "处理中…" : "检查旧版记录"}
         </Button>
       )}
