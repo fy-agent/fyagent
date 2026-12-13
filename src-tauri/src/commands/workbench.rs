@@ -481,3 +481,35 @@ pub(crate) async fn revoke_workbench_team(
     })
     .await
 }
+#[tauri::command]
+pub(crate) async fn preview_workbench_handoff(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: handoff::host::Request,
+) -> std::result::Result<handoff::Preview, handoff::Gap> {
+    run(window, scope, move |window, host, ctx| {
+        let _review = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        Ok(ctx.preview_handoff(host, focus(&window, false)?, request))
+    })
+    .await
+    .map_err(|_| handoff::Gap::Stale)?
+}
+#[tauri::command]
+pub(crate) async fn prepare_workbench_handoff(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: handoff::host::Prepare,
+) -> std::result::Result<handoff::Draft, handoff::Gap> {
+    run(window, scope, move |window, host, ctx| {
+        let _review = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        Ok(ctx.prepare_handoff(host, focus(&window, false)?, request))
+    })
+    .await
+    .map_err(|_| handoff::Gap::Stale)?
+}

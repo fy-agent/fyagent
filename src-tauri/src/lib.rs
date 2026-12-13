@@ -2449,6 +2449,8 @@ pub fn run() {
             commands::preview_method_export,
             commands::export_workbench_method,
             commands::import_workbench_method,
+            commands::preview_workbench_handoff,
+            commands::prepare_workbench_handoff,
             commands::read_workbench_team,
             commands::preview_team_package,
             commands::accept_team_package,

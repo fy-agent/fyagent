@@ -2,6 +2,7 @@
 //! transport. An interrupted delivery leaves the durable pending marker intact.
 pub(crate) mod catalog;
 pub(crate) mod context;
+pub(crate) mod handoff;
 mod delivery;
 mod draft;
 pub(crate) mod memory;
@@ -217,6 +218,7 @@ pub(crate) struct Host {
     pub(crate) project_gate: std::sync::RwLock<()>,
     editor: Mutex<Option<Editor>>,
     pub(crate) review_gate: Mutex<()>,
+    handoff: Mutex<Option<handoff::host::Ticket>>,
     team_preview: Mutex<Option<team::Ticket>>,
     method_tickets: Mutex<methods::host::Tickets>,
     pub(crate) catalog_tickets: Mutex<catalog::Tickets>,

@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 mod check;
+pub(crate) mod host;
 #[cfg(test)]
 mod tests;
 

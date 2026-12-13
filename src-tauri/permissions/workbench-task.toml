@@ -11,6 +11,8 @@ commands.allow = [
   "preview_method_export",
   "export_workbench_method",
   "import_workbench_method",
+  "preview_workbench_handoff",
+  "prepare_workbench_handoff",
   "read_workbench_team",
   "preview_team_package",
   "accept_team_package",

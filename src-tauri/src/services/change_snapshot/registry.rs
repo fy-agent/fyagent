@@ -526,6 +526,8 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     read_only("preview_method_export"),
     write("export_workbench_method", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("import_workbench_method", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
+    read_only("preview_workbench_handoff"),
+    write("prepare_workbench_handoff", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("read_workbench_team", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     read_only("preview_team_package"),
     write("accept_team_package", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),

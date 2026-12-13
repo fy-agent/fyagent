@@ -106,6 +106,7 @@ pub(crate) struct Next {
     pub revision: String,
 }
 
+#[derive(Clone)]
 pub(super) struct Outcome {
     pub id: Uuid,
     pub stamp: Uuid,
@@ -239,6 +240,18 @@ impl State {
 }
 
 impl Workspace {
+    pub(super) fn handoff_history(&self) -> Result<(String, Vec<Outcome>)> {
+        let state = self.read_state()?;
+        let records = state
+            .outcomes
+            .iter()
+            .filter(|item| {
+                item.completed && !item.failed && !state.current().hidden.contains(&item.id)
+            })
+            .cloned()
+            .collect();
+        Ok((state.revision, records))
+    }
     fn read_state(&self) -> Result<State> {
         let book = load(self.tenant)?;
         if book.value.selected != self.id
