@@ -59,6 +59,16 @@ impl WorkBuddySubscriptionRecord {
         }
     }
 
+    fn account_ready(&self, db: &Database) -> bool {
+        crate::services::experimental_subscriptions::binding_account_ready(
+            db,
+            &self.account_id,
+            &self.provider,
+            &self.credential_id,
+            &self.legacy_account_id,
+        )
+    }
+
     pub(crate) fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -287,13 +297,7 @@ pub(crate) async fn restore_workbuddy_subscription<B: SecretBackend>(
         save_record(&state.db, &record)?;
         return Ok(Some(record.snapshot()));
     }
-    if !crate::services::experimental_subscriptions::binding_account_ready(
-        &state.db,
-        &record.account_id,
-        &record.provider,
-        &record.credential_id,
-        &record.legacy_account_id,
-    ) {
+    if !record.account_ready(&state.db) {
         record.status = STATUS_ACCOUNT_UNAVAILABLE.to_string();
         record.connected = false;
         save_record(&state.db, &record)?;
@@ -555,6 +559,9 @@ pub(crate) fn admit_record<B: SecretBackend>(
     auth: &ManagedAuthService<B>,
     record: &WorkBuddySubscriptionRecord,
 ) -> Result<WorkBuddyAccountAdmission, WorkBuddySubscriptionError> {
+    if !record.account_ready(auth.repository.database()) {
+        return Err(account_unavailable());
+    }
     if !crate::services::experimental_subscriptions::workbuddy_allowed(
         auth.repository.database(),
         &record.account_id,
