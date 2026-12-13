@@ -470,7 +470,13 @@ fn inspect_db_provider_target(state: &AppState, target: BatchSetupTargetId) -> N
         BatchSetupTargetId::Grokbuild => AppType::GrokBuild,
         _ => return unconfigured_details(target, None),
     };
-    let Ok(Some(current_id)) = state.db.get_current_provider(app_type.as_str()) else {
+    // Read-only: a stale local choice cannot authorize use of a different
+    // synchronized provider (and this inspection must not repair settings).
+    let selected = crate::settings::snapshot_current_provider(&app_type).and_then(|id| match id {
+        Some(_) => Ok(id),
+        None => state.db.get_current_provider(app_type.as_str()),
+    });
+    let Ok(Some(current_id)) = selected else {
         return unconfigured_details(target, None);
     };
     let Ok(Some(stored)) = state.db.get_provider_by_id(&current_id, app_type.as_str()) else {
@@ -764,9 +770,11 @@ fn default_protocol_for_clone(
 ) -> ApiProtocol {
     match dest_target {
         BatchSetupTargetId::Claude => ApiProtocol::Anthropic,
-        BatchSetupTargetId::Workbuddy | BatchSetupTargetId::Opencode | BatchSetupTargetId::Omp => {
-            ApiProtocol::Chat
-        }
+        BatchSetupTargetId::Workbuddy | BatchSetupTargetId::Opencode => ApiProtocol::Chat,
+        BatchSetupTargetId::Omp => match source_protocol {
+            Some(ApiProtocol::Responses) => ApiProtocol::Responses,
+            _ => ApiProtocol::Chat,
+        },
         BatchSetupTargetId::Codex | BatchSetupTargetId::Grokbuild => match source_protocol {
             Some(ApiProtocol::Chat) => ApiProtocol::Chat,
             _ => ApiProtocol::Responses,
@@ -1000,13 +1008,24 @@ pub fn preview_api_key_rotation(
     let mut items = if ready_specs.is_empty() {
         Vec::new()
     } else {
-        preview_batch_provider_setup(
+        let mut items = preview_batch_provider_setup(
             state,
             BatchProviderPreviewRequest {
-                targets: ready_specs,
+                targets: ready_specs.clone(),
             },
         )?
-        .items
+        .items;
+        for (item, spec) in items.iter_mut().zip(&ready_specs) {
+            if !matches!(
+                spec.target,
+                BatchSetupTargetId::Claude
+                    | BatchSetupTargetId::Codex
+                    | BatchSetupTargetId::Grokbuild
+            ) {
+                super::batch_setup::check_rotation_target(state, spec, item);
+            }
+        }
+        items
     };
     items.extend(blocked_items);
     Ok(BatchProviderPreviewResult { items })
@@ -1192,6 +1211,15 @@ pub fn apply_api_key_rotation(
     }
     let normalized_key = normalize_batch_api_key(&request.api_key)?;
 
+    let preview = preview_api_key_rotation(
+        state,
+        ApiKeyRotationPreviewRequest {
+            targets: targets.clone(),
+        },
+    )?;
+    if preview.items.iter().any(|item| !item.ready) {
+        return Err("部分软件暂时无法更新密钥，请重新预览并检查提示。".into());
+    }
     // Validate all selected targets before mutating any of them.
     let mut non_db_specs = Vec::new();
     let mut target_order = Vec::with_capacity(targets.len());
@@ -1379,6 +1407,36 @@ mod tests {
         assert!(warn5.is_none());
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn source512_read_only_overview_respects_the_local_pointer() {
+        super::super::tests::with_test_home(|state, _| {
+            let id = "official-account";
+            let mut provider =
+                Provider::with_id(id.into(), "account".into(), serde_json::json!({}), None);
+            provider.category = Some("official".into());
+            state.db.save_provider_record("codex", &provider).unwrap();
+            state.db.set_current_provider("codex", id).unwrap();
+            assert!(
+                inspect_target(state, BatchSetupTargetId::Codex)
+                    .snapshot
+                    .configured
+            );
+            crate::settings::set_current_provider(&AppType::Codex, Some("missing-local-account"))
+                .unwrap();
+            assert!(
+                !inspect_target(state, BatchSetupTargetId::Codex)
+                    .snapshot
+                    .configured
+            );
+            assert_eq!(
+                crate::settings::snapshot_current_provider(&AppType::Codex)
+                    .unwrap()
+                    .as_deref(),
+                Some("missing-local-account")
+            );
+        });
+    }
     #[test]
     fn codex_bearer_token_rotation_preserves_custom_provider_fields() {
         let original = r#"

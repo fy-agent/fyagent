@@ -300,6 +300,28 @@ fn baseline(
                 _ => return None,
             };
             let mut digest = Sha256::new();
+            let name = app.as_str();
+            let current = state.db.get_current_provider(name).ok()?;
+            let existing = state.db.get_provider_by_id(&destination, name).ok()?;
+            let backup = futures::executor::block_on(state.db.get_live_backup(name)).ok()?;
+            let takeover = backup.is_some()
+                || state
+                    .proxy_service
+                    .detect_takeover_in_live_config_for_app(&app);
+            let inputs = Zeroizing::new(
+                serde_json::to_vec(&(
+                    current,
+                    existing,
+                    crate::settings::snapshot_current_provider(&app).ok()?,
+                    state.db.get_config_snippet(name).ok()?,
+                    takeover,
+                    backup
+                        .as_ref()
+                        .map(|b| (&b.app_type, &b.original_config, &b.backed_up_at)),
+                ))
+                .ok()?,
+            );
+            digest.update(Sha256::digest(inputs.as_slice()));
             let files = super::snapshot_quick_setup_live(&app).ok()?;
             let overwrite = files.iter().any(|file| file.bytes.is_some());
             for file in files {
@@ -309,11 +331,17 @@ fn baseline(
                     Zeroizing::new(file.bytes.unwrap_or_default()).as_slice(),
                 ));
             }
-            let paths = ProviderService::quick_setup_write_targets(&app)
+            let mut paths: Vec<_> = ProviderService::quick_setup_write_targets(&app)
                 .ok()?
                 .into_iter()
                 .map(|t| t.path)
                 .collect();
+            if app == AppType::Claude {
+                let (evidence, root) =
+                    super::claude_write_projection::batch_mcp(state, takeover).ok()?;
+                digest.update(evidence);
+                paths.extend(root);
+            }
             (format!("{:x}", digest.finalize()), overwrite, paths)
         }
     };
@@ -357,6 +385,25 @@ fn baseline(
     ))
 }
 
+pub(super) fn check_rotation_target(
+    state: &AppState,
+    spec: &BatchSetupTargetSpec,
+    item: &mut BatchProviderPreviewItem,
+) {
+    if !item.ready {
+        return;
+    }
+    match baseline(state, spec, None) {
+        Some((b, headers)) if b.paths == item.paths && headers.can_write_direct() => return,
+        Some((_, headers)) if !headers.can_write_direct() => {
+            item.headers = Some(headers.summary);
+            item.warning = Some("需先核对请求头。请在原软件中更新密钥，或检查后重新预览。".into());
+        }
+        _ => item.warning = Some("无法核对当前配置，请重新预览。".into()),
+    }
+    item.ready = false;
+}
+
 pub(crate) fn issue_preview(
     state: &AppState,
     request: BatchProviderPreviewRequest,
@@ -381,8 +428,9 @@ pub(super) fn issue_bound_preview(
             continue;
         }
         if let Some((current, headers)) =
-            baseline(state, spec, source.as_ref()).filter(|(b, _)| b.paths == item.paths)
+            baseline(state, spec, source.as_ref()).filter(|(b, _)| b.paths.starts_with(&item.paths))
         {
+            item.paths.clone_from(&current.paths);
             if !headers.can_write_direct() {
                 item.ready = false;
                 item.warning =
@@ -898,21 +946,25 @@ fn apply_single_target(
             paths: Vec::new(),
         };
     }
-    if expected.is_some() && !spec.target.installed(state)
-        || source.is_some_and(|s| !s.current(state))
-        || !baseline(state, spec, source).is_some_and(|(current, headers)| {
-            headers.can_write_direct() && expected.is_none_or(|v| *v == current)
-        })
-    {
+    let admitted = || {
+        spec.target.installed(state)
+            && source.is_none_or(|s| s.current(state))
+            && baseline(state, spec, source).is_some_and(|(current, headers)| {
+                headers.can_write_direct() && expected.is_none_or(|v| *v == current)
+            })
+    };
+    if !admitted() {
         return stale_target(spec);
     }
     match spec.target {
         BatchSetupTargetId::Workbuddy => apply_workbuddy_checked(spec, api_key, expected),
-        BatchSetupTargetId::Codex => apply_codex_or_grok(state, AppType::Codex, spec, api_key),
-        BatchSetupTargetId::Grokbuild => {
-            apply_codex_or_grok(state, AppType::GrokBuild, spec, api_key)
+        BatchSetupTargetId::Codex => {
+            apply_codex_or_grok(state, AppType::Codex, spec, api_key, admitted)
         }
-        BatchSetupTargetId::Claude => apply_claude(state, spec, api_key),
+        BatchSetupTargetId::Grokbuild => {
+            apply_codex_or_grok(state, AppType::GrokBuild, spec, api_key, admitted)
+        }
+        BatchSetupTargetId::Claude => apply_claude(state, spec, api_key, expected, admitted),
         BatchSetupTargetId::Opencode => apply_opencode_checked(spec, api_key, expected),
         BatchSetupTargetId::Omp => apply_omp_checked(spec, api_key, expected),
     }
@@ -920,6 +972,7 @@ fn apply_single_target(
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static EDIT_WAITING_TARGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EDIT_WORKBUDDY_AFTER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1060,6 +1113,7 @@ fn apply_codex_or_grok(
     app_type: AppType,
     spec: &BatchSetupTargetSpec,
     api_key: &str,
+    admitted: impl FnOnce() -> bool,
 ) -> BatchTargetOutcome {
     let paths = ProviderService::quick_setup_write_targets(&app_type)
         .map(|list| list.into_iter().map(|t| t.path).collect::<Vec<_>>())
@@ -1081,12 +1135,16 @@ fn apply_codex_or_grok(
             };
         }
     };
-    match ProviderService::apply_legacy_quick_setup(state, app_type, provider) {
+    match ProviderService::apply_quick_setup_checked(state, app_type, provider, admitted) {
         Ok(saved) => BatchTargetOutcome {
             target: spec.target,
             status: BatchTargetStatus::Applied,
             receipt: TargetReceipt::confirmed(spec.target.as_str(), saved.snapshot_id),
-            message: "已写入并激活当前方案".to_string(),
+            message: if saved.value.warnings.iter().any(|v| v == "mcp_sync_failed") {
+                "模型已写入，工具服务尚未同步。请检查工具设置并重新同步。".into()
+            } else {
+                "已写入本地配置，请在目标软件中核对。".into()
+            },
             paths,
         },
         Err(error) => BatchTargetOutcome {
@@ -1103,10 +1161,13 @@ fn apply_claude(
     state: &AppState,
     spec: &BatchSetupTargetSpec,
     api_key: &str,
+    expected: Option<&Baseline>,
+    admitted: impl FnOnce() -> bool,
 ) -> BatchTargetOutcome {
     let paths = ProviderService::quick_setup_write_targets(&AppType::Claude)
         .map(|list| list.into_iter().map(|t| t.path).collect::<Vec<_>>())
         .unwrap_or_default();
+    let paths = expected.map(|b| b.paths.clone()).unwrap_or(paths);
     let provider = match build_provider_for_app(&AppType::Claude, spec, api_key) {
         Ok(p) => p,
         Err(msg) => {
@@ -1141,18 +1202,19 @@ fn apply_claude(
             };
         }
     };
-    let outcome = ProviderService::apply_claude_quick_setup_preview(
+    let outcome = ProviderService::apply_claude_preview_checked(
         state,
         ClaudeQuickSetupApplyRequest {
             preview_id: preview.preview_id,
         },
+        admitted,
     );
     if outcome.overall == ClaudeOverall::Applied {
         BatchTargetOutcome {
             target: BatchSetupTargetId::Claude,
             status: BatchTargetStatus::Applied,
             receipt: TargetReceipt::confirmed("claude", outcome.snapshot_id),
-            message: "已写入 Claude 配置并生效".to_string(),
+            message: "已写入 Claude 配置，请在 Claude 中核对。".into(),
             paths,
         }
     } else {
@@ -1515,6 +1577,44 @@ mod tests {
     }
     #[test]
     #[serial_test::serial]
+    fn source512_file_changed_waiting_for_writer_is_not_overwritten() {
+        let _installed = crate::agent_install::mock_configuration_targets(|_| {
+            crate::agent_install::InstallationInventoryState::Single
+        });
+        super::super::tests::with_test_home(|state, _| {
+            let mut spec = review_spec();
+            spec.target = BatchSetupTargetId::Codex;
+            spec.protocol = Some(ApiProtocol::Responses);
+            let path = crate::codex_config::get_codex_config_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let first = issue_preview(
+                state,
+                BatchProviderPreviewRequest {
+                    targets: vec![spec.clone()],
+                },
+            )
+            .unwrap();
+            assert!(first.preview.items[0].ready);
+            EDIT_WAITING_TARGET.set(true);
+            let result = apply_preview(
+                state,
+                BatchProviderApplyRequest {
+                    targets: vec![spec],
+                    api_key: "synthetic-test-key".into(),
+                },
+                &first.preview_id,
+            )
+            .unwrap();
+            assert_eq!(result.outcomes[0].receipt.outcome, Outcome::NotWritten);
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                "model='later-change'"
+            );
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn review_batch_omp_rollback_receipt() {
         let _env = crate::omp_config::test_support::TestOmpEnv::new();
         crate::omp_config::test_support::arm_config_write_fault();
@@ -1536,7 +1636,13 @@ mod tests {
             spec.target = BatchSetupTargetId::Codex;
             spec.protocol = Some(ApiProtocol::Responses);
             super::super::snapshot::FAIL_ROWS_AFTER_WRITE.set(true);
-            apply_codex_or_grok(state, AppType::Codex, &spec, "synthetic-example-key")
+            apply_codex_or_grok(
+                state,
+                AppType::Codex,
+                &spec,
+                "synthetic-example-key",
+                || true,
+            )
         });
         assert_eq!(result.receipt.outcome, Outcome::Unknown);
         assert!(result.receipt.snapshot_id.is_some());

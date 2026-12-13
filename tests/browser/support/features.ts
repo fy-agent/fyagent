@@ -2540,6 +2540,7 @@ export async function installRichTauriFeatureFixture(
               }>;
             };
             return {
+              previewId: crypto.randomUUID(),
               items: (req.targets ?? []).map((t) => ({
                 target: t.target,
                 paths: [`~/.config/${t.target}/config`],
@@ -2663,6 +2664,7 @@ export async function installRichTauriFeatureFixture(
               modelIdOverride?: string;
             };
             return {
+              previewId: crypto.randomUUID(),
               items: (req.destinationTargets ?? []).map((target) => ({
                 target,
                 paths: [`~/.config/${target}/config`],

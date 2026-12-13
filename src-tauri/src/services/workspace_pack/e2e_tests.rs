@@ -278,6 +278,11 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
         .find(|t| t.target == BatchSetupTargetId::Omp)
         .unwrap();
     assert!(omp_snap.configured && omp_snap.provider_id.is_some());
+    assert!(
+        fs::read_to_string(home.path().join(".omp/agent/models.yml"))
+            .unwrap()
+            .contains("openai-responses")
+    );
 
     let omp_probe = probe_saved_model(
         &state,

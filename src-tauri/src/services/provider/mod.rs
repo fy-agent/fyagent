@@ -6680,6 +6680,14 @@ impl ProviderService {
         app_type: AppType,
         provider: Provider,
     ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
+        Self::apply_quick_setup_checked(state, app_type, provider, || true)
+    }
+    fn apply_quick_setup_checked(
+        state: &AppState,
+        app_type: AppType,
+        provider: Provider,
+        admitted: impl FnOnce() -> bool,
+    ) -> Result<ProviderMutationResult<SwitchResult>, QuickSetupApplyError> {
         if !matches!(
             app_type,
             AppType::Claude | AppType::Codex | AppType::GrokBuild
@@ -6704,6 +6712,21 @@ impl ProviderService {
             .map_err(|e| QuickSetupApplyError::at(Stage::Lock, e, Outcome::NotWritten))?;
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(app_type.as_str()));
+        #[cfg(test)]
+        if batch_setup::EDIT_WAITING_TARGET.replace(false) {
+            std::fs::write(
+                crate::codex_config::get_codex_config_path(),
+                "model='later-change'",
+            )
+            .unwrap();
+        }
+        if !admitted() {
+            return Err(QuickSetupApplyError::at(
+                Stage::Readback,
+                AppError::Conflict("配置已变化，请重新预览".into()),
+                Outcome::NotWritten,
+            ));
+        }
         let _scope = crate::config::file_mutation_scope();
         let mut snapshot = snapshot::Capture::start(
             state,
