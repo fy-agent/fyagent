@@ -141,13 +141,30 @@ pub(super) fn persist(receipt: &OperationReceipt, digest: &[u8; 32]) -> Result<(
         let db = storage::writer(&lease)?;
         let cipher = Cipher::load(&db)?;
         let binding = cipher.operation_binding(digest);
+        let prior: String = db.query_row(
+            "SELECT state FROM write_operations WHERE operation=? AND binding=?",
+            params![
+                Sha256::digest(receipt.operation_id.as_bytes()).as_slice(),
+                binding
+            ],
+            |row| row.get(0),
+        )?;
+        let observed = decode(&cipher, &receipt.operation_id, &binding, &prior)?;
+        if observed == *receipt {
+            db.execute_batch("COMMIT")?;
+            return Ok(());
+        }
+        if observed.state != super::receipts::ItemState::PendingVerification {
+            return Err(super::error("snapshot_receipt_invalid"));
+        }
         let encoded = seal(&cipher, &binding, receipt)?;
         let changed = db.execute(
-            "UPDATE write_operations SET state=? WHERE operation=? AND binding=?",
+            "UPDATE write_operations SET state=? WHERE operation=? AND binding=? AND state=?",
             params![
                 encoded,
                 Sha256::digest(receipt.operation_id.as_bytes()).as_slice(),
-                binding
+                binding,
+                prior
             ],
         )?;
         if changed != 1 {
@@ -245,6 +262,92 @@ pub(super) fn publish_assignment(
     )? != 1
     {
         return Err(invalid());
+    }
+    Ok(())
+}
+
+fn config_row(
+    db: &rusqlite::Connection,
+    cipher: &Cipher,
+    id: &str,
+) -> Result<(Vec<u8>, String, OperationReceipt), AppError> {
+    let (binding, encoded): (Vec<u8>, String) = db.query_row(
+        "SELECT binding,state FROM write_operations WHERE operation=?",
+        [Sha256::digest(id.as_bytes()).as_slice()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let receipt = decode(cipher, id, &binding, &encoded)?;
+    if receipt.assignment.is_some()
+        || receipt.submitted_count != 1
+        || receipt.items.len() != 1
+        || !matches!(
+            receipt.target_id.as_str(),
+            "mcp.upsert" | "mcp.delete" | "prompt.upsert" | "prompt.delete" | "prompt.enable"
+        )
+    {
+        return Err(super::error("snapshot_receipt_invalid"));
+    }
+    Ok((binding, encoded, receipt))
+}
+
+pub(super) fn check_config(
+    db: &rusqlite::Connection,
+    cipher: &Cipher,
+    id: &str,
+    snapshot: &str,
+) -> Result<(), AppError> {
+    use super::receipts::ItemState::Confirmed;
+    let (_, _, receipt) = config_row(db, cipher, id)?;
+    if receipt.state != Confirmed
+        || receipt.items[0].state != Confirmed
+        || !receipt.items[0].committed
+        || receipt.items[0].snapshot_id != receipt.snapshot_id
+        || receipt
+            .snapshot_id
+            .as_deref()
+            .is_some_and(|saved| saved != snapshot)
+    {
+        return Err(super::error("snapshot_receipt_invalid"));
+    }
+    Ok(())
+}
+
+pub(super) fn publish_config(
+    db: &rusqlite::Connection,
+    cipher: &Cipher,
+    id: &str,
+    snapshot: Option<&str>,
+) -> Result<(), AppError> {
+    use super::receipts::ItemState::{Confirmed, PendingVerification};
+    let (binding, encoded, mut receipt) = config_row(db, cipher, id)?;
+    if receipt.state != PendingVerification
+        || receipt.pending_verification_count != 1
+        || receipt.items[0].state != PendingVerification
+        || receipt.items[0].committed
+    {
+        return Err(super::error("snapshot_receipt_invalid"));
+    }
+    receipt.state = Confirmed;
+    receipt.confirmed_net_changed_count = 1;
+    receipt.pending_verification_count = 0;
+    receipt.snapshot_id = snapshot.map(str::to_owned);
+    receipt.items[0].state = Confirmed;
+    receipt.items[0].committed = true;
+    receipt.items[0]
+        .snapshot_id
+        .clone_from(&receipt.snapshot_id);
+    let next = seal(cipher, &binding, &receipt)?;
+    if db.execute(
+        "UPDATE write_operations SET state=? WHERE operation=? AND binding=? AND state=?",
+        params![
+            next,
+            Sha256::digest(id.as_bytes()).as_slice(),
+            binding,
+            encoded
+        ],
+    )? != 1
+    {
+        return Err(super::error("snapshot_receipt_invalid"));
     }
     Ok(())
 }

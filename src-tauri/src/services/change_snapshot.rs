@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
 pub(crate) mod byok;
+mod config_head;
 pub(crate) mod config_write;
 mod file_changes;
 mod legacy_cleanup;
@@ -195,6 +196,7 @@ pub(crate) struct SnapshotDraft {
     before: BTreeMap<PathBuf, Zeroizing<Option<Vec<u8>>>>,
     cipher: private_image::Cipher,
     pending: bool,
+    config: Option<config_head::Checkpoint>,
     _lease: storage::Lease,
 }
 
@@ -276,6 +278,7 @@ impl SnapshotDraft {
                 cipher,
                 before,
                 pending: true,
+                config: None,
                 _lease: lease,
             })
         })
@@ -357,6 +360,9 @@ impl SnapshotDraft {
             )?;
             if updated != 1 {
                 return Err(error("snapshot_stage_missing"));
+            }
+            if let Some(checkpoint) = &self.config {
+                checkpoint.stage(&db, &self.cipher, &self.info.snapshot_id)?;
             }
             db.execute_batch("COMMIT")?;
             Ok(())
@@ -545,6 +551,14 @@ impl SnapshotDraft {
                         &self.info.snapshot_id,
                     )?;
                 }
+                if let Some(checkpoint) = &self.config {
+                    checkpoint.finish(
+                        &db,
+                        &self.cipher,
+                        &self.info.snapshot_id,
+                        Some(self.info.can_undo),
+                    )?;
+                }
                 recovery::trim_history(&db)?;
                 db.execute_batch("COMMIT")?;
                 self.pending = false;
@@ -644,6 +658,9 @@ impl Drop for SnapshotDraft {
         if self.pending && !std::thread::panicking() {
             let _ = as_user(|| {
                 let db = storage::writer(&self._lease)?;
+                if let Some(checkpoint) = &self.config {
+                    checkpoint.finish(&db, &self.cipher, &self.info.snapshot_id, None)?;
+                }
                 db.execute(
                     "DELETE FROM history WHERE id=? AND published IN (0,2)",
                     [&self.info.snapshot_id],

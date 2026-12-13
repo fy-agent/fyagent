@@ -182,6 +182,7 @@ struct Change {
 }
 
 struct Plan {
+    head: super::config_head::Baseline,
     record: Change,
     checked_files: BTreeMap<PathBuf, Option<String>>,
     after: Image,
@@ -382,7 +383,7 @@ impl UserConfigWrite {
             }
             files.push(actual);
         }
-        let expected_revision = proof(("revision", &plan.record, files))?;
+        let expected_revision = proof(("revision", &plan.head.previous, &plan.record, files))?;
         let request_digest = proof((
             "configWrite",
             self,
@@ -401,6 +402,15 @@ impl UserConfigWrite {
 
     fn plan(&self, state: &AppState) -> Result<Plan, AppError> {
         let db = &state.db;
+        let database = business_database_identity(db)?;
+        let (domain, key) = match self {
+            Self::McpUpsert { server, .. } => ("mcp", server.id.as_str()),
+            Self::McpDelete { id } => ("mcp", id.as_str()),
+            Self::PromptUpsert { app, .. }
+            | Self::PromptDelete { app, .. }
+            | Self::PromptEnable { app, .. } => ("prompt", app.as_str()),
+        };
+        let head = super::config_head::Baseline::load(&database, domain, key)?;
         let mut targets = Vec::new();
         let mut paths = Vec::new();
         let mut checked_files = BTreeMap::new();
@@ -597,7 +607,7 @@ impl UserConfigWrite {
         };
         let record = Change {
             kind: "configWrite".into(),
-            database: business_database_identity(db)?,
+            database,
             incarnation: db.get_setting(Database::ROUTE_INCARNATION)?,
             before,
             after_digest: hash(&after)?,
@@ -605,6 +615,7 @@ impl UserConfigWrite {
             paths,
         };
         Ok(Plan {
+            head,
             record,
             checked_files,
             after,
@@ -636,7 +647,18 @@ impl UserConfigWrite {
         if !self.is_mcp() {
             prompt::before_prompt_lock();
         }
-        let _assignment = self.is_mcp().then(super::assignment_lease).transpose()?;
+        let _assignment = self
+            .is_mcp()
+            .then(super::assignment_lease)
+            .transpose()
+            .map_err(|err| {
+                if matches!(&err, AppError::Io { source, .. } if super::storage::lease_busy(source))
+                {
+                    AppError::Conflict("正在更新分配，请稍后重新核对。".into())
+                } else {
+                    err
+                }
+            })?;
         let _guard = transaction_lock()?;
         let _domain = lock(state, self.is_mcp())?;
         self.check_pending_assignment(state)?;
@@ -680,7 +702,11 @@ impl UserConfigWrite {
         draft.info.can_undo &=
             !change.before.contains_authorization() && !plan.after.contains_authorization();
         draft.add_affected_paths(&[PathBuf::from(&change.database)]);
-        draft.stage_recovery(&json!(change))?;
+        draft.config = Some(plan.head.checkpoint(write.map(|w| w.operation_id.as_str())));
+        if let Err(err) = draft.stage_recovery(&json!(change)) {
+            draft.config = None;
+            return Err(err);
+        }
         #[cfg(test)]
         if STOP_AFTER_CONFIG_STAGE.replace(false) {
             panic!("injected shutdown after staging config");
@@ -795,6 +821,7 @@ impl UserConfigWrite {
                 })
             }) {
                 draft.preserve_staged();
+                return Err(error("snapshot_compensation_incomplete"));
             }
             return Err(err);
         }
