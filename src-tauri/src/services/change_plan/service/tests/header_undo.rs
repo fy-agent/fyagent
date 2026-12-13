@@ -266,7 +266,16 @@ fn headers_502_undo_stays_bound_to_the_reviewed_codex_directory() {
     let bytes = std::fs::read(&original).unwrap();
     let other = tempfile::tempdir().unwrap();
     std::fs::write(other.path().join("config.toml"), &bytes).unwrap();
+    // The override also lives in a process-wide cache. Restore it before
+    // either temporary directory is dropped, including on assertion failure.
+    struct RestoreSettings(crate::settings::AppSettings);
+    impl Drop for RestoreSettings {
+        fn drop(&mut self) {
+            let _ = crate::settings::update_settings(self.0.clone());
+        }
+    }
     let mut settings = crate::settings::get_settings();
+    let _restore = RestoreSettings(settings.clone());
     settings.codex_config_dir = Some(other.path().to_str().unwrap().to_string());
     crate::settings::update_settings(settings).unwrap();
     assert_ne!(crate::codex_config::get_codex_config_path(), original);
