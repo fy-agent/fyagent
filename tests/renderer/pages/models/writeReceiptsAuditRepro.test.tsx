@@ -10,6 +10,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { reconcileTargetAuthority } from "@/pages/models/writeReconcile";
 import { ModelsPage } from "@/pages/models/Page";
 import { OmpModelsPanel } from "@/pages/models/OmpModelsPanel";
 import { OpenCodeModelsPanel } from "@/pages/models/OpenCodeModelsPanel";
@@ -903,6 +904,81 @@ describe("#500 independent review audit reproductions", () => {
     expect(ports.workspaceTransfer.exportPack).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("export-unknown-state")).toBeVisible();
   });
+
+  it.each([
+    "omp",
+    "opencode",
+    "workbuddy",
+    "claude",
+    "codex",
+    "grokbuild",
+  ] as const)(
+    "keeps %s blocked after unrelated undo until the actual baseline matches or the user reviews it",
+    async (target) => {
+      const ports = createBrowserFeaturePorts();
+      const file = {
+        path: "sample/config.json",
+        backupPath: "sample/config.json.backup",
+        exists: true,
+      };
+      ports.ompModels.readConfig = async () => makeOmpRead();
+      ports.opencodeModels.getSnapshot = async () => ({
+        ...file,
+        providers: [],
+        revision: "oc-1",
+      });
+      ports.workbuddy.getStatus = async () => ({
+        ...file,
+        modelCount: 1,
+        revision: "wb-1",
+        backupExists: true,
+        format: "objectRoot",
+      });
+      ports.workbuddy.getModelIds = async () => ({
+        ids: ["m1"],
+        revision: "wb-1",
+      });
+      ports.providers.getSummary = async () => ({
+        providers: {},
+        currentId: "",
+        writeTargets: [file],
+      });
+      const queryClient = new QueryClient();
+      const record = {
+        target,
+        outcome: "rollback_failed" as const,
+        beforeRevision: "another-revision",
+      };
+      const read = await reconcileTargetAuthority(
+        ports,
+        queryClient,
+        target,
+        record,
+      );
+      expect(read).toMatchObject({ ok: false, requiresExplicitConfirm: true });
+      await invalidateAfterSnapshotUndo(queryClient, {
+        actionType: "prompt.upsert",
+        apps: ["claude"],
+      });
+      expect(
+        await reconcileTargetAuthority(ports, queryClient, target, record),
+      ).toEqual(read);
+      if (target === "omp" || target === "opencode" || target === "workbuddy") {
+        expect(read.currentRevision).toBeTruthy();
+        const restored = { ...record, beforeRevision: read.currentRevision };
+        expect(
+          await reconcileTargetAuthority(ports, queryClient, target, restored),
+        ).toMatchObject({ ok: true });
+        expect(
+          await reconcileTargetAuthority(ports, queryClient, target, {
+            ...restored,
+            target: "codex",
+          }),
+        ).toMatchObject({ ok: false });
+      }
+      queryClient.clear();
+    },
+  );
 
   it("[Issue #8] OmpModelsPanel exposes recovery entry on rollback_failed and does NOT clear block when recheck reads a divergent partial file", async () => {
     const user = userEvent.setup();

@@ -28,7 +28,6 @@ export interface BlockedWriteRecord {
   readonly reason?: string;
   readonly beforeRevision?: string;
   readonly paths?: readonly string[];
-  readonly undoEpochAtBlock?: number;
 }
 
 export type BlockedWriteMap = Partial<

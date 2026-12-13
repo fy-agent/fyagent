@@ -17,7 +17,6 @@ import {
 } from "../../shared/features/omp";
 import type { WriteRequest } from "../../shared/features/write-receipts";
 import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
-import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/undoToastStore";
 import { useFeatures } from "../../shared/features/provider";
 import {
@@ -187,7 +186,6 @@ export function OmpModelsPanel({
     const fullRecord: BlockedWriteRecord = {
       target: "omp",
       ...record,
-      undoEpochAtBlock: record.undoEpochAtBlock ?? getUndoEpochSnapshot(),
     };
     setLocalBlockedRecord(fullRecord);
     onBlockWrites?.(record);

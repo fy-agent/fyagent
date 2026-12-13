@@ -1,6 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import type { FeaturePorts } from "../../shared/features/ports";
 import { featureKeys } from "../../shared/features/queries";
 import type {
@@ -18,20 +17,17 @@ export interface TargetReconciliationResult {
   readonly message: string;
 }
 
-function hasCompletedUndoSinceBlock(
-  record: BlockedWriteRecord | undefined,
-): boolean {
-  if (typeof record?.undoEpochAtBlock !== "number") return false;
-  return getUndoEpochSnapshot() > record.undoEpochAtBlock;
-}
-
+// Undo invalidations refresh cached data, but cannot prove that this target
+// was restored. A failed rollback needs its own pre-write revision or review.
 export async function reconcileTargetAuthority(
   ports: FeaturePorts,
   queryClient: QueryClient,
   target: BlockedModelTargetId,
   record?: BlockedWriteRecord,
 ): Promise<TargetReconciliationResult> {
-  const undoCompleted = hasCompletedUndoSinceBlock(record);
+  if (record && record.target !== target) {
+    return { target, ok: false, message: "应用已变更，请重新核对后再试。" };
+  }
   try {
     if (target === "claude" || target === "codex" || target === "grokbuild") {
       const summary = await ports.providers.getSummary(target);
@@ -43,7 +39,7 @@ export async function reconcileTargetAuthority(
           message: "当前配置文件无法正常读取，仍保持写入限制，请修复后再检查。",
         };
       }
-      if (record?.outcome === "rollback_failed" && !undoCompleted) {
+      if (record?.outcome === "rollback_failed") {
         return {
           target,
           ok: false,
@@ -79,7 +75,7 @@ export async function reconcileTargetAuthority(
         const matchesBaseline =
           Boolean(record.beforeRevision) &&
           record.beforeRevision === currentRevision;
-        if (!matchesBaseline && !undoCompleted) {
+        if (!matchesBaseline) {
           return {
             target,
             ok: false,
@@ -119,7 +115,7 @@ export async function reconcileTargetAuthority(
         const matchesBaseline =
           Boolean(record.beforeRevision) &&
           record.beforeRevision === currentRevision;
-        if (!matchesBaseline && !undoCompleted) {
+        if (!matchesBaseline) {
           return {
             target,
             ok: false,
@@ -158,7 +154,7 @@ export async function reconcileTargetAuthority(
       const matchesBaseline =
         Boolean(record.beforeRevision) &&
         record.beforeRevision === currentRevision;
-      if (!matchesBaseline && !undoCompleted) {
+      if (!matchesBaseline) {
         return {
           target,
           ok: false,

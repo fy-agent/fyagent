@@ -16,7 +16,6 @@ import {
 } from "../../domain/configuration/providerApi";
 import { softwareDestinationFromReturn } from "../../shared/config/navigation";
 import type { AgentInstallReadiness } from "../../shared/features/agent-install-readiness";
-import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import {
   PRODUCT_DIRECTORY,
   type AgentCatalogId,
@@ -1681,7 +1680,6 @@ export function SingleSourceCreateDialog({
               ? { beforeRevision: targetOutcome.receipt.beforeRevision }
               : {}),
             paths: targetOutcome.paths,
-            undoEpochAtBlock: getUndoEpochSnapshot(),
           },
         ]);
       }
@@ -1710,7 +1708,6 @@ export function SingleSourceCreateDialog({
                 : code === "worker_failed"
                   ? "worker_failed"
                   : "readback_failed",
-            undoEpochAtBlock: getUndoEpochSnapshot(),
           },
         ]);
       }

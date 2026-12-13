@@ -13,7 +13,6 @@ import {
   type SaveCustomGatewayTemplateRequest,
 } from "../../domain/configuration/presets/desktopPresetTemplates";
 import type { ApiProtocol } from "../../domain/configuration/providerApi";
-import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
 import {
   classifyBatchSetupCommandError,
@@ -430,16 +429,12 @@ export function PresetBatchDrawer({
 
   const recordBlockedTargets = (records: readonly BlockedWriteRecord[]) => {
     if (records.length === 0) return;
-    const epoch = getUndoEpochSnapshot();
-    const enriched = records.map((record) => ({
-      ...record,
-      undoEpochAtBlock: record.undoEpochAtBlock ?? epoch,
-    }));
-    onBlockTargets?.(enriched);
+
+    onBlockTargets?.(records);
     if (mountedRef.current) {
       setLocalBlockedTargets((prev) => {
         const next: BlockedWriteMap = { ...prev };
-        for (const item of enriched) {
+        for (const item of records) {
           next[item.target] = item;
         }
         return next;

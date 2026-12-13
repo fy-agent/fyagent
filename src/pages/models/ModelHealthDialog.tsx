@@ -6,7 +6,6 @@ import {
   type SaveCustomGatewayTemplateRequest,
 } from "../../domain/configuration/presets/desktopPresetTemplates";
 import type { AgentInstallReadiness } from "../../shared/features/agent-install-readiness";
-import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import {
   computeHeaderProjectionDigest,
   describeHeaderProjection,
@@ -671,21 +670,17 @@ export function ModelHealthDialog({
 
   const recordBlockedTargets = (records: readonly BlockedWriteRecord[]) => {
     if (records.length === 0) return;
-    const epoch = getUndoEpochSnapshot();
-    const enriched = records.map((record) => ({
-      ...record,
-      undoEpochAtBlock: record.undoEpochAtBlock ?? epoch,
-    }));
+
     if (mountedRef.current) {
       setLocalBlockedTargets((prev) => {
         const next: BlockedWriteMap = { ...prev };
-        for (const item of enriched) {
+        for (const item of records) {
           next[item.target] = item;
         }
         return next;
       });
     }
-    onBlockTargets?.(enriched);
+    onBlockTargets?.(records);
   };
 
   const releaseBlockedTargets = (released: readonly BlockedModelTargetId[]) => {

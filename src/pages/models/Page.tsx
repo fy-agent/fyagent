@@ -42,7 +42,6 @@ import { ProviderPanel } from "./ProviderPanel";
 import { QoderModelsPanel } from "./QoderModelsPanel";
 import { TraeModelsPanel } from "./TraeModelsPanel";
 import { WorkBuddyPanel } from "./WorkBuddyPanel";
-import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import { ConfigPackButton } from "../../shared/features/config-pack-ui/ConfigPackButton";
 import type { PortableProvider } from "../../domain/config-pack";
 import type { SaveCustomGatewayTemplateRequest } from "../../domain/configuration/presets/desktopPresetTemplates";
@@ -254,14 +253,10 @@ export function ModelsPage() {
 
   const blockTargets = useCallback((records: readonly BlockedWriteRecord[]) => {
     if (!pageMountedRef.current || records.length === 0) return;
-    const currentUndoEpoch = getUndoEpochSnapshot();
     setBlockedWrites((current) => {
       const next: BlockedWriteMap = { ...current };
       for (const record of records) {
-        next[record.target] = {
-          ...record,
-          undoEpochAtBlock: record.undoEpochAtBlock ?? currentUndoEpoch,
-        };
+        next[record.target] = record;
       }
       return next;
     });
@@ -282,7 +277,6 @@ export function ModelsPage() {
             ? { beforeRevision: record.beforeRevision }
             : {}),
           ...(record?.paths ? { paths: record.paths } : {}),
-          undoEpochAtBlock: record?.undoEpochAtBlock ?? getUndoEpochSnapshot(),
         },
       ]);
     },
