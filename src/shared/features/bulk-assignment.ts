@@ -358,7 +358,6 @@ const CONFLICT_ERROR_CODES = new Set(["conflict", "drift", "read_only"]);
 
 type PendingLockListener = () => void;
 
-let operationSequence = 0;
 let pendingLocksSnapshot: Readonly<Record<string, BulkAssignmentPendingLock>> =
   Object.freeze({});
 let inFlightLocksSnapshot: Readonly<
@@ -419,7 +418,9 @@ export function setBulkAssignmentVerifiedResults(
 ): void {
   const scopeKey = bulkAssignmentScopeKey(kind, target);
   if (results.length === 0) {
-    if (!Object.prototype.hasOwnProperty.call(verifiedResultsSnapshot, scopeKey)) {
+    if (
+      !Object.prototype.hasOwnProperty.call(verifiedResultsSnapshot, scopeKey)
+    ) {
       return;
     }
     const next = { ...verifiedResultsSnapshot };
@@ -475,12 +476,7 @@ function fingerprintOpaqueText(input: string): string {
 }
 
 export function createBulkAssignmentOperationId(): string {
-  operationSequence += 1;
-  const suffix =
-    typeof globalThis.crypto?.randomUUID === "function"
-      ? globalThis.crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  return `bulk-assign-${operationSequence}-${suffix}`;
+  return globalThis.crypto.randomUUID();
 }
 
 export function bulkAssignmentPendingLockKey(
@@ -1063,9 +1059,7 @@ export function bulkAssignmentResultKey(
 }
 
 export function resolveBulkAssignmentTargetInstallState(
-  installStates:
-    | Readonly<Partial<Record<SkillTargetId, boolean>>>
-    | undefined,
+  installStates: Readonly<Partial<Record<SkillTargetId, boolean>>> | undefined,
   target: SkillTargetId,
 ): BulkAssignmentTargetInstallState {
   if (installStates === undefined) return "compat_unprovided";
@@ -1531,7 +1525,10 @@ function hasReceiptCountContradiction(
     ) {
       return true;
     }
-    if (claimedPending !== undefined && claimedPending !== receiptPendingCount) {
+    if (
+      claimedPending !== undefined &&
+      claimedPending !== receiptPendingCount
+    ) {
       return true;
     }
     if (

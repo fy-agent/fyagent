@@ -122,6 +122,8 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         conflictPaths: [],
       };
     },
+    assign: rejectNativeOnly,
+    lookupAssignment: rejectNativeOnly,
     batchToggleSkillApp: async (args) => {
       const ops = args.operations?.length
         ? args.operations

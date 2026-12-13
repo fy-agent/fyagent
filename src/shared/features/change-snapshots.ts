@@ -1,3 +1,9 @@
+import type {
+  BackendOperationReconciliationReceipt,
+  BatchAssignmentMutationArgs,
+  BatchAssignmentMutationResponse,
+} from "./bulk-assignment";
+
 export interface ChangeSnapshotSummary {
   snapshotId: string;
   createdAt: string;
@@ -57,7 +63,15 @@ export interface LegacyCleanupReceipt {
   removedSnapshots: number;
   removedFiles: number;
 }
+export type AssignmentKind = "mcp.bulk" | "mcp.toggle" | "skill.bulk";
 export interface ChangeSnapshotsPort {
+  assign(
+    targetId: AssignmentKind,
+    args: BatchAssignmentMutationArgs,
+  ): Promise<BatchAssignmentMutationResponse>;
+  lookupAssignment(
+    operationId: string,
+  ): Promise<BackendOperationReconciliationReceipt | null>;
   previewLegacyCleanup(): Promise<LegacyCleanupPreview>;
   confirmLegacyCleanup(previewId: string): Promise<LegacyCleanupReceipt>;
   list(limit?: number): Promise<ChangeSnapshotSummary[]>;
