@@ -776,6 +776,30 @@
   height: 100% !important;
 }
 
+/* Keep the compact selector and form together when the heading fills the pane. */
+@media (max-height: 420px) {
+  .fy-feature-page.fy-models-page[data-compact-layout="true"] {
+    overflow-y: auto;
+  }
+
+  .fy-models-page[data-compact-layout="true"] > .fy-catalog-master-detail {
+    flex: none;
+    overflow: visible;
+  }
+
+  .fy-models-page[data-compact-layout="true"]
+    .fy-catalog-master-detail
+    :is(
+      .fy-split-group,
+      .fy-split-group > :has(.fy-catalog-pane),
+      .fy-split-pane:has(.fy-catalog-pane),
+      .fy-catalog-pane
+    ) {
+    height: auto !important;
+    overflow: visible !important;
+  }
+}
+
 @media (max-width: 1024px) {
   .fy-models-page {
     padding: 14px 16px;

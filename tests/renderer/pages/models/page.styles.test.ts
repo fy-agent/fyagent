@@ -37,4 +37,19 @@ describe("Models management layout", () => {
       /\.fy-models-page\s*>\s*\.fy-catalog-master-detail\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*min-height:\s*0;/s,
     );
   });
+
+  it("keeps the compact form and its feedback in one scroll area on short screens", () => {
+    const short = pageCss.match(
+      /@media \(max-height: 420px\) \{([\s\S]*?)\n\}/,
+    )?.[1];
+    expect(short).toMatch(
+      /\.fy-models-page\[data-compact-layout="true"\]\s*\{[^}]*overflow-y:\s*auto;/,
+    );
+    expect(short).toMatch(
+      /\.fy-catalog-master-detail\s*\{[^}]*flex:\s*none;[^}]*overflow:\s*visible;/,
+    );
+    expect(short).toMatch(
+      /\.fy-split-group[^}]*\.fy-split-pane[^}]*height:\s*auto !important;[^}]*overflow:\s*visible !important;/,
+    );
+  });
 });

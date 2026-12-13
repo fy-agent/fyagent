@@ -395,9 +395,18 @@ export function ProviderPanel({
     [],
   );
   useEffect(() => {
-    if (saveFeedbackFocusTick === 0 || saveCredentialError === null) return;
+    if (saveFeedbackFocusTick === 0) return;
     focusControl(saveFeedbackRef.current);
-  }, [saveFeedbackFocusTick, saveCredentialError]);
+  }, [saveFeedbackFocusTick]);
+  const focusHeaderFeedback = (trigger: Element | null) => {
+    // The browser may blur a disabled button. Respect a move to another field.
+    if (
+      document.activeElement === trigger ||
+      document.activeElement === document.body
+    ) {
+      setSaveFeedbackFocusTick((tick) => tick + 1);
+    }
+  };
   const restoredAfterUndo =
     undoEpoch > committedState.undoEpoch &&
     !summaryQuery.isFetching &&
@@ -904,6 +913,7 @@ export function ProviderPanel({
       if (!built) return;
       headerDraft = built;
     }
+    const trigger = document.activeElement;
     const fetchSeq = ++fetchSeqRef.current;
     const capturedSessionEpoch = codexVault.sessionEpochRef.current;
     const capturedScope = currentScopeKey();
@@ -967,6 +977,7 @@ export function ProviderPanel({
       }
       const headerError = parseHeaderError(cause);
       if (headerError) {
+        focusHeaderFeedback(trigger);
         applyBackendHeaderError(headerError, headerRows);
         const matchedRow = headerError.rowId
           ? headerRows.find((item) => item.id === headerError.rowId)
@@ -1358,6 +1369,7 @@ export function ProviderPanel({
       setCodexSavePreviewError(null);
       setCodexHeaderApplyError(null);
       setCodexAutoJob(null);
+      const trigger = document.activeElement;
       let nextPlan: ChangePlan;
       try {
         nextPlan = credentialStorage
@@ -1378,6 +1390,7 @@ export function ProviderPanel({
         if (mountedRef.current) {
           setBusy(false);
           if (headerError) {
+            focusHeaderFeedback(trigger);
             applyBackendHeaderError(headerError, headerRows);
             const matchedRow = headerError.rowId
               ? headerRows.find((item) => item.id === headerError.rowId)

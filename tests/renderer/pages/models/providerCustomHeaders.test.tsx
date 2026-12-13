@@ -692,6 +692,7 @@ describe("#502 ProviderPanel custom HTTP headers end-to-end integration", () => 
     await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
     await user.click(screen.getByRole("button", { name: "拉取模型" }));
     expect(await screen.findByText("环境变量未定义")).toBeVisible();
+    expect(screen.getByTestId("models-save-feedback")).toHaveFocus();
     expect(ports.providers.fetchModels).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole("button", { name: "试调当前草稿" }));
     expect(ports.providers.probeCodexDraft).not.toHaveBeenCalled();
@@ -704,8 +705,10 @@ describe("#502 ProviderPanel custom HTTP headers end-to-end integration", () => 
       user.click(screen.getByRole("button", { name: "保存并设为当前配置" }));
     await save();
     expect(await screen.findByText("与内置生图扩展请求头冲突")).toBeVisible();
+    expect(screen.getByTestId("models-save-feedback")).toHaveFocus();
     await save();
     expect(await screen.findByText("与现有请求头配置冲突")).toBeVisible();
+    expect(screen.getByTestId("models-save-feedback")).toHaveFocus();
     expect(
       within(screen.getByTestId("header-row-hdr_env")).getByRole("alert"),
     ).toHaveTextContent("X-Flags");
@@ -715,6 +718,35 @@ describe("#502 ProviderPanel custom HTTP headers end-to-end integration", () => 
       ports.changePlans.createCodexProviderUpsertPlan,
     ).toHaveBeenCalledTimes(2);
     expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+  });
+
+  it("does not steal focus from an edit after a late header failure", async () => {
+    const user = userEvent.setup();
+    const ports = makeBaseCodexPorts({
+      version: 1,
+      origin: "https://gateway.example.com",
+      rules: [],
+    });
+    let rejectFetch!: (reason: string) => void;
+    vi.mocked(ports.providers.fetchModels).mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectFetch = reject;
+        }),
+    );
+    renderModels(ports);
+    await screen.findByTestId("provider-status");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://gateway.example.com/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "fixture-preserved");
+    await user.click(screen.getByRole("button", { name: "拉取模型" }));
+    const field = screen.getByLabelText("模型 ID");
+    await user.click(field);
+    rejectFetch("environment_missing");
+    expect(await screen.findByText("环境变量未定义")).toBeVisible();
+    expect(field).toHaveFocus();
   });
 
   it("AC-H2-1: pinpoints backend { code, rowId } environment_missing while preserving draft, supports explicit localVault, and keeps browser-unavailable honest without breaking base saves", async () => {
