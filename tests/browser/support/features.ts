@@ -718,6 +718,14 @@ export async function installRichTauriFeatureFixture(
         "after_managed_write_before_record",
       ],
     };
+    // Native summaries expose this allowlist only. Do not stash the upsert
+    // request or infer confirmed settings from the selected provider ID.
+    const publicConnection = (request: Record<string, unknown>) => ({
+      baseUrl: String(request.baseUrl).trim(),
+      modelId: String(request.modelId).trim(),
+      protocol: request.protocol,
+    });
+    let codexConnection: ReturnType<typeof publicConnection> | undefined;
     let upsertPlan: Record<string, unknown> | null = null;
     let switchPlan: Record<string, unknown> | null = null;
     let changeJob: Record<string, unknown> | null = null;
@@ -1906,6 +1914,7 @@ export async function installRichTauriFeatureFixture(
             const request = payload.request as
               | Record<string, unknown>
               | undefined;
+            codexConnection = request && publicConnection(request);
             upsertPlan = makeUpsertPlan(String(request?.name ?? "Codex"));
             changeJob = null;
             return structuredClone(upsertPlan);
@@ -2075,6 +2084,7 @@ export async function installRichTauriFeatureFixture(
               providers.codex[providerId] = {
                 id: providerId,
                 name: String(upsertPlan.targetProviderName),
+                connection: codexConnection,
               };
               currentProviderIds.codex = providerId;
             }
@@ -2136,6 +2146,7 @@ export async function installRichTauriFeatureFixture(
             providers.claude[providerId] = {
               id: providerId,
               name: String(draft.name),
+              connection: publicConnection(draft),
             };
             currentProviderIds.claude = providerId;
             return {
@@ -2168,6 +2179,7 @@ export async function installRichTauriFeatureFixture(
             providers[app][providerId] = {
               id: providerId,
               name: String(request.name),
+              connection: publicConnection(request),
             };
             currentProviderIds[app] = providerId;
             return {

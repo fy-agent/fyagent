@@ -144,7 +144,9 @@ test("Agent directory keeps exact native order and accessible configuration entr
   await agentItem(page, "TRAE Work CN")
     .getByRole("button", { name: "进行配置" })
     .click();
-  await expect(page).toHaveURL(/#\/agents\?target=trae-work&section=models$/);
+  await expect(page).toHaveURL(
+    /#\/connections\/software\?target=trae-work&section=models$/,
+  );
   await expect(
     page.getByRole("region", { name: "TRAE Work CN 配置" }),
   ).toBeVisible();
@@ -216,22 +218,25 @@ test("Agent directory and Models keep their responsive 760px boundaries", async 
 
   await openRendererPage(page, "/models?target=opencode");
   await expect(page.getByRole("heading", { name: "OpenCode" })).toBeVisible();
-  const desktopSplit = page.locator(".fy-split-panes");
-  await expect(desktopSplit).toBeVisible();
-  // Split admission uses its actual container, not the window's breakpoint.
-  await expect(desktopSplit).toHaveAttribute("data-stacked", "true");
-
-  await page.setViewportSize({ width: 760, height: 900 });
-  await openRendererPage(page, "/models?target=opencode");
-  const stackedSplit = page.locator(".fy-split-panes");
-  await expect(stackedSplit).toBeVisible();
-  await expect(stackedSplit).toHaveAttribute("data-stacked", "true");
-  await expect(
-    page.getByRole("separator", { name: "调整目录与详情的宽度" }),
-  ).toBeHidden();
+  // The compact model page replaces the rail with a picker. The split
+  // container's internal stack state no longer determines the visible UI.
+  const picker = page.getByRole("combobox", { name: "选择应用" });
+  for (const width of [761, 760, 1024]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(picker).toBeVisible();
+    await expect(picker).toHaveValue("opencode");
+    await expect(page.getByTestId("model-target-opencode")).toBeHidden();
+    await expect(
+      page.getByRole("separator", { name: "调整目录与详情的宽度" }),
+    ).toBeHidden();
+    await expect(page.getByRole("heading", { name: "OpenCode" })).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+  }
 
   await page.setViewportSize({ width: 1232, height: 900 });
   await openRendererPage(page, "/models?target=opencode");
+  await expect(picker).toBeHidden();
+  await expect(page.getByTestId("model-target-opencode")).toBeVisible();
   await expect(
     page.getByRole("separator", { name: "调整目录与详情的宽度" }),
   ).toBeVisible();
@@ -407,7 +412,20 @@ test("Models keeps eight targets and reads TRAE model IDs natively", async ({
   await expect(modeTabs.getByRole("tab", { name: "路由" })).toBeVisible();
   await expect(modeTabs.getByRole("tab", { name: "聚合" })).toBeVisible();
 
-  await page.getByTestId("model-target-qoderwork").click();
+  async function chooseTarget(target: "qoderwork" | "trae") {
+    if (page.viewportSize()!.width <= 1024) {
+      const picker = modelPage.getByRole("combobox", { name: "选择应用" });
+      await picker.selectOption(target);
+      await expect(picker).toHaveValue(target);
+    } else {
+      await page.getByTestId(`model-target-${target}`).click();
+    }
+    await expect(page.getByTestId(`model-target-${target}`)).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  }
+  await chooseTarget("qoderwork");
   await expect(modelPage).toContainText("官方不支持第三方模型配置");
   await expect(page.getByRole("button", { name: "管理 MCP" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "打开官方设置" })).toHaveCount(
@@ -416,7 +434,7 @@ test("Models keeps eight targets and reads TRAE model IDs natively", async ({
   await expect(page.getByRole("region", { name: "账号订阅设置" })).toHaveCount(
     0,
   );
-  await page.getByTestId("model-target-trae").click();
+  await chooseTarget("trae");
   await expect(page.getByRole("region", { name: "账号订阅设置" })).toHaveCount(
     0,
   );
@@ -435,7 +453,7 @@ test("Models keeps eight targets and reads TRAE model IDs natively", async ({
   ).toHaveCount(0);
   await page.getByRole("button", { name: /TRAE 当前第三方模型 ID/ }).click();
   await expect(page.getByText("fixture-model")).toBeVisible();
-  await page.getByTestId("model-target-qoderwork").click();
+  await chooseTarget("qoderwork");
   await expect(modelPage).not.toContainText("配置成功");
 
   const calls = await featureFixtureCalls(page);
@@ -561,7 +579,7 @@ test("WorkBuddy save preview uses Change Plan and does not expose overwrite toke
   await expectHealthyPage(page, health);
 });
 
-test("WorkBuddy write failures stay redacted and clear the submitted credential", async ({
+test("WorkBuddy write failures keep the credential in its masked field only", async ({
   page,
 }) => {
   await installRichTauriFeatureFixture(page, { workBuddySave: "failure" });
@@ -576,7 +594,9 @@ test("WorkBuddy write failures stay redacted and clear the submitted credential"
 
   await expect(page.locator("body")).toContainText("保存失败，已恢复原配置");
   await expect(page.locator("body")).not.toContainText(apiKey);
-  await expect(page.getByLabel("API Key", { exact: true })).toHaveValue("");
+  const retainedKey = page.getByLabel("API Key", { exact: true });
+  await expect(retainedKey).toHaveAttribute("type", "password");
+  await expect(retainedKey).toHaveValue(apiKey);
   const calls = await featureFixtureCalls(page);
   expect(
     calls.filter((call) =>
@@ -905,7 +925,9 @@ test("Provider atomic failure reports rollback instead of a partial result", asy
   expect(
     calls.filter((call) => call.command === "switch_provider_with_result"),
   ).toHaveLength(0);
-  await expect(page.getByLabel("API Key", { exact: true })).toHaveValue("");
+  const retainedKey = page.getByLabel("API Key", { exact: true });
+  await expect(retainedKey).toHaveAttribute("type", "password");
+  await expect(retainedKey).toHaveValue("partial-secret");
   await expectHealthyPage(page, health);
 });
 
