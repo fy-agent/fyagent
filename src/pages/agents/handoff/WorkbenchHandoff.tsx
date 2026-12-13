@@ -1,7 +1,9 @@
 import {
+  type ClipboardEvent,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -160,18 +162,29 @@ function Editor({ scope, port, onPreparingChange }: Omit<Props, "active">) {
       deadline === undefined ? Infinity : deadline - Date.now(),
     );
     const current = serial.current;
-    const timer = setTimeout(
-      () => {
-        if (current !== serial.current) return;
-        if (status.kind === "ready") focusRecipient.current = true;
-        failed(
-          deadline && Date.now() >= deadline ? "expired" : "unavailable",
-          preparing,
-        );
-      },
-      Math.max(0, limit),
-    );
-    return () => clearTimeout(timer);
+    const stop = () => {
+      if (current !== serial.current) return;
+      if (status.kind === "ready") focusRecipient.current = true;
+      failed(
+        view && !currentApproval(view) ? "expired" : "unavailable",
+        preparing,
+      );
+    };
+    // A suspended webview can resume after the wall-clock deadline before
+    // its pending timers have run.
+    const recheck = () => {
+      if (view && !currentApproval(view)) stop();
+    };
+    const timer = setTimeout(stop, Math.max(0, limit));
+    window.addEventListener("focus", recheck);
+    window.addEventListener("pageshow", recheck);
+    document.addEventListener("visibilitychange", recheck);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("focus", recheck);
+      window.removeEventListener("pageshow", recheck);
+      document.removeEventListener("visibilitychange", recheck);
+    };
   }, [failed, preparing, status, view]);
   useLayoutEffect(() => {
     if (status.kind === "ready") output.current?.focus();
@@ -248,7 +261,8 @@ function Editor({ scope, port, onPreparingChange }: Omit<Props, "active">) {
       setStatus({ kind: "ready", draft });
     } catch (error) {
       const code = handoffError(error);
-      if (current === serial.current) failed(error, !code || code === "stale");
+      if (current === serial.current)
+        failed(error, !code || code === "stale" || code === "expired");
     }
   }
 
@@ -257,6 +271,24 @@ function Editor({ scope, port, onPreparingChange }: Omit<Props, "active">) {
   const busy = status.kind === "checking" || preparing;
   const checked = status.kind === "checked" && !!view;
   const previous = view?.previousPacket;
+  const references = useMemo(() => {
+    const counts = new Map<string, number>();
+    const rows = (view?.artifacts ?? []).map(({ id, title }) => {
+      const short = id.slice(0, 8);
+      counts.set(short, (counts.get(short) ?? 0) + 1);
+      return { id, title, short };
+    });
+    return rows.map(({ id, title, short }) => ({
+      id,
+      label: `${title} · ${counts.get(short) === 1 ? short : id}`,
+    }));
+  }, [view]);
+  function guardCopy(event: ClipboardEvent) {
+    if (view && currentApproval(view)) return;
+    event.preventDefault();
+    if (ready) focusRecipient.current = true;
+    failed("expired", preparing);
+  }
   const billing =
     view &&
     (view.verifyBilling ? (
@@ -301,6 +333,7 @@ function Editor({ scope, port, onPreparingChange }: Omit<Props, "active">) {
             ref={output}
             aria-label="交接包"
             readOnly
+            onCopyCapture={guardCopy}
             value={status.draft.content}
           />
           <div className="fy-handoff-actions">
@@ -369,7 +402,7 @@ function Editor({ scope, port, onPreparingChange }: Omit<Props, "active">) {
             ))}
           </div>
           {view && view.rules.length > 0 && (
-            <fieldset>
+            <fieldset onCopyCapture={guardCopy}>
               <legend>规则与记忆</legend>
               {view.rules.map((item) => (
                 <label key={item.id}>
@@ -388,10 +421,10 @@ function Editor({ scope, port, onPreparingChange }: Omit<Props, "active">) {
               ))}
             </fieldset>
           )}
-          {view && view.artifacts.length > 0 && (
-            <fieldset>
+          {references.length > 0 && (
+            <fieldset onCopyCapture={guardCopy}>
               <legend>已确认的成果引用</legend>
-              {view.artifacts.map((item) => (
+              {references.map((item) => (
                 <label key={item.id}>
                   <Checkbox
                     disabled={preparing}
@@ -400,9 +433,7 @@ function Editor({ scope, port, onPreparingChange }: Omit<Props, "active">) {
                       choose("artifactIds", item.id, checked)
                     }
                   />
-                  <span>
-                    {item.title} · {item.id.slice(0, 8)}
-                  </span>
+                  <span>{item.label}</span>
                 </label>
               ))}
             </fieldset>
@@ -434,6 +465,9 @@ function Editor({ scope, port, onPreparingChange }: Omit<Props, "active">) {
           )}
           {status.kind === "failed" && (
             <InlineNotice tone="error">
+              {status.uncertain &&
+                status.error === "expired" &&
+                "本次检查已过期。"}
               {status.uncertain
                 ? "暂时无法确认交接草稿是否已保存。请重新打开交接窗口，选择同一软件核对上次要点，再重新检查。"
                 : status.error

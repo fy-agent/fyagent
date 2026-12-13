@@ -266,6 +266,50 @@ it("retires generated text at the native deadline but keeps the author's own not
   expect(confirm()).toBeDisabled();
 });
 
+it.each(["focus", "visibilitychange", "pageshow", "copy"])(
+  "rechecks the wall clock on %s even if sleep suspended the deadline timer",
+  async (event) => {
+    const port = ports();
+    render(show(port));
+    await fill();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    await act(async () => {
+      fireEvent.click(confirm());
+    });
+    const output = screen.getByRole("textbox", { name: "交接包" });
+    expect(fireEvent.copy(output)).toBe(true);
+    vi.setSystemTime(Date.now() + 65_000);
+    if (event === "copy") {
+      expect(fireEvent.copy(output)).toBe(false);
+    } else {
+      fireEvent(
+        event === "visibilitychange" ? document : window,
+        new Event(event),
+      );
+    }
+    expect(screen.queryByRole("textbox", { name: "交接包" })).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("已过期");
+    expect(screen.getByRole("textbox", { name: "交接目标" })).toHaveValue(
+      "编辑报告",
+    );
+    expect(port.prepare).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("offers a saved-note check when the prepare port reports expiry after submission", async () => {
+  const port = ports();
+  port.prepare.mockRejectedValueOnce(new Error("expired"));
+  render(show(port));
+  await fill();
+  fireEvent.click(confirm());
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /重新打开.*核对上次要点/,
+  );
+  expect(screen.queryByRole("textbox", { name: "交接包" })).toBeNull();
+  expect(confirm()).toBeDisabled();
+  expect(port.prepare).toHaveBeenCalledTimes(1);
+});
+
 it("restores only the same recipient's own notes on request and requires fresh permission checks", async () => {
   const port = ports();
   const previousPacket = {
@@ -303,6 +347,32 @@ it("restores only the same recipient's own notes on request and requires fresh p
   expect(screen.queryByRole("button", { name: /恢复上次要点/ })).toBeNull();
   expect(port.preview.mock.calls.at(-1)?.[1].input.packet.goal).toBe("");
   expect(port.prepare).not.toHaveBeenCalled();
+});
+
+it("lengthens colliding references before the user selects a same-minute result", async () => {
+  const port = ports();
+  const first = "50000000-a001-4000-a000-000000000001";
+  port.preview.mockImplementationOnce(async (_, req) => {
+    const result = inspect(req);
+    result.artifacts.push({ ...result.artifacts[0], id: first });
+    return result;
+  });
+  render(show(port));
+  target("omp");
+  await screen.findByRole("checkbox", { name: /使用中文/ });
+  const one = screen.getByRole("checkbox", {
+    name: /已核对的清单.*50000000.*1$/,
+  });
+  const two = screen.getByRole("checkbox", {
+    name: /已核对的清单.*50000000.*2$/,
+  });
+  fireEvent.click(one);
+  expect(two).not.toBeChecked();
+  fireEvent.click(review());
+  expect(port.preview.mock.calls.at(-1)?.[1].input.artifactIds).toEqual([
+    first,
+  ]);
+  await screen.findByRole("checkbox", { name: /使用中文/ });
 });
 
 it("identifies same-minute results before selection and gives an actionable team restriction", async () => {
