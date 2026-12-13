@@ -94,12 +94,14 @@ const EXECUTION_CANCELLED: u8 = 2;
 const EXECUTION_TERMINAL: u8 = 3;
 
 struct ExecutionGate {
+    gui: bool,
     state: AtomicU8,
 }
 
 impl ExecutionGate {
-    fn new() -> Self {
+    fn new(gui: bool) -> Self {
         Self {
+            gui,
             state: AtomicU8::new(EXECUTION_CANCEL_SAFE),
         }
     }
@@ -200,8 +202,8 @@ struct ActiveExecutionRegistration {
 }
 
 impl ActiveExecutionRegistration {
-    fn register(job_id: &str) -> Result<Self, ChangePlanErrorCode> {
-        let gate = Arc::new(ExecutionGate::new());
+    fn register(job_id: &str, gui: bool) -> Result<Self, ChangePlanErrorCode> {
+        let gate = Arc::new(ExecutionGate::new(gui));
         let mut executions = active_executions()
             .lock()
             .map_err(|_| ChangePlanErrorCode::Internal)?;
@@ -239,7 +241,7 @@ struct CodexApplyIdentity<'a> {
 
 // The header data stays in memory. A route match after a restart is
 // insufficient evidence of the header operation.
-const HEADER_CONTRACT: &str = "codex-provider-headers-v1";
+pub(crate) const HEADER_CONTRACT: &str = "codex-provider-headers-v1";
 
 impl ChangePlanService {
     /// Create an immutable, credential-free plan. The existing Provider
@@ -768,7 +770,7 @@ impl ChangePlanService {
         if stored.public.status != ChangePlanStatus::Consumed {
             return Ok(None);
         }
-        if (stored.contract_digest != contract && !palette::is_order(&stored.contract_digest))
+        if stored.contract_digest != contract
             || stored.public.adapter != descriptor_for_operation(stored.public.operation)
         {
             return Ok(Some(ApplyChangePlanOutcome::rejected(
@@ -847,7 +849,14 @@ impl ChangePlanService {
             plan_digest,
             now,
         } = identity;
-        if let Some(existing) = Self::idempotent_replay_if_consumed(state, plan_id, plan_digest)? {
+        if let Some(existing) = Self::replay_with_contract(
+            state,
+            plan_id,
+            plan_digest,
+            approved
+                .as_ref()
+                .map_or(CHANGE_PLAN_CONTRACT_VERSION, |a| a.contract),
+        )? {
             return Ok(existing);
         }
         let stored = state
@@ -978,7 +987,7 @@ impl ChangePlanService {
 
         let mut job = admitted.job.ok_or(ChangePlanErrorCode::Internal)?;
         normalize_job_projection(&mut job);
-        let execution = ActiveExecutionRegistration::register(&job.job_id)?;
+        let execution = ActiveExecutionRegistration::register(&job.job_id, approved.is_none())?;
         observer(job_hint(&job));
 
         job.status = ChangeJobStatus::Running;
@@ -1377,7 +1386,7 @@ impl ChangePlanService {
             .map_err(|_| ChangePlanErrorCode::Internal)?
             .remove(plan_id);
         normalize_job_projection(&mut job);
-        let execution = ActiveExecutionRegistration::register(&job.job_id)?;
+        let execution = ActiveExecutionRegistration::register(&job.job_id, true)?;
         observer(job_hint(&job));
 
         job.status = ChangeJobStatus::Running;
@@ -1639,7 +1648,7 @@ impl ChangePlanService {
         let mut job = admitted.job.ok_or(ChangePlanErrorCode::Internal)?;
         let _ = take_workbuddy_draft(&stored.public.plan_id);
         normalize_job_projection(&mut job);
-        let execution = ActiveExecutionRegistration::register(&job.job_id)?;
+        let execution = ActiveExecutionRegistration::register(&job.job_id, true)?;
         observer(job_hint(&job));
 
         job.status = ChangeJobStatus::Running;
@@ -1832,7 +1841,7 @@ impl ChangePlanService {
     {
         let mut job = state
             .db
-            .get_change_job(job_id)
+            .get_gui_change_job(job_id)
             .map_err(|_| ChangePlanErrorCode::Internal)?
             .ok_or(ChangePlanErrorCode::JobNotFound)?;
         normalize_job_projection(&mut job);
@@ -1861,7 +1870,7 @@ impl ChangePlanService {
     {
         if let Some(mut job) = state
             .db
-            .get_change_job(job_id)
+            .get_gui_change_job(job_id)
             .map_err(|_| ChangePlanErrorCode::Internal)?
         {
             normalize_job_projection(&mut job);
@@ -1874,7 +1883,7 @@ impl ChangePlanService {
             .get_stored_change_plan(
                 &state
                     .db
-                    .get_change_job(job_id)
+                    .get_gui_change_job(job_id)
                     .map_err(|_| ChangePlanErrorCode::Internal)?
                     .ok_or(ChangePlanErrorCode::JobNotFound)?
                     .plan_id,
@@ -1899,7 +1908,7 @@ impl ChangePlanService {
         }
         let mut job = state
             .db
-            .get_change_job(job_id)
+            .get_gui_change_job(job_id)
             .map_err(|_| ChangePlanErrorCode::Internal)?
             .ok_or(ChangePlanErrorCode::JobNotFound)?;
         normalize_job_projection(&mut job);
@@ -1974,6 +1983,13 @@ impl ChangePlanService {
                 "target_reached_after_unknown_outcome",
             );
         }
+        // Classification may refresh timestamps even when the evidence is
+        // unchanged. Repeated reads must not manufacture a new event.
+        job.updated_at = previous.updated_at;
+        normalize_job_projection(&mut job);
+        if job == previous {
+            return Ok(previous);
+        }
         let finalize_status = if job.recovery_state == RecoveryState::RecoveryRequired {
             ChangeStepStatus::Failed
         } else {
@@ -1985,13 +2001,6 @@ impl ChangePlanService {
             finalize_status,
             "reconciled_without_replay",
         );
-        // Classification may refresh timestamps even when the evidence is
-        // unchanged. Repeated reads must not manufacture a new event.
-        job.updated_at = previous.updated_at;
-        normalize_job_projection(&mut job);
-        if job == previous {
-            return Ok(previous);
-        }
         let event = append_event(
             &mut job,
             ChangeStepKind::Finalize,
@@ -2012,7 +2021,11 @@ impl ChangePlanService {
         job_id: &str,
     ) -> Result<CancelChangeJobOutcome, ChangePlanErrorCode> {
         if let Some(gate) = active_execution_gate(job_id) {
-            let code = gate.request_cancel();
+            let code = if gate.gui {
+                gate.request_cancel()
+            } else {
+                ChangeCancelCode::JobNotFound
+            };
             return Ok(CancelChangeJobOutcome {
                 accepted: code == ChangeCancelCode::Accepted,
                 code,
@@ -2021,7 +2034,7 @@ impl ChangePlanService {
         }
         let job = state
             .db
-            .get_change_job(job_id)
+            .get_gui_change_job(job_id)
             .map_err(|_| ChangePlanErrorCode::Internal)?;
         let code = match job {
             None => ChangeCancelCode::JobNotFound,
@@ -2066,10 +2079,11 @@ impl ChangePlanService {
             if !is_safe_opaque_id(&job.plan_id)
                 || !is_safe_opaque_id(&job.job_id)
                 || !is_safe_opaque_id(&job.target_provider_id)
-                || job.resources.len() != expected.len()
-                || !expected
+                || !job
+                    .resources
                     .iter()
-                    .all(|kind| job.resources.iter().any(|r| r.kind == *kind))
+                    .map(|r| r.kind)
+                    .eq(expected.iter().copied())
             {
                 return Err(ChangePlanErrorCode::Internal);
             }
@@ -2466,7 +2480,7 @@ fn validate_optional_provider_id(
     Ok(value)
 }
 
-fn approval_for(plan: &ChangePlan) -> String {
+pub(crate) fn approval_for(plan: &ChangePlan) -> String {
     if plan.operation == ChangeOperation::WorkbuddyModelsSave
         && plan.target_provider_id == WORKBUDDY_MODELS_TARGET_ID
         && plan.secret_capability == SecretCapabilityResult::NoNewCredentialMaterial

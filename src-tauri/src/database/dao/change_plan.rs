@@ -1,13 +1,21 @@
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::change_plan::{
+    approval_for, ChangeReceipt, ChangeReceiptPage, ChangeReceiptQuery,
+    CHANGE_PLAN_CONTRACT_VERSION, HEADER_CONTRACT,
+};
+use crate::services::change_plan::{
     descriptor_for_operation, enum_json, ApplyChangePlanOutcome, ChangeApplyOutcomeKind,
     ChangeJobEvent, ChangeJobSnapshot, ChangeJobStatus, ChangeJobStep, ChangeOperation, ChangePlan,
     ChangePlanErrorCode, ChangePlanRisk, ChangeResultCode, ChangeStepKind, ChangeStepStatus,
     RestartRequirement, StoredChangePlan,
 };
-use crate::services::change_plan::{ChangeReceipt, ChangeReceiptPage, ChangeReceiptQuery};
 use rusqlite::{params, Connection, OptionalExtension};
+
+// Project approvals are only observable through their native project contract.
+const GUI_JOBS: &str = "FROM change_jobs j JOIN change_plans p ON p.plan_id=j.plan_id
+    WHERE p.status='consumed' AND (p.contract_digest=?1
+        OR (p.contract_digest=?2 AND p.operation='codex_provider_upsert_and_switch'))";
 
 impl Database {
     pub(crate) fn insert_change_plan(&self, plan: &StoredChangePlan) -> Result<(), AppError> {
@@ -47,6 +55,13 @@ impl Database {
         plan_id: &str,
     ) -> Result<Option<StoredChangePlan>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::stored_plan_on(&conn, plan_id)
+    }
+
+    fn stored_plan_on(
+        conn: &Connection,
+        plan_id: &str,
+    ) -> Result<Option<StoredChangePlan>, AppError> {
         conn.query_row(
             "SELECT operation, target_provider_id, target_provider_name, plan_digest,
                     baseline_digest, db_baseline_provider_id, device_baseline_provider_id,
@@ -233,12 +248,33 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn get_change_job(
         &self,
         job_id: &str,
     ) -> Result<Option<ChangeJobSnapshot>, AppError> {
         let conn = lock_conn!(self.conn);
         Self::get_change_job_on_conn(&conn, job_id)
+    }
+
+    pub(crate) fn get_gui_change_job(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<ChangeJobSnapshot>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let tx = conn.unchecked_transaction()?;
+        let visible: bool = tx.query_row(
+            &format!("SELECT EXISTS(SELECT 1 {GUI_JOBS} AND j.job_id=?3)"),
+            params![CHANGE_PLAN_CONTRACT_VERSION, HEADER_CONTRACT, job_id],
+            |row| row.get(0),
+        )?;
+        let job = if visible {
+            Self::get_change_job_on_conn(&tx, job_id)?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(job)
     }
 
     /// Query only admitted orders from the native project scope. A failed
@@ -321,7 +357,9 @@ impl Database {
                 }
                 let job_id: String = row.get(0)?;
                 let job = Self::get_change_job_on_conn(&tx, &job_id)?.ok_or_else(invalid)?;
-                if job.plan_id != row.get::<_, String>(1)?
+                let plan = Self::stored_plan_on(&tx, &job.plan_id)?.ok_or_else(invalid)?;
+                if plan.public.plan_digest != approval_for(&plan.public)
+                    || job.plan_id != row.get::<_, String>(1)?
                     || job.target_provider_id != row.get::<_, String>(2)?
                 {
                     return Err(invalid());
@@ -532,14 +570,16 @@ impl Database {
         let ids = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT job_id FROM change_jobs
-                     WHERE status IN ('planned','running')
-                        OR recovery_state = 'recovery_required'
-                     ORDER BY updated_at ASC, job_id ASC",
+                    &format!("SELECT j.job_id {GUI_JOBS}
+                     AND (j.status IN ('planned','running') OR j.recovery_state = 'recovery_required')
+                     ORDER BY j.updated_at ASC, j.job_id ASC"),
                 )
                 .map_err(|error| AppError::Database(error.to_string()))?;
             let ids = stmt
-                .query_map([], |row| row.get::<_, String>(0))
+                .query_map(
+                    params![CHANGE_PLAN_CONTRACT_VERSION, HEADER_CONTRACT],
+                    |row| row.get::<_, String>(0),
+                )
                 .map_err(|error| AppError::Database(error.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| AppError::Database(error.to_string()))?;
@@ -703,10 +743,12 @@ mod tests {
         plan.public.plan_id = plan_id.into();
         plan.public.operation = operation;
         plan.contract_digest = contract.into();
+        plan.public.adapter = descriptor_for_operation(operation);
+        plan.public.plan_digest = approval_for(&plan.public);
         db.insert_change_plan(&plan).unwrap();
         db.admit_change_plan(
             plan_id,
-            "plan-digest",
+            &plan.public.plan_digest,
             "baseline-digest",
             &format!("job-{plan_id}"),
             101,
