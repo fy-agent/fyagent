@@ -50,8 +50,10 @@ async fn server() -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
         let tx=tx.clone();
         async move{
             assert_eq!(headers["authorization"],"Bearer fixture-only-plain-primary");
+            let refusal=body["input"]=="refuse";
             let broken=body["input"]=="incomplete";
             tx.send(body).unwrap();
+            if refusal{return Json(json!({"object":"response","id":"fixture","model":"text-model","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}]}))}
             if broken{return Json(json!({"object":"response","status":"in_progress"}))}
             Json(json!({"object":"response","id":"fixture","model":"text-model","status":"completed",
              "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"改后"}]}]}))
@@ -173,4 +175,127 @@ async fn task510_only_selected_text_leaves_and_lost_focus_preserves_preview() {
     assert_eq!(restored.text, original);
     assert_eq!(restored.draft.unwrap().proposed, "改后");
     assert!(seen.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn task510_resume_after_verified_delivery_before_preview_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let ctx = workspace(&url);
+    let host = Host::default();
+    let f = main_focus();
+    let r = host
+        .prepare(
+            &ctx,
+            f.clone(),
+            SelectionRequest {
+                text: "private选取尾".into(),
+                document_revision: 0,
+                start: 7,
+                end: 9,
+            },
+        )
+        .unwrap();
+    let id = Uuid::parse_str(&r.draft_id).unwrap();
+    let req = ConfirmRequest {
+        draft_id: r.draft_id,
+        draft_version: r.draft_version,
+        document_revision: r.document_revision,
+        start: 7,
+        end: 9,
+    };
+    let source = ctx.source().unwrap().unwrap().selection();
+    let ticket = host
+        .edit(&ctx, Some(&f), true, |s| {
+            s.begin(f.clone(), req.clone(), &source)
+        })
+        .unwrap();
+    ctx.send(
+        f,
+        id,
+        NonZeroU64::MIN,
+        ticket.selection().to_owned(),
+        source.revision,
+        true,
+    )
+    .unwrap();
+    drop(ticket);
+    drop(host);
+    let reopened = Host::default();
+    let snapshot = reopened.read(&ctx).unwrap();
+    assert!(snapshot.pending_id.is_none());
+    assert_eq!(snapshot.draft.unwrap().proposed, "改后");
+    assert!(reopened
+        .replace(
+            &ctx,
+            main_focus(),
+            ReplaceRequest {
+                action_id: Uuid::new_v4().to_string(),
+                draft_id: req.draft_id,
+                draft_version: req.draft_version,
+                document_revision: req.document_revision,
+                start: 7,
+                end: 9
+            }
+        )
+        .is_err());
+    assert_eq!(seen.try_recv().unwrap()["input"], "选取");
+    assert!(seen.try_recv().is_err());
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn task510_completed_but_unusable_is_not_a_rejection() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, _seen) = server().await;
+    let ctx = workspace(&url);
+    let id = Uuid::new_v4();
+    let source = ctx.source().unwrap().unwrap().selection();
+    assert!(matches!(
+        ctx.send(
+            main_focus(),
+            id,
+            NonZeroU64::MIN,
+            "refuse".into(),
+            source.revision,
+            true
+        ),
+        Err(PendingVerification)
+    ));
+}
+#[test]
+#[serial_test::serial]
+fn task510_probe_never_repairs_or_falls_back_from_a_missing_direct_pointer() {
+    use crate::{
+        live::engine::DeviceStore,
+        mode::state::{self, ModeState},
+        settings,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let ctx = workspace("https://primary.invalid");
+    let mode = ModeState::default();
+    state::update(&DeviceStore::for_device(), |s| {
+        s.apps
+            .entry("codex".into())
+            .or_default()
+            .set_mode_state(mode)
+    })
+    .unwrap();
+    ctx.db
+        .set_current_provider("codex", "plain-primary")
+        .unwrap();
+    let old = settings::get_settings();
+    let mut cfg = old.clone();
+    cfg.current_provider_codex = Some("stale".into());
+    settings::replace_settings_in_memory_for_test(cfg);
+    let file = get_app_config_dir().join("settings.json");
+    std::fs::write(&file, br#"{"currentProviderCodex":"stale"}"#).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let probe = ctx.source();
+    settings::replace_settings_in_memory_for_test(old);
+    assert!(probe.unwrap().is_none());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
 }
