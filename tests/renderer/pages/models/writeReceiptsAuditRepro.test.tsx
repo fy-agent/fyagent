@@ -938,7 +938,14 @@ describe("#500 independent review audit reproductions", () => {
         ids: ["m1"],
         revision: "wb-1",
       });
-      ports.providers.getSummary = async () => ({
+      ports.providers.getSummary = async (app) => ({
+        live: {
+          target: app,
+          state: "missing",
+          exists: false,
+          connection: null,
+        },
+        recoveryRevision: "b".repeat(64),
         providers: {},
         currentId: "",
         writeTargets: [file],

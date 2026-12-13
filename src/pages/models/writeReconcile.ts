@@ -29,8 +29,15 @@ export async function reconcileTargetAuthority(
   queryClient: QueryClient,
   target: BlockedModelTargetId,
   record?: BlockedWriteRecord,
+  isCurrent: () => boolean = () => true,
 ): Promise<TargetReconciliationResult> {
-  const result = await inspectTarget(ports, queryClient, target, record);
+  const result = await inspectTarget(
+    ports,
+    queryClient,
+    target,
+    record,
+    isCurrent,
+  );
   if (record && result.requiresExplicitConfirm)
     reviewedBlocks.set(result, record);
   return result;
@@ -42,6 +49,7 @@ export async function confirmReviewedTarget(
   target: BlockedModelTargetId,
   record: BlockedWriteRecord,
   review: TargetReconciliationResult,
+  isCurrent: () => boolean = () => true,
 ): Promise<TargetReconciliationResult> {
   if (
     record.target !== target ||
@@ -58,6 +66,7 @@ export async function confirmReviewedTarget(
     queryClient,
     target,
     record,
+    isCurrent,
   );
   if (current.ok || !current.requiresExplicitConfirm) return current;
   if (!current.currentRevision || !review.currentRevision) {
@@ -85,15 +94,27 @@ async function inspectTarget(
   queryClient: QueryClient,
   target: BlockedModelTargetId,
   record?: BlockedWriteRecord,
+  isCurrent: () => boolean = () => true,
 ): Promise<TargetReconciliationResult> {
+  const stale = {
+    target,
+    ok: false,
+    message: "待恢复的内容已改变，请重新检查。",
+  };
+  if (!isCurrent()) return stale;
   if (record && record.target !== target) {
     return { target, ok: false, message: "应用已变更，请重新核对后再试。" };
   }
   try {
     if (target === "claude" || target === "codex" || target === "grokbuild") {
       const summary = await ports.providers.getSummary(target);
+      if (!isCurrent()) return stale;
       queryClient.setQueryData(featureKeys.providerSummary(target), summary);
-      if (summary.live?.state === "unreadable") {
+      if (
+        !summary.live ||
+        summary.live.target !== target ||
+        summary.live.state === "unreadable"
+      ) {
         return {
           target,
           ok: false,
@@ -101,11 +122,18 @@ async function inspectTarget(
         };
       }
       if (record?.outcome === "rollback_failed") {
+        if (!summary.recoveryRevision)
+          return {
+            target,
+            ok: false,
+            message: "无法确认当前配置版本，请重新检查。",
+          };
         return {
           target,
           ok: false,
           divergent: true,
           requiresExplicitConfirm: true,
+          currentRevision: summary.recoveryRevision,
           message:
             "已读取当前配置，但此前恢复未完成。请先通过变更历史恢复，或核对文件后确认解除限制。",
         };
@@ -130,6 +158,7 @@ async function inspectTarget(
           message: "未能读取有效的 OpenCode 配置快照，仍保持写入限制。",
         };
       }
+      if (!isCurrent()) return stale;
       queryClient.setQueryData(featureKeys.openCodeModelSnapshot, snapshot);
       const currentRevision = snapshot.revision ?? "missing";
       if (record?.outcome === "rollback_failed") {
@@ -158,6 +187,7 @@ async function inspectTarget(
 
     if (target === "omp") {
       const read = await ports.ompModels.readConfig();
+      if (!isCurrent()) return stale;
       queryClient.setQueryData(featureKeys.ompConfig, read);
       if (
         read.modelsFileStatus === "invalidYaml" ||
@@ -201,6 +231,7 @@ async function inspectTarget(
       ports.workbuddy.getStatus(),
       ports.workbuddy.getModelIds(),
     ]);
+    if (!isCurrent()) return stale;
     queryClient.setQueryData(featureKeys.workbuddyStatus, status);
     queryClient.setQueryData(featureKeys.workbuddyModelIds, modelIds);
     if (status.revision !== modelIds.revision) {
@@ -247,11 +278,18 @@ export async function reconcileBlockedTargets(
   queryClient: QueryClient,
   targets: readonly BlockedModelTargetId[],
   blockedMap: BlockedWriteMap,
+  isCurrent: (target: BlockedModelTargetId) => boolean = () => true,
 ): Promise<TargetReconciliationResult[]> {
   const uniqueTargets = [...new Set(targets)];
   const results = await Promise.all(
     uniqueTargets.map((target) =>
-      reconcileTargetAuthority(ports, queryClient, target, blockedMap[target]),
+      reconcileTargetAuthority(
+        ports,
+        queryClient,
+        target,
+        blockedMap[target],
+        () => isCurrent(target),
+      ),
     ),
   );
   await Promise.all([

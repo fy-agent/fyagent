@@ -811,7 +811,7 @@ function parseProviderSummary(
     !hasRequiredAndOptionalKeys(
       value,
       ["providers", "currentId", "writeTargets"],
-      ["live"],
+      ["live", "recoveryRevision"],
     )
   )
     throw new Error("Provider public summary is unavailable");
@@ -822,6 +822,14 @@ function parseProviderSummary(
   )
     throw new Error("Provider public summary is unavailable");
 
+  const recoveryRevision = value.recoveryRevision;
+  if (
+    recoveryRevision !== undefined &&
+    (typeof recoveryRevision !== "string" ||
+      !/^[a-f0-9]{64}$/.test(recoveryRevision))
+  )
+    throw new Error("Provider public summary is unavailable");
+  const live = parseProviderLiveSummary(value.live, app);
   const providers: ProviderSummaryQueryData["providers"] = {};
   for (const [key, candidate] of Object.entries(value.providers)) {
     if (
@@ -857,7 +865,10 @@ function parseProviderSummary(
     providers,
     currentId: value.currentId,
     writeTargets: value.writeTargets.map(parseModelWriteTarget),
-    live: parseProviderLiveSummary(value.live, app),
+    live,
+    ...(recoveryRevision && live.state !== "unreadable"
+      ? { recoveryRevision }
+      : {}),
   };
 }
 
