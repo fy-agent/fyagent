@@ -1332,3 +1332,42 @@ fn codex_drift_mixed_native_document_is_never_replaceable() {
         assert!(std::fs::read(path).unwrap() == bytes);
     }
 }
+
+#[test]
+fn codex_drift_unknown_publication_cannot_make_the_original_grant_refreshable_again() {
+    for logout in [false, true] {
+        let f = Switch::new();
+        f.switch().unwrap();
+        let path = auth_path_in(&f.service.codex_home());
+        let external = f.replace_externally();
+        if logout {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let request = f.drift_request(true);
+        let (proof, _) = f.service.codex_resolution_preview(&request).unwrap();
+        let grant = f.credential(&f.outgoing);
+        crate::services::managed_auth::consumers::codex::FAIL_AFTER_REPLACE.set(true);
+        assert!(f
+            .service
+            .resolve_external_codex(&request, &proof, || false)
+            .is_err());
+        assert!(std::fs::read(&path).unwrap() != external);
+        if logout {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, &external).unwrap();
+        }
+        f.service.recover_codex_handoff_with(|| false).unwrap();
+        f.service.recover_codex_handoff_with(|| false).unwrap();
+        assert!(fence::require(&f.service.secrets, &grant, GrantState::Active).is_err());
+        assert_eq!(
+            f.credential(&f.outgoing).status,
+            CredentialStatus::RequiresReauth
+        );
+        if logout {
+            assert!(!path.exists());
+        } else {
+            assert!(std::fs::read(&path).unwrap() == external);
+        }
+    }
+}
