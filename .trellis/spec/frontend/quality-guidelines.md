@@ -200,20 +200,26 @@ monolithic entry.
 Then it runs the regular browser suite. Require runtime evidence in addition
 to manifest checks and dev-server tests.
 
-- `tests/browser/navigation-performance.spec.ts` opens `/#/workbench` twice
+- `tests/browser/navigation-performance.spec.ts` opens `/#/workbench`
   with separate simulated native states. With the guide pending, require focus
   on 直接开始你的第一件任务, one guide script and only `boot-ready:task`.
   With dismissal and no projects, require 还没有项目, zero guide requests
   and only `boot-ready:projects`. The marks observe `frontend-deeplink-ready`
   against committed DOM. Reject early `boot-ready:loading`, duplicates and
-  uncaught page errors.
+  uncaught page errors. Also load the native default project shape in both
+  states. Verify the task scope for draft, review and source reads and the
+  project heading and seats when the guide is dismissed.
+- Drop one initial project or guide reply and all initial catalog replies
+  separately. Require a usable retry surface before the native reload timer
+  or the ordinary project fallback for an unavailable guide. Retry the read
+  explicitly and reject late replies before committing the active view.
 - The eight-page traversal starts at the `/#/agents` bookmark and follows
   visible links through all eight feature IDs. In the fixture, require eight
   directory cards, one 浏览器会话 Alpha, `list_sessions` and
   `list_restore_attempts` calls, seven distinct `probe_local_provider`
   provider IDs and no initialization errors. The pending software guide case
   checks on-demand loading, the local sample, one dismissal and no guide reload.
-  Run the [retired Health bookmark](./health.md) case explicitly.
+  Keep the [retired Health bookmark](./health.md) case in the startup filter.
 - `tests/browser/presentation-performance.spec.ts` checks production dialog
   timing through the `/#/auth` bookmark. The browser uses simulated native
   calls. Native startup and external data validity need separate evidence.

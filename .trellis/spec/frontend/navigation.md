@@ -176,6 +176,13 @@ controls at commit. The other readiness owners have explicit conditions.
 | Workbench task | `FirstUseGuide` signals on commit. Home may signal the retry UI once catalog and project have settled and the project read failed or there are no available catalog entries. |
 | Workbench projects | `ProjectHome` requires `active && !loading`. |
 
+Native startup reads for the guide, catalog and first targetless project
+view have a 3 s deadline. The existing catalog query may retry once.
+Discard late replies before committing state. Keep write receipts and
+post-write readback outside this deadline. Show the existing retry surface
+when the project or catalog is unavailable. A missing guide decision falls
+back to projects without persisting dismissal.
+
 A valid Software `target` or `setup` bypasses guide presentation. Keep the
 directory scan inactive while hidden, waiting on the guide decision or
 displaying the guide. See [First-use Guide](./first-use-guide.md).
