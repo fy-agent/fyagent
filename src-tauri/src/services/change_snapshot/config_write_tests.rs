@@ -1618,3 +1618,65 @@ fn crud508_boundary_config_review_across_process_exit() {
     }
     assert_eq!(fs::read(home.join("checked")).unwrap(), b"yes");
 }
+
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_review_binds_backup_created_before_prompt_write() {
+    let (_home, state) = setup();
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    config::write_text_file(&path, "outside").unwrap();
+    let next = prompt("first", true);
+    let id = stop_config_write(&state, upsert(next.clone()));
+    // Reproduce the actual independent backup write with the business-row
+    // transition refused. The file is restored, the disabled backup remains.
+    assert!(PromptService::commit_snapshot(
+        &state,
+        &AppType::Claude,
+        &path,
+        Some(b"outside"),
+        None,
+        &next,
+        || Err(invalid())
+    )
+    .is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"outside");
+    let rows = state.db.get_prompts("claude").unwrap();
+    assert_eq!(rows.len(), 1);
+    let backup = rows.values().next().unwrap();
+    assert!(!backup.enabled && backup.id.starts_with("backup-"));
+    let review = preview_interrupted_config(&state, &id).unwrap();
+    assert_eq!(review["filesChanged"], false);
+    assert_eq!(review["databaseChanged"], true);
+    state.db.delete_prompt("claude", &backup.id).unwrap();
+    assert!(keep_interrupted_config(&state, &id, review["reviewId"].as_str().unwrap()).is_err());
+    accept_stopped(&state, &id);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_review_binds_both_opencode_config_paths() {
+    let (_home, state) = setup();
+    let original = mcp::live_config_path(McpTargetId::OpenCode).unwrap();
+    assert!(original.ends_with("opencode.json"));
+    let preferred = original.with_file_name("opencode.jsonc");
+    config::write_text_file(&original, "{}").unwrap();
+    let mut server = preference_server();
+    server.apps.opencode = true;
+    state.db.save_mcp_server(&server).unwrap();
+    let id = stop_config_write(&state, UserConfigWrite::McpDelete { id: server.id });
+    config::write_text_file(&preferred, "// switched\n{}").unwrap();
+    assert_eq!(
+        mcp::live_config_path(McpTargetId::OpenCode).unwrap(),
+        preferred
+    );
+    let review = preview_interrupted_config(&state, &id).unwrap();
+    assert_eq!(review["filesChanged"], true);
+    fs::write(&original, "{ }").unwrap();
+    assert!(keep_interrupted_config(&state, &id, review["reviewId"].as_str().unwrap()).is_err());
+    let second = preview_interrupted_config(&state, &id).unwrap();
+    fs::write(&preferred, "// switched twice\n{}").unwrap();
+    assert!(keep_interrupted_config(&state, &id, second["reviewId"].as_str().unwrap()).is_err());
+    accept_stopped(&state, &id);
+    assert_eq!(fs::read(&original).unwrap(), b"{ }");
+    assert_eq!(fs::read(&preferred).unwrap(), b"// switched twice\n{}");
+}
