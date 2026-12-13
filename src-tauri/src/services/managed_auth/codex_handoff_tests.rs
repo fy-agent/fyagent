@@ -1033,3 +1033,154 @@ fn codex_handoff_external_login_retires_preview_and_never_shows_previous_identit
     )));
     assert!(std::fs::read(auth_path_in(&f.service.codex_home())).unwrap() == external);
 }
+
+impl Switch {
+    fn drift_request(&self, reapply: bool) -> ManagedAuthConnectionActionRequest {
+        let current = self.codex_connection();
+        let action = if reapply {
+            ManagedAuthConnectionAction::ReapplyAccount
+        } else {
+            ManagedAuthConnectionAction::AdoptExternal
+        };
+        assert!(current.allowed_actions.contains(&action));
+        ManagedAuthConnectionActionRequest {
+            connection_id: current.connection_id,
+            action,
+            account_id: reapply.then(|| self.outgoing.identity_id.clone()),
+            expected_revision: current.revision,
+        }
+    }
+    fn credential(&self, original: &CredentialRecord) -> CredentialRecord {
+        self.service
+            .repository
+            .get_credential(&original.credential_id)
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[test]
+fn codex_drift_adoption_preserves_files_and_allows_only_fresh_reauthentication() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let external = f.replace_externally();
+    let home = f.service.codex_home();
+    let selector =
+        b"#model_provider = \"local\"\n[model_providers.local]\nbase_url='https://example.test/'\n";
+    std::fs::write(home.join("config.toml"), selector).unwrap();
+    let request = f.drift_request(false);
+    let preview = f.service.preview_connection_action(&request).unwrap();
+    assert!(preview.can_apply);
+    assert!(preview.write_targets.is_empty());
+    assert_eq!(preview.preserved_paths.len(), 2);
+    let (proof, allowed) = f.service.codex_resolution_preview(&request).unwrap();
+    assert!(allowed);
+    let old = f.credential(&f.target.credential);
+    assert_eq!(old.refresh_owner, RefreshOwner::CodexNative);
+    assert!(f
+        .service
+        .resolve_external_codex(&request, &proof, || true)
+        .unwrap()
+        .is_none());
+    assert!(std::fs::read(auth_path_in(&home)).unwrap() == external);
+    assert_eq!(std::fs::read(home.join("config.toml")).unwrap(), selector);
+    let suspended = f.credential(&old);
+    assert!(f.service.detached_codex(&suspended));
+    assert_eq!(suspended.status, CredentialStatus::RequiresReauth);
+    assert_eq!(
+        f.credential(&f.outgoing).refresh_owner,
+        RefreshOwner::Fyagent
+    );
+    assert!(f.codex_connection().account_id.is_none());
+    assert!(f
+        .service
+        .resolve_external_codex(&request, &proof, || false)
+        .is_err());
+    assert!(fence::require(&f.service.secrets, &old, GrantState::Active).is_err());
+    let mut fresh = native_input("second", RefreshOwner::Fyagent);
+    fresh.refresh_token = Some(Zeroizing::new("synthetic-fresh-second".to_owned()));
+    let next = f
+        .service
+        .provision_confirmed_grant(Some(&suspended), fresh)
+        .unwrap();
+    assert_eq!(next.generation, old.generation + 1);
+    assert_eq!(next.refresh_owner, RefreshOwner::Fyagent);
+    assert!(std::fs::read(auth_path_in(&home)).unwrap() == external);
+}
+
+#[test]
+fn codex_drift_reapply_requires_stopped_client_and_rechecks_both_sides() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let external = f.replace_externally();
+    let request = f.drift_request(true);
+    let preview = f.service.preview_connection_action(&request).unwrap();
+    assert!(preview.can_apply);
+    assert_eq!(preview.write_targets.len(), 1);
+    assert!(preview.write_targets[0].backup_path.is_none());
+    let (proof, allowed) = f.service.codex_resolution_preview(&request).unwrap();
+    assert!(allowed);
+    let original = f.credential(&f.target.credential);
+    assert!(matches!(
+        f.service.resolve_external_codex(&request, &proof, || true),
+        Err(ManagedAuthReasonCode::CodexExitRequired)
+    ));
+    assert_eq!(f.credential(&original).status, CredentialStatus::Ready);
+    assert!(std::fs::read(auth_path_in(&f.service.codex_home())).unwrap() == external);
+    let receipt = f
+        .service
+        .resolve_external_codex(&request, &proof, || false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.outcome, ManagedAuthMutationOutcome::Partial);
+    assert!(receipt.wrote_auth);
+    assert_eq!(
+        f.codex_connection().account_id.as_deref(),
+        Some(f.outgoing.identity_id.as_str())
+    );
+    assert!(f.service.detached_codex(&f.credential(&original)));
+    assert_eq!(
+        f.credential(&f.outgoing).refresh_owner,
+        RefreshOwner::CodexNative
+    );
+    assert!(!f.service.codex_home().join("auth.json.bak").exists());
+}
+
+#[test]
+fn codex_drift_changed_file_or_binding_cannot_consume_old_confirmation() {
+    for change in ["file", "binding", "store", "target"] {
+        let f = Switch::new();
+        f.switch().unwrap();
+        f.replace_externally();
+        let request = f.drift_request(true);
+        let (proof, _) = f.service.codex_resolution_preview(&request).unwrap();
+        let home = f.service.codex_home();
+        let path = auth_path_in(&home);
+        match change {
+            "file" => std::fs::write(&path, b"other edit").unwrap(),
+            "store" => std::fs::write(
+                home.join("config.toml"),
+                "cli_auth_credentials_store='keyring'",
+            )
+            .unwrap(),
+            "binding" => {
+                f.db.conn.lock().unwrap().execute("UPDATE managed_auth_connections SET updated_at=updated_at+1 WHERE consumer='codex'",[]).unwrap();
+            }
+            _ => {
+                f.db.conn.lock().unwrap().execute("UPDATE managed_auth_credentials SET updated_at=updated_at+1 WHERE credential_id=?1",[&f.outgoing.credential_id]).unwrap();
+            }
+        }
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            f.service
+                .resolve_external_codex(&request, &proof, || false)
+                .is_err(),
+            "{change}"
+        );
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert_eq!(
+            f.credential(&f.target.credential).status,
+            CredentialStatus::Ready
+        );
+    }
+}
