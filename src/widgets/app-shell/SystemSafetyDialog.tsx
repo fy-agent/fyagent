@@ -47,6 +47,14 @@ function SystemSafetyInner({
   const [preference, setPreference] = useState<ThemePreference>(() =>
     readThemePreference(),
   );
+  const [prevOpen, setPrevOpen] = useState(open);
+
+  if (prevOpen !== open) {
+    setPrevOpen(open);
+    if (open) {
+      setPreference(readThemePreference());
+    }
+  }
 
   useEffect(() => {
     const syncFromStorage = (event: StorageEvent) => {

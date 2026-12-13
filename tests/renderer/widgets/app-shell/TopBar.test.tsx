@@ -1,4 +1,12 @@
-import { render, screen } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const overlayState = vi.hoisted(() => ({ show: false }));
@@ -82,5 +90,66 @@ describe("TopBar minimal 3-element strip and macOS Overlay drag strip", () => {
     expect(
       screen.queryByRole("button", { name: "关闭" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("opens System & Safety from standalone compact-menu drawer and blocks Cmd/Ctrl+K when an alertdialog is open", async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches:
+        query.includes("max-width: 640px") ||
+        query.includes("max-width: 1023px"),
+      media: query,
+      onchange: null,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+      dispatchEvent() {
+        return false;
+      },
+    })) as typeof window.matchMedia;
+
+    try {
+      const user = userEvent.setup();
+      render(
+        <MemoryRouter initialEntries={["/workbench"]}>
+          <TooltipProvider delayDuration={0}>
+            <TopBar />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+
+      // Alertdialog open blocks Ctrl+K shortcut
+      const fakeAlertDialog = document.createElement("div");
+      fakeAlertDialog.setAttribute("role", "alertdialog");
+      fakeAlertDialog.setAttribute("data-state", "open");
+      document.body.appendChild(fakeAlertDialog);
+      try {
+        fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+        expect(
+          screen.queryByRole("dialog", { name: "全局导航与命令" }),
+        ).not.toBeInTheDocument();
+      } finally {
+        fakeAlertDialog.remove();
+      }
+
+      // Standalone TopBar compact-menu -> System & Safety works without ShellProvider
+      const menuTrigger = screen.getByTestId("compact-nav-menu-trigger");
+      await user.click(menuTrigger);
+      const navDrawer = await screen.findByRole("dialog", { name: "主导航" });
+      await user.click(
+        within(navDrawer).getByTestId("compact-system-safety-trigger"),
+      );
+      expect(
+        await screen.findByRole("dialog", { name: "系统与安全" }),
+      ).toBeVisible();
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("dialog", { name: "主导航" }),
+        ).not.toBeInTheDocument();
+      });
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -140,5 +140,53 @@ describe("SideNavigation (#509 3-primary shell)", () => {
     expect(themeToggle).toHaveFocus();
     await user.keyboard("{Home}");
     expect(workbench).toHaveFocus();
+
+    // Modified Arrow combos must not be hijacked as sidebar focus navigation
+    await user.keyboard("{Meta>}{ArrowDown}{/Meta}");
+    expect(workbench).toHaveFocus();
+  });
+
+  it("omits duplicate native title tooltips in icon-rail mode while keeping accessible names and keyboard focus", async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("max-width: 1023px"),
+      media: query,
+      onchange: null,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+      dispatchEvent() {
+        return false;
+      },
+    })) as typeof window.matchMedia;
+
+    try {
+      const user = userEvent.setup();
+      renderNavigation("/workbench");
+
+      const navigation = screen.getByRole("navigation", { name: "主导航" });
+      expect(navigation).toHaveAttribute("data-shell-mode", "icon-rail");
+      const workbench = within(navigation).getByRole("link", {
+        name: "工作台",
+      });
+      const knowledge = within(navigation).getByRole("link", {
+        name: "资料与记忆",
+      });
+      const safety = within(navigation).getByRole("button", {
+        name: "系统与安全",
+      });
+
+      expect(workbench).not.toHaveAttribute("title");
+      expect(safety).not.toHaveAttribute("title");
+
+      act(() => {
+        workbench.focus();
+      });
+      await user.keyboard("{ArrowDown}");
+      expect(knowledge).toHaveFocus();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 });

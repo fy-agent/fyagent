@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { forwardRef, useImperativeHandle, useRef } from "react";
 import { Link } from "react-router-dom";
 
 import type {
@@ -23,22 +23,23 @@ function PrimaryNavIcon({ id }: { id: PrimaryNavId }) {
   }
 }
 
-export function PrimaryNavigationLink({
-  item,
-  destination,
-  active,
-  iconOnly,
-  onNavigate,
-}: {
-  item: PrimaryNavItem;
-  destination: string;
-  active: boolean;
-  iconOnly: boolean;
-  onNavigate?: () => void;
-}) {
+export const PrimaryNavigationLink = forwardRef<
+  HTMLAnchorElement,
+  {
+    item: PrimaryNavItem;
+    destination: string;
+    active: boolean;
+    iconOnly: boolean;
+    onNavigate?: () => void;
+  }
+>(function PrimaryNavigationLink(
+  { item, destination, active, iconOnly, onNavigate },
+  forwardedRef,
+) {
   const linkRef = useRef<HTMLAnchorElement>(null);
   const labelRef = useRef<HTMLSpanElement>(null);
   const captureOrigin = usePrimaryNavigationOrigin();
+  useImperativeHandle(forwardedRef, () => linkRef.current!);
   usePressFeedback(linkRef, false, labelRef);
 
   const link = (
@@ -47,7 +48,6 @@ export function PrimaryNavigationLink({
       to={destination}
       aria-current={active ? "page" : undefined}
       aria-label={item.label}
-      title={iconOnly ? item.label : undefined}
       data-selection-material="text-only"
       data-nav-id={item.id}
       className={classNames(
@@ -86,4 +86,4 @@ export function PrimaryNavigationLink({
   );
 
   return iconOnly ? <Tooltip label={item.label}>{link}</Tooltip> : link;
-}
+});

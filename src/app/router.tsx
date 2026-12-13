@@ -9,6 +9,8 @@ import {
   CANONICAL_PRIMARY_PATHS,
   navigationItems,
   resolveLegacyRoute,
+  type CanonicalRoutePath,
+  type LegacyRoutePath,
 } from "../shared/config/navigation";
 import { FeatureProvider } from "../shared/features/provider";
 import { AppShell } from "../widgets/app-shell/AppShell";
@@ -28,20 +30,42 @@ const developmentRoutes: RouteObject[] = import.meta.env.DEV
     ]
   : [];
 
-function PrimaryRouteMatch() {
-  return null;
+function normalizePathname(pathname: string): string {
+  const trimmed = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  return trimmed.toLowerCase();
+}
+
+function createPrimaryRouteMatch(canonicalPath: CanonicalRoutePath) {
+  return function PrimaryRouteMatch() {
+    const { pathname, search } = useLocation();
+    if (pathname !== canonicalPath) {
+      return <Navigate to={`${canonicalPath}${search}`} replace />;
+    }
+    return null;
+  };
 }
 
 function LegacyRouteRedirect() {
   const { pathname, search } = useLocation();
   const destination =
-    resolveLegacyRoute(pathname, search) ?? "/workbench?fallback=unknown-route";
+    resolveLegacyRoute(normalizePathname(pathname), search) ??
+    "/workbench?fallback=unknown-route";
   return <Navigate to={destination} replace />;
+}
+
+function createSectionPrefixRedirect(legacyAlias: LegacyRoutePath) {
+  return function SectionPrefixRedirect() {
+    const { search } = useLocation();
+    const destination =
+      resolveLegacyRoute(legacyAlias, search) ??
+      "/workbench?fallback=unknown-route";
+    return <Navigate to={destination} replace />;
+  };
 }
 
 const primaryRoutes: RouteObject[] = CANONICAL_PRIMARY_PATHS.map((path) => ({
   path: path.slice(1),
-  Component: PrimaryRouteMatch,
+  Component: createPrimaryRouteMatch(path),
 }));
 
 const legacyRoutes: RouteObject[] = navigationItems.map((item) => ({
@@ -52,19 +76,19 @@ const legacyRoutes: RouteObject[] = navigationItems.map((item) => ({
 const sectionPrefixRedirects: RouteObject[] = [
   {
     path: "knowledge",
-    element: <Navigate to="/knowledge/instructions" replace />,
+    Component: createSectionPrefixRedirect("/prompts"),
   },
   {
     path: "connections",
-    element: <Navigate to="/connections/software" replace />,
+    Component: createSectionPrefixRedirect("/agents"),
   },
   {
     path: "connections/sources",
-    element: <Navigate to="/connections/sources/auth" replace />,
+    Component: createSectionPrefixRedirect("/auth"),
   },
   {
     path: "connections/capabilities",
-    element: <Navigate to="/connections/capabilities/skills" replace />,
+    Component: createSectionPrefixRedirect("/skills"),
   },
 ];
 

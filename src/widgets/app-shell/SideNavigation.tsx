@@ -36,6 +36,7 @@ export function SideNavigation({
   const iconOnly = shellMode === "icon-rail";
   const systemSafetyButton = (
     <Button
+      ref={(node) => shell?.registerShellAnchor("side-safety", node)}
       className={classNames(
         "fy-side-navigation-utility",
         iconOnly && "fy-side-navigation-utility-icon",
@@ -43,7 +44,7 @@ export function SideNavigation({
       data-testid="system-safety-trigger"
       aria-label="系统与安全"
       aria-haspopup="dialog"
-      title={iconOnly ? "系统与安全" : undefined}
+      aria-expanded={shell?.activeDialog === "system-safety"}
       onClick={(event) => {
         if (onOpenSystemSafety) {
           onOpenSystemSafety(event.currentTarget);

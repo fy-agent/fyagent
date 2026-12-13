@@ -754,6 +754,10 @@
     gap: 6px;
   }
 
+  .fy-top-bar-leading {
+    gap: 6px;
+  }
+
   .fy-brand-name {
     font-size: 14px;
   }
@@ -785,6 +789,17 @@
   .fy-workspace-subnav-pill {
     min-height: 22px;
     padding: 1px 8px;
+  }
+
+  .fy-workspace-subnav-link:focus-visible,
+  .fy-workspace-subnav-pill:focus-visible {
+    outline-offset: -2px;
+  }
+}
+
+@media (max-height: 420px) {
+  .fy-cmd-list {
+    max-height: max(84px, calc(100dvh - 210px));
   }
 }
 

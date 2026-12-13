@@ -1,4 +1,10 @@
-import { useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { useInRouterContext, useNavigate } from "react-router-dom";
 
 import { Button } from "../../shared/ui/Button";
@@ -63,6 +69,16 @@ function CommandPaletteInner({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [securityNotice, setSecurityNotice] = useState<string | null>(null);
+  const [prevOpen, setPrevOpen] = useState(open);
+
+  if (prevOpen !== open) {
+    setPrevOpen(open);
+    if (!open) {
+      setQuery("");
+      setActiveIndex(0);
+      setSecurityNotice(null);
+    }
+  }
 
   const filtered = useMemo(() => {
     const q = query.trim().toLocaleLowerCase();
@@ -100,6 +116,7 @@ function CommandPaletteInner({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (filtered.length > 0) {
@@ -140,6 +157,13 @@ function CommandPaletteInner({
     safeActiveIndex >= 0
       ? `fy-cmd-opt-${filtered[safeActiveIndex].id}`
       : undefined;
+
+  useEffect(() => {
+    if (!open || !activeOptionId) return;
+    document
+      .getElementById(activeOptionId)
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [activeOptionId, open]);
 
   return (
     <Dialog

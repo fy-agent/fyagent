@@ -70,21 +70,32 @@ export function prefetchPrimaryRoutes(): void {
   }
 }
 
+const SECTION_PREFIX_LEGACY_ALIAS: Readonly<Record<string, string>> = {
+  "/knowledge": "/prompts",
+  "/connections": "/agents",
+  "/connections/sources": "/auth",
+  "/connections/capabilities": "/skills",
+};
+
+function normalizePathname(pathname: string): string {
+  const trimmed = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  return trimmed.toLowerCase();
+}
+
 export function initialPrimaryPageId(hash: string): PageId {
   const cleaned = hash.replace(/^#/, "");
   const queryStart = cleaned.indexOf("?");
-  const pathname = queryStart < 0 ? cleaned : cleaned.slice(0, queryStart);
+  const rawPathname = queryStart < 0 ? cleaned : cleaned.slice(0, queryStart);
+  const pathname = normalizePathname(rawPathname);
   const search = queryStart < 0 ? "" : cleaned.slice(queryStart);
 
   const direct = resolveCanonicalPageId(pathname);
   if (direct) return direct;
 
-  if (pathname === "/knowledge") return "prompts";
-  if (pathname === "/connections") return "agents";
-  if (pathname === "/connections/sources") return "auth";
-  if (pathname === "/connections/capabilities") return "skills";
-
-  const migrated = resolveLegacyRoute(pathname, search);
+  const migrated = resolveLegacyRoute(
+    SECTION_PREFIX_LEGACY_ALIAS[pathname] ?? pathname,
+    search,
+  );
   if (migrated) {
     const migratedPath = migrated.split("?", 1)[0];
     return resolveCanonicalPageId(migratedPath) ?? "sessions";

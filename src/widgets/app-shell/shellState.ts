@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -41,11 +42,17 @@ export type ShellOriginRefs = Readonly<
   Record<ShellDialogKind, DialogOriginRef>
 >;
 
+export type ShellAnchorSlot = "side-safety" | "compact-nav";
+
 export interface ShellContextValue {
   readonly shellMode: ShellLayoutMode;
   readonly activeDialog: ShellDialogKind | null;
   readonly mountedDialogs: ReadonlySet<ShellDialogKind>;
   readonly originRefs: ShellOriginRefs;
+  readonly registerShellAnchor: (
+    slot: ShellAnchorSlot,
+    element: HTMLElement | null,
+  ) => void;
   readonly openDialog: (
     kind: ShellDialogKind,
     origin?: HTMLElement | null,
@@ -98,37 +105,64 @@ export function useShellController(): ShellContextValue {
     [],
   );
 
+  const shellAnchors = useRef<Record<ShellAnchorSlot, HTMLElement | null>>({
+    "side-safety": null,
+    "compact-nav": null,
+  });
+
+  const syncDisconnectedReturnTargets = useCallback(
+    (fallback: HTMLElement | null) => {
+      if (!fallback?.isConnected) return;
+      const refs: readonly DialogOriginRef[] = [
+        systemSafety,
+        about,
+        changeHistory,
+        databaseRecovery,
+        workspaceTransfer,
+        usageQuota,
+      ];
+      for (const ref of refs) {
+        if (ref.current && !ref.current.isConnected) {
+          ref.returnTarget = fallback;
+        }
+      }
+    },
+    [],
+  );
+
+  const registerShellAnchor = useCallback(
+    (slot: ShellAnchorSlot, element: HTMLElement | null) => {
+      shellAnchors.current[slot] = element;
+      if (element) {
+        syncDisconnectedReturnTargets(element);
+      }
+    },
+    [syncDisconnectedReturnTargets],
+  );
+
+  const [prevShellMode, setPrevShellMode] = useState(shellMode);
+  if (prevShellMode !== shellMode) {
+    setPrevShellMode(shellMode);
+    if (shellMode !== "compact-menu" && activeDialog === "compact-nav") {
+      setActiveDialog(null);
+    }
+  }
+
+  useEffect(() => {
+    const preferredAnchor =
+      shellMode === "compact-menu"
+        ? shellAnchors.current["compact-nav"]
+        : shellAnchors.current["side-safety"];
+    syncDisconnectedReturnTargets(preferredAnchor);
+  }, [shellMode, syncDisconnectedReturnTargets]);
+
   const openDialog = useCallback(
     (kind: ShellDialogKind, origin?: HTMLElement | null) => {
       if (origin !== undefined) {
-        switch (kind) {
-          case "system-safety":
-            systemSafety.current = origin;
-            break;
-          case "command-palette":
-            commandPalette.current = origin;
-            break;
-          case "project-context":
-            projectContext.current = origin;
-            break;
-          case "compact-nav":
-            compactNav.current = origin;
-            break;
-          case "about":
-            about.current = origin;
-            break;
-          case "change-history":
-            changeHistory.current = origin;
-            break;
-          case "database-recovery":
-            databaseRecovery.current = origin;
-            break;
-          case "workspace-transfer":
-            workspaceTransfer.current = origin;
-            break;
-          case "usage-quota":
-            usageQuota.current = origin;
-            break;
+        const targetRef = originRefs[kind];
+        targetRef.current = origin;
+        if (targetRef.returnTarget && !targetRef.returnTarget.isConnected) {
+          delete targetRef.returnTarget;
         }
       }
       setMountedDialogs((current) => {
@@ -139,7 +173,7 @@ export function useShellController(): ShellContextValue {
       });
       setActiveDialog(kind);
     },
-    [],
+    [originRefs],
   );
 
   const closeDialog = useCallback((kind?: ShellDialogKind) => {
@@ -155,6 +189,7 @@ export function useShellController(): ShellContextValue {
       activeDialog,
       mountedDialogs,
       originRefs,
+      registerShellAnchor,
       openDialog,
       closeDialog,
     }),
@@ -164,6 +199,7 @@ export function useShellController(): ShellContextValue {
       mountedDialogs,
       openDialog,
       originRefs,
+      registerShellAnchor,
       shellMode,
     ],
   );

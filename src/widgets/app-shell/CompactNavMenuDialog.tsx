@@ -17,14 +17,16 @@ export function CompactNavMenuDialog({
   open,
   onOpenChange,
   originRef,
+  onOpenSystemSafety,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   originRef: DialogOriginRef;
+  onOpenSystemSafety?: () => void;
 }) {
   const shell = useOptionalShellContext();
   const navRef = useRef<HTMLElement>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
+  const initialNavLinkRef = useRef<HTMLAnchorElement>(null);
   const { activeNavId, destinationFor } = useNavDestinations();
 
   return (
@@ -32,15 +34,11 @@ export function CompactNavMenuDialog({
       open={open}
       onOpenChange={onOpenChange}
       originRef={originRef}
-      initialFocusRef={closeRef}
+      initialFocusRef={initialNavLinkRef}
       presentation="drawer"
       title="主导航"
       description="在工作台、资料与记忆、连接与能力之间切换。"
-      actions={
-        <Button ref={closeRef} onClick={() => onOpenChange(false)}>
-          关闭
-        </Button>
-      }
+      actions={<Button onClick={() => onOpenChange(false)}>关闭</Button>}
     >
       <nav
         ref={navRef}
@@ -49,16 +47,22 @@ export function CompactNavMenuDialog({
         onKeyDown={(event) => handleNavigationKeyDown(event, navRef.current)}
       >
         <div className="fy-compact-nav-links">
-          {primaryNavigationItems.map((item) => (
-            <PrimaryNavigationLink
-              key={item.id}
-              item={item}
-              destination={destinationFor(item)}
-              active={activeNavId === item.id}
-              iconOnly={false}
-              onNavigate={() => onOpenChange(false)}
-            />
-          ))}
+          {primaryNavigationItems.map((item, index) => {
+            const isInitialTarget = activeNavId
+              ? activeNavId === item.id
+              : index === 0;
+            return (
+              <PrimaryNavigationLink
+                key={item.id}
+                ref={isInitialTarget ? initialNavLinkRef : undefined}
+                item={item}
+                destination={destinationFor(item)}
+                active={activeNavId === item.id}
+                iconOnly={false}
+                onNavigate={() => onOpenChange(false)}
+              />
+            );
+          })}
         </div>
         <div className="fy-compact-nav-footer">
           <Button
@@ -66,6 +70,10 @@ export function CompactNavMenuDialog({
             data-testid="compact-system-safety-trigger"
             aria-haspopup="dialog"
             onClick={() => {
+              if (onOpenSystemSafety) {
+                onOpenSystemSafety();
+                return;
+              }
               shell?.openDialog("system-safety", originRef.current);
             }}
           >

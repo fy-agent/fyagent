@@ -98,6 +98,7 @@ export function TopBar({
     activeDialog,
     mountedDialogs,
     originRefs,
+    registerShellAnchor,
     openDialog,
     closeDialog,
   } = shell ?? localShell;
@@ -115,6 +116,7 @@ export function TopBar({
   // Global ⌘K / Ctrl+K safe local command palette shortcut (#515 entry)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat) return;
       if (
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
@@ -123,7 +125,9 @@ export function TopBar({
       ) {
         const hasOtherModal =
           activeDialog !== "command-palette" &&
-          document.querySelector('[role="dialog"][data-state="open"]') !== null;
+          document.querySelector(
+            '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
+          ) !== null;
         if (hasOtherModal) return;
         event.preventDefault();
         if (activeDialog === "command-palette") {
@@ -168,6 +172,7 @@ export function TopBar({
         <div className="fy-top-bar-leading">
           {shellMode === "compact-menu" ? (
             <Button
+              ref={(node) => registerShellAnchor("compact-nav", node)}
               className="fy-compact-menu-trigger"
               data-testid="compact-nav-menu-trigger"
               aria-label="打开主导航菜单"
@@ -187,6 +192,7 @@ export function TopBar({
             data-testid="project-switcher"
             aria-label={`当前工作区：${activeProject.label}`}
             aria-haspopup="dialog"
+            aria-expanded={activeDialog === "project-context"}
             dialogOriginRef={originRefs["project-context"]}
             onClick={(event) =>
               openDialog("project-context", event.currentTarget)
@@ -206,6 +212,7 @@ export function TopBar({
             data-testid="command-palette-trigger"
             aria-label="全局导航与命令（快捷键 ⌘K）"
             aria-haspopup="dialog"
+            aria-expanded={activeDialog === "command-palette"}
             aria-keyshortcuts="Meta+K Control+K"
             dialogOriginRef={originRefs["command-palette"]}
             onClick={(event) =>
@@ -248,6 +255,9 @@ export function TopBar({
             open={activeDialog === "compact-nav"}
             onOpenChange={(next) => !next && closeDialog("compact-nav")}
             originRef={originRefs["compact-nav"]}
+            onOpenSystemSafety={() =>
+              openDialog("system-safety", originRefs["compact-nav"].current)
+            }
           />
         </Suspense>
       ) : null}

@@ -55,6 +55,7 @@ export function handleNavigationKeyDown(
   event: KeyboardEvent<HTMLElement>,
   navigation: HTMLElement | null,
 ) {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
   const target = event.target;
   if (!(target instanceof HTMLElement) || !navigation) return;
   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
