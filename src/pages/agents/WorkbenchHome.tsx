@@ -61,6 +61,7 @@ export function WorkbenchHome() {
             <ProjectHome
               protectDraft={editing}
               port={ports.projectHome}
+              handoff={ports.workbenchHandoff}
               active={visible && !task && !waiting}
               onView={publish}
               onReviewTask={(id) => openReview(id, "task")}

@@ -1,3 +1,5 @@
+import { useRef, useState } from "react";
+import { WorkbenchHandoff, type WorkbenchHandoffPort } from "../handoff";
 import { getAgentBrand } from "../../../shared/assets/agents";
 import type { AgentCatalogId } from "../../../shared/features/directory";
 import {
@@ -19,6 +21,7 @@ export interface SeatDrawerProps {
   disabled?: boolean;
   onClose: () => void;
   onSeatSettings?: (agentId: AgentCatalogId) => void;
+  handoff?: { scope: string; port: WorkbenchHandoffPort };
   onHandoff?: (projectId: string, seatId: string) => void;
 }
 
@@ -29,6 +32,7 @@ export function SeatDrawer({
   disabled = false,
   onClose,
   onSeatSettings,
+  handoff,
   onHandoff,
 }: SeatDrawerProps) {
   const softwareName = seat ? agentDisplayName(seat.agentId) : "";
@@ -58,13 +62,21 @@ export function SeatDrawer({
             >
               打开通用软件设置
             </Button>
-            <Button
-              className="fy-control-button-primary"
-              disabled={disabled || !onHandoff}
-              onClick={() => onHandoff?.(projectId, seat.id)}
-            >
-              检查会话交接
-            </Button>
+            {handoff ? (
+              <HandoffAction
+                key={handoff.scope}
+                {...handoff}
+                disabled={disabled}
+              />
+            ) : (
+              <Button
+                className="fy-control-button-primary"
+                disabled={disabled || !onHandoff}
+                onClick={() => onHandoff?.(projectId, seat.id)}
+              >
+                检查会话交接
+              </Button>
+            )}
             <Button onClick={onClose}>关闭</Button>
           </div>
         ) : undefined
@@ -126,5 +138,41 @@ export function SeatDrawer({
         </div>
       ) : null}
     </Dialog>
+  );
+}
+
+function HandoffAction({
+  scope,
+  port,
+  disabled,
+}: {
+  scope: string;
+  port: WorkbenchHandoffPort;
+  disabled: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const origin = useRef<HTMLButtonElement>(null);
+  return (
+    <>
+      <Button
+        ref={origin}
+        className="fy-control-button-primary"
+        disabled={disabled}
+        onClick={() => setOpen(true)}
+      >
+        检查会话交接
+      </Button>
+      <Dialog
+        open={open}
+        onOpenChange={setOpen}
+        size="wide"
+        title="检查会话交接"
+        originRef={origin}
+      >
+        {open && (
+          <WorkbenchHandoff scope={scope} active={!disabled} port={port} />
+        )}
+      </Dialog>
+    </>
   );
 }

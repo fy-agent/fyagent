@@ -658,3 +658,33 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
     expect(await screen.findByRole("dialog", { name: /Codex/ })).toBeVisible();
   });
 });
+
+it("AC-6B opens the project-bound manual handoff from the selected seat and returns without submitting", async () => {
+  const user = userEvent.setup();
+  const scope = "12345678-1234-4123-8123-123456789000";
+  const { port } = createMockPort({
+    scope,
+    projects: [{ id: "proj-a", name: "首页重构" }],
+    current: buildProjectA(),
+  });
+  const handoff = {
+    preview: vi.fn().mockRejectedValue(new Error("ruleConflict")),
+    prepare: vi.fn(),
+  };
+  render(<ProjectHome port={port} active handoff={handoff} />);
+  const group = await screen.findByRole("region", { name: "绑定软件席位" });
+  await user.click(within(group).getByRole("button", { name: /Codex/ }));
+  const start = await screen.findByRole("button", { name: "检查会话交接" });
+  await user.click(start);
+  const dialog = await screen.findByRole("dialog", { name: "检查会话交接" });
+  const field = within(dialog).getByRole("combobox");
+  expect(handoff.preview).not.toHaveBeenCalled();
+  await user.selectOptions(field, "claude-code");
+  expect(handoff.preview).toHaveBeenCalledWith(
+    scope,
+    expect.objectContaining({ targetAgent: "claude-code" }),
+  );
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(start).toHaveFocus());
+  expect(handoff.prepare).not.toHaveBeenCalled();
+});

@@ -1,5 +1,6 @@
 import { createStateDiagnosticsPort } from "./feature-ports/stateDiagnostics";
 import { createWorkbenchRulesPort } from "./feature-ports/workbenchRules";
+import { createWorkbenchHandoffPort } from "./feature-ports/workbenchHandoff";
 import { createWorkbenchTeamPort } from "./feature-ports/workbenchTeam";
 import { createWorkbenchMethodsPort } from "./feature-ports/workbenchMethods";
 import { createToolCatalogPort } from "./feature-ports/toolCatalog";
@@ -500,6 +501,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
     workbenchMemory: createWorkbenchMemoryPort(),
     workbenchMethods: createWorkbenchMethodsPort(),
     workbenchTeam: createWorkbenchTeamPort(),
+    workbenchHandoff: createWorkbenchHandoffPort(),
     toolCatalog: createToolCatalogPort(),
     projectHome: createProjectHomePort(),
     workbenchTask: createWorkbenchTaskPort(),

@@ -67,6 +67,7 @@ import {
   Input,
   Spinner,
 } from "../../../shared/ui/primitives";
+import type { WorkbenchHandoffPort } from "../handoff";
 import { SeatDrawer } from "./SeatDrawer";
 
 import "./ProjectHome.css";
@@ -77,6 +78,7 @@ export interface ProjectHomeProps {
   protectDraft?: boolean;
   onView?: (view: ProjectHomeView) => void;
   onSeatSettings?: (agentId: AgentCatalogId) => void;
+  handoff?: WorkbenchHandoffPort;
   onHandoff?: (projectId: string, seatId: string) => void;
   onReviewTask?: (requestId: string) => void;
   onReviewRewrite?: (requestId: string) => void;
@@ -243,6 +245,7 @@ function ProjectHomeWorkspace({
   onView,
   onSeatSettings,
   onHandoff,
+  handoff,
   onReviewTask,
   onReviewRewrite,
 }: ProjectHomeProps) {
@@ -2877,6 +2880,11 @@ function ProjectHomeWorkspace({
           onClose={() => setSelectedSeatTarget(null)}
           onSeatSettings={onSeatSettings}
           onHandoff={onHandoff}
+          handoff={
+            handoff && view?.scope && active
+              ? { scope: view.scope, port: handoff }
+              : undefined
+          }
         />
 
         <ConfirmDialog
