@@ -4,6 +4,7 @@ import {
   reconcileTargetAuthority,
   confirmReviewedTarget,
 } from "@/pages/models/writeReconcile";
+import { reconcileBatchOutcomes } from "@/pages/models/writeReceipts";
 import type {
   BlockedModelTargetId,
   BlockedWriteRecord,
@@ -138,4 +139,72 @@ describe.each(targets)("500B %s", (target) => {
     const review = await x.inspect();
     expect((await x.confirm(review)).ok).toBe(false);
   });
+});
+
+it("Codex 附属文件失读时不能仅用主配置解除结果未知的限制", async () => {
+  const ports = createBrowserFeaturePorts();
+  const record: BlockedWriteRecord = {
+    target: "codex",
+    outcome: "unknown",
+    paths: ["sample/config.toml"],
+  };
+  const client = new QueryClient();
+  const snapshot = {
+    currentId: "",
+    providers: {},
+    writeTargets: [
+      {
+        path: "sample/config.toml",
+        backupPath: "sample/config.bak",
+        exists: true,
+      },
+    ],
+    live: {
+      target: "codex",
+      state: "not_configured",
+      exists: true,
+      connection: null,
+    } as const,
+  };
+  ports.providers.getSummary = async () => snapshot;
+  expect(
+    (await reconcileTargetAuthority(ports, client, "codex", record)).ok,
+  ).toBe(false);
+  ports.providers.getSummary = async () => ({
+    ...snapshot,
+    recoveryRevision: "b".repeat(64),
+    recoveryPaths: [
+      "sample/config.toml",
+      "sample/auth.json",
+      "sample/models.json",
+    ],
+  });
+  expect(
+    (await reconcileTargetAuthority(ports, client, "codex", record)).ok,
+  ).toBe(true);
+  client.clear();
+});
+
+it("回执缺失、重复、路径空缺或只有部分路径时不丢失原预览文件", () => {
+  const preview = [
+    {
+      target: "claude" as const,
+      paths: ["sample/settings.json", "sample/root.json"],
+    },
+  ];
+  const failed = {
+    target: "claude" as const,
+    status: "failed" as const,
+    message: "",
+    paths: ["sample/settings.json"],
+  };
+  for (const replies of [
+    [],
+    [failed, failed],
+    [{ ...failed, paths: [] }],
+    [failed],
+  ]) {
+    const [outcome] = reconcileBatchOutcomes(["claude"], replies, preview);
+    expect(outcome?.paths).toEqual(preview[0]!.paths);
+  }
 });
