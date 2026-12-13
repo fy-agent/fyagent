@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 
 import { getAgentBrand } from "../../shared/assets/agents";
 import { useFeatures } from "../../shared/features/provider";
-import { featureKeys } from "../../shared/features/queries";
+import {
+  featureKeys,
+  useAgentInstallationInventory,
+} from "../../shared/features/queries";
 import type { FeaturePorts } from "../../shared/features/ports";
 import type {
   AgentCatalogEntry,
@@ -120,6 +123,19 @@ async function checkExistingAgentConfiguration(
   }
 }
 
+function GuideInstallStatus({ agentId }: { agentId: AgentCatalogId }) {
+  const inventory = useAgentInstallationInventory(agentId);
+  const data = inventory.data;
+  if (inventory.isPending) return <span>正在检查安装状态…</span>;
+  if (!inventory.isError && data?.agentId === agentId) {
+    if (data.state === "single" || data.state === "multiple")
+      return <span>已安装</span>;
+    if (data.state === "not_observed" && data.candidates.length === 0)
+      return <span>未检测到安装</span>;
+  }
+  return <span>安装状态未确认</span>;
+}
+
 export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
@@ -136,6 +152,8 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
   const selectingRef = useRef(false);
   const originRef = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const guideId = useId();
+  const [keyboardStep, setKeyboardStep] = useState(false);
   const dismissalRef = useRef<DismissalState>("idle");
   const [dismissal, setDismissal] = useState<DismissalState>("idle");
   const isPending = dismissal === "pending" || checkingAgentId !== null;
@@ -326,10 +344,15 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
   return (
     <section
       className="fy-first-use-guide"
+      data-step={purpose ? "recommendations" : "purpose"}
       aria-label="首次使用引导"
       aria-busy={isPending}
     >
-      <h1 ref={headingRef} tabIndex={-1}>
+      <h1
+        ref={headingRef}
+        tabIndex={-1}
+        data-fy-pointer-return={keyboardStep ? undefined : "true"}
+      >
         {purpose ? "推荐你从这些软件开始" : "你主要想用 AI 做什么？"}
       </h1>
       {purpose ? (
@@ -339,18 +362,33 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
               key={entry.id}
               className="fy-first-use-recommendation"
               data-agent-id={entry.id}
+              aria-labelledby={`${guideId}-${entry.id}`}
             >
               <BrandIconFrame asset={getAgentBrand(entry.id)} size="detail" />
               <div className="fy-first-use-recommendation-content">
-                <h2>{entry.displayName}</h2>
+                <h2 id={`${guideId}-${entry.id}`}>{entry.displayName}</h2>
                 <p className="fy-first-use-recommendation-reason">{reason}</p>
-                <div className="fy-first-use-preset-hint">
+                <div
+                  id={`${guideId}-${entry.id}-hint`}
+                  className="fy-first-use-preset-hint"
+                >
                   <span className="fy-first-use-preset-category">{badge}</span>
+                  {purpose === "office" && recommendations.length === 1 && (
+                    <span>可以从整理表格或起草会议纪要开始</span>
+                  )}
+                  {purpose === "coding" && (
+                    <GuideInstallStatus agentId={entry.id} />
+                  )}
                 </div>
               </div>
               <div className="fy-first-use-recommendation-action">
                 <Button
-                  className="fy-first-use-entry-btn"
+                  className={
+                    recommendations.length === 1
+                      ? "fy-first-use-entry-btn fy-control-button-primary"
+                      : "fy-first-use-entry-btn"
+                  }
+                  aria-describedby={`${guideId}-${entry.id} ${guideId}-${entry.id}-hint`}
                   disabled={isPending || !visible}
                   onClick={(event) => {
                     originRef.current = event.currentTarget;
@@ -379,7 +417,10 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
                 className="fy-first-use-choice"
                 aria-label={option.label}
                 disabled={isPending || !visible}
-                onClick={() => setPurpose(option.id)}
+                onClick={(event) => {
+                  setKeyboardStep(event.detail === 0);
+                  setPurpose(option.id);
+                }}
               >
                 <strong>{option.label}</strong>
                 <span>{option.description}</span>
@@ -427,14 +468,21 @@ export function FirstUseGuide({ entries, onConfigure }: FirstUseGuideProps) {
           {purpose ? (
             <Button
               disabled={isPending || !visible}
-              onClick={() => setPurpose(null)}
+              onClick={(event) => {
+                setKeyboardStep(event.detail === 0);
+                setPurpose(null);
+              }}
             >
               重新选择
             </Button>
           ) : null}
           <Button
             className={
-              purpose ? "fy-control-button-primary" : "fy-first-use-skip"
+              !purpose
+                ? "fy-first-use-skip"
+                : recommendations.length === 1
+                  ? undefined
+                  : "fy-control-button-primary"
             }
             disabled={isPending || !visible}
             onClick={() => void dismiss()}

@@ -158,6 +158,93 @@ describe("FirstUseGuide", () => {
     expect(screen.queryAllByRole("heading", { level: 2 })).toHaveLength(0);
   });
 
+  it("keeps the sole office recommendation primary with a keyboard return path", async () => {
+    const user = userEvent.setup();
+    renderGuide();
+    await user.click(screen.getByRole("button", { name: "日常办公" }));
+    expect(screen.getByRole("heading", { level: 1 })).toHaveFocus();
+    const start = screen.getByRole("button", { name: "开始配置" });
+    expect(start).toHaveClass("fy-control-button-primary");
+    expect(start).toHaveAccessibleDescription(/WorkBuddy.*会议纪要/);
+    expect(
+      screen.getByRole("button", { name: "查看全部软件" }),
+    ).not.toHaveClass("fy-control-button-primary");
+    await user.tab();
+    expect(start).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "重新选择" })).toHaveFocus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(
+      screen.getByRole("heading", { name: "你主要想用 AI 做什么？" }),
+    ).toHaveFocus();
+    expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
+  });
+
+  it("separates confirmed coding installs, no observed installation and unavailable evidence", async () => {
+    const user = userEvent.setup();
+    ports.agentInstallReadiness.get = vi.fn();
+    ports.agentInstallReadiness.getInventory = vi.fn<
+      typeof ports.agentInstallReadiness.getInventory
+    >(async (agentId) => {
+      const installed = agentId === "codex";
+      if (agentId === "grokbuild")
+        throw new Error("private inventory location");
+      return {
+        contractVersion: 1,
+        inventoryId: "inventory",
+        agentId,
+        state: installed ? "single" : "not_observed",
+        candidates: installed
+          ? [
+              {
+                candidateId: "candidate",
+                candidateRevision: "revision",
+                agentId,
+                scope: "current_user",
+                owner: "vendor_installer",
+                packageKind: "app_bundle",
+                localVersion: "1.0.0",
+                launchEligible: true,
+                updateEligible: false,
+                installEligible: false,
+                reasonCodes: [],
+                evidenceCodes: ["bundle_identity"],
+                locationLabel: "当前用户安装",
+              },
+            ]
+          : [],
+        freshDestinations: [],
+        reasonCodes: [],
+      };
+    });
+    renderGuide();
+    expect(ports.agentInstallReadiness.getInventory).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "编程开发" }));
+    const card = (name: string) =>
+      within(screen.getByRole("article", { name }));
+    expect(await card("Codex").findByText("已安装")).toBeVisible();
+    expect(card("Claude Code").getByText("未检测到安装")).toBeVisible();
+    expect(
+      await card("Grok Build").findByText(
+        "安装状态未确认",
+        {},
+        { timeout: 3000 },
+      ),
+    ).toBeVisible();
+    expect(
+      card("Codex").getByRole("button", { name: "开始配置" }),
+    ).toHaveAccessibleDescription(/Codex.*已安装/);
+    expect(screen.queryByText(/private inventory/)).not.toBeInTheDocument();
+    expect(ports.agentInstallReadiness.get).not.toHaveBeenCalled();
+    expect(ports.providers.getSummary).not.toHaveBeenCalled();
+    expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
+  });
+
   it("navigates to recommendations with configurable model badges upon selecting purpose", async () => {
     const user = userEvent.setup();
     renderGuide();
