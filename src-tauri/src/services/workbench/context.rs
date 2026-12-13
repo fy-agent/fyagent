@@ -92,9 +92,9 @@ impl Workspace {
             None
         };
         let bytes = req.prompt_text.len() + instructions.as_ref().map_or(0, String::len);
-        if bytes > 65536 {
-            return Err(TooLong);
-        }
+        let too_large = bytes > 65536;
+        let blocked = blocked || too_large;
+        let instructions = instructions.filter(|_| !blocked);
         let digest = format!(
             "{:x}",
             Sha256::digest(
@@ -129,7 +129,7 @@ impl Workspace {
                     .join("\n")
             })
             .filter(|s| !privacy::sensitive(s));
-        let view = json!({"digest":digest,"sourceRevision":source.revision,"agentId":"codex","modelLabel":source.model_id,"billingDisclosure":source.billing_disclosure,"estimatedTokens":bytes.div_ceil(3),"toolTokens":0,"memories":memories,"conflicts":inspection.conflicts,"sensitive":sensitive,"redactedPrompt":redacted,"blocked":blocked});
+        let view = json!({"digest":digest,"sourceRevision":source.revision,"agentId":"codex","modelLabel":source.model_id,"billingDisclosure":source.billing_disclosure,"estimatedTokens":bytes.div_ceil(3),"toolTokens":0,"memories":memories,"conflicts":inspection.conflicts,"sensitive":sensitive,"redactedPrompt":redacted,"blocked":blocked,"tooLarge":too_large});
         Ok(Plan {
             view,
             digest,

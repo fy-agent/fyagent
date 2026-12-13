@@ -83,6 +83,14 @@ pub(crate) struct Target {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Page {
+    pub project_id: Uuid,
+    pub scope: Option<Uuid>,
+    pub revision: String,
+    pub offset: usize,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Index {
     pub project_id: Uuid,
     pub item_id: Uuid,
@@ -136,11 +144,23 @@ impl State {
             .ok_or(Stale)
     }
     fn view(&self, ctx: &Workspace, export: bool) -> Result<Value> {
+        self.view_page(ctx, export, 0)
+    }
+    fn page(&self, ctx: &Workspace, req: Page) -> Result<Value> {
+        self.check(req.project_id, req.scope, &req.revision)?;
+        self.view_page(ctx, false, req.offset)
+    }
+    fn view_page(&self, ctx: &Workspace, export: bool, offset: usize) -> Result<Value> {
+        const LIMIT: usize = 500;
+        if !offset.is_multiple_of(LIMIT) {
+            return Err(Stale);
+        }
         let row = self.current();
         let mut items = Vec::new();
         let mut pending = Vec::new();
         let mut latest = None;
-        let mut clipped = false;
+        let mut total = 0;
+        let mut has_completed = false;
         let mut at = row.updated_at_ms;
         for task in &self.outcomes {
             if task.failed && !export {
@@ -151,8 +171,15 @@ impl State {
             if !export && hidden {
                 continue;
             }
-            if !export && items.len() >= 2000 {
-                clipped = true;
+            let on_page = export || (total >= offset && items.len() < LIMIT);
+            total += 1;
+            if task.completed && !hidden && !has_completed {
+                has_completed = true;
+                if on_page {
+                    latest = Some(task.id);
+                }
+            }
+            if !on_page {
                 continue;
             }
             let title = if task.rewrite {
@@ -163,28 +190,23 @@ impl State {
             let (stage, evidence) = if task.failed {
                 ("failed", "本机已核实请求失败")
             } else if task.completed {
-                if !hidden {
-                    latest.get_or_insert(task.id);
-                }
                 ("completed", "本机已核实完整答复")
             } else if task.reviewed {
                 ("unknown", "已人工核对，未确认完成")
             } else {
-                if export || pending.len() < 500 {
-                    pending.push(json!({"id":task.id,"title":"核对上次请求的结果","atMs":task.at,"itemId":task.id,"agentId":"codex"}));
-                } else {
-                    clipped = true;
-                }
+                pending.push(json!({"id":task.id,"title":"核对上次请求的结果","atMs":task.at,"itemId":task.id,"agentId":"codex"}));
                 ("unknown", "暂未核实结果，请先查看服务记录")
             };
             let mut item = json!({"id":task.id,"title":title,"stage":stage,"atMs":task.at,
                 "kind":"result","taskLabel":title,"agentId":"codex","seatId":row.id,
-                "evidenceNote":evidence,"openable":task.completed});
+                "evidenceNote":evidence,"openable":task.completed,"manuallyReviewed":task.reviewed});
             if export {
                 item["removedFromIndex"] = json!(hidden);
-                item["manuallyReviewed"] = json!(task.reviewed)
             }
             items.push(item);
+        }
+        if offset > 0 && offset >= total {
+            return Err(Stale);
         }
         let updated = (at != 0).then_some(at);
         let resume = updated.map(|at| {
@@ -208,8 +230,9 @@ impl State {
             return Ok(current);
         }
         let mut response = json!({"scope":self.scope,"projects":projects,"current":current});
-        if clipped {
-            response["historyTruncated"] = json!(true)
+        if total > LIMIT {
+            response["historyTruncated"] = json!(true);
+            response["historyPage"] = json!({"offset":offset,"limit":LIMIT,"total":total});
         }
         Ok(response)
     }
@@ -231,6 +254,7 @@ impl Workspace {
             .position(|row| row.id == self.id)
             .ok_or(Stale)?;
         let mut outcomes = self.outcomes()?;
+        outcomes.sort_by_key(|item| std::cmp::Reverse((item.at, item.id)));
         let mut digest = Sha256::new();
         digest.update(self.id.as_bytes());
         digest.update(self.route.as_bytes());
@@ -240,7 +264,6 @@ impl Workspace {
             digest.update(item.stamp.as_bytes());
             digest.update([item.completed as u8, item.failed as u8, item.reviewed as u8]);
         }
-        outcomes.sort_by_key(|item| std::cmp::Reverse((item.at, item.id)));
         let revision = format!("{:x}", digest.finalize());
         Ok(State {
             scope: self.scope,
@@ -278,6 +301,9 @@ impl Workspace {
             return Err(Stale);
         }
         self.read_state()?.view(self, false)
+    }
+    pub(crate) fn history_page(&self, req: Page) -> Result<Value> {
+        self.read_state()?.page(self, req)
     }
     pub(crate) fn create(&self, req: Create) -> Result<Value> {
         let mut state = self.read_state()?;
@@ -345,7 +371,12 @@ impl Workspace {
         let row = &mut state.book.value.projects[state.index];
         row.hidden.insert(req.item_id);
         row.updated_at_ms = now();
-        self.commit(state)
+        let mut view = self.commit(state)?;
+        if !self.read_state()?.current().hidden.contains(&req.item_id) {
+            return Err(PendingVerification);
+        }
+        view["removedItemId"] = json!(req.item_id);
+        Ok(view)
     }
     pub(crate) fn set_next(&self, req: Next) -> Result<Value> {
         let mut state = self.read_state()?;
@@ -397,9 +428,39 @@ mod tests {
             });
         }
         let v = state.view(&ctx, false).unwrap();
-        assert_eq!(v["current"]["items"].as_array().unwrap().len(), 2000);
+        assert_eq!(v["current"]["items"].as_array().unwrap().len(), 500);
+        assert_eq!(
+            v["historyPage"],
+            json!({"offset":0,"limit":500,"total":2002})
+        );
+        assert_eq!(v["current"]["items"][0]["manuallyReviewed"], false);
         assert_eq!(v["current"]["pendingItems"].as_array().unwrap().len(), 500);
         assert_eq!(v["historyTruncated"], true);
+        let page = |offset| Page {
+            project_id: ctx.id,
+            scope: ctx.scope,
+            revision: state.revision.clone(),
+            offset,
+        };
+        let next = state.page(&ctx, page(500)).unwrap();
+        assert_eq!(next["current"]["pendingItems"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            next["current"]["resume"]["lastCompletedItemId"],
+            state.outcomes[501].id.to_string()
+        );
+        let tail = state.page(&ctx, page(2000)).unwrap();
+        assert_eq!(tail["current"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            tail["current"]["items"][1]["id"],
+            state.outcomes[2001].id.to_string()
+        );
+        assert!(tail["current"]["resume"]["lastCompletedItemId"].is_null());
+        for offset in [499, 2500, usize::MAX] {
+            assert!(matches!(state.page(&ctx, page(offset)), Err(Stale)));
+        }
+        let mut stale = page(500);
+        stale.revision.push('x');
+        assert!(matches!(state.page(&ctx, stale), Err(Stale)));
         let export = state.view(&ctx, true).unwrap();
         assert_eq!(export["items"].as_array().unwrap().len(), 2002);
         assert_eq!(export["pendingItems"].as_array().unwrap().len(), 501);

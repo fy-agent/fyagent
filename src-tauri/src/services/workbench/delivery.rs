@@ -63,6 +63,10 @@ struct Record {
     error: Option<RewriteError>,
     #[serde(default)]
     started_from: Option<Start>,
+    // Only the most recent, still unconfirmed completion. A new rejection
+    // carries that same id forward, so recovery never traverses a chain.
+    #[serde(default)]
+    previous_review: Option<Uuid>,
 }
 #[derive(Serialize, Deserialize)]
 struct Start {
@@ -239,9 +243,34 @@ impl Workspace {
         }))
     }
 
+    fn pending_review(&self, id: Uuid) -> Result<Option<ReviewState>> {
+        if let Some(current) = self.read_review(id)? {
+            return Ok(Some(current));
+        }
+        let record = store::read::<Option<Record>>(&self.entry(id))
+            .map_err(storage)?
+            .value
+            .ok_or(Storage)?;
+        if record.observed(existing_journal().as_ref()) != Some(Receipt::Failed) {
+            return Ok(None);
+        }
+        let Some(previous) = record.previous_review else {
+            return Ok(None);
+        };
+        if previous == id {
+            return Err(Storage);
+        }
+        // The fallback must have independent proof of a complete result. Do
+        // not convert a missing acknowledgement to a successful delivery.
+        let recovered = self.read_review(previous)?;
+        if recovered.as_ref().is_some_and(|r| r.completed.is_none()) {
+            return Err(PendingVerification);
+        }
+        Ok(recovered)
+    }
     pub(crate) fn review(&self) -> Result<Option<ReviewState>> {
         match self.review_head()?.value {
-            Some(id) => self.read_review(id),
+            Some(id) => self.pending_review(id),
             None => Ok(None),
         }
     }
@@ -355,16 +384,17 @@ impl Workspace {
                 kind: ActionKind::Task,
             },
         };
+        let mut previous_review = None;
         let head = if interactive_at.is_some() {
             // A changed decision is rejected before recording a new request.
             self.instructions(&text, &revision, approval.as_ref())?;
             let head = self.review_head()?;
             if let Some(prior) = head.value {
-                if self
-                    .read_review(prior)?
-                    .is_some_and(|r| r.completed.is_none())
-                {
-                    return Err(Stale);
+                if let Some(pending) = self.pending_review(prior)? {
+                    if pending.completed.is_none() {
+                        return Err(Stale);
+                    }
+                    previous_review = Some(pending.request_id);
                 }
             }
             Some(head)
@@ -401,6 +431,7 @@ impl Workspace {
             result: None,
             error: None,
             started_from,
+            previous_review,
         };
         let valid = || current(&adapter.focus) && self.active();
         if let Some(head) = head {

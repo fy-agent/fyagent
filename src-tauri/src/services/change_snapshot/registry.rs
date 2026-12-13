@@ -507,6 +507,7 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     write("add_to_failover_queue", WriteDomain::SettingsPathsAndConnections, UndoTier::Guarded),
     write("remove_from_failover_queue", WriteDomain::SettingsPathsAndConnections, UndoTier::Guarded),
     read_only("read_workbench_project"),
+    read_only("read_workbench_history_page"),
     write("create_workbench_project", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("select_workbench_project", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("remove_workbench_index", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),

@@ -46,6 +46,14 @@ pub(crate) async fn read_workbench_project(
 }
 
 #[tauri::command]
+pub(crate) async fn read_workbench_history_page(
+    window: Window,
+    request: projects::Page,
+) -> Result<Value> {
+    access(window, move |_, ctx| ctx.history_page(request)).await
+}
+
+#[tauri::command]
 pub(crate) async fn create_workbench_project(
     window: Window,
     request: projects::Create,

@@ -491,6 +491,35 @@ mod outbound {
     use crate::config::TestHomeGuard;
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
+    async fn memory513_oversized_selection_still_allows_exclusions() {
+        let root = tempfile::tempdir().unwrap();
+        let _home = TestHomeGuard::set(root.path());
+        let w = workspace("https://primary.invalid");
+        let source = w.source().unwrap().unwrap().selection().revision;
+        for _ in 0..6 {
+            tests::add(&w, "project", &"字".repeat(4000));
+        }
+        let inspect = |excluded_ids: Value| {
+            let view = w.inspect_context(serde_json::from_value(json!({"promptText":"总结","sourceRevision":source,"excludedIds":excluded_ids,"preferProject":[]})).unwrap()).unwrap();
+            let decision = serde_json::from_value(
+                json!({"digest":view["digest"],"excludedIds":excluded_ids,"preferProject":[]}),
+            )
+            .unwrap();
+            let sent = w.instructions("总结", &source, Some(&decision));
+            (view, sent)
+        };
+        let (full, denied) = inspect(json!([]));
+        assert_eq!(full["blocked"], true);
+        assert_eq!(full["tooLarge"], true);
+        assert_eq!(full["memories"].as_array().unwrap().len(), 6);
+        assert!(denied.is_err());
+        let (short, allowed) = inspect(json!([full["memories"][0]["id"]]));
+        assert_eq!(short["blocked"], false);
+        assert_eq!(short["tooLarge"], false);
+        assert_eq!(allowed.unwrap().unwrap().len(), 60008);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
     async fn memory513_only_reviewed_choice_can_reach_the_provider() {
         let root = tempfile::tempdir().unwrap();
         let _home = TestHomeGuard::set(root.path());

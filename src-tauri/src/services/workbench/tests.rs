@@ -50,20 +50,22 @@ fn task510_draft_clear_and_concurrent_edit_are_versioned() {
 }
 
 pub(super) async fn server() -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
-    use axum::{routing::post, Json, Router};
+    use axum::{response::IntoResponse, routing::post, Json, Router};
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let app=Router::new().route("/v1/responses",post(move |headers:axum::http::HeaderMap,Json(body):Json<Value>|{
         let tx=tx.clone();
         async move{
             assert_eq!(headers["authorization"],"Bearer fixture-only-plain-primary");
             let cr=body["input"]=="cr";
+            let reject=body["input"]=="reject";
             let refusal=body["input"]=="refuse";
             let broken=body["input"]=="incomplete";
             tx.send(body).unwrap();
-            if refusal{return Json(json!({"object":"response","id":"fixture","model":"text-model","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}]}))}
-            if broken{return Json(json!({"object":"response","status":"in_progress"}))}
+            if reject{return axum::http::StatusCode::BAD_REQUEST.into_response()}
+            if refusal{return Json(json!({"object":"response","id":"fixture","model":"text-model","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}]})).into_response()}
+            if broken{return Json(json!({"object":"response","status":"in_progress"})).into_response()}
             Json(json!({"object":"response","id":"fixture","model":"text-model","status":"completed",
-             "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":if cr {"第一段\r第二段"} else {"改后"}}]}]}))
+             "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":if cr {"第一段\r第二段"} else {"改后"}}]}]})).into_response()
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -475,6 +477,7 @@ async fn project511_switch_back_revokes_old_views_and_only_hides_the_index() {
         Err(PendingVerification)
     ));
     let hidden = active.remove(remove(id)).unwrap();
+    assert_eq!(hidden["removedItemId"], id.to_string());
     assert!(active.remove(remove(id)).is_err());
     assert_eq!(hidden["current"]["items"].as_array().unwrap().len(), 1);
     assert!(hidden["current"]["resume"]["lastCompletedItemId"].is_null());
@@ -688,4 +691,44 @@ async fn memory513_detected_credentials_block_before_delivery_and_are_not_recove
     assert!(matches!(r, Err(UnsafeInput)));
     assert!(ctx.lookup(id, None).unwrap().is_none());
     assert!(ctx.review().unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn task510_definite_rejection_preserves_previous_review_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let ctx = workspace(&url);
+    let source = ctx.source().unwrap().unwrap().selection().revision;
+    let t = now();
+    let id = Uuid::new_v4();
+    let submit = |request_id, text: &str| {
+        ctx.submit(
+            main_focus(),
+            Submission {
+                request_id,
+                prompt_text: text.into(),
+                source_revision: source.clone(),
+                explicit_user_dispatch: true,
+                environment: delivery::Environment::Ready,
+                context: None,
+                interactive_at_ms: t,
+            },
+        )
+    };
+    submit(id, "原始").unwrap();
+    assert!(matches!(submit(Uuid::new_v4(), "reject"), Err(Failed)));
+    assert!(matches!(submit(Uuid::new_v4(), "reject"), Err(Failed)));
+    let recovered = Workspace::open(ctx.db.clone()).unwrap();
+    let view = serde_json::to_value(recovered.review().unwrap().unwrap()).unwrap();
+    assert_eq!(view["requestId"], id.to_string());
+    assert_eq!(view["interactiveAtMs"], t);
+    assert_eq!(view["completed"]["outputText"], "改后");
+    recovered.confirm(serde_json::from_value(json!({"requestId":id,"type":"real_task_confirmed","interactiveAtMs":t,"confirmedAtMs":now(),"environment":"ready"})).unwrap()).unwrap();
+    assert!(recovered.review().unwrap().is_none());
+    for expected in ["原始", "reject", "reject"] {
+        assert_eq!(seen.try_recv().unwrap()["input"], expected)
+    }
+    assert!(seen.try_recv().is_err());
 }

@@ -2418,6 +2418,7 @@ pub fn run() {
             commands::add_to_failover_queue,
             commands::remove_from_failover_queue,
             commands::read_workbench_project,
+            commands::read_workbench_history_page,
             commands::create_workbench_project,
             commands::select_workbench_project,
             commands::remove_workbench_index,
