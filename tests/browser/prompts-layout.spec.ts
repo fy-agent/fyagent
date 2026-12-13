@@ -219,16 +219,32 @@ async function wheelPoint(owner: Locator, direction: number) {
   );
 }
 
-type WheelWindow = Window & { __fyWheelOwner?: Element };
+// Chromium can latch two closely spaced wheel events to the first scroller.
+// Only separate gestures across owners. Never dispatch a second wheel as a retry.
+const crossWheelGapMs = 600;
+type WheelWindow = Window & {
+  __fyWheelAt?: number;
+  __fyWheelOwner?: Element;
+};
 async function settleCrossWheel(owner: Locator) {
-  const switched = await owner.evaluate(
-    (n) => ((window as WheelWindow).__fyWheelOwner ?? n) !== n,
-  );
-  if (!switched) return false;
+  const state = await owner.evaluate(async (n, gapMs) => {
+    const w = window as WheelWindow;
+    if ((w.__fyWheelOwner ?? n) === n) return "same";
+    const remaining =
+      w.__fyWheelAt === undefined
+        ? 0
+        : gapMs - (performance.now() - w.__fyWheelAt);
+    if (remaining > 0) {
+      await new Promise((r) => setTimeout(r, Math.ceil(remaining)));
+    }
+    return "switched";
+  }, crossWheelGapMs);
+  if (state === "same") return false;
   await expect
     .poll(() =>
       owner.evaluate(async (n) => {
-        const p = (window as WheelWindow).__fyWheelOwner;
+        const w = window as WheelWindow;
+        const p = w.__fyWheelOwner;
         const snap = () => {
           const b = n.getBoundingClientRect();
           return [p?.scrollTop ?? 0, n.scrollTop, b.x, b.y, b.width, b.height];
@@ -242,9 +258,14 @@ async function settleCrossWheel(owner: Locator) {
     .toBe(true);
   return true;
 }
-async function wheelInside(page: Page, owner: Locator, delta: number) {
+async function wheelInside(
+  page: Page,
+  owner: Locator,
+  delta: number,
+  preSettled?: boolean,
+) {
   const direction = Math.sign(delta);
-  const switched = await settleCrossWheel(owner);
+  const switched = preSettled ?? (await settleCrossWheel(owner));
   if (switched)
     await expect.poll(() => wheelPoint(owner, direction)).not.toBeNull();
   const point = await wheelPoint(owner, direction);
@@ -271,7 +292,6 @@ async function wheelInside(page: Page, owner: Locator, delta: number) {
           }
           receiver = receiver.parentElement;
         }
-        if (receiver === node) (window as WheelWindow).__fyWheelOwner = node;
         return receiver === node;
       },
       { point, direction, switched },
@@ -279,6 +299,11 @@ async function wheelInside(page: Page, owner: Locator, delta: number) {
     `Wheel receiver must equal its owner: ${JSON.stringify({ point, direction })}`,
   ).toBe(true);
   await page.mouse.wheel(0, delta);
+  await owner.evaluate((node) => {
+    const w = window as WheelWindow;
+    w.__fyWheelOwner = node;
+    w.__fyWheelAt = performance.now();
+  });
 }
 
 // Reveal controls by wheeling actual ancestors. Never write scrollTop or use
@@ -414,7 +439,7 @@ async function expectIndependentWheel(page: Page, owner: Locator) {
     await owner.evaluate((node) => node.scrollHeight - node.clientHeight),
   ).toBeGreaterThan(100);
   await wheelToTop(page, owner);
-  await settleCrossWheel(owner);
+  const switched = await settleCrossWheel(owner);
   const before = await surroundings(page);
   const ownerIndex = await owner.evaluate(
     (ownerNode, selector) =>
@@ -422,7 +447,7 @@ async function expectIndependentWheel(page: Page, owner: Locator) {
     surroundingsSelector,
   );
   expect(ownerIndex).toBeGreaterThanOrEqual(0);
-  await wheelInside(page, owner, 320);
+  await wheelInside(page, owner, 320, switched);
   await expect
     .poll(() => owner.evaluate((node) => node.scrollTop))
     .toBeGreaterThan(10);
