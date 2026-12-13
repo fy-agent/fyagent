@@ -1913,7 +1913,7 @@ export function FirstUseGuide({
           rows={5}
           value={draft}
           disabled={dismissal === "pending"}
-          placeholder="例如：把这段会议记录整理成 3 条行动项，标出负责人和截止日期…"
+          placeholder="例如，把会议记录整理成三条行动项"
           onChange={(event) => {
             draftDirtyRef.current = true;
             draftRef.current = event.target.value;
