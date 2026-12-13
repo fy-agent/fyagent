@@ -118,11 +118,13 @@ impl LocalEncryptedVaultBackend {
             }
         };
         let position = target.current(binding, &pending.target)?;
-        if position == MigrationPosition::Conflict
-            || (pending.phase == Phase::Switched && position != MigrationPosition::Native)
-        {
+        if position == MigrationPosition::Conflict {
             return Err(VaultError::Stale);
         }
+        // An explicit resume may find the exact old local binding after a
+        // database-only restore. Revalidate the previously verified native
+        // copy before conditionally switching that binding again. Never create
+        // a replacement after the first verification or on an ordinary read.
         pending.verify_or_copy(native, &source, position)?;
         if pending.phase == Phase::Reserved {
             pending.phase = Phase::Verified;
@@ -205,6 +207,46 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn vault506_replayed_local_pointer_never_recreates_a_lost_verified_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = LocalEncryptedVaultBackend::new(dir.path().join("local"));
+        let pass = || Zeroizing::new("isolated synthetic phrase".to_string());
+        let operation = || uuid::Uuid::new_v4().to_string();
+        let purpose = SecretPurpose::CodexApiKey;
+        vault.create(&operation(), 0, pass(), true).unwrap();
+        vault.unlock(pass()).unwrap();
+        let value = b"only-a-synthetic-marker";
+        let binding = vault
+            .create_new(
+                &operation(),
+                1,
+                SecretMaterial::from_native_input(value.to_vec(), purpose).unwrap(),
+            )
+            .unwrap();
+        let native = MemorySecretBackend::new();
+        let target = Target::default();
+        let id = operation();
+        let resume = || vault.migrate_to_native(&id, 2, &binding, &native, &target);
+        native.interrupt_after(3);
+        assert_eq!(resume(), Err(VaultError::NativeUnavailable));
+        let pending = vault.pending_migration().unwrap().unwrap();
+        assert_eq!(pending.phase, Phase::Switched);
+        target.side.set(MigrationPosition::Local);
+        native.delete(pending.target.secret_ref()).unwrap();
+        assert_eq!(resume(), Err(VaultError::NativeMissing));
+        assert!(!native.contains(pending.target.secret_ref()));
+        assert_eq!(target.side.get(), MigrationPosition::Local);
+        assert_eq!(target.switches.get(), 1);
+        assert_eq!(
+            vault.with_material(&binding, purpose, MaterialMatches::new(value)),
+            Ok(true)
+        );
+        assert!(vault.pending_migration().unwrap().is_some());
+        target.side.set(MigrationPosition::Conflict);
+        assert_eq!(resume(), Err(VaultError::Stale));
+    }
+
     #[test]
     fn admits_before_native_io_then_resumes_after_copy_and_switch() {
         let temp = tempfile::tempdir().unwrap();
