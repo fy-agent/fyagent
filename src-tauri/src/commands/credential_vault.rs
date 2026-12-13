@@ -454,6 +454,70 @@ mod tests {
     }
 
     #[test]
+    fn session506_lost_response_cleanup_must_not_remove_a_newer_trial() {
+        let mut db = Database::memory().unwrap();
+        let native = MemorySecretBackend::new();
+        native.set_mode(MemoryFailureMode::Unavailable);
+        db.provider_secrets = SecretService::new(Box::new(native));
+        let url = "https://example.invalid/v1";
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let start = |id: &str| {
+            serde_json::from_value::<VaultAction>(serde_json::json!({
+                "kind":"sessionOnly","operationId":id,"baseUrl":url,"apiKey":"fixture-only"
+            }))
+            .unwrap()
+        };
+        let clear = |id: &str| {
+            serde_json::from_value::<VaultAction>(serde_json::json!({
+                "kind":"clearSession","expectedOperationId":id
+            }))
+            .unwrap()
+        };
+        // Ignore the first reply as if the page lost contact after admission.
+        act(&db, start(&first)).unwrap();
+        assert!(!act(&db, clear(&first)).unwrap().has_session);
+        act(&db, start(&second)).unwrap();
+        let result = act(&db, clear(&first)).unwrap();
+        assert!(result.has_session);
+        assert!(db.credential_stores.session_key(url).is_ok());
+        let public = serde_json::to_string(&result).unwrap();
+        assert!(!public.contains(&second));
+        assert!(!public.contains("fixture-only"));
+        assert!(!act(&db, clear(&second)).unwrap().has_session);
+        assert!(!act(&db, clear(&second)).unwrap().has_session);
+    }
+
+    #[test]
+    fn session506_malformed_owner_never_becomes_an_unconditional_clear() {
+        let mut db = Database::memory().unwrap();
+        let native = MemorySecretBackend::new();
+        native.set_mode(MemoryFailureMode::Unavailable);
+        db.provider_secrets = SecretService::new(Box::new(native));
+        let start = serde_json::from_value(serde_json::json!({
+            "kind":"sessionOnly","operationId":uuid::Uuid::new_v4().to_string(),
+            "baseUrl":"https://example.invalid/v1","apiKey":"fixture-only"
+        }))
+        .unwrap();
+        act(&db, start).unwrap();
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("not-an-id"),
+        ] {
+            let invalid = serde_json::from_value(serde_json::json!({
+                "kind":"clearSession", "expectedOperationId":bad
+            }));
+            if let Ok(action) = invalid {
+                assert!(act(&db, action).is_err());
+            }
+            assert!(db.credential_stores.has_session());
+        }
+        let manual = serde_json::from_str(r#"{"kind":"clearSession"}"#).unwrap();
+        assert!(!act(&db, manual).unwrap().has_session);
+    }
+
+    #[test]
     fn manager_rejects_untyped_or_ambiguous_destinations() {
         for bad in [
             r#"{"kind":"sessionOnly","apiKey":"fixture","baseUrl":"https://example.invalid","requiresDisk":true}"#,
