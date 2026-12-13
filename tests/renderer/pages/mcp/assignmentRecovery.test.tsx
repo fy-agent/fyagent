@@ -922,7 +922,7 @@ it.each(["timeout", "disputed"] as const)(
   },
 );
 
-it.each(["confirmed", "failed", "rescanned"] as const)(
+it.each(["confirmed", "failed", "rescanned", "slow-read"] as const)(
   "Skills afterBatch 核对在途遇到无关扫描跳过后，原生回复 %s 必须完成交付或保留重试身份",
   async (outcome) => {
     const { ports, list, ack, skill, pending, user } = fixture("skill");
@@ -1020,10 +1020,33 @@ it.each(["confirmed", "failed", "rescanned"] as const)(
           await api.scan();
         });
       }
+      let pendingScan: ReturnType<typeof api.scan> | undefined;
+      let finishScan: (() => void) | undefined;
+      if (outcome === "slow-read") {
+        list.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishScan = () => resolve([confirmed]);
+            }),
+        );
+        ack.mockResolvedValueOnce(confirmed);
+        await act(async () => {
+          pendingScan = api.scan();
+        });
+      }
       const feedback = vi.fn(() => null);
       await act(async () => {
         settled?.present?.(feedback);
       });
+      if (outcome === "slow-read") {
+        await waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+        expect(finishScan).toBeDefined();
+        await act(async () => {
+          finishScan!();
+          await pendingScan;
+        });
+        expect(ack).toHaveBeenCalledTimes(1);
+      }
       expect(feedback.mock.calls.length + getUndoToastsSnapshot().length).toBe(
         1,
       );
