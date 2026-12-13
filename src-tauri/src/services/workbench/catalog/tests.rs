@@ -464,6 +464,7 @@ async fn catalog514_context_requires_explicit_selection_and_rechecks_source() {
     };
     let plain = inspect(Value::Null).unwrap();
     assert_eq!(plain["toolTokens"], 0);
+    assert!(plain.get("toolBudget").is_none());
     assert!(!plain.to_string().contains("private-fixture-marker"));
     let options = plain["availableTools"]
         .as_array()
@@ -485,6 +486,10 @@ async fn catalog514_context_requires_explicit_selection_and_rechecks_source() {
     let schema = selected["schema"].as_str().unwrap();
     assert!(schema.contains("private-fixture-marker"));
     assert_eq!(picked["toolTokens"], schema.len());
+    assert_eq!(
+        picked["toolBudget"],
+        json!({"estimatedTokens":schema.len(),"limit":LIMITS.project,"status":"within"})
+    );
     assert!(!picked["blocked"].as_bool().unwrap());
     assert!(inspect(json!([id, id])).is_err());
     assert!(inspect(json!([Uuid::new_v4()])).is_err());
