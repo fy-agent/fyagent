@@ -44,8 +44,15 @@ fn database_scope(db: &Database, id: &str) -> Result<String, AppError> {
 // A pending preconfiguration and a live assignment own the same cell. A
 // definition edit can affect every target of the same MCP server.
 pub(crate) enum AssignmentTarget<'a> {
-    Cells { skill: bool, cells: &'a [Cell] },
+    Cells {
+        skill: bool,
+        cells: &'a [Cell],
+    },
     Definition(&'a str),
+    Skill {
+        id: &'a str,
+        target: Option<&'a str>,
+    },
 }
 
 impl AssignmentTarget<'_> {
@@ -59,7 +66,7 @@ impl AssignmentTarget<'_> {
                 change_snapshot::config_write::check_mcp_write(db, id)?;
             }
         }
-        let skill = matches!(self, Self::Cells { skill: true, .. });
+        let skill = matches!(self, Self::Cells { skill: true, .. } | Self::Skill { .. });
         for id in change_snapshot::pending_assignment_ids()? {
             if reserving == Some(id.as_str()) {
                 continue;
@@ -84,6 +91,15 @@ impl AssignmentTarget<'_> {
                         .cells
                         .iter()
                         .any(|(key, target, _)| requested.contains(&(key.clone(), target)))
+                }
+                Self::Skill {
+                    id: resource,
+                    target,
+                } => {
+                    let key = hash(&id, resource);
+                    proof.cells.iter().any(|(previous, app, _)| {
+                        previous == &key && target.is_none_or(|selected| app == selected)
+                    })
                 }
                 Self::Definition(server) => {
                     let key = hash(&id, server);

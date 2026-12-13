@@ -154,15 +154,21 @@ impl McpService {
         state: &AppState,
         server: McpServer,
         preserve_existing_live: bool,
+        prepare: impl FnOnce(&McpServer),
         allow_replace: impl FnOnce(&McpServer) -> bool,
     ) -> Result<bool, AppError> {
         // Validate even library-only entries, before any DB or live-file mutation.
         mcp::validate_server_spec(&server.server)?;
+        let _assignment = super::change_snapshot::assignment_lease()?;
         let _guards = Self::lock_all_targets(state);
+        super::batch_toggle::recorded::AssignmentTarget::Definition(&server.id)
+            .check(&state.db, None)?;
+        super::change_snapshot::config_write::check_mcp_write(&state.db, &server.id)?;
         let previous = state.db.get_mcp_server(&server.id)?;
         if previous.as_ref().is_some_and(|row| !allow_replace(row)) {
             return Ok(false);
         }
+        prepare(&server);
         let removals = previous
             .iter()
             .flat_map(|old| old.apps.enabled_targets())

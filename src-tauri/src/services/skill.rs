@@ -749,6 +749,12 @@ impl SkillService {
             let same_repo = existing.repo_owner.as_deref() == Some(&skill.repo_owner)
                 && existing.repo_name.as_deref() == Some(&skill.repo_name);
             if same_repo {
+                let _assignment = super::change_snapshot::assignment_lease()?;
+                super::batch_toggle::recorded::AssignmentTarget::Skill {
+                    id: &existing.id,
+                    target: Some(current_app.as_str()),
+                }
+                .check(db, None)?;
                 // Revalidate the actual existing path under the state lock,
                 // including after the download await and case-insensitive reuse.
                 Self::require_writable_skill_path(
@@ -1006,6 +1012,9 @@ impl SkillService {
     pub fn uninstall(db: &Arc<Database>, id: &str) -> Result<SkillUninstallResult> {
         let _state_guard = skill_state_write_guard();
 
+        let _assignment = super::change_snapshot::assignment_lease()?;
+        super::batch_toggle::recorded::AssignmentTarget::Skill { id, target: None }
+            .check(db, None)?;
         // Preflight before observing/adopting can create a managed copy or row.
         let candidate = db
             .get_installed_skill(id)?
