@@ -9,6 +9,12 @@ import {
   THEME_STORAGE_KEY,
   type ThemePreference,
 } from "../../shared/design-system/appearance";
+import {
+  AGENT_DISPLAY_ORDER,
+  directoryEntry,
+  type AgentCatalogId,
+  type ProductDirectoryEntry,
+} from "../../shared/features/directory";
 import { useOptionalFeatures } from "../../shared/features/provider";
 import { StateDiagnosticsPanel } from "../../shared/features/state-diagnostics-ui";
 import { useAppUpdaterBadge } from "../../shared/features/app-updater";
@@ -27,6 +33,11 @@ const THEME_OPTIONS: ReadonlyArray<{
   { id: "dark", label: "深石墨（深色）" },
   { id: "system", label: "跟随系统" },
 ];
+
+const DIAGNOSTIC_TARGETS: readonly ProductDirectoryEntry[] =
+  AGENT_DISPLAY_ORDER.map((id) => directoryEntry(id)).filter(
+    (entry) => entry.auth === "managed" && entry.launch,
+  );
 
 function SystemSafetyInner({
   open,
@@ -47,9 +58,7 @@ function SystemSafetyInner({
   navigate: ReturnType<typeof useNavigate> | null;
 }) {
   const features = useOptionalFeatures();
-  const [diagnostics, showDiagnostics] = useState<"codex" | "opencode" | null>(
-    null,
-  );
+  const [diagnostics, showDiagnostics] = useState<AgentCatalogId | null>(null);
   const firstThemeRef = useRef<HTMLButtonElement>(null);
   const firstDiagnosticRef = useRef<HTMLButtonElement>(null);
   const { hasUpdateBadge, latestVersion } = useAppUpdaterBadge();
@@ -245,11 +254,11 @@ function SystemSafetyInner({
                 查看本机记录、配置文件和凭据状态，核对软件是否已采用。检查不会修改设置。
               </p>
               <div className="fy-system-safety-row">
-                {(["codex", "opencode"] as const).map((id) => (
+                {DIAGNOSTIC_TARGETS.map((entry, index) => (
                   <Button
                     tabIndex={0}
-                    key={id}
-                    ref={id === "codex" ? firstDiagnosticRef : undefined}
+                    key={entry.agentId}
+                    ref={index === 0 ? firstDiagnosticRef : undefined}
                     onFocus={
                       focusDiagnostics
                         ? (event) =>
@@ -258,12 +267,14 @@ function SystemSafetyInner({
                             })
                         : undefined
                     }
-                    aria-pressed={diagnostics === id}
+                    aria-pressed={diagnostics === entry.agentId}
                     onClick={() =>
-                      showDiagnostics(diagnostics === id ? null : id)
+                      showDiagnostics(
+                        diagnostics === entry.agentId ? null : entry.agentId,
+                      )
                     }
                   >
-                    {id === "codex" ? "诊断 Codex" : "诊断 OpenCode"}
+                    {`诊断 ${entry.displayName}`}
                   </Button>
                 ))}
               </div>

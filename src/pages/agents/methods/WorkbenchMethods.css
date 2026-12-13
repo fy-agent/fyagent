@@ -153,7 +153,9 @@
 }
 
 .fy-methods-list-btn:disabled {
-  opacity: 0.6;
+  border-color: var(--fy-border-control);
+  color: var(--fy-text-disabled);
+  background: var(--fy-surface-inset);
   cursor: not-allowed;
 }
 

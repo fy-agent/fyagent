@@ -37,5 +37,5 @@
 
 .fy-selection-diff ins {
   color: var(--fy-success);
-  background: color-mix(in srgb, var(--fy-success) 10%, transparent);
+  background: var(--fy-status-ok-bg);
 }
