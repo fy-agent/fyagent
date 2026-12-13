@@ -219,7 +219,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "4f1f646440a047449ef57b3ea256458e4e091eed961ab9ea74d8ef34d709440f"
+      "83139ae6867619b17c99a0e3aadf80c4922c95b50353f67ca69a428109c5e984"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -315,15 +315,15 @@
     ],
     [
       "src-tauri/src/services/change_plan/service.rs",
-      "2be908589a9d220f7101758f2e186590147fabfc46bed5d21628904d87a00f2b"
+      "2ac5aad79b4e038a0b49d5e33f17fce580032e316be8506053974e57552fa17f"
     ],
     [
       "src-tauri/src/services/change_snapshot.rs",
-      "881ecb47283c7936a8d147917d5606b4def0cda6eee1bbdcad48016f683ec9c5"
+      "b6925d97255de1c6109e89405de2e23385ed9be9712827f1dc3dffc35f8a5389"
     ],
     [
       "src-tauri/src/services/change_snapshot/storage.rs",
-      "77a9e9e8f5be9503b477670c182b6c14f1781469f33b0b8f5a146cbf26101fbb"
+      "290c08605a3ea54eec5967226b33bf15d876e4c9f5f849e798fe70be51d8e220"
     ],
     [
       "src-tauri/src/services/change_snapshot/tests.rs",
@@ -331,7 +331,7 @@
     ],
     [
       "src-tauri/src/services/change_snapshot/undo.rs",
-      "a5c86ba0c8b947168e7027a02eb520d1f4d835ff0193698488773254bf5adbde"
+      "6fe74e76baeb4190989df6b56c0bdaca070a6eedb713d900babd1c678a5939c9"
     ],
     [
       "src-tauri/src/services/config_pack/files.rs",
@@ -383,7 +383,7 @@
     ],
     [
       "src-tauri/src/services/prompt.rs",
-      "39d022c87fdda341ad9aafb14f433f180606fd0a52cbda115bb47c203ffe988b"
+      "9ea2c1f4a753a2b9a4eef97b75a8366f5cdb41a1bf01e96e653b3a42be0b3c75"
     ],
     [
       "src-tauri/src/services/provider/claude_write_projection.rs",
@@ -451,7 +451,7 @@
     ],
     [
       "src-tauri/src/services/skill.rs",
-      "6abde2cc20bc809fa62e7e18629a35a3075d3a5a737d406c1a86c8468ef22006"
+      "942e4fe4f61fd44835e0bfb2fe4af5e980fb0edc9e0df62eae722caa87b567a4"
     ],
     [
       "src-tauri/src/services/skill/assignment_tree.rs",
