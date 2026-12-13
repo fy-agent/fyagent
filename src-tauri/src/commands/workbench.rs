@@ -48,8 +48,37 @@ pub(crate) async fn submit_workbench_task(
     scope: Option<uuid::Uuid>,
     request: Submission,
 ) -> Result<Completed> {
-    run(window, scope, move |window, _, ctx| {
+    run(window, scope, move |window, host, ctx| {
+        let _dispatch = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
         ctx.submit(focus(&window, false)?, request)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn read_workbench_review(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<Option<ReviewState>> {
+    run(window, scope, move |_, _, ctx| ctx.review()).await
+}
+
+#[tauri::command]
+pub(crate) async fn acknowledge_workbench_review(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: Acknowledge,
+) -> Result<Acknowledged> {
+    run(window, scope, move |window, host, ctx| {
+        let _dispatch = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        let _focus = focus(&window, false)?;
+        ctx.acknowledge(request)
     })
     .await
 }

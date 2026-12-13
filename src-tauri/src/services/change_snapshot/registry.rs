@@ -517,6 +517,8 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     // Never replay a model dispatch or restore a capability via config undo.
     read_only("get_workbench_source"),
     write("submit_workbench_task", WriteDomain::ModelsAndProviders, UndoTier::AuditOnly),
+    read_only("read_workbench_review"),
+    write("acknowledge_workbench_review", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     read_only("get_workbench_result"),
     read_only("get_workbench_draft"),
     write("save_workbench_draft", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),

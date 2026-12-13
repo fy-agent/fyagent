@@ -19,7 +19,7 @@ use std::{
 use uuid::Uuid;
 use RewriteError::*;
 
-pub(crate) use delivery::{Completed, Metric, Submission};
+pub(crate) use delivery::{Acknowledge, Acknowledged, Completed, Metric, ReviewState, Submission};
 #[cfg(test)]
 use draft::FirstDraft;
 pub(crate) use draft::{ClearDraft, DraftView, SaveDraft};
@@ -210,6 +210,7 @@ struct Editor {
 pub(crate) struct Host {
     pub(crate) project_gate: std::sync::RwLock<()>,
     editor: Mutex<Option<Editor>>,
+    pub(crate) review_gate: Mutex<()>,
 }
 
 impl Host {
@@ -241,6 +242,7 @@ impl Host {
                 editor.state.recover_preview(reply.output_text)?;
             }
         }
+        let pending = editor.state.snapshot().pending_id;
         let result = change(&mut editor.state);
         if persist {
             // finish can clear a pending send on an explicit rejection even
@@ -250,10 +252,23 @@ impl Host {
                 return Err(NotFocused);
             }
             ctx.anchor()?;
-            editor.stamp = Some(
-                store::write(&key, editor.stamp, &Some(editor.state.checkpoint()), valid)
-                    .map_err(storage)?,
-            );
+            let checkpoint = Some(editor.state.checkpoint());
+            // Only a successful explicit save of unchanged pending text can
+            // clear an unresolved selection. Never label it a completed edit.
+            let reviewed = pending.filter(|_| {
+                guard.is_some() && result.is_ok() && editor.state.snapshot().pending_id.is_none()
+            });
+            let stamp = if let Some(raw) = reviewed {
+                let id = Uuid::parse_str(&raw).map_err(|_| Storage)?;
+                store::write_pair(
+                    (&key, editor.stamp, &checkpoint),
+                    (&ctx.reviewed_key(id), None, &Some(id)),
+                    valid,
+                )
+            } else {
+                store::write(&key, editor.stamp, &checkpoint, valid)
+            };
+            editor.stamp = Some(stamp.map_err(storage)?);
         }
         *cell = Some(editor);
         result
@@ -290,7 +305,7 @@ impl Host {
                 version,
                 ticket.selection().to_owned(),
                 source.revision,
-                true,
+                None,
             )
             .map(|r| r.output_text);
         // No replace capability is restored after focus loss or restart.

@@ -2426,6 +2426,8 @@ pub fn run() {
             commands::export_workbench_history,
             commands::get_workbench_source,
             commands::submit_workbench_task,
+            commands::read_workbench_review,
+            commands::acknowledge_workbench_review,
             commands::get_workbench_result,
             commands::get_workbench_draft,
             commands::save_workbench_draft,

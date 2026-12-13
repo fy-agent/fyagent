@@ -17,6 +17,8 @@ pub(crate) struct Submission {
     pub prompt_text: String,
     pub source_revision: String,
     pub explicit_user_dispatch: bool,
+    pub interactive_at_ms: u64,
+    pub environment: Environment,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,9 +35,9 @@ pub(crate) struct Completed {
 enum Event {
     RealTaskConfirmed,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Environment {
+pub(crate) enum Environment {
     Ready,
     MissingAccount,
     NotInstalled,
@@ -58,6 +60,40 @@ struct Record {
     started: u64,
     result: Option<Completed>,
     error: Option<RewriteError>,
+    #[serde(default)]
+    started_from: Option<Start>,
+}
+#[derive(Serialize, Deserialize)]
+struct Start {
+    interactive_at_ms: u64,
+    environment: Environment,
+    model_label: String,
+    billing_source: String,
+    billing_disclosure: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReviewState {
+    request_id: Uuid,
+    interactive_at_ms: u64,
+    environment: Environment,
+    agent_id: &'static str,
+    model_label: String,
+    billing_source: String,
+    billing_disclosure: String,
+    completed: Option<Completed>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Acknowledge {
+    pub request_id: Uuid,
+    pub explicit_user_review: bool,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Acknowledged {
+    request_id: Uuid,
+    acknowledged: bool,
 }
 fn existing_journal() -> Option<Journal> {
     let root = crate::config::get_app_config_dir();
@@ -149,8 +185,98 @@ impl Workspace {
         }
         Ok(record.result)
     }
+    fn review_head(&self) -> Result<store::Document<Option<Uuid>>> {
+        store::read(&self.key("review-head")).map_err(storage)
+    }
+
+    fn read_review(&self, id: Uuid) -> Result<Option<ReviewState>> {
+        if !self.active() {
+            return Err(Stale);
+        }
+        let record = store::read::<Option<Record>>(&self.entry(id))
+            .map_err(storage)?
+            .value
+            .ok_or(Storage)?;
+        if record.action.project_id != self.id
+            || record.action.idempotency_key != id
+            || record.rewrite
+            || record.action.kind != ActionKind::Task
+        {
+            return Err(Storage);
+        }
+        let manual = store::read::<Option<Uuid>>(&self.reviewed_key(id))
+            .map_err(storage)?
+            .value;
+        if let Some(mark) = manual {
+            return if mark == id { Ok(None) } else { Err(Storage) };
+        }
+        let confirmed = store::read::<Option<Metric>>(&self.key(&format!("confirmed/{id}")))
+            .map_err(storage)?
+            .value;
+        if let Some(metric) = confirmed {
+            return if metric.request_id == id {
+                Ok(None)
+            } else {
+                Err(Storage)
+            };
+        }
+        let completed = match record.observed(existing_journal().as_ref()) {
+            Some(Receipt::Failed) => return Ok(None),
+            Some(Receipt::Completed) => record.result,
+            _ => None,
+        };
+        let start = record.started_from.ok_or(Storage)?;
+        Ok(Some(ReviewState {
+            request_id: id,
+            interactive_at_ms: start.interactive_at_ms,
+            environment: start.environment,
+            agent_id: "codex",
+            model_label: start.model_label,
+            billing_source: start.billing_source,
+            billing_disclosure: start.billing_disclosure,
+            completed,
+        }))
+    }
+
+    pub(crate) fn review(&self) -> Result<Option<ReviewState>> {
+        match self.review_head()?.value {
+            Some(id) => self.read_review(id),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn reviewed_key(&self, id: Uuid) -> String {
+        self.key(&format!("reviewed/{id}"))
+    }
+
+    pub(crate) fn acknowledge(&self, req: Acknowledge) -> Result<Acknowledged> {
+        let id = req.request_id;
+        if !req.explicit_user_review || self.review_head()?.value != Some(id) {
+            return Err(Stale);
+        }
+        let key = self.reviewed_key(id);
+        if store::read::<Option<Uuid>>(&key).map_err(storage)?.value != Some(id) {
+            let pending = self.read_review(id)?.ok_or(Stale)?;
+            if pending.completed.is_some() {
+                return Err(Stale);
+            }
+            store::write(&key, None, &Some(id), || self.active()).map_err(storage)?;
+        }
+        if self.read_review(id)?.is_some() {
+            return Err(Storage);
+        }
+        Ok(Acknowledged {
+            request_id: id,
+            acknowledged: true,
+        })
+    }
+
     pub(crate) fn submit(&self, f: Focus, req: Submission) -> Result<Completed> {
-        if !req.explicit_user_dispatch {
+        if !req.explicit_user_dispatch
+            || req.interactive_at_ms == 0
+            || req.interactive_at_ms > now()
+            || req.environment != Environment::Ready
+        {
             return Err(UnsafeInput);
         }
         self.send(
@@ -159,7 +285,7 @@ impl Workspace {
             NonZeroU64::MIN,
             req.prompt_text,
             req.source_revision,
-            false,
+            Some(req.interactive_at_ms),
         )
     }
     pub(super) fn send(
@@ -169,8 +295,9 @@ impl Workspace {
         version: NonZeroU64,
         text: String,
         revision: String,
-        rewrite: bool,
+        interactive_at: Option<u64>,
     ) -> Result<Completed> {
+        let rewrite = interactive_at.is_none();
         if id.get_version_num() != 4 || text.trim().is_empty() || text.contains('\0') {
             return Err(UnsafeInput);
         }
@@ -219,6 +346,27 @@ impl Workspace {
                 kind: ActionKind::Task,
             },
         };
+        let head = if interactive_at.is_some() {
+            let head = self.review_head()?;
+            if let Some(prior) = head.value {
+                if self
+                    .read_review(prior)?
+                    .is_some_and(|r| r.completed.is_none())
+                {
+                    return Err(Stale);
+                }
+            }
+            Some(head)
+        } else {
+            None
+        };
+        let started_from = interactive_at.map(|interactive_at_ms| Start {
+            interactive_at_ms,
+            environment: Environment::Ready,
+            model_label: src.model_id.clone(),
+            billing_source: src.billing_source.to_owned(),
+            billing_disclosure: src.billing_disclosure.clone(),
+        });
         let mut service = self.service(&action)?;
         let mut adapter = Adapter {
             ctx: self.clone(),
@@ -240,11 +388,19 @@ impl Workspace {
             started: now(),
             result: None,
             error: None,
+            started_from,
         };
-        store::write(&key, None, &Some(record), || {
-            current(&adapter.focus) && self.active()
-        })
-        .map_err(storage)?;
+        let valid = || current(&adapter.focus) && self.active();
+        if let Some(head) = head {
+            store::write_pair(
+                (&key, None, &Some(record)),
+                (&self.key("review-head"), head.stamp, &Some(id)),
+                valid,
+            )
+            .map_err(storage)?;
+        } else {
+            store::write(&key, None, &Some(record), valid).map_err(storage)?;
+        }
         let state = service
             .deliver(&mut adapter, prepared)
             .map_err(|_| PendingVerification)?;
@@ -273,7 +429,9 @@ impl Workspace {
         let Some(ref completed) = record.result else {
             return Err(PendingVerification);
         };
-        if metric.interactive_at_ms == 0
+        if record.started_from.as_ref().is_some_and(|s| {
+            s.environment != metric.environment || s.interactive_at_ms != metric.interactive_at_ms
+        }) || metric.interactive_at_ms == 0
             || metric.interactive_at_ms > record.started
             || metric.confirmed_at_ms < completed.delivered_at_ms
             || metric.confirmed_at_ms > now() + 1000
@@ -444,6 +602,13 @@ impl Workspace {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
+        let mut reviewed = std::collections::BTreeSet::new();
+        for (id, _, mark) in store::scan::<Uuid>(&self.key("reviewed/")).map_err(storage)? {
+            if id != mark {
+                return Err(Storage);
+            }
+            reviewed.insert(id);
+        }
         let journal = existing_journal();
         rows.into_iter()
             .map(|(id, stamp, record)| {
@@ -466,6 +631,7 @@ impl Workspace {
                     rewrite: record.rewrite,
                     completed,
                     failed,
+                    reviewed: reviewed.contains(&id),
                     at,
                 })
             })

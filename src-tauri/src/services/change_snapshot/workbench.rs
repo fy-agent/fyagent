@@ -99,37 +99,90 @@ pub(crate) fn write<T: Serialize>(
     value: &T,
     still_valid: impl Fn() -> bool,
 ) -> Result<Uuid, AppError> {
+    transaction(still_valid, |db, cipher| {
+        replace(db, cipher, key, expected, value)
+    })
+}
+
+// A dispatch and its resumable head must become durable together. The same
+// primitive couples an explicit review to the matching editor checkpoint.
+pub(crate) fn write_pair<A: Serialize, B: Serialize>(
+    first: (&str, Option<Uuid>, &A),
+    second: (&str, Option<Uuid>, &B),
+    still_valid: impl Fn() -> bool,
+) -> Result<Uuid, AppError> {
+    if first.0 == second.0 {
+        return Err(damaged());
+    }
+    transaction(still_valid, |db, cipher| {
+        let stamp = replace(db, cipher, first.0, first.1, first.2)?;
+        replace(db, cipher, second.0, second.1, second.2)?;
+        Ok(stamp)
+    })
+}
+
+fn transaction<T>(
+    still_valid: impl Fn() -> bool,
+    apply: impl FnOnce(&Connection, &Cipher) -> Result<T, AppError>,
+) -> Result<T, AppError> {
     as_user(|| {
         let lease = storage::lease(&storage::directory())?;
         let db = storage::writer(&lease)?;
-        let current = stored(&db, key)?;
+
         let stale = || AppError::Conflict("内容已变化，请重新读取。".into());
-        if current.as_ref().map(|(s, _)| s) != expected.as_ref().map(ToString::to_string).as_ref()
-            || !still_valid()
-        {
+        if !still_valid() {
             return Err(stale());
         }
-        let stamp = Uuid::new_v4();
         let cipher = Cipher::create_or_load(&db)?;
-        if let Some((prior, bytes)) = current {
-            cipher.open_domain(&ad(key, &prior), &bytes)?;
-        }
-        let value = serde_json::to_value(value).map_err(|_| damaged())?;
-        let encrypted = cipher.domain(&ad(key, &stamp.to_string()), &value, true)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS private_workbench(item TEXT PRIMARY KEY, stamp TEXT NOT NULL, encrypted TEXT NOT NULL)")?;
-        db.execute("INSERT INTO private_workbench VALUES(?1,?2,?3) ON CONFLICT(item) DO UPDATE SET stamp=excluded.stamp,encrypted=excluded.encrypted",
-          rusqlite::params![key,stamp.to_string(),encrypted])?;
-        if stored(&db, key)?.as_ref() != Some(&(stamp.to_string(), encrypted)) || !still_valid() {
+        let result = apply(&db, &cipher)?;
+        if !still_valid() {
             return Err(stale());
         }
         db.execute_batch("COMMIT")?;
-        Ok(stamp)
+        Ok(result)
     })
+}
+fn replace<T: Serialize>(
+    db: &Connection,
+    cipher: &Cipher,
+    key: &str,
+    expected: Option<Uuid>,
+    value: &T,
+) -> Result<Uuid, AppError> {
+    let current = stored(db, key)?;
+    let stale = || AppError::Conflict("内容已变化，请重新读取。".into());
+    if current.as_ref().map(|(s, _)| s) != expected.as_ref().map(ToString::to_string).as_ref() {
+        return Err(stale());
+    }
+    let stamp = Uuid::new_v4();
+    if let Some((prior, bytes)) = current {
+        cipher.open_domain(&ad(key, &prior), &bytes)?;
+    }
+    let value = serde_json::to_value(value).map_err(|_| damaged())?;
+    let encrypted = cipher.domain(&ad(key, &stamp.to_string()), &value, true)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS private_workbench(item TEXT PRIMARY KEY, stamp TEXT NOT NULL, encrypted TEXT NOT NULL)")?;
+    db.execute("INSERT INTO private_workbench VALUES(?1,?2,?3) ON CONFLICT(item) DO UPDATE SET stamp=excluded.stamp,encrypted=excluded.encrypted",
+          rusqlite::params![key,stamp.to_string(),encrypted])?;
+    if stored(db, key)?.as_ref() != Some(&(stamp.to_string(), encrypted)) {
+        return Err(stale());
+    }
+    Ok(stamp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[serial_test::serial]
+    fn task510_stale_review_rolls_back_the_related_task() {
+        let key = Uuid::new_v4().to_string();
+        let head = Uuid::new_v4().to_string();
+        let stamp = write(&head, None, &Some(1_u64), || true).unwrap();
+        assert!(write_pair((&key, None, &true), (&head, None, &Some(2_u64)), || true).is_err());
+        assert!(read::<bool>(&key).unwrap().stamp.is_none());
+        assert_eq!(read::<Option<u64>>(&head).unwrap().stamp, Some(stamp));
+        assert_eq!(read::<Option<u64>>(&head).unwrap().value, Some(1));
+    }
     #[test]
     #[serial_test::serial]
     fn task510_local_draft_survives_restart_without_plaintext_and_rejects_stale_write() {

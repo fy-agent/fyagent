@@ -91,6 +91,8 @@ async fn task510_first_use_requires_consent_terminal_artifact_and_one_confirmati
                 prompt_text: text.into(),
                 source_revision: source["revision"].as_str().unwrap().into(),
                 explicit_user_dispatch: consent,
+                environment: delivery::Environment::Ready,
+                interactive_at_ms: t,
             },
         )
     };
@@ -101,6 +103,17 @@ async fn task510_first_use_requires_consent_terminal_artifact_and_one_confirmati
     assert!(ctx.confirm(metric(id)).is_err());
     assert!(serde_json::from_value::<Metric>(json!({"requestId":id,"type":"sample_demo_viewed","interactiveAtMs":t,"confirmedAtMs":now(),"environment":"ready"})).is_err());
     assert_eq!(dispatch(id, "测试", true).unwrap().output_text, "改后");
+    let recovered = Workspace::open(ctx.db.clone()).unwrap();
+    let view = serde_json::to_value(recovered.review().unwrap().unwrap()).unwrap();
+    assert_eq!(view["requestId"], id.to_string());
+    assert_eq!(view["interactiveAtMs"], t);
+    assert_eq!(view["completed"]["outputText"], "改后");
+    assert!(recovered
+        .acknowledge(Acknowledge {
+            request_id: id,
+            explicit_user_review: true
+        })
+        .is_err());
     assert_eq!(dispatch(id, "测试", true).unwrap().output_text, "改后");
     assert!(matches!(dispatch(id, "不同", true), Err(Stale)));
     assert_eq!(ctx.lookup(id, None).unwrap().unwrap().output_text, "改后");
@@ -111,6 +124,7 @@ async fn task510_first_use_requires_consent_terminal_artifact_and_one_confirmati
         json!({"model":"text-model","input":"测试","store":false,"stream":false})
     );
     ctx.confirm(metric(id)).unwrap();
+    assert!(recovered.review().unwrap().is_none());
     let key = ctx.key(&format!("confirmed/{id}"));
     let before = store::read::<Option<Metric>>(&key).unwrap().stamp;
     ctx.confirm(metric(id)).unwrap();
@@ -227,7 +241,7 @@ async fn task510_resume_after_verified_delivery_before_preview_commit() {
         NonZeroU64::MIN,
         ticket.selection().to_owned(),
         source.revision,
-        true,
+        None,
     )
     .unwrap();
     assert!(matches!(ctx.lookup(id, None), Err(Stale)));
@@ -270,7 +284,7 @@ async fn task510_completed_but_unusable_is_not_a_rejection() {
             NonZeroU64::MIN,
             "refuse".into(),
             source.revision,
-            true
+            None
         ),
         Err(PendingVerification)
     ));
@@ -374,7 +388,7 @@ async fn project511_switch_back_revokes_old_views_and_only_hides_the_index() {
             NonZeroU64::MIN,
             text.to_owned(),
             version.clone(),
-            false,
+            Some(now()),
         )
     };
     send(id, "a-private-prompt").unwrap();
@@ -503,7 +517,7 @@ async fn project511_lookup_index_and_recovery_agree_after_crash_before_journal_a
         NonZeroU64::MIN,
         "only".into(),
         revision,
-        false,
+        Some(now()),
     )
     .unwrap();
     let path = get_app_config_dir().join("delivery-v1.sqlite3");
@@ -553,7 +567,7 @@ async fn task510_rewrite_malformed_line_break_must_not_become_terminal() {
             NonZeroU64::MIN,
             "cr".into(),
             version,
-            true
+            None
         ),
         Err(PendingVerification)
     ));
@@ -599,6 +613,8 @@ async fn task510_restart_must_not_send_a_new_request_while_review_is_pending() {
                 prompt_text: "incomplete".into(),
                 source_revision: source.clone(),
                 explicit_user_dispatch: true,
+                environment: delivery::Environment::Ready,
+                interactive_at_ms: now(),
             },
         )
     };
@@ -611,4 +627,33 @@ async fn task510_restart_must_not_send_a_new_request_while_review_is_pending() {
         "unresolved send was dispatched again on restart"
     );
     assert!(matches!(retry, Err(Stale)));
+    let review = serde_json::to_value(reopened.review().unwrap().unwrap()).unwrap();
+    assert_eq!(review["requestId"], id.to_string());
+    assert!(review["completed"].is_null());
+    let ack = |request_id, explicit_user_review| {
+        reopened.acknowledge(Acknowledge {
+            request_id,
+            explicit_user_review,
+        })
+    };
+    assert!(ack(id, false).is_err());
+    assert!(ack(Uuid::new_v4(), true).is_err());
+    assert!(ack(id, true).is_ok());
+    assert!(ack(id, true).is_ok());
+    let again = Workspace::open(ctx.db.clone()).unwrap();
+    assert!(again.review().unwrap().is_none());
+    let view = again.project(projects::Read { project_id: None }).unwrap();
+    assert!(view["current"]["pendingItems"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(view["current"]["items"][0]["stage"], "unknown");
+    assert!(view["current"]["resume"]["lastCompletedItemId"].is_null());
+    assert!(seen.try_recv().is_err());
+    assert!(matches!(
+        submit(&again, Uuid::new_v4()),
+        Err(PendingVerification)
+    ));
+    assert!(seen.try_recv().is_ok());
+    assert!(seen.try_recv().is_err());
 }

@@ -104,6 +104,7 @@ pub(super) struct Outcome {
     pub rewrite: bool,
     pub completed: bool,
     pub failed: bool,
+    pub reviewed: bool,
     pub at: u64,
 }
 
@@ -139,9 +140,10 @@ impl State {
         let mut items = Vec::new();
         let mut pending = Vec::new();
         let mut latest = None;
+        let mut clipped = false;
         let mut at = row.updated_at_ms;
         for task in &self.outcomes {
-            if task.failed {
+            if task.failed && !export {
                 continue;
             }
             at = at.max(task.at);
@@ -149,25 +151,38 @@ impl State {
             if !export && hidden {
                 continue;
             }
+            if !export && items.len() >= 2000 {
+                clipped = true;
+                continue;
+            }
             let title = if task.rewrite {
                 "选区改写"
             } else {
                 "工作台任务"
             };
-            let (stage, evidence) = if task.completed {
+            let (stage, evidence) = if task.failed {
+                ("failed", "本机已核实请求失败")
+            } else if task.completed {
                 if !hidden {
                     latest.get_or_insert(task.id);
                 }
                 ("completed", "本机已核实完整答复")
+            } else if task.reviewed {
+                ("unknown", "已人工核对，未确认完成")
             } else {
-                pending.push(json!({"id":task.id,"title":"核对上次请求的结果","atMs":task.at,"itemId":task.id,"agentId":"codex"}));
+                if export || pending.len() < 500 {
+                    pending.push(json!({"id":task.id,"title":"核对上次请求的结果","atMs":task.at,"itemId":task.id,"agentId":"codex"}));
+                } else {
+                    clipped = true;
+                }
                 ("unknown", "暂未核实结果，请先查看服务记录")
             };
             let mut item = json!({"id":task.id,"title":title,"stage":stage,"atMs":task.at,
                 "kind":"result","taskLabel":title,"agentId":"codex","seatId":row.id,
                 "evidenceNote":evidence,"openable":task.completed});
             if export {
-                item["removedFromIndex"] = json!(hidden)
+                item["removedFromIndex"] = json!(hidden);
+                item["manuallyReviewed"] = json!(task.reviewed)
             }
             items.push(item);
         }
@@ -192,7 +207,11 @@ impl State {
         if export {
             return Ok(current);
         }
-        Ok(json!({"scope":self.scope,"projects":projects,"current":current}))
+        let mut response = json!({"scope":self.scope,"projects":projects,"current":current});
+        if clipped {
+            response["historyTruncated"] = json!(true)
+        }
+        Ok(response)
     }
 }
 
@@ -219,7 +238,7 @@ impl Workspace {
         for item in &outcomes {
             digest.update(item.id.as_bytes());
             digest.update(item.stamp.as_bytes());
-            digest.update([item.completed as u8, item.failed as u8]);
+            digest.update([item.completed as u8, item.failed as u8, item.reviewed as u8]);
         }
         outcomes.sort_by_key(|item| std::cmp::Reverse((item.at, item.id)));
         let revision = format!("{:x}", digest.finalize());
@@ -281,6 +300,9 @@ impl Workspace {
         state.check(self.id, req.scope, &req.revision)?;
         let id = Uuid::new_v4();
         let book = &mut state.book.value;
+        if book.projects.len() >= 500 {
+            return Err(TooLong);
+        }
         if book.projects.iter().any(|p| p.name == name) {
             return Err(Stale);
         }
@@ -317,7 +339,7 @@ impl Workspace {
     pub(crate) fn remove(&self, req: Index) -> Result<Value> {
         let mut state = self.read_state()?;
         let item = state.check_item(&req)?;
-        if !item.completed {
+        if !item.completed && !item.reviewed {
             return Err(PendingVerification);
         }
         let row = &mut state.book.value.projects[state.index];
@@ -370,6 +392,7 @@ mod tests {
                 rewrite: false,
                 completed: i >= 501,
                 failed: false,
+                reviewed: false,
                 at: now() - i,
             });
         }

@@ -15,7 +15,7 @@ pub(crate) struct Summary {
     pub(super) model_id: String,
     base_url: String,
     summary: String,
-    billing_source: &'static str,
+    pub(super) billing_source: &'static str,
     pub(super) billing_disclosure: String,
     is_local_model: bool,
     pub(super) revision: String,
