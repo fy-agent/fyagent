@@ -1667,3 +1667,30 @@ mod tests {
         assert!(config_raw.contains("telemetry: false"));
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn source512_codex_wizard_creates_an_eligible_native_key_source() {
+    use crate::services::secret::{MemorySecretBackend, SecretService};
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = crate::config::TestHomeGuard::set(tmp.path());
+    let mut db = crate::database::Database::memory().unwrap();
+    db.provider_secrets = SecretService::new(Box::new(MemorySecretBackend::new()));
+    db.ensure_route_incarnation().unwrap();
+    for base in ["https://gateway.invalid/v1", "https://gateway.invalid"] {
+        let spec = BatchSetupTargetSpec {
+            target: BatchSetupTargetId::Codex,
+            provider_id: "custom".into(),
+            provider_name: "Fixture".into(),
+            base_url: base.into(),
+            model_id: "text-model".into(),
+            extra_model_ids: vec![],
+            protocol: Some(ApiProtocol::Responses),
+        };
+        let provider = build_provider_for_app(&AppType::Codex, &spec, "fixture-only-key").unwrap();
+        db.save_provider("codex", &provider).unwrap();
+        let view = crate::services::change_snapshot::byok::read(&db).unwrap();
+        let view = serde_json::to_value(view).unwrap();
+        assert_eq!(view["sources"][0]["id"], provider.id);
+    }
+}
