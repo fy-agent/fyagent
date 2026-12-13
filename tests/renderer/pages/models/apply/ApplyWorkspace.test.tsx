@@ -6,7 +6,10 @@ import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { ApplyWorkspace } from "@/shared/features/change-plans-ui/ApplyWorkspace";
-import { createApplyViewModel } from "@/shared/features/change-plans-ui/view-model";
+import {
+  createApplyViewModel,
+  presentPlanReceipt,
+} from "@/shared/features/change-plans-ui/view-model";
 import type {
   ChangeJobSnapshot,
   ChangePlan,
@@ -232,6 +235,95 @@ describe("Apply view model", () => {
     expect(view.mode).toBe("failed");
     expect(view.tone).toBe("danger");
     expect(view.title).toBe("配置未应用");
+    expect(view.description).toContain("已恢复修改前的设置");
+  });
+
+  it("reports only this attempt when an external edit stops an admitted write", () => {
+    const stopped = job({
+      status: "failed",
+      resultCode: "interrupted_before_write",
+      recoveryState: "not_needed",
+      steps: [
+        { kind: "precheck", status: "succeeded", code: "baseline_matched" },
+        { kind: "snapshot", status: "succeeded", code: "snapshot_bound" },
+        {
+          kind: "managed_write",
+          status: "skipped",
+          code: "interrupted_before_write",
+        },
+        {
+          kind: "readback",
+          status: "skipped",
+          code: "interrupted_before_write",
+        },
+        {
+          kind: "finalize",
+          status: "succeeded",
+          code: "interrupted_before_write",
+        },
+      ],
+      partialResult: {
+        succeededSteps: ["precheck", "snapshot", "finalize"],
+        compensatedSteps: [],
+        unverifiedSteps: [],
+        remainingEffects: [],
+        manualActions: [],
+      },
+    });
+    const view = createApplyViewModel(plan, stopped, {
+      busy: false,
+      error: null,
+    });
+    expect(view.mode).toBe("failed");
+    expect(view.title).toBe("本次未写入配置");
+    expect(view.description).toMatch(/核对当前配置.*重新预览并确认/);
+    expect(view.description).not.toMatch(/未变|已恢复/);
+    expect(view.partialTruth?.manualActions).toEqual(["检查配置"]);
+    expect(view.canConfirm).toBe(false);
+    expect(view.canRegenerate).toBe(false);
+    expect(
+      presentPlanReceipt({
+        operation: plan.operation,
+        targetProviderName: plan.targetProviderName,
+        job: stopped,
+      }).status,
+    ).toBe("本次未写入配置");
+  });
+
+  it("does not claim restoration without a successful recovery", () => {
+    const view = createApplyViewModel(
+      plan,
+      job({
+        status: "failed",
+        resultCode: "writer_failed_baseline_restored",
+        recoveryState: "not_needed",
+      }),
+      { busy: false, error: null },
+    );
+    expect(view.tone).toBe("unknown");
+    expect(view.description).not.toMatch(/已恢复|未变/);
+  });
+
+  it("does not infer a mismatch when the current configuration cannot be read", () => {
+    const view = createApplyViewModel(
+      plan,
+      job({
+        status: "failed",
+        resultCode: "readback_unavailable",
+        recoveryState: "recovery_required",
+        resources: [
+          {
+            kind: "codex_live_projection",
+            status: "unavailable",
+            code: "unavailable",
+          },
+        ],
+      }),
+      { busy: false, error: null },
+    );
+    expect(view.mode).toBe("recovery");
+    expect(view.description).not.toMatch(/未变|不一致|已恢复/);
+    expect(view.description).toContain("检查当前设置");
   });
 
   it("renders pre-write cancellation and interruption without inventing recovery uncertainty", () => {
@@ -248,6 +340,7 @@ describe("Apply view model", () => {
     expect(cancelled.mode).toBe("failed");
     expect(cancelled.tone).toBe("neutral");
     expect(cancelled.title).toContain("已取消");
+    expect(cancelled.description).toBe("本次未写入配置。");
 
     const interrupted = createApplyViewModel(
       plan,
@@ -266,7 +359,8 @@ describe("Apply view model", () => {
       { busy: false, error: null },
     );
     expect(interrupted.mode).toBe("failed");
-    expect(interrupted.title).toBe("未修改配置");
+    expect(interrupted.title).toBe("本次未写入配置");
+    expect(interrupted.description).not.toContain("原设置未变");
   });
 
   it("renders recovered target and compensation from authoritative job fields", () => {

@@ -420,11 +420,14 @@ export function presentPlanReceipt({
       job.resultCode === "cancelled_before_write"
     )
       return "保存前已取消";
-    if (job.status === "failed" && job.recoveryState === "succeeded") {
-      if (job.resultCode === "writer_failed_baseline_restored")
-        return "保存失败，已恢复原配置";
-      if (job.resultCode === "interrupted_before_write") return "保存前中断";
-    }
+    if (confirmedRestoration(job)) return "保存失败，已恢复原配置";
+    if (
+      interruptedBeforeWrite(job) &&
+      !hasUnconfirmedAuthority(job) &&
+      !partial?.unconfirmed &&
+      !partial?.remainingEffects.length
+    )
+      return "本次未写入配置";
     if (
       partial?.unconfirmed ||
       partial?.remainingEffects.length ||
@@ -692,12 +695,31 @@ function createPreviewModel(plan: ChangePlan): ApplyPreviewModel {
   };
 }
 
+function interruptedBeforeWrite(job: ChangeJobSnapshot): boolean {
+  return (
+    job.status === "failed" && job.resultCode === "interrupted_before_write"
+  );
+}
+
+function confirmedRestoration(job: ChangeJobSnapshot): boolean {
+  return (
+    job.status === "failed" &&
+    job.resultCode === "writer_failed_baseline_restored" &&
+    job.recoveryState === "succeeded"
+  );
+}
+
 function projectPartialTruth(
   job: ChangeJobSnapshot | null,
 ): ApplyPartialTruth | null {
   const partial = job?.partialResult;
   if (!job || !partial || job.status === "planned" || job.status === "running")
     return null;
+  const manualActions = partial.manualActions.map(
+    (action) => MANUAL_ACTION_LABELS[action],
+  );
+  if (interruptedBeforeWrite(job) && !manualActions.length)
+    manualActions.push(MANUAL_ACTION_LABELS.review_configuration);
   return {
     succeededCount: partial.succeededSteps.length,
     compensatedCount: partial.compensatedSteps.length,
@@ -707,9 +729,7 @@ function projectPartialTruth(
     remainingEffects: partial.remainingEffects.map(
       (kind) => RESOURCE_LABELS[kind],
     ),
-    manualActions: partial.manualActions.map(
-      (action) => MANUAL_ACTION_LABELS[action],
-    ),
+    manualActions,
   };
 }
 
@@ -799,8 +819,11 @@ function terminalPresentation(
       mode: "recovery",
       tone: "unknown",
       title: "无法确认配置结果",
-      description:
-        "当前设置与预期不一致。为避免覆盖已有配置，FyAgent 已停止继续修改。请重新打开页面并检查当前设置。",
+      description: job.resources.some(
+        (resource) => resource.status === "mismatched",
+      )
+        ? "当前设置与预期不一致。为避免覆盖已有配置，FyAgent 已停止继续修改。请重新打开页面并检查当前设置。"
+        : "为避免覆盖已有配置，FyAgent 已停止继续修改。请重新打开页面并检查当前设置。",
       statusLabel: "需要检查",
     };
   }
@@ -879,13 +902,23 @@ function terminalPresentation(
         statusLabel: "需要操作",
       };
     case "failed":
-      if (job.resultCode === "interrupted_before_write") {
+      if (interruptedBeforeWrite(job)) {
         return {
           mode: "failed",
           tone: "danger",
-          title: "未修改配置",
-          description: "操作在保存前中断，原设置未变。",
+          title: "本次未写入配置",
+          description:
+            "操作在保存前中断。如需继续，请核对当前配置，重新预览并确认。",
           statusLabel: "未保存",
+        };
+      }
+      if (confirmedRestoration(job)) {
+        return {
+          mode: "failed",
+          tone: "danger",
+          title: "配置未应用",
+          description: "保存失败，已恢复修改前的设置。",
+          statusLabel: "失败",
         };
       }
       return {
@@ -897,29 +930,18 @@ function terminalPresentation(
           job.resultCode === "readback_unavailable"
             ? "recovery"
             : "failed",
-        tone:
-          job.resultCode === "writer_failed_baseline_restored"
-            ? "danger"
-            : "unknown",
-        title:
-          job.resultCode === "writer_failed_baseline_restored"
-            ? "配置未应用"
-            : "无法确认配置结果",
+        tone: "unknown",
+        title: "无法确认配置结果",
         description:
-          job.resultCode === "writer_failed_baseline_restored"
-            ? "保存失败，已恢复修改前的设置。"
-            : "为避免覆盖现有设置，FyAgent 已停止继续修改。请重新打开页面并检查。",
-        statusLabel:
-          job.resultCode === "writer_failed_baseline_restored"
-            ? "失败"
-            : "需要检查",
+          "为避免覆盖现有设置，FyAgent 已停止继续修改。请重新打开页面并检查。",
+        statusLabel: "需要检查",
       };
     case "cancelled":
       return {
         mode: "failed",
         tone: "neutral",
         title: "已取消",
-        description: "配置尚未写入。",
+        description: "本次未写入配置。",
         statusLabel: "未保存",
       };
     default:
