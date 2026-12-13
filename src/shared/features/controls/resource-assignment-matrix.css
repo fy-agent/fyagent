@@ -405,7 +405,11 @@
 }
 
 .fy-matrix-cell-extended:not(.fy-matrix-cell-dirty) {
-  background: color-mix(in srgb, var(--fy-surface-subtle) 55%, transparent);
+  background: color-mix(
+    in srgb,
+    var(--fy-surface-subtle) 55%,
+    var(--fy-surface-raised)
+  );
 }
 
 .fy-matrix-target-head {
