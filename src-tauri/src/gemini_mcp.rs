@@ -1,167 +1,184 @@
-use serde_json::{Map, Value};
-use std::fs;
-use std::path::{Path, PathBuf};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::Path;
 
-use crate::config::atomic_write;
+use crate::config::{atomic_write, read_user_file};
 use crate::error::AppError;
 use crate::gemini_config::get_gemini_settings_path;
 
-/// 获取 Gemini MCP 配置文件路径（~/.gemini/settings.json）
-fn user_config_path() -> PathBuf {
-    get_gemini_settings_path()
-}
-
-fn read_json_value(path: &Path) -> Result<Value, AppError> {
-    if !path.exists() {
-        return Ok(serde_json::json!({}));
-    }
-    let content = fs::read_to_string(path).map_err(|e| AppError::io(path, e))?;
-    let value: Value = serde_json::from_str(&content).map_err(|e| AppError::json(path, e))?;
-    Ok(value)
-}
-
-fn write_json_value(path: &Path, value: &Value) -> Result<(), AppError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-    }
-    let json =
-        serde_json::to_string_pretty(value).map_err(|e| AppError::JsonSerialize { source: e })?;
-    atomic_write(path, json.as_bytes())
-}
-
-/// 读取 Gemini settings.json 中的 mcpServers 映射
-///
-/// 执行反向格式转换以保持与统一 MCP 结构的兼容性：
-/// - httpUrl → url + type: "http"
-/// - 仅有 url 字段 → 补齐 type: "sse"（Gemini 以字段名推断传输类型）
-/// - 仅有 command 字段 → 补齐 type: "stdio"
-pub fn read_mcp_servers_map() -> Result<std::collections::HashMap<String, Value>, AppError> {
-    let path = user_config_path();
-    if !path.exists() {
-        return Ok(std::collections::HashMap::new());
-    }
-
-    let root = read_json_value(&path)?;
-    let mut servers: std::collections::HashMap<String, Value> = root
-        .get("mcpServers")
-        .and_then(|v| v.as_object())
-        .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
-
-    // 反向格式转换：Gemini 特有格式 → 统一 MCP 格式
-    for spec in servers.values_mut() {
-        if let Some(obj) = spec.as_object_mut() {
-            // httpUrl → url + type: "http"
-            if let Some(http_url) = obj.remove("httpUrl") {
-                obj.insert("url".to_string(), http_url);
-                obj.insert("type".to_string(), Value::String("http".to_string()));
-            }
-
-            // Gemini CLI 不使用 type 字段：这里补齐成统一结构，便于校验与导入
-            if obj.get("type").is_none() {
-                if obj.contains_key("command") {
-                    obj.insert("type".to_string(), Value::String("stdio".to_string()));
-                } else if obj.contains_key("url") {
-                    obj.insert("type".to_string(), Value::String("sse".to_string()));
-                }
-            }
-        }
-    }
-
-    Ok(servers)
-}
-
-/// 将给定的启用 MCP 服务器映射写入到 Gemini settings.json 的 mcpServers 字段
-/// 仅覆盖 mcpServers，其他字段保持不变
-pub fn set_mcp_servers_map(
-    servers: &std::collections::HashMap<String, Value>,
-) -> Result<(), AppError> {
-    let path = user_config_path();
-    let mut root = if path.exists() {
-        read_json_value(&path)?
-    } else {
-        serde_json::json!({})
+fn read_settings(path: &Path) -> Result<Value, AppError> {
+    let Some(bytes) = read_user_file(path)? else {
+        return Ok(json!({}));
     };
-
-    // 构建 mcpServers 对象：移除 UI 辅助字段（enabled/source），仅保留实际 MCP 规范
-    let mut out: Map<String, Value> = Map::new();
-    for (id, spec) in servers.iter() {
-        let mut obj = if let Some(map) = spec.as_object() {
-            map.clone()
-        } else {
-            return Err(AppError::McpValidation(format!(
-                "MCP 服务器 '{id}' 不是对象"
-            )));
-        };
-
-        // 提取 server 字段（如果存在）
-        if let Some(server_val) = obj.remove("server") {
-            let server_obj = server_val.as_object().cloned().ok_or_else(|| {
-                AppError::McpValidation(format!("MCP 服务器 '{id}' server 字段不是对象"))
-            })?;
-            obj = server_obj;
-        }
-
-        // Gemini CLI 格式转换：
-        // - Gemini 不使用 "type" 字段（从字段名推断传输类型）
-        // - HTTP 使用 "httpUrl" 字段，SSE 使用 "url" 字段
-        let transport_type = obj.get("type").and_then(|v| v.as_str());
-        if transport_type == Some("http") {
-            // HTTP streaming: 将 "url" 重命名为 "httpUrl"
-            if let Some(url_value) = obj.remove("url") {
-                obj.insert("httpUrl".to_string(), url_value);
-            }
-        }
-        // SSE 保持 "url" 字段不变
-
-        // 移除 UI 辅助字段和 type 字段（Gemini 不需要）
-        obj.remove("type");
-        obj.remove("enabled");
-        obj.remove("source");
-        obj.remove("id");
-        obj.remove("name");
-        obj.remove("description");
-        obj.remove("tags");
-        obj.remove("homepage");
-        obj.remove("docs");
-
-        // Timeout 转换：Claude/Codex 使用 startup_timeout_sec/tool_timeout_sec
-        // Gemini CLI 只支持 timeout（单位 ms）
-        // 默认值：startup=10s, tool=60s
-        const DEFAULT_STARTUP_MS: u64 = 10_000;
-        const DEFAULT_TOOL_MS: u64 = 60_000;
-
-        let extract_timeout =
-            |obj: &mut Map<String, Value>, key: &str, multiplier: u64| -> Option<u64> {
-                obj.remove(key).and_then(|val| {
-                    val.as_u64()
-                        .map(|n| n * multiplier)
-                        .or_else(|| val.as_f64().map(|f| (f * multiplier as f64) as u64))
-                })
-            };
-
-        // 分别收集 startup 和 tool timeout，未设置时使用默认值
-        let startup_ms = extract_timeout(&mut obj, "startup_timeout_sec", 1000)
-            .or_else(|| extract_timeout(&mut obj, "startup_timeout_ms", 1))
-            .unwrap_or(DEFAULT_STARTUP_MS);
-        let tool_ms = extract_timeout(&mut obj, "tool_timeout_sec", 1000)
-            .or_else(|| extract_timeout(&mut obj, "tool_timeout_ms", 1))
-            .unwrap_or(DEFAULT_TOOL_MS);
-
-        // 取最大值作为 Gemini timeout
-        let final_timeout = startup_ms.max(tool_ms);
-        obj.insert("timeout".to_string(), Value::Number(final_timeout.into()));
-
-        out.insert(id.clone(), Value::Object(obj));
-    }
-
+    let root: Value = serde_json::from_slice(&bytes).map_err(|e| AppError::json(path, e))?;
+    if !root.is_object()
+        || root
+            .get("mcpServers")
+            .is_some_and(|servers| !servers.is_object())
     {
-        let obj = root
-            .as_object_mut()
-            .ok_or_else(|| AppError::Config("~/.gemini/settings.json 根必须是对象".into()))?;
-        obj.insert("mcpServers".into(), Value::Object(out));
+        return Err(AppError::Config(
+            "请检查 Gemini 配置文件和 MCP 服务列表的格式。".into(),
+        ));
+    }
+    Ok(root)
+}
+
+fn write_settings(path: &Path, root: &Value) -> Result<(), AppError> {
+    let bytes =
+        serde_json::to_vec_pretty(root).map_err(|source| AppError::JsonSerialize { source })?;
+    atomic_write(path, &bytes)
+}
+
+/// Gemini 区分 HTTP 的 httpUrl 与 SSE 的 url。冲突的原始字段不能互相覆盖。
+pub(crate) fn decode_server(mut spec: Value) -> Result<Value, AppError> {
+    if let Some(obj) = spec.as_object_mut() {
+        let conflict = || AppError::McpValidation("Gemini MCP 的连接地址或类型冲突。".into());
+        let transport = match (
+            obj.contains_key("command"),
+            obj.contains_key("url"),
+            obj.contains_key("httpUrl"),
+        ) {
+            (true, false, false) => "stdio",
+            (false, true, false) => "sse",
+            (false, false, true) => {
+                if let Some(value) = obj.remove("httpUrl") {
+                    obj.insert("url".into(), value);
+                }
+                "http"
+            }
+            (false, false, false) => return Ok(spec),
+            _ => return Err(conflict()),
+        };
+        if obj.get("type").is_some_and(|kind| kind != transport) {
+            return Err(conflict());
+        }
+        obj.insert("type".into(), transport.into());
+    }
+    Ok(spec)
+}
+
+pub fn read_mcp_servers_map() -> Result<HashMap<String, Value>, AppError> {
+    let mut root = read_settings(&get_gemini_settings_path())?;
+    let mut result = HashMap::new();
+    if let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) {
+        for (id, spec) in servers {
+            result.insert(id.clone(), decode_server(spec.take())?);
+        }
+    }
+    Ok(result)
+}
+
+fn timeout_ms(
+    seconds: Option<Value>,
+    millis: Option<Value>,
+    default: u64,
+) -> Result<u64, AppError> {
+    let invalid = || AppError::McpValidation("Gemini MCP 的超时时间无效。".into());
+    let (value, factor) = match (seconds, millis) {
+        (Some(value), _) => (value, 1000),
+        (None, Some(value)) => (value, 1),
+        (None, None) => return Ok(default),
+    };
+    if let Some(n) = value.as_u64() {
+        return n.checked_mul(factor).ok_or_else(invalid);
+    }
+    let ms = value.as_f64().ok_or_else(invalid)? * factor as f64;
+    if !(0.0..u64::MAX as f64).contains(&ms) {
+        return Err(invalid());
+    }
+    Ok(ms as u64)
+}
+
+/// 只对待写入的一项转换传输字段、界面元数据和毫秒超时。
+pub(crate) fn encode_server(spec: &Value) -> Result<Value, AppError> {
+    crate::mcp::validate_server_spec(spec)?;
+    let mut obj = spec
+        .as_object()
+        .cloned()
+        .ok_or_else(|| AppError::McpValidation("Gemini MCP 服务必须是对象。".into()))?;
+    if obj.contains_key("httpUrl") || (obj.contains_key("command") && obj.contains_key("url")) {
+        return Err(AppError::McpValidation(
+            "Gemini MCP 的连接地址或类型冲突。".into(),
+        ));
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("http") {
+        if let Some(url) = obj.remove("url") {
+            obj.insert("httpUrl".into(), url);
+        }
+    }
+    for key in [
+        "type",
+        "enabled",
+        "source",
+        "id",
+        "name",
+        "description",
+        "tags",
+        "homepage",
+        "docs",
+    ] {
+        obj.remove(key);
     }
 
-    write_json_value(&path, &root)?;
-    Ok(())
+    // A native timeout is already in milliseconds. Only synthesize a timeout
+    // for servers that do not carry one, using the existing launch/tool defaults.
+    let startup = timeout_ms(
+        obj.remove("startup_timeout_sec"),
+        obj.remove("startup_timeout_ms"),
+        10_000,
+    )?;
+    let tool = timeout_ms(
+        obj.remove("tool_timeout_sec"),
+        obj.remove("tool_timeout_ms"),
+        60_000,
+    )?;
+    match obj.get("timeout") {
+        Some(native) if !native.is_u64() => {
+            return Err(AppError::McpValidation(
+                "Gemini MCP 的超时时间无效。".into(),
+            ))
+        }
+        Some(_) => {}
+        None => {
+            obj.insert("timeout".into(), startup.max(tool).into());
+        }
+    }
+    Ok(Value::Object(obj))
+}
+
+/// 单项启停只读一次原始文档。不能反向导入再投影同级条目，否则会
+/// 改掉它们的 timeout、禁用状态、来源和第三方配置。
+pub(crate) fn update_server(id: &str, spec: Option<&Value>) -> Result<(), AppError> {
+    let path = get_gemini_settings_path();
+    let mut root = read_settings(&path)?;
+    if let Some(spec) = spec {
+        let projected = encode_server(spec)?;
+        if root.get("mcpServers").and_then(|map| map.get(id)) == Some(&projected) {
+            return Ok(());
+        }
+        root["mcpServers"][id] = projected;
+    } else if root
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| servers.shift_remove(id))
+        .is_none()
+    {
+        return Ok(());
+    }
+    write_settings(&path, &root)
+}
+
+/// 旧的全量同步入口保留整体替换语义，与单项写入共用同一编码器。
+pub fn set_mcp_servers_map(servers: &HashMap<String, Value>) -> Result<(), AppError> {
+    let path = get_gemini_settings_path();
+    let mut root = read_settings(&path)?;
+    let mut out = Map::new();
+    for (id, spec) in servers {
+        out.insert(
+            id.clone(),
+            encode_server(spec.get("server").unwrap_or(spec))?,
+        );
+    }
+    root["mcpServers"] = Value::Object(out);
+    write_settings(&path, &root)
 }
