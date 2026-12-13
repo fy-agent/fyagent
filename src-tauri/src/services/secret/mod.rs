@@ -33,12 +33,24 @@ pub(crate) use types::{
     SecretPresence, SecretPurpose, SecretRef, SecretSummaryDto, SecretVersion,
 };
 
+struct SessionRoute {
+    operation_id: String,
+    endpoint: [u8; 32],
+    handle: session::SessionHandle,
+}
+
+#[derive(Default)]
+struct SessionState {
+    pending: Option<String>,
+    active: Option<SessionRoute>,
+}
+
 /// These stores belong to the running installation, never the imported DB.
 pub(crate) struct CredentialStores {
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) wrapped: wrap::WrapKeyStore<Box<dyn SecretBackend>>,
     session: session::SessionMemoryBackend,
-    session_route: std::sync::Mutex<Option<([u8; 32], session::SessionHandle)>>,
+    session_route: std::sync::Mutex<SessionState>,
     pub(crate) reset_scope: std::sync::Mutex<Option<Vec<(String, String)>>>,
     pub(crate) local: std::sync::Arc<local_vault::LocalEncryptedVaultBackend>,
     #[cfg(test)]
@@ -57,20 +69,39 @@ impl CredentialStores {
             .take();
     }
     pub(crate) fn has_session(&self) -> bool {
-        self.session_route.lock().is_ok_and(|r| r.is_some())
+        self.session_route.lock().is_ok_and(|r| r.active.is_some())
     }
     pub(crate) fn clear_session(&self) {
-        let mut route = self.session_route.lock().unwrap_or_else(|e| e.into_inner());
-        self.session.clear();
-        *route = None;
+        self.clear_matching_session(None);
     }
+
+    pub(crate) fn end_trial(&self, owner: &str) -> Result<(), local_vault::VaultError> {
+        local_vault::validate_operation(owner)?;
+        self.clear_matching_session(Some(owner));
+        Ok(())
+    }
+
+    fn clear_matching_session(&self, owner: Option<&str>) {
+        let mut state = self.session_route.lock().unwrap_or_else(|e| e.into_inner());
+        if owner.is_none() || state.pending.as_deref() == owner {
+            state.pending = None;
+        }
+        if owner.is_none() || state.active.as_ref().map(|r| r.operation_id.as_str()) == owner {
+            self.session.clear();
+            state.active = None;
+        }
+    }
+
     pub(crate) fn start_session(
         &self,
+        operation_id: String,
         url: &str,
         mut key: zeroize::Zeroizing<String>,
+        authorize: impl FnOnce() -> Result<(), local_vault::VaultError>,
     ) -> Result<(), local_vault::VaultError> {
         use local_vault::VaultError;
         use sha2::Digest;
+        local_vault::validate_operation(&operation_id)?;
         let parsed = url::Url::parse(url).map_err(|_| VaultError::InvalidInput)?;
         if !matches!(parsed.scheme(), "https" | "http")
             || !parsed.has_host()
@@ -86,27 +117,47 @@ impl CredentialStores {
             std::mem::take(&mut *key).into_bytes(),
             SecretPurpose::CodexApiKey,
         )?;
-        let mut route = self.session_route.lock().map_err(|_| VaultError::Busy)?;
+        {
+            let mut state = self.session_route.lock().map_err(|_| VaultError::Busy)?;
+            if state.pending.as_ref() == Some(&operation_id)
+                || state
+                    .active
+                    .as_ref()
+                    .is_some_and(|r| r.operation_id == operation_id)
+            {
+                return Err(VaultError::Stale);
+            }
+            state.pending = Some(operation_id.clone());
+        }
+        // Native probes may block. A lock, cancellation, or later trial must
+        // invalidate this admission without waiting for the probe to return.
+        let allowed = authorize();
+        let mut state = self.session_route.lock().map_err(|_| VaultError::Busy)?;
+        if state.pending.as_ref() != Some(&operation_id) {
+            return Err(VaultError::Stale);
+        }
+        state.pending = None;
+        allowed?;
         self.session.clear();
-        *route = None;
-        *route = Some((
-            sha2::Sha256::digest(url.as_bytes()).into(),
-            self.session.save(material, false)?,
-        ));
+        state.active = None;
+        state.active = Some(SessionRoute {
+            operation_id,
+            endpoint: sha2::Sha256::digest(url.as_bytes()).into(),
+            handle: self.session.save(material, false)?,
+        });
         Ok(())
     }
-
     pub(crate) fn session_key(&self, url: &str) -> Result<zeroize::Zeroizing<String>, String> {
         use sha2::Digest;
         let unavailable = || "provider_secret_unavailable".to_owned();
         let route = self.session_route.lock().map_err(|_| unavailable())?;
-        let (expected, handle) = route.as_ref().ok_or_else(unavailable)?;
-        if sha2::Sha256::digest(url.as_bytes()).as_slice() != expected {
+        let active = route.active.as_ref().ok_or_else(unavailable)?;
+        if sha2::Sha256::digest(url.as_bytes()).as_slice() != active.endpoint {
             return Err(unavailable());
         }
         self.session
             .with_material(
-                handle,
+                &active.handle,
                 SecretPurpose::CodexApiKey,
                 DecodeSecret::new(|bytes: &[u8]| {
                     std::str::from_utf8(bytes)

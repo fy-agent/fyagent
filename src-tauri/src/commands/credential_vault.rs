@@ -17,6 +17,12 @@ use std::sync::Arc;
 use tauri::State;
 use zeroize::Zeroizing;
 
+// Absent means an explicit manual clear. Reject a present null instead
+// of letting serde turn it into an unrestricted clear.
+fn expected_trial<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(
     rename_all = "camelCase",
@@ -41,7 +47,10 @@ pub(crate) enum VaultAction {
         passphrase: String,
     },
     Lock,
-    ClearSession,
+    ClearSession {
+        #[serde(default, deserialize_with = "expected_trial")]
+        expected_operation_id: Option<String>,
+    },
     SetIdle {
         seconds: u64,
     },
@@ -63,6 +72,7 @@ pub(crate) enum VaultAction {
         request: super::provider::ProviderQuickSetupRequest,
     },
     SessionOnly {
+        operation_id: String,
         base_url: String,
         api_key: String,
     },
@@ -258,21 +268,32 @@ fn act(db: &Database, request: VaultAction) -> Result<VaultOverview, E> {
                 }
             })?;
         }
-        VaultAction::SessionOnly { base_url, api_key } => {
+        VaultAction::SessionOnly {
+            operation_id,
+            base_url,
+            api_key,
+        } => {
             let key = Zeroizing::new(api_key);
-            let rows = connections(db)?;
-            SecretRouter::choose(
-                native(db)?,
-                StorageChoice::SessionOnly,
-                rows.iter()
-                    .any(|(c, _)| c.provider_id == "fyagent-v2-quick-setup-codex"),
-            )?;
             crate::services::provider_api::ensure_generic_api_allowed(&base_url, &key)
                 .map_err(|_| E::InvalidInput)?;
-            stores.start_session(&base_url, key)?;
+            stores.start_session(operation_id, &base_url, key, || {
+                let rows = connections(db)?;
+                SecretRouter::choose(
+                    native(db)?,
+                    StorageChoice::SessionOnly,
+                    rows.iter()
+                        .any(|(c, _)| c.provider_id == "fyagent-v2-quick-setup-codex"),
+                )?;
+                Ok(())
+            })?;
         }
         VaultAction::Lock => stores.lock_all(),
-        VaultAction::ClearSession => stores.clear_session(),
+        VaultAction::ClearSession {
+            expected_operation_id,
+        } => match expected_operation_id {
+            Some(id) => stores.end_trial(&id)?,
+            None => stores.clear_session(),
+        },
         VaultAction::SetIdle { seconds } => {
             if !(60..=3600).contains(&seconds) {
                 return Err(E::InvalidInput);
@@ -418,6 +439,7 @@ mod tests {
         db.provider_secrets = SecretService::new(Box::new(native.clone()));
         let url = "https://example.invalid/v1";
         let action = || VaultAction::SessionOnly {
+            operation_id: uuid::Uuid::new_v4().to_string(),
             base_url: url.into(),
             api_key: "fixture-volatile".into(),
         };
@@ -515,6 +537,36 @@ mod tests {
         }
         let manual = serde_json::from_str(r#"{"kind":"clearSession"}"#).unwrap();
         assert!(!act(&db, manual).unwrap().has_session);
+    }
+
+    #[test]
+    fn session506_cancel_lock_and_replacement_invalidate_a_pending_probe() {
+        let db = Database::memory().unwrap();
+        let stores = &db.credential_stores;
+        let url = "https://example.invalid/v1";
+        let key = || Zeroizing::new("fixture-only".to_string());
+        let start = |id: &str| stores.start_session(id.to_owned(), url, key(), || Ok(()));
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        start(&first).unwrap();
+        // Cancel a still-probing replacement. The prior trial remains active.
+        let pending =
+            stores.start_session(second.clone(), url, key(), || stores.end_trial(&second));
+        assert!(matches!(pending, Err(E::Stale)));
+        stores.end_trial(&first).unwrap();
+        assert!(!stores.has_session());
+        let pending = stores.start_session(first.clone(), url, key(), || {
+            stores.lock_all();
+            Ok(())
+        });
+        assert!(matches!(pending, Err(E::Stale)));
+        assert!(!stores.has_session());
+        let pending = stores.start_session(first.clone(), url, key(), || start(&second));
+        assert!(matches!(pending, Err(E::Stale)));
+        stores.end_trial(&first).unwrap();
+        assert!(stores.has_session());
+        stores.end_trial(&second).unwrap();
+        assert!(!stores.has_session());
     }
 
     #[test]
