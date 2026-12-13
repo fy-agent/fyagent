@@ -38,6 +38,69 @@ describe("FeatureTabs", () => {
     expect(onChange).toHaveBeenCalledWith("two");
   });
 
+  it.each(["automatic", "manual"] as const)(
+    "lets Tab enter at the selected button and leave once in %s mode",
+    async (activationMode) => {
+      const user = userEvent.setup();
+      function Demo() {
+        const [value, setValue] = useState<"long" | "daily" | "work">("daily");
+        return (
+          <>
+            <button>之前</button>
+            <FeatureTabs
+              id="memory"
+              label="记忆类型"
+              activationMode={activationMode}
+              value={value}
+              onChange={setValue}
+              options={[
+                { id: "long", label: "长期记忆" },
+                { id: "daily", label: "每日记忆" },
+                { id: "work", label: "工作台记忆" },
+              ]}
+            />
+            <button>之后</button>
+          </>
+        );
+      }
+
+      render(<Demo />);
+      const [long, daily, work] = screen.getAllByRole("tab");
+      const list = screen.getByRole("tablist");
+      // The list uses display: contents and cannot receive focus in WebKit.
+      expect(list.tabIndex).toBe(-1);
+      expect([long.tabIndex, daily.tabIndex, work.tabIndex]).toEqual([
+        -1, 0, -1,
+      ]);
+      await user.tab();
+      expect(screen.getByText("之前")).toHaveFocus();
+      await user.tab();
+      expect(daily).toHaveFocus();
+
+      await user.keyboard("{ArrowLeft}");
+      expect(long).toHaveFocus();
+      const selected = activationMode === "manual" ? daily : long;
+      expect(selected).toHaveAttribute("aria-selected", "true");
+      await user.tab();
+      expect(screen.getByText("之后")).toHaveFocus();
+      await user.tab({ shift: true });
+      expect(selected).toHaveFocus();
+
+      await user.keyboard("{ArrowRight}");
+      const next = activationMode === "manual" ? work : daily;
+      expect(next).toHaveFocus();
+      if (activationMode === "manual") await user.keyboard(" ");
+      expect(next).toHaveAttribute("aria-selected", "true");
+      await user.tab({ shift: true });
+      expect(screen.getByText("之前")).toHaveFocus();
+      await user.tab();
+      expect(next).toHaveFocus();
+      expect([long, daily, work].filter((tab) => tab.tabIndex === 0)).toEqual([
+        next,
+      ]);
+    },
+  );
+
   it("uses Radix roving focus and stable tab-panel relationships", async () => {
     const user = userEvent.setup();
 
