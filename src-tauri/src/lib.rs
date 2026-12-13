@@ -1231,13 +1231,7 @@ pub fn run() {
                     }
                     Err(e) => {
                         log::error!("旧配置导入未完成，已停止初始化。");
-                        let message = match e {
-                            crate::error::AppError::Config(ref s) if s.starts_with("同名工具") => s.as_str(),
-                            crate::error::AppError::Conflict(ref code) if code == "legacy_changed_after_publish" =>
-                                "新数据库已保存，但旧配置在最后一步发生变化。原文件已保留，请核对新改动。重试会使用刚保存的数据库。",
-                            _ => "请检查旧配置是否完整、目录是否可写，以及磁盘空间是否充足。",
-                        };
-                        if !show_migration_error_dialog(app.handle(), message) {
+                        if !show_migration_error_dialog(app.handle(), &e) {
                             std::process::exit(1);
                         }
                     }
@@ -3379,16 +3373,27 @@ fn is_chinese_locale() -> bool {
         .unwrap_or(false)
 }
 
-/// 显示迁移错误对话框
-/// 返回 true 表示用户选择重试，false 表示用户选择退出
-fn show_migration_error_dialog(app: &tauri::AppHandle, error: &str) -> bool {
-    let title = if is_chinese_locale() {
+struct MigrationNotice {
+    title: &'static str,
+    message: String,
+    action: &'static str,
+    exit: &'static str,
+}
+
+fn migration_notice(e: &crate::error::AppError, zh: bool) -> MigrationNotice {
+    let error = match e {
+                            crate::error::AppError::Config(s) if s.starts_with("同名工具") => s.as_str(),
+                            crate::error::AppError::Conflict(code) if code == "legacy_changed_after_publish" =>
+                                "新数据库已保存，但旧配置在最后一步发生变化。原文件已保留，请核对新改动。重试会使用刚保存的数据库。",
+                            _ => "请检查旧配置是否完整、目录是否可写，以及磁盘空间是否充足。",
+                        };
+    let title = if zh {
         "配置迁移失败"
     } else {
         "Migration Failed"
     };
 
-    let message = if is_chinese_locale() {
+    let message = if zh {
         format!(
             "从旧版本迁移配置时发生错误：\n\n{error}\n\n\
             您的数据尚未丢失，旧配置文件仍然保留。\n\
@@ -3406,16 +3411,24 @@ fn show_migration_error_dialog(app: &tauri::AppHandle, error: &str) -> bool {
         )
     };
 
-    let retry_text = if is_chinese_locale() {
-        "重试"
-    } else {
-        "Retry"
-    };
-    let exit_text = if is_chinese_locale() {
-        "退出"
-    } else {
-        "Exit"
-    };
+    let retry_text = if zh { "重试" } else { "Retry" };
+    let exit_text = if zh { "退出" } else { "Exit" };
+
+    MigrationNotice {
+        title,
+        message,
+        action: retry_text,
+        exit: exit_text,
+    }
+}
+
+fn show_migration_error_dialog(app: &tauri::AppHandle, e: &crate::error::AppError) -> bool {
+    let MigrationNotice {
+        title,
+        message,
+        action: retry_text,
+        exit: exit_text,
+    } = migration_notice(e, is_chinese_locale());
 
     // 使用 blocking_show 同步等待用户响应
     // OkCancelCustom: 第一个按钮（重试）返回 true，第二个按钮（退出）返回 false
@@ -3717,6 +3730,28 @@ mod tests {
     };
     use crate::codex_desktop::types::JobStage;
     use crate::database::Database;
+
+    #[test]
+    fn migration504_published_database_cannot_be_reimported_by_retrying() {
+        let error = crate::error::AppError::Conflict("legacy_changed_after_publish".into());
+        let zh = super::migration_notice(&error, true);
+        assert!(zh.message.contains("新数据库已保存"));
+        assert!(!zh.message.contains("回退") && !zh.message.contains("重新尝试迁移"));
+        assert_eq!(zh.action, "继续");
+        let en = super::migration_notice(&error, false);
+        assert!(!en.message.contains("rolling back") && !en.message.contains("migration again"));
+        assert_eq!(en.action, "Continue");
+    }
+
+    #[test]
+    fn migration504_only_show_trusted_guidance_before_publish() {
+        for zh in [true, false] {
+            let error = crate::error::AppError::Config("同名工具 /private/DO_NOT_SHOW".into());
+            let notice = super::migration_notice(&error, zh);
+            assert!(!notice.message.contains("DO_NOT_SHOW"));
+            assert_eq!(notice.action, if zh { "重试" } else { "Retry" });
+        }
+    }
 
     fn monitor_area(x: i32, width: u32) -> PhysicalMonitorWorkArea {
         PhysicalMonitorWorkArea {
