@@ -16,7 +16,8 @@ const routes = [
   "agents",
 ] as const;
 
-const links: Record<(typeof routes)[number], string[]> = {
+type Route = (typeof routes)[number];
+const links: Record<Route, [string, ...string[]]> = {
   auth: ["来源与账号"],
   models: ["模型配置"],
   skills: ["能力与权限审计"],
@@ -26,6 +27,17 @@ const links: Record<(typeof routes)[number], string[]> = {
   sessions: ["工作台", "会话"],
   agents: ["连接与能力"],
 };
+
+async function destinationLink(page: Page, route: Route) {
+  const navigation = page.getByRole("navigation");
+  const [first, ...rest] = links[route];
+  let link = navigation.getByRole("link", { name: first, exact: true });
+  for (const name of rest) {
+    await link.click();
+    link = navigation.getByRole("link", { name, exact: true });
+  }
+  return link;
+}
 
 async function installBootFixture(
   page: Page,
@@ -124,12 +136,9 @@ test("production boots all eight primary routes without initialization errors", 
   await page.goto("/#/agents");
   await expect(page.locator(".fy-agent-directory-card")).toHaveCount(8);
   for (const route of routes) {
-    for (const name of links[route]) {
-      await page
-        .getByRole("navigation")
-        .getByRole("link", { name, exact: true })
-        .click();
-    }
+    const link = await destinationLink(page, route);
+    await link.click();
+    await expect(link).toHaveAttribute("aria-current", "page");
     await expect(page.getByTestId(`${route}-page`)).toBeVisible();
   }
   await expect(
@@ -207,7 +216,7 @@ for (const cpuRate of [1, 4]) {
   test(`production navigation at ${cpuRate}x CPU cost`, async ({
     page,
   }, info) => {
-    await installRichTauriFeatureFixture(page);
+    await installBootFixture(page, "dismissed");
     const session = await page.context().newCDPSession(page);
     await session.send("Emulation.setCPUThrottlingRate", { rate: cpuRate });
     await page.goto("/#/agents");
@@ -234,15 +243,18 @@ for (const cpuRate of [1, 4]) {
     });
     for (let round = 0; round < 7; round += 1) {
       for (const route of routes) {
+        // Keep parent navigation and Playwright role resolution out of the CPU sample.
+        const destination = await destinationLink(page, route);
+        const anchor = await destination.evaluateHandle((link) => {
+          if (!(link instanceof HTMLAnchorElement))
+            throw new Error("Expected navigation link");
+          return link;
+        });
         const before = await session.send("Performance.getMetrics");
         // Measure from the synchronous activation of the same semantic NavLink
         // to the next frame after its destination's DOM is visible. Deliberately
         // excludes Playwright/OS input dispatch and does not wait for animation.
-        const frameMs = await page.evaluate(async (target) => {
-          const link = document.querySelector<HTMLAnchorElement>(
-            `.fy-side-navigation a[href="#/${target}"]`,
-          );
-          if (!link) throw new Error(`Missing navigation link: ${target}`);
+        const frameMs = await anchor.evaluate(async (link, target) => {
           const start = performance.now();
           link.click();
           return new Promise<number>((resolve, reject) => {
@@ -266,6 +278,7 @@ for (const cpuRate of [1, 4]) {
           });
         }, route);
         const after = await session.send("Performance.getMetrics");
+        await anchor.dispose();
         const delta = (name: string) =>
           1000 *
           ((after.metrics.find((metric) => metric.name === name)?.value ?? 0) -
