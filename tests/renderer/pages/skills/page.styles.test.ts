@@ -29,6 +29,25 @@ describe("Skills management layout", () => {
     );
   });
 
+  it("lets the installed list keep its stacked height below notices in short windows", () => {
+    const compact = pageCss
+      .match(/@media \(max-height: 600px\) \{([\s\S]*?)\n\}/)?.[1]
+      ?.replace(/\s+/g, " ");
+    expect(compact).toContain(
+      '.fy-skills-page:has( > .fy-feature-tab-panel > .fy-feature-workspace > .fy-split-panes[data-stacked="true"] ) { overflow-y: auto;',
+    );
+    expect(compact).toContain(
+      '.fy-feature-tab-panel[data-layout="workspace"]:has(',
+    );
+    expect(compact).toContain(".fy-feature-workspace:has(");
+    expect(compact).toContain(
+      '.fy-feature-workspace > .fy-split-panes[data-stacked="true"] { flex: 1 0 auto; overflow: visible;',
+    );
+    expect(compact).not.toMatch(
+      /!important|display:\s*none|overflow:\s*hidden|fy-matrix|fy-feature-discovery/,
+    );
+  });
+
   it("keeps the title above tabs/actions and balances the desktop three panes", () => {
     expect(pageSource).toMatch(
       /<header className="fy-feature-header">\s*<h1 className="fy-skills-page-title">Skills 管理<\/h1>\s*<FeatureTabs[\s\S]*?<div className="fy-feature-actions">/,

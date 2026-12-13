@@ -36,6 +36,29 @@
   overflow: visible;
 }
 
+/* In a short stacked layout, let the page scroll past the toolbar and
+   pending notices. SplitPanes keeps its own measured heights and list scroll. */
+@media (max-height: 600px) {
+  .fy-skills-page:has(
+    > .fy-feature-tab-panel
+      > .fy-feature-workspace
+      > .fy-split-panes[data-stacked="true"]
+  ) {
+    overflow-y: auto;
+  }
+
+  .fy-skills-page
+    > .fy-feature-tab-panel[data-layout="workspace"]:has(
+      > .fy-feature-workspace > .fy-split-panes[data-stacked="true"]
+    ),
+  .fy-skills-page
+    .fy-feature-workspace:has(> .fy-split-panes[data-stacked="true"]),
+  .fy-skills-page .fy-feature-workspace > .fy-split-panes[data-stacked="true"] {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+}
+
 .fy-skills-page .fy-feature-toolbar > .fy-feature-tabs {
   flex-wrap: wrap;
   width: auto;
