@@ -209,6 +209,14 @@ impl Database {
         self.save_provider_record(app, provider)
     }
 
+    #[cfg(test)]
+    fn init_with_import(
+        backend: Box<dyn crate::services::secret::SecretBackend>,
+        _published: bool,
+    ) -> Result<Self, AppError> {
+        Self::init_with_provider_secrets(backend)
+    }
+
     fn init_with_provider_secrets(
         backend: Box<dyn crate::services::secret::SecretBackend>,
     ) -> Result<Self, AppError> {

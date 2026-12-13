@@ -278,3 +278,50 @@ fn migration504_external_skill_store_appearance_or_changed_opt_in_stops_publicat
     assert_eq!(repos[0].name, "x");
     assert!(!repos[0].enabled);
 }
+
+fn check_published_database_change(replace: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let path = get_app_config_path();
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&extended()).unwrap()).unwrap();
+    let db = dir.join("fyagent.db");
+    let publication = Database::import_on_first_open(dir).unwrap();
+    std::fs::rename(&db, dir.join("moved.db")).unwrap();
+    let previous = if replace {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE external_notes (note TEXT);")
+            .unwrap();
+        drop(conn);
+        Some(std::fs::read(&db).unwrap())
+    } else {
+        None
+    };
+    // A late save leaves a legacy source at the old path while the user
+    // is looking at the warning. Continuing must not replay it or seed a DB.
+    let changed = br#"{"version":2}"#;
+    std::fs::write(&path, changed).unwrap();
+    let started = Database::init_with_import(
+        Box::new(crate::services::secret::MemorySecretBackend::new()),
+        publication,
+    );
+    assert!(
+        started.is_err(),
+        "must stop when the published file changed"
+    );
+    assert_eq!(std::fs::read(&db).ok(), previous);
+    assert_eq!(std::fs::read(path).unwrap(), changed);
+}
+
+#[test]
+#[serial_test::serial]
+fn migration504_do_not_recreate_a_published_database_moved_during_warning() {
+    check_published_database_change(false);
+}
+
+#[test]
+#[serial_test::serial]
+fn migration504_do_not_initialize_a_replacement_after_publication() {
+    check_published_database_change(true);
+}
