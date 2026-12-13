@@ -455,6 +455,14 @@
   }
 }
 
+.fy-palette-history {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
 .fy-cmd-input-wrap {
   position: relative;
 }

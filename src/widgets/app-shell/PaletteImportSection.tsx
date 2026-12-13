@@ -789,13 +789,11 @@ export function PaletteImportSection({
 
           {historyReceipts.length > 0 ? (
             <div className="fy-project-context-list">
-              <p>
-                {receiptState.matchedOrderId !== null
-                  ? "其他近期历史记录（非本次提交）"
-                  : "近期历史记录"}
-              </p>
+              {receiptState.matchedOrderId !== null ? (
+                <p>其他近期历史记录（非本次提交）</p>
+              ) : null}
               <ul
-                className="fy-apply-risk-list"
+                className="fy-palette-history"
                 aria-label={
                   receiptState.matchedOrderId !== null
                     ? "其他近期历史记录"
