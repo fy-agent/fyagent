@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
 
+mod legacy_mcp;
+use crate::config::legacy::LegacySkills;
 use crate::services::skill::SkillStore;
 
 /// MCP 服务器应用状态（标记应用到哪些客户端）
@@ -832,12 +834,15 @@ impl MultiAppConfig {
 
         let content =
             std::fs::read_to_string(&config_path).map_err(|e| AppError::io(&config_path, e))?;
-        Self::decode_legacy(&content)
+        Self::decode_legacy(&content, &mut LegacySkills::default())
     }
 
     /// Decode into an in-memory candidate. The original must remain untouched
     /// until the host has successfully published the complete database.
-    pub(crate) fn decode_legacy(content: &str) -> Result<Self, AppError> {
+    pub(crate) fn decode_legacy(
+        content: &str,
+        fallback: &mut LegacySkills,
+    ) -> Result<Self, AppError> {
         let config_path = get_app_config_path();
         // 先解析为 Value，以便严格判定是否为 v1 结构；
         // 满足：顶层同时包含 providers(object) + current(string)，且不包含 version/apps/mcp 关键键，即视为 v1
@@ -866,14 +871,8 @@ impl MultiAppConfig {
         let mut config: Self =
             serde_json::from_value(value).map_err(|e| AppError::json(&config_path, e))?;
         if !has_skills_in_config {
-            let path = get_app_config_dir().join("skills.json");
-            match std::fs::read_to_string(&path) {
-                Ok(s) => {
-                    config.skills =
-                        serde_json::from_str(&s).map_err(|e| AppError::json(&path, e))?
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(AppError::io(&path, e)),
+            if let Some(store) = fallback.read(get_app_config_dir().join("skills.json"))? {
+                config.skills = store;
             }
         }
         config.apps.entry("gemini".to_owned()).or_default();
@@ -1090,80 +1089,7 @@ impl MultiAppConfig {
         }
         let mut unified_servers = self.mcp.servers.clone().unwrap_or_default();
         for (app, config) in legacy {
-            for (id, entry) in &config.servers {
-                let invalid =
-                    || AppError::Config("旧配置的工具内容不完整，请在原版本中核对后重试。".into());
-                let server = entry
-                    .get("server")
-                    .filter(|v| v.is_object())
-                    .ok_or_else(invalid)?;
-                let enabled = match entry.get("enabled") {
-                    Some(v) => v.as_bool().ok_or_else(invalid)?,
-                    None => true,
-                };
-                if let Some(existing) = unified_servers.get_mut(id) {
-                    let conflicting_assignment = self.mcp.servers.as_ref().is_some_and(|all| {
-                        all.contains_key(id) && existing.apps.is_enabled_for(&app) != enabled
-                    });
-                    if existing.server != *server || conflicting_assignment {
-                        return Err(AppError::Config(
-                            "同名工具的配置或启用状态不一致。请在旧版中核对并为不同工具改名后重试。".into()
-                        ));
-                    }
-                    existing.apps.set_enabled_for(&app, enabled);
-                } else {
-                    // 首次遇到该 MCP，创建新条目
-                    let name = entry
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(id)
-                        .to_string();
-
-                    let server = server.clone();
-
-                    let description = entry
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-
-                    let homepage = entry
-                        .get("homepage")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-
-                    let docs = entry
-                        .get("docs")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-
-                    let tags = entry
-                        .get("tags")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    let mut apps = McpApps::default();
-                    apps.set_enabled_for(&app, enabled);
-
-                    unified_servers.insert(
-                        id.clone(),
-                        McpServer {
-                            id: id.clone(),
-                            name,
-                            server,
-                            apps,
-                            description,
-                            homepage,
-                            docs,
-                            tags,
-                        },
-                    );
-                }
-            }
+            legacy_mcp::collect(&self.mcp, &mut unified_servers, app, config)?;
         }
 
         self.mcp = McpRoot {

@@ -1233,6 +1233,8 @@ pub fn run() {
                         log::error!("旧配置导入未完成，已停止初始化。");
                         let message = match e {
                             crate::error::AppError::Config(ref s) if s.starts_with("同名工具") => s.as_str(),
+                            crate::error::AppError::Conflict(ref code) if code == "legacy_changed_after_publish" =>
+                                "新数据库已保存，但旧配置在最后一步发生变化。原文件已保留，请核对新改动。重试会使用刚保存的数据库。",
                             _ => "请检查旧配置是否完整、目录是否可写，以及磁盘空间是否充足。",
                         };
                         if !show_migration_error_dialog(app.handle(), message) {

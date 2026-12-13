@@ -58,3 +58,70 @@ impl LegacySource {
         Ok(())
     }
 }
+
+/// Old installations may keep their repository choices in a sibling file.
+/// Its absence also matters, but an embedded store ignores that sibling.
+#[derive(Default)]
+pub(crate) enum LegacySkills {
+    #[default]
+    Embedded,
+    Missing(PathBuf),
+    File(LegacySource),
+}
+
+impl LegacySkills {
+    pub(crate) fn read(
+        &mut self,
+        path: PathBuf,
+    ) -> Result<Option<crate::services::skill::SkillStore>, AppError> {
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self = Self::Missing(path);
+                Ok(None)
+            }
+            Err(e) => Err(AppError::io(&path, e)),
+            Ok(_) => {
+                let file = LegacySource::capture(&path)?;
+                let skills =
+                    serde_json::from_str(file.text()?).map_err(|e| AppError::json(&path, e))?;
+                *self = Self::File(file);
+                Ok(Some(skills))
+            }
+        }
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), AppError> {
+        match self {
+            Self::Embedded => Ok(()),
+            Self::Missing(path) => match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(AppError::Conflict("config_external_change".into())),
+            },
+            Self::File(file) => file.verify(),
+        }
+    }
+}
+
+impl LegacySource {
+    /// Stage and flush before rereading the inputs. No further serialization
+    /// or copy is allowed between the final source checks and publication.
+    pub(crate) fn install_database(
+        &self,
+        data: &[u8],
+        verify: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let path = self.path.with_file_name("fyagent.db");
+        let dir = path.parent().ok_or_else(invalid_path)?;
+        validate_user_file_path(&path)?;
+        let parent = Parent::open(dir, false)?;
+        let staged = stage_at(&path, data, true, parent, None, None)?;
+        let publish = || {
+            staged.verify()?;
+            verify()?;
+            self.verify()?;
+            publish_new(&staged.tmp, &path, &staged.parent)?;
+            staged.sync_directory()
+        };
+        publish().inspect_err(|_| staged.cleanup())
+    }
+}

@@ -1,7 +1,7 @@
 //! The live pathname is the commit marker. An interrupted stage can never
 //! suppress the next import, and the publish operation cannot replace a DB.
 use super::*;
-use crate::config::{self, legacy::LegacySource};
+use crate::config::legacy::{LegacySkills, LegacySource};
 use std::{fs, path::Path};
 
 fn absent(path: &Path) -> Result<bool, AppError> {
@@ -45,7 +45,8 @@ impl Database {
     ) -> Result<(), AppError> {
         require_empty_target(dir)?;
         let source = LegacySource::capture(&dir.join("config.json"))?;
-        let config = MultiAppConfig::decode_legacy(source.text()?)?;
+        let mut skills = LegacySkills::default();
+        let config = MultiAppConfig::decode_legacy(source.text()?, &mut skills)?;
         let stage = tempfile::Builder::new()
             .prefix(".fyagent-import-")
             .tempdir_in(dir)
@@ -65,9 +66,13 @@ impl Database {
             .map_err(|(_, e)| AppError::Database(e.to_string()))?;
         Self::verify_binary_snapshot(&path, crate::database::SCHEMA_VERSION)?;
         let bytes = zeroize::Zeroizing::new(fs::read(&path).map_err(|e| AppError::io(&path, e))?);
-        source.verify()?;
-        require_empty_target(dir)?;
-        config::create_private_file(&dir.join("fyagent.db"), &bytes)?;
+        source.install_database(&bytes, || {
+            require_empty_target(dir)?;
+            skills.verify()
+        })?;
+        if skills.verify().is_err() || source.verify().is_err() {
+            return Err(AppError::Conflict("legacy_changed_after_publish".into()));
+        }
         // A crash or an archive collision here leaves a *complete* live DB.
         // The next startup must use it instead of replaying the legacy input.
         if source.archive().is_err() {

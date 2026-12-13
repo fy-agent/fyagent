@@ -212,6 +212,12 @@ impl Database {
             ).map_err(|e| AppError::Database(format!("Migrate skill repo failed: {e}")))?;
         }
 
+        // The decoder already supplies the default store when no choices
+        // exist. An explicit empty list means the user removed every repo.
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('default_skill_repos_initialized', 'true')",
+            [],
+        )?;
         Ok(())
     }
 
