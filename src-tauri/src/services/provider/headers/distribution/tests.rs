@@ -589,6 +589,16 @@ fn claude_saved_and_active_custom_headers_are_not_silently_dropped_or_retained()
         verify(destination(), HeaderSide::Target);
         current.id = "unrelated".into();
         assert!(preview(&current).can_write_direct());
+        put_live(
+            &path,
+            r#"{"env":{"ANTHROPIC_CUSTOM_HEADERS":"X-A: private-canary"},"env":{}}"#,
+        );
+        assert!(!destination().can_write_direct());
+        put_live(
+            &path,
+            r#"{"env":{"ANTHROPIC_CUSTOM_HEADERS":"   ","OTHER":"unrelated"}}"#,
+        );
+        assert!(destination().can_write_direct());
         for invalid in [json!("private-canary"), json!(["private-canary"])] {
             put_live(
                 &path,

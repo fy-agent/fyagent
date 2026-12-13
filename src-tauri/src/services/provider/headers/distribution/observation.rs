@@ -122,6 +122,31 @@ pub(super) fn read_provider(
                 native_headers(facts, config)?;
             }
         }
+        if app == BatchSetupTargetId::Claude {
+            if let Some(provider) = provider {
+                let saved = ClaudeSettings::deserialize(&provider.settings_config)
+                    .map_err(|_| HeaderCode::ExternalConflict)?;
+                saved.observe(facts)?;
+            }
+            // Model overview selects the current DB provider. The single live
+            // file belongs to that source, and every quick setup patches it.
+            if facts.side == HeaderSide::Target
+                || db
+                    .get_current_provider(app.as_str())
+                    .map_err(|_| HeaderCode::Storage)?
+                    .as_deref()
+                    == Some(id)
+            {
+                if let Some(bytes) =
+                    crate::config::read_user_file(&crate::config::get_claude_settings_path())
+                        .map_err(|_| HeaderCode::Storage)?
+                {
+                    let live: ClaudeSettings = serde_json::from_slice(&Zeroizing::new(bytes))
+                        .map_err(|_| HeaderCode::ExternalConflict)?;
+                    live.observe(facts)?;
+                }
+            }
+        }
         if app == BatchSetupTargetId::Omp {
             let found = crate::omp_config::observe_header_names(id, |name| facts.external(name))
                 .map_err(|_| HeaderCode::ExternalConflict)?;
@@ -183,6 +208,31 @@ pub(super) fn read_provider(
         }
     }
     Ok(())
+}
+
+// Deserialize only the header field. Other environment values may be
+// credentials and must never be copied into the projection.
+#[derive(Deserialize)]
+struct ClaudeSettings {
+    #[serde(default)]
+    env: ClaudeHeaderEnv,
+}
+
+#[derive(Default, Deserialize)]
+struct ClaudeHeaderEnv {
+    #[serde(default, rename = "ANTHROPIC_CUSTOM_HEADERS")]
+    headers: String,
+}
+
+impl ClaudeSettings {
+    fn observe(self, facts: &mut Facts) -> Result<(), HeaderError> {
+        let headers = Zeroizing::new(self.env.headers);
+        for line in headers.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let (name, _) = line.split_once(':').ok_or(HeaderCode::ExternalConflict)?;
+            facts.external(name.trim());
+        }
+        Ok(())
+    }
 }
 
 fn opencode_entries(facts: &mut Facts, root: &Value, id: &str) -> Result<(), HeaderError> {
