@@ -638,3 +638,35 @@ fn gate507_exit_conflict_keeps_the_repair_path_until_verified() {
     assert!(subscription::binding_state(state).unwrap().is_none());
     assert!(!gate::disconnect(state, "workbuddy").unwrap().restored);
 }
+
+#[test]
+#[serial]
+fn gate507_live_projection_cannot_claim_an_unresolved_exchange_is_active() {
+    use crate::services::experimental_subscriptions as gate;
+    use crate::services::workbuddy::subscription::workbuddy_subscription_auth_for_test;
+    let fixture = subscription_plan_fixture();
+    let state = &fixture.state;
+    let plan = ChangePlanService::plan_workbuddy_subscription(state, fixture.request()).unwrap();
+    let _ = apply(state, &plan, plan.created_at);
+    let auth = workbuddy_subscription_auth_for_test().unwrap();
+    let rows = || serde_json::to_value(gate::bindings(state).unwrap()).unwrap();
+    assert_eq!(rows()[0]["status"], "active");
+    let proxy = || {
+        state
+            .db
+            .managed_auth_list_all_credentials()
+            .unwrap()
+            .into_iter()
+            .find(|row| crate::services::managed_auth::proxy_credential_ready(&row.credential))
+            .unwrap()
+            .credential
+    };
+    auth.simulate_unknown_proxy_exchange(proxy(), "synthetic-access");
+    assert!(crate::services::managed_auth::proxy_credential_ready(
+        &proxy()
+    ));
+    assert_eq!(rows()[0]["status"], "unknown");
+    assert!(gate::pause(state, "workbuddy").unwrap().paused);
+    assert_eq!(rows()[0]["status"], "paused");
+    assert!(gate::disconnect(state, "workbuddy").unwrap().restored);
+}

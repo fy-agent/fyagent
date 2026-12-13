@@ -1320,3 +1320,32 @@ fn gate507_previous_restore_also_retires_this_targets_consent() {
         .unwrap();
     assert!(gate::require(&state.db, &selected.identity_id, "opencode", Some(&id)).is_err());
 }
+
+#[test]
+#[serial]
+fn gate507_opencode_unresolved_refresh_keeps_the_projection_but_is_not_active() {
+    use crate::services::experimental_subscriptions as gate;
+    let (_home, _guard, state, auth) = fixture();
+    let selected = seed_provider(&auth, "selected", ManagedAuthProvider::Openai);
+    let consent = grant(&state, &selected.identity_id, "opencode");
+    let (path, original, _, _) = write_native();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    ephemeral(&runtime, &state);
+    ProviderService::bind_opencode_managed_proxy(
+        &state,
+        &auth,
+        consented_bind_request(&selected.identity_id, "selected-model", &consent),
+    )
+    .unwrap();
+    let projected = std::fs::read(&path).unwrap();
+    let rows = || serde_json::to_value(gate::bindings(&state).unwrap()).unwrap();
+    assert_eq!(rows()[0]["status"], "active");
+    auth.simulate_unknown_proxy_exchange(selected, "synthetic-access-selected");
+    assert_eq!(rows()[0]["status"], "unknown");
+    assert_eq!(std::fs::read(&path).unwrap(), projected);
+    assert!(gate::pause(&state, "opencode").unwrap().paused);
+    assert_eq!(rows()[0]["status"], "paused");
+    assert!(gate::disconnect(&state, "opencode").unwrap().restored);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
