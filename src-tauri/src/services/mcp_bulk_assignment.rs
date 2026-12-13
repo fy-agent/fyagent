@@ -273,6 +273,8 @@ pub(crate) fn observe(
                         && mcp::source_server_is_enabled(&live.server))
                         != enabled
                         || !(mcp::server_specs_are_equivalent(&server.server, &live.server)
+                            || (target == McpTargetId::Gemini
+                                && mcp::gemini_import_matches(&server.server, &live.server))
                             || (target == McpTargetId::Codex
                                 && mcp::codex_import_matches(&server.server, &live.server)))
                 }
