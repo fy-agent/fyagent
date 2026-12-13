@@ -15,6 +15,10 @@ pub(crate) struct ManagedAuthRepository {
 }
 
 impl ManagedAuthRepository {
+    pub(crate) fn database(&self) -> &Database {
+        &self.db
+    }
+
     pub(crate) fn new(db: Arc<Database>) -> Self {
         Self { db }
     }

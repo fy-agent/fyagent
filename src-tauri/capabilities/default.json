@@ -27,6 +27,7 @@
     "allow-change-snapshots",
     "allow-batch-assignment",
     "allow-mcp-runtime-check",
+    "allow-experimental-subscriptions",
     "allow-config-pack",
     "allow-session-migration",
     "allow-model-management-loop",

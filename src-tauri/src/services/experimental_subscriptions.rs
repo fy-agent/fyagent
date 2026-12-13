@@ -1,0 +1,336 @@
+//! Experimental subscription consent is scoped to a native account, consumer,
+//! adapter, permission set, risk disclosure and this installation. An API key or
+//! a vendor's own login never enters this path.
+use super::managed_auth::{CredentialPurpose, CredentialStatus, ManagedAuthConsumer, RefreshOwner};
+use crate::{database::Database, provider::Provider};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Manager};
+use uuid::Uuid;
+
+pub(crate) const BLOCKED: &str = "experimental_subscription_policy_blocked";
+const KEY: &str = "experimental_subscription_ledger_v1";
+const RISK: &str = "2026-12-13.1";
+const SCOPE: &str = "managed_proxy/v1:catalog,configure,local_forward";
+const TARGETS: [&str; 5] = ["codex", "claude", "grokbuild", "opencode", "workbuddy"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Policy {
+    OptInWithConsent,
+    PausedByMaintainer,
+    HardBlocked,
+}
+
+fn policy(db: &Database, provider: &str, target: &str) -> Policy {
+    if !matches!(provider, "openai" | "xai") || !TARGETS.contains(&target) {
+        return Policy::HardBlocked;
+    }
+    // Only a native policy flag can pause a capability. This is re-read at
+    // dispatch as well as at bind time. A malformed flag must not opt in.
+    match db.get_setting(&format!(
+        "experimental_subscription_pause_v1:{provider}:{target}"
+    )) {
+        Ok(None) => Policy::OptInWithConsent,
+        _ => Policy::PausedByMaintainer,
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Capability {
+    provider: &'static str,
+    target: &'static str,
+    policy: Policy,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Snapshot {
+    visible: bool,
+    risk_version: &'static str,
+    capabilities: Vec<Capability>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Accept {
+    provider: String,
+    target: String,
+    account_id: String,
+    risk_version: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Accepted {
+    pub(crate) consent_id: String,
+    risk_version: &'static str,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ModelScope {
+    pub(crate) target: String,
+    pub(crate) consent_id: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ledger {
+    visible: bool,
+    records: Vec<Record>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    id: String,
+    provider: String,
+    target: String,
+    subject: String,
+    risk_version: String,
+    risk_hash: String,
+    accepted_at: i64,
+    revoked_at: Option<i64>,
+}
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+fn ledger(db: &Database) -> Result<(Option<String>, Ledger)> {
+    let raw = db.get_setting(KEY).map_err(|_| BLOCKED)?;
+    let value = match &raw {
+        Some(v) => serde_json::from_str(v).map_err(|_| BLOCKED)?,
+        None => Ledger::default(),
+    };
+    Ok((raw, value))
+}
+
+fn update(db: &Database, edit: impl FnOnce(&mut Ledger)) -> Result<()> {
+    let (old, mut next) = ledger(db)?;
+    edit(&mut next);
+    let json = serde_json::to_string(&next).map_err(|_| BLOCKED)?;
+    db.exchange_subscription_ledger(old.as_deref(), &json)
+        .map_err(|_| BLOCKED)?;
+    if db.get_setting(KEY).map_err(|_| BLOCKED)?.as_deref() != Some(&json) {
+        return Err(BLOCKED);
+    }
+    Ok(())
+}
+
+fn snapshot(db: &Database) -> Result<Snapshot> {
+    let visible = ledger(db)?.1.visible;
+    let mut capabilities = vec![];
+    for provider in ["openai", "xai"] {
+        for target in TARGETS {
+            capabilities.push(Capability {
+                provider,
+                target,
+                policy: policy(db, provider, target),
+            });
+        }
+    }
+    Ok(Snapshot {
+        visible,
+        risk_version: RISK,
+        capabilities,
+    })
+}
+
+fn set_visible(db: &Database, visible: bool) -> Result<Snapshot> {
+    if visible {
+        db.ensure_route_incarnation().map_err(|_| BLOCKED)?;
+    }
+    update(db, |ledger| {
+        ledger.visible = visible;
+        if !visible {
+            revoke(ledger, |_| true);
+        }
+    })?;
+    snapshot(db)
+}
+
+fn revoke(ledger: &mut Ledger, select: impl Fn(&Record) -> bool) {
+    let now = chrono::Utc::now().timestamp_millis();
+    for row in &mut ledger.records {
+        if row.revoked_at.is_none() && select(row) {
+            row.revoked_at = Some(now);
+        }
+    }
+}
+pub(crate) fn revoke_target(db: &Database, target: &str) -> Result<()> {
+    update(db, |ledger| revoke(ledger, |row| row.target == target))
+}
+
+fn digest(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+fn risk_hash() -> String {
+    digest(&format!("{SCOPE}\0{RISK}"))
+}
+
+#[derive(Clone, Copy)]
+enum Account<'a> {
+    Identity(&'a str),
+    Legacy(&'a str),
+}
+
+// Read only non-secret account metadata. Do not resolve a vault entry, start
+// a listener or create a proxy key while checking the user's selection.
+fn subject(db: &Database, provider: &str, account: Account<'_>) -> Result<String> {
+    let incarnation = db.route_incarnation().map_err(|_| BLOCKED)?;
+    let mut rows = db
+        .managed_auth_list_all_credentials()
+        .map_err(|_| BLOCKED)?
+        .into_iter()
+        .filter(|row| {
+            let c = &row.credential;
+            c.provider.as_str() == provider
+                && c.purpose == CredentialPurpose::ProxyUpstream
+                && c.consumer == Some(ManagedAuthConsumer::FyagentProxy)
+                && c.status == CredentialStatus::Ready
+                && c.refresh_owner == RefreshOwner::Fyagent
+                && match account {
+                    Account::Identity(id) => id == row.identity.identity_id,
+                    Account::Legacy(id) => id == c.legacy_account_id,
+                }
+        });
+    let row = rows.next().ok_or("account_unavailable")?;
+    if rows.next().is_some() {
+        return Err(BLOCKED);
+    }
+    Ok(digest(&format!(
+        "{incarnation}\0{}\0{}\0{}",
+        row.identity.identity_id, row.credential.credential_id, row.credential.legacy_account_id
+    )))
+}
+
+fn accept(db: &Database, request: Accept) -> Result<Accepted> {
+    let Accept {
+        provider,
+        target,
+        account_id,
+        risk_version,
+    } = request;
+    if risk_version != RISK {
+        return Err("risk_version_mismatch");
+    }
+    if !ledger(db)?.1.visible || policy(db, &provider, &target) != Policy::OptInWithConsent {
+        return Err(BLOCKED);
+    }
+    let subject = subject(db, &provider, Account::Identity(&account_id))?;
+    let id = Uuid::new_v4().to_string();
+    let row = Record {
+        id: id.clone(),
+        provider,
+        target: target.clone(),
+        subject,
+        risk_version,
+        risk_hash: risk_hash(),
+        accepted_at: chrono::Utc::now().timestamp_millis(),
+        revoked_at: None,
+    };
+    update(db, |ledger| {
+        if !ledger.visible {
+            return;
+        }
+        revoke(ledger, |old| {
+            old.target == row.target && old.provider == row.provider && old.subject == row.subject
+        });
+        ledger.records.push(row);
+    })?;
+    require(db, &account_id, &target, Some(&id))?;
+    Ok(Accepted {
+        consent_id: id,
+        risk_version: RISK,
+    })
+}
+
+fn permits(
+    db: &Database,
+    target: &str,
+    account: Account<'_>,
+    provider: Option<&str>,
+    consent: Option<&str>,
+) -> Result<String> {
+    let (_, ledger) = ledger(db)?;
+    if !ledger.visible || !TARGETS.contains(&target) {
+        return Err(BLOCKED);
+    }
+    for row in ledger.records.iter().rev() {
+        if row.target != target
+            || row.revoked_at.is_some()
+            || row.risk_version != RISK
+            || row.risk_hash != risk_hash()
+            || provider.is_some_and(|p| p != row.provider)
+            || consent.is_some_and(|id| id != row.id)
+            || policy(db, &row.provider, target) != Policy::OptInWithConsent
+        {
+            continue;
+        }
+        if subject(db, &row.provider, account).is_ok_and(|s| s == row.subject) {
+            return Ok(row.provider.clone());
+        }
+    }
+    Err(BLOCKED)
+}
+
+pub(crate) fn require(
+    db: &Database,
+    account: &str,
+    target: &str,
+    consent: Option<&str>,
+) -> Result<String> {
+    let consent = consent.ok_or(BLOCKED)?;
+    permits(db, target, Account::Identity(account), None, Some(consent))
+}
+
+pub(crate) fn allowed(db: &Database, target: &str, provider: &Provider) -> bool {
+    if !provider.uses_subscription_proxy() {
+        return true;
+    }
+    let (kind, source) = if provider.is_xai_oauth() {
+        ("xai_oauth", "xai")
+    } else {
+        ("codex_oauth", "openai")
+    };
+    provider
+        .meta
+        .as_ref()
+        .and_then(|m| m.managed_account_id_for(kind))
+        .is_some_and(|id| permits(db, target, Account::Legacy(&id), Some(source), None).is_ok())
+}
+pub(crate) fn workbuddy_allowed(db: &Database, account: &str, provider: &str) -> bool {
+    permits(
+        db,
+        "workbuddy",
+        Account::Identity(account),
+        Some(provider),
+        None,
+    )
+    .is_ok()
+}
+
+async fn with_db<T: Send + 'static>(
+    app: AppHandle,
+    run: impl FnOnce(&Database) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.try_state::<crate::store::AppState>().ok_or(BLOCKED)?;
+        run(&state.db)
+    })
+    .await
+    .map_err(|_| BLOCKED)?
+}
+#[tauri::command]
+pub(crate) async fn get_experimental_subscriptions(app_handle: AppHandle) -> Result<Snapshot> {
+    with_db(app_handle, snapshot).await
+}
+#[tauri::command]
+pub(crate) async fn set_experimental_subscriptions_visible(
+    app_handle: AppHandle,
+    visible: bool,
+) -> Result<Snapshot> {
+    with_db(app_handle, move |db| set_visible(db, visible)).await
+}
+#[tauri::command]
+pub(crate) async fn accept_experimental_subscription(
+    app_handle: AppHandle,
+    request: Accept,
+) -> Result<Accepted> {
+    with_db(app_handle, move |db| accept(db, request)).await
+}

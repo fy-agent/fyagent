@@ -2056,6 +2056,11 @@ impl RequestForwarder {
             }
 
             // Codex OAuth 特殊处理：从 CodexOAuthManager 获取真实 access_token
+            if !self.router.allows_source(app_type.as_str(), provider) {
+                return Err(ProxyError::AuthError(
+                    crate::services::experimental_subscriptions::BLOCKED.into(),
+                ));
+            }
             if auth.strategy == AuthStrategy::CodexOAuth {
                 #[cfg(test)]
                 let fixture = xai_integration_fixture(&provider.id);

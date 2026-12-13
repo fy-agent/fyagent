@@ -8207,6 +8207,16 @@ impl ProviderService {
             .get(id)
             .ok_or_else(|| AppError::Message(format!("供应商 {id} 不存在")))?;
 
+        if !crate::services::experimental_subscriptions::allowed(
+            &state.db,
+            app_type.as_str(),
+            _provider,
+        ) {
+            return Err(AppError::Message(
+                crate::services::experimental_subscriptions::BLOCKED.into(),
+            ));
+        }
+
         // Resolve before backfill/current-provider mutations, including the
         // reserved quick-setup provider whose source validation differs.
         ProviderCredentials::resolve(&state.db, app_type.as_str(), _provider)?;

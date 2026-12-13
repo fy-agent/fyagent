@@ -15,6 +15,7 @@ fn subscription_plan_fixture() -> Fixture {
 
 fn request(account_id: &str) -> SaveWorkBuddySubscriptionRequest {
     SaveWorkBuddySubscriptionRequest {
+        consent_id: None,
         account_id: account_id.into(),
         model_id: "probe-model".into(),
         expected_revision: None,

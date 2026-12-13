@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-experimental-subscriptions"
+description = "Read native subscription policy, show experimental controls and consent to one reviewed account and target."
+commands.allow = ["get_experimental_subscriptions", "set_experimental_subscriptions_visible", "accept_experimental_subscription"]

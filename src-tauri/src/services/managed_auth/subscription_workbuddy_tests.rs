@@ -1578,6 +1578,7 @@ fn subscription_workbuddy_generic_bind_rejects_workbuddy_target() {
             &state,
             &auth,
             BindXaiManagedRequest {
+                consent_id: None,
                 app: app.into(),
                 account_id: selected.identity_id.clone(),
                 model_id: "probe-model".into(),

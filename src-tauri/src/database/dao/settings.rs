@@ -52,6 +52,34 @@ impl Database {
     }
 
     /// 获取设置值
+    /// Atomic consent updates from native commands only. An in-flight approval
+    /// cannot overwrite a simultaneous revoke or a change from another process.
+    pub(crate) fn exchange_subscription_ledger(
+        &self,
+        old: Option<&str>,
+        next: &str,
+    ) -> Result<(), AppError> {
+        let key = "experimental_subscription_ledger_v1";
+        let conn = lock_conn!(self.conn);
+        let changed = if let Some(old) = old {
+            conn.execute(
+                "UPDATE settings SET value=?1 WHERE key=?2 AND value=?3",
+                params![next, key, old],
+            )?
+        } else {
+            conn.execute(
+                "INSERT OR IGNORE INTO settings(key,value) VALUES(?1,?2)",
+                params![key, next],
+            )?
+        };
+        if changed != 1 {
+            return Err(AppError::Conflict(
+                "experimental_subscription_policy_blocked".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, AppError> {
         let conn = lock_conn!(self.conn);
         let mut stmt = conn

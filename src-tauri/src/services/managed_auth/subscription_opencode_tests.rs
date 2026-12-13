@@ -9,6 +9,7 @@ fn revision() -> Option<String> {
 
 pub(super) fn bind_request(identity: &str, model: &str) -> BindOpenCodeManagedProxyRequest {
     BindOpenCodeManagedProxyRequest {
+        consent_id: None,
         account_id: identity.into(),
         model_id: model.into(),
         expected_revision: revision(),
@@ -897,6 +898,7 @@ fn subscription_opencode_invalid_admission_backup_and_commit_failures_do_not_mut
                 &state,
                 &auth,
                 BindOpenCodeManagedProxyRequest {
+                    consent_id: None,
                     account_id: account,
                     model_id: model,
                     expected_revision
@@ -970,6 +972,7 @@ fn subscription_opencode_concurrent_revision_admission_only_commits_one_selectio
                 &state,
                 &auth,
                 BindOpenCodeManagedProxyRequest {
+                    consent_id: None,
                     account_id: account,
                     model_id: model.into(),
                     expected_revision: revision,

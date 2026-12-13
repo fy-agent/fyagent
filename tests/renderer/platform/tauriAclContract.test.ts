@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(226);
+    expect(renderer.commands.size).toBe(229);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -267,6 +267,13 @@ describe("Native ACL contract", () => {
         "undo_change_snapshot",
         "preview_legacy_snapshot_cleanup",
         "confirm_legacy_snapshot_cleanup",
+      ]),
+    );
+    expect(permissions.get("allow-experimental-subscriptions")).toEqual(
+      new Set([
+        "get_experimental_subscriptions",
+        "set_experimental_subscriptions_visible",
+        "accept_experimental_subscription",
       ]),
     );
     expect(permissions.get("allow-mcp-runtime-check")).toEqual(

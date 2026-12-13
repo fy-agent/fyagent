@@ -107,6 +107,7 @@ fn seed_provider(
 
 fn request(app: &str, identity: &str) -> BindXaiManagedRequest {
     BindXaiManagedRequest {
+        consent_id: None,
         app: app.into(),
         account_id: identity.into(),
         model_id: "grok-build".into(),

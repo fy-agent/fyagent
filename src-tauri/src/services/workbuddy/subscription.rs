@@ -411,6 +411,15 @@ pub(crate) fn admit_record<B: SecretBackend>(
     auth: &ManagedAuthService<B>,
     record: &WorkBuddySubscriptionRecord,
 ) -> Result<WorkBuddyAccountAdmission, WorkBuddySubscriptionError> {
+    if !crate::services::experimental_subscriptions::workbuddy_allowed(
+        auth.repository.database(),
+        &record.account_id,
+        &record.provider,
+    ) {
+        return Err(WorkBuddySubscriptionError::new(
+            WorkBuddySubscriptionErrorCode::ExperimentalSubscriptionPolicyBlocked,
+        ));
+    }
     if !record.is_servable() {
         return Err(unavailable());
     }
@@ -637,6 +646,17 @@ pub(crate) fn prepare_subscription(
     state: &AppState,
     request: super::types::SaveWorkBuddySubscriptionRequest,
 ) -> Result<SubscriptionDraft, WorkBuddySubscriptionError> {
+    crate::services::experimental_subscriptions::require(
+        &state.db,
+        &request.account_id,
+        "workbuddy",
+        request.consent_id.as_deref(),
+    )
+    .map_err(|_| {
+        WorkBuddySubscriptionError::new(
+            WorkBuddySubscriptionErrorCode::ExperimentalSubscriptionPolicyBlocked,
+        )
+    })?;
     validate_account_id(&request.account_id)?;
     validate_model_id(&request.model_id)?;
     let admitted = admit_from_state(state, &request.account_id)?;
@@ -720,6 +740,17 @@ pub(crate) fn validate_subscription_draft(
     state: &AppState,
     draft: &SubscriptionDraft,
 ) -> Result<(), WorkBuddySubscriptionError> {
+    crate::services::experimental_subscriptions::require(
+        &state.db,
+        &draft.request.account_id,
+        "workbuddy",
+        draft.request.consent_id.as_deref(),
+    )
+    .map_err(|_| {
+        WorkBuddySubscriptionError::new(
+            WorkBuddySubscriptionErrorCode::ExperimentalSubscriptionPolicyBlocked,
+        )
+    })?;
     if state
         .db
         .get_workbuddy_subscription_binding()
@@ -1081,6 +1112,7 @@ pub(crate) mod plan_tests {
 
         pub(crate) fn request(&self) -> super::super::types::SaveWorkBuddySubscriptionRequest {
             super::super::types::SaveWorkBuddySubscriptionRequest {
+                consent_id: None,
                 account_id: self.account_id.clone(),
                 model_id: "probe-model".into(),
                 expected_revision: None,

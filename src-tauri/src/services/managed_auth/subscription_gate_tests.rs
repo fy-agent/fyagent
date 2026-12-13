@@ -29,7 +29,7 @@ fn gate507_suggestions_do_not_open_an_account_before_consent() {
     let other = seed(&auth, "other");
     let reads = memory.operation_count();
     let results = [first, other].map(|credential| {
-        futures::executor::block_on(auth.fetch_xai_models(&credential.identity_id))
+        futures::executor::block_on(auth.fetch_xai_models(&credential.identity_id, None))
             .map(|models| models.len())
     });
     assert_eq!(

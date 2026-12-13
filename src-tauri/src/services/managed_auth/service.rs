@@ -478,7 +478,18 @@ where
     pub(crate) async fn fetch_xai_models(
         &self,
         account_id: &str,
+        scope: Option<crate::services::experimental_subscriptions::ModelScope>,
     ) -> Result<Vec<crate::services::model_fetch::FetchedModel>, String> {
+        let scope = scope.ok_or(crate::services::experimental_subscriptions::BLOCKED)?;
+        if crate::services::experimental_subscriptions::require(
+            self.repository.database(),
+            account_id,
+            &scope.target,
+            Some(&scope.consent_id),
+        )? != "xai"
+        {
+            return Err(crate::services::experimental_subscriptions::BLOCKED.into());
+        }
         self.xai_proxy_account(account_id)
             .map_err(|_| "Grok subscription account is unavailable".to_string())?;
         // The official CLI documents this routing alias, not an entitlement

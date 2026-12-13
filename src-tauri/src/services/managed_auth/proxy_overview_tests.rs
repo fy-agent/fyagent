@@ -105,6 +105,7 @@ fn subscription_overview_observes_nondefault_and_default_accounts_independently(
                 &state,
                 &auth,
                 BindManagedProxyRequest {
+                    consent_id: None,
                     app: app.into(),
                     account_id: account.identity_id.clone(),
                     model_id: if provider == ManagedAuthProvider::Openai {

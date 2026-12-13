@@ -197,6 +197,7 @@ mod tests {
 /// Closed failures for the subscription route. Display is the code only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkBuddySubscriptionErrorCode {
+    ExperimentalSubscriptionPolicyBlocked,
     Stale,
     RecoveryRequired,
     InvalidRequest,
@@ -214,6 +215,9 @@ pub enum WorkBuddySubscriptionErrorCode {
 impl WorkBuddySubscriptionErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ExperimentalSubscriptionPolicyBlocked => {
+                "experimental_subscription_policy_blocked"
+            }
             Self::Stale => "stale",
             Self::RecoveryRequired => "recovery_required",
             Self::InvalidRequest => "invalid_request",
@@ -231,6 +235,7 @@ impl WorkBuddySubscriptionErrorCode {
 
     pub const fn http_status(self) -> u16 {
         match self {
+            Self::ExperimentalSubscriptionPolicyBlocked => 403,
             Self::Stale => 409,
             Self::RecoveryRequired => 500,
             Self::InvalidRequest | Self::ModelMismatch => 400,

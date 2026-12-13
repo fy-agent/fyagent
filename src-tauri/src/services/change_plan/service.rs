@@ -272,6 +272,16 @@ impl ChangePlanService {
         }
 
         let _provider_guard = ProviderService::lock_provider_mutation(state, &AppType::Codex);
+        if let Some(provider) = state
+            .db
+            .get_provider_by_id(target_provider_id, "codex")
+            .map_err(|_| ChangePlanErrorCode::InvalidTarget)?
+        {
+            if !crate::services::experimental_subscriptions::allowed(&state.db, "codex", &provider)
+            {
+                return Err(ChangePlanErrorCode::InvalidTarget);
+            }
+        }
         let adapter = CodexProviderSwitchAdapter::for_plan(state, target_provider_id);
         let inspection = adapter.inspect()?;
         let secret_capability = inspection.secret_capability;

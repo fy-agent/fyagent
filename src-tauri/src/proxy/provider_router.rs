@@ -60,11 +60,23 @@ impl ProviderRouter {
     /// 同 [`Self::select_providers`]，正在用的那家由调用方给出：处理请求时上下文已经读过
     /// 一次（要读 `live-state.json` 和这一行），不用每个请求再读一遍，两处用的也一定是
     /// 同一家。
+    pub(super) fn allows_source(&self, app: &str, provider: &Provider) -> bool {
+        crate::services::experimental_subscriptions::allowed(&self.db, app, provider)
+    }
+
     pub async fn select_providers_with_current(
         &self,
         app_type: &str,
         current_provider: Option<Provider>,
     ) -> Result<Vec<Provider>, AppError> {
+        if current_provider
+            .as_ref()
+            .is_some_and(|p| !self.allows_source(app_type, p))
+        {
+            return Err(AppError::Message(
+                crate::services::experimental_subscriptions::BLOCKED.into(),
+            ));
+        }
         if app_type == "opencode" {
             let config = self.db.get_proxy_config_for_app(app_type).await?;
             return current_provider
