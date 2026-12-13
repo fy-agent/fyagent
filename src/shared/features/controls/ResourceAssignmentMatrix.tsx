@@ -23,6 +23,7 @@ export interface ResourceMatrixItem {
 }
 
 export interface ResourceMatrixDraftEntry {
+  readonly verifyOnly?: boolean;
   readonly enabled: boolean;
   readonly identity?: string;
 }
@@ -32,6 +33,7 @@ export type ResourceMatrixDraft = Readonly<
 >;
 
 export interface ResourceMatrixChange {
+  readonly verifyOnly?: boolean;
   readonly itemId: string;
   readonly itemName: string;
   readonly targetId: string;
@@ -41,6 +43,7 @@ export interface ResourceMatrixChange {
 }
 
 export interface ResourceMatrixFailedChange {
+  readonly verifyOnly?: boolean;
   readonly itemId: string;
   readonly itemName?: string;
   readonly targetId: string;
@@ -105,7 +108,6 @@ export function resolvePendingMatrixChanges(
       }
       const entry = draft[key];
       const currentEnabled = Boolean(item.apps[target.id]);
-      if (currentEnabled === entry.enabled) continue;
       const identity = entry.identity ?? item.identity;
       list.push({
         itemId: item.id,
@@ -113,6 +115,9 @@ export function resolvePendingMatrixChanges(
         targetId: target.id,
         targetLabel: target.label,
         enabled: entry.enabled,
+        ...(entry.verifyOnly || currentEnabled === entry.enabled
+          ? { verifyOnly: true }
+          : {}),
         ...(identity !== undefined ? { identity } : {}),
       });
     }
@@ -474,13 +479,23 @@ export function ResourceAssignmentMatrix({
       const pendingCount = allFailed.filter(
         (entry) => entry.pendingVerification,
       ).length;
+      const verifyOnlyKeys = new Set<string>();
+      const skippedItems = outcome.skippedItems ?? [];
+      for (const entry of [...allFailed, ...skippedItems]) {
+        const key = cellKey(entry.itemId, entry.targetId);
+        if (
+          ("verifyOnly" in entry && entry.verifyOnly) ||
+          submittedByKey.get(key)?.verifyOnly
+        ) {
+          verifyOnlyKeys.add(key);
+        }
+      }
       const retryableFailedKeys = new Set(
         allFailed
           .filter((entry) => !entry.drifted && !entry.pendingVerification)
           .map((entry) => cellKey(entry.itemId, entry.targetId)),
       );
       const driftedCount = allFailed.filter((entry) => entry.drifted).length;
-      const skippedItems = outcome.skippedItems ?? [];
       const skippedCount = Math.max(
         outcome.skippedReadOnly ?? 0,
         skippedItems.length,
@@ -489,7 +504,9 @@ export function ResourceAssignmentMatrix({
       updateDraft((current) => {
         const retained: Record<string, ResourceMatrixDraftEntry> = {};
         for (const [key, value] of Object.entries(current)) {
-          if (!submittedByKey.has(key) || retryableFailedKeys.has(key)) {
+          if (verifyOnlyKeys.has(key)) {
+            retained[key] = { ...value, verifyOnly: true };
+          } else if (!submittedByKey.has(key) || retryableFailedKeys.has(key)) {
             retained[key] = value;
           }
         }
@@ -572,11 +589,13 @@ export function ResourceAssignmentMatrix({
         const suffix =
           pendingCount > 0
             ? `${pendingCount} 项仍待核对，已暂停重复提交。`
-            : retryableFailedKeys.size > 0 && driftedCount > 0
-              ? "可重试项已保留在草稿中，已变化资源请核对后重新选择。"
-              : retryableFailedKeys.size > 0
-                ? "已保留在草稿中可重试。"
-                : "资源已变化，未自动应用，请核对后重新选择。";
+            : verifyOnlyKeys.size > 0
+              ? `${verifyOnlyKeys.size} 项草稿仅待核对，不会重复写入。`
+              : retryableFailedKeys.size > 0 && driftedCount > 0
+                ? "可重试项已保留在草稿中，已变化资源请核对后重新选择。"
+                : retryableFailedKeys.size > 0
+                  ? "已保留在草稿中可重试。"
+                  : "资源已变化，未自动应用，请核对后重新选择。";
         setFeedback({
           tone: "warning",
           summary: `${parts.join("，")}，${suffix}${retainedHiddenSuffix}`,
@@ -596,9 +615,11 @@ export function ResourceAssignmentMatrix({
         setFeedback({
           tone: "info",
           summary:
-            remainingHiddenCount > 0
-              ? `已完成 ${outcome.applied} 项 ${kind} 分配变更，${retainedHiddenSuffix}`
-              : `已完成 ${outcome.applied} 项 ${kind} 分配变更。`,
+            outcome.applied === 0
+              ? `所选条目已是目标状态，无需更改。${retainedHiddenSuffix}`
+              : remainingHiddenCount > 0
+                ? `已完成 ${outcome.applied} 项 ${kind} 分配变更，${retainedHiddenSuffix}`
+                : `已完成 ${outcome.applied} 项 ${kind} 分配变更。`,
           details: [],
         });
       }
@@ -826,6 +847,9 @@ export function ResourceAssignmentMatrix({
                         <Badge tone={change.enabled ? "accent" : "neutral"}>
                           {change.enabled ? "启用" : "停用"}
                         </Badge>
+                        {change.verifyOnly && (
+                          <Badge tone="warning">仅核对</Badge>
+                        )}
                         {isHidden ? (
                           <Badge tone="warning">当前已筛选隐藏</Badge>
                         ) : null}
@@ -1074,8 +1098,11 @@ export function ResourceAssignmentMatrix({
                       const pending = item.lockedTargets?.includes(target.id);
                       const key = cellKey(item.id, target.id);
                       const baseline = Boolean(item.apps[target.id]);
-                      const isDirty =
-                        key in draft && draft[key].enabled !== baseline;
+                      const isDirty = key in draft;
+                      const verifyOnly =
+                        isDirty &&
+                        (draft[key].verifyOnly ||
+                          draft[key].enabled === baseline);
                       const checked = isDirty ? draft[key].enabled : baseline;
 
                       if (unsupported) {
@@ -1122,17 +1149,21 @@ export function ResourceAssignmentMatrix({
                           ? "applied-enabled"
                           : "applied-disabled";
 
-                      const checkboxLabel = isDirty
-                        ? `${item.name} · ${target.label}（草稿：${checked ? "待启用" : "待停用"}）`
-                        : `${item.name} · ${target.label}`;
+                      const checkboxLabel = verifyOnly
+                        ? `${item.name} · ${target.label}（草稿：待核对）`
+                        : isDirty
+                          ? `${item.name} · ${target.label}（草稿：${checked ? "待启用" : "待停用"}）`
+                          : `${item.name} · ${target.label}`;
 
                       const cellTitle = pending
                         ? "仍待核对，请重新读取分配结果。"
-                        : isDirty
-                          ? `未应用草稿：${checked ? "待启用" : "待停用"}（当前已应用：${baseline ? "已启用" : "未启用"}）`
-                          : baseline
-                            ? "已应用：已启用"
-                            : "已应用：未启用";
+                        : verifyOnly
+                          ? "草稿尚待核对，不会重复写入。"
+                          : isDirty
+                            ? `未应用草稿：${checked ? "待启用" : "待停用"}（当前已应用：${baseline ? "已启用" : "未启用"}）`
+                            : baseline
+                              ? "已应用：已启用"
+                              : "已应用：未启用";
 
                       return (
                         <td
@@ -1198,7 +1229,7 @@ export function ResourceAssignmentMatrix({
                                     strokeLinecap="round"
                                   />
                                 </svg>
-                                <span>待启用</span>
+                                <span>{verifyOnly ? "待核对" : "待启用"}</span>
                               </span>
                             ) : cellState === "draft-disable" ? (
                               <span className="fy-matrix-cell-tag fy-matrix-cell-tag-draft-disable">
@@ -1218,7 +1249,7 @@ export function ResourceAssignmentMatrix({
                                     strokeLinecap="round"
                                   />
                                 </svg>
-                                <span>待停用</span>
+                                <span>{verifyOnly ? "待核对" : "待停用"}</span>
                               </span>
                             ) : (
                               <span className="fy-matrix-sr-only">未启用</span>

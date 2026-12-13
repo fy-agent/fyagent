@@ -43,6 +43,7 @@ import {
   AssignmentFeedback,
 } from "../../shared/features/controls/AssignmentTargets";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
+import { verifyMatrixValue } from "../../shared/features/controls/matrixVerification";
 import { useAssignmentRecovery } from "../../shared/features/controls/useAssignmentRecovery";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
 import {
@@ -478,8 +479,18 @@ export function SkillsPage() {
           });
           continue;
         }
-        if (Boolean(current.apps[target]) === change.enabled) {
-          applied += 1;
+        if (
+          change.verifyOnly ||
+          Boolean(current.apps[target]) === change.enabled
+        ) {
+          const failure = await verifyMatrixValue(
+            ports,
+            "skill.bulk",
+            target,
+            change,
+            bulkItem(current),
+          );
+          if (failure) failed.push(failure);
           continue;
         }
         let parsedIdentity: Record<string, unknown> | undefined;
@@ -592,7 +603,7 @@ export function SkillsPage() {
             continue;
           }
           if (recoveryState === "confirmed" || recoveryState === "unchanged") {
-            applied++;
+            if (recoveryState === "confirmed") applied++;
             continue;
           }
           if (
