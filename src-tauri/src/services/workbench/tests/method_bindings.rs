@@ -208,3 +208,102 @@ fn methods516_same_personal_book_in_other_project_requires_rebinding() {
     let list = w.methods_view().unwrap();
     assert_eq!(list["items"][0]["revisions"][1]["requiresRebind"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn methods516_only_a_confirmed_real_task_can_seed_a_private_editable_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let w = workspace(&url);
+    let host = Host::default();
+    let source = w.source().unwrap().unwrap().selection().revision;
+    let id = Uuid::new_v4();
+    let time = now();
+    let preview = |ctx: &Workspace, f, id| {
+        let request = serde_json::from_value(json!({"op":"draftFromResult","requestId":id}))
+            .map_err(|_| UnsafeInput)?;
+        ctx.preview_method(&host, f, request)
+    };
+    assert!(preview(&w, main_focus(), id).is_err());
+    let output = w
+        .submit(
+            main_focus(),
+            Submission {
+                request_id: id,
+                prompt_text: "内部代号：松针计划".into(),
+                source_revision: source,
+                explicit_user_dispatch: true,
+                context: None,
+                interactive_at_ms: time,
+                environment: delivery::Environment::Ready,
+            },
+        )
+        .unwrap();
+    assert_eq!(output.output_text, "改后");
+    let _ = seen.recv().await.unwrap();
+    assert!(preview(&w, main_focus(), id).is_err());
+    w.confirm(
+        serde_json::from_value(json!({"type":"real_task_confirmed","requestId":id,
+        "interactiveAtMs":time,"confirmedAtMs":now(),"environment":"ready"}))
+        .unwrap(),
+    )
+    .unwrap();
+    let reopened = Workspace::open(w.db.clone()).unwrap();
+    let before = reopened.methods_view().unwrap();
+    let draft =
+        preview(&reopened, main_focus(), id).expect("a confirmed task should offer a draft");
+    assert_eq!(draft["requestId"], id.to_string());
+    assert_eq!(draft["scope"], json!(w.scope));
+    assert_eq!(draft.as_object().unwrap().len(), 3);
+    assert_eq!(draft["content"]["kind"], "method");
+    assert_eq!(draft["content"]["contextRefs"], json!([]));
+    assert_eq!(draft["content"]["capabilityLockRefs"], json!([]));
+    assert!(draft["content"]["inputs"].as_array().unwrap().len() >= 2);
+    let text = serde_json::to_string(&draft["content"]).unwrap();
+    for raw in [
+        "改后",
+        "松针计划",
+        "fixture",
+        "offline.invalid",
+        &id.to_string(),
+    ] {
+        assert!(!text.contains(raw));
+    }
+    assert_eq!(before, reopened.methods_view().unwrap());
+    assert_eq!(draft, preview(&w, main_focus(), id).unwrap());
+    assert!(preview(
+        &w,
+        Focus {
+            focused: false,
+            ..main_focus()
+        },
+        id
+    )
+    .is_err());
+    let mut other = Workspace::open(w.db.clone()).unwrap();
+    other.id = Uuid::new_v4();
+    assert!(preview(&other, main_focus(), id).is_err());
+    let new_id = Uuid::new_v4();
+    let saved = change(
+        &w,
+        json!({"op":"save","id":new_id,"expectedRevision":0,"content":draft["content"]}),
+    )
+    .unwrap();
+    assert_eq!(saved["items"][0]["revisions"][0]["completedRuns"], 0);
+    assert_eq!(saved["items"][0]["revisions"][0]["verified"], false);
+    assert!(seen.try_recv().is_err());
+    assert_eq!(w.lookup(id, None).unwrap().unwrap().output_text, "改后");
+}
+
+#[test]
+fn methods516_result_draft_cannot_accept_caller_text_or_replay_as_a_run_request() {
+    for request in [
+        json!({"op":"draftFromResult","requestId":Uuid::new_v4(),"outputText":"任意文本"}),
+        json!({"op":"draftFromResult","requestId":Uuid::new_v4(),"sample":true}),
+        json!({"op":"draftFromResult","requestId":Uuid::new_v4(),"id":Uuid::new_v4(),"revision":1,"values":{},"sample":false}),
+        json!({"op":"other","requestId":Uuid::new_v4()}),
+    ] {
+        assert!(serde_json::from_value::<methods::host::PreviewRequest>(request).is_err());
+    }
+}
