@@ -136,16 +136,21 @@ export function auditAgentRegistrySource(
     consts: Map<string, ts.Expression | null>;
     rosters: Map<string, VarRoster | null>;
   };
-  const scopes: ScopeFrame[] = [];
-  const lookupConst = (name: string): ts.Expression | null => {
-    for (let i = scopes.length - 1; i >= 0; i -= 1)
-      if (scopes[i].consts.has(name)) return scopes[i].consts.get(name) ?? null;
+  const scopeByNode = new Map<ts.Node, ScopeFrame>();
+  const lookupConst = (ident: ts.Identifier): ts.Expression | null => {
+    for (let cur: ts.Node | undefined = ident.parent; cur; cur = cur.parent) {
+      const frame = scopeByNode.get(cur);
+      if (frame?.consts.has(ident.text))
+        return frame.consts.get(ident.text) ?? null;
+    }
     return null;
   };
-  const lookupVarRoster = (name: string): VarRoster | null => {
-    for (let i = scopes.length - 1; i >= 0; i -= 1)
-      if (scopes[i].rosters.has(name))
-        return scopes[i].rosters.get(name) ?? null;
+  const lookupVarRoster = (ident: ts.Identifier): VarRoster | null => {
+    for (let cur: ts.Node | undefined = ident.parent; cur; cur = cur.parent) {
+      const frame = scopeByNode.get(cur);
+      if (frame?.rosters.has(ident.text))
+        return frame.rosters.get(ident.text) ?? null;
+    }
     return null;
   };
   const propKey = (
@@ -166,13 +171,14 @@ export function auditAgentRegistrySource(
     while (!seen.has(cur)) {
       if (ts.isIdentifier(cur)) {
         seen.add(cur);
-        const init = lookupConst(cur.text);
+        const init = lookupConst(cur);
         if (!init) break;
         cur = unwrap(init);
       } else if (
         ts.isPropertyAccessExpression(cur) ||
         ts.isElementAccessExpression(cur)
       ) {
+        seen.add(cur);
         const base = deref(cur.expression, new Set(seen));
         const arg = ts.isElementAccessExpression(cur)
           ? deref(cur.argumentExpression, new Set(seen))
@@ -191,7 +197,6 @@ export function auditAgentRegistrySource(
               )
             : undefined;
         if (!hit) break;
-        seen.add(cur);
         cur = unwrap(hit.initializer);
       } else break;
     }
@@ -308,7 +313,7 @@ export function auditAgentRegistrySource(
     const raw = unwrap(expr);
     const rosterIds =
       ts.isIdentifier(raw) && !seen.has(raw)
-        ? [...(lookupVarRoster(raw.text)?.ids ?? [])]
+        ? [...(lookupVarRoster(raw)?.ids ?? [])]
         : [];
     const n = deref(expr, seen);
     if (seen.has(n)) return new Set(rosterIds);
@@ -555,7 +560,7 @@ export function auditAgentRegistrySource(
           currentFrame.consts.set(p.name.text, null);
           currentFrame.rosters.set(p.name.text, null);
         }
-      scopes.push(currentFrame);
+      scopeByNode.set(node, currentFrame);
       pushed = true;
     } else if (
       ts.isSourceFile(node) ||
@@ -581,7 +586,7 @@ export function auditAgentRegistrySource(
               });
             }
         }
-      scopes.push(currentFrame);
+      scopeByNode.set(node, currentFrame);
       pushed = true;
       for (const entry of currentFrame.rosters.values()) {
         if (!entry?.decl.initializer) continue;
@@ -614,7 +619,7 @@ export function auditAgentRegistrySource(
         for (const entry of currentFrame.rosters.values())
           if (entry && !entry.reported && entry.ids.size >= 2)
             report(entry.decl, [...entry.ids].sort());
-      scopes.pop();
+      scopeByNode.delete(node);
     };
     // Track statement-level mutations and reassignments of local named arrays/Sets/Maps
     let mutatedEntry: VarRoster | null = null;
@@ -624,7 +629,7 @@ export function auditAgentRegistrySource(
         ts.isPropertyAccessExpression(callee) &&
         ts.isIdentifier(callee.expression)
       ) {
-        const entry = lookupVarRoster(callee.expression.text);
+        const entry = lookupVarRoster(callee.expression);
         const m = callee.name.text;
         if (entry && (m === "push" || m === "unshift" || m === "add")) {
           const added = node.arguments.flatMap((a) =>
@@ -649,7 +654,7 @@ export function auditAgentRegistrySource(
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
       ts.isIdentifier(node.left)
     ) {
-      const entry = lookupVarRoster(node.left.text);
+      const entry = lookupVarRoster(node.left);
       if (entry) {
         const assigned = collectionIds(node.right);
         for (const id of assigned) entry.ids.add(id);
@@ -979,6 +984,39 @@ describe("#504 AC-1 business component hardcoded agent roster AST guard", () => 
     ];
     for (const [file, code] of positives)
       expect(auditAgentRegistrySource(file, code), file).toEqual([]);
+  });
+
+  it("handles legal lexical shadowing without recursion or rewriting outer object keys", () => {
+    expect(
+      auditAgentRegistrySource(
+        "src/pages/agents/LexicalShadowSelfAlias.tsx",
+        'const c = { k: "a" }; const m = { [c.k]: "x" }; { const c = m; const a = [c.k]; void a; }',
+      ),
+    ).toEqual([]);
+    expect(
+      auditAgentRegistrySource(
+        "src/pages/agents/LexicalShadowNoKeyRewrite.tsx",
+        'const c = { k: "target" }; const m = { [c.k]: "codex" }; export function run() { const c = { k: "other" }; return [m.other, "claude-code"]; }',
+      ),
+    ).toEqual([]);
+    expect(
+      auditAgentRegistrySource(
+        "src/pages/agents/LexicalShadowOuterKey.tsx",
+        'const c = { k: "target" }; const m = { [c.k]: "codex" }; export function run() { const c = { k: "other" }; return [m.target, "claude-code"]; }',
+      ),
+    ).not.toEqual([]);
+    expect(
+      auditAgentRegistrySource(
+        "src/pages/agents/LexicalShadowAliasHit.tsx",
+        'const c = { k: "a" }; const m = { [c.k]: "codex" }; { const c = m; const a = [c.a, "claude-code"]; void a; }',
+      ),
+    ).not.toEqual([]);
+    expect(
+      auditAgentRegistrySource(
+        "src/pages/agents/ComputedKeySelfCycle.tsx",
+        'const m = { [m.k]: "x" }; export const a = [m.k];',
+      ),
+    ).toEqual([]);
   });
 
   it("scans non-empty business component files across all target roots with zero hardcoded rosters", () => {
