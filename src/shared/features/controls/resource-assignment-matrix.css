@@ -81,6 +81,17 @@
   outline-offset: 2px;
 }
 
+.fy-matrix-audit-note {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  color: var(--fy-text-secondary);
+  font-size: var(--fy-font-caption);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .fy-matrix-draft-bar {
   display: flex;
   flex-direction: column;

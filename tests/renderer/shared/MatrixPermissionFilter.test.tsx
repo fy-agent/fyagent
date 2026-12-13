@@ -223,4 +223,137 @@ describe("ResourceAssignmentMatrix MCP permission and drift filter", () => {
       "当前已筛选隐藏",
     );
   });
+
+  it("discloses MCP permission and drift boundaries inline via unique aria-describedby without resetting or unguarding drafts", async () => {
+    const permissionBoundaryNote =
+      "预设只供核对。其他软件实际可读写的内容，请到对应软件查看。";
+    const driftBoundaryNote =
+      "这里只显示上次检查的结果。需要更新时，请在服务详情中重新检查。";
+    const user = userEvent.setup();
+
+    const { rerender, unmount } = render(matrixView("Skills"));
+    expect(screen.queryByText(permissionBoundaryNote)).not.toBeInTheDocument();
+    expect(screen.queryByText(driftBoundaryNote)).not.toBeInTheDocument();
+
+    rerender(matrixView("MCP"));
+    const filter = screen.getByRole("combobox", { name: "权限与变化" });
+    expect(filter).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByText(permissionBoundaryNote)).not.toBeInTheDocument();
+    expect(screen.queryByText(driftBoundaryNote)).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("checkbox", { name: "GitHub 写入 · Claude" }),
+    );
+    await user.click(
+      screen.getByRole("checkbox", { name: "文档只读 · Codex" }),
+    );
+
+    for (const label of ["可写或外发预设", "只读预设", "权限未知"] as const) {
+      await selectFilter(user, label);
+      const note = screen.getByText(permissionBoundaryNote);
+      expect(note).toBeVisible();
+      expect(note.id).toBeTruthy();
+      expect(filter).toHaveAttribute("aria-describedby", note.id);
+      expect(filter).toHaveAccessibleDescription(permissionBoundaryNote);
+      expect(screen.queryByText(driftBoundaryNote)).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    }
+
+    for (const label of ["已变化", "变化待核对"] as const) {
+      await selectFilter(user, label);
+      const note = screen.getByText(driftBoundaryNote);
+      expect(note).toBeVisible();
+      expect(note.id).toBeTruthy();
+      expect(filter).toHaveAttribute("aria-describedby", note.id);
+      expect(filter).toHaveAccessibleDescription(driftBoundaryNote);
+      expect(
+        screen.queryByText(permissionBoundaryNote),
+      ).not.toBeInTheDocument();
+    }
+
+    await selectFilter(user, "只读预设");
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 2 项",
+    );
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "含 1 项当前已筛选隐藏",
+    );
+    await user.click(screen.getByRole("button", { name: "应用更改 (2)" }));
+    expect(
+      screen.getByRole("button", { name: "确认应用全部 (2)" }),
+    ).toBeDisabled();
+
+    await selectFilter(user, "全部权限与变化");
+    expect(filter).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByText(permissionBoundaryNote)).not.toBeInTheDocument();
+    expect(screen.queryByText(driftBoundaryNote)).not.toBeInTheDocument();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 2 项",
+    );
+
+    await selectFilter(user, "已变化");
+    expect(screen.getByText(driftBoundaryNote)).toBeVisible();
+    const searchbox = screen.getByRole("searchbox", { name: "筛选 MCP" });
+    await user.type(searchbox, "文档只读");
+    expect(rowNames()).toEqual([]);
+    expect(screen.getByText(driftBoundaryNote)).toBeVisible();
+    expect(filter).toHaveAccessibleDescription(driftBoundaryNote);
+    await user.click(screen.getByRole("button", { name: "重置筛选" }));
+    expect(filter).toHaveDisplayValue("全部权限与变化");
+    expect(filter).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByText(driftBoundaryNote)).not.toBeInTheDocument();
+
+    await selectFilter(user, "已变化");
+    expect(screen.getByText(driftBoundaryNote)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "查看全部草稿" }));
+    expect(filter).toHaveDisplayValue("全部权限与变化");
+    expect(filter).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByText(driftBoundaryNote)).not.toBeInTheDocument();
+    expect(screen.getByTestId("matrix-draft-bar")).toHaveTextContent(
+      "待变更 2 项",
+    );
+
+    await selectFilter(user, "可写或外发预设");
+    expect(screen.getByText(permissionBoundaryNote)).toBeVisible();
+    rerender(matrixView("Skills"));
+    expect(screen.queryByText(permissionBoundaryNote)).not.toBeInTheDocument();
+    expect(screen.queryByText(driftBoundaryNote)).not.toBeInTheDocument();
+    unmount();
+
+    render(
+      <TooltipProvider>
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mcpItems}
+          targets={targets}
+          onApplyChanges={noopApply}
+        />
+        <ResourceAssignmentMatrix
+          kind="MCP"
+          items={mcpItems}
+          targets={targets}
+          onApplyChanges={noopApply}
+        />
+      </TooltipProvider>,
+    );
+    const [firstFilter, secondFilter] = screen.getAllByRole("combobox", {
+      name: "权限与变化",
+    });
+    await user.selectOptions(
+      firstFilter,
+      within(firstFilter).getByRole("option", { name: "可写或外发预设" }),
+    );
+    await user.selectOptions(
+      secondFilter,
+      within(secondFilter).getByRole("option", { name: "已变化" }),
+    );
+
+    const firstDescribedBy = firstFilter.getAttribute("aria-describedby");
+    const secondDescribedBy = secondFilter.getAttribute("aria-describedby");
+    expect(firstDescribedBy).toBeTruthy();
+    expect(secondDescribedBy).toBeTruthy();
+    expect(firstDescribedBy).not.toBe(secondDescribedBy);
+    expect(firstFilter).toHaveAccessibleDescription(permissionBoundaryNote);
+    expect(secondFilter).toHaveAccessibleDescription(driftBoundaryNote);
+  });
 });

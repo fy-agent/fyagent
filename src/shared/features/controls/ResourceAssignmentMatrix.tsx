@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 import { classNames } from "../../design-system/classNames";
 import { Button } from "../../ui/Button";
 import { FeatureSearch } from "../../ui/FeatureSearch";
@@ -109,6 +109,22 @@ function parseAuditFilterMode(value: string): MatrixAuditFilterMode {
       return value;
     default:
       return "all";
+  }
+}
+
+function getAuditFilterBoundaryNote(
+  filter: MatrixAuditFilterMode,
+): string | null {
+  switch (filter) {
+    case "all":
+      return null;
+    case "write":
+    case "read":
+    case "permission-unknown":
+      return "预设只供核对。其他软件实际可读写的内容，请到对应软件查看。";
+    case "changed":
+    case "drift-unknown":
+      return "这里只显示上次检查的结果。需要更新时，请在服务详情中重新检查。";
   }
 }
 
@@ -259,6 +275,7 @@ export function ResourceAssignmentMatrix({
   ) => Promise<ResourceMatrixApplyOutcome>;
 }) {
   const visibleFocus = useVisibleFocus(revealMatrixCell);
+  const auditFilterNoteId = useId();
   const isMcp = kind === "MCP";
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<MatrixFilterMode>("all");
@@ -415,6 +432,7 @@ export function ResourceAssignmentMatrix({
   }, [visibleFeedback]);
 
   const activeAuditFilter: MatrixAuditFilterMode = isMcp ? auditFilter : "all";
+  const auditFilterNote = getAuditFilterBoundaryNote(activeAuditFilter);
 
   const enableCount = useMemo(
     () => pendingChanges.filter((change) => change.enabled).length,
@@ -926,6 +944,7 @@ export function ResourceAssignmentMatrix({
           {isMcp ? (
             <select
               aria-label="权限与变化"
+              aria-describedby={auditFilterNote ? auditFilterNoteId : undefined}
               className={classNames(
                 "fy-control-select",
                 "fy-matrix-audit-select",
@@ -967,6 +986,11 @@ export function ResourceAssignmentMatrix({
             </Button>
           ) : null}
         </div>
+        {auditFilterNote ? (
+          <p id={auditFilterNoteId} className="fy-matrix-audit-note">
+            {auditFilterNote}
+          </p>
+        ) : null}
       </div>
 
       {pendingChanges.length > 0 ? (
