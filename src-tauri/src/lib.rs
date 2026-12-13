@@ -2113,6 +2113,8 @@ pub fn run() {
             commands::undo_change_snapshot,
             commands::preview_assignment_write,
             commands::apply_assignment_write,
+            commands::list_pending_assignments,
+            commands::acknowledge_assignment,
             commands::batch_toggle_skill_app,
             commands::batch_toggle_mcp_app,
             commands::get_external_agent_status,

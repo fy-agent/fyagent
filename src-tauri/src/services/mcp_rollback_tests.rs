@@ -1013,7 +1013,11 @@ fn explicit_mcp_preconfiguration_never_creates_a_client_directory() {
         &crate::services::snapshot_domains::ManagedSnapshotDomain(&state),
     )
     .unwrap();
-    assert!(recover().is_err(), "undo invalidates postimage evidence");
+    assert_eq!(
+        recover().unwrap().unwrap()["receipt"]["state"],
+        "conflict",
+        "undo invalidates postimage evidence"
+    );
     assert!(
         !state
             .db
@@ -1163,7 +1167,12 @@ fn review_499_same_value_inspection_does_not_create_a_receipt_or_overlook_drift(
         .is_some());
     seed(&path, "# edited\n");
     assert!(!request.verify(&state).unwrap_or(false));
-    assert!(lookup(&state, &receipt.operation_id, false).is_err());
+    let conflict = lookup(&state, &receipt.operation_id, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(conflict["state"], "conflict");
+    assert_eq!(conflict["confirmedNetChangedCount"], 0);
+    assert_eq!(conflict["conflictCount"], 1);
     assert!(lookup_operation(&request.operation_id).unwrap().is_none());
     assert_eq!(fs::read_to_string(path).unwrap(), "# edited\n");
     assert_eq!(snapshot_ids(), history);
@@ -1209,4 +1218,52 @@ fn review_499_recover_when_process_exits_between_publish_and_receipt() {
     assert_eq!(recovered["receipt"]["pendingVerificationCount"], 0);
     assert_eq!(recovered["receipt"]["snapshotId"], *added[0]);
     assert_eq!(snapshot_ids(), after);
+}
+
+#[test]
+#[serial_test::serial]
+fn review_499_matrix_reopens_across_targets_until_readback_acknowledged() {
+    use crate::services::batch_toggle::recorded::{acknowledge, pending, Request};
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    state.db.ensure_route_incarnation().unwrap();
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![
+            operation(Codex, true, None),
+            operation(crate::app_config::McpTargetId::Claude, true, None),
+        ],
+        preconfigure_only: true,
+    };
+    let ticket = request.preview(&state).unwrap();
+    let receipt = request.execute(&state, &ticket).unwrap();
+    assert_eq!(receipt.confirmed_net_changed_count, 2);
+    let before = snapshot_ids();
+    let reopened = AppState::new(state.db.clone());
+    assert!(pending(&reopened, "skill").unwrap().is_empty());
+    assert!(pending(&reopened, "unknown").is_err());
+    let list = pending(&reopened, "mcp").unwrap();
+    assert_eq!(list.len(), 1);
+    let row = &list[0];
+    assert_eq!(row["state"], "confirmed");
+    assert_eq!(row["operationId"], request.operation_id);
+    assert_eq!(
+        row["snapshotId"],
+        receipt.snapshot_id.as_ref().unwrap().as_str()
+    );
+    assert_eq!(
+        row["operations"],
+        serde_json::json!([
+            {"id":"managed","target":"codex","enabled":true},
+            {"id":"managed","target":"claude","enabled":true}
+        ])
+    );
+    acknowledge(&reopened, &request.operation_id).unwrap();
+    assert!(pending(&reopened, "mcp").unwrap().is_empty());
+    assert_eq!(request.execute(&reopened, &ticket).unwrap(), receipt);
+    assert!(pending(&reopened, "mcp").unwrap().is_empty());
+    assert_eq!(snapshot_ids(), before);
 }

@@ -21,7 +21,7 @@ use crate::{
     },
     store::AppState,
 };
-pub(crate) use recovery::{lookup, Proof};
+pub(crate) use recovery::{acknowledge, lookup, pending, Proof};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -170,7 +170,7 @@ impl Request {
             .iter()
             .map(|op| (self.preconfigure_only, op))
             .collect::<Vec<_>>();
-        let proof = Proof::new(self, state)?;
+        let proof = Proof::new(self, state, write)?;
         receipts::execute_with_proof(write, &self.target_id, &input, Some(proof), |evidence| {
             self.locked(state, || self.commit(state, write, evidence))
                 .map_err(|e| {

@@ -14,6 +14,9 @@ pub(crate) mod config_write;
 mod legacy_cleanup;
 mod legacy_inspection;
 mod operation_journal;
+pub(crate) use operation_journal::inbox::{
+    acknowledge as acknowledge_assignment, pending_ids as pending_assignment_ids,
+};
 mod private_image;
 pub(crate) use legacy_cleanup::{
     confirm_legacy_cleanup, preview_legacy_cleanup, LegacyCleanupPreview, LegacyCleanupReceipt,

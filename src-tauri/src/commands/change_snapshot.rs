@@ -168,3 +168,32 @@ mod tests {
         assert_eq!(refreshes, 1);
     }
 }
+
+#[tauri::command]
+pub(crate) async fn list_pending_assignments(
+    app_handle: AppHandle,
+    kind: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        crate::services::batch_toggle::recorded::pending(&state, &kind)
+            .map_err(|_| "暂时无法核对上一次分配，请刷新后再试".to_owned())
+    })
+    .await
+    .map_err(|_| "未能读取分配记录".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn acknowledge_assignment(
+    app_handle: AppHandle,
+    operation_id: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        crate::services::batch_toggle::recorded::acknowledge(&state, &operation_id)
+            .map_err(|_| "暂时无法核对上一次分配，请刷新后再试".to_owned())?;
+        Ok(serde_json::json!({"operationId":operation_id,"acknowledged":true}))
+    })
+    .await
+    .map_err(|_| "未能确认分配记录".to_owned())?
+}

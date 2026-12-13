@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(230);
+    expect(renderer.commands.size).toBe(232);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -286,6 +286,8 @@ describe("Native ACL contract", () => {
         "batch_toggle_mcp_app",
         "preview_assignment_write",
         "apply_assignment_write",
+        "list_pending_assignments",
+        "acknowledge_assignment",
       ]),
     );
     expect(modelLoop?.size).toBe(21);

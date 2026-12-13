@@ -6,6 +6,9 @@ use crate::error::AppError;
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+#[path = "assignment_inbox.rs"]
+pub(super) mod inbox;
+
 pub(super) enum Admission {
     Accepted,
     Conflict,
@@ -51,6 +54,9 @@ pub(super) fn reserve_with_record(
                     "INSERT INTO write_operations(operation,binding,state) VALUES(?,?,?)",
                     params![operation.as_slice(), binding, state],
                 )?;
+                if pending.is_some_and(|r| r.assignment.is_some()) {
+                    inbox::enqueue(&db, &cipher, id, &binding)?;
+                }
                 Admission::Accepted
             }
         };

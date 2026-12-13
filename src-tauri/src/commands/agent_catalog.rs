@@ -1848,6 +1848,8 @@ mod tests {
             "undo_change_snapshot",
             "preview_assignment_write",
             "apply_assignment_write",
+            "list_pending_assignments",
+            "acknowledge_assignment",
             "probe_mcp_runtimes",
             "batch_toggle_skill_app",
             "batch_toggle_mcp_app",
@@ -1859,7 +1861,7 @@ mod tests {
         ] {
             assert!(registered.contains(command));
         }
-        assert_eq!(registered.len(), 466, "review intentional handler changes");
+        assert_eq!(registered.len(), 468, "review intentional handler changes");
         assert_eq!(
             allowed, registered,
             "every registered application command must be granted exactly once while an app ACL manifest exists"
