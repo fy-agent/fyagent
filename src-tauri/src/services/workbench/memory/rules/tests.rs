@@ -366,3 +366,386 @@ fn memory513_published_pending_file_moved_before_withdrawal_is_still_identifiabl
     assert!(fs::read(&path).unwrap() == b"notes\n");
     assert_eq!(w.memory().unwrap()["cleanupPending"], 0);
 }
+
+#[test]
+#[serial_test::serial]
+fn memory513_crlf_length_limits_import_convergence_and_overlimit_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    let path = dir.join("AGENTS.md");
+    fs::write(&path, b"\xef\xbb\xbf# hand\r\n").unwrap();
+
+    let first_lf = "甲\n".repeat(1999) + "乙丙";
+    let other_lf = "丙\n".repeat(1999) + "丁戊";
+    let edited_lf = "戊\n".repeat(1999) + "己庚";
+    assert_eq!(first_lf.chars().count(), 4000);
+    assert_eq!(edited_lf.chars().count(), 4000);
+    let first_crlf = "甲\r\n".repeat(1999) + "乙丙";
+    let edited_crlf = "戊\r\n".repeat(1999) + "己庚";
+
+    let first = add(&w, "project", &first_lf)["items"][0].clone();
+    let other = add(&w, "project", &other_lf)["items"][1].clone();
+    bind(&w, dir, &first["id"], "AGENTS.md");
+    let bound = fs::read_to_string(&path).unwrap();
+    assert!(bound.starts_with("\u{feff}# hand\r\n"));
+    assert!(bound.contains(&first_crlf));
+
+    let edited = bound.replace(&first_crlf, &edited_crlf);
+    fs::write(&path, &edited).unwrap();
+    let (p, v) = w
+        .preview_rules(dir, request(&w, &other["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(v["status"], "conflict");
+    assert!(matches!(confirm(&w, p, Decision::Sync), Err(UnsafeInput)));
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+    let (p, v) = w
+        .preview_rules(dir, request(&w, &first["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(v["status"], "import");
+    assert_eq!(
+        confirm(&w, p, Decision::Import).unwrap()["status"],
+        "captured"
+    );
+    let cap = w.memory().unwrap()["captures"][0].clone();
+    assert_eq!(cap["origin"], "repository");
+    assert_eq!(cap["text"], edited_lf.as_str());
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+    let confirmed = change(
+        &w,
+        json!({
+            "kind": "confirm",
+            "id": cap["id"],
+            "version": cap["version"],
+            "text": cap["text"],
+            "scope": "project",
+            "allowedAgents": ["codex"],
+            "expiresAtMs": null,
+            "ruleKey": null
+        }),
+    );
+    let imported = confirmed["items"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    let (p, v) = w
+        .preview_rules(dir, request(&w, &imported["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(v["status"], "unchanged");
+    assert_eq!(
+        confirm(&w, p, Decision::Sync).unwrap()["status"],
+        "verified"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+    let exact_utf16 = "\r\n".repeat(7999) + "甲乙";
+    assert_eq!(exact_utf16.encode_utf16().count(), 16000);
+    fs::write(&path, edited.replace(&edited_crlf, &exact_utf16)).unwrap();
+    let (_, v) = w
+        .preview_rules(dir, request(&w, &imported["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(v["status"], "import");
+
+    let over_utf16 = "\r\n".repeat(8000) + "甲";
+    assert_eq!(over_utf16.encode_utf16().count(), 16001);
+    fs::write(&path, edited.replace(&edited_crlf, &over_utf16)).unwrap();
+    assert!(matches!(
+        w.preview_rules(dir, request(&w, &imported["id"], "AGENTS.md")),
+        Err(TooLong)
+    ));
+
+    let over_logical = "甲\r\n".repeat(2000) + "乙";
+    let too_long = edited.replace(&edited_crlf, &over_logical);
+    fs::write(&path, &too_long).unwrap();
+    assert!(matches!(
+        w.preview_rules(dir, request(&w, &imported["id"], "AGENTS.md")),
+        Err(TooLong)
+    ));
+
+    let after = change(
+        &w,
+        json!({"kind":"withdraw","id":imported["id"],"version":imported["version"]}),
+    );
+    assert_eq!(after["cleanupPending"], 1);
+    assert_eq!(after["cleanupTargets"][0]["status"], "changed");
+    assert_eq!(fs::read_to_string(&path).unwrap(), too_long);
+
+    fs::write(&path, &edited).unwrap();
+    let retried = change(&w, json!({"kind":"retryCleanup"}));
+    assert_eq!(retried["cleanupPending"], 0);
+    assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbf# hand\r\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial]
+fn memory513_permissions_preserved_on_update_and_guarded_when_unwritable() {
+    use std::os::unix::fs::PermissionsExt;
+    struct RestoreMode(PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let repo = tempfile::tempdir().unwrap();
+
+    let shared = repo.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let path = shared.join("AGENTS.md");
+    fs::write(&path, b"# team\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let first = add(&w, "project", "规则甲")["items"][0].clone();
+    let second = add(&w, "project", "规则乙")["items"][1].clone();
+    bind(&w, &shared, &first["id"], "AGENTS.md");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    let (p, v) = w
+        .preview_rules(&shared, request(&w, &second["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(v["status"], "update");
+    assert_eq!(
+        confirm(&w, p, Decision::Sync).unwrap()["status"],
+        "verified"
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let bound = fs::read(&path).unwrap();
+    assert!(bound.starts_with(b"# team\n"));
+
+    let restore_shared = RestoreMode(shared.clone(), 0o755);
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o555)).unwrap();
+    let after = change(
+        &w,
+        json!({"kind":"withdraw","id":second["id"],"version":second["version"]}),
+    );
+    assert_eq!(after["cleanupPending"], 1);
+    assert_eq!(after["cleanupTargets"][0]["status"], "changed");
+    assert_eq!(fs::read(&path).unwrap(), bound);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
+    drop(restore_shared);
+
+    let retried = change(&w, json!({"kind":"retryCleanup"}));
+    assert_eq!(retried["cleanupPending"], 0);
+    assert_eq!(fs::read(&path).unwrap(), b"# team\n");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    let readonly_dir = repo.path().join("readonly");
+    fs::create_dir(&readonly_dir).unwrap();
+    let readonly_file = readonly_dir.join("AGENTS.md");
+    fs::write(&readonly_file, b"# locked\n").unwrap();
+    let restore_ro_file = RestoreMode(readonly_file.clone(), 0o644);
+    let restore_ro_dir = RestoreMode(readonly_dir.clone(), 0o755);
+    fs::set_permissions(&readonly_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let (p, v) = w
+        .preview_rules(&readonly_dir, request(&w, &first["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(v["status"], "bind");
+    assert!(matches!(confirm(&w, p, Decision::Bind), Err(Stale)));
+    assert_eq!(fs::read(&readonly_file).unwrap(), b"# locked\n");
+    assert_eq!(
+        fs::metadata(&readonly_file).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    assert_eq!(fs::read_dir(&readonly_dir).unwrap().count(), 1);
+    assert_eq!(w.memory().unwrap()["cleanupPending"], 0);
+
+    drop(restore_ro_dir);
+    drop(restore_ro_file);
+    bind(&w, &readonly_dir, &first["id"], "AGENTS.md");
+    assert_eq!(
+        fs::metadata(&readonly_file).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    let unreadable_dir = repo.path().join("unreadable");
+    fs::create_dir(&unreadable_dir).unwrap();
+    let unreadable = unreadable_dir.join("AGENTS.md");
+    fs::write(&unreadable, b"# private hand\n").unwrap();
+    let restore_unreadable = RestoreMode(unreadable.clone(), 0o644);
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(matches!(
+        w.preview_rules(&unreadable_dir, request(&w, &first["id"], "AGENTS.md")),
+        Err(Storage)
+    ));
+    drop(restore_unreadable);
+    assert_eq!(fs::read(&unreadable).unwrap(), b"# private hand\n");
+}
+
+#[test]
+#[serial_test::serial]
+fn memory513_restored_old_copy_surfaces_user_visible_cleanup_and_protects_new_bindings() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("AGENTS.md");
+    fs::write(&path, b"# hand v1\n").unwrap();
+
+    let first = add(&w, "project", "旧规则")["items"][0].clone();
+    bind(&w, &dir, &first["id"], "AGENTS.md");
+    let old_copy = fs::read_to_string(&path).unwrap();
+    let withdrawn = change(
+        &w,
+        json!({"kind":"withdraw","id":first["id"],"version":first["version"]}),
+    );
+    assert_eq!(withdrawn["cleanupPending"], 0);
+    assert_eq!(fs::read(&path).unwrap(), b"# hand v1\n");
+
+    let with_new_hand = old_copy.replace("# hand v1\n", "# hand v2\n");
+    fs::write(&path, &with_new_hand).unwrap();
+    let view = w.memory().unwrap();
+    assert_eq!(view["cleanupPending"], 1);
+    let targets = view["cleanupTargets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["filename"], "AGENTS.md");
+    assert_eq!(targets[0]["folder"], "project");
+    assert_eq!(targets[0]["status"], "unverified");
+    assert!(!view.to_string().contains(repo.path().to_str().unwrap()));
+    assert_eq!(fs::read_to_string(&path).unwrap(), with_new_hand);
+
+    let cleaned = change(&w, json!({"kind":"retryCleanup"}));
+    assert_eq!(cleaned["cleanupPending"], 0);
+    assert!(cleaned.get("cleanupTargets").is_none());
+    assert_eq!(fs::read(&path).unwrap(), b"# hand v2\n");
+
+    let tampered = with_new_hand.replace("旧规则", "手动改写");
+    fs::write(&path, &tampered).unwrap();
+    assert_eq!(
+        w.memory().unwrap()["cleanupTargets"][0]["status"],
+        "unverified"
+    );
+    let failed = change(&w, json!({"kind":"retryCleanup"}));
+    assert_eq!(failed["cleanupPending"], 1);
+    assert_eq!(failed["cleanupTargets"][0]["status"], "changed");
+    assert_eq!(fs::read_to_string(&path).unwrap(), tampered);
+
+    let replacement = add(&w, "project", "新规则")["items"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    let (p, preview) = w
+        .preview_rules(&dir, request(&w, &replacement["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(preview["status"], "import");
+    assert_eq!(preview["current"], "手动改写");
+    assert!(matches!(confirm(&w, p, Decision::Bind), Err(UnsafeInput)));
+    assert_eq!(fs::read_to_string(&path).unwrap(), tampered);
+
+    fs::write(&path, &with_new_hand).unwrap();
+    assert_eq!(
+        change(&w, json!({"kind":"retryCleanup"}))["cleanupPending"],
+        0
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"# hand v2\n");
+
+    let same_text = add(&w, "project", "旧规则")["items"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    bind(&w, &dir, &same_text["id"], "AGENTS.md");
+    let approved = fs::read(&path).unwrap();
+    assert_eq!(w.memory().unwrap()["cleanupPending"], 0);
+    let same_db = Workspace::open(w.db.clone()).unwrap();
+    assert_eq!(same_db.memory().unwrap()["cleanupPending"], 0);
+    let restored = workspace("https://primary.invalid");
+    assert_eq!(
+        change(&restored, json!({"kind":"retryCleanup"}))["cleanupPending"],
+        0
+    );
+    assert_eq!(fs::read(&path).unwrap(), approved);
+}
+
+#[test]
+#[serial_test::serial]
+fn memory513_restored_superseded_copy_triggers_import_conflict_and_blocks_blind_withdraw() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("AGENTS.md");
+    fs::write(&path, b"\xef\xbb\xbf# hand\r\n").unwrap();
+
+    let v1 = add(&w, "project", "第一版")["items"][0].clone();
+    let v2 = add(&w, "project", "第二版")["items"][1].clone();
+    let v3 = add(&w, "project", "第三版")["items"][2].clone();
+    bind(&w, &dir, &v1["id"], "AGENTS.md");
+    let copy_v1 = fs::read(&path).unwrap();
+
+    let (p, view) = w
+        .preview_rules(&dir, request(&w, &v2["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(view["status"], "update");
+    assert_eq!(
+        confirm(&w, p, Decision::Sync).unwrap()["status"],
+        "verified"
+    );
+    let copy_v2 = fs::read(&path).unwrap();
+
+    fs::write(&path, &copy_v1).unwrap();
+    let (p, view) = w
+        .preview_rules(&dir, request(&w, &v2["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(view["status"], "import");
+    assert_eq!(view["current"], "第一版");
+    assert_eq!(view["proposed"], "第二版");
+    assert!(matches!(confirm(&w, p, Decision::Sync), Err(UnsafeInput)));
+    assert_eq!(fs::read(&path).unwrap(), copy_v1);
+
+    let (p, view) = w
+        .preview_rules(&dir, request(&w, &v3["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(view["status"], "conflict");
+    assert!(matches!(confirm(&w, p, Decision::Sync), Err(UnsafeInput)));
+    assert_eq!(fs::read(&path).unwrap(), copy_v1);
+
+    let after = change(
+        &w,
+        json!({"kind":"withdraw","id":v2["id"],"version":v2["version"]}),
+    );
+    assert_eq!(after["cleanupPending"], 1);
+    let targets = after["cleanupTargets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["filename"], "AGENTS.md");
+    assert_eq!(targets[0]["folder"], "project");
+    assert_eq!(targets[0]["status"], "changed");
+    assert_eq!(fs::read(&path).unwrap(), copy_v1);
+
+    fs::write(&path, &copy_v2).unwrap();
+    let cleaned = change(&w, json!({"kind":"retryCleanup"}));
+    assert_eq!(cleaned["cleanupPending"], 0);
+    assert!(cleaned.get("cleanupTargets").is_none());
+    assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbf# hand\r\n");
+}
