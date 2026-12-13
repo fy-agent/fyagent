@@ -434,10 +434,29 @@ fn undo_reviewed_at(
     }
     let mut trees = Vec::new();
     if document.get("kind").and_then(Value::as_str) == Some("skillAssignment") {
-        trees = crate::services::skill::bulk_assignment::SkillAssignmentDomain::observed_trees(
+        trees = match crate::services::skill::bulk_assignment::SkillAssignmentDomain::observed_trees(
             &document,
             &current_domain,
-        )?;
+        ) {
+            Ok(trees) => trees,
+            Err(AppError::Conflict(path)) if unrestorable && conflicts.contains(&path) => {
+                // A foreign projection link already blocked preflight. No
+                // approval can be bound to it, including an earlier prompt.
+                REPORTED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|entry| entry.id != id);
+                conflicts.sort();
+                conflicts.dedup();
+                return Ok(UndoChangeSnapshotResult {
+                    status: "conflict".into(),
+                    snapshot,
+                    conflict_paths: conflicts,
+                    conflict_review_id: None,
+                });
+            }
+            Err(err) => return Err(err),
+        };
         for image in &trees {
             let display = config::display_user_path(&image.0);
             // Confirming a path neither releases another snapshot's ownership

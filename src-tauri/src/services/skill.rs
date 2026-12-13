@@ -6223,7 +6223,7 @@ mod tests {
     #[serial_test::serial]
     fn bulk_assignment_undo_preserves_drift_then_restores_adopted_and_existing_skills() {
         use super::bulk_assignment::{apply, SkillAssignmentDomain};
-        use crate::services::change_snapshot::undo;
+        use crate::services::change_snapshot::{undo, undo_reviewed};
         let temp = tempdir().unwrap();
         let _home = TestHomeGuard::set(temp.path());
         let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
@@ -6259,6 +6259,8 @@ mod tests {
         let domain = SkillAssignmentDomain(&db);
         db.change_skill_assignment_flag("local:managed", target, true, false)
             .unwrap();
+        // A force flag before any review does not authorize these changes.
+        assert_eq!(undo(&id, true, None, &domain).unwrap().status, "conflict");
         let receipt = undo(&id, false, None, &domain).unwrap();
         assert_eq!(receipt.status, "conflict");
         let database = crate::config::display_user_path(
@@ -6282,7 +6284,32 @@ mod tests {
             fs::remove_file(&dest).unwrap();
             fs::rename(&saved, &dest).unwrap();
         }
-        assert_eq!(undo(&id, true, None, &domain).unwrap().status, "undone");
+        let review = undo(&id, false, None, &domain).unwrap();
+        assert_eq!(review.conflict_paths, expected);
+        assert_ne!(review.conflict_review_id, receipt.conflict_review_id);
+        // Neither an earlier prompt nor only one of the two paths is enough.
+        let confirm = |paths: &[String], token: &str| {
+            undo_reviewed(&id, true, Some(paths), Some(token), &domain).unwrap()
+        };
+        let stale = confirm(&expected, receipt.conflict_review_id.as_deref().unwrap());
+        assert_eq!(stale.status, "conflict");
+        let partial = confirm(
+            std::slice::from_ref(&database),
+            stale.conflict_review_id.as_deref().unwrap(),
+        );
+        assert_eq!(partial.status, "conflict");
+        assert_eq!(partial.conflict_paths, expected);
+        assert_eq!(
+            fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "outside edit"
+        );
+        assert!(db.get_installed_skill("local:observed").unwrap().is_some());
+        let approved = confirm(
+            &partial.conflict_paths,
+            partial.conflict_review_id.as_deref().unwrap(),
+        );
+        assert_eq!(approved.status, "undone");
+        assert!(approved.conflict_review_id.is_none());
         assert!(!dest.exists());
         assert!(observed.join("SKILL.md").is_file());
         assert!(db.get_installed_skill("local:observed").unwrap().is_none());
@@ -6303,6 +6330,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn bulk_assignment_undo_removes_only_the_new_projection_link() {
+        use crate::services::change_snapshot::{assignment_current, undo, undo_reviewed};
         let temp = tempdir().unwrap();
         let _home = TestHomeGuard::set(temp.path());
         let _storage = StorageLocationGuard::set(SkillStorageLocation::FyAgent);
@@ -6323,27 +6351,66 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read_link(&dest).unwrap(), source);
         let domain = super::bulk_assignment::SkillAssignmentDomain(&db);
+        let saved = temp.path().join("user-copy");
+        fs::remove_file(&dest).unwrap();
+        write_skill(&dest, "Manual edit");
+        let edited = fs::read(dest.join("SKILL.md")).unwrap();
+        let first = undo(&id, false, None, &domain).unwrap();
+        assert_eq!(first.status, "conflict");
+        assert_eq!(
+            first.conflict_paths,
+            [crate::config::display_user_path(&dest)]
+        );
+        let prior = first.conflict_review_id.as_deref().unwrap();
+        let confirm_old =
+            || undo_reviewed(&id, true, Some(&first.conflict_paths), Some(prior), &domain).unwrap();
+
         // A replacement link never grants ownership over another directory, even on force.
         let outside = temp.path().join("separate");
         write_skill(&outside, "Separate");
-        fs::remove_file(&dest).unwrap();
+        let untouched = fs::read(outside.join("SKILL.md")).unwrap();
+        fs::rename(&dest, &saved).unwrap();
         std::os::unix::fs::symlink(&outside, &dest).unwrap();
-        assert_eq!(
-            crate::services::change_snapshot::undo(&id, true, None, &domain)
+        for blocked in [undo(&id, true, None, &domain).unwrap(), confirm_old()] {
+            assert_eq!(blocked.status, "conflict");
+            assert_eq!(blocked.conflict_paths, first.conflict_paths);
+            assert!(blocked.conflict_review_id.is_none());
+        }
+        assert!(!assignment_current(&id, &domain).unwrap());
+        assert!(
+            db.get_installed_skill("local:linked")
                 .unwrap()
-                .status,
-            "conflict"
+                .unwrap()
+                .apps
+                .claude
         );
-        assert!(outside.join("SKILL.md").is_file());
-        fs::remove_file(&dest).unwrap();
-        std::os::unix::fs::symlink(&source, &dest).unwrap();
+        assert_eq!(fs::read_link(&dest).unwrap(), outside);
+        assert_eq!(fs::read(outside.join("SKILL.md")).unwrap(), untouched);
 
-        assert_eq!(
-            crate::services::change_snapshot::undo(&id, false, None, &domain)
-                .unwrap()
-                .status,
-            "undone"
-        );
+        // Returning the exact reviewed bytes does not revive the invalidated approval.
+        fs::remove_file(&dest).unwrap();
+        fs::rename(&saved, &dest).unwrap();
+        let again = confirm_old();
+        assert_eq!(again.status, "conflict");
+        assert_ne!(again.conflict_review_id, first.conflict_review_id);
+        assert!(again.conflict_review_id.is_some());
+        assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), edited);
+        fs::rename(&dest, &saved).unwrap();
+
+        // An inaccessible tree is not proof of a replacement link.
+        let parent = dest.parent().unwrap();
+        let held = temp.path().join("held-parent");
+        fs::rename(parent, &held).unwrap();
+        fs::write(parent, b"not a directory").unwrap();
+        assert!(undo(&id, false, None, &domain).is_err());
+        assert_eq!(fs::read(parent).unwrap(), b"not a directory");
+        fs::remove_file(parent).unwrap();
+        fs::rename(held, parent).unwrap();
+
+        std::os::unix::fs::symlink(&source, &dest).unwrap();
+        assert_eq!(undo(&id, false, None, &domain).unwrap().status, "undone");
+        assert_eq!(fs::read(saved.join("SKILL.md")).unwrap(), edited);
+        assert_eq!(fs::read(outside.join("SKILL.md")).unwrap(), untouched);
         assert!(!dest.exists());
         assert!(source.join("SKILL.md").is_file());
     }
