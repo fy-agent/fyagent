@@ -570,6 +570,51 @@ mod tests {
     }
 
     #[test]
+    fn session506_queued_trial_cannot_outlive_a_clear_or_lock() {
+        let mut db = Database::memory().unwrap();
+        let native = MemorySecretBackend::new();
+        native.set_mode(MemoryFailureMode::Unavailable);
+        db.provider_secrets = SecretService::new(Box::new(native));
+        let db = Arc::new(db);
+        for lock in [false, true] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let action = || VaultAction::SessionOnly {
+                operation_id: id.clone(),
+                base_url: "https://example.invalid/v1".into(),
+                api_key: "fixture-only".into(),
+            };
+            let queued = dispatch(db.clone(), Some(action()));
+            if lock {
+                db.credential_stores.lock_all();
+            } else {
+                db.credential_stores.end_trial(&id).unwrap();
+            }
+            assert!(matches!(
+                tauri::async_runtime::block_on(queued),
+                Err(E::Stale)
+            ));
+            assert!(!db.credential_stores.has_session());
+            assert!(matches!(act(&db, action()), Err(E::Stale)));
+        }
+    }
+
+    #[test]
+    fn session506_retired_operation_cannot_claim_a_new_admission() {
+        let db = Database::memory().unwrap();
+        let stores = &db.credential_stores;
+        let id = uuid::Uuid::new_v4().to_string();
+        stores.end_trial(&id).unwrap();
+        let start = stores.start_session(
+            id,
+            "https://example.invalid/v1",
+            Zeroizing::new("fixture".into()),
+            || Ok(()),
+        );
+        assert!(matches!(start, Err(E::Stale)));
+        assert!(!stores.has_session());
+    }
+
+    #[test]
     fn manager_rejects_untyped_or_ambiguous_destinations() {
         for bad in [
             r#"{"kind":"sessionOnly","apiKey":"fixture","baseUrl":"https://example.invalid","requiresDisk":true}"#,
