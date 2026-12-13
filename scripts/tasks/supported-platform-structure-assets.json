@@ -55,11 +55,11 @@
     ],
     [
       "src-tauri/Cargo.toml",
-      "a7d98db6828a6e64a92903934b0c52c6fdc8275550798f1c8ef497ebe0a734b2"
+      "8ba4260a928a79edae08ab1b1ad0c9979e8e4afee3b26a274540ebfe9dc37367"
     ],
     [
       "src-tauri/src/agent_install/desktop.rs",
-      "b6ca9077b9685d7e8cc7419f3ca34d8339af91df64318131cb1785fd5140a26d"
+      "cf95a56cc7d340cb59004d9ea38df49fb367046f39e952d45cea5c9dbd1b0d0c"
     ],
     [
       "src-tauri/src/agent_install/inventory.rs",
@@ -75,7 +75,7 @@
     ],
     [
       "src-tauri/src/agent_install/mod.rs",
-      "1dc0f710645a257e805012560fab50ba03552c2ff97d4f805537b5f14f3a4d0f"
+      "a84c9d535959364263a54a6d8817d204528698b8cfbe35caf16be56ba2f2be5f"
     ],
     [
       "src-tauri/src/agent_install/preflight.rs",
@@ -87,7 +87,7 @@
     ],
     [
       "src-tauri/src/agent_install/windows.rs",
-      "7f32ebf0aef02e46ed9207010653e7d8c2b7bcf99b3a684d291af9ff5798e0d4"
+      "7430c09c0101a3caada2dabb6b4aba3fd1b0eb15dbac43497748ddbdc9f3261d"
     ],
     [
       "src-tauri/src/app_config.rs",
@@ -167,7 +167,7 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "fffe718711c0f2db4efa80a1637738d448720e2abf678603f400196838c71d71"
+      "c64d34cffd04b576cb44e6fcc187d6716fdc480a54e6ae5a1f24b92ed170def1"
     ],
     [
       "src-tauri/src/config/recovery.rs",
@@ -303,7 +303,7 @@
     ],
     [
       "src-tauri/src/services/change_snapshot.rs",
-      "d74e01f77e2f663287387f956ebbad2d897a845c695b0875d8333995948bff94"
+      "d108651a8225b907cdc44a9849cf321c4825bd372c5cee5a7bcd1ea6a49a7aec"
     ],
     [
       "src-tauri/src/services/change_snapshot/storage.rs",
@@ -467,11 +467,11 @@
     ],
     [
       "src-tauri/src/services/tooling.rs",
-      "dc1e395e4a89d375b6287b58f32fd4e9e3773bd647b502c5f801e13acd5de9ff"
+      "17938ad0580e6bbdceb21d798b6b00aa9ab698d3382093cae698a8ccc2ca0f66"
     ],
     [
       "src-tauri/src/services/tooling/claude.rs",
-      "e804edfd14484516972c40b140cf4964e5df11880c7950703115d2a017895bd1"
+      "018d6fda80791887b63fa04b01f255b00bea4b8308f8035bd4cca13a7555d0b2"
     ],
     [
       "src-tauri/src/services/tooling/discovery.rs",
@@ -619,7 +619,7 @@
     ],
     [
       "src-tauri/src/windows_runtime/mod.rs",
-      "d2f1f358e94268f27374c21a0baa089703e06aef4d8ae9175b4ff2d7fb69d14a"
+      "48fefa343e33338ec421b252adf4ea7f376caffc31d67901098c8d2fbc410d5f"
     ],
     [
       "src-tauri/src/windows_runtime/registry.rs",

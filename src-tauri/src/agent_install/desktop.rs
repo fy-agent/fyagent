@@ -342,7 +342,7 @@ fn isolation_home_override() -> Option<PathBuf> {
 }
 
 #[allow(dead_code)]
-fn macos_application_roots() -> Vec<PathBuf> {
+pub(super) fn macos_application_roots() -> Vec<PathBuf> {
     let home_apps = user_applications_dir().unwrap_or_else(|_| PathBuf::from("/Applications"));
     if isolation_home_override().is_some() {
         vec![home_apps]

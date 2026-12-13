@@ -111,7 +111,22 @@ fn headless_test_store() -> bool {
     crate::windows_runtime::initialize_windows_user_context().is_err()
 }
 
+#[cfg(test)]
+thread_local! {
+    static USER_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn as_user<R>(operation: impl FnOnce() -> Result<R, AppError>) -> Result<R, AppError> {
+    #[cfg(test)]
+    let _scope = {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                USER_SCOPE.set(self.0);
+            }
+        }
+        Restore(USER_SCOPE.replace(true))
+    };
     #[cfg(target_os = "windows")]
     {
         #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]

@@ -28,16 +28,17 @@ pub(super) fn reserve_with_record(
         // A different assignment can briefly hold the journal writer while
         // persisting its own receipt. Only wait for the lock, before any SQL.
         let dir = storage::directory();
-        let mut waits = 0;
+        let mut queued = false;
         let lease = loop {
             match storage::lease(&dir) {
                 Err(AppError::Io { source, .. })
                     if pending.is_some_and(|r| r.assignment.is_some())
-                        && storage::lease_busy(&source)
-                        && waits < 40 =>
+                        && storage::lease_busy(&source) =>
                 {
-                    waits += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    // Do not admit a delayed mutation. Wait only to durably
+                    // record its refusal, without holding the journal writer.
+                    queued = true;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 result => break result?,
             }
@@ -62,6 +63,23 @@ pub(super) fn reserve_with_record(
             Some(existing) if existing == binding => Admission::Reconcile,
             Some(_) => Admission::Conflict,
             None => {
+                let refused;
+                let pending = if queued {
+                    use super::receipts::ItemState;
+                    let mut receipt = pending
+                        .cloned()
+                        .ok_or_else(|| super::error("snapshot_receipt_missing"))?;
+                    receipt.state = ItemState::Failed;
+                    receipt.failed_count = receipt.submitted_count;
+                    receipt.pending_verification_count = 0;
+                    for item in &mut receipt.items {
+                        item.state = ItemState::Failed;
+                    }
+                    refused = receipt;
+                    Some(&refused)
+                } else {
+                    pending
+                };
                 let state = match pending {
                     None => "pending".to_owned(),
                     Some(receipt) => seal(&cipher, &binding, receipt)?,
@@ -73,7 +91,11 @@ pub(super) fn reserve_with_record(
                 if pending.is_some_and(|r| r.assignment.is_some()) {
                     inbox::enqueue(&db, &cipher, id, &binding)?;
                 }
-                Admission::Accepted
+                if queued {
+                    Admission::Reconcile
+                } else {
+                    Admission::Accepted
+                }
             }
         };
         db.execute_batch("COMMIT")?;

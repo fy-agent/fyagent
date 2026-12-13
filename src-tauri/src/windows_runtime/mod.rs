@@ -470,6 +470,27 @@ pub(crate) fn is_local_command_path(path: &Path) -> bool {
         .any(|path| native::is_local_fixed_drive_path(&path))
 }
 
+#[cfg(all(test, target_os = "windows"))]
+thread_local! {
+    static COMMAND_ENVIRONMENT: std::cell::RefCell<Option<WindowsInteractiveUserContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// Only the current test thread gets an isolated profile. The process-wide
+// identity, launch gate and production command construction stay untouched.
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) fn with_test_command_environment<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<WindowsInteractiveUserContext>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COMMAND_ENVIRONMENT.set(self.0.take());
+        }
+    }
+    let profile = WindowsInteractiveUserContext::for_test("S-1-5-21-100-200-300-1001", 7);
+    let _reset = Reset(COMMAND_ENVIRONMENT.replace(Some(profile)));
+    run()
+}
+
 /// Clears the elevated process environment and installs the narrow environment
 /// shared by every Windows user-CLI child. All user projections and PATH come
 /// from the frozen Explorer context; required system constants come from the
@@ -479,8 +500,25 @@ pub(crate) fn configure_shell_user_command(
     command: &mut std::process::Command,
     primary: Option<&Path>,
 ) -> Result<(), WindowsStartupErrorCode> {
+    #[cfg(test)]
+    if let Some(result) = COMMAND_ENVIRONMENT.with_borrow(|profile| {
+        profile
+            .as_ref()
+            .map(|context| configure_command_environment(context, command, primary))
+    }) {
+        return result;
+    }
     let context =
         interactive_user_context().ok_or(WindowsStartupErrorCode::InteractiveUserUnavailable)?;
+    configure_command_environment(context, command, primary)
+}
+
+#[cfg(target_os = "windows")]
+fn configure_command_environment(
+    context: &WindowsInteractiveUserContext,
+    command: &mut std::process::Command,
+    primary: Option<&Path>,
+) -> Result<(), WindowsStartupErrorCode> {
     let path = shell_command_path_value_for_context(context, primary)
         .ok_or(WindowsStartupErrorCode::InteractiveUserEnvironmentUnavailable)?;
     let command_processor = system_command_path()
