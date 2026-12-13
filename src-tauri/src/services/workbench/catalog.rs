@@ -81,6 +81,41 @@ fn snapshot(w: &Workspace, server: &McpServer, until: i64) -> policy::Snapshot {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CatalogState {
+    Unverified,
+    SourceChanged,
+    SchemaChanged,
+    Unknown,
+    Expired,
+    Verified,
+}
+
+impl CatalogState {
+    /// A replaced source or superseded report is direct evidence of a change.
+    /// A historical drift flag alone cannot establish the current schema.
+    fn observed(prior: Option<&Row>, digest: &str, cost: Option<u64>) -> Self {
+        match prior {
+            None => Self::Unverified,
+            Some(r) if r.report.source_digest != digest => Self::SourceChanged,
+            Some(r) if r.superseded => Self::SchemaChanged,
+            Some(r) if r.report.unknown_reason.is_some() => Self::Unknown,
+            Some(_) if cost.is_none() => Self::Expired,
+            Some(r) if r.drift => Self::SchemaChanged,
+            Some(_) => Self::Verified,
+        }
+    }
+
+    fn matrix(&self) -> &'static str {
+        match self {
+            Self::SourceChanged | Self::SchemaChanged => "changed",
+            Self::Verified => "current",
+            Self::Unverified | Self::Unknown | Self::Expired => "unknown",
+        }
+    }
+}
+
 impl Workspace {
     fn catalogue_key(&self) -> String {
         format!("{}/tool-catalog", self.tenant)
@@ -115,30 +150,20 @@ impl Workspace {
             if server.id != *id {
                 return Err(Storage);
             }
-            let state = if let Some(row) = prior.get(id.as_str()) {
+            let state = if let Some(&row) = prior.get(id.as_str()) {
                 let digest = list::source_digest(server);
-                if row.superseded || row.drift || row.report.source_digest != digest {
-                    "changed"
-                } else {
-                    let candidate = Entry {
-                        project_id: &project,
-                        source_id: id,
-                        source_digest: &digest,
-                        report: Some(&row.report),
-                    };
-                    if cost::evaluate(candidate, None, LIMITS, now)
-                        .single
-                        .is_some()
-                    {
-                        "current"
-                    } else {
-                        "unknown"
-                    }
-                }
+                let candidate = Entry {
+                    project_id: &project,
+                    source_id: id,
+                    source_digest: &digest,
+                    report: Some(&row.report),
+                };
+                let single = cost::evaluate(candidate, None, LIMITS, now).single;
+                CatalogState::observed(Some(row), &digest, single)
             } else {
-                "unknown"
+                CatalogState::Unverified
             };
-            entries.push(json!({"serverId":id,"state":state}));
+            entries.push(json!({"serverId":id,"state":state.matrix()}));
         }
         if !self.active() {
             return Err(Stale);
@@ -201,15 +226,7 @@ impl Workspace {
             LIMITS,
             now,
         );
-        let state = match current {
-            None if prior.is_some() => "source_changed",
-            None => "unverified",
-            Some(r) if r.superseded => "schema_changed",
-            Some(r) if r.report.unknown_reason.is_some() => "unknown",
-            Some(_) if budget.single.is_none() => "expired",
-            Some(r) if r.drift => "schema_changed",
-            Some(_) => "verified",
-        };
+        let state = CatalogState::observed(prior, &info.source_digest, budget.single);
         if !self.active() {
             return Err(Stale);
         }
