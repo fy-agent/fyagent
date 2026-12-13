@@ -15,6 +15,7 @@ import {
 } from "../../ui/primitives";
 import {
   confirmUndoConflict,
+  isChangeSnapshotId,
   type ChangeSnapshotSummary,
 } from "../change-snapshots";
 import { useFeatures } from "../provider";
@@ -25,6 +26,10 @@ import {
   formatSnapshotAppLabel,
   formatUndoErrorMessage,
 } from "./formatters";
+import {
+  InterruptedConfigAction,
+  type ReviewOutcome,
+} from "./InterruptedConfigAction";
 import { LegacyCleanup } from "./LegacyCleanup";
 import { invalidateAfterSnapshotUndo } from "./invalidateAfterUndo";
 import {
@@ -130,6 +135,10 @@ interface PendingConflict {
   notice: string | null;
 }
 
+function canUndo(item: ChangeSnapshotSummary) {
+  return !item.interrupted && item.canUndo && item.undoneAt === null;
+}
+
 function fileChangeLabel(item: ChangeSnapshotSummary, path: string) {
   const matches = item.fileChanges?.filter((entry) => entry.path === path);
   if (matches?.length !== 1) return "";
@@ -192,16 +201,12 @@ export function ChangeHistoryDialog({
   }, [snapshotsQuery.data]);
 
   const undoableCount = useMemo(
-    () =>
-      allItems.filter((item) => item.canUndo && item.undoneAt === null).length,
+    () => allItems.filter(canUndo).length,
     [allItems],
   );
 
   const visibleItems = useMemo(
-    () =>
-      onlyUndoable
-        ? allItems.filter((item) => item.canUndo && item.undoneAt === null)
-        : allItems,
+    () => (onlyUndoable ? allItems.filter(canUndo) : allItems),
     [allItems, onlyUndoable],
   );
 
@@ -297,6 +302,27 @@ export function ChangeHistoryDialog({
       setForcePending(false);
     }
   }, [applyUndoOutcome, conflict, forcePending, ports.changeSnapshots]);
+
+  const refreshAfterReview = async (
+    snapshotId: string,
+    outcome: ReviewOutcome,
+  ) => {
+    const fresh = await snapshotsQuery.refetch();
+    const kept =
+      outcome === "kept" &&
+      fresh.isSuccess &&
+      !fresh.data.some(
+        (row) => row.snapshotId === snapshotId && row.interrupted,
+      );
+    setFeedback({
+      tone: kept ? "info" : "warning",
+      text: kept
+        ? "已保留当前配置，只解除了这条记录的限制。"
+        : outcome === "unavailable"
+          ? "暂时无法核对当前配置，请刷新变更历史后重新核对。"
+          : "无法确认处理结果。请查看最新记录，如仍有中断，请重新核对。",
+    });
+  };
 
   const toggleExpanded = (snapshotId: string) => {
     setExpandedIds((current) => {
@@ -447,7 +473,22 @@ export function ChangeHistoryDialog({
                         <p className="fy-snapshot-summary">{item.summary}</p>
                       </div>
                       <div className="fy-snapshot-entry-action">
-                        {isUndone || !item.canUndo ? (
+                        {item.interrupted === true &&
+                        !isUndone &&
+                        !item.canUndo &&
+                        isChangeSnapshotId(item.snapshotId) ? (
+                          <InterruptedConfigAction
+                            item={item}
+                            disabled={
+                              snapshotsQuery.isFetching ||
+                              undoingId !== null ||
+                              forcePending
+                            }
+                            onResult={(outcome) =>
+                              void refreshAfterReview(item.snapshotId, outcome)
+                            }
+                          />
+                        ) : !canUndo(item) ? (
                           <span className="fy-snapshot-undone-tag">
                             {isUndone
                               ? `已撤销 · ${formatFullTimestamp(undoneAt)}`

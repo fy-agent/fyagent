@@ -325,6 +325,10 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await changeSnapshots()).assign(targetId, args),
       lookupAssignment: async (id) =>
         (await changeSnapshots()).lookupAssignment(id),
+      previewInterruptedConfig: async (snapshotId) =>
+        (await changeSnapshots()).previewInterruptedConfig(snapshotId),
+      keepInterruptedConfig: async (snapshotId, reviewId) =>
+        (await changeSnapshots()).keepInterruptedConfig(snapshotId, reviewId),
       previewLegacyCleanup: async () =>
         (await changeSnapshots()).previewLegacyCleanup(),
       confirmLegacyCleanup: async (id) =>

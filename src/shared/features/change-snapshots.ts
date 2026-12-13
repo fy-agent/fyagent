@@ -17,6 +17,8 @@ export interface ChangeSnapshotSummary {
     path: string;
     kind: "created" | "updated" | "removed";
   }[];
+  /** An incomplete native write awaiting explicit review. It cannot be undone. */
+  interrupted?: true;
   canUndo: boolean;
   undoneAt: string | null;
 }
@@ -59,6 +61,13 @@ export interface BatchToggleAssignmentResult {
   snapshotId: string | null;
   /** Present for recorded matrix writes, in the submitted cell order. */
   changedIndices?: readonly number[];
+}
+
+export interface InterruptedConfigPreview {
+  snapshotId: string;
+  reviewId: string;
+  filesChanged: boolean;
+  databaseChanged: boolean;
 }
 
 export interface LegacyCleanupPreview {
@@ -105,6 +114,13 @@ export interface ChangeSnapshotsPort {
   lookupAssignment(
     operationId: string,
   ): Promise<BackendOperationReconciliationReceipt | null>;
+  previewInterruptedConfig(
+    snapshotId: string,
+  ): Promise<InterruptedConfigPreview>;
+  keepInterruptedConfig(
+    snapshotId: string,
+    reviewId: string,
+  ): Promise<{ snapshotId: string; status: "kept" }>;
   previewLegacyCleanup(): Promise<LegacyCleanupPreview>;
   confirmLegacyCleanup(previewId: string): Promise<LegacyCleanupReceipt>;
   list(limit?: number): Promise<ChangeSnapshotSummary[]>;

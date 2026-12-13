@@ -5,6 +5,7 @@ import {
 } from "./pendingAssignments";
 import { createAssignmentWrites, submitMatrix } from "./assignmentWrites";
 import { invoke } from "@tauri-apps/api/core";
+import * as z from "zod/mini";
 
 import { isChangeSnapshotId } from "../../../features/change-snapshots";
 import type {
@@ -123,12 +124,64 @@ function fields(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+const reviewUuid = z.string().check(z.refine(isChangeSnapshotId));
+const interruptedPreview = z.strictObject({
+  snapshotId: reviewUuid,
+  reviewId: reviewUuid,
+  filesChanged: z.boolean(),
+  databaseChanged: z.boolean(),
+});
+const interruptedReceipt = z.strictObject({
+  snapshotId: reviewUuid,
+  status: z.literal("kept"),
+});
+
+// A missing reply only permits another read. Never retry the native action here.
+async function interruptedReply(pending: Promise<unknown>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("Unconfirmed config review")),
+      15_000,
+    );
+  });
+  try {
+    return await Promise.race([pending, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createChangeSnapshotsPort(): ChangeSnapshotsPort {
   return {
     ...createAssignmentWrites(),
     pendingAssignments,
     confirmAssignmentDelivery,
     acknowledgeAssignment,
+    previewInterruptedConfig: async (snapshotId) => {
+      if (!isChangeSnapshotId(snapshotId))
+        throw new Error("Invalid config review");
+      const result = interruptedPreview.safeParse(
+        await interruptedReply(
+          invoke<unknown>("preview_interrupted_config", { snapshotId }),
+        ),
+      );
+      if (!result.success || result.data.snapshotId !== snapshotId)
+        throw new Error("Invalid config review");
+      return result.data;
+    },
+    keepInterruptedConfig: async (snapshotId, reviewId) => {
+      if (!isChangeSnapshotId(snapshotId) || !isChangeSnapshotId(reviewId))
+        throw new Error("Invalid config review");
+      const result = interruptedReceipt.safeParse(
+        await interruptedReply(
+          invoke<unknown>("keep_interrupted_config", { snapshotId, reviewId }),
+        ),
+      );
+      if (!result.success || result.data.snapshotId !== snapshotId)
+        throw new Error("Invalid config receipt");
+      return result.data;
+    },
     previewLegacyCleanup: async () => {
       const {
         previewId,

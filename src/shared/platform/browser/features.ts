@@ -92,6 +92,8 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
   };
 
   return {
+    previewInterruptedConfig: rejectNativeOnly,
+    keepInterruptedConfig: rejectNativeOnly,
     previewLegacyCleanup: rejectNativeOnly,
     confirmLegacyCleanup: rejectNativeOnly,
     list: async (limit = 30) =>
