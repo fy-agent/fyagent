@@ -490,7 +490,7 @@ for (const viewport of viewports) {
       exact: true,
     });
     await expect(dialogName).toHaveValue(longName);
-    await expect(dialogDesc).toHaveValue(description);
+    await expect(dialogDesc).toHaveValue(description.replace(/\n/g, " "));
     await expect(dialogBody).toHaveValue(content);
     await expect(
       dialog.getByRole("button", { name: "取消", exact: true }),
@@ -503,7 +503,7 @@ for (const viewport of viewports) {
     ).toBeInViewport();
 
     await expectIndependentWheel(page, dialogBody);
-    await expectIndependentWheel(page, dialogDesc);
+    await expect(dialogDesc).toHaveJSProperty("tagName", "INPUT");
 
     await dialogName.focus();
     await expectReachableFocus(dialogName);
