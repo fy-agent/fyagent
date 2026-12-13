@@ -170,6 +170,7 @@ export function PaletteImportSection({
 }) {
   const disclosureId = useId();
   const summaryHeadingId = useId();
+  const receiptIntro = useRef<HTMLParagraphElement>(null);
   const previewButtonRef = useRef<HTMLButtonElement>(null);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const dismissButtonRef = useRef<HTMLButtonElement>(null);
@@ -318,6 +319,15 @@ export function PaletteImportSection({
       previewButtonRef.current?.scrollIntoView?.({ block: "nearest" });
     }
   }, [open, state.phase, summaryHeadingId]);
+
+  useEffect(() => {
+    if (!open || receiptState.status !== "loaded") return;
+    receiptIntro.current?.focus({ preventScroll: true });
+    receiptIntro.current?.scrollIntoView?.({
+      block: "start",
+      behavior: "instant",
+    });
+  }, [open, receiptState]);
 
   const handleStartPreview = async () => {
     if (
@@ -704,7 +714,9 @@ export function PaletteImportSection({
           className="fy-system-safety-body"
           data-testid="palette-import-receipts"
         >
-          <p>{RECEIPT_SCOPE_NOTE}</p>
+          <p ref={receiptIntro} tabIndex={-1}>
+            {RECEIPT_SCOPE_NOTE}
+          </p>
 
           {receiptState.matchedOrderId !== null ? (
             matchedReceipt !== null ? (

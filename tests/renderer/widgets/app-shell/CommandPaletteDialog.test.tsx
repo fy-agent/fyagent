@@ -824,6 +824,9 @@ describe("CommandPaletteDialog #515 native clipboard import UX and guardrails", 
     );
 
     const receiptsPanel = within(dialog).getByTestId("palette-import-receipts");
+    expect(receiptsPanel).toContainElement(
+      document.activeElement as HTMLElement,
+    );
     expect(receiptsPanel).toHaveTextContent("当前项目");
     expect(receiptsPanel).toHaveTextContent("Codex");
     expect(receiptsPanel.textContent).not.toContain("已生效");

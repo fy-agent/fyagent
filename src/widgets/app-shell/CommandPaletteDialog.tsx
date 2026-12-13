@@ -235,7 +235,11 @@ function CommandPaletteInner({
       initialFocusRef={inputRef}
       size="comfortable"
       title="全局导航与命令"
-      description="仅支持本机页面与软件目录快速跳转，不向外发送输入内容。"
+      description={
+        canImportFromClipboard
+          ? "搜索本机页面，或预览 Codex 配置。输入内容不会发送到网络。"
+          : "搜索本机页面和软件。输入内容不会发送到网络。"
+      }
       actions={
         <Button tabIndex={0} onClick={handleClose}>
           关闭
