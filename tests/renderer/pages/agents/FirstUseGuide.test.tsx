@@ -723,7 +723,51 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     for (const call of forbiddenCalls) expect(call).not.toHaveBeenCalled();
   });
 
-  it.each(["键盘", "指针", "焦点已移开"])(
+  it("AC-5D 回到首开正文时仅滚到最近边界，继续编辑时不重复滚动", async () => {
+    renderGuide();
+    await screen.findByText("未检测到已装软件");
+    const draft = screen.getByRole("textbox", { name: /任务内容/ });
+    const reveal = vi.fn();
+    draft.scrollIntoView = reveal;
+    draft.focus();
+    fireEvent.change(draft, { target: { value: "本机任务" } });
+    expect(reveal).toHaveBeenCalledExactlyOnceWith({
+      block: "nearest",
+      inline: "nearest",
+    });
+    expect(draft).toHaveFocus();
+    expect(draft).toHaveValue("本机任务");
+  });
+
+  it.each(["键盘", "指针"])(
+    "AC-5D 官方入口等待时防重入，只保留键盘激活的按钮焦点 · %s",
+    async (mode) => {
+      const gate = deferred<void>();
+      vi.mocked(ports.settings.openExternal).mockReturnValue(gate.promise);
+      renderGuide();
+      const link = await screen.findByRole("button", {
+        name: "Codex 官方下载",
+      });
+      link.focus();
+      fireEvent.click(link, { detail: mode === "键盘" ? 0 : 1 });
+      expect(link).toHaveAttribute("aria-busy", "true");
+      if (mode === "键盘") {
+        expect(link).toBeEnabled();
+        expect(link).toHaveAttribute("aria-disabled", "true");
+        expect(link).toHaveFocus();
+      } else expect(link).toBeDisabled();
+      fireEvent.click(link, { detail: 1 });
+      expect(ports.settings.openExternal).toHaveBeenCalledTimes(1);
+      await act(async () => gate.resolve());
+      expect(link).toBeEnabled();
+      expect(link).not.toHaveAttribute("aria-disabled");
+      const receipt = await screen.findByText(/已完成官方引导/);
+      if (mode === "键盘")
+        expect(link.closest("article")).toContainElement(receipt);
+    },
+  );
+
+  it.each(["键盘", "指针", "焦点已移开", "滚动位置已变"])(
     "AC-5D %s打开官方链接后，仅在键盘仍停留于入口时就近显示回执",
     async (mode) => {
       const gate = deferred<void>();
@@ -747,6 +791,11 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
         link.focus();
         fireEvent.click(link, { detail: mode === "指针" ? 1 : 0 });
         if (mode === "焦点已移开") draft.focus();
+        if (mode === "滚动位置已变")
+          vi.spyOn(link, "getBoundingClientRect").mockReturnValue({
+            ...link.getBoundingClientRect(),
+            top: 50,
+          });
         reveal.mockClear();
         await act(async () => gate.resolve());
         const status = await screen.findByText(/已完成官方引导/);
@@ -761,7 +810,7 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
         } else {
           expect(reveal).not.toHaveBeenCalled();
           if (mode === "焦点已移开") expect(draft).toHaveFocus();
-          else expect(card).not.toContainElement(status);
+          if (mode === "指针") expect(card).not.toContainElement(status);
         }
         expect(ports.settings.openExternal).toHaveBeenCalledTimes(1);
       } finally {

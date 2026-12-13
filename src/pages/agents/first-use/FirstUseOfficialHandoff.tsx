@@ -29,14 +29,22 @@ export interface FirstUseOfficialHandoffProps {
   onRescan: () => void;
 }
 
-type KeyboardOrigin = { agentId: AgentCatalogId; button: HTMLButtonElement };
+type KeyboardOrigin = {
+  agentId: AgentCatalogId;
+  button: HTMLButtonElement;
+  top: number;
+};
 
 function keyboardOrigin(
   event: MouseEvent<HTMLButtonElement>,
   agentId: AgentCatalogId,
 ): KeyboardOrigin | null {
   return event.detail === 0 && event.currentTarget === document.activeElement
-    ? { agentId, button: event.currentTarget }
+    ? {
+        agentId,
+        button: event.currentTarget,
+        top: event.currentTarget.getBoundingClientRect().top,
+      }
     : null;
 }
 
@@ -75,7 +83,14 @@ export function FirstUseOfficialHandoff({
   const [resultOrigin, setResultOrigin] = useState<KeyboardOrigin | null>(null);
   useLayoutEffect(() => {
     // Reveal only this action's result, never follow a user who has moved on.
-    if (resultOrigin?.button !== document.activeElement) return;
+    if (
+      !resultOrigin ||
+      resultOrigin.button !== document.activeElement ||
+      Math.abs(
+        resultOrigin.button.getBoundingClientRect().top - resultOrigin.top,
+      ) > 1
+    )
+      return;
     resultOrigin.button
       .closest("article")
       ?.querySelector<HTMLElement>('[role="status"], [role="alert"]')
@@ -187,7 +202,13 @@ export function FirstUseOfficialHandoff({
                   <span>
                     <ExternalLinkButton
                       url={primaryLink.url}
+                      keepKeyboardFocus
                       onClickCapture={(event) => {
+                        if (
+                          event.currentTarget.getAttribute("aria-busy") ===
+                          "true"
+                        )
+                          return;
                         linkOrigin.current = keyboardOrigin(event, entry.id);
                       }}
                       onOpened={() => {

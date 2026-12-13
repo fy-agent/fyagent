@@ -2555,6 +2555,12 @@ export function FirstUseGuide({
           value={draft}
           disabled={dismissal === "pending"}
           placeholder="例如，把会议记录整理成三条行动项"
+          onFocus={({ currentTarget }) =>
+            currentTarget.scrollIntoView?.({
+              block: "nearest",
+              inline: "nearest",
+            })
+          }
           onChange={(event) => {
             draftDirtyRef.current = true;
             methodRun.current = null;
