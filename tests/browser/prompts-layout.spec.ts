@@ -5,7 +5,10 @@ import {
   type Page,
   type TestInfo,
 } from "@playwright/test";
-import { installRichTauriFeatureFixture } from "./support/features";
+import {
+  featureFixtureCalls,
+  installRichTauriFeatureFixture,
+} from "./support/features";
 import {
   expectHealthyPage,
   expectNoHorizontalOverflow,
@@ -13,6 +16,12 @@ import {
   openRendererPage,
 } from "./support";
 
+const promptProof = {
+  operationId: "06e9f105-fe16-40b2-9eb0-fba20b57e107",
+  previewId: "cff24986-2d84-47c8-85b4-a55f11c5504f",
+  targetId: "prompt.upsert",
+  requestDigest: "a".repeat(64),
+};
 const shortName = "审查规范";
 const longName = "长名称提示词：".repeat(18);
 const description = "多行描述，保留每一行的说明。\n".repeat(40);
@@ -30,7 +39,15 @@ async function installPromptFixture(
 ) {
   await installRichTauriFeatureFixture(page);
   await page.addInitScript(
-    ({ shortName, longName, description, content, liveContent, failure }) => {
+    ({
+      shortName,
+      longName,
+      description,
+      content,
+      liveContent,
+      failure,
+      promptProof,
+    }) => {
       const invoke = window.__TAURI_INTERNALS__.invoke;
       const rows = {
         short: {
@@ -73,6 +90,38 @@ async function installPromptFixture(
             throw new Error("I10 fixture live read failed");
           return liveContent;
         }
+        if (
+          failure === "write-and-live-read" &&
+          command === "preview_user_config_write"
+        ) {
+          window.__FYAGENT_FEATURE_FIXTURE__.calls.push({
+            command,
+            payload: payload ?? {},
+          });
+          return { ...promptProof, expectedRevision: "b".repeat(64) };
+        }
+        if (
+          failure === "write-and-live-read" &&
+          command === "get_write_operation_receipt"
+        ) {
+          window.__FYAGENT_FEATURE_FIXTURE__.calls.push({
+            command,
+            payload: payload ?? {},
+          });
+          if (payload?.operationId !== promptProof.operationId) return null;
+          return {
+            ...promptProof,
+            state: "pending_verification",
+            submittedCount: 1,
+            confirmedNetChangedCount: 0,
+            pendingVerificationCount: 1,
+            conflictCount: 0,
+            failedCount: 0,
+            items: [
+              { index: 0, state: "pending_verification", committed: false },
+            ],
+          };
+        }
         if (command === "upsert_prompt") {
           window.__FYAGENT_FEATURE_FIXTURE__.calls.push({
             command,
@@ -87,7 +136,15 @@ async function installPromptFixture(
         return invoke(command, payload);
       };
     },
-    { shortName, longName, description, content, liveContent, failure },
+    {
+      shortName,
+      longName,
+      description,
+      content,
+      liveContent,
+      failure,
+      promptProof,
+    },
   );
 }
 
@@ -584,7 +641,9 @@ test("I10 minimum window keeps create dialog usable, restores focus on discard c
     exact: true,
   });
   await expect(discardConfirm).toBeVisible();
-  await discardConfirm.getByRole("button", { name: "取消", exact: true }).click();
+  await discardConfirm
+    .getByRole("button", { name: "取消", exact: true })
+    .click();
   await expect(discardConfirm).toHaveCount(0);
   await expect(createBody).toBeFocused();
   await page.keyboard.press("Escape");
@@ -611,9 +670,9 @@ test("I10 minimum window keeps create dialog usable, restores focus on discard c
   });
   await expect(writeError).toBeVisible();
   await expect(writeError).toBeInViewport();
-  await expect(editDialog.getByText(/I10 fixture library save failed/)).toHaveCount(
-    0,
-  );
+  await expect(
+    editDialog.getByText(/I10 fixture library save failed/),
+  ).toHaveCount(0);
   await expect(body).toHaveValue(draft);
   await expect(
     editDialog.getByRole("textbox", { name: "名称", exact: true }),
@@ -624,13 +683,28 @@ test("I10 minimum window keeps create dialog usable, restores focus on discard c
   await page.keyboard.type("，继续编辑");
   await expect(body).toHaveValue(`${draft}，继续编辑`);
   await expect(writeError).toHaveCount(0);
-  const calls = await page.evaluate(() =>
-    window.__FYAGENT_FEATURE_FIXTURE__.calls.filter(
-      (call) => call.command === "upsert_prompt",
-    ),
+  const calls = (await featureFixtureCalls(page)).filter(({ command }) =>
+    [
+      "preview_user_config_write",
+      "upsert_prompt",
+      "get_write_operation_receipt",
+    ].includes(command),
   );
-  expect(calls).toHaveLength(1);
-  expect(calls[0].payload).toMatchObject({
+  expect(calls).toHaveLength(3);
+  const { write, ...fields } = calls[1].payload;
+  expect(write).toEqual({ ...promptProof, expectedRevision: "b".repeat(64) });
+  expect(calls).toEqual([
+    {
+      command: "preview_user_config_write",
+      payload: { request: { ...fields, targetId: promptProof.targetId } },
+    },
+    { command: "upsert_prompt", payload: { ...fields, write } },
+    {
+      command: "get_write_operation_receipt",
+      payload: { operationId: promptProof.operationId },
+    },
+  ]);
+  expect(fields).toMatchObject({
     app: "claude",
     id: "short",
     prompt: { id: "short", name: shortName, content: draft, enabled: false },
