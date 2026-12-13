@@ -534,14 +534,24 @@ impl RulePermissions {
         }
         #[cfg(target_os = "windows")]
         {
-            let meta = fs::symlink_metadata(parent.resolved.join(name))
-                .map_err(|e| AppError::io(path, e))?;
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_DATA,
+            };
+            let resolved = parent.resolved.join(name);
+            let meta = fs::symlink_metadata(&resolved).map_err(|e| AppError::io(path, e))?;
             if !meta.is_file() || recovery::is_link(&meta) {
                 return Err(invalid_path());
             }
-            Ok(Self {
-                writable: !meta.permissions().readonly(),
-            })
+            // A normal file may still deny writes through its ACL or an
+            // outstanding reader. Request access without creating or truncating it.
+            let writable = !meta.permissions().readonly()
+                && fs::OpenOptions::new()
+                    .access_mode(FILE_WRITE_DATA)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(resolved)
+                    .is_ok();
+            Ok(Self { writable })
         }
     }
 }
@@ -647,6 +657,16 @@ impl ExportDestination {
             recovery::read_at(&self.parent, &self.path, 1024 * 1024).map_err(export_stage_error)?;
         if !self.allows_rule_write() || recovery::digest(original.as_deref()) != self.hash {
             return Err(export_stage_error(invalid_path()));
+        }
+        if self.rule_permissions.is_some_and(|expected| {
+            RulePermissions::read(&self.parent, &self.path).ok() != Some(expected)
+        }) || self
+            .parent
+            .identity(&self.path)
+            .map_err(export_stage_error)?
+            != self.original
+        {
+            return Err(ExportFailure::ConfirmationRequired);
         }
         let patch = StagePatch::between(original.as_deref().unwrap_or_default(), data);
         stage_recorded(
@@ -1240,6 +1260,28 @@ fn rename_staged(tmp: &Path, path: &Path, parent: &Parent) -> Result<(), AppErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_changed_to_readonly_never_record_a_staging_intent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("CLAUDE.md");
+        fs::write(&path, b"manual").unwrap();
+        let (dest, _, _) = ExportDestination::capture_rules(&path).unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        let mut recorded = false;
+        let outcome = dest.stage_rules(b"next", |_| {
+            recorded = true;
+            Ok(())
+        });
+        fs::set_permissions(&path, original).unwrap();
+        assert!(outcome.is_err());
+        assert!(!recorded);
+        assert_eq!(fs::read(&path).unwrap(), b"manual");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn rules_recheck_readonly_before_replacement_without_changing_user_bytes() {
