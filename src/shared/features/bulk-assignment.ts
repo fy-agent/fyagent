@@ -1140,6 +1140,11 @@ function assignmentView(
   if (!preconfigureOnly) return items;
   return items.map((item) => ({
     ...item,
+    // Removing a saved preference does not edit an existing read-only
+    // projection. Pending operation locks still apply at the action boundary.
+    ...(item.preconfiguredTargets?.includes(target)
+      ? { readOnlyTargets: item.readOnlyTargets?.filter((id) => id !== target) }
+      : {}),
     apps: {
       ...item.apps,
       [target]: item.preconfiguredTargets?.includes(target) ?? false,
