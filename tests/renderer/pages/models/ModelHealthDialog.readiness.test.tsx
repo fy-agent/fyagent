@@ -30,6 +30,10 @@ import type {
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 
+// Exact warning sent by apply_codex_or_grok with TargetReceipt::confirmed.
+const nativeMcpWarning =
+  "模型已写入，工具服务尚未同步。请检查工具设置并重新同步。";
+
 function makeReadiness(
   agentId: AgentCatalogId,
   overrides: Partial<AgentInstallReadiness> = {},
@@ -666,6 +670,19 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
             },
           },
           {
+            target: "grokbuild",
+            status: "applied",
+            message: nativeMcpWarning,
+            paths: ["~/.grok/config.toml"],
+            receipt: {
+              targetId: "grokbuild",
+              stage: "Readback",
+              reason: "confirmed",
+              outcome: "confirmed",
+              beforeRevision: "unversioned",
+            },
+          },
+          {
             target: "omp",
             status: "failed",
             message: "RAW_UNKNOWN_MCP_STACK panicked at mcp.rs:42",
@@ -702,7 +719,12 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
       within(codexRow).getByRole("button", { name: "克隆到其他端" }),
     );
 
-    for (const label of ["Claude Code", "Oh My Pi (omp)", "OpenCode"]) {
+    for (const label of [
+      "Claude Code",
+      "Grok Build",
+      "Oh My Pi (omp)",
+      "OpenCode",
+    ]) {
       const box = screen.getByRole("checkbox", { name: label });
       await waitFor(() => expect(box).toBeEnabled());
       await user.click(box);
@@ -720,10 +742,13 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
     const resultRegion = await screen.findByRole("region", {
       name: "克隆结果",
     });
-    expect(
-      within(resultRegion).getAllByText("已写回（MCP 未同步）"),
-    ).toHaveLength(2);
-    expect(within(resultRegion).getByText("结果待确认")).toBeVisible();
+    // A non-confirmation reason never establishes a successful readback.
+    for (const label of ["已写回（MCP 未同步）", "结果待确认"]) {
+      const badges = within(resultRegion).getAllByText(label);
+      expect(badges).toHaveLength(2);
+      for (const badge of badges) expect(badge).toBeVisible();
+    }
+    expect(resultRegion).not.toHaveTextContent(nativeMcpWarning);
     expect(resultRegion).toHaveTextContent(/MCP/);
     expect(resultRegion).toHaveTextContent(/尚不代表目标软件已真实采用/);
 
@@ -828,6 +853,48 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
     expect(screen.getByRole("button", { name: "预览克隆范围" })).toBeDisabled();
   });
 
+  it.each([
+    [nativeMcpWarning, "已写回（MCP 未同步）"],
+    ["RAW_NATIVE_1 MCP 未同步 detail", "已写回（MCP 未同步）"],
+    ["RAW_NATIVE_2 mcp_sync_failed", "已写回（MCP 未同步）"],
+    [nativeMcpWarning + " RAW_NATIVE_3", "已写回（读回一致）"],
+  ])(
+    "uses a static MCP warning only with a confirmed readback (%#)",
+    (message, label) => {
+      const outcome = {
+        target: "codex" as const,
+        status: "applied" as const,
+        message,
+        paths: ["~/.codex/config.toml"],
+        receipt: {
+          targetId: "codex",
+          stage: "Readback" as const,
+          reason: "confirmed",
+          outcome: "confirmed" as const,
+          beforeRevision: "unversioned",
+        },
+      };
+      const display = formatHealthOutcomeDisplay(
+        outcome,
+        describeBatchTargetOutcome(outcome),
+      );
+      expect(display.badgeLabel).toBe(label);
+      expect(display.summary).toContain("尚不代表目标软件已真实采用");
+      expect(display.summary).not.toContain(message);
+      expect(display.summary).not.toContain("RAW_NATIVE");
+
+      const mismatched = {
+        ...outcome,
+        receipt: { ...outcome.receipt, targetId: "grokbuild" },
+      };
+      const unverified = describeBatchTargetOutcome(mismatched);
+      expect(unverified.blocksRetry).toBe(true);
+      expect(
+        formatHealthOutcomeDisplay(mismatched, unverified).badgeLabel,
+      ).toBe("结果待确认");
+    },
+  );
+
   it("maps synthetic MCP-unsynced receipt variants to static safe non-adoption copy without leaking raw native text", () => {
     expect(isMcpUnsyncedReceiptReason("mcp_sync_failed")).toBe(true);
     expect(isMcpUnsyncedReceiptReason("mcp_not_synced")).toBe(true);
@@ -848,7 +915,7 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
           outcome: "confirmed" as const,
           beforeRevision: "unversioned",
         },
-        expectBadge: "已写回（MCP 未同步）",
+        expectBadge: "结果待确认",
         expectTone: "warning" as const,
       },
       {
@@ -856,7 +923,7 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
         status: "applied" as const,
         message: "RAW_NATIVE_2 MCP 未同步 detail",
         paths: ["~/.codex/config.toml"],
-        expectBadge: "已写入（MCP 未同步，仍需核对）",
+        expectBadge: "结果待确认",
         expectTone: "warning" as const,
       },
       {
@@ -871,7 +938,7 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
           outcome: "confirmed" as const,
           beforeRevision: "unversioned",
         },
-        expectBadge: "已写回，仍有未完成项",
+        expectBadge: "结果待确认",
         expectTone: "warning" as const,
       },
       {
@@ -914,10 +981,13 @@ describe("ModelHealthDialog clone install readiness & safe MCP receipt (#512)", 
         paths: item.paths,
         ...(item.receipt ? { receipt: item.receipt } : {}),
       };
-      const display = formatHealthOutcomeDisplay(
-        outcome,
-        describeBatchTargetOutcome(outcome),
-      );
+      const view = describeBatchTargetOutcome(outcome);
+      if (item.expectBadge === "结果待确认") {
+        expect(view.confirmed).toBe(false);
+        expect(view.canRetry).toBe(false);
+        expect(view.blocksRetry).toBe(true);
+      }
+      const display = formatHealthOutcomeDisplay(outcome, view);
       expect(display.badgeTone).toBe(item.expectTone);
       expect(display.badgeLabel).toBe(item.expectBadge);
       expect(display.summary).not.toContain("RAW_NATIVE");

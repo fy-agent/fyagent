@@ -99,6 +99,10 @@ export function hasMcpUnsyncedMessageSignal(
   message: string | undefined,
 ): boolean {
   if (!message) return false;
+  // apply_codex_or_grok returns this fixed warning alongside a confirmed readback.
+  if (message === "模型已写入，工具服务尚未同步。请检查工具设置并重新同步。") {
+    return true;
+  }
   return MCP_UNSYNCED_MESSAGE_PATTERNS.some((pattern) => pattern.test(message));
 }
 
