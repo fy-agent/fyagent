@@ -2,6 +2,7 @@
 //! transport. An interrupted delivery leaves the durable pending marker intact.
 mod delivery;
 mod draft;
+mod privacy;
 pub(crate) mod projects;
 mod source;
 #[cfg(test)]

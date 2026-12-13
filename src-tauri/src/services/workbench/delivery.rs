@@ -298,7 +298,11 @@ impl Workspace {
         interactive_at: Option<u64>,
     ) -> Result<Completed> {
         let rewrite = interactive_at.is_none();
-        if id.get_version_num() != 4 || text.trim().is_empty() || text.contains('\0') {
+        if privacy::sensitive(&text)
+            || id.get_version_num() != 4
+            || text.trim().is_empty()
+            || text.contains('\0')
+        {
             return Err(UnsafeInput);
         }
         if text.len() > 65536 {
