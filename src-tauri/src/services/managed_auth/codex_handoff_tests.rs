@@ -1298,3 +1298,37 @@ fn codex_drift_suspension_survives_sql_miss_and_original_file_return() {
     assert!(f.codex_connection().account_id.is_none());
     assert!(std::fs::read(&path).unwrap() == old);
 }
+
+#[test]
+fn codex_drift_mixed_native_document_is_never_replaceable() {
+    for (field, value) in [
+        ("OPENAI_API_KEY", "synthetic-other-config"),
+        ("auth_mode", "apikey"),
+    ] {
+        let f = Switch::new();
+        f.switch().unwrap();
+        let mut mixed: serde_json::Value = serde_json::from_slice(&f.replace_externally()).unwrap();
+        mixed[field] = value.into();
+        let bytes = serde_json::to_vec(&mixed).unwrap();
+        let path = auth_path_in(&f.service.codex_home());
+        std::fs::write(&path, &bytes).unwrap();
+        let current = f.codex_connection();
+        for action in [
+            ManagedAuthConnectionAction::AdoptExternal,
+            ManagedAuthConnectionAction::ReapplyAccount,
+        ] {
+            let request = ManagedAuthConnectionActionRequest {
+                connection_id: current.connection_id.clone(),
+                expected_revision: current.revision.clone(),
+                action,
+                account_id: (action == ManagedAuthConnectionAction::ReapplyAccount)
+                    .then(|| f.outgoing.identity_id.clone()),
+            };
+            assert!(
+                f.service.codex_resolution_preview(&request).is_err(),
+                "{field}"
+            );
+        }
+        assert!(std::fs::read(path).unwrap() == bytes);
+    }
+}
