@@ -609,6 +609,26 @@ fn codex_handoff_reapplying_same_grant_cannot_confirm_runtime_pickup() {
     assert!(result.pending_restart);
     assert_eq!(result.outcome, ManagedAuthMutationOutcome::Partial);
     assert_eq!(result.reason, Some(ManagedAuthReasonCode::PendingRestart));
+
+    // Neither file needs changing. A stopped client still supplies no pickup evidence.
+    let stopped = f
+        .service
+        .apply_codex_handoff(&selected, &revision, || false)
+        .unwrap();
+    assert!(!stopped.wrote_auth && !stopped.pending_restart);
+    let receipt = f.service.mutation_result(stopped.outcome, stopped.reason);
+    let codex = receipt
+        .overview
+        .connections
+        .iter()
+        .find(|connection| connection.consumer == ManagedAuthConsumer::Codex)
+        .unwrap();
+    assert_eq!(codex.revision, revision);
+    assert_eq!(codex.auth_status, ManagedAuthConnectionState::Checking);
+    assert!(!codex.pending_restart);
+    let wire = serde_json::to_value(receipt).unwrap();
+    assert_eq!(wire["outcome"], "partial");
+    assert_eq!(wire["reasonCode"], "partial_completion");
 }
 
 #[test]
@@ -1534,7 +1554,7 @@ fn codex_drift_ambiguous_external_member_gives_blocked_preview_without_mutation(
 
 #[test]
 fn codex_handoff_lost_receipt_then_original_file_retries_retirement_without_reactivating_b() {
-    let f = Switch::new();
+    let mut f = Switch::new();
     let path = auth_path_in(&f.service.codex_home());
     let old = std::fs::read(&path).unwrap();
     crate::services::managed_auth::consumers::codex::FAIL_AFTER_REPLACE.set(true);
@@ -1552,6 +1572,16 @@ fn codex_handoff_lost_receipt_then_original_file_retries_retirement_without_reac
         .unwrap()
         .execute_batch("DROP TRIGGER handoff_fault")
         .unwrap();
+
+    // Rebuild the service over the same isolated database, vault and config root.
+    let root = f.service.config_dir.clone();
+    let intent = root.join("codex-handoff-v1.json");
+    assert!(intent.is_file());
+    let vault = f.service.secrets.native_backend().clone();
+    drop(f.service);
+    f.service = ManagedAuthService::new(f.db.clone(), SecretService::new(vault), root);
+    f.service.startup().unwrap();
+    assert!(!intent.try_exists().unwrap());
     f.service.recover_codex_handoff().unwrap();
     f.service.recover_codex_handoff().unwrap();
     assert!(std::fs::read(&path).unwrap() == old);
