@@ -1,3 +1,4 @@
+import { createAssignmentWrites, submitMatrix } from "./assignmentWrites";
 import { invoke } from "@tauri-apps/api/core";
 
 import { isChangeSnapshotId } from "../../../features/change-snapshots";
@@ -28,12 +29,14 @@ export function undoChangeSnapshot(
 }
 
 export function batchToggleSkillApp(args: BatchToggleAssignmentArgs) {
+  if (args.operations) return submitMatrix("skill.bulk", args.operations);
   return invoke<BatchToggleAssignmentResult>("batch_toggle_skill_app", {
     ...args,
   });
 }
 
 export function batchToggleMcpApp(args: BatchToggleAssignmentArgs) {
+  if (args.operations) return submitMatrix("mcp.bulk", args.operations);
   return invoke<BatchToggleAssignmentResult>("batch_toggle_mcp_app", {
     ...args,
   });
@@ -52,6 +55,7 @@ function fields(value: unknown): Record<string, unknown> {
 
 export function createChangeSnapshotsPort(): ChangeSnapshotsPort {
   return {
+    ...createAssignmentWrites(),
     previewLegacyCleanup: async () => {
       const {
         previewId,
