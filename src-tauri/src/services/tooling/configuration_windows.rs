@@ -108,13 +108,24 @@ impl LocalFile {
         })
     }
 
+    fn if_present(path: &Path) -> io::Result<Option<Self>> {
+        match Self::open(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     fn for_user(path: &Path, sid: &str) -> Option<Self> {
-        let local = Self::open(path).ok()?;
+        let file = Self::open(path).ok()?;
+        file.is_owned_by(sid).then_some(file)
+    }
+
+    fn is_owned_by(&self, sid: &str) -> bool {
         let mut owner = PSID::default();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         let status = unsafe {
             GetSecurityInfo(
-                HANDLE(local.file.as_raw_handle()),
+                HANDLE(self.file.as_raw_handle()),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION,
                 Some(&mut owner),
@@ -125,14 +136,16 @@ impl LocalFile {
             )
         };
         if status.0 != 0 || descriptor.0.is_null() {
-            return None;
+            return false;
         }
         let _descriptor = unsafe { Owned::new(HLOCAL(descriptor.0)) };
         let sid = sid.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
         let mut expected = PSID::default();
-        unsafe { ConvertStringSidToSidW(PCWSTR(sid.as_ptr()), &mut expected) }.ok()?;
+        if unsafe { ConvertStringSidToSidW(PCWSTR(sid.as_ptr()), &mut expected) }.is_err() {
+            return false;
+        }
         let _sid = unsafe { Owned::new(HLOCAL(expected.0)) };
-        (!owner.0.is_null() && unsafe { EqualSid(owner, expected) }.is_ok()).then_some(local)
+        !owner.0.is_null() && unsafe { EqualSid(owner, expected) }.is_ok()
     }
 
     fn read_prefix(&self, max: u64) -> Option<Vec<u8>> {
@@ -187,12 +200,135 @@ pub(super) fn installed(agent: AgentCatalogId) -> bool {
 
 fn installed_for(
     agent: AgentCatalogId,
-    _profile: &Path,
-    _local: &Path,
+    profile: &Path,
+    local: &Path,
     prefix: &Path,
     sid: &str,
 ) -> bool {
+    if agent == AgentCatalogId::GrokBuild {
+        return grok_installed(profile, local, prefix, sid).unwrap_or(false);
+    }
     npm_installation(agent, prefix, sid).is_some()
+}
+
+// The Windows native installer copies the download to the default launcher.
+// Inspect only the known entry points, never PATH or the download history.
+fn grok_installed(profile: &Path, local: &Path, prefix: &Path, sid: &str) -> io::Result<bool> {
+    use fyagent_user_helper::grok::{
+        grok_windows_executable_names, GROK_LOCAL_APP_DATA_BIN_SEGMENTS, GROK_PROFILE_BIN_SEGMENTS,
+    };
+    let root = profile.join(".grok");
+    let launcher = root.join("bin").join("grok.exe");
+    let native = LocalFile::if_present(&launcher)?;
+    if native.is_none() && npm_installation(AgentCatalogId::GrokBuild, prefix, sid).is_none() {
+        return Ok(false);
+    }
+
+    // npm supplies both grok.cmd and grok at the same prefix. A different
+    // entry point, including one we cannot safely inspect, is ambiguous.
+    let directories = [
+        (profile, GROK_PROFILE_BIN_SEGMENTS),
+        (local, GROK_LOCAL_APP_DATA_BIN_SEGMENTS),
+    ]
+    .into_iter()
+    .flat_map(|(base, roots)| {
+        roots
+            .iter()
+            .map(move |parts| base.join(parts.iter().collect::<std::path::PathBuf>()))
+    })
+    .chain(std::iter::once(prefix.to_owned()));
+    for dir in directories {
+        for &name in grok_windows_executable_names() {
+            let path = dir.join(name);
+            if path == launcher || (native.is_none() && dir == prefix && name != "grok.exe") {
+                continue;
+            }
+            if LocalFile::if_present(&path)?.is_some() {
+                return Ok(false);
+            }
+        }
+    }
+
+    let config = LocalFile::if_present(&root.join("config.toml"))?;
+    if !grok_owner_matches(config.as_ref(), sid, native.is_some()) {
+        return Ok(false);
+    }
+    let Some(binary) = native else {
+        return Ok(true);
+    };
+    if !binary.is_owned_by(sid) {
+        return Ok(false);
+    }
+    let asset = match std::env::consts::ARCH {
+        "x86_64" => "grok-windows-x64",
+        "aarch64" => "grok-windows-arm64",
+        _ => return Ok(false),
+    };
+    let path = root.join("downloads").join(asset);
+    let original = match (
+        LocalFile::if_present(&path)?,
+        LocalFile::if_present(&path.with_extension("exe"))?,
+    ) {
+        (Some(file), None) | (None, Some(file)) => file,
+        _ => return Ok(false),
+    };
+    if !original.is_owned_by(sid) {
+        return Ok(false);
+    }
+    same_grok_image(&binary.file, &original.file)
+}
+
+fn grok_owner_matches(config: Option<&LocalFile>, sid: &str, native: bool) -> bool {
+    use fyagent_user_helper::{grok::owner_from_installer_value, GrokOwner};
+    const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+    let Some(config) = config else { return !native };
+    if !config.is_owned_by(sid) {
+        return false;
+    }
+    let Some(bytes) = config.read_prefix(MAX_CONFIG_BYTES + 1) else {
+        return false;
+    };
+    if bytes.len() > MAX_CONFIG_BYTES as usize {
+        return false;
+    }
+    let Some(document) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.parse::<toml::Value>().ok())
+    else {
+        return false;
+    };
+    let Some(value) = document.get("cli").and_then(|cli| cli.get("installer")) else {
+        return !native;
+    };
+    let expected = if native {
+        GrokOwner::Native
+    } else {
+        GrokOwner::Npm
+    };
+    value.as_str().and_then(owner_from_installer_value) == Some(expected)
+}
+
+fn same_grok_image(mut binary: &File, mut original: &File) -> io::Result<bool> {
+    const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+    let size = binary.metadata()?.len();
+    if size == 0 || size > MAX_IMAGE_BYTES || original.metadata()?.len() != size {
+        return Ok(false);
+    }
+    let mut first = vec![0; 64 * 1024];
+    let mut second = vec![0; first.len()];
+    let mut remaining = size as usize;
+    while remaining > 0 {
+        let count = remaining.min(first.len());
+        binary.read_exact(&mut first[..count])?;
+        original.read_exact(&mut second[..count])?;
+        if first[..count] != second[..count]
+            || (remaining == size as usize && executable_image(&first[..count], size).is_none())
+        {
+            return Ok(false);
+        }
+        remaining -= count;
+    }
+    Ok(true)
 }
 
 // This is evidence for configuration only. Never pass the observed files to
@@ -294,7 +430,7 @@ fn executable_image(bytes: &[u8], len: u64) -> Option<()> {
         ))
     };
     let pe = int(0x3c)? as usize;
-    if !(0x40..bytes.len()).contains(&pe) {
+    if !bytes.starts_with(b"MZ") || !(0x40..bytes.len()).contains(&pe) {
         return None;
     }
     let machine = match std::env::consts::ARCH {
@@ -347,7 +483,8 @@ mod tests {
             _ => unreachable!(),
         };
         // Synthetic section headers for the static reader, with no machine code.
-        let mut image = vec![0u8; 1024];
+        // The final byte is deliberately beyond the first read window.
+        let mut image = vec![0u8; 64 * 1024 + 1];
         image[..2].copy_from_slice(b"MZ");
         image[0x3c] = 0x80;
         image[0x80..0x84].copy_from_slice(b"PE\0\0");
@@ -396,6 +533,17 @@ mod tests {
         }
         fs::write(&config, "[cli]\ninstaller = 'gh-release'\n").unwrap();
         assert!(probe(&owner));
+        let other = profile.join(".local/bin/grok.exe");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "unrelated").unwrap();
+        assert!(!probe(&owner));
+        fs::remove_file(other).unwrap();
+        let alternative = original.with_extension("exe");
+        fs::copy(&original, &alternative).unwrap();
+        assert!(!probe(&owner), "ambiguous download");
+        fs::remove_file(&original).unwrap();
+        assert!(probe(&owner));
+        fs::rename(&alternative, &original).unwrap();
         let mut changed = fs::read(&launcher).unwrap();
         *changed.last_mut().unwrap() = 1;
         fs::write(&launcher, changed).unwrap();
@@ -440,8 +588,16 @@ mod tests {
             )
         };
         assert!(probe());
-        native_grok_fixture(profile);
+        let (launcher, _) = native_grok_fixture(profile);
         assert!(!probe(), "mixed-owner installations must be rechecked");
+        fs::remove_file(launcher).unwrap();
+        assert!(!probe(), "native installer hint conflicts with npm");
+        fs::write(
+            profile.join(".grok/config.toml"),
+            "[cli]\ninstaller = 'npm'\n",
+        )
+        .unwrap();
+        assert!(probe());
     }
 
     #[test]
