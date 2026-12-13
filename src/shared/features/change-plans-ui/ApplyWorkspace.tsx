@@ -153,9 +153,13 @@ export function ApplyWorkspace({
     const heading = document.getElementById(focusId);
     heading?.focus({ preventScroll: true });
     const anchor = showResult ? heading?.closest("header") : heading;
-    const reveal = () =>
+    const reveal = () => {
       anchor?.scrollIntoView?.({ block: "start", inline: "nearest" });
-    if (!compactResult) return reveal();
+    };
+    if (!compactResult) {
+      reveal();
+      return;
+    }
     // Releasing the switch lock also changes the controls above this result.
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => {

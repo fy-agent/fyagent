@@ -494,6 +494,272 @@ describe("ApplyWorkspace", () => {
     expect(screen.getByRole("heading", { name: "本次变更摘要" })).toHaveFocus();
   });
 
+  it("does not treat a Promise returned by scrollIntoView as a useEffect cleanup when confirming switches preview to busy", () => {
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "scrollIntoView",
+    );
+    const scrollIntoView = vi.fn(function (this: HTMLElement) {
+      return Promise.resolve();
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollIntoView,
+    });
+    const consoleError = vi.spyOn(console, "error");
+
+    try {
+      const save = createRef<HTMLButtonElement>();
+      const onConfirm = vi.fn();
+      const onRegenerate = vi.fn();
+      const onClose = vi.fn();
+      const renderForm = (ready: boolean, busy: boolean) => (
+        <>
+          {ready && (
+            <ApplyWorkspace
+              {...baseProps}
+              plan={changePlanUpsertWire}
+              busy={busy}
+              saveButtonRef={save}
+              onConfirm={onConfirm}
+              onRegenerate={onRegenerate}
+              onClose={onClose}
+            />
+          )}
+          <Button ref={save} disabled={ready}>
+            保存并设为当前配置
+          </Button>
+        </>
+      );
+
+      const { rerender, unmount } = render(renderForm(false, false));
+      save.current?.focus();
+      expect(save.current).toHaveFocus();
+
+      rerender(renderForm(true, false));
+      const summaryHeading = screen.getByRole("heading", {
+        name: "本次变更摘要",
+      });
+      expect(summaryHeading).toHaveFocus();
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        block: "start",
+        inline: "nearest",
+      });
+      expect(scrollIntoView.mock.instances[0]).toBe(summaryHeading);
+
+      fireEvent.click(screen.getByRole("button", { name: "应用更改" }));
+      expect(onConfirm).toHaveBeenCalledTimes(1);
+      expect(onConfirm).toHaveBeenCalledWith({
+        planId: changePlanUpsertWire.planId,
+        planDigest: changePlanUpsertWire.planDigest,
+      });
+
+      expect(() => rerender(renderForm(true, true))).not.toThrow();
+      expect(screen.getByRole("button", { name: "关闭" })).toBeDisabled();
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(onConfirm).toHaveBeenCalledTimes(1);
+      expect(onRegenerate).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(() => unmount()).not.toThrow();
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+      if (originalScrollIntoView) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "scrollIntoView",
+          originalScrollIntoView,
+        );
+      } else {
+        delete (HTMLElement.prototype as { scrollIntoView?: unknown })
+          .scrollIntoView;
+      }
+    }
+  });
+
+  it("does not treat a Promise returned by scrollIntoView as a useEffect cleanup when preview unmounts", () => {
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "scrollIntoView",
+    );
+    const scrollIntoView = vi.fn(function (this: HTMLElement) {
+      return Promise.resolve();
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollIntoView,
+    });
+    const consoleError = vi.spyOn(console, "error");
+
+    try {
+      const save = createRef<HTMLButtonElement>();
+      const onConfirm = vi.fn();
+      const onRegenerate = vi.fn();
+      const onClose = vi.fn();
+      const { unmount } = render(
+        <>
+          <ApplyWorkspace
+            {...baseProps}
+            plan={changePlanUpsertWire}
+            busy={false}
+            saveButtonRef={save}
+            onConfirm={onConfirm}
+            onRegenerate={onRegenerate}
+            onClose={onClose}
+          />
+          <Button ref={save} disabled>
+            保存并设为当前配置
+          </Button>
+        </>,
+      );
+
+      const summaryHeading = screen.getByRole("heading", {
+        name: "本次变更摘要",
+      });
+      expect(summaryHeading).toHaveFocus();
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        block: "start",
+        inline: "nearest",
+      });
+      expect(scrollIntoView.mock.instances[0]).toBe(summaryHeading);
+
+      expect(() => unmount()).not.toThrow();
+      expect(onConfirm).not.toHaveBeenCalled();
+      expect(onRegenerate).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+      if (originalScrollIntoView) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "scrollIntoView",
+          originalScrollIntoView,
+        );
+      } else {
+        delete (HTMLElement.prototype as { scrollIntoView?: unknown })
+          .scrollIntoView;
+      }
+    }
+  });
+
+  it("preserves compact result double-frame scroll and frame cancellation when scrollIntoView returns a Promise", () => {
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "scrollIntoView",
+    );
+    const scrollIntoView = vi.fn(function (this: HTMLElement) {
+      return Promise.resolve();
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollIntoView,
+    });
+
+    let nextFrameId = 1;
+    const pendingFrames = new Map<number, FrameRequestCallback>();
+    const requestFrame = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((callback: FrameRequestCallback) => {
+        const frameId = nextFrameId++;
+        pendingFrames.set(frameId, callback);
+        return frameId;
+      });
+    const cancelFrame = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((frameId: number) => {
+        pendingFrames.delete(frameId);
+      });
+
+    try {
+      const onConfirm = vi.fn();
+      const onRegenerate = vi.fn();
+      const onClose = vi.fn();
+
+      // Unmount after the first frame cancels the pending second frame before scrolling.
+      const first = render(
+        <ApplyWorkspace
+          {...baseProps}
+          error={{ code: "stale" }}
+          onConfirm={onConfirm}
+          onRegenerate={onRegenerate}
+          onClose={onClose}
+        />,
+      );
+      const firstTitle = screen.getByRole("heading", { level: 2 });
+      expect(firstTitle).toHaveFocus();
+      expect(scrollIntoView).not.toHaveBeenCalled();
+      expect(requestFrame).toHaveBeenCalledTimes(1);
+
+      const frame1 = pendingFrames.get(1);
+      expect(frame1).toBeDefined();
+      pendingFrames.delete(1);
+      frame1!(16);
+      expect(requestFrame).toHaveBeenCalledTimes(2);
+      expect(scrollIntoView).not.toHaveBeenCalled();
+
+      first.unmount();
+      expect(cancelFrame).toHaveBeenCalledWith(2);
+      expect(pendingFrames.size).toBe(0);
+      expect(scrollIntoView).not.toHaveBeenCalled();
+
+      // Completing both frames scrolls the header anchor once and unmounts cleanly.
+      const second = render(
+        <ApplyWorkspace
+          {...baseProps}
+          error={{ code: "stale" }}
+          onConfirm={onConfirm}
+          onRegenerate={onRegenerate}
+          onClose={onClose}
+        />,
+      );
+      const secondTitle = screen.getByRole("heading", { level: 2 });
+      const secondHeader = secondTitle.closest("header");
+      expect(secondTitle).toHaveFocus();
+      expect(secondHeader).not.toBeNull();
+
+      const frame3 = pendingFrames.get(3);
+      expect(frame3).toBeDefined();
+      pendingFrames.delete(3);
+      frame3!(32);
+      expect(scrollIntoView).not.toHaveBeenCalled();
+
+      const frame4 = pendingFrames.get(4);
+      expect(frame4).toBeDefined();
+      pendingFrames.delete(4);
+      frame4!(48);
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        block: "start",
+        inline: "nearest",
+      });
+      expect(scrollIntoView.mock.instances[0]).toBe(secondHeader);
+
+      expect(() => second.unmount()).not.toThrow();
+      expect(onConfirm).not.toHaveBeenCalled();
+      expect(onRegenerate).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      requestFrame.mockRestore();
+      cancelFrame.mockRestore();
+      if (originalScrollIntoView) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "scrollIntoView",
+          originalScrollIntoView,
+        );
+      } else {
+        delete (HTMLElement.prototype as { scrollIntoView?: unknown })
+          .scrollIntoView;
+      }
+    }
+  });
+
   it("does not submit while rendering a preview", () => {
     const onConfirm = vi.fn();
     render(<ApplyWorkspace {...baseProps} onConfirm={onConfirm} />);
