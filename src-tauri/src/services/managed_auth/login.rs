@@ -270,6 +270,31 @@ where
                     pending_restart.then_some(ManagedAuthReasonCode::PendingRestart),
                 ))
             }
+            super::ManagedAuthConnectionAction::AdoptExternal
+            | super::ManagedAuthConnectionAction::ReapplyAccount => {
+                let proof = target_revision.ok_or_else(ManagedAuthErrorDto::invalid_request)?;
+                let result = self
+                    .with_app_state(|state| {
+                        let _guard = futures::executor::block_on(
+                            state
+                                .proxy_service
+                                .lock_switch_for_app(crate::app_config::AppType::Codex.as_str()),
+                        );
+                        self.resolve_external_codex(request, proof, || {
+                            live_codex_requires_restart_for_app(state)
+                        })
+                    })
+                    .ok_or_else(|| {
+                        ManagedAuthErrorDto::with_reason(
+                            ManagedAuthReasonCode::ConnectionUnavailable,
+                        )
+                    })?
+                    .map_err(ManagedAuthErrorDto::with_reason)?;
+                Ok(match result {
+                    Some(receipt) => self.mutation_result(receipt.outcome, receipt.reason),
+                    None => self.mutation_result(ManagedAuthMutationOutcome::Completed, None),
+                })
+            }
             super::ManagedAuthConnectionAction::ConnectAccount
             | super::ManagedAuthConnectionAction::SwitchAccount => {
                 self.apply_codex_official_projection(request, target_revision)

@@ -215,7 +215,9 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
         let target = matching.next();
         if matching.next().is_some()
             || target.as_ref().is_some_and(|c| {
-                c.refresh_owner != RefreshOwner::Fyagent && !self.detached_opencode(c)
+                c.refresh_owner != RefreshOwner::Fyagent
+                    && !self.detached_opencode(c)
+                    && !self.detached_codex(c)
             })
         {
             return Err((Stage::Failed, Reason::OperationConflict));

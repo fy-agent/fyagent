@@ -106,9 +106,34 @@ pub(crate) fn connection_summary(
             && row.credential.refresh_owner == RefreshOwner::Unavailable
             && row.credential.status == CredentialStatus::Ready
     });
+    // An external CLI can replace a well-formed grant with a different,
+    // equally well-formed identity. Never attribute it to the previous row.
+    let native_identity = live_chatgpt_account_id(&observation.auth_state);
+    let native_saved = native_identity.is_some_and(|subject| {
+        all_accounts.iter().any(|row| {
+            row.credential.purpose == CredentialPurpose::CodexNative
+                && row.credential.refresh_owner == RefreshOwner::CodexNative
+                && row.credential.status == CredentialStatus::Ready
+                && row.identity.provider_subject == subject
+                && auth_matches_account(
+                    &observation.auth_state,
+                    subject,
+                    verified_member(&row.identity.provider_tenant),
+                )
+        })
+    });
+    let external =
+        !live_matches_bound && (bound.is_some() || (native_identity.is_some() && !native_saved));
+    let resolvable = matches!(
+        observation.auth_state,
+        CodexNativeAuthState::ChatGptKnown { .. } | CodexNativeAuthState::Missing
+    );
     let auth_status = if frozen {
         reason_codes.push(ManagedAuthReasonCode::OperationConflict);
         ManagedAuthConnectionState::Unavailable
+    } else if external {
+        reason_codes.push(ManagedAuthReasonCode::ExternalChangeDetected);
+        ManagedAuthConnectionState::Disconnected
     } else if pending_restart {
         ManagedAuthConnectionState::PendingRestart
     } else if live_matches_bound
@@ -122,18 +147,22 @@ pub(crate) fn connection_summary(
         ManagedAuthConnectionState::Disconnected
     };
 
-    if matches!(
-        observation.auth_state,
-        CodexNativeAuthState::ChatGptUnmanaged { .. }
-    ) {
+    if !external
+        && matches!(
+            observation.auth_state,
+            CodexNativeAuthState::ChatGptUnmanaged { .. }
+        )
+    {
         reason_codes.push(ManagedAuthReasonCode::ExternalChangeDetected);
     }
-    if matches!(
-        &observation.auth_state,
-        CodexNativeAuthState::Invalid { .. }
-            | CodexNativeAuthState::Unreadable
-            | CodexNativeAuthState::Oversized
-    ) {
+    if !external
+        && matches!(
+            &observation.auth_state,
+            CodexNativeAuthState::Invalid { .. }
+                | CodexNativeAuthState::Unreadable
+                | CodexNativeAuthState::Oversized
+        )
+    {
         reason_codes.push(ManagedAuthReasonCode::ExternalChangeDetected);
     }
 
@@ -162,10 +191,27 @@ pub(crate) fn connection_summary(
         allowed_actions.push(ManagedAuthConnectionAction::Restart);
     }
 
+    if external {
+        allowed_actions.truncate(1);
+        if resolvable {
+            if bound.is_some() {
+                allowed_actions.push(ManagedAuthConnectionAction::AdoptExternal);
+            }
+            if all_accounts.iter().any(|row| {
+                row.credential.purpose == CredentialPurpose::CodexNative
+                    && row.credential.refresh_owner == RefreshOwner::Fyagent
+                    && row.credential.status == CredentialStatus::Ready
+            }) {
+                allowed_actions.push(ManagedAuthConnectionAction::ReapplyAccount);
+            }
+        }
+    }
     if frozen {
         allowed_actions.retain(|action| *action == ManagedAuthConnectionAction::Refresh);
     }
-    let display_account = if live_matches_bound {
+    let display_account = if external {
+        None
+    } else if live_matches_bound {
         bound
     } else {
         connection
@@ -186,7 +232,7 @@ pub(crate) fn connection_summary(
         request_mode: observation.request_mode,
         request_provider_label: observation.request_provider_label.clone(),
         official_session_preserved: Some(official_session_preserved),
-        pending_restart,
+        pending_restart: pending_restart && !external && !frozen,
         allowed_actions,
         checked_at,
         reason_codes,

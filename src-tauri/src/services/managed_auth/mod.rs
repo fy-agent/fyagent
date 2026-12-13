@@ -110,6 +110,8 @@ pub enum ManagedAuthConnectionState {
 pub enum ManagedAuthConnectionAction {
     ConnectAccount,
     SwitchAccount,
+    AdoptExternal,
+    ReapplyAccount,
     Disconnect,
     Refresh,
     Restart,
@@ -160,6 +162,7 @@ pub enum ManagedAuthReasonCode {
     TargetSelectionRequired,
     TargetChanged,
     PendingRestart,
+    CodexExitRequired,
     ExternalChangeDetected,
     ProviderNotSupported,
     CallbackUnavailable,
@@ -578,6 +581,7 @@ impl ManagedAuthConnectionActionRequest {
             self.action,
             ManagedAuthConnectionAction::ConnectAccount
                 | ManagedAuthConnectionAction::SwitchAccount
+                | ManagedAuthConnectionAction::ReapplyAccount
         );
         if !valid_prefixed_hex(&self.connection_id, "mc1:", 32)
             || !valid_revision(&self.expected_revision)

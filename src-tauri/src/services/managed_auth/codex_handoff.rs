@@ -1,6 +1,8 @@
 //! File projection and vault ownership have different commit points. Reserve
 //! both credentials in SQLite first. The device-local intent contains no
 //! grant, path, or account name. Recovery only observes; it never swaps auth.
+#[path = "codex_drift.rs"]
+mod drift;
 #[path = "codex_handoff_target.rs"]
 mod target;
 use super::*;
@@ -66,6 +68,8 @@ struct Intent {
     after_auth: String,
     incoming: Lineage,
     outgoing: Option<Lineage>,
+    #[serde(default)]
+    external_preimage: bool,
 }
 
 impl<B: SecretBackend> ManagedAuthService<B> {
@@ -233,6 +237,16 @@ impl<B: SecretBackend> ManagedAuthService<B> {
     ) -> Result<CodexProjectionOutcome, Reason> {
         let _operation = self.guard_codex_mutation()?;
         let _authority = self.authority_lock().map_err(|e| e.reason_code())?;
+        self.project_codex_locked(selected, expected, needs_restart, None)
+    }
+
+    fn project_codex_locked(
+        &self,
+        selected: &CredentialWithIdentity,
+        expected: &str,
+        needs_restart: impl Fn() -> bool,
+        resolution: Option<&drift::Resolution>,
+    ) -> Result<CodexProjectionOutcome, Reason> {
         let path = self.codex_intent_path();
         let home = self.codex_home();
         let live = codex::observe_codex_home(&home);
@@ -269,6 +283,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .try_lock()
             .map_err(|_| Reason::OperationConflict)?;
         let source = codex::live_chatgpt_account_id(&live.auth_state)
+            .filter(|_| resolution.is_none())
             .map(|account| {
                 let mut candidates = rows.iter().filter(|r| {
                     r.credential.purpose == CredentialPurpose::CodexNative
@@ -300,10 +315,11 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .map_err(|_| UNKNOWN)?
             .into_iter()
             .find(|c| c.consumer == ManagedAuthConsumer::Codex && c.provider_slot == "openai");
-        if binding
-            .as_ref()
-            .and_then(|c| c.credential_id.as_ref())
-            .is_some_and(|id| source.is_none_or(|s| s.credential.credential_id != *id))
+        if resolution.is_none()
+            && binding
+                .as_ref()
+                .and_then(|c| c.credential_id.as_ref())
+                .is_some_and(|id| source.is_none_or(|s| s.credential.credential_id != *id))
         {
             return Err(STALE);
         }
@@ -348,8 +364,8 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .as_ref()
             .map(|l| l.try_lock().map_err(|_| Reason::OperationConflict))
             .transpose()?;
-        if source.is_some() && needs_restart() {
-            return Err(Reason::PendingRestart);
+        if (source.is_some() || resolution.is_some()) && needs_restart() {
+            return Err(Reason::CodexExitRequired);
         }
         fs::create_dir_all(&home).map_err(|_| UNKNOWN)?;
         let rotation = source
@@ -373,7 +389,11 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             after_auth: codex::revision_for_bytes(&bytes),
             incoming: Lineage::new(&target.credential),
             outgoing: outgoing.map(Lineage::new),
+            external_preimage: resolution.is_some() && live.auth_revision.is_some(),
         };
+        if let Some(resolution) = resolution {
+            self.detach_replaced_codex(resolution, expected)?;
+        }
         let encoded = serde_json::to_vec(&intent).map_err(|_| UNKNOWN)?;
         crate::config::write_backup_file(&path, &encoded).map_err(|_| UNKNOWN)?;
         if fs::read(&path).map_err(|_| UNKNOWN)? != encoded {
@@ -438,7 +458,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         outcome.outcome = ManagedAuthMutationOutcome::Partial;
         outcome.pending_restart = needs_restart();
         outcome.reason = outcome.pending_restart.then_some(Reason::PendingRestart);
-        if outgoing.is_some() && outcome.pending_restart {
+        if (outgoing.is_some() || resolution.is_some()) && outcome.pending_restart {
             return Err(Reason::PendingRestart);
         }
         self.settle_codex_handoff(&intent, &home, outcome.pending_restart, false)?;
@@ -570,7 +590,10 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 || matches!(live.auth_state, codex::CodexNativeAuthState::Missing))
             && live.connection_revision() == intent.before
             && outgoing.map_or_else(
-                || codex::live_chatgpt_account_id(&live.auth_state).is_none(),
+                || {
+                    codex::live_chatgpt_account_id(&live.auth_state).is_none()
+                        || intent.external_preimage
+                },
                 |row| {
                     codex::auth_matches_account(
                         &live.auth_state,

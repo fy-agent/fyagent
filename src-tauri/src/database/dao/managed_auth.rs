@@ -1009,6 +1009,56 @@ impl Database {
     }
 }
 
+// The native client replaced this grant outside FyAgent. Do not transfer
+// refresh ownership back without a fresh login. The OS fence is suspended
+// before this transaction, so a failed compare never enables a stale grant.
+impl Database {
+    pub(crate) fn managed_auth_detach_codex(
+        &self,
+        previous: &CredentialRecord,
+        connection: &ConnectionRecord,
+    ) -> Result<bool, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| database_error("begin Codex detach", e))?;
+        let now = chrono::Utc::now().timestamp();
+        if tx
+            .execute(
+                "UPDATE managed_auth_credentials SET status='requires_reauth',updated_at=?1
+             WHERE credential_id=?2 AND identity_id=?3 AND generation=?4 AND secret_ref=?5
+               AND secret_version=?6 AND status='ready' AND refresh_owner='codex_native'
+               AND purpose='codex_native' AND provider='openai' AND consumer='codex'",
+                params![
+                    now,
+                    previous.credential_id,
+                    previous.identity_id,
+                    previous.generation,
+                    previous.secret_handle.secret_ref().as_str(),
+                    previous.secret_handle.version().as_str()
+                ],
+            )
+            .map_err(|e| database_error("pause previous Codex login", e))?
+            != 1
+        {
+            return Ok(false);
+        }
+        if tx.execute(
+            "UPDATE managed_auth_connections SET credential_id=NULL,status='disconnected',
+                 pending_restart=0,updated_at=?1
+             WHERE connection_id=?2 AND credential_id=?3 AND consumer='codex' AND provider_slot='openai'
+               AND desired_revision=?4 AND observed_revision IS ?5 AND updated_at=?6",
+            params![now,connection.connection_id,previous.credential_id,connection.desired_revision,
+                connection.observed_revision,connection.updated_at],
+        ).map_err(|e| database_error("detach replaced Codex login", e))? != 1 {
+            return Ok(false);
+        }
+        tx.commit()
+            .map_err(|e| database_error("commit Codex detach", e))?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::services::managed_auth::{

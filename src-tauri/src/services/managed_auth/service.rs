@@ -379,13 +379,16 @@ where
             let _authority = self.authority_lock()?;
             for row in self.repository.list_all_credentials()? {
                 let c = &row.credential;
-                if matches!(
+                if (matches!(
                     c.refresh_owner,
                     RefreshOwner::Fyagent | RefreshOwner::Opencode
-                ) && matches!(
-                    c.status,
-                    CredentialStatus::Ready | CredentialStatus::RequiresReauth
-                ) {
+                ) || (c.refresh_owner == RefreshOwner::CodexNative
+                    && c.status == CredentialStatus::RequiresReauth))
+                    && matches!(
+                        c.status,
+                        CredentialStatus::Ready | CredentialStatus::RequiresReauth
+                    )
+                {
                     self.finish_login_replacement(c, None)?;
                 }
             }
@@ -1176,7 +1179,9 @@ where
         current: CredentialRecord,
         input: LegacyCredentialInput,
     ) -> Result<CredentialRecord, ManagedAuthCoreError> {
-        if (current.refresh_owner != RefreshOwner::Fyagent && !self.detached_opencode(&current))
+        if (current.refresh_owner != RefreshOwner::Fyagent
+            && !self.detached_opencode(&current)
+            && !self.detached_codex(&current))
             || input.refresh_owner != RefreshOwner::Fyagent
             || current.provider != input.provider
             || current.purpose != input.purpose
@@ -1220,7 +1225,10 @@ where
         if fence::binding(&latest) != fence::binding(&current) || latest.status != current.status {
             return Err(ManagedAuthCoreError::Stale);
         }
-        if latest.refresh_owner != RefreshOwner::Fyagent && !self.detached_opencode(&latest) {
+        if latest.refresh_owner != RefreshOwner::Fyagent
+            && !self.detached_opencode(&latest)
+            && !self.detached_codex(&latest)
+        {
             return Err(ManagedAuthCoreError::Conflict);
         }
         self.finish_login_replacement(&latest, None)?;
@@ -1718,6 +1726,13 @@ where
                 .iter()
                 .filter(|other| other.identity.identity_id == row.identity.identity_id)
             {
+                if self.detached_codex(&sibling.credential)
+                    && !account
+                        .reauth_consumers
+                        .contains(&ManagedAuthConsumer::Codex)
+                {
+                    account.reauth_consumers.push(ManagedAuthConsumer::Codex);
+                }
                 if self.detached_opencode(&sibling.credential)
                     && !account
                         .reauth_consumers

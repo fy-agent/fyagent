@@ -104,6 +104,18 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
             return Err(ManagedAuthErrorDto::invalid_request());
         }
         let (connection, target_revision) = self.observe_connection_action(request)?;
+        let (target_revision, can_apply) = if matches!(
+            request.action,
+            ManagedAuthConnectionAction::AdoptExternal
+                | ManagedAuthConnectionAction::ReapplyAccount
+        ) {
+            let (proof, allowed) = self
+                .codex_resolution_preview(request)
+                .map_err(ManagedAuthErrorDto::with_reason)?;
+            (Some(proof), allowed)
+        } else {
+            (target_revision, true)
+        };
         let (paths, preserved) = self.connection_action_paths(&connection, request.action)?;
         let write_targets = paths
             .iter()
@@ -154,8 +166,12 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
                 .iter()
                 .map(|path| display_user_path(path))
                 .collect(),
-            can_apply: true,
-            reason_codes: Vec::new(),
+            can_apply,
+            reason_codes: if can_apply {
+                Vec::new()
+            } else {
+                vec![ManagedAuthReasonCode::ExternalChangeDetected]
+            },
         })
     }
 
@@ -169,14 +185,23 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
             let preview_id = preview_id.ok_or_else(ManagedAuthErrorDto::invalid_request)?;
             let prepared = self.connection_previews.consume(preview_id, request)?;
             let (connection, current) = self.observe_connection_action(request)?;
-            if prepared.target_revision != current {
+            let resolving = matches!(
+                request.action,
+                ManagedAuthConnectionAction::AdoptExternal
+                    | ManagedAuthConnectionAction::ReapplyAccount
+            );
+            if !resolving && prepared.target_revision != current {
                 return Err(stale());
             }
             let (paths, preserved) = self.connection_action_paths(&connection, request.action)?;
             if prepared.paths != paths.into_iter().chain(preserved).collect::<Vec<_>>() {
                 return Err(stale());
             }
-            current
+            if resolving {
+                prepared.target_revision
+            } else {
+                current
+            }
         } else {
             let (connection, _) = self.observe_connection_action(request)?;
             if connection.consumer == ManagedAuthConsumer::FyagentProxy
@@ -296,7 +321,8 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
             (
                 ManagedAuthConsumer::Codex,
                 ManagedAuthConnectionAction::ConnectAccount
-                | ManagedAuthConnectionAction::SwitchAccount,
+                | ManagedAuthConnectionAction::SwitchAccount
+                | ManagedAuthConnectionAction::ReapplyAccount,
             ) => {
                 let home = self.codex_home();
                 let auth = home.join("auth.json");
@@ -307,6 +333,13 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
                 } else {
                     Ok((vec![auth], vec![config]))
                 }
+            }
+            (ManagedAuthConsumer::Codex, ManagedAuthConnectionAction::AdoptExternal) => {
+                let home = self.codex_home();
+                Ok((
+                    vec![],
+                    vec![home.join("auth.json"), home.join("config.toml")],
+                ))
             }
             (ManagedAuthConsumer::Codex, ManagedAuthConnectionAction::Disconnect) => {
                 let home = self.codex_home();
