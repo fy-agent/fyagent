@@ -2419,6 +2419,7 @@ pub fn run() {
             commands::remove_from_failover_queue,
             commands::get_workbench_source,
             commands::submit_workbench_task,
+            commands::get_workbench_result,
             commands::get_workbench_draft,
             commands::save_workbench_draft,
             commands::clear_workbench_draft,

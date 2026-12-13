@@ -19,10 +19,22 @@ use uuid::Uuid;
 use RewriteError::*;
 
 pub(crate) use delivery::{Completed, Metric, Submission};
-pub(crate) use draft::FirstDraft;
+#[cfg(test)]
+use draft::FirstDraft;
+pub(crate) use draft::{ClearDraft, DraftView, SaveDraft};
 pub(crate) use source::Summary;
 pub(crate) type Result<T> = std::result::Result<T, RewriteError>;
 static EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn current_epoch() -> u64 {
+    EPOCH.load(Ordering::SeqCst)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Lookup {
+    pub request_id: Uuid,
+}
 
 pub(crate) fn focus_changed() {
     EPOCH.fetch_add(1, Ordering::SeqCst);
@@ -128,7 +140,6 @@ struct Editor {
 #[derive(Default)]
 pub(crate) struct Host {
     editor: Mutex<Option<Editor>>,
-    drafts: Mutex<Option<draft::Cursor>>,
 }
 
 impl Host {

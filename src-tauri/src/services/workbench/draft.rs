@@ -1,3 +1,5 @@
+//! The version observed by the requesting editor, never a process-wide
+//! cursor or device time, is the write precondition. Clear keeps a tombstone.
 use super::*;
 use crate::services::external_agents::AgentCatalogId;
 use serde::{Deserialize, Serialize};
@@ -14,52 +16,53 @@ struct Record {
     last: u64,
     draft: Option<FirstDraft>,
 }
-
-#[derive(PartialEq)]
-pub(super) struct Cursor(Uuid, Option<Uuid>);
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DraftView {
+    pub draft: Option<FirstDraft>,
+    pub revision: Option<Uuid>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SaveDraft {
+    pub expected_revision: Option<Uuid>,
+    pub draft: FirstDraft,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ClearDraft {
+    pub expected_revision: Option<Uuid>,
+}
 
 impl Host {
-    pub(crate) fn draft(&self, ctx: &Workspace) -> Result<Option<FirstDraft>> {
-        let mut cursor = self.drafts.lock().map_err(|_| Storage)?;
+    pub(crate) fn draft(&self, ctx: &Workspace) -> Result<DraftView> {
         let doc = store::read::<Record>(&ctx.key("first")).map_err(storage)?;
-        *cursor = Some(Cursor(ctx.id, doc.stamp));
-        Ok(doc.value.draft)
+        Ok(DraftView {
+            draft: doc.value.draft,
+            revision: doc.stamp,
+        })
     }
     pub(crate) fn update_draft(
         &self,
         ctx: &Workspace,
+        expected: Option<Uuid>,
         draft: Option<FirstDraft>,
-    ) -> Result<Option<FirstDraft>> {
-        let mut cursor = self.drafts.lock().map_err(|_| Storage)?;
-        let key = ctx.key("first");
-        let doc = store::read::<Record>(&key).map_err(storage)?;
-        if *cursor != Some(Cursor(ctx.id, doc.stamp)) {
-            return Err(Stale);
-        }
-        let last = if let Some(ref d) = draft {
+    ) -> Result<DraftView> {
+        if let Some(ref d) = draft {
             if d.content.len() > 65536 {
                 return Err(TooLong);
             }
-            if d.content.contains('\0') {
+            if d.content.contains('\0') || d.updated_at_ms == 0 || d.updated_at_ms > now() + 1000 {
                 return Err(UnsafeInput);
             }
-            if doc.value.draft.as_ref() == Some(d) {
-                return Ok(draft);
-            }
-            if d.updated_at_ms <= doc.value.last || d.updated_at_ms > now().saturating_add(1000) {
-                return Err(Stale);
-            }
-            d.updated_at_ms
-        } else {
-            now().max(doc.value.last)
-        };
-        let value = Record { last, draft };
-        let next = store::write(&key, doc.stamp, &value, || ctx.active()).map_err(storage)?;
-        let readback = store::read::<Record>(&key).map_err(storage)?;
-        if readback.stamp != Some(next) || readback.value != value {
+        }
+        let value = Record { last: now(), draft };
+        let next =
+            store::write(&ctx.key("first"), expected, &value, || ctx.active()).map_err(storage)?;
+        let saved = self.draft(ctx)?;
+        if saved.revision != Some(next) || saved.draft != value.draft {
             return Err(Stale);
         }
-        *cursor = Some(Cursor(ctx.id, Some(next)));
-        Ok(readback.value.draft)
+        Ok(saved)
     }
 }

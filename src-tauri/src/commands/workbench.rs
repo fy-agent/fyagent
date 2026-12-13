@@ -10,6 +10,7 @@ async fn run<T: Send + 'static>(
     if window.label() != "main" {
         return Err(UnsafeInput);
     }
+    let entered = current_epoch();
     tauri::async_runtime::spawn_blocking(move || {
         let db = window
             .try_state::<AppState>()
@@ -17,7 +18,11 @@ async fn run<T: Send + 'static>(
             .db
             .clone();
         let host = window.try_state::<Host>().ok_or(Unavailable)?;
-        operation(window.clone(), &host, Workspace::open(db)?)
+        let ctx = Workspace::open(db)?;
+        if entered != current_epoch() {
+            return Err(RewriteError::NotFocused);
+        }
+        operation(window.clone(), &host, ctx)
     })
     .await
     .map_err(|_| Storage)?
@@ -40,25 +45,36 @@ pub(crate) async fn submit_workbench_task(
 }
 
 #[tauri::command]
-pub(crate) async fn get_workbench_draft(window: Window) -> Result<Option<FirstDraft>> {
-    run(window, move |_, host, ctx| host.draft(&ctx)).await
-}
-
-#[tauri::command]
-pub(crate) async fn save_workbench_draft(
+pub(crate) async fn get_workbench_result(
     window: Window,
-    request: FirstDraft,
-) -> Result<FirstDraft> {
-    run(window, move |_, host, ctx| {
-        host.update_draft(&ctx, Some(request))?.ok_or(Storage)
+    request: Lookup,
+) -> Result<Option<Completed>> {
+    run(window, move |_, _, ctx| {
+        ctx.lookup(request.request_id, None)
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn clear_workbench_draft(window: Window) -> Result<()> {
+pub(crate) async fn get_workbench_draft(window: Window) -> Result<DraftView> {
+    run(window, move |_, host, ctx| host.draft(&ctx)).await
+}
+
+#[tauri::command]
+pub(crate) async fn save_workbench_draft(window: Window, request: SaveDraft) -> Result<DraftView> {
     run(window, move |_, host, ctx| {
-        host.update_draft(&ctx, None).map(|_| ())
+        host.update_draft(&ctx, request.expected_revision, Some(request.draft))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn clear_workbench_draft(
+    window: Window,
+    request: ClearDraft,
+) -> Result<DraftView> {
+    run(window, move |_, host, ctx| {
+        host.update_draft(&ctx, request.expected_revision, None)
     })
     .await
 }

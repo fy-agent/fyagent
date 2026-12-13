@@ -27,20 +27,26 @@ fn task510_draft_clear_and_concurrent_edit_are_versioned() {
     let ctx = workspace("https://primary.invalid");
     let a = Host::default();
     let b = Host::default();
-    assert!(a.draft(&ctx).unwrap().is_none());
-    assert!(b.draft(&ctx).unwrap().is_none());
+    assert!(a.draft(&ctx).unwrap().draft.is_none());
+    assert!(b.draft(&ctx).unwrap().draft.is_none());
     let draft = FirstDraft {
         content: "first".into(),
         preferred_agent_id: None,
         updated_at_ms: now() - 1,
     };
-    a.update_draft(&ctx, Some(draft.clone())).unwrap();
-    assert!(matches!(b.update_draft(&ctx, None), Err(Stale)));
-    assert_eq!(b.draft(&ctx).unwrap().unwrap().content, "first");
-    b.update_draft(&ctx, None).unwrap();
-    assert!(a.draft(&ctx).unwrap().is_none());
-    assert!(matches!(a.update_draft(&ctx, Some(draft)), Err(Stale)));
-    assert!(Host::default().draft(&ctx).unwrap().is_none());
+    let version = a
+        .update_draft(&ctx, None, Some(draft.clone()))
+        .unwrap()
+        .revision;
+    assert!(matches!(b.update_draft(&ctx, None, None), Err(Stale)));
+    assert_eq!(b.draft(&ctx).unwrap().draft.unwrap().content, "first");
+    b.update_draft(&ctx, version, None).unwrap();
+    assert!(a.draft(&ctx).unwrap().draft.is_none());
+    assert!(matches!(
+        a.update_draft(&ctx, version, Some(draft)),
+        Err(Stale)
+    ));
+    assert!(Host::default().draft(&ctx).unwrap().draft.is_none());
 }
 
 async fn server() -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
@@ -96,6 +102,8 @@ async fn task510_first_use_requires_consent_terminal_artifact_and_one_confirmati
     assert_eq!(dispatch(id, "测试", true).unwrap().output_text, "改后");
     assert_eq!(dispatch(id, "测试", true).unwrap().output_text, "改后");
     assert!(matches!(dispatch(id, "不同", true), Err(Stale)));
+    assert_eq!(ctx.lookup(id, None).unwrap().unwrap().output_text, "改后");
+    assert!(ctx.lookup(Uuid::new_v4(), None).unwrap().is_none());
     let req = seen.try_recv().unwrap();
     assert_eq!(
         req,
@@ -221,6 +229,7 @@ async fn task510_resume_after_verified_delivery_before_preview_commit() {
         true,
     )
     .unwrap();
+    assert!(matches!(ctx.lookup(id, None), Err(Stale)));
     drop(ticket);
     drop(host);
     let reopened = Host::default();
@@ -302,16 +311,25 @@ fn task510_probe_never_repairs_or_falls_back_from_a_missing_direct_pointer() {
 
 #[test]
 #[serial_test::serial]
-fn task510_late_clear_must_not_remove_new_revision_in_the_same_window(){
-    let root=tempfile::tempdir().unwrap();
-    let _home=TestHomeGuard::set(root.path());
-    let ctx=workspace("https://primary.invalid");
-    let host=Host::default();
-    let draft=|text:&str,n| FirstDraft{content:text.into(),preferred_agent_id:None,updated_at_ms:n};
+fn task510_late_clear_must_not_remove_new_revision_in_the_same_window() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let ctx = workspace("https://primary.invalid");
+    let host = Host::default();
+    let draft = |text: &str, n| FirstDraft {
+        content: text.into(),
+        preferred_agent_id: None,
+        updated_at_ms: n,
+    };
     host.draft(&ctx).unwrap();
-    host.update_draft(&ctx,Some(draft("A",now()-10))).unwrap();
-    let _original=host.draft(&ctx).unwrap();
-    host.update_draft(&ctx,Some(draft("B",now()))).unwrap();
-    assert!(matches!(host.update_draft(&ctx,None),Err(Stale)));
-    assert_eq!(host.draft(&ctx).unwrap().unwrap().content,"B");
+    host.update_draft(&ctx, None, Some(draft("A", now())))
+        .unwrap();
+    let original = host.draft(&ctx).unwrap().revision;
+    host.update_draft(&ctx, original, Some(draft("B", now() - 10000)))
+        .unwrap();
+    assert!(matches!(
+        host.update_draft(&ctx, original, None),
+        Err(Stale)
+    ));
+    assert_eq!(host.draft(&ctx).unwrap().draft.unwrap().content, "B");
 }
