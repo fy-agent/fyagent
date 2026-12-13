@@ -310,6 +310,47 @@ mod tests {
     }
 
     #[test]
+    fn safety_inline_skill_commands_are_references_not_local_scripts() {
+        for text in [
+            "请先执行 `npx skills add example`。",
+            "`npx skills install example`",
+            "**npx skills add example**",
+        ] {
+            let summary = inspect(&[ROOT], REV, "a", text);
+            assert_eq!(summary.nested_skills.detected(), Some(true), "{text}");
+            assert_eq!(summary.scripts.detected(), Some(false));
+        }
+        let notes = inspect(
+            &[ROOT, ("deploy.sh.md", "blob", "100644", OTHER)],
+            REV,
+            "a",
+            "Read about run.py, run.ps1, mynpx skills add and npx skills address.",
+        );
+        assert_eq!(notes.scripts.detected(), Some(false));
+        assert_eq!(notes.nested_skills.detected(), Some(false));
+    }
+
+    #[test]
+    fn safety_nested_tree_retains_positive_findings_even_when_incomplete() {
+        let dir = ("tools", "tree", "040000", OTHER);
+        let child = ("tools/Skill.md", "blob", "100644", DOC);
+        for name in ["tools/run.PS1", "tools/do.CmD", "tools/run.mJS"] {
+            let script = (name, "blob", "100644", OTHER);
+            let complete = inspect(&[ROOT, dir, script, child], REV, "a", "doc");
+            assert_eq!(complete.scripts.detected(), Some(true));
+            assert_eq!(complete.nested_skills.detected(), Some(true));
+            assert!(complete.content_digest.is_some());
+            let partial = inspect(&[ROOT, script], REV, "a", "doc");
+            assert!(partial.content_digest.is_none());
+            assert_eq!(partial.scripts.detected(), Some(true));
+            assert_eq!(partial.nested_skills.detected(), None);
+        }
+        let partial = inspect(&[ROOT, child], REV, "a", "doc");
+        assert_eq!(partial.scripts.detected(), None);
+        assert_eq!(partial.nested_skills.detected(), Some(true));
+    }
+
+    #[test]
     fn safety_detects_executable_modes_and_explicit_nested_references() {
         for (name, mode) in [
             ("run", "100755"),
