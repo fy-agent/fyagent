@@ -1,16 +1,34 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { FirstUseGuide } from "@/pages/agents/FirstUseGuide";
+import {
+  FirstUseGuide,
+  type FirstUseClock,
+  type FirstUseDraftSnapshot,
+  type FirstUseDraftStoragePort,
+  type FirstUseMetricEvent,
+  type FirstUseMetricsSink,
+  type FirstUseNetworkMonitor,
+  type FirstUseTaskDeliveryPort,
+  type SelectionRewriteHostProps,
+} from "@/pages/agents/FirstUseGuide";
 import { FeatureProvider } from "@/shared/features/provider";
 import { useFirstUseGuideState } from "@/shared/features/queries";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import type { FeaturePorts } from "@/shared/features/ports";
 import type {
   AgentCatalogEntry,
+  AgentInstallReadiness,
   ProviderAppId,
   ProviderLiveSummary,
 } from "@/shared/features/types";
@@ -26,7 +44,86 @@ const configuredLive: ProviderLiveSummary = {
   },
 };
 
-describe("FirstUseGuide", () => {
+function makeReadiness(
+  agentId: AgentCatalogEntry["id"],
+  installState: AgentInstallReadiness["installState"],
+  overrides: Partial<AgentInstallReadiness> = {},
+): AgentInstallReadiness {
+  const isCli =
+    agentId === "claude-code" || agentId === "grokbuild" || agentId === "omp";
+  return {
+    contractVersion: 5,
+    agentId,
+    reviewedAt: "2026-09-03",
+    installState,
+    inventoryState: installState === "installed" ? "single" : "not_observed",
+    requiresTargetSelection: false,
+    updateState: "up_to_date",
+    releaseId: null,
+    localVersion: installState === "installed" ? "1.0.0" : null,
+    remoteVersion: null,
+    authOwnership: agentId === "codex" ? "fyagent_managed" : "agent_owned",
+    authState: "logged_out",
+    sourceKind:
+      agentId === "codex"
+        ? "codex_desktop"
+        : isCli
+          ? "cli_tooling"
+          : "managed_desktop",
+    configurationEligibility:
+      installState === "installed"
+        ? {
+            state: "eligible",
+            evidence: isCli ? "cli_runnable" : "installation_detected",
+          }
+        : { state: "not_detected", evidence: "none" },
+    allowedActions: [],
+    reasonCodes: [],
+    ...overrides,
+  };
+}
+
+function createControllableNetwork(initialOnline = true) {
+  let online = initialOnline;
+  const listeners = new Set<(next: boolean) => void>();
+  const monitor: FirstUseNetworkMonitor = {
+    isOnline: () => online,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+  return {
+    monitor,
+    setOnline(next: boolean) {
+      online = next;
+      for (const listener of listeners) listener(next);
+    },
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function missingLive(target: ProviderAppId): ProviderLiveSummary {
+  return {
+    target,
+    state: "missing",
+    exists: false,
+    connection: null,
+  };
+}
+
+describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
   let queryClient: QueryClient;
   let ports: FeaturePorts;
 
@@ -36,7 +133,13 @@ describe("FirstUseGuide", () => {
       variantId: "codex",
       displayName: "Codex",
       description: "OpenAI Codex 智能编程助手",
-      officialLinks: [],
+      officialLinks: [
+        {
+          id: "download",
+          label: "Codex 官方下载",
+          url: "https://example.test/codex-download",
+        },
+      ],
       capabilities: [],
     },
     {
@@ -44,7 +147,13 @@ describe("FirstUseGuide", () => {
       variantId: "grokbuild",
       displayName: "Grok Build",
       description: "xAI 命令行开发助手",
-      officialLinks: [],
+      officialLinks: [
+        {
+          id: "download",
+          label: "Grok Build 官方下载",
+          url: "https://example.test/grokbuild",
+        },
+      ],
       capabilities: [],
     },
     {
@@ -52,7 +161,13 @@ describe("FirstUseGuide", () => {
       variantId: "claude-code",
       displayName: "Claude Code",
       description: "编程助手",
-      officialLinks: [],
+      officialLinks: [
+        {
+          id: "download",
+          label: "Claude Code 官方下载",
+          url: "https://example.test/claude-code",
+        },
+      ],
       capabilities: [],
     },
     {
@@ -60,7 +175,13 @@ describe("FirstUseGuide", () => {
       variantId: "workbuddy",
       displayName: "WorkBuddy",
       description: "腾讯通用办公助手",
-      officialLinks: [],
+      officialLinks: [
+        {
+          id: "download",
+          label: "WorkBuddy 官方下载",
+          url: "https://example.test/workbuddy",
+        },
+      ],
       capabilities: [],
     },
   ];
@@ -79,7 +200,7 @@ describe("FirstUseGuide", () => {
     props: Partial<React.ComponentProps<typeof FirstUseGuide>> = {},
   ) {
     return render(
-      <MemoryRouter initialEntries={["/agents"]}>
+      <MemoryRouter initialEntries={["/connections/software"]}>
         <QueryClientProvider client={queryClient}>
           <FeatureProvider ports={ports}>
             <FirstUseGuide entries={mockCatalogEntries} {...props} />
@@ -91,6 +212,7 @@ describe("FirstUseGuide", () => {
   }
 
   beforeEach(() => {
+    window.localStorage.clear();
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -100,6 +222,10 @@ describe("FirstUseGuide", () => {
     );
     ports.settings.dismissFirstUseGuide = vi.fn(
       async () => "dismissed" as const,
+    );
+    ports.settings.openExternal = vi.fn(async () => undefined);
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      makeReadiness(agentId, "not_installed"),
     );
     ports.providers.getSummary = vi.fn(async (app: ProviderAppId) => ({
       currentId: "",
@@ -123,167 +249,219 @@ describe("FirstUseGuide", () => {
       backupPath: "",
       exists: false,
     }));
+    ports.ompModels.readConfig = vi.fn(async () => ({
+      profile: "default",
+      modelsPath: "",
+      configPath: "",
+      modelsRevision: "",
+      configRevision: "",
+      providers: [],
+      defaultModel: null,
+      modelsFileStatus: "notFound" as const,
+      configFileStatus: "notFound" as const,
+    }));
   });
 
-  it("renders two-step purpose choices initially", () => {
-    renderGuide();
+  it("opens directly into the task-first canvas without the 3-option questionnaire, starts read-only probe within 300ms, and never misreports not_installed while probing", async () => {
+    const gate = deferred<AgentInstallReadiness>();
+    ports.agentInstallReadiness.get = vi.fn(() => gate.promise);
 
-    expect(
-      screen.getByRole("heading", { name: "你主要想用 AI 做什么？" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "编程开发" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "日常办公" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "两者都用" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "查看全部软件" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "跳过引导" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "查看 Codex 配置" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "同步已有 Skills 到其他工具" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("region", { name: "首次安装路径" }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryAllByRole("heading", { level: 2 })).toHaveLength(0);
-  });
+    let nowMs = 1_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    const events: FirstUseMetricEvent[] = [];
+    const metricsSink: FirstUseMetricsSink = {
+      record: (event) => {
+        events.push(event);
+      },
+    };
 
-  it("keeps the sole office recommendation primary with a keyboard return path", async () => {
-    const user = userEvent.setup();
-    renderGuide();
-    await user.click(screen.getByRole("button", { name: "日常办公" }));
-    expect(screen.getByRole("heading", { level: 1 })).toHaveFocus();
-    const start = screen.getByRole("button", { name: "开始配置" });
-    expect(start).toHaveClass("fy-control-button-primary");
-    expect(start).toHaveAccessibleDescription(/WorkBuddy.*会议纪要/);
+    renderGuide({ clock, metricsSink });
+
+    // No legacy 3-option questionnaire
     expect(
-      screen.getByRole("button", { name: "查看全部软件" }),
-    ).not.toHaveClass("fy-control-button-primary");
-    await user.tab();
-    expect(start).toHaveFocus();
-    await user.tab();
-    expect(screen.getByRole("button", { name: "重新选择" })).toHaveFocus();
-    vi.stubGlobal("PointerEvent", MouseEvent);
-    try {
-      await user.keyboard("{Enter}");
-    } finally {
-      vi.unstubAllGlobals();
-    }
+      screen.queryByRole("heading", { name: "你主要想用 AI 做什么？" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "编程开发" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "日常办公" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "两者都用" })).toBeNull();
+
+    // Task canvas is immediately interactive and probing started <= 300ms
     expect(
-      screen.getByRole("heading", { name: "你主要想用 AI 做什么？" }),
+      screen.getByRole("heading", { level: 1, name: "直接开始你的第一件任务" }),
     ).toHaveFocus();
-    expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
-  });
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toBeEnabled();
+    expect(ports.agentInstallReadiness.get).toHaveBeenCalled();
 
-  it("separates confirmed coding installs, no observed installation and unavailable evidence", async () => {
-    const user = userEvent.setup();
-    ports.agentInstallReadiness.get = vi.fn();
-    ports.agentInstallReadiness.getInventory = vi.fn<
-      typeof ports.agentInstallReadiness.getInventory
-    >(async (agentId) => {
-      const installed = agentId === "codex";
-      if (agentId === "grokbuild")
-        throw new Error("private inventory location");
-      return {
-        contractVersion: 1,
-        inventoryId: "inventory",
-        agentId,
-        state: installed ? "single" : "not_observed",
-        candidates: installed
-          ? [
-              {
-                candidateId: "candidate",
-                candidateRevision: "revision",
-                agentId,
-                scope: "current_user",
-                owner: "vendor_installer",
-                packageKind: "app_bundle",
-                localVersion: "1.0.0",
-                launchEligible: true,
-                updateEligible: false,
-                installEligible: false,
-                reasonCodes: [],
-                evidenceCodes: ["bundle_identity"],
-                locationLabel: "当前用户安装",
-              },
-            ]
-          : [],
-        freshDestinations: [],
-        reasonCodes: [],
-      };
+    const interactiveEvent = events.find(
+      (event) => event.type === "canvas_interactive",
+    );
+    expect(interactiveEvent).toBeDefined();
+    if (interactiveEvent?.type === "canvas_interactive") {
+      expect(interactiveEvent.probeStartedWithinMs).toBeLessThanOrEqual(300);
+    }
+
+    // While probing, NEVER misreport software as uninstalled
+    expect(screen.getByText("探测中")).toBeVisible();
+    expect(screen.queryByText(/未检测到已装软件/)).not.toBeInTheDocument();
+
+    nowMs = 1_120;
+    await act(async () => {
+      gate.resolve(makeReadiness("codex", "not_installed"));
     });
-    renderGuide();
-    expect(ports.agentInstallReadiness.getInventory).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
-    const card = (name: string) =>
-      within(screen.getByRole("article", { name }));
-    expect(await card("Codex").findByText("已安装")).toBeVisible();
-    expect(card("Claude Code").getByText("未检测到安装")).toBeVisible();
-    expect(
-      await card("Grok Build").findByText(
-        "安装状态未确认",
-        {},
-        { timeout: 3000 },
-      ),
-    ).toBeVisible();
-    expect(
-      card("Codex").getByRole("button", { name: "开始配置" }),
-    ).toHaveAccessibleDescription(/Codex.*已安装/);
-    expect(screen.queryByText(/private inventory/)).not.toBeInTheDocument();
-    expect(ports.agentInstallReadiness.get).not.toHaveBeenCalled();
-    expect(ports.providers.getSummary).not.toHaveBeenCalled();
-    expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
+    expect(await screen.findByText("未检测到已装软件")).toBeVisible();
   });
 
-  it("navigates to recommendations with configurable model badges upon selecting purpose", async () => {
+  it("shows read-only ready state with billing disclosure before explicit send, requires manual real-result confirmation to record timing, and refuses to fake delivery when port is unwired", async () => {
     const user = userEvent.setup();
-    renderGuide();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? makeReadiness("codex", "installed")
+        : makeReadiness(agentId, "not_installed"),
+    );
+    ports.providers.getSummary = vi.fn(async (app) => ({
+      currentId: "",
+      providers: {},
+      writeTargets: [],
+      live: app === "codex" ? configuredLive : missingLive(app),
+    }));
 
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
+    // 1. Unwired taskDelivery MUST NOT fake success
+    const metricsUnwired: FirstUseMetricEvent[] = [];
+    const { unmount } = renderGuide({
+      metricsSink: {
+        record: (event) => {
+          metricsUnwired.push(event);
+        },
+      },
+    });
 
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    expect(screen.getByText(/file-model/)).toBeVisible();
+    expect(screen.getByText(/计费/)).toBeVisible();
+
+    const input = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(input, "请把这段周报改成三点结论");
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+
+    expect(await screen.findByText(/实时投递通道尚未接通/)).toBeVisible();
+    expect(input).toHaveValue("请把这段周报改成三点结论");
     expect(
-      screen.getByRole("heading", { name: "推荐你从这些软件开始" }),
-    ).toBeInTheDocument();
+      metricsUnwired.some((event) => event.type === "real_task_confirmed"),
+    ).toBe(false);
+    unmount();
 
-    expect(screen.getByText("Codex")).toBeInTheDocument();
-    expect(screen.getByText("Grok Build")).toBeInTheDocument();
-    expect(screen.getAllByText("可接入自有模型").length).toBeGreaterThan(0);
+    // 2. Wired taskDelivery: explicit dispatch only, manual confirmation records timing
+    let nowMs = 10_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    const recorded: FirstUseMetricEvent[] = [];
+    const submitTask = vi.fn<FirstUseTaskDeliveryPort["submitTask"]>(
+      async (req) => ({
+        status: "completed",
+        outputText: "1. 完成首页改造\n2. 通过单测\n3. 准备灰度",
+        modelUsed: req.target.modelId ?? "file-model",
+        billingDisclosure: req.target.billingDisclosure,
+        deliveredAtMs: nowMs,
+      }),
+    );
 
-    const configButtons = screen.getAllByRole("button", { name: "开始配置" });
-    expect(configButtons.length).toBeGreaterThan(0);
+    renderGuide({
+      clock,
+      taskDelivery: { submitTask },
+      metricsSink: {
+        record: (event) => {
+          recorded.push(event);
+        },
+      },
+    });
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    expect(submitTask).not.toHaveBeenCalled();
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "整理三条本周结论",
+    );
+    expect(submitTask).not.toHaveBeenCalled();
+
+    nowMs = 18_500;
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(submitTask.mock.calls[0]?.[0]).toMatchObject({
+      promptText: "整理三条本周结论",
+      explicitUserDispatch: true,
+      offlineMode: false,
+    });
+    expect(await screen.findByText(/1\. 完成首页改造/)).toBeVisible();
+
+    // Timing MUST NOT be recorded before manual user confirmation
+    expect(recorded.some((event) => event.type === "real_task_confirmed")).toBe(
+      false,
+    );
+
+    nowMs = 24_200;
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+
+    const confirmed = recorded.find(
+      (event) => event.type === "real_task_confirmed",
+    );
+    expect(confirmed).toEqual({
+      type: "real_task_confirmed",
+      kind: "real",
+      environment: "ready",
+      interactiveAtMs: 10_000,
+      confirmedAtMs: 24_200,
+      elapsedMs: 14_200,
+      agentId: "codex",
+      billingSource: "existing_live_config",
+    });
+    // Metric event must NEVER contain user draft or output text
+    expect(JSON.stringify(recorded)).not.toContain("整理三条本周结论");
+    expect(JSON.stringify(recorded)).not.toContain("完成首页改造");
+    expect(window.localStorage.length).toBe(0);
   });
 
-  it("directly triggers onConfigure with intent=replace when agent has no existing configuration", async () => {
+  it("preserves 100% of draft text when opening, navigating, and cancelling the missing_account connect drawer", async () => {
     const user = userEvent.setup();
-    const onConfigure = vi.fn();
-    renderGuide({ onConfigure });
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? makeReadiness("codex", "installed")
+        : makeReadiness(agentId, "not_installed"),
+    );
 
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
+    renderGuide();
 
-    const codexArticle = screen.getByText("Codex").closest("article")!;
-    const startBtn = codexArticle.querySelector("button")!;
-    await user.click(startBtn);
+    expect(await screen.findByText("缺账号/模型")).toBeVisible();
+    const draft = "这是机密项目排期草案，绝对不能在接通模型或取消抽屉时丢失。";
+    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(textarea, draft);
+
+    await user.click(screen.getByRole("button", { name: "接通模型或账号" }));
+    const drawer = await screen.findByRole("dialog", {
+      name: "接通模型或账号",
+    });
+    expect(within(drawer).getByText(/计费披露：/)).toBeVisible();
+
+    // Switch source option inside drawer and cancel via Escape/button
+    await user.click(
+      within(drawer).getByRole("button", { name: /个人 API Key/ }),
+    );
+    await user.click(
+      within(drawer).getByRole("button", { name: "暂不接通，返回草稿" }),
+    );
 
     await waitFor(() => {
-      expect(onConfigure).toHaveBeenCalledWith({
-        agentId: "codex",
-        intent: "replace",
-        existingSummary: undefined,
-      });
+      expect(
+        screen.queryByRole("dialog", { name: "接通模型或账号" }),
+      ).not.toBeInTheDocument();
     });
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      draft,
+    );
+    expect(window.localStorage.length).toBe(0);
   });
 
-  it("offers keep or replace dialog when real non-secret existing configuration is detected", async () => {
+  it("preserves existing live-config keep/replace/unknown protection without probing or writing models", async () => {
     const user = userEvent.setup();
     const onConfigure = vi.fn();
     const forbiddenCalls = [
@@ -295,8 +473,12 @@ describe("FirstUseGuide", () => {
       vi.spyOn(ports.changePlans, "applyChangePlan"),
     ];
 
-    // Mock real existing configuration summary
-    ports.providers.getSummary = vi.fn(async () => ({
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? makeReadiness("codex", "installed")
+        : makeReadiness(agentId, "not_installed"),
+    );
+    ports.providers.getSummary = vi.fn(async (app) => ({
       currentId: "custom-gpt",
       providers: {
         "custom-gpt": {
@@ -306,31 +488,30 @@ describe("FirstUseGuide", () => {
         },
       },
       writeTargets: [],
-      live: configuredLive,
+      live: app === "codex" ? configuredLive : missingLive(app),
     }));
 
     renderGuide({ onConfigure });
+    expect(await screen.findByText("已就绪")).toBeVisible();
 
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
-
-    const codexArticle = screen.getByText("Codex").closest("article")!;
-    const startBtn = codexArticle.querySelector("button")!;
-    await user.click(startBtn);
-
-    // Dialog should appear with non-secret summary
-    await waitFor(() => {
-      expect(screen.getByText("确认 Codex 配置方式")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "接通或切换来源" }));
+    const drawer = await screen.findByRole("dialog", {
+      name: "接通模型或账号",
     });
-    expect(
-      screen.getByText(
-        /已检测到 Codex 的现有配置（模型：file-model；服务地址：https:\/\/live.example.test\/v1）/,
-      ),
-    ).toBeInTheDocument();
+    await user.click(
+      within(drawer).getByRole("button", { name: /配置 Codex/ }),
+    );
 
-    // Click "保留现有配置"
-    const keepButton = screen.getByRole("button", { name: "保留现有配置" });
-    await user.click(keepButton);
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "确认 Codex 配置方式",
+    });
+    expect(confirmDialog).toHaveTextContent("模型：file-model");
+    expect(confirmDialog).toHaveTextContent("https://live.example.test/v1");
+    expect(screen.queryByText("公司内部专属模型")).not.toBeInTheDocument();
 
+    await user.click(
+      within(confirmDialog).getByRole("button", { name: "保留现有配置" }),
+    );
     await waitFor(() => {
       expect(onConfigure).toHaveBeenCalledWith({
         agentId: "codex",
@@ -340,287 +521,263 @@ describe("FirstUseGuide", () => {
       });
     });
     for (const call of forbiddenCalls) expect(call).not.toHaveBeenCalled();
-    expect(screen.queryByText("公司内部专属模型")).not.toBeInTheDocument();
   });
 
-  it("triggers replace intent when user chooses to replace existing configuration", async () => {
+  it("handles AC-5D not_installed #467 handoff, window-return auto re-scan, and never treats install-only as model-ready", async () => {
+    const startActionSpy = vi.spyOn(ports.agentInstallReadiness, "startAction");
+    const preflightSpy = vi.spyOn(ports.agentInstallReadiness, "preflight");
     const user = userEvent.setup();
-    const onConfigure = vi.fn();
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
 
-    ports.providers.getSummary = vi.fn(async () => ({
-      currentId: "custom-gpt",
-      providers: {
-        "custom-gpt": {
-          id: "custom-gpt",
-          name: "公司内部专属模型",
-          modelId: "gpt-4o",
-        },
-      },
+    let stage: "none" | "installed_only" | "ready" = "none";
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) => {
+      if (agentId === "claude-code" && stage !== "none") {
+        return makeReadiness("claude-code", "installed");
+      }
+      return makeReadiness(agentId, "not_installed");
+    });
+    ports.providers.getSummary = vi.fn(async (app) => ({
+      currentId: "",
+      providers: {},
       writeTargets: [],
-      live: configuredLive,
+      live:
+        app === "claude" && stage === "ready"
+          ? {
+              target: "claude" as const,
+              state: "configured" as const,
+              exists: true as const,
+              connection: {
+                modelId: "claude-sonnet-4-5",
+                baseUrl: "https://api.anthropic.com",
+                protocol: "anthropic" as const,
+              },
+            }
+          : missingLive(app),
     }));
 
-    renderGuide({ onConfigure });
+    renderGuide();
+    expect(await screen.findByText("未检测到已装软件")).toBeVisible();
 
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
+    const draft = "帮我总结今天的产品评审结论";
+    await user.type(screen.getByRole("textbox", { name: /任务内容/ }), draft);
 
-    const codexArticle = screen.getByText("Codex").closest("article")!;
-    const startBtn = codexArticle.querySelector("button")!;
-    await user.click(startBtn);
-
-    await waitFor(() => {
-      expect(screen.getByText("确认 Codex 配置方式")).toBeInTheDocument();
-    });
-
-    // Click "替换现有配置"
-    const replaceButton = screen.getByRole("button", { name: "替换现有配置" });
-    await user.click(replaceButton);
-
-    await waitFor(() => {
-      expect(onConfigure).toHaveBeenCalledWith({
-        agentId: "codex",
-        intent: "replace",
-        existingSummary:
-          "模型：file-model；服务地址：https://live.example.test/v1",
-      });
-    });
-  });
-
-  it("preserves unknown state when configuration check fails, offering retry and inspect without auto-replacing", async () => {
-    const user = userEvent.setup();
-    const onConfigure = vi.fn();
-
-    ports.providers.getSummary = vi.fn(async () => {
-      throw new Error("Disk I/O error reading provider file");
-    });
-
-    renderGuide({ onConfigure });
-
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
-    const codexArticle = screen.getByText("Codex").closest("article")!;
-    const startBtn = codexArticle.querySelector("button")!;
-    await user.click(startBtn);
-
-    await waitFor(() => {
-      expect(screen.getByText("无法确认 Codex 配置状态")).toBeInTheDocument();
-    });
-    expect(
-      screen.getByText(/暂时无法读取 Codex 的配置状态。/),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/读取当前配置失败/)).toBeInTheDocument();
-    expect(onConfigure).not.toHaveBeenCalled();
-
-    // Click "进入软件详情查看"
-    const inspectBtn = screen.getByRole("button", { name: "进入软件详情查看" });
-    await user.click(inspectBtn);
-
-    await waitFor(() => {
-      expect(onConfigure).toHaveBeenCalledWith({
-        agentId: "codex",
-        intent: "inspect",
-      });
-    });
-  });
-
-  it("allows retrying configuration check from unknown state", async () => {
-    const user = userEvent.setup();
-    const onConfigure = vi.fn();
-
-    let attempt = 0;
-    ports.providers.getSummary = vi.fn(async () => {
-      attempt++;
-      if (attempt === 1) {
-        throw new Error("Temporary failure");
-      }
-      return {
-        currentId: "custom-gpt",
-        providers: {
-          "custom-gpt": {
-            id: "custom-gpt",
-            name: "公司内部专属模型",
-            modelId: "gpt-4o",
-          },
-        },
-        writeTargets: [],
-        live: configuredLive,
-      };
-    });
-
-    renderGuide({ onConfigure });
-
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
-    const codexArticle = screen.getByText("Codex").closest("article")!;
-    const startBtn = codexArticle.querySelector("button")!;
-    await user.click(startBtn);
-
-    await waitFor(() => {
-      expect(screen.getByText("无法确认 Codex 配置状态")).toBeInTheDocument();
-    });
-
-    // Click retry
-    const retryBtn = screen.getByRole("button", { name: "重试" });
-    await user.click(retryBtn);
-
-    await waitFor(() => {
-      expect(screen.getByText("确认 Codex 配置方式")).toBeInTheDocument();
-    });
-    expect(
-      screen.getByText(
-        /已检测到 Codex 的现有配置（模型：file-model；服务地址：https:\/\/live.example.test\/v1）/,
-      ),
-    ).toBeInTheDocument();
-  });
-
-  it("aborts entering agent if guide is unmounted while configuration check is in flight", async () => {
-    const user = userEvent.setup();
-    const onConfigure = vi.fn();
-
-    type ProviderSummary = Awaited<
-      ReturnType<typeof ports.providers.getSummary>
-    >;
-    let resolveSummary!: (value: ProviderSummary) => void;
-    ports.providers.getSummary = vi.fn(
-      async () =>
-        new Promise<ProviderSummary>((resolve) => {
-          resolveSummary = resolve;
-        }),
+    // One-click copy official CLI install command (#467)
+    await user.click(
+      screen.getByRole("button", { name: /复制 Claude Code 官方安装命令/ }),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      "npm install -g @anthropic-ai/claude-code",
     );
 
-    const { unmount } = renderGuide({ onConfigure });
+    // Simulate user returning after install ONLY (no model configured yet!)
+    stage = "installed_only";
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
 
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
-    const codexArticle = screen.getByText("Codex").closest("article")!;
-    const startBtn = codexArticle.querySelector("button")!;
-    await user.click(startBtn);
+    // MUST transition to missing_account, NEVER ready!
+    expect(await screen.findByText("缺账号/模型")).toBeVisible();
+    expect(screen.queryByText("已就绪")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      draft,
+    );
 
-    // Unmount while check is in-flight
-    unmount();
+    // Simulate user finishing model config and returning to window
+    stage = "ready";
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      draft,
+    );
+    expect(startActionSpy).not.toHaveBeenCalled();
+    expect(preflightSpy).not.toHaveBeenCalled();
+  });
 
-    // Now resolve the promise
-    resolveSummary({
-      currentId: "custom-gpt",
-      providers: {
-        "custom-gpt": {
-          id: "custom-gpt",
-          name: "公司内部专属模型",
-          modelId: "gpt-4o",
+  it("clearly segregates sample demos with 「示例演示」 badge, preserves user draft, and never emits real_task_confirmed", async () => {
+    const user = userEvent.setup();
+    const recorded: FirstUseMetricEvent[] = [];
+
+    renderGuide({
+      metricsSink: {
+        record: (event) => {
+          recorded.push(event);
         },
       },
+    });
+
+    expect(await screen.findByText("未检测到已装软件")).toBeVisible();
+    const userDraft = "我的真实未发送原文";
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      userDraft,
+    );
+
+    await user.click(screen.getByRole("button", { name: /体验示例演示/ }));
+
+    const sampleRegion = await screen.findByRole("region", {
+      name: "示例演示预览",
+    });
+    expect(within(sampleRegion).getByText("示例演示")).toBeVisible();
+    expect(
+      within(sampleRegion).getByText(/不会调用真实模型.*计入/),
+    ).toBeVisible();
+    // User draft remains untouched
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      userDraft,
+    );
+    // Metrics record ONLY sample_demo_viewed, NEVER real_task_confirmed
+    expect(
+      recorded.some(
+        (event) =>
+          event.type === "sample_demo_viewed" && event.kind === "sample_demo",
+      ),
+    ).toBe(true);
+    expect(recorded.some((event) => event.type === "real_task_confirmed")).toBe(
+      false,
+    );
+  });
+
+  it("handles offline mode with local loopback model dispatch and lossless injectable draftStorage without localStorage", async () => {
+    const user = userEvent.setup();
+    const network = createControllableNetwork(false);
+    let stored: FirstUseDraftSnapshot | null = {
+      content: "断网重启前已保存的离线草稿",
+      updatedAtMs: 5_000,
+      preferredAgentId: "codex",
+    };
+    const draftStorage: FirstUseDraftStoragePort = {
+      loadDraft: vi.fn(async () => stored),
+      saveDraft: vi.fn(async (snapshot) => {
+        stored = snapshot;
+      }),
+      clearDraft: vi.fn(async () => {
+        stored = null;
+      }),
+    };
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? makeReadiness("codex", "installed")
+        : makeReadiness(agentId, "not_installed"),
+    );
+    ports.providers.getSummary = vi.fn(async (app) => ({
+      currentId: "",
+      providers: {},
       writeTargets: [],
-      live: configuredLive,
+      live:
+        app === "codex"
+          ? {
+              target: "codex" as const,
+              state: "configured" as const,
+              exists: true as const,
+              connection: {
+                modelId: "qwen2.5:7b",
+                baseUrl: "http://127.0.0.1:11434/v1",
+                protocol: "chat" as const,
+              },
+            }
+          : missingLive(app),
+    }));
+    const submitTask = vi.fn<FirstUseTaskDeliveryPort["submitTask"]>(
+      async (req) => ({
+        status: "completed",
+        outputText: "本地模型整理结果",
+        modelUsed: req.target.modelId ?? "qwen2.5:7b",
+        billingDisclosure: req.target.billingDisclosure,
+        deliveredAtMs: 9_000,
+      }),
+    );
+
+    renderGuide({
+      networkMonitor: network.monitor,
+      draftStorage,
+      taskDelivery: { submitTask },
     });
 
-    expect(onConfigure).not.toHaveBeenCalled();
-    expect(screen.queryByText("确认 Codex 配置方式")).not.toBeInTheDocument();
+    expect(await screen.findByText("离线模式")).toBeVisible();
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      "断网重启前已保存的离线草稿",
+    );
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "（补充一段）",
+    );
+    await user.click(screen.getByRole("button", { name: "保存本地草稿" }));
+    expect(draftStorage.saveDraft).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: "断网重启前已保存的离线草稿（补充一段）",
+      }),
+    );
+    expect(window.localStorage.length).toBe(0);
+
+    // Local loopback model can still execute offline
+    await user.click(screen.getByRole("button", { name: "使用本机模型处理" }));
+    expect(submitTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        offlineMode: true,
+        target: expect.objectContaining({ isLocalModel: true }),
+      }),
+      expect.anything(),
+    );
+    expect(await screen.findByText("本地模型整理结果")).toBeVisible();
   });
 
-  it.each([
-    ["codex", "Codex"],
-    ["claude", "Claude Code"],
-    ["grokbuild", "Grok Build"],
-  ] as const)(
-    "detects %s live configuration even with an empty saved database",
-    async (target, name) => {
-      const user = userEvent.setup();
-      ports.providers.getSummary = vi.fn(async () => ({
-        currentId: "",
-        providers: {},
-        writeTargets: [],
-        live: { ...configuredLive, target },
-      }));
-      renderGuide();
-      await user.click(screen.getByRole("button", { name: "编程开发" }));
-      await user.click(
-        screen.getByText(name).closest("article")!.querySelector("button")!,
-      );
-      expect(
-        await screen.findByRole("dialog", { name: `确认 ${name} 配置方式` }),
-      ).toHaveTextContent("模型：file-model");
-      expect(screen.getByRole("dialog")).toHaveTextContent(
-        "https://live.example.test/v1",
-      );
-      expect(ports.providers.getSummary).toHaveBeenCalledWith(target);
-    },
-  );
-
-  it.each(["missing", "not_configured"] as const)(
-    "does not mistake a saved provider for live configuration when files are %s",
-    async (state) => {
-      const user = userEvent.setup();
-      const onConfigure = vi.fn();
-      const live: ProviderLiveSummary =
-        state === "missing"
-          ? { target: "codex", state, exists: false, connection: null }
-          : { target: "codex", state, exists: true, connection: null };
-      ports.providers.getSummary = vi.fn(async () => ({
-        currentId: "db-only",
-        providers: { "db-only": { id: "db-only", name: "仅数据库方案" } },
-        writeTargets: [],
-        live,
-      }));
-      renderGuide({ onConfigure });
-      await user.click(screen.getByRole("button", { name: "编程开发" }));
-      await user.click(
-        screen.getByText("Codex").closest("article")!.querySelector("button")!,
-      );
-      await waitFor(() =>
-        expect(onConfigure).toHaveBeenCalledWith({
-          agentId: "codex",
-          intent: "replace",
-          existingSummary: undefined,
-        }),
-      );
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    },
-  );
-
-  it.each([
-    ["older host", undefined],
-    [
-      "unreadable file",
-      { target: "codex", state: "unreadable", exists: null, connection: null },
-    ],
-    ["wrong target", { ...configuredLive, target: "claude" }],
-  ] satisfies Array<[string, ProviderLiveSummary | undefined]>)(
-    "keeps %s unknown even when the database has a selected provider",
-    async (_label, live) => {
-      const user = userEvent.setup();
-      const onConfigure = vi.fn();
-      ports.providers.getSummary = vi.fn(async () => ({
-        currentId: "db-only",
-        providers: { "db-only": { id: "db-only", name: "仅数据库方案" } },
-        writeTargets: [],
-        ...(live ? { live } : {}),
-      }));
-      renderGuide({ onConfigure });
-      await user.click(screen.getByRole("button", { name: "编程开发" }));
-      await user.click(
-        screen.getByText("Codex").closest("article")!.querySelector("button")!,
-      );
-      expect(
-        await screen.findByRole("dialog", { name: "无法确认 Codex 配置状态" }),
-      ).toBeInTheDocument();
-      expect(
-        screen.queryByRole("button", { name: "保留现有配置" }),
-      ).not.toBeInTheDocument();
-      expect(onConfigure).not.toHaveBeenCalled();
-    },
-  );
-
-  it("supports dismissing the first-use guide via the single exit button", async () => {
+  it("exposes a clean in-canvas React boundary for #510 selection rewrite without system selection hooks", async () => {
     const user = userEvent.setup();
-    renderGuide();
+    const latestSlotProps: { current: SelectionRewriteHostProps | null } = {
+      current: null,
+    };
 
-    const exitBtn = screen.getByRole("button", { name: "查看全部软件" });
-    await user.click(exitBtn);
-
-    await waitFor(() => {
-      expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
+    renderGuide({
+      renderSelectionRewrite: (slotProps) => {
+        latestSlotProps.current = slotProps;
+        return slotProps.selection ? (
+          <button
+            type="button"
+            onClick={() =>
+              slotProps.onApplyRangeReplacement(
+                slotProps.selection!,
+                "更清晰的表述",
+              )
+            }
+          >
+            应用划词改写
+          </button>
+        ) : null;
+      },
     });
+
+    const textarea = screen.getByRole("textbox", {
+      name: /任务内容/,
+    }) as HTMLTextAreaElement;
+    await user.type(textarea, "请润色这段模糊的话再发送");
+
+    fireEvent.select(textarea, {
+      target: { selectionStart: 3, selectionEnd: 9 },
+    });
+
+    expect(latestSlotProps.current?.selection).toEqual({
+      surface: "draft_editor",
+      start: 3,
+      end: 9,
+    });
+
+    await user.click(screen.getByRole("button", { name: "应用划词改写" }));
+    expect(textarea).toHaveValue("请润色更清晰的表述再发送");
   });
 
-  it("persists dismissal and navigates even when dismissing unmounts FirstUseGuide", async () => {
+  it("persists dismissal cleanly on skip to workbench or view all software and surfaces retryable error on failure", async () => {
     const user = userEvent.setup();
+    ports.settings.dismissFirstUseGuide = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("private native path"))
+      .mockResolvedValueOnce("dismissed" as const);
 
     function UnmountingGuideHost() {
       const guideState = useFirstUseGuideState(true);
@@ -630,7 +787,7 @@ describe("FirstUseGuide", () => {
     }
 
     render(
-      <MemoryRouter initialEntries={["/agents"]}>
+      <MemoryRouter initialEntries={["/connections/software"]}>
         <FeatureProvider ports={ports}>
           <UnmountingGuideHost />
           <LocationProbe />
@@ -638,118 +795,201 @@ describe("FirstUseGuide", () => {
       </MemoryRouter>,
     );
 
-    await user.click(
-      await screen.findByRole("button", { name: "查看 Codex 配置" }),
-    );
+    const enterWorkbench = await screen.findByRole("button", {
+      name: "跳过，进入工作台",
+    });
+    await user.click(enterWorkbench);
 
+    expect(
+      await screen.findByText("暂时无法保存引导状态，请重试。"),
+    ).toBeVisible();
+    expect(screen.queryByText(/private native path/)).not.toBeInTheDocument();
+
+    await user.click(enterWorkbench);
     await waitFor(() => {
-      expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId("location")).toHaveTextContent(
-        "/agents?target=codex&section=models",
-      );
+      expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("location")).toHaveTextContent("/workbench");
     });
     expect(
       screen.queryByRole("region", { name: "首次使用引导" }),
     ).not.toBeInTheDocument();
   });
 
-  it("navigates to /skills when starting from the sync skills quick goal", async () => {
+  it("supports one-click source switching between multiple ready endpoints while preserving draft", async () => {
     const user = userEvent.setup();
-    renderGuide();
-
-    await user.click(
-      screen.getByRole("button", { name: "同步已有 Skills 到其他工具" }),
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex" || agentId === "claude-code"
+        ? makeReadiness(agentId, "installed")
+        : makeReadiness(agentId, "not_installed"),
     );
-
-    await waitFor(() => {
-      expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId("location")).toHaveTextContent("/skills");
-    });
-  });
-
-  it("supports viewing all software and re-selecting purpose", async () => {
-    const user = userEvent.setup();
-    renderGuide();
-
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
-
-    const reselectBtn = screen.getByRole("button", { name: "重新选择" });
-    await user.click(reselectBtn);
-    expect(
-      screen.getByRole("heading", { name: "你主要想用 AI 做什么？" }),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
-    const viewAllBtn = screen.getByRole("button", { name: "查看全部软件" });
-    await user.click(viewAllBtn);
-
-    await waitFor(() => {
-      expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  it("does not prematurely dismiss the guide when entering recommendation setup for an unconfigured agent", async () => {
-    const user = userEvent.setup();
-    const onConfigure = vi.fn();
-    renderGuide({ onConfigure });
-
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
-    const codexBtn = screen
-      .getByText("Codex")
-      .closest("article")!
-      .querySelector("button")!;
-    await user.click(codexBtn);
-
-    await waitFor(() => {
-      expect(onConfigure).toHaveBeenCalledWith({
-        agentId: "codex",
-        intent: "replace",
-        existingSummary: undefined,
-      });
-    });
-    expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
-  });
-
-  it("blocks leaving the guide and reports an error if persisting dismissal fails on 保留现有配置", async () => {
-    const user = userEvent.setup();
-    const onConfigure = vi.fn();
-    ports.providers.getSummary = vi.fn(async () => ({
-      providers: {},
+    ports.providers.getSummary = vi.fn(async (app) => ({
       currentId: "",
+      providers: {},
       writeTargets: [],
-      live: {
-        target: "codex" as const,
-        state: "configured" as const,
-        exists: true as const,
-        connection: {
-          baseUrl: "https://api.example.com/v1",
-          modelId: "gpt-5.4",
-          protocol: "responses" as const,
-        },
-      },
+      live:
+        app === "codex"
+          ? configuredLive
+          : app === "claude"
+            ? {
+                target: "claude" as const,
+                state: "configured" as const,
+                exists: true as const,
+                connection: {
+                  modelId: "claude-sonnet-4-5",
+                  baseUrl: "https://api.anthropic.com",
+                  protocol: "anthropic" as const,
+                },
+              }
+            : missingLive(app),
     }));
-    ports.settings.dismissFirstUseGuide = vi.fn(async () => {
-      throw new Error("settings write failed");
-    });
-    renderGuide({ onConfigure });
 
-    await user.click(screen.getByRole("button", { name: "编程开发" }));
-    const codexBtn = screen
-      .getByText("Codex")
-      .closest("article")!
-      .querySelector("button")!;
-    await user.click(codexBtn);
-
-    const dialog = await screen.findByRole("dialog", {
-      name: "确认 Codex 配置方式",
-    });
-    await user.click(
-      within(dialog).getByRole("button", { name: "保留现有配置" }),
+    const submitTask = vi.fn<FirstUseTaskDeliveryPort["submitTask"]>(
+      async (req) => ({
+        status: "completed",
+        outputText: "切换后回复",
+        modelUsed: req.target.modelId ?? "unknown",
+        billingDisclosure: req.target.billingDisclosure,
+        deliveredAtMs: 5_000,
+      }),
     );
 
+    renderGuide({ taskDelivery: { submitTask } });
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    const draft = "保持原文不变的一键切源测试";
+    await user.type(screen.getByRole("textbox", { name: /任务内容/ }), draft);
+
+    const switcher = screen.getByRole("group", { name: "一键切换已就绪来源" });
+    await user.click(
+      within(switcher).getByRole("button", { name: "Claude Code" }),
+    );
+
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      draft,
+    );
+    expect(screen.getByText(/claude-sonnet-4-5/)).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(submitTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: expect.objectContaining({ agentId: "claude-code" }),
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("keeps probe failures honest as unconfirmed without leaking raw native errors or claiming not_installed", async () => {
+    ports.agentInstallReadiness.get = vi.fn(async () => {
+      throw new Error("secret /Users/private/disk failure");
+    });
+
+    renderGuide();
+
+    expect(await screen.findByText("状态待确认")).toBeVisible();
     expect(
-      await screen.findByText("暂时无法保存引导状态，请重试。"),
+      screen.getByText(/暂时无法确认本机 AI 软件安装状态（不会误判为未安装）/),
     ).toBeVisible();
-    expect(onConfigure).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText(/secret \/Users\/private/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("未检测到已装软件")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["older host", undefined],
+    [
+      "unreadable file",
+      { target: "codex", state: "unreadable", exists: null, connection: null },
+    ],
+    ["wrong target", { ...configuredLive, target: "claude" }],
+  ] satisfies Array<[string, ProviderLiveSummary | undefined]>)(
+    "keeps %s existing live config unknown in connect drawer without auto-replacing or showing keep",
+    async (_label, live) => {
+      const user = userEvent.setup();
+      const onConfigure = vi.fn();
+      ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+        agentId === "codex"
+          ? makeReadiness("codex", "installed")
+          : makeReadiness(agentId, "not_installed"),
+      );
+      ports.providers.getSummary = vi.fn(async () => ({
+        currentId: "db-only",
+        providers: { "db-only": { id: "db-only", name: "仅数据库方案" } },
+        writeTargets: [],
+        ...(live ? { live } : {}),
+      }));
+
+      renderGuide({ onConfigure });
+      expect(await screen.findByText("缺账号/模型")).toBeVisible();
+
+      await user.click(screen.getByRole("button", { name: "接通模型或账号" }));
+      const drawer = await screen.findByRole("dialog", {
+        name: "接通模型或账号",
+      });
+      await user.click(
+        within(drawer).getByRole("button", { name: /配置 Codex/ }),
+      );
+
+      expect(
+        await screen.findByRole("dialog", { name: "无法确认 Codex 配置状态" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "保留现有配置" }),
+      ).not.toBeInTheDocument();
+      expect(onConfigure).not.toHaveBeenCalled();
+
+      await user.click(
+        screen.getByRole("button", { name: "进入软件详情查看" }),
+      );
+      await waitFor(() => {
+        expect(onConfigure).toHaveBeenCalledWith({
+          agentId: "codex",
+          intent: "inspect",
+          existingSummary: undefined,
+        });
+      });
+    },
+  );
+
+  it("supports pure keyboard navigation including Escape closing connect drawer while keeping #457 appUpdater untouched", async () => {
+    const user = userEvent.setup();
+    const checkUpdateSpy = vi.spyOn(ports.appUpdater, "checkForUpdate");
+    const applyUpdateSpy = vi.spyOn(ports.appUpdater, "applyUpdate");
+
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "codex"
+        ? makeReadiness("codex", "installed")
+        : makeReadiness(agentId, "not_installed"),
+    );
+
+    renderGuide();
+    expect(await screen.findByText("缺账号/模型")).toBeVisible();
+
+    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(textarea, "纯键盘可达测试草稿");
+
+    const connectBtn = screen.getByRole("button", { name: "接通模型或账号" });
+    connectBtn.focus();
+    expect(connectBtn).toHaveFocus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(
+      await screen.findByRole("dialog", { name: "接通模型或账号" }),
+    ).toBeVisible();
+    await user.keyboard("{Escape}");
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "接通模型或账号" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(textarea).toHaveValue("纯键盘可达测试草稿");
+    expect(checkUpdateSpy).not.toHaveBeenCalled();
+    expect(applyUpdateSpy).not.toHaveBeenCalled();
   });
 });

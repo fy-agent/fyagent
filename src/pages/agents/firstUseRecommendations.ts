@@ -30,6 +30,34 @@ const reasons: Record<AgentCatalogId, string> = {
   omp: "轻量命令行编程助手，支持接入自定义模型与切换默认模型",
 };
 
+export interface FirstUseOfficialCliCommand {
+  readonly command: string;
+  readonly prerequisite: string;
+}
+
+/**
+ * Exhaustive closed mapping of verified official CLI install commands (#467 handoff).
+ * Never carries URLs: official download URLs come strictly from native catalog officialLinks.
+ */
+export const FIRST_USE_OFFICIAL_CLI_COMMANDS: Readonly<
+  Record<AgentCatalogId, FirstUseOfficialCliCommand | null>
+> = {
+  qoderwork: null,
+  "trae-work": null,
+  workbuddy: null,
+  codex: null,
+  opencode: null,
+  omp: null,
+  "claude-code": {
+    command: "npm install -g @anthropic-ai/claude-code",
+    prerequisite: "需要本机已安装 Node.js 22 或更高版本",
+  },
+  grokbuild: {
+    command: "npm install -g @xai-official/grok",
+    prerequisite: "需要本机已安装 Node.js 与 npm",
+  },
+};
+
 export function firstUseRecommendations(
   entries: readonly AgentCatalogEntry[],
   purpose: GuidePurpose,

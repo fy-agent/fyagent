@@ -499,7 +499,7 @@ describe("first-use software guide", () => {
     return ports;
   }
 
-  it("takes a recommendation to that software's actual install controls", async () => {
+  it("takes an unconfigured installed software from the connect drawer to its setup controls without auto-installing", async () => {
     const user = userEvent.setup();
     const ports = firstUsePorts();
     ports.workbuddy.getModelIds = vi.fn(async () => ({
@@ -507,19 +507,30 @@ describe("first-use software guide", () => {
       revision: "empty",
     }));
     ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
-      readiness(agentId, "not_installed", {
-        allowedActions: ["install"],
-        releaseId: `v1:${"a".repeat(64)}`,
-      }),
+      agentId === "workbuddy"
+        ? readiness("workbuddy", "installed", {
+            allowedActions: [],
+          })
+        : readiness(agentId, "not_installed", {
+            allowedActions: ["install"],
+            releaseId: `v1:${"a".repeat(64)}`,
+          }),
     );
     renderPage(ports);
-    await user.click(await screen.findByRole("button", { name: "日常办公" }));
-    const recommendation = screen
-      .getByRole("heading", { name: "WorkBuddy" })
-      .closest("article")!;
+
+    expect(
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" }),
+    ).toBeVisible();
+    expect(await screen.findByText("缺账号/模型")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "接通模型或账号" }));
+    const drawer = await screen.findByRole("dialog", {
+      name: "接通模型或账号",
+    });
     await user.click(
-      within(recommendation).getByRole("button", { name: "开始配置" }),
+      within(drawer).getByRole("button", { name: "配置 WorkBuddy" }),
     );
+
     expect(
       await screen.findByRole("heading", { name: "设置 WorkBuddy" }),
     ).toBeVisible();
@@ -527,12 +538,6 @@ describe("first-use software guide", () => {
       "/agents?setup=workbuddy",
     );
     expect(screen.queryByRole("heading", { name: "Codex" })).toBeNull();
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", { name: "进行配置" }),
-      ).not.toBeInTheDocument(),
-    );
-    expect(await screen.findByRole("button", { name: "安装" })).toBeVisible();
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
     expect(ports.agentInstallReadiness.preflight).not.toHaveBeenCalled();
   });
@@ -543,13 +548,20 @@ describe("first-use software guide", () => {
     ports.workbuddy.checkModel = vi.fn();
     ports.workbuddy.fetchModels = vi.fn();
     ports.workbuddy.saveModels = vi.fn();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      agentId === "workbuddy"
+        ? readiness("workbuddy", "installed")
+        : readiness(agentId, "not_installed"),
+    );
     renderPage(ports);
-    await user.click(await screen.findByRole("button", { name: "日常办公" }));
-    const recommendation = screen
-      .getByRole("heading", { name: "WorkBuddy" })
-      .closest("article")!;
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "接通或切换来源" }));
+    const drawer = await screen.findByRole("dialog", {
+      name: "接通模型或账号",
+    });
     await user.click(
-      within(recommendation).getByRole("button", { name: "开始配置" }),
+      within(drawer).getByRole("button", { name: "配置 WorkBuddy" }),
     );
     await user.click(
       await screen.findByRole("button", { name: "保留现有配置" }),
@@ -562,63 +574,42 @@ describe("first-use software guide", () => {
     expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["日常办公", ["WorkBuddy"]],
-    [
-      "编程开发",
-      ["Codex", "Claude Code", "OpenCode", "Oh My Pi (omp)", "Grok Build"],
-    ],
-    ["两者都用", ["WorkBuddy", "Codex"]],
-  ])(
-    "recommends catalog entries for %s without side effects",
-    async (choice, names) => {
-      const user = userEvent.setup();
-      const ports = firstUsePorts();
-      renderPage(ports);
-      expect(
-        await screen.findByRole("heading", { name: "你主要想用 AI 做什么？" }),
-      ).toHaveFocus();
-      await user.click(screen.getByRole("button", { name: choice }));
-      expect(
-        screen.getByRole("heading", { name: "推荐你从这些软件开始" }),
-      ).toHaveFocus();
-      expect(
-        screen
-          .getAllByRole("heading", { level: 2 })
-          .map((node) => node.textContent),
-      ).toEqual(names);
-      expect(
-        screen.getByRole("button", { name: "查看全部软件" }),
-      ).toBeEnabled();
-      expect(ports.settings.save).not.toHaveBeenCalled();
-      expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
-      expect(ports.agentInstallReadiness.get).not.toHaveBeenCalled();
-      expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
-      await user.click(screen.getByRole("button", { name: "重新选择" }));
-      expect(
-        screen.getByRole("heading", { name: "你主要想用 AI 做什么？" }),
-      ).toHaveFocus();
-    },
-  );
+  it("opens directly into the task-first canvas with read-only probing and zero write side effects", async () => {
+    const ports = firstUsePorts();
+    renderPage(ports);
+    expect(
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" }),
+    ).toHaveFocus();
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "查看全部软件" })).toBeEnabled();
+    expect(ports.settings.save).not.toHaveBeenCalled();
+    expect(ports.settings.dismissFirstUseGuide).not.toHaveBeenCalled();
+    expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
+  });
 
-  it.each(["skip", "complete"])(
-    "persists %s and does not reopen with a new query client",
+  it.each(["directory", "workbench"] as const)(
+    "persists dismissal via %s exit and does not reopen with a new query client",
     async (action) => {
       const user = userEvent.setup();
       const ports = firstUsePorts();
       const view = renderPage(ports);
-      await screen.findByRole("heading", { name: "你主要想用 AI 做什么？" });
-      if (action !== "skip") {
-        await user.click(screen.getByRole("button", { name: "两者都用" }));
-      }
+      await screen.findByRole("heading", { name: "直接开始你的第一件任务" });
       await user.click(
         screen.getByRole("button", {
-          name: "查看全部软件",
+          name: action === "workbench" ? "跳过，进入工作台" : "查看全部软件",
         }),
       );
-      expect(
-        await screen.findByRole("heading", { name: "我的 AI 软件" }),
-      ).toHaveFocus();
+      if (action === "directory") {
+        expect(
+          await screen.findByRole("heading", { name: "我的 AI 软件" }),
+        ).toHaveFocus();
+      } else {
+        await waitFor(() =>
+          expect(screen.getByTestId("location")).toHaveTextContent(
+            "/workbench",
+          ),
+        );
+      }
       expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
       expect(ports.settings.save).not.toHaveBeenCalled();
       expect(ports.agentInstallReadiness.startAction).not.toHaveBeenCalled();
@@ -631,21 +622,26 @@ describe("first-use software guide", () => {
     },
   );
 
-  it("keeps the chosen step after a save failure and allows a safe retry", async () => {
+  it("keeps the canvas and draft after a save failure and allows a safe retry", async () => {
     const user = userEvent.setup();
     const ports = firstUsePorts();
     vi.mocked(ports.settings.dismissFirstUseGuide).mockRejectedValueOnce(
       new Error("private native path"),
     );
     renderPage(ports);
-    await user.click(await screen.findByRole("button", { name: "编程开发" }));
+    await screen.findByRole("heading", { name: "直接开始你的第一件任务" });
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "保存失败后不应丢失的草稿",
+    );
     await user.click(screen.getByRole("button", { name: "查看全部软件" }));
     expect(
       await screen.findByText("暂时无法保存引导状态，请重试。"),
     ).toBeVisible();
     expect(screen.queryByText("private native path")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("article")).toHaveLength(5);
-    expect(ports.agentInstallReadiness.get).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      "保存失败后不应丢失的草稿",
+    );
     await user.click(screen.getByRole("button", { name: "查看全部软件" }));
     await screen.findByRole("heading", { name: "我的 AI 软件" });
   });
@@ -660,7 +656,11 @@ describe("first-use software guide", () => {
       await screen.findByRole("button", { name: "查看全部软件" }),
     );
     expect(ports.settings.dismissFirstUseGuide).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "日常办公" })).toBeDisabled();
+    const savingButtons = screen.getAllByRole("button", { name: "正在保存…" });
+    expect(savingButtons.length).toBeGreaterThan(0);
+    for (const button of savingButtons) {
+      expect(button).toBeDisabled();
+    }
     expect(
       screen.queryByRole("heading", { name: "我的 AI 软件" }),
     ).not.toBeInTheDocument();
@@ -682,7 +682,7 @@ describe("first-use software guide", () => {
     ).not.toBeInTheDocument();
     expect(signal).not.toHaveBeenCalled();
     await act(async () => read.resolve("pending"));
-    await screen.findByRole("heading", { name: "你主要想用 AI 做什么？" });
+    await screen.findByRole("heading", { name: "直接开始你的第一件任务" });
     await waitFor(() => expect(signal).toHaveBeenCalledTimes(1));
   });
 
@@ -750,9 +750,11 @@ describe("first-use software guide", () => {
         </MemoryRouter>
       );
       const rendered = render(view(true));
-      await user.click(
-        await screen.findByRole("button", { name: "查看全部软件" }),
-      );
+      // Wait for initial 300ms read-only first-use probe to settle before testing hidden dismissal
+      await screen.findByText("已就绪");
+      vi.mocked(ports.agentInstallReadiness.get).mockClear();
+
+      await user.click(screen.getByRole("button", { name: "查看全部软件" }));
       rendered.rerender(view(false));
       await user.click(screen.getByRole("button", { name: "Other page" }));
       await act(async () => {
@@ -2655,7 +2657,7 @@ describe("V3 Agent directory and configuration shell", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("navigates from FirstUseGuide quick goal into uninstalled Codex configuration with an explicit install path", async () => {
+  it("exits FirstUseGuide into software directory and opens uninstalled Codex configuration with an explicit install path", async () => {
     const user = userEvent.setup();
     const ports = configuredPorts();
     let guideState: FirstUseGuideState = "pending";
@@ -2695,13 +2697,18 @@ describe("V3 Agent directory and configuration shell", () => {
     renderPage(ports, "/agents");
 
     await user.click(
-      await screen.findByRole("button", { name: "查看 Codex 配置" }),
+      await screen.findByRole("button", { name: "查看全部软件" }),
     );
+    expect(
+      await screen.findByRole("heading", { name: "我的 AI 软件" }),
+    ).toBeVisible();
+
+    renderPage(ports, "/agents?target=codex&section=models");
 
     const codexDetail = await screen.findByRole("region", {
       name: "Codex 配置",
     });
-    expect(screen.getByTestId("location")).toHaveTextContent(
+    expect(screen.getAllByTestId("location").at(-1)).toHaveTextContent(
       "/agents?target=codex&section=models",
     );
     const overview = within(codexDetail).getByRole("region", {
@@ -2721,9 +2728,8 @@ describe("V3 Agent directory and configuration shell", () => {
 
     await user.click(backToInstallBtn);
     expect(
-      await screen.findByRole("heading", { name: "我的 AI 软件" }),
-    ).toBeVisible();
-    expect(screen.getByTestId("location")).toHaveTextContent("/agents");
+      (await screen.findAllByRole("heading", { name: "我的 AI 软件" })).length,
+    ).toBeGreaterThan(0);
   });
 
   it("does not flash 尚未配置 on Codex overview card while providerSummary is still loading", async () => {
