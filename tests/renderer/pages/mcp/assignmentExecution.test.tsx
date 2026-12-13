@@ -1,3 +1,4 @@
+import { mockReadiness, readinessFixture } from "./assignmentReadiness";
 import {
   cleanup,
   render,
@@ -8,12 +9,9 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { isValidMcpPreconfiguredTargets } from "@/shared/features/mcp";
 import { McpPage } from "@/pages/mcp/Page";
-import {
-  AGENT_INSTALL_READINESS_CONTRACT_VERSION,
-  type AgentInstallReadiness,
-  type AgentInstallState,
-} from "@/shared/features/agent-install-readiness";
+import type { AgentInstallState } from "@/shared/features/agent-install-readiness";
 import {
   resetBulkAssignmentPendingLocks,
   type BatchAssignmentMutationArgs,
@@ -24,11 +22,7 @@ import {
   resetUndoToastStore,
 } from "@/shared/features/change-snapshots-ui/undoToastStore";
 import { FeatureProvider } from "@/shared/features/provider";
-import {
-  createMcpAssignments,
-  type AgentCatalogId,
-  type McpServer,
-} from "@/shared/features/types";
+import { createMcpAssignments, type McpServer } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 
 const UUID_V4_RE =
@@ -39,33 +33,6 @@ afterEach(() => {
   resetUndoToastStore();
   resetBulkAssignmentPendingLocks();
 });
-
-function readinessFixture(
-  agentId: AgentCatalogId,
-  installState: AgentInstallState,
-): AgentInstallReadiness {
-  return {
-    contractVersion: AGENT_INSTALL_READINESS_CONTRACT_VERSION,
-    agentId,
-    reviewedAt: "2026-08-29",
-    installState,
-    configurationEligibility:
-      installState === "installed"
-        ? { state: "eligible", evidence: "installation_detected" }
-        : { state: "not_detected", evidence: "none" },
-    inventoryState: installState === "installed" ? "single" : "not_observed",
-    requiresTargetSelection: false,
-    updateState: "unknown",
-    releaseId: null,
-    localVersion: installState === "installed" ? "1.0.0" : null,
-    remoteVersion: null,
-    authOwnership: "agent_owned",
-    authState: "unknown",
-    sourceKind: "managed_desktop",
-    allowedActions: [],
-    reasonCodes: [],
-  };
-}
 
 function mcpFixture(
   id: string,
@@ -81,14 +48,13 @@ function mcpFixture(
   };
 }
 
-function mockReadiness(
-  ports: ReturnType<typeof createBrowserFeaturePorts>,
-  map: Partial<Record<AgentCatalogId, AgentInstallState>>,
-) {
-  ports.agentInstallReadiness.get = vi.fn(async (agentId: AgentCatalogId) =>
-    readinessFixture(agentId, map[agentId] ?? "not_installed"),
-  );
-}
+it("accepts only unique closed target IDs for MCP preferences and permits legacy absence", () => {
+  expect(isValidMcpPreconfiguredTargets(undefined)).toBe(true);
+  expect(isValidMcpPreconfiguredTargets(["codex", "claude"])).toBe(true);
+  for (const invalid of [null, {}, ["codex", "codex"], ["other"], [{}]]) {
+    expect(isValidMcpPreconfiguredTargets(invalid)).toBe(false);
+  }
+});
 
 describe("McpPage bulk & single assignment execution and reconciliation (#499 AC-1..4)", () => {
   it("routes single MCP toggle through assign('mcp.toggle') with UUID operationId & config identity, emits one named Undo Toast without duplicate success toast", async () => {
@@ -293,10 +259,7 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
           ...servers,
           "memory-demo": {
             ...servers["memory-demo"],
-            apps: {
-              ...servers["memory-demo"].apps,
-              [args.target]: args.enabled,
-            },
+            preconfiguredTargets: args.enabled ? [args.target] : [],
           },
         };
         return {
@@ -321,8 +284,16 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
     );
 
     await screen.findByRole("heading", { name: "memory-demo" });
+    const expand = await screen.findByRole("button", {
+      name: /展开未安装软件/,
+    });
+    expect(expand).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByRole("switch", { name: "WorkBuddy MCP 分配" }),
+    ).not.toBeInTheDocument();
+    await user.click(expand);
     await user.click(
-      screen.getByRole("switch", { name: "WorkBuddy MCP 分配" }),
+      screen.getByRole("button", { name: "为 WorkBuddy 保存预配置" }),
     );
 
     // Must open explicit preconfigure confirmation with NO default consent.
@@ -344,6 +315,23 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
 
     expect(await screen.findByText(/已保存预配置（未安装）/)).toBeVisible();
     // Uninstalled preconfigure must NOT claim active effect, emit Undo Toast, or show WorkBuddy active trust banner.
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(servers["memory-demo"].apps.workbuddy).toBe(false);
+    await user.click(
+      await screen.findByRole("button", { name: "撤销 WorkBuddy 预配置" }),
+    );
+    await user.click(screen.getByRole("button", { name: "确认撤销预配置" }));
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(2));
+    expect(assign.mock.calls[1][1]).toMatchObject({
+      preconfigureOnly: true,
+      enabled: false,
+      target: "workbuddy",
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByText("已保存预配置（未安装）"),
+      ).not.toBeInTheDocument(),
+    );
     expect(getUndoToastsSnapshot()).toHaveLength(0);
     expect(
       screen.queryByRole("status", { name: "WorkBuddy 信任提示" }),
@@ -490,11 +478,14 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
           contractVersion: 2,
           operationId: args.operationId,
           submittedCount: args.ids.length,
-          confirmedNetChangedCount: args.ids.length,
+          confirmedNetChangedCount: 1,
           pendingVerificationCount: 0,
           conflictCount: 0,
           failedCount: 0,
-          items: args.ids.map((id) => ({ id, status: "confirmed" as const })),
+          items: [
+            { id: "memory-demo", status: "confirmed" },
+            { id: "filesystem", status: "unchanged" },
+          ],
         };
       },
     );
@@ -531,7 +522,10 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
     );
     expect(assign).toHaveBeenCalledTimes(1);
     expect(assign.mock.calls[0]?.[0]).toBe("mcp.bulk");
-    expect(assign.mock.calls[0]?.[1].ids).toEqual(["memory-demo"]);
+    expect(assign.mock.calls[0]?.[1].ids).toEqual([
+      "memory-demo",
+      "filesystem",
+    ]);
     expect(getUndoToastsSnapshot()).toHaveLength(1);
     expect(getUndoToastsSnapshot()[0]?.summary).toBe(
       "已为 WorkBuddy 启用 memory-demo",
@@ -707,7 +701,10 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
 
     await screen.findByRole("heading", { name: "memory-demo" });
     await user.click(
-      screen.getByRole("switch", { name: "Claude Code MCP 分配" }),
+      await screen.findByRole("button", { name: /展开未安装软件/ }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "为 Claude Code 保存预配置" }),
     );
     let dialog = within(
       await screen.findByRole("dialog", { name: "为未安装软件预配置 MCP" }),
@@ -723,7 +720,7 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
 
     // Reopen -> checkbox MUST be unchecked again (no retained consent).
     await user.click(
-      screen.getByRole("switch", { name: "Claude Code MCP 分配" }),
+      screen.getByRole("button", { name: "为 Claude Code 保存预配置" }),
     );
     dialog = within(
       await screen.findByRole("dialog", { name: "为未安装软件预配置 MCP" }),
@@ -830,4 +827,60 @@ describe("McpPage bulk & single assignment execution and reconciliation (#499 AC
       screen.queryByRole("button", { name: "刷新核对" }),
     ).not.toBeInTheDocument();
   });
+});
+
+it("安装后旧预配置不冒充已启用，用户可主动应用", async () => {
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  mockReadiness(ports, { codex: "installed" });
+  let server: McpServer = {
+    ...mcpFixture("draft", "已预配", []),
+    preconfiguredTargets: ["codex"],
+  };
+  ports.mcp.getAll = vi.fn(async () => ({ draft: server }));
+  const assign = vi.fn(
+    async (
+      _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
+      args: BatchAssignmentMutationArgs,
+    ): Promise<BatchAssignmentMutationResponse> => {
+      server = {
+        ...server,
+        apps: createMcpAssignments(["codex"]),
+        preconfiguredTargets: [],
+      };
+      return {
+        operationId: args.operationId,
+        snapshotId: null,
+        contractVersion: 2,
+        confirmedNetChangedCount: 1,
+        submittedCount: 1,
+        conflictCount: 0,
+        failedCount: 0,
+        pendingVerificationCount: 0,
+        items: [{ id: "draft", status: "confirmed" }],
+      };
+    },
+  );
+  ports.changeSnapshots.assign = assign;
+  render(
+    <FeatureProvider ports={ports}>
+      <McpPage />
+    </FeatureProvider>,
+  );
+  const apply = await screen.findByRole("button", { name: "应用到 Codex" });
+  expect(
+    screen.getByRole("switch", { name: "Codex MCP 分配" }),
+  ).not.toBeChecked();
+  expect(screen.getByText("已保存预配置（待应用）")).toBeVisible();
+  expect(assign).not.toHaveBeenCalled();
+  await user.click(apply);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("switch", { name: "Codex MCP 分配" }),
+    ).toBeChecked(),
+  );
+  expect(assign.mock.calls[0][1].preconfigureOnly).toBeUndefined();
+  expect(assign.mock.calls[0][1].expectedIdentities?.draft).not.toHaveProperty(
+    "preconfiguredTargets",
+  );
 });

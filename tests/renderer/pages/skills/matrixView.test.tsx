@@ -1,3 +1,4 @@
+import { mockReadiness, readinessFixture } from "../mcp/assignmentReadiness";
 import {
   cleanup,
   render,
@@ -13,15 +14,10 @@ import {
   getUndoToastsSnapshot,
   resetUndoToastStore,
 } from "@/shared/features/change-snapshots-ui/undoToastStore";
-import {
-  AGENT_INSTALL_READINESS_CONTRACT_VERSION,
-  type AgentInstallReadiness,
-  type AgentInstallState,
-} from "@/shared/features/agent-install-readiness";
+
 import { FeatureProvider } from "@/shared/features/provider";
 import {
   createAssignments,
-  type AgentCatalogId,
   type InstalledSkill,
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
@@ -30,33 +26,6 @@ afterEach(() => {
   cleanup();
   resetUndoToastStore();
 });
-
-function readinessFixture(
-  agentId: AgentCatalogId,
-  installState: AgentInstallState,
-): AgentInstallReadiness {
-  return {
-    contractVersion: AGENT_INSTALL_READINESS_CONTRACT_VERSION,
-    agentId,
-    reviewedAt: "2026-08-29",
-    installState,
-    configurationEligibility:
-      installState === "installed"
-        ? { state: "eligible", evidence: "installation_detected" }
-        : { state: "not_detected", evidence: "none" },
-    inventoryState: installState === "installed" ? "single" : "not_observed",
-    requiresTargetSelection: false,
-    updateState: "unknown",
-    releaseId: null,
-    localVersion: installState === "installed" ? "1.0.0" : null,
-    remoteVersion: null,
-    authOwnership: "agent_owned",
-    authState: "unknown",
-    sourceKind: "managed_desktop",
-    allowedActions: [],
-    reasonCodes: [],
-  };
-}
 
 function skillFixture(
   id: string,
@@ -111,12 +80,16 @@ describe("SkillsPage assignment matrix view", () => {
     const ports = createBrowserFeaturePorts();
 
     let skills: InstalledSkill[] = [
-      skillFixture(
-        "skill-review",
-        "代码审查",
-        ["codex", "opencode"],
-        ["opencode"],
-      ),
+      {
+        ...skillFixture(
+          "skill-review",
+          "代码审查",
+          ["codex", "opencode"],
+          ["opencode"],
+        ),
+        sourceRevision: "a".repeat(64),
+        preconfiguredTargets: ["claude"],
+      },
       skillFixture("skill-weekly", "周报助手", ["claude"]),
     ];
 
@@ -157,7 +130,7 @@ describe("SkillsPage assignment matrix view", () => {
     expect(
       screen.queryByTestId("resource-assignment-matrix"),
     ).not.toBeInTheDocument();
-    expect(ports.agentInstallReadiness.get).not.toHaveBeenCalled();
+    expect(ports.agentInstallReadiness.get).toHaveBeenCalledWith("codex");
 
     const switcher = screen.getByRole("group", {
       name: "Skills 已安装视图切换",
@@ -220,6 +193,7 @@ describe("SkillsPage assignment matrix view", () => {
             id: "skill-review",
             directory: "skill-review",
             contentHash: "hash-skill-review",
+            sourceRevision: "a".repeat(64),
           }),
         }),
         expect.objectContaining({
@@ -239,6 +213,7 @@ describe("SkillsPage assignment matrix view", () => {
         ?.operations ?? [];
     for (const op of sentOps) {
       expect(op.expectedIdentity).not.toHaveProperty("apps");
+      expect(op.expectedIdentity).not.toHaveProperty("preconfiguredTargets");
       expect(op.expectedIdentity).not.toHaveProperty("readOnly");
       expect(op.expectedIdentity).not.toHaveProperty("readOnlyTargets");
     }
@@ -342,6 +317,7 @@ describe("SkillsPage assignment matrix view", () => {
   it("counts write as applied when second readback confirms state after transient first readback failure", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
 
     let skills: InstalledSkill[] = [
       skillFixture("skill-review", "代码审查", ["codex"]),
@@ -407,6 +383,7 @@ describe("SkillsPage assignment matrix view", () => {
   it("forwards expectedIdentity to backend and retains draft when backend rejects a TOCTOU conflict", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
 
     const skills: InstalledSkill[] = [
       skillFixture("skill-review", "代码审查", ["codex"]),

@@ -71,8 +71,17 @@ export interface BulkAssignmentDialogActions {
   readonly onRefresh: () => Promise<void>;
 }
 
-export interface SingleMcpPreconfigurePrompt {
-  readonly server: McpServer;
+type SingleResource = {
+  id: string;
+  name: string;
+  preconfiguredTargets?: readonly string[];
+};
+export type AssignmentIntent = "toggle" | "save" | "revoke" | "apply";
+
+export interface SingleMcpPreconfigurePrompt<
+  T extends SingleResource = McpServer,
+> {
+  readonly server: T;
   readonly app: McpTargetId;
   readonly enabled: boolean;
 }
@@ -83,12 +92,15 @@ export interface SingleMcpFeedback {
   readonly text: string;
 }
 
-export interface UseSingleMcpAssignmentActionOptions {
+export interface UseSingleMcpAssignmentActionOptions<
+  T extends SingleResource = McpServer,
+> {
+  readonly kind?: BulkAssignmentKind;
   readonly ports: FeaturePorts;
   readonly writeLockRef: MutableRefObject<boolean>;
   readonly setBusy: (busy: boolean) => void;
   readonly readItems: () => Promise<BulkAssignmentItem[]>;
-  readonly toBulkItem: (server: McpServer) => BulkAssignmentItem;
+  readonly toBulkItem: (server: T) => BulkAssignmentItem;
   readonly refresh: () => Promise<void>;
   readonly onWorkBuddyConfirmed?: (serverId: string) => void;
 }
@@ -295,7 +307,8 @@ export function useBulkAssignmentActions({
   return { onExecute, onVerifyPending, onRefresh };
 }
 
-export function useSingleMcpAssignmentAction({
+export function useSingleAssignmentAction<T extends SingleResource>({
+  kind = "MCP",
   ports,
   writeLockRef,
   setBusy,
@@ -303,7 +316,7 @@ export function useSingleMcpAssignmentAction({
   toBulkItem,
   refresh,
   onWorkBuddyConfirmed,
-}: UseSingleMcpAssignmentActionOptions) {
+}: UseSingleMcpAssignmentActionOptions<T>) {
   const allPendingLocks = useSyncExternalStore(
     subscribeBulkAssignmentPendingLocks,
     getBulkAssignmentPendingLocksSnapshot,
@@ -316,7 +329,7 @@ export function useSingleMcpAssignmentAction({
   );
 
   const [preconfigurePrompt, setPreconfigurePrompt] =
-    useState<SingleMcpPreconfigurePrompt | null>(null);
+    useState<SingleMcpPreconfigurePrompt<T> | null>(null);
   const [preconfigureConsent, setPreconfigureConsent] = useState(false);
   const [verifyingPending, setVerifyingPending] = useState(false);
   const [feedbackByServer, setFeedbackByServer] = useState<
@@ -344,40 +357,40 @@ export function useSingleMcpAssignmentAction({
   const getPendingLocksForServer = useCallback(
     (serverId: string): BulkAssignmentPendingLock[] =>
       Object.values(allPendingLocks).filter(
-        (lock) => lock.kind === "MCP" && lock.itemId === serverId,
+        (lock) => lock.kind === kind && lock.itemId === serverId,
       ),
-    [allPendingLocks],
+    [allPendingLocks, kind],
   );
 
   const getInFlightLocksForServer = useCallback(
     (serverId: string): BulkAssignmentInFlightLock[] =>
       Object.values(allInFlightLocks).filter(
-        (lock) => lock.kind === "MCP" && lock.itemId === serverId,
+        (lock) => lock.kind === kind && lock.itemId === serverId,
       ),
-    [allInFlightLocks],
+    [allInFlightLocks, kind],
   );
 
   const getLockedTargetsForServer = useCallback(
     (serverId: string): McpTargetId[] => {
       const targets = new Set<McpTargetId>();
       for (const lock of Object.values(allPendingLocks)) {
-        if (lock.kind === "MCP" && lock.itemId === serverId) {
+        if (lock.kind === kind && lock.itemId === serverId) {
           targets.add(lock.target);
         }
       }
       for (const lock of Object.values(allInFlightLocks)) {
-        if (lock.kind === "MCP" && lock.itemId === serverId) {
+        if (lock.kind === kind && lock.itemId === serverId) {
           targets.add(lock.target);
         }
       }
       return [...targets];
     },
-    [allPendingLocks, allInFlightLocks],
+    [allPendingLocks, allInFlightLocks, kind],
   );
 
   const executeSingleUnderLock = useCallback(
     async (
-      server: McpServer,
+      server: T,
       app: McpTargetId,
       enabled: boolean,
       preconfigureOnly: boolean,
@@ -393,13 +406,17 @@ export function useSingleMcpAssignmentAction({
         current: null,
       };
       await runTrackedBulkAssignmentExecution({
-        kind: "MCP",
+        kind,
         plan,
         execute: async (trackedPlan, onResult) => {
           outcomeBox.current = await executeBatchAssignmentWithSnapshot(
             trackedPlan,
             readItems,
-            (args) => ports.changeSnapshots.assign("mcp.toggle", args),
+            (args) =>
+              ports.changeSnapshots.assign(
+                kind === "MCP" ? "mcp.toggle" : "skill.bulk",
+                args,
+              ),
             onResult,
           );
         },
@@ -422,21 +439,22 @@ export function useSingleMcpAssignmentAction({
 
       if (authStatus === "confirmed" && outcome) {
         if (preconfigureOnly) {
-          const text = enabled
-            ? `已将 ${server.name} 在 ${targetLabel} 的配置存入管理库，未创建外部软件目录，待软件安装后生效。`
-            : `已从 ${targetLabel} 的管理库预配置中停用 ${server.name}，未创建外部软件目录。`;
-          setServerFeedback(server.id, {
-            tone: "info",
-            badge: "已保存预配置（未安装）",
-            text,
-          });
+          setServerFeedback(
+            server.id,
+            enabled
+              ? null
+              : {
+                  tone: "info",
+                  text: `已撤销 ${targetLabel} 的预配置，软件中的分配未变。`,
+                },
+          );
           return;
         }
         setServerFeedback(server.id, null);
         const toast = resolveUndoToastForBulkAssignment(
           plan,
           outcome,
-          "MCP",
+          kind,
           targetLabel,
         );
         if (toast && isChangeSnapshotId(toast.snapshotId)) {
@@ -455,12 +473,10 @@ export function useSingleMcpAssignmentAction({
       if (authStatus === "unchanged") {
         setServerFeedback(server.id, {
           tone: "info",
-          ...(preconfigureOnly
-            ? { badge: "预配置已是目标状态（未安装）" }
-            : {}),
+
           text: preconfigureOnly
-            ? "管理库中的预配置记录已是目标状态，未创建外部软件目录，待软件安装后生效。"
-            : "所选配置已是目标状态，无需更改。",
+            ? "预配置已是目标状态，无需更改。"
+            : "已保存的配置相同，无需更改。",
         });
         return;
       }
@@ -489,6 +505,7 @@ export function useSingleMcpAssignmentAction({
       });
     },
     [
+      kind,
       onWorkBuddyConfirmed,
       ports,
       readItems,
@@ -498,9 +515,14 @@ export function useSingleMcpAssignmentAction({
     ],
   );
 
-  const toggleSingleMcp = useCallback(
-    async (server: McpServer, app: McpTargetId, enabled: boolean) => {
-      const lockKey = bulkAssignmentPendingLockKey("MCP", app, server.id);
+  const toggleSingle = useCallback(
+    async (
+      server: T,
+      app: McpTargetId,
+      enabled: boolean,
+      intent: AssignmentIntent = "toggle",
+    ) => {
+      const lockKey = bulkAssignmentPendingLockKey(kind, app, server.id);
       if (
         Object.prototype.hasOwnProperty.call(
           getBulkAssignmentPendingLocksSnapshot(),
@@ -521,12 +543,33 @@ export function useSingleMcpAssignmentAction({
       writeLockRef.current = true;
       setBusy(true);
       try {
+        if (
+          intent === "revoke" &&
+          !enabled &&
+          server.preconfiguredTargets?.includes(app)
+        ) {
+          setPreconfigureConsent(false);
+          setPreconfigurePrompt({ server, app, enabled: false });
+          return;
+        }
         const installState = await resolveFreshTargetInstallState(ports, app);
         if (installState === "unknown") {
           const targetLabel = assignmentTargetLabel(app);
           setServerFeedback(server.id, {
             tone: "warning",
             text: `${targetLabel} 安装状态未知，暂不可切换。无法确认 ${targetLabel} 是否已安装，未写入任何配置。请等待状态检测完成后再试。`,
+          });
+          return;
+        }
+        if (
+          (intent === "save" && installState !== "uninstalled") ||
+          (intent === "apply" && installState !== "installed") ||
+          intent === "revoke" ||
+          (!enabled && installState === "uninstalled")
+        ) {
+          setServerFeedback(server.id, {
+            tone: "warning",
+            text: "软件状态已变化，请刷新确认后再操作。",
           });
           return;
         }
@@ -541,7 +584,14 @@ export function useSingleMcpAssignmentAction({
         writeLockRef.current = false;
       }
     },
-    [executeSingleUnderLock, ports, setBusy, setServerFeedback, writeLockRef],
+    [
+      executeSingleUnderLock,
+      kind,
+      ports,
+      setBusy,
+      setServerFeedback,
+      writeLockRef,
+    ],
   );
 
   const cancelPreconfigurePrompt = useCallback(() => {
@@ -550,10 +600,14 @@ export function useSingleMcpAssignmentAction({
   }, []);
 
   const confirmPreconfigurePrompt = useCallback(async () => {
-    if (!preconfigurePrompt || !preconfigureConsent) return;
+    if (
+      !preconfigurePrompt ||
+      (preconfigurePrompt.enabled && !preconfigureConsent)
+    )
+      return;
     if (writeLockRef.current) return;
     const { server, app, enabled } = preconfigurePrompt;
-    const lockKey = bulkAssignmentPendingLockKey("MCP", app, server.id);
+    const lockKey = bulkAssignmentPendingLockKey(kind, app, server.id);
     if (
       Object.prototype.hasOwnProperty.call(
         getBulkAssignmentPendingLocksSnapshot(),
@@ -574,11 +628,10 @@ export function useSingleMcpAssignmentAction({
     setPreconfigureConsent(false);
     setPreconfigurePrompt(null);
     try {
-      const freshInstallState = await resolveFreshTargetInstallState(
-        ports,
-        app,
-      );
-      if (freshInstallState !== "uninstalled") {
+      const freshInstallState = enabled
+        ? await resolveFreshTargetInstallState(ports, app)
+        : null;
+      if (enabled && freshInstallState !== "uninstalled") {
         const targetLabel = assignmentTargetLabel(app);
         const text =
           freshInstallState === "unknown"
@@ -594,6 +647,7 @@ export function useSingleMcpAssignmentAction({
     }
   }, [
     executeSingleUnderLock,
+    kind,
     ports,
     preconfigureConsent,
     preconfigurePrompt,
@@ -607,11 +661,11 @@ export function useSingleMcpAssignmentAction({
       if (verifyLockRef.current) return;
       const allPending = Object.values(getBulkAssignmentPendingLocksSnapshot());
       const serverPendingLocks = allPending.filter(
-        (lock) => lock.kind === "MCP" && lock.itemId === serverId,
+        (lock) => lock.kind === kind && lock.itemId === serverId,
       );
       const inFlightLocks = Object.values(
         getBulkAssignmentInFlightLocksSnapshot(),
-      ).filter((lock) => lock.kind === "MCP" && lock.itemId === serverId);
+      ).filter((lock) => lock.kind === kind && lock.itemId === serverId);
 
       if (serverPendingLocks.length === 0) {
         if (inFlightLocks.length > 0) {
@@ -628,7 +682,7 @@ export function useSingleMcpAssignmentAction({
       );
       const locksToVerify = allPending.filter(
         (lock) =>
-          lock.kind === "MCP" && relevantOperationIds.has(lock.operationId),
+          lock.kind === kind && relevantOperationIds.has(lock.operationId),
       );
 
       verifyLockRef.current = true;
@@ -750,7 +804,7 @@ export function useSingleMcpAssignmentAction({
               notifyUndoableChange({
                 snapshotId: receipt.snapshotId,
                 summary: formatNamedUndoSummary(
-                  "MCP",
+                  kind,
                   lockPlan.target,
                   lockPlan.enabled,
                   batchActiveConfirmed,
@@ -778,8 +832,7 @@ export function useSingleMcpAssignmentAction({
         ) {
           setServerFeedback(serverId, {
             tone: "info",
-            badge: "已保存预配置（未安装）",
-            text: "仅写入管理库，未创建外部软件目录，待软件安装后生效。",
+            text: "已核对预配置，未更改软件中的分配。",
           });
         } else if (resolvedConflict > 0) {
           setServerFeedback(serverId, {
@@ -815,11 +868,12 @@ export function useSingleMcpAssignmentAction({
         }
       }
     },
-    [onWorkBuddyConfirmed, ports, readItems, refresh, setServerFeedback],
+    [kind, onWorkBuddyConfirmed, ports, readItems, refresh, setServerFeedback],
   );
 
   return {
-    toggleSingleMcp,
+    toggleSingle,
+    toggleSingleMcp: toggleSingle,
     preconfigurePrompt,
     preconfigureConsent,
     setPreconfigureConsent,
@@ -832,4 +886,52 @@ export function useSingleMcpAssignmentAction({
     getLockedTargetsForServer,
     verifyPendingForServer,
   };
+}
+
+export const useSingleMcpAssignmentAction =
+  useSingleAssignmentAction<McpServer>;
+
+/** Matrix changes can only affect an installed target, never a stored preference. */
+export async function rejectUninstalledMatrixTargets<
+  T extends {
+    target: SkillTargetId;
+    change: { itemId: string; itemName: string; targetLabel: string };
+  },
+>(
+  ports: FeaturePorts,
+  pending: T[],
+  failed: {
+    itemId: string;
+    itemName?: string;
+    targetId: string;
+    targetLabel?: string;
+    reason?: string;
+  }[],
+) {
+  const states = new Map(
+    await Promise.all(
+      [...new Set(pending.map((row) => row.target))].map(
+        async (target) =>
+          [
+            target,
+            await resolveFreshTargetInstallState(ports, target),
+          ] as const,
+      ),
+    ),
+  );
+  return pending.filter(({ target, change }) => {
+    const state = states.get(target);
+    if (state === "installed") return true;
+    failed.push({
+      itemId: change.itemId,
+      itemName: change.itemName,
+      targetId: target,
+      targetLabel: change.targetLabel,
+      reason:
+        state === "uninstalled"
+          ? "软件未安装，未写入。请在列表详情中展开未安装软件，选择仅保存预配置。"
+          : "无法确认软件是否安装，未写入。请刷新后重试。",
+    });
+    return false;
+  });
 }

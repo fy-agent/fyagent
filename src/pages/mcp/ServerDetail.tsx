@@ -1,5 +1,5 @@
 import { CaretDownIcon } from "@phosphor-icons/react/dist/csr/CaretDown";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { mcpInstallDirectory } from "../../shared/features/helpers";
 import { redactMcpArgs, redactMcpUrl } from "../../shared/features/mcpSecurity";
@@ -72,6 +72,7 @@ export function ServerDetail({
   onDelete,
   onInspect,
   showAssignment,
+  assignmentPanel,
 }: {
   originRef?: DialogOriginRef;
   server: McpServer;
@@ -82,6 +83,7 @@ export function ServerDetail({
   onDelete: () => void;
   onInspect: () => void;
   showAssignment: boolean;
+  assignmentPanel?: ReactNode;
 }) {
   const { ports } = useFeatures();
   const [installationOpen, setInstallationOpen] = useState(false);
@@ -429,15 +431,17 @@ export function ServerDetail({
       </div>
       {showAssignment && (
         <div className="fy-feature-inline-assignment">
-          <AssignmentPanel
-            dialogOriginRef={originRef}
-            apps={server.apps}
-            disabled={busy}
-            labelSuffix="MCP 分配"
-            disabledTargets={disabledTargets}
-            onToggle={onToggle}
-            targets={MCP_TARGETS}
-          />
+          {assignmentPanel ?? (
+            <AssignmentPanel
+              dialogOriginRef={originRef}
+              apps={server.apps}
+              disabled={busy}
+              labelSuffix="MCP 分配"
+              disabledTargets={disabledTargets}
+              onToggle={onToggle}
+              targets={MCP_TARGETS}
+            />
+          )}
         </div>
       )}
     </section>

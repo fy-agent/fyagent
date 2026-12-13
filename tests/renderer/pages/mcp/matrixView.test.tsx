@@ -1,3 +1,4 @@
+import { mockReadiness } from "./assignmentReadiness";
 import {
   cleanup,
   render,
@@ -62,9 +63,50 @@ describe("McpPage assignment matrix view", () => {
     expect(confirm).toBeDisabled();
   });
 
+  it.each(["not_installed", "unknown"] as const)(
+    "rejects a preview after target becomes %s and does not use stored preferences as live switches",
+    async (state) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      mockReadiness(ports, { codex: "installed" });
+      const demo: McpServer = {
+        ...mcpFixture("demo", "预配示例", []),
+        preconfiguredTargets: ["codex"],
+      };
+      ports.mcp.getAll = vi.fn(async () => ({ demo }));
+      const write = vi.spyOn(ports.changeSnapshots, "batchToggleMcpApp");
+      const assign = vi.spyOn(ports.changeSnapshots, "assign");
+      render(
+        <FeatureProvider ports={ports}>
+          <McpPage />
+        </FeatureProvider>,
+      );
+      await screen.findByRole("heading", { name: "预配示例" });
+      await user.click(screen.getByRole("button", { name: "分配矩阵" }));
+      const matrix = within(
+        await screen.findByTestId("resource-assignment-matrix"),
+      );
+      const cell = matrix.getByRole("checkbox", { name: "预配示例 · Codex" });
+      expect(cell).not.toBeChecked();
+      await user.click(cell);
+      await user.click(matrix.getByRole("button", { name: "应用更改 (1)" }));
+      mockReadiness(ports, { codex: state });
+      await user.click(matrix.getByRole("button", { name: "确认应用 (1)" }));
+      expect(
+        await matrix.findByRole("list", { name: "变更执行明细" }),
+      ).toHaveTextContent(
+        state === "unknown" ? "无法确认软件是否安装" : "软件未安装",
+      );
+      expect(write).not.toHaveBeenCalled();
+      expect(assign).not.toHaveBeenCalled();
+      expect(demo.preconfiguredTargets).toEqual(["codex"]);
+    },
+  );
+
   it("switches to matrix view, requires preview confirmation, retains failure draft across detail switch, and shows itemized errors", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
 
     let servers: Record<string, McpServer> = {
       playwright: mcpFixture("playwright", "Playwright MCP", ["claude"]),
@@ -265,6 +307,7 @@ describe("McpPage assignment matrix view", () => {
   it("recovers cleanly when second readback confirms state after transient first readback failure", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
 
     let servers: Record<string, McpServer> = {
       playwright: mcpFixture("playwright", "Playwright MCP", ["claude"]),

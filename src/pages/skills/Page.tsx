@@ -37,9 +37,18 @@ import {
   Spinner,
   TooltipProvider,
 } from "../../shared/ui/primitives";
+import {
+  AssignmentTargets,
+  PreconfigureDialog,
+  AssignmentFeedback,
+} from "../../shared/features/controls/AssignmentTargets";
 import { AssignmentPanel } from "../../shared/ui/AssignmentPanel";
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
-import { useBulkAssignmentActions } from "../../shared/features/controls/useAssignmentActions";
+import {
+  useBulkAssignmentActions,
+  useSingleAssignmentAction,
+  rejectUninstalledMatrixTargets,
+} from "../../shared/features/controls/useAssignmentActions";
 import {
   resolvePendingMatrixChanges,
   ResourceAssignmentMatrix,
@@ -84,6 +93,7 @@ function skillMatrixIdentity(skill: InstalledSkill): string {
   return JSON.stringify({
     ...skill,
     apps: undefined,
+    preconfiguredTargets: undefined,
     readOnly: undefined,
     readOnlyTargets: undefined,
   });
@@ -93,8 +103,10 @@ function skillReadbackIdentity(skill: InstalledSkill): string {
   return JSON.stringify({
     ...skill,
     apps: undefined,
+    preconfiguredTargets: undefined,
     readOnly: undefined,
     readOnlyTargets: undefined,
+    sourceRevision: undefined,
     path: undefined,
     contentHash: undefined,
     installedAt: undefined,
@@ -163,7 +175,7 @@ export function SkillsPage() {
   const installedQuery = useInstalledSkills();
   const updatesQuery = useSkillUpdates(false);
   const targetInstallStates = useAssignmentTargetInstallStates(
-    bulkOpen || (tab === "installed" && layoutMode === "matrix"),
+    bulkOpen || tab === "installed",
   );
   const installed = useMemo(
     () => installedQuery.data ?? [],
@@ -259,21 +271,6 @@ export function SkillsPage() {
       writeLock.current = false;
     }
   };
-  const toggle = (
-    skill: InstalledSkill,
-    app: SkillTargetId,
-    enabled: boolean,
-  ) =>
-    write("分配已更新", async () => {
-      const accepted = await ports.skills.toggleApp(skill.id, app, enabled);
-      const observed = (await ports.skills.getInstalled()).find(
-        (entry) => entry.id === skill.id,
-      );
-      if (accepted === false || observed?.apps[app] !== enabled)
-        throw new UserFacingError(
-          "分配未确认，可能存在部分写入。请刷新后重试。",
-        );
-    });
   const checkUpdates = async () => {
     try {
       const result = await updatesQuery.refetch({ throwOnError: true });
@@ -318,9 +315,12 @@ export function SkillsPage() {
     });
   const bulkItem = useCallback(
     (skill: InstalledSkill): BulkAssignmentItem => ({
+      verifyLiveState: true,
       id: skill.id,
       name: skill.name,
       apps: skill.apps,
+      preconfiguredTargets: skill.preconfiguredTargets,
+      version: skill.sourceRevision,
       identity: skillMatrixIdentity(skill),
       // Native first assignment adopts observed entries: path/hash/times become SSOT metadata.
       allowAdoption: skill.contentHash == null,
@@ -330,11 +330,8 @@ export function SkillsPage() {
         : skill.repoOwner && skill.repoName
           ? "GitHub 仓库"
           : "本地导入",
-      // These observation-only fields are supplied by the I17 command wrapper.
-      readOnly: (skill as InstalledSkill & { readOnly?: boolean }).readOnly,
-      readOnlyTargets: (
-        skill as InstalledSkill & { readOnlyTargets?: string[] }
-      ).readOnlyTargets,
+      readOnly: skill.readOnly,
+      readOnlyTargets: skill.readOnlyTargets,
     }),
     [],
   );
@@ -351,6 +348,46 @@ export function SkillsPage() {
     readItems: readBulkSkillItems,
     refresh: refreshAll,
   });
+  const singleToggle = useSingleAssignmentAction<InstalledSkill>({
+    kind: "Skills",
+    ports,
+    writeLockRef: writeLock,
+    setBusy,
+    readItems: readBulkSkillItems,
+    toBulkItem: bulkItem,
+    refresh: refreshAll,
+  });
+  const toggle = (
+    skill: InstalledSkill,
+    app: SkillTargetId,
+    enabled: boolean,
+  ) => void singleToggle.toggleSingle(skill, app, enabled);
+  const assignmentPanel = selected && (
+    <AssignmentTargets
+      key={selected.id}
+      item={bulkItem(selected)}
+      installed={targetInstallStates}
+      targets={SKILL_TARGETS}
+      busy={busy}
+      locked={singleToggle.getLockedTargetsForServer(selected.id)}
+      originRef={dialogOriginRef}
+      onToggle={(id, enabled, intent) =>
+        void singleToggle.toggleSingle(selected, id, enabled, intent)
+      }
+    >
+      {(targets, disabledTargets) => (
+        <AssignmentPanel
+          dialogOriginRef={dialogOriginRef}
+          apps={selected.apps}
+          disabled={busy}
+          disabledTargets={disabledTargets}
+          labelSuffix="Skill 分配"
+          onToggle={(app, enabled) => toggle(selected, app, enabled)}
+          targets={targets}
+        />
+      )}
+    </AssignmentTargets>
+  );
   const applyMatrixChanges = async (
     changes: readonly ResourceMatrixChange[],
   ): Promise<ResourceMatrixApplyOutcome> => {
@@ -365,7 +402,7 @@ export function SkillsPage() {
     const skippedItems: ResourceMatrixSkippedChange[] = [];
     try {
       let latest = await ports.skills.getInstalled();
-      const pendingOps: Array<{
+      const requestedOps: Array<{
         change: ResourceMatrixChange;
         target: SkillTargetId;
         current: InstalledSkill;
@@ -436,7 +473,7 @@ export function SkillsPage() {
         } catch {
           parsedIdentity = undefined;
         }
-        pendingOps.push({
+        requestedOps.push({
           change,
           target,
           current,
@@ -445,6 +482,11 @@ export function SkillsPage() {
         });
       }
 
+      const pendingOps = await rejectUninstalledMatrixTargets(
+        ports,
+        requestedOps,
+        failed,
+      );
       if (pendingOps.length > 0) {
         let writeErrorMessage: string | null = null;
         let snapshotId: string | null = null;
@@ -944,6 +986,14 @@ export function SkillsPage() {
                   项未提交草稿，切回「分配矩阵」可继续核对或应用。
                 </InlineNotice>
               ) : null}
+              {layoutMode === "detail" && selected && (
+                <AssignmentFeedback
+                  item={bulkItem(selected)}
+                  actions={singleToggle}
+                  items={installed.map(bulkItem)}
+                  busy={busy}
+                />
+              )}
               {layoutMode === "matrix" ? (
                 <TooltipProvider delayDuration={250} skipDelayDuration={100}>
                   <ResourceAssignmentMatrix
@@ -987,6 +1037,11 @@ export function SkillsPage() {
                           {skill.description && (
                             <span>{skill.description}</span>
                           )}
+                          {skill.preconfiguredTargets?.length ? (
+                            <span>
+                              {skill.preconfiguredTargets.length} 个预配置
+                            </span>
+                          ) : null}
                         </FeatureListItem>
                       ))}
                     </FeatureList>
@@ -1010,22 +1065,12 @@ export function SkillsPage() {
                         setConfirm({ kind: "uninstall", skill: selected })
                       }
                       showAssignment={!wideLayout}
+                      assignmentPanel={assignmentPanel}
                     />
                   )}
                   {selected && wideLayout && (
                     <section className="fy-feature-panel fy-feature-assign-scroll">
-                      <AssignmentPanel
-                        apps={selected.apps}
-                        disabled={busy}
-                        disabledTargets={SKILL_TARGETS.filter((target) =>
-                          selected.readOnlyTargets?.includes(target.id),
-                        ).map((target) => target.id)}
-                        labelSuffix="Skill 分配"
-                        onToggle={(app, enabled) =>
-                          toggle(selected, app, enabled)
-                        }
-                        targets={SKILL_TARGETS}
-                      />
+                      {assignmentPanel}
                       <hr />
                     </section>
                   )}
@@ -1142,6 +1187,12 @@ export function SkillsPage() {
           />
         )}
       </AnimatePresence>
+      <PreconfigureDialog
+        kind="Skill"
+        busy={busy}
+        actions={singleToggle}
+        originRef={dialogOriginRef}
+      />
       <ConfirmDialog
         originRef={dialogOriginRef}
         open={confirm !== null}

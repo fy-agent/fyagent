@@ -90,15 +90,19 @@ function itemDisplayName(item: BulkAssignmentItem): string {
 function formatResultStatusLabel(
   result: BulkAssignmentResult,
   preconfigureOnly?: boolean,
+  enabled?: boolean,
 ): string {
   switch (result.status) {
     case "confirmed":
-      return result.preconfiguredOnly || preconfigureOnly
-        ? "已保存预配置（未安装）：仅写入管理库，待软件安装后生效"
-        : "完成：分配状态已读回";
+      if (!result.preconfiguredOnly && !preconfigureOnly)
+        return "完成：分配状态已读回";
+      if (enabled === undefined) return "已核对预配置，未改变软件中的分配。";
+      return enabled
+        ? "已保存预配置（未安装）：仅写入管理库，安装后需手动应用"
+        : "已撤销预配置，未改变软件中的分配。";
     case "unchanged":
       return preconfigureOnly
-        ? "无需更改：管理库预配置已是目标状态（未安装，待安装后生效）"
+        ? "无需更改：管理库预配置已是目标状态"
         : "无需更改：已是目标状态";
     case "pending_verification":
       return result.verificationReason === "submitted_readback_failed"
@@ -167,9 +171,12 @@ function formatPreviewStatusLabel(
   if (item.readOnlyTargets?.includes(plan.target)) {
     return "只读：执行时将拒绝";
   }
-  if (item.apps[plan.target] === plan.enabled) {
+  const current = plan.preconfigureOnly
+    ? (item.preconfiguredTargets?.includes(plan.target) ?? false)
+    : item.apps[plan.target];
+  if (current === plan.enabled) {
     if (plan.preconfigureOnly) {
-      return "无需更改：管理库预配置已是目标状态（未安装，待安装后生效）";
+      return "无需更改：管理库预配置已是目标状态";
     }
     if (installState === "unknown") {
       return "无需更改：管理库已记录为目标状态（安装状态未知）";
@@ -186,7 +193,9 @@ function formatPreviewStatusLabel(
     return "仅预览：当前只能预览，尚未更改分配";
   }
   if (plan.preconfigureOnly) {
-    return "待保存预配置（未安装）：仅写入管理库";
+    return plan.enabled
+      ? "待保存预配置（未安装）：仅写入管理库"
+      : "待撤销预配置：不改变软件中的分配";
   }
   return "等待确认";
 }
@@ -213,25 +222,27 @@ function describeSelectionRowState(
     return { label: "当前：只读（不可写）", tone: "warning" };
   }
   const current = item.apps[target];
+  const saved = item.preconfiguredTargets?.includes(target);
   if (installState === "uninstalled") {
-    if (current === true) {
-      return {
-        label: enabled
-          ? "当前：已保存预配置（未生效 · 无需更改）"
-          : "当前：已保存预配置（未生效）",
-        tone: "neutral",
-      };
-    }
-    if (current === false) {
-      return {
-        label: enabled
+    return {
+      label: saved
+        ? enabled
+          ? "当前：已保存预配置（未安装） · 未生效 · 无需更改"
+          : "当前：已保存预配置（未安装） · 未生效 · 待撤销"
+        : enabled
           ? "当前：未预配置（待保存）"
           : "当前：未预配置（无需更改）",
-        tone: "neutral",
-      };
-    }
-    return { label: "当前：未配置（待保存）", tone: "neutral" };
+      tone: "neutral",
+    };
   }
+  if (saved && !current)
+    return {
+      label:
+        installState === "installed"
+          ? "当前：已保存预配置（待应用）"
+          : "当前：已保存预配置（安装状态未知）",
+      tone: "neutral",
+    };
   if (installState === "unknown") {
     if (current === true) {
       return {
@@ -584,14 +595,25 @@ export function BulkAssignmentDialog({
   );
 
   const selectionPreview = useMemo(
-    () => analyzeBulkAssignmentPlan(chosen, activeTarget, enabled),
-    [chosen, activeTarget, enabled],
+    () =>
+      analyzeBulkAssignmentPlan(
+        chosen,
+        activeTarget,
+        enabled,
+        isTargetUninstalled,
+      ),
+    [chosen, activeTarget, enabled, isTargetUninstalled],
   );
 
   const planPreview = useMemo(
     () =>
       plan
-        ? analyzeBulkAssignmentPlan(plan.items, plan.target, plan.enabled)
+        ? analyzeBulkAssignmentPlan(
+            plan.items,
+            plan.target,
+            plan.enabled,
+            plan.preconfigureOnly,
+          )
         : null,
     [plan],
   );
@@ -1333,6 +1355,13 @@ export function BulkAssignmentDialog({
                     items: eligibleChosen.map((item) => ({
                       ...item,
                       apps: { ...item.apps },
+                      ...(item.preconfiguredTargets
+                        ? {
+                            preconfiguredTargets: [
+                              ...item.preconfiguredTargets,
+                            ],
+                          }
+                        : {}),
                       ...(item.readOnlyTargets
                         ? { readOnlyTargets: [...item.readOnlyTargets] }
                         : {}),
@@ -1364,8 +1393,15 @@ export function BulkAssignmentDialog({
         <div style={{ display: "grid", gap: "var(--fy-space-md)" }}>
           <div style={{ display: "grid", gap: "var(--fy-space-xs)" }}>
             <p style={{ margin: 0 }}>
-              目标：{planTargetLabel} · {plan.enabled ? "启用" : "停用"} ·{" "}
-              {plan.items.length} 项
+              目标：{planTargetLabel} ·{" "}
+              {plan.preconfigureOnly
+                ? plan.enabled
+                  ? "保存预配置"
+                  : "撤销预配置"
+                : plan.enabled
+                  ? "启用"
+                  : "停用"}{" "}
+              · {plan.items.length} 项
             </p>
             <p
               style={{
@@ -1398,80 +1434,37 @@ export function BulkAssignmentDialog({
           {plan.preconfigureOnly ? (
             <div style={{ display: "grid", gap: "var(--fy-space-sm)" }}>
               <div className="fy-feature-card-meta">
-                {!hasExecuted ? (
-                  <>
-                    <Badge tone="neutral">待保存预配置（未安装）</Badge>
-                    <span className="fy-feature-card-note">
-                      该软件尚未安装，提交前不会保存任何更改；确认后仅保存预配置到管理库，不会创建外部软件目录，也不会立即生效。
-                    </span>
-                  </>
-                ) : executionSummary &&
-                  executionSummary.confirmedNetChangedCount > 0 ? (
-                  <>
-                    <Badge tone="neutral">已保存预配置（未安装）</Badge>
-                    <span className="fy-feature-card-note">
-                      {(() => {
-                        const unfinishedCount =
-                          executionSummary.pendingVerificationCount +
-                          executionSummary.conflictCount +
-                          executionSummary.failedCount;
-                        if (executionSummary.allSettledComplete) {
-                          return executionSummary.unchangedCount > 0
-                            ? `已确认保存 ${executionSummary.confirmedNetChangedCount} 项预配置到管理库，另有 ${executionSummary.unchangedCount} 项已是目标状态无需更改；未创建外部软件目录，待软件安装后生效。`
-                            : "已确认保存预配置到管理库，未创建外部软件目录，待软件安装后生效。";
-                        }
-                        const detailParts = [
-                          `已有 ${executionSummary.confirmedNetChangedCount} 项确认保存预配置到管理库`,
-                        ];
-                        if (executionSummary.unchangedCount > 0) {
-                          detailParts.push(
-                            `${executionSummary.unchangedCount} 项已是目标状态无需更改`,
-                          );
-                        }
-                        if (unfinishedCount > 0) {
-                          detailParts.push(`${unfinishedCount} 项未完成`);
-                        }
-                        return `${detailParts.join("，")}；未创建外部软件目录，待软件安装后生效。`;
-                      })()}
-                    </span>
-                  </>
-                ) : hasPendingVerification ? (
-                  <>
-                    <Badge tone="warning">预配置待核对（未安装）</Badge>
-                    <span className="fy-feature-card-note">
-                      {executionSummary && executionSummary.unchangedCount > 0
-                        ? `已有 ${executionSummary.unchangedCount} 项已是目标状态无需更改；暂未确认其余预配置是否已保存，请先点击「刷新核对」，待软件安装后才会生效。`
-                        : "暂未确认预配置是否已保存，请先点击「刷新核对」，待软件安装后才会生效。"}
-                    </span>
-                  </>
-                ) : executionSummary?.allSettledComplete ? (
-                  <>
-                    <Badge tone="neutral">预配置已是目标状态（未安装）</Badge>
-                    <span className="fy-feature-card-note">
-                      管理库中的预配置记录已是目标状态，未创建外部软件目录，待软件安装后生效。
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Badge tone="warning">未保存预配置（未安装）</Badge>
-                    <span className="fy-feature-card-note">
-                      {(() => {
-                        const unfinishedCount = executionSummary
-                          ? executionSummary.pendingVerificationCount +
-                            executionSummary.conflictCount +
-                            executionSummary.failedCount
-                          : 0;
-                        if (
-                          executionSummary &&
-                          executionSummary.unchangedCount > 0
-                        ) {
-                          return `本次无新增预配置，${executionSummary.unchangedCount} 项已是目标状态无需更改${unfinishedCount > 0 ? `，${unfinishedCount} 项未完成` : ""}；未创建外部软件目录，待软件安装后生效。`;
-                        }
-                        return "本次没有已确认保存的预配置，未创建外部软件目录，也不会在目标软件生效。";
-                      })()}
-                    </span>
-                  </>
-                )}
+                <Badge
+                  tone={
+                    hasExecuted &&
+                    !executionSummary?.allSettledComplete &&
+                    !executionSummary?.confirmedNetChangedCount
+                      ? "warning"
+                      : "neutral"
+                  }
+                >
+                  {!hasExecuted
+                    ? plan.enabled
+                      ? "待保存预配置（未安装）"
+                      : "待撤销预配置"
+                    : executionSummary?.confirmedNetChangedCount
+                      ? plan.enabled
+                        ? "已保存预配置（未安装）"
+                        : "已撤销预配置"
+                      : hasPendingVerification
+                        ? "预配置待核对（未安装）"
+                        : executionSummary?.allSettledComplete
+                          ? "预配置已是目标状态（未安装）"
+                          : plan.enabled
+                            ? "未保存预配置（未安装）"
+                            : "未撤销预配置"}
+                </Badge>
+                <span className="fy-feature-card-note">
+                  {plan.enabled
+                    ? "仅保存到管理库，不创建外部软件目录，安装后需手动应用。"
+                    : "只移除管理库中的预配置，不改变软件中的分配。"}
+                  {hasPendingVerification ? "未确认的项目请先刷新核对。" : null}
+                </span>
               </div>
               {!hasExecuted && !isPlanStale ? (
                 <label
@@ -1479,7 +1472,7 @@ export function BulkAssignmentDialog({
                   style={{ cursor: locked ? "not-allowed" : "pointer" }}
                 >
                   <Checkbox
-                    label="仅保存预配置"
+                    label={plan.enabled ? "仅保存预配置" : "仅撤销预配置"}
                     checked={allowPreconfigure}
                     disabled={locked}
                     onCheckedChange={(checked) =>
@@ -1488,7 +1481,11 @@ export function BulkAssignmentDialog({
                       )
                     }
                   />
-                  <span>仅保存预配置（确认不创建外部目录，待安装后生效）</span>
+                  <span>
+                    {plan.enabled
+                      ? "仅保存预配置（安装后需手动应用）"
+                      : "仅撤销预配置"}
+                  </span>
                 </label>
               ) : null}
             </div>
@@ -1513,7 +1510,7 @@ export function BulkAssignmentDialog({
           {!hasExecuted && !planPreview.hasExecutableChanges ? (
             <InlineNotice tone="info">
               {planPreview.allUnchanged
-                ? "所选条目已是目标状态，无需更改"
+                ? "已保存的配置相同，无需更改"
                 : planPreview.allReadOnly
                   ? "所选条目在当前目标上均为只读，无法写入更改。"
                   : "本次无可执行变更（所选条目均为无需更改或只读），已禁用执行。"}
@@ -1565,9 +1562,7 @@ export function BulkAssignmentDialog({
           {hasExecuted && executionSummary?.allSettledComplete ? (
             <InlineNotice tone="info">
               {plan.preconfigureOnly
-                ? executionSummary.confirmedNetChangedCount > 0
-                  ? "已保存预配置（未安装），未创建外部配置目录，待软件安装后生效。"
-                  : "管理库预配置已是目标状态（未安装），未创建外部配置目录，待软件安装后生效。"
+                ? "预配置已核对完成，未改变软件中的分配。"
                 : "所选项目已全部核对完成。"}
             </InlineNotice>
           ) : null}
@@ -1588,7 +1583,11 @@ export function BulkAssignmentDialog({
               const resultKey = bulkAssignmentResultKey(item.id, plan.target);
               const itemResult = resultTracker?.byKey[resultKey];
               const statusText = itemResult
-                ? formatResultStatusLabel(itemResult, plan.preconfigureOnly)
+                ? formatResultStatusLabel(
+                    itemResult,
+                    plan.preconfigureOnly,
+                    plan.enabled,
+                  )
                 : hasExecuted
                   ? "结果待核对：未收到该项状态返回，请先点击「刷新核对」"
                   : formatPreviewStatusLabel(
@@ -1610,7 +1609,11 @@ export function BulkAssignmentDialog({
                     ) : null}
                     {itemResult?.status === "confirmed" &&
                     (itemResult.preconfiguredOnly || plan.preconfigureOnly) ? (
-                      <Badge tone="neutral">已保存预配置（未安装）</Badge>
+                      <Badge tone="neutral">
+                        {plan.enabled
+                          ? "已保存预配置（未安装）"
+                          : "已撤销预配置"}
+                      </Badge>
                     ) : null}
                   </div>
                   <p>{statusText}</p>
@@ -1678,12 +1681,17 @@ export function BulkAssignmentDialog({
                 className="fy-control-select"
                 disabled={locked}
                 value={enabled ? "enable" : "disable"}
-                onChange={(event) =>
-                  setEnabled(event.target.value === "enable")
-                }
+                onChange={(event) => {
+                  setEnabled(event.target.value === "enable");
+                  setPreconfigureConsentGen(null);
+                }}
               >
-                <option value="enable">启用</option>
-                <option value="disable">停用</option>
+                <option value="enable">
+                  {isTargetUninstalled ? "保存预配置" : "启用"}
+                </option>
+                <option value="disable">
+                  {isTargetUninstalled ? "撤销预配置" : "停用"}
+                </option>
               </select>
             </label>
           </div>
@@ -1715,11 +1723,15 @@ export function BulkAssignmentDialog({
               <div className="fy-feature-card-meta">
                 <Badge tone="neutral">
                   {chosen.length > 0 && selectionPreview.netChangeCount > 0
-                    ? "待保存预配置（未安装）"
+                    ? enabled
+                      ? "待保存预配置（未安装）"
+                      : "待撤销预配置"
                     : "未安装（仅预配置）"}
                 </Badge>
                 <span className="fy-feature-card-note">
-                  该软件尚未安装，提交前不会保存任何更改；确认后仅保存预配置到管理库，不创建外部目录，待软件安装后生效。
+                  {enabled
+                    ? "只保存到管理库，不创建外部目录，安装后需手动应用。"
+                    : "只移除管理库中的预配置，不改变软件中的分配。"}
                 </span>
               </div>
               <label
@@ -1727,7 +1739,7 @@ export function BulkAssignmentDialog({
                 style={{ cursor: locked ? "not-allowed" : "pointer" }}
               >
                 <Checkbox
-                  label="仅保存预配置"
+                  label={enabled ? "仅保存预配置" : "仅撤销预配置"}
                   checked={allowPreconfigure}
                   disabled={locked}
                   onCheckedChange={(checked) =>
@@ -1736,7 +1748,11 @@ export function BulkAssignmentDialog({
                     )
                   }
                 />
-                <span>仅保存预配置（确认不创建外部目录，待安装后生效）</span>
+                <span>
+                  {enabled
+                    ? "仅保存预配置（安装后需手动应用）"
+                    : "仅撤销预配置"}
+                </span>
               </label>
             </div>
           ) : null}
@@ -1902,7 +1918,7 @@ export function BulkAssignmentDialog({
           {chosen.length > 0 && !selectionPreview.hasExecutableChanges ? (
             <InlineNotice tone="info">
               {selectionPreview.allUnchanged
-                ? "所选条目已是目标状态，无需更改"
+                ? "已保存的配置相同，无需更改"
                 : selectionPreview.allReadOnly
                   ? "所选条目在当前目标上均为只读，无法写入更改。"
                   : "所选条目均无需更改或为只读，无法执行写入。"}

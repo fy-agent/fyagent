@@ -1,3 +1,4 @@
+import { mockReadiness } from "../mcp/assignmentReadiness";
 import {
   cleanup,
   render,
@@ -8,12 +9,9 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { parseObservedInstalledSkills } from "@/shared/features/skills";
 import { SkillsPage } from "@/pages/skills/Page";
-import {
-  AGENT_INSTALL_READINESS_CONTRACT_VERSION,
-  type AgentInstallReadiness,
-  type AgentInstallState,
-} from "@/shared/features/agent-install-readiness";
+
 import {
   resetBulkAssignmentPendingLocks,
   type BatchAssignmentMutationArgs,
@@ -26,7 +24,6 @@ import {
 import { FeatureProvider } from "@/shared/features/provider";
 import {
   createAssignments,
-  type AgentCatalogId,
   type InstalledSkill,
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
@@ -39,33 +36,6 @@ afterEach(() => {
   resetUndoToastStore();
   resetBulkAssignmentPendingLocks();
 });
-
-function readinessFixture(
-  agentId: AgentCatalogId,
-  installState: AgentInstallState,
-): AgentInstallReadiness {
-  return {
-    contractVersion: AGENT_INSTALL_READINESS_CONTRACT_VERSION,
-    agentId,
-    reviewedAt: "2026-08-29",
-    installState,
-    configurationEligibility:
-      installState === "installed"
-        ? { state: "eligible", evidence: "installation_detected" }
-        : { state: "not_detected", evidence: "none" },
-    inventoryState: installState === "installed" ? "single" : "not_observed",
-    requiresTargetSelection: false,
-    updateState: "unknown",
-    releaseId: null,
-    localVersion: installState === "installed" ? "1.0.0" : null,
-    remoteVersion: null,
-    authOwnership: "agent_owned",
-    authState: "unknown",
-    sourceKind: "managed_desktop",
-    allowedActions: [],
-    reasonCodes: [],
-  };
-}
 
 function skillFixture(
   id: string,
@@ -89,15 +59,6 @@ function skillFixture(
   };
 }
 
-function mockReadiness(
-  ports: ReturnType<typeof createBrowserFeaturePorts>,
-  map: Partial<Record<AgentCatalogId, AgentInstallState>>,
-) {
-  ports.agentInstallReadiness.get = vi.fn(async (agentId: AgentCatalogId) =>
-    readinessFixture(agentId, map[agentId] ?? "not_installed"),
-  );
-}
-
 describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)", () => {
   it("defaults to installed target with uninstalled targets collapsed, executes net changes via assign('skill.bulk'), and emits one named Undo Toast", async () => {
     const user = userEvent.setup();
@@ -105,7 +66,11 @@ describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)
     const SNAPSHOT_ID = "11111111-1111-4111-8111-111111111111";
 
     let skills: InstalledSkill[] = [
-      skillFixture("review-skill", "代码审查", []),
+      {
+        ...skillFixture("review-skill", "代码审查", []),
+        sourceRevision: "c".repeat(64),
+        preconfiguredTargets: ["codex"],
+      },
       skillFixture("already-on", "已启用技能", ["codex"]),
     ];
 
@@ -133,11 +98,14 @@ describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)
           contractVersion: 2,
           operationId: args.operationId,
           submittedCount: args.ids.length,
-          confirmedNetChangedCount: args.ids.length,
+          confirmedNetChangedCount: 1,
           pendingVerificationCount: 0,
           conflictCount: 0,
           failedCount: 0,
-          items: args.ids.map((id) => ({ id, status: "confirmed" as const })),
+          items: [
+            { id: "review-skill", status: "confirmed" },
+            { id: "already-on", status: "unchanged" },
+          ],
         };
       },
     );
@@ -181,15 +149,20 @@ describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)
     expect(assign).toHaveBeenCalledTimes(1);
     const [targetKind, sentArgs] = assign.mock.calls[0];
     expect(targetKind).toBe("skill.bulk");
-    expect(sentArgs.ids).toEqual(["review-skill"]);
+    expect(sentArgs.ids).toEqual(["review-skill", "already-on"]);
     expect(sentArgs.target).toBe("codex");
     expect(sentArgs.enabled).toBe(true);
     expect(sentArgs.operationId).toMatch(UUID_V4_RE);
     expect(sentArgs.preconfigureOnly).toBeUndefined();
+    expect(sentArgs.expectedVersions?.["review-skill"]).toBe("c".repeat(64));
+    expect(sentArgs.expectedIdentities?.["review-skill"]).not.toHaveProperty(
+      "preconfiguredTargets",
+    );
     expect(sentArgs.expectedIdentities?.["review-skill"]).toEqual(
       expect.objectContaining({
         id: "review-skill",
         directory: "review-skill",
+        sourceRevision: "c".repeat(64),
       }),
     );
 
@@ -310,94 +283,169 @@ describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)
     );
   });
 
-  it("requires explicit preconfigure opt-in for uninstalled target, sends preconfigureOnly=true, and keeps preconfigure distinct from active without Undo Toast", async () => {
-    const user = userEvent.setup();
-    const ports = createBrowserFeaturePorts();
-    const SNAPSHOT_ID = "33333333-3333-4333-8333-333333333333";
+  it.each(["单项", "批量"])(
+    "%s 分配未安装目标只保存预配置，不改变已启用状态",
+    async (mode) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      const SNAPSHOT_ID = "33333333-3333-4333-8333-333333333333";
 
-    let skills: InstalledSkill[] = [
-      skillFixture("review-skill", "代码审查", []),
-    ];
+      let skills: InstalledSkill[] = [
+        skillFixture("review-skill", "代码审查", []),
+      ];
 
-    mockReadiness(ports, {
-      codex: "installed",
-      "claude-code": "not_installed",
-    });
-    ports.skills.getInstalled = vi.fn(async () =>
-      skills.map((item) => ({ ...item, apps: { ...item.apps } })),
-    );
-    const assign = vi.fn(
-      async (
-        _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
-        args: BatchAssignmentMutationArgs,
-      ): Promise<BatchAssignmentMutationResponse> => {
-        for (const id of args.ids) {
-          skills = skills.map((item) =>
-            item.id === id
-              ? { ...item, apps: { ...item.apps, [args.target]: args.enabled } }
-              : item,
-          );
-        }
-        return {
-          snapshotId: SNAPSHOT_ID,
-          contractVersion: 2,
-          operationId: args.operationId,
-          submittedCount: 1,
-          confirmedNetChangedCount: 1,
-          pendingVerificationCount: 0,
-          conflictCount: 0,
-          failedCount: 0,
-          items: [{ id: "review-skill", status: "confirmed" }],
-        };
-      },
-    );
-    ports.changeSnapshots.assign = assign;
+      mockReadiness(ports, {
+        codex: "installed",
+        "claude-code": "not_installed",
+      });
+      ports.skills.getInstalled = vi.fn(async () =>
+        skills.map((item) => ({ ...item, apps: { ...item.apps } })),
+      );
+      const assign = vi.fn(
+        async (
+          _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
+          args: BatchAssignmentMutationArgs,
+        ): Promise<BatchAssignmentMutationResponse> => {
+          for (const id of args.ids) {
+            skills = skills.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    preconfiguredTargets: args.enabled ? [args.target] : [],
+                  }
+                : item,
+            );
+          }
+          return {
+            snapshotId: SNAPSHOT_ID,
+            contractVersion: 2,
+            operationId: args.operationId,
+            submittedCount: 1,
+            confirmedNetChangedCount: 1,
+            pendingVerificationCount: 0,
+            conflictCount: 0,
+            failedCount: 0,
+            items: [{ id: "review-skill", status: "confirmed" }],
+          };
+        },
+      );
+      ports.changeSnapshots.assign = assign;
 
-    render(
-      <FeatureProvider ports={ports}>
-        <SkillsPage />
-      </FeatureProvider>,
-    );
+      render(
+        <FeatureProvider ports={ports}>
+          <SkillsPage />
+        </FeatureProvider>,
+      );
 
-    await screen.findByRole("heading", { name: "代码审查" });
-    await user.click(screen.getByRole("button", { name: "批量分配" }));
-    const dialog = within(
-      await screen.findByRole("dialog", { name: "Skills 批量分配" }),
-    );
+      await screen.findByRole("heading", { name: "代码审查" });
+      if (mode === "单项") {
+        const legacyToggle = vi.spyOn(ports.skills, "toggleApp");
+        await user.click(
+          await screen.findByRole("button", { name: /展开未安装软件/ }),
+        );
+        await user.click(
+          screen.getByRole("button", { name: "为 Claude Code 保存预配置" }),
+        );
+        const dialog = within(
+          await screen.findByRole("dialog", {
+            name: "为未安装软件预配置 Skill",
+          }),
+        );
+        const confirm = dialog.getByRole("button", { name: "确认保存预配置" });
+        expect(confirm).toBeDisabled();
+        await user.click(
+          dialog.getByRole("checkbox", { name: "仅保存预配置" }),
+        );
+        await user.click(confirm);
+        expect(await screen.findByText("已保存预配置（未安装）")).toBeVisible();
+        expect(assign).toHaveBeenCalledWith(
+          "skill.bulk",
+          expect.objectContaining({
+            ids: ["review-skill"],
+            target: "claude",
+            enabled: true,
+            preconfigureOnly: true,
+          }),
+        );
+        expect(skills[0].apps.claude).toBe(false);
+        expect(legacyToggle).not.toHaveBeenCalled();
+        expect(getUndoToastsSnapshot()).toHaveLength(0);
+        return;
+      }
+      await user.click(screen.getByRole("button", { name: "批量分配" }));
+      const dialog = within(
+        await screen.findByRole("dialog", { name: "Skills 批量分配" }),
+      );
 
-    await waitFor(() =>
-      expect(dialog.getByRole("combobox", { name: "目标软件" })).toHaveValue(
-        "codex",
-      ),
-    );
-    await user.click(dialog.getByRole("button", { name: /展开未安装软件/ }));
-    await user.selectOptions(
-      dialog.getByRole("combobox", { name: "目标软件" }),
-      "claude",
-    );
-    await user.click(dialog.getByRole("checkbox", { name: "选择 代码审查" }));
-    await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
+      await waitFor(() =>
+        expect(dialog.getByRole("combobox", { name: "目标软件" })).toHaveValue(
+          "codex",
+        ),
+      );
+      await user.click(dialog.getByRole("button", { name: /展开未安装软件/ }));
+      await user.selectOptions(
+        dialog.getByRole("combobox", { name: "目标软件" }),
+        "claude",
+      );
+      await user.click(dialog.getByRole("checkbox", { name: "选择 代码审查" }));
+      await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
 
-    // No default consent: confirm disabled until checkbox is explicitly checked.
-    const confirm = dialog.getByRole("button", { name: "确认执行 · 1" });
-    expect(confirm).toBeDisabled();
-    expect(assign).not.toHaveBeenCalled();
+      // No default consent: confirm disabled until checkbox is explicitly checked.
+      const confirm = dialog.getByRole("button", { name: "确认执行 · 1" });
+      expect(confirm).toBeDisabled();
+      expect(assign).not.toHaveBeenCalled();
 
-    await user.click(dialog.getByRole("checkbox", { name: "仅保存预配置" }));
-    expect(confirm).toBeEnabled();
-    await user.click(confirm);
+      await user.click(dialog.getByRole("checkbox", { name: "仅保存预配置" }));
+      expect(confirm).toBeEnabled();
+      await user.click(confirm);
 
-    await waitFor(() =>
-      expect(dialog.getByRole("button", { name: "完成" })).toBeVisible(),
-    );
-    expect(assign).toHaveBeenCalledTimes(1);
-    expect(assign.mock.calls[0]?.[1].preconfigureOnly).toBe(true);
-    expect(
-      dialog.getAllByText("已保存预配置（未安装）").length,
-    ).toBeGreaterThan(0);
-    // Uninstalled preconfigure must NOT emit active Undo Toast.
-    expect(getUndoToastsSnapshot()).toHaveLength(0);
-  });
+      await waitFor(() =>
+        expect(dialog.getByRole("button", { name: "完成" })).toBeVisible(),
+      );
+      expect(assign).toHaveBeenCalledTimes(1);
+      expect(assign.mock.calls[0]?.[1].preconfigureOnly).toBe(true);
+      expect(
+        dialog.getAllByText("已保存预配置（未安装）").length,
+      ).toBeGreaterThan(0);
+      expect(skills[0].apps.claude).toBe(false);
+      // Uninstalled preconfigure must NOT emit active Undo Toast.
+      expect(getUndoToastsSnapshot()).toHaveLength(0);
+      await user.click(dialog.getByRole("button", { name: "完成" }));
+      await user.click(await screen.findByRole("button", { name: "批量分配" }));
+      const revoke = within(
+        await screen.findByRole("dialog", { name: "Skills 批量分配" }),
+      );
+      await user.click(revoke.getByRole("button", { name: /展开未安装软件/ }));
+      await user.selectOptions(
+        revoke.getByRole("combobox", { name: "目标软件" }),
+        "claude",
+      );
+      expect(revoke.getByText(/当前：已保存预配置/)).toBeVisible();
+      await user.selectOptions(
+        revoke.getByRole("combobox", { name: "分配操作" }),
+        "disable",
+      );
+      await user.click(revoke.getByRole("checkbox", { name: "选择 代码审查" }));
+      await user.click(revoke.getByRole("button", { name: "预览所选 · 1" }));
+      const remove = revoke.getByRole("button", { name: "确认执行 · 1" });
+      expect(remove).toBeDisabled();
+      await user.click(revoke.getByRole("checkbox", { name: "仅撤销预配置" }));
+      await user.click(remove);
+      await waitFor(() =>
+        expect(revoke.getByRole("button", { name: "完成" })).toBeVisible(),
+      );
+      expect(assign.mock.calls[1][1]).toMatchObject({
+        enabled: false,
+        target: "claude",
+        preconfigureOnly: true,
+      });
+      expect(revoke.getAllByText("已撤销预配置").length).toBeGreaterThan(0);
+      expect(revoke.queryByText(/已保存预配置/)).not.toBeInTheDocument();
+      expect(skills[0].apps.claude).toBe(false);
+      expect(skills[0].preconfiguredTargets).toEqual([]);
+      expect(getUndoToastsSnapshot()).toHaveLength(0);
+    },
+  );
 
   it("refuses conflict completion without emitting Undo Toast and allows read-only refresh", async () => {
     const user = userEvent.setup();
@@ -530,7 +578,7 @@ describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)
     await user.click(dialog.getByRole("checkbox", { name: "选择 same-name" }));
     await user.click(dialog.getByRole("button", { name: "预览所选 · 1" }));
     expect(dialog.getByRole("button", { name: "确认执行 · 0" })).toBeDisabled();
-    expect(dialog.getByText("所选条目已是目标状态，无需更改")).toBeVisible();
+    expect(dialog.getByText("已保存的配置相同，无需更改")).toBeVisible();
     expect(assign).not.toHaveBeenCalled();
 
     // Go back, select net-change item, lose response, close and reopen dialog -> lock persists.
@@ -577,3 +625,105 @@ describe("SkillsPage bulk assignment execution and reconciliation (#499 AC-1..4)
     expect(getUndoToastsSnapshot()[0]?.snapshotId).toBe(SNAPSHOT_ID);
   });
 });
+
+it("只接受完整来源版本和唯一的可分配预配置目标", () => {
+  const row = skillFixture("item", "测试", []);
+  expect(parseObservedInstalledSkills([row])).toEqual([row]);
+  for (const invalid of [
+    { sourceRevision: "a".repeat(63) },
+    { sourceRevision: "z".repeat(64) },
+    { sourceRevision: null },
+    { preconfiguredTargets: ["codex", "codex"] },
+    { preconfiguredTargets: ["unknown"] },
+    { preconfiguredTargets: "codex" },
+  ]) {
+    expect(() =>
+      parseObservedInstalledSkills([{ ...row, ...invalid }]),
+    ).toThrow();
+  }
+});
+
+it.each(["链接已核验", "链接未核验", "写前来源变化"] as const)(
+  "单项接管 Skill 会复核来源和回执，%s",
+  async (mode) => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed" });
+    const sourceRevision = "d".repeat(64);
+    let skill: InstalledSkill = {
+      ...skillFixture("skill", "测试接管", []),
+      path: "/samples/external/skill",
+      sourceRevision,
+      contentHash: undefined,
+    };
+    ports.skills.getInstalled = vi.fn(async () => [skill]);
+    const snapshotId = "11111111-1111-4111-8111-111111111111";
+    const assign = vi.fn(
+      async (
+        _kind: "skill.bulk" | "mcp.bulk" | "mcp.toggle",
+        args: BatchAssignmentMutationArgs,
+      ): Promise<BatchAssignmentMutationResponse> => {
+        skill = {
+          ...skill,
+          path: "/samples/managed/skill",
+          contentHash: "adopted",
+          sourceRevision: "a".repeat(64),
+          readOnlyTargets: ["codex"],
+          apps: createAssignments(["codex"]),
+        };
+        return {
+          contractVersion: 2,
+          snapshotId,
+          operationId: args.operationId,
+          submittedCount: 1,
+          confirmedNetChangedCount: 1,
+          pendingVerificationCount: 0,
+          conflictCount: 0,
+          failedCount: 0,
+          items: [
+            {
+              id: "skill",
+              status: "confirmed",
+              verifiedProjection: mode === "链接已核验",
+            },
+          ],
+        };
+      },
+    );
+    ports.changeSnapshots.assign = assign;
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillsPage />
+      </FeatureProvider>,
+    );
+    const toggle = await screen.findByRole("switch", {
+      name: "Codex Skill 分配",
+    });
+    if (mode === "写前来源变化")
+      skill = { ...skill, sourceRevision: "b".repeat(64) };
+    await user.click(toggle);
+    if (mode === "写前来源变化") {
+      expect(await screen.findByText(/配置已变化，未覆盖写入/)).toBeVisible();
+      expect(assign).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() => expect(toggle).toBeChecked());
+      expect(toggle).toBeDisabled();
+      expect(assign).toHaveBeenCalledWith(
+        "skill.bulk",
+        expect.objectContaining({
+          expectedVersions: { skill: sourceRevision },
+          expectedIdentities: {
+            skill: expect.objectContaining({ sourceRevision }),
+          },
+        }),
+      );
+    }
+    if (mode === "链接已核验") {
+      await waitFor(() =>
+        expect(getUndoToastsSnapshot()[0]?.snapshotId).toBe(snapshotId),
+      );
+    } else {
+      expect(getUndoToastsSnapshot()).toHaveLength(0);
+    }
+  },
+);
