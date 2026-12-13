@@ -5333,3 +5333,60 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn review499_configuration_observation_never_runs_an_interactive_shell_or_a_path_entry() {
+    const CHILD: &str = "FYAGENT_ISOLATED_CONFIGURATION_PROBE_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = std::path::PathBuf::from(root);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(configuration_cli_installed(
+            crate::services::external_agents::AgentCatalogId::ClaudeCode,
+        ));
+        assert!(!root.join("shell-ran").exists(), "unexpected login shell");
+        assert!(
+            !root.join("entry-ran").exists(),
+            "executed an untrusted path entry"
+        );
+        assert!(
+            !result,
+            "an empty directory or unrelated script is not an installation"
+        );
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let entry = root.join("claude");
+    std::fs::create_dir(&entry).unwrap();
+    std::fs::write(root.join(".zshrc"), "echo entered > \"$HOME/shell-ran\"\n").unwrap();
+    let run = || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("review499_configuration_observation_never_runs")
+            .env_clear()
+            .env(CHILD, root)
+            .env("ZDOTDIR", root)
+            .env("SHELL", "/bin/zsh")
+            .env("HOME", root)
+            .env("FYAGENT_TEST_HOME", root)
+            .env("PATH", root)
+            .output()
+            .unwrap()
+    };
+    let directory = run();
+    std::fs::remove_dir(&entry).unwrap();
+    std::fs::write(&entry, "#!/bin/sh\necho invoked > \"$HOME/entry-ran\"\n").unwrap();
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let unrelated = run();
+    for result in [directory, unrelated] {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+    }
+}

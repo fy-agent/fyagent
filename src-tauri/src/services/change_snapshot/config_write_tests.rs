@@ -707,3 +707,48 @@ fn prefs499_existing_editor_preserves_explicit_retained_file_even_if_installed_a
         json!(server)
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn prefs499_writer_and_assignment_contention_cannot_orphan_an_operation_id() {
+    use super::super::storage;
+    use crate::services::batch_toggle::{recorded::Request, BatchToggleOperation};
+    let (_home, state) = setup();
+    let path = mcp::live_config_path(McpTargetId::Codex).unwrap();
+    config::write_text_file(&path, "# prior\n").unwrap();
+    let old = preference_server();
+    state.db.save_mcp_server(&old).unwrap();
+    let request = Request {
+        operation_id: Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![BatchToggleOperation {
+            id: old.id.clone(),
+            target: "codex".into(),
+            enabled: true,
+            expected_identity: None,
+        }],
+        preconfigure_only: false,
+    };
+    let ticket = request.preview(&state).unwrap();
+    let first = storage::assignment_lease().unwrap();
+    let writer = storage::lease(&storage::directory()).unwrap();
+    let prior = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        drop(writer);
+        drop(first);
+    });
+    let result = request.execute(&state, &ticket);
+    prior.join().unwrap();
+    let receipt = result.unwrap();
+    assert_eq!(receipt.state, ItemState::Failed);
+    assert_eq!(request.execute(&state, &ticket).unwrap(), receipt);
+    assert_eq!(
+        lookup_operation(&request.operation_id).unwrap(),
+        Some(receipt)
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "# prior\n");
+    assert_eq!(
+        json!(state.db.get_mcp_server("managed").unwrap()),
+        json!(old)
+    );
+}
