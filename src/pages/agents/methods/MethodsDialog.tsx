@@ -94,7 +94,7 @@ export function MethodsDialog({
           trigger?.addEventListener(
             "focus",
             () =>
-              trigger.scrollIntoView?.({ block: "center", inline: "nearest" }),
+              trigger.scrollIntoView?.({ block: "nearest", inline: "nearest" }),
             { once: true },
           );
           setReplacement(null);
