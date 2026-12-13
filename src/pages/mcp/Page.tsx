@@ -14,6 +14,7 @@ import {
   type McpImportReport,
   type McpImportSourceId,
 } from "../../shared/features/mcp";
+import { currentMcpLaunchPlatform } from "../../shared/features/mcpLaunch";
 import { useFeatures } from "../../shared/features/provider";
 import {
   featureKeys,
@@ -105,6 +106,8 @@ import {
   isMcpExtendedTargetId,
   verifyExtendedMatrixValue,
 } from "./matrixReadback";
+import { matrixPermissionPreset } from "./matrixAudit";
+import { useMatrixDrift } from "./useMatrixDrift";
 import { sameSavedServer, saveNewServers } from "./saveChecked";
 import { ServerDetail } from "./ServerDetail";
 import { transportOf } from "./constants";
@@ -147,22 +150,27 @@ export function McpPage({
     ],
     [targetInstallStates],
   );
-  const matrixItems = useMemo<ResourceMatrixItem[]>(
-    () =>
-      servers.map((server) => ({
-        id: server.id,
-        name: server.name,
-        subtitle: [
-          server.id !== server.name ? server.id : null,
-          transportOf(server),
-        ]
-          .filter(Boolean)
-          .join(" · "),
-        identity: mcpMatrixIdentity(server),
-        apps: server.apps,
-      })),
-    [servers],
-  );
+  const reviewing = tab === "installed" && layoutMode === "matrix";
+  const drift = useMatrixDrift(reviewing, servers, ports.toolCatalog.readDrift);
+  const matrixItems = useMemo<ResourceMatrixItem[]>(() => {
+    const platform = currentMcpLaunchPlatform();
+    return servers.map((server) => ({
+      id: server.id,
+      name: server.name,
+      subtitle: [
+        server.id !== server.name ? server.id : null,
+        transportOf(server),
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      identity: mcpMatrixIdentity(server),
+      apps: server.apps,
+      permissionPreset: reviewing
+        ? matrixPermissionPreset(server, platform)
+        : "unknown",
+      auditDrift: drift.get(server.id) ?? "unknown",
+    }));
+  }, [servers, drift, reviewing]);
   const matrixPendingCount = useMemo(
     () =>
       resolvePendingMatrixChanges(matrixDraft, matrixItems, matrixTargets)

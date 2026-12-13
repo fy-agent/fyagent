@@ -73,3 +73,46 @@ it("矩阵按权限预设和本地变更筛选，不会探测或触发写入", a
   expect(ports.changeSnapshots.batchToggleMcpApp).not.toHaveBeenCalled();
   expect(document.body).not.toHaveTextContent("synthetic-marker");
 });
+
+it("目录记录暂不可用时仍可核对变化未知的绑定，不把它们当成已验证", async () => {
+  const user = userEvent.setup();
+  const ports = createBrowserFeaturePorts();
+  mockReadiness(ports, { codex: "installed" });
+  const gitee = findCatalogItem("gitee")!.build(
+    { token: "synthetic-marker", access: "readonly" },
+    ["codex"],
+    currentMcpLaunchPlatform(),
+  );
+  ports.mcp.getAll = vi.fn(async () => ({ gitee }));
+  ports.toolCatalog.readDrift = vi
+    .fn()
+    .mockRejectedValue(new Error("synthetic-marker"));
+  ports.toolCatalog.probe = vi.fn();
+  render(
+    <FeatureProvider ports={ports}>
+      <McpPage />
+    </FeatureProvider>,
+  );
+  await user.click(await screen.findByRole("button", { name: "分配矩阵" }));
+  const matrix = within(
+    await screen.findByTestId("resource-assignment-matrix"),
+  );
+  const filter = matrix.getByRole("combobox", { name: "权限与变化" });
+  await waitFor(() =>
+    expect(ports.toolCatalog.readDrift).toHaveBeenCalledWith(scope),
+  );
+  await user.selectOptions(filter, "只读预设");
+  expect(
+    matrix.getByRole("checkbox", { name: "Gitee MCP · Codex" }),
+  ).toBeChecked();
+  await user.selectOptions(filter, "变化待核对");
+  expect(
+    matrix.getByRole("checkbox", { name: "Gitee MCP · Codex" }),
+  ).toBeChecked();
+  await user.selectOptions(filter, "已变化");
+  expect(
+    matrix.queryByRole("checkbox", { name: "Gitee MCP · Codex" }),
+  ).toBeNull();
+  expect(document.body).not.toHaveTextContent("synthetic-marker");
+  expect(ports.toolCatalog.probe).not.toHaveBeenCalled();
+});

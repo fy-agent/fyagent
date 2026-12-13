@@ -147,7 +147,7 @@ const YUNXIAO_TOOLSETS: readonly McpInstallFieldOption[] = [
   { value: "packages", label: "制品" },
 ];
 
-const GITEE_READONLY_TOOLS = [
+export const GITEE_READONLY_TOOLS = [
   "list_user_repos",
   "get_file_content",
   "list_releases",
@@ -1536,15 +1536,20 @@ export function catalogSearchText(item: McpCatalogItem): string {
     .toLocaleLowerCase();
 }
 
-export function catalogRecipeIdentity(
+export function buildCatalogTemplateSpec(
   item: McpCatalogItem,
   platform: McpLaunchPlatform,
-): string {
-  if (!item.installable) {
-    return `listed:${item.id}`;
-  }
+  overrides?: McpInstallValues,
+): McpServerSpec {
   const placeholders: McpInstallValues = {};
   for (const field of item.fields) {
+    if (
+      overrides &&
+      Object.prototype.hasOwnProperty.call(overrides, field.key)
+    ) {
+      placeholders[field.key] = overrides[field.key];
+      continue;
+    }
     if (field.type === "multi-select") {
       placeholders[field.key] = field.options?.[0]
         ? [field.options[0].value]
@@ -1561,9 +1566,17 @@ export function catalogRecipeIdentity(
     }
     placeholders[field.key] = "placeholder";
   }
-  return mcpRecipeIdentity(
-    item.build(placeholders, ["claude"], platform).server,
-  );
+  return item.build(placeholders, ["claude"], platform).server;
+}
+
+export function catalogRecipeIdentity(
+  item: McpCatalogItem,
+  platform: McpLaunchPlatform,
+): string {
+  if (!item.installable) {
+    return `listed:${item.id}`;
+  }
+  return mcpRecipeIdentity(buildCatalogTemplateSpec(item, platform));
 }
 
 export function matchesCatalogRecipe(
