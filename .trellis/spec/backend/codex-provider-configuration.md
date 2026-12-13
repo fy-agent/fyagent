@@ -233,6 +233,12 @@ CODEX_WEBSOCKET_PROXY_MAY_BE_UNSUPPORTED
   digest requests invoke it zero times. A same-digest replay of a consumed v2
   plan returns the existing execution snapshot as an idempotent replay and
   likewise invokes the writer zero additional times.
+- Compare the active endpoint route as well as its origin before admitting a
+  change and on readback. Root and the standard API paths have closed labels.
+  For a custom route use a random alias kept in a bounded process-local map.
+  Paths, query credentials and lookup keys stay out of the public projection.
+  On cache loss a custom route cannot prove an earlier approval. Reject stale
+  previews and retain uncertain executions for review without replay.
 - When the target is the reserved Codex Quick Setup Provider, Change Plan must
   derive `target_projection_digest` from the **same pure targeted-patch
   projection** consumed by the real Quick Setup writer. The current live

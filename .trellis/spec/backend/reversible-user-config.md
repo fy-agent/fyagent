@@ -230,7 +230,12 @@ with other input must fail.
 - Pending heads block new previews, compatibility writes and undo. Keep
   interrupted entries visible beyond the usual 30 entries. A missing review
   index does not prove completion. Reconstruct only from a readable, bound
-  preimage. Preserve the block if the evidence is insufficient.
+  preimage. Preserve the block if the evidence is insufficient. Older MCP
+  flag and preference undo must also check this reservation and may proceed
+  only for independent services.
+- Include disabled backups of the captured external prompt text in the review.
+  When OpenCode changes its preferred file, resolve both allowed names from
+  native policy. Bind both sets of current bytes or leave the entry blocked.
 - Preview returns change indicators and an opaque process-bound review ID.
   Recheck current rows and bytes under the writer locks on explicit keep.
   That decision releases only this reservation and leaves the original outcome
