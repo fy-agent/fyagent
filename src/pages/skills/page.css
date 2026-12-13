@@ -24,6 +24,18 @@
   justify-content: flex-end;
 }
 
+/* A wrapped header can leave less than one button in the empty panel.
+   Let the whole page scroll only when the empty content needs that space. */
+.fy-skills-page:has(> .fy-feature-tab-panel > .fy-control-empty) {
+  overflow-y: auto;
+}
+
+.fy-skills-page
+  > .fy-feature-tab-panel[data-layout="workspace"]:has(> .fy-control-empty) {
+  min-height: max-content;
+  overflow: visible;
+}
+
 .fy-skills-page .fy-feature-toolbar > .fy-feature-tabs {
   flex-wrap: wrap;
   width: auto;

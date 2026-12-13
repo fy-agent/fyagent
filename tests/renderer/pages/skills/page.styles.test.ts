@@ -20,6 +20,15 @@ describe("Skills discovery page scroll", () => {
 });
 
 describe("Skills management layout", () => {
+  it("scrolls the header and empty panel together when actions wrap", () => {
+    expect(pageCss).toMatch(
+      /\.fy-skills-page:has\(\s*> \.fy-feature-tab-panel > \.fy-control-empty\s*\)\s*\{[^}]*overflow-y:\s*auto;/,
+    );
+    expect(pageCss).toMatch(
+      /\.fy-skills-page\s*> \.fy-feature-tab-panel\[data-layout="workspace"\]:has\(\s*> \.fy-control-empty\s*\)\s*\{[^}]*min-height:\s*max-content;[^}]*overflow:\s*visible;/,
+    );
+  });
+
   it("keeps the title above tabs/actions and balances the desktop three panes", () => {
     expect(pageSource).toMatch(
       /<header className="fy-feature-header">\s*<h1 className="fy-skills-page-title">Skills 管理<\/h1>\s*<FeatureTabs[\s\S]*?<div className="fy-feature-actions">/,
