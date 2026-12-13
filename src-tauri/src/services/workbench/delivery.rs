@@ -207,7 +207,7 @@ impl Workspace {
             || metric.interactive_at_ms > result.delivered_at_ms
             || metric.confirmed_at_ms < result.delivered_at_ms
             || metric.confirmed_at_ms > now().saturating_add(1000)
-            || self.review_head()?.value != Some(id)
+            || !self.is_current_result(id)?
         {
             return Err(Stale);
         }
@@ -267,14 +267,27 @@ impl Workspace {
         }))
     }
 
-    fn pending_review(&self, id: Uuid) -> Result<Option<ReviewState>> {
-        if let Some(current) = self.read_review(id)? {
-            return Ok(Some(current));
-        }
+    // Both review and draft recovery follow just the recorded fallback. A new
+    // successful task or a task with an unknown outcome supersedes the old one.
+    fn is_current_result(&self, id: Uuid) -> Result<bool> {
+        let Some(head) = self.review_head()?.value else {
+            return Ok(false);
+        };
+        Ok(head == id || self.fallback_review_id(head)? == Some(id))
+    }
+
+    fn fallback_review_id(&self, id: Uuid) -> Result<Option<Uuid>> {
         let record = store::read::<Option<Record>>(&self.entry(id))
             .map_err(storage)?
             .value
             .ok_or(Storage)?;
+        if record.action.project_id != self.id
+            || record.action.idempotency_key != id
+            || record.rewrite
+            || record.action.kind != ActionKind::Task
+        {
+            return Err(Storage);
+        }
         if record.observed(existing_journal().as_ref()) != Some(Receipt::Failed)
             && store::read::<Option<Uuid>>(&self.reviewed_key(id))
                 .map_err(storage)?
@@ -289,6 +302,16 @@ impl Workspace {
         if previous == id {
             return Err(Storage);
         }
+        Ok(Some(previous))
+    }
+
+    fn pending_review(&self, id: Uuid) -> Result<Option<ReviewState>> {
+        if let Some(current) = self.read_review(id)? {
+            return Ok(Some(current));
+        }
+        let Some(previous) = self.fallback_review_id(id)? else {
+            return Ok(None);
+        };
         // The fallback must have independent proof of a complete result. Do
         // not convert a missing acknowledgement to a successful delivery.
         let recovered = self.read_review(previous)?;
