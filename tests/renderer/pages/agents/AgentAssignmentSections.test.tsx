@@ -64,6 +64,9 @@ describe("AgentSkillsSection error reporting and recovery state", () => {
         },
       );
       ports.changeSnapshots.assign = assign;
+      ports.changeSnapshots.lookupAssignment = vi
+        .fn()
+        .mockRejectedValue(new Error("PRIVATE-SENTINEL"));
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
       });
@@ -97,9 +100,83 @@ describe("AgentSkillsSection error reporting and recovery state", () => {
         expect(screen.getByRole("button", { name: "刷新核对" })).toBeEnabled(),
       );
       expect(assign).toHaveBeenCalledTimes(1);
+      expect(ports.changeSnapshots.lookupAssignment).toHaveBeenCalledTimes(1);
+      expect(await screen.findByText(/只读核对失败/)).toBeVisible();
+      expect(document.body).toHaveTextContent(/锁定.*不会重复/);
+      expect(document.body).not.toHaveTextContent("PRIVATE-SENTINEL");
       expect(document.body).not.toHaveTextContent(
         /已在 Codex 中启用此 Skill|backend mutation rejected|权限不足|readback network timeout/,
       );
     },
   );
 });
+
+it.each(["切换分区后重进", "另一个 Skill 启用成功后"])(
+  "%s，核对结果显示本项冲突，不显示其他项的旧成功",
+  async (route) => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed" });
+    const other = { ...makeSkill(), id: "other", name: "Other" };
+    ports.skills.getInstalled = vi.fn(async () => [
+      makeSkill(),
+      structuredClone(other),
+    ]);
+    const assign = vi.fn<typeof ports.changeSnapshots.assign>(
+      async (_, args) => {
+        if (args.ids.includes("skill-test"))
+          throw new Error("PRIVATE-SENTINEL");
+        other.apps.codex = true;
+        return assignmentReceipt(args);
+      },
+    );
+    ports.changeSnapshots.assign = assign;
+    ports.changeSnapshots.pendingAssignments = vi.fn(async () => []);
+    ports.changeSnapshots.acknowledgeAssignment = vi.fn(async () => null);
+    ports.changeSnapshots.lookupAssignment = vi.fn(
+      async (operationId: string) => ({
+        operationId,
+        snapshotId: null,
+        submittedCount: 1,
+        confirmedNetChangedCount: 0,
+        pendingVerificationCount: 0,
+        conflictCount: 1,
+        failedCount: 0,
+        items: [{ id: "skill-test", status: "conflict" as const }],
+      }),
+    );
+    const mount = () =>
+      render(
+        <FeatureProvider ports={ports}>
+          <AgentSkillsSection entry={codexEntry} onOpenManagement={vi.fn()} />
+        </FeatureProvider>,
+      );
+    const view = mount();
+    await user.click(
+      await screen.findByRole("switch", { name: "在 Codex 中使用 Test Skill" }),
+    );
+    const verify = () => screen.getByRole("button", { name: "刷新核对" });
+    await waitFor(() => expect(verify()).toBeEnabled());
+    if (route === "切换分区后重进") {
+      view.unmount();
+      mount();
+    } else {
+      const otherSwitch = screen.getByRole("switch", {
+        name: "在 Codex 中使用 Other",
+      });
+      await user.click(otherSwitch);
+      await waitFor(() => expect(otherSwitch).toBeChecked());
+    }
+    await waitFor(() => expect(verify()).toBeEnabled());
+    await user.click(verify());
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "刷新核对" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(ports.changeSnapshots.lookupAssignment).toHaveBeenCalledTimes(1);
+    expect(assign).toHaveBeenCalledTimes(route === "切换分区后重进" ? 1 : 2);
+    expect(document.body).not.toHaveTextContent("已在 Codex 中启用此 Skill");
+    expect(screen.getByText(/核对完成.*配置已变化/)).toBeVisible();
+  },
+);

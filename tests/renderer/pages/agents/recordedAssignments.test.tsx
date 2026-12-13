@@ -1,4 +1,10 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -7,6 +13,8 @@ import {
   AgentSkillsSection,
 } from "@/pages/agents/AgentAssignmentSections";
 import { resetBulkAssignmentPendingLocks } from "@/shared/features/bulk-assignment";
+import { mcpAssignmentItem } from "@/shared/features/assignment-items";
+import { useAssignmentRecovery } from "@/shared/features/controls/useAssignmentRecovery";
 import type { PendingAssignment } from "@/shared/features/change-snapshots";
 import { resetUndoToastStore } from "@/shared/features/change-snapshots-ui/undoToastStore";
 import { PRODUCT_DIRECTORY } from "@/shared/features/directory";
@@ -72,15 +80,17 @@ function setup(kind: "mcp" | "skill") {
     assign,
   });
   const user = userEvent.setup();
-  const mount = async () => {
+  const mount = async (agent: "codex" | "workbuddy" = "codex") => {
     const Section = kind === "mcp" ? AgentMcpSection : AgentSkillsSection;
-    const entry = PRODUCT_DIRECTORY.find((item) => item.agentId === "codex")!;
+    const entry = PRODUCT_DIRECTORY.find((item) => item.agentId === agent)!;
     render(
       <FeatureProvider ports={ports}>
         <Section entry={entry} onOpenManagement={vi.fn()} />
       </FeatureProvider>,
     );
-    return screen.findByRole("switch", { name: "在 Codex 中使用 样例" });
+    return screen.findByRole("switch", {
+      name: "在 " + entry.displayName + " 中使用 样例",
+    });
   };
   return {
     user,
@@ -191,3 +201,134 @@ it.each(["mcp", "skill"] as const)(
     expect(toggle).not.toBeChecked();
   },
 );
+
+const trustDialog = { name: "需要在 WorkBuddy 中信任 MCP" };
+function setupWorkBuddy() {
+  const fixture = setup("mcp");
+  const { ports, pending, server, list } = fixture;
+  mockReadiness(ports, { workbuddy: "installed" });
+  pending.operations = [{ id: "alpha", target: "workbuddy", enabled: true }];
+  const confirm = () => {
+    pending.state = "confirmed";
+    pending.snapshotId = "77777777-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+    pending.changedIndices = [0];
+    server.apps.workbuddy = true;
+  };
+  const record = () =>
+    list.mockImplementation(async () => [structuredClone(pending)]);
+  return { ...fixture, confirm, record };
+}
+
+it("WorkBuddy 启用 MCP 丢回执，原单确认后提示信任，重复读取不重复提示", async () => {
+  const { mount, user, pending, assign, record, confirm, deliver } =
+    setupWorkBuddy();
+  assign.mockImplementation(async (_, args) => {
+    pending.operationId = args.operationId!;
+    record();
+    throw new Error("PRIVATE-SENTINEL");
+  });
+  deliver.mockRejectedValueOnce(new Error("PRIVATE-DELIVERY"));
+  const toggle = await mount("workbuddy");
+  await user.click(toggle);
+  const read = () => screen.findByRole("button", { name: "重新读取分配结果" });
+  const retry = await read();
+  expect(toggle).toBeDisabled();
+  expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument();
+  confirm();
+  await user.click(retry);
+  await waitFor(() => expect(deliver).toHaveBeenCalledExactlyOnceWith(pending));
+  expect(toggle).toBeChecked();
+  expect(await screen.findByRole("dialog", trustDialog)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "知道了" }));
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument(),
+  );
+  await user.click(await read());
+  await waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument();
+  expect(assign).toHaveBeenCalledTimes(1);
+  expect(document.body).not.toHaveTextContent("PRIVATE-");
+});
+
+it.each([
+  "启用",
+  "停用",
+  "仅预配置",
+  "确认时降级",
+  "未核实",
+  "失败",
+  "其他软件",
+  "只改变了另一软件",
+])("重开 WorkBuddy 只为实际已启用的 MCP 提示信任，%s", async (state) => {
+  const { mount, pending, server, ack, assign, confirm, record, deliver } =
+    setupWorkBuddy();
+  confirm();
+  if (state === "停用") {
+    pending.operations = [{ id: "alpha", target: "workbuddy", enabled: false }];
+    server.apps.workbuddy = false;
+  }
+  if (state === "仅预配置") {
+    pending.preconfigureOnly = true;
+    server.apps.workbuddy = false;
+    server.preconfiguredTargets = ["workbuddy"];
+  }
+  if (state === "确认时降级") {
+    ack.mockResolvedValue({
+      ...pending,
+      state: "conflict",
+      changedIndices: [],
+      snapshotId: null,
+    });
+  }
+  if (state === "未核实") server.apps.workbuddy = false;
+  if (state === "失败") {
+    pending.state = "failed";
+    pending.changedIndices = [];
+    pending.snapshotId = null;
+    server.apps.workbuddy = false;
+  }
+  if (state === "只改变了另一软件") {
+    pending.targetId = "mcp.bulk";
+    pending.operations.push({ id: "alpha", target: "codex", enabled: true });
+    pending.changedIndices = [1];
+    server.apps.codex = true;
+  }
+  if (state === "其他软件") {
+    pending.operations = [{ id: "alpha", target: "codex", enabled: true }];
+    server.apps.workbuddy = false;
+    server.apps.codex = true;
+  }
+  record();
+  await mount("workbuddy");
+  if (state === "未核实") {
+    await screen.findByRole("button", { name: "重新读取分配结果" });
+    expect(ack).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  } else {
+    await waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
+  }
+  if (state === "启用")
+    expect(await screen.findByRole("dialog", trustDialog)).toBeVisible();
+  else
+    expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument();
+  expect(assign).not.toHaveBeenCalled();
+});
+
+it("恢复后的界面提示失败不影响核对、交付和解锁", async () => {
+  const { ports, pending, server, confirm, record, ack, deliver } =
+    setupWorkBuddy();
+  confirm();
+  record();
+  const read = async () => [mcpAssignmentItem(server)];
+  const notify = vi.fn(() => {
+    throw new Error("PRIVATE-UI");
+  });
+  const { result } = renderHook(() =>
+    useAssignmentRecovery("MCP", ports.changeSnapshots, read, notify),
+  );
+  await waitFor(() => expect(deliver).toHaveBeenCalledExactlyOnceWith(pending));
+  expect(ack).toHaveBeenCalledTimes(1);
+  expect(notify).toHaveBeenCalledExactlyOnceWith(pending.operations);
+  expect(result.current.blocked).toBe(false);
+  expect(result.current.owns(pending.operationId)).toBe(false);
+});

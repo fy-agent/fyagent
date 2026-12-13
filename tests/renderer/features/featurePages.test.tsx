@@ -2634,7 +2634,10 @@ describe("Skills management", () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
     ports.skills.pickZip = vi.fn(async () => "C:/skills/review.zip");
-    const created = installedSkill("zip-skill", "Zip Skill");
+    const created = installedSkill("zip-skill", "Zip Skill", {
+      contentHash: "hash",
+      sourceRevision: "a".repeat(64),
+    });
     created.apps = createAssignments(["workbuddy"]);
     const installFromZip = vi.fn(async () => [created]);
     const toggleApp = vi.fn(async () => true);
@@ -2791,61 +2794,85 @@ describe("Skills management", () => {
     ).toBeVisible();
   });
 
-  it("never matches another author's Skill during SkillHub fallback when first target is skipped (P1-4)", async () => {
-    const user = userEvent.setup();
-    const ports = createBrowserFeaturePorts();
-    const otherAuthorsSkill = installedSkill(
-      "other-owner/shared-name/shared-name",
-      "Other Author Skill",
-      {
-        directory: "shared-name",
-        repoOwner: "other-author",
-        repoName: "shared-name",
-      },
-    );
-    ports.skills.getInstalled = vi.fn(async () => [otherAuthorsSkill]);
-    ports.skills.installSkillHub = vi.fn(async () => []);
-    const toggleApp = vi.fn(async () => true);
-    ports.skills.toggleApp = toggleApp;
-    ports.skills.searchSkillHub = async () => ({
-      query: "",
-      totalCount: 1,
-      skills: [
+  it.each(["other-author", "skillhub.cn"])(
+    "does not use a list entry from %s instead of a missing SkillHub install receipt (P1-4)",
+    async (owner) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      const otherAuthorsSkill = installedSkill(
+        "other-owner/shared-name/shared-name",
+        "Other Author Skill",
         {
-          ...marketSkill(),
-          key: "skillhub:shared-name",
-          slug: "shared-name",
-          name: "Official Shared Skill",
           directory: "shared-name",
-          repoOwner: "skillhub.cn",
+          repoOwner: "other-author",
+          contentHash: "hash",
+          sourceRevision: "a".repeat(64),
+          apps: createAssignments(["claude"]),
           repoName: "shared-name",
         },
-      ],
-    });
+      );
+      ports.skills.getInstalled = vi.fn(async () => [otherAuthorsSkill]);
+      ports.skills.installSkillHub = vi.fn(async () => {
+        if (owner === "skillhub.cn")
+          ports.skills.getInstalled = vi.fn(async () => [
+            {
+              ...otherAuthorsSkill,
+              id: "skillhub:shared-name",
+              repoOwner: owner,
+              name: "Official Shared Skill",
+            },
+          ]);
+        return [];
+      });
+      const assign = vi.fn<typeof ports.changeSnapshots.assign>();
+      ports.changeSnapshots.assign = assign;
+      const toggleApp = vi.fn(async () => true);
+      ports.skills.toggleApp = toggleApp;
+      ports.skills.searchSkillHub = async () => ({
+        query: "",
+        totalCount: 1,
+        skills: [
+          {
+            ...marketSkill(),
+            key: "skillhub:shared-name",
+            slug: "shared-name",
+            name: "Official Shared Skill",
+            directory: "shared-name",
+            repoOwner: "skillhub.cn",
+            repoName: "shared-name",
+          },
+        ],
+      });
 
-    renderFeature(<SkillsPage />, ports);
-    await screen.findByRole("heading", { name: "Other Author Skill" });
-    await user.click(screen.getByRole("tab", { name: "发现" }));
-    await user.click(await screen.findByRole("button", { name: "安装" }));
-    const picker = await screen.findByRole("dialog", {
-      name: "安装 Official Shared Skill",
-    });
-    await user.click(
-      within(picker).getByRole("checkbox", { name: "OpenCode" }),
-    );
-    await user.click(within(picker).getByRole("button", { name: "安装" }));
+      renderFeature(<SkillsPage />, ports);
+      await screen.findByRole("heading", { name: "Other Author Skill" });
+      await user.click(screen.getByRole("tab", { name: "发现" }));
+      await user.click(await screen.findByRole("button", { name: "安装" }));
+      const picker = await screen.findByRole("dialog", {
+        name: "安装 Official Shared Skill",
+      });
+      await user.click(
+        within(picker).getByRole("checkbox", { name: "OpenCode" }),
+      );
+      mockReadiness(ports, {
+        "claude-code": "installed",
+        opencode: "installed",
+      });
+      await user.click(within(picker).getByRole("button", { name: "安装" }));
 
-    await waitFor(() =>
-      expect(ports.skills.installSkillHub).toHaveBeenCalledWith(
-        "shared-name",
-        "claude",
-      ),
-    );
-    expect(toggleApp).not.toHaveBeenCalled();
-    expect(
-      await screen.findByText(/首目标已存在同名目录或未返回新安装的 Skill/),
-    ).toBeVisible();
-  });
+      await waitFor(() =>
+        expect(ports.skills.installSkillHub).toHaveBeenCalledWith(
+          "shared-name",
+          "claude",
+        ),
+      );
+      expect(toggleApp).not.toHaveBeenCalled();
+      expect(assign).not.toHaveBeenCalled();
+      expect(
+        await screen.findByText(/首目标已存在同名目录或未返回新安装的 Skill/),
+      ).toBeVisible();
+    },
+  );
 
   it("reports skipped ZIP installs honestly instead of claiming success (P2-5)", async () => {
     const user = userEvent.setup();
