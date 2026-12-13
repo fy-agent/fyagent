@@ -105,6 +105,17 @@ impl Cipher {
     }
 
     fn read(handle: &SecretHandle) -> Result<Self, AppError> {
+        #[cfg(test)]
+        if let Some(home) = ASSIGNMENT_TEST_HOME.get() {
+            // A synthetic key scoped to the fixture and its randomly allocated
+            // handle. No external keystore or persisted test key is involved.
+            let input = serde_json::to_vec(&("test-only", home, handle)).map_err(|_| invalid())?;
+            let raw = Sha256::digest(input);
+            let binding = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &raw);
+            return UnboundKey::new(&AES_256_GCM, &raw)
+                .map(|key| Self(LessSafeKey::new(key), binding))
+                .map_err(|_| invalid());
+        }
         secrets()
             .with_material(
                 handle,

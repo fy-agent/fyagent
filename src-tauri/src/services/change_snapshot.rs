@@ -40,6 +40,25 @@ pub(crate) use undo::{
     assignment_current, undo, undo_reviewed, SnapshotDomain, UndoChangeSnapshotResult,
 };
 
+// Explicitly registered by a single test subprocess. Unrelated unit tests
+// keep their own process-local history and in-memory credential backend.
+#[cfg(test)]
+static ASSIGNMENT_TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn register_assignment_test_home(home: &Path) -> std::io::Result<()> {
+    let root = home.canonicalize()?;
+    let tmp = std::env::temp_dir().canonicalize()?;
+    if !home.is_absolute() || !root.is_dir() || root == tmp || !root.starts_with(tmp) {
+        return Err(std::io::Error::other(
+            "expected an isolated process fixture",
+        ));
+    }
+    ASSIGNMENT_TEST_HOME
+        .set(root)
+        .map_err(|_| std::io::Error::other("process fixture already set"))
+}
+
 static TRANSACTION: Mutex<()> = Mutex::new(());
 pub(crate) fn transaction_lock() -> Result<MutexGuard<'static, ()>, AppError> {
     TRANSACTION

@@ -6,6 +6,9 @@ use std::io::Read;
 pub(super) fn directory() -> PathBuf {
     #[cfg(test)]
     {
+        if let Some(home) = ASSIGNMENT_TEST_HOME.get() {
+            return home.join("process-fixture-history");
+        }
         static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         ROOT.get_or_init(|| tempfile::tempdir().expect("private test history"))
             .path()
