@@ -41,6 +41,7 @@ export interface BatchToggleOperation {
 }
 
 export interface BatchToggleAssignmentArgs {
+  operationId?: string;
   ids?: string[];
   target?: ChangeSnapshotBatchTarget;
   enabled?: boolean;
@@ -65,7 +66,22 @@ export interface LegacyCleanupReceipt {
   removedFiles: number;
 }
 export type AssignmentKind = "mcp.bulk" | "mcp.toggle" | "skill.bulk";
+export interface PendingAssignment {
+  operationId: string;
+  targetId: AssignmentKind;
+  operations: BatchToggleOperation[];
+  preconfigureOnly: boolean;
+  state:
+    | "confirmed"
+    | "unchanged"
+    | "conflict"
+    | "failed"
+    | "pending_verification";
+  snapshotId: string | null;
+}
 export interface ChangeSnapshotsPort {
+  pendingAssignments(kind: "mcp" | "skill"): Promise<PendingAssignment[]>;
+  acknowledgeAssignment(operationId: string): Promise<void>;
   verifyAssignment(
     targetId: AssignmentKind,
     args: BatchAssignmentMutationArgs,
