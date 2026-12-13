@@ -1948,6 +1948,7 @@ mod tests {
     }
     mod upgrade_backup_tests {
         include!("backup/upgrade_backup_tests.rs");
+        include!("backup/upgrade_atomic_tests.rs");
     }
     mod fde_restore_tests {
         include!("fde_restore_tests.rs");
