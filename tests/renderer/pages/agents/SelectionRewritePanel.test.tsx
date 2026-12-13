@@ -163,6 +163,22 @@ describe("工作台划词改写", () => {
       expect(fn).not.toHaveBeenCalled();
   });
 
+  it("AC-5B 正文获得焦点后只按最近边界显示，不触发选区预览", async () => {
+    const port = ports();
+    render(<SelectionRewritePanel port={port} />);
+    const body = await screen.findByDisplayValue<HTMLTextAreaElement>(text);
+    const reveal = vi.fn();
+    body.scrollIntoView = reveal;
+    body.focus();
+    expect(reveal).toHaveBeenCalledExactlyOnceWith({
+      block: "nearest",
+      inline: "nearest",
+    });
+    expect(body).toHaveFocus();
+    expect(port.prepare).not.toHaveBeenCalled();
+    expect(port.generate).not.toHaveBeenCalled();
+  });
+
   it("AC-5B 预览后正文变成受保护输入，不能重新读取或发送", async () => {
     const port = ports();
     const { body, user } = await open(port);

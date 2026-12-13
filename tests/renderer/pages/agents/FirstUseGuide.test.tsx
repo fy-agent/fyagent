@@ -723,6 +723,59 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     for (const call of forbiddenCalls) expect(call).not.toHaveBeenCalled();
   });
 
+  it.each(["键盘", "指针", "焦点已移开"])(
+    "AC-5D %s打开官方链接后，仅在键盘仍停留于入口时就近显示回执",
+    async (mode) => {
+      const gate = deferred<void>();
+      vi.mocked(ports.settings.openExternal).mockReturnValue(gate.promise);
+      renderGuide();
+      const link = await screen.findByRole("button", {
+        name: "Codex 官方下载",
+      });
+      const draft = screen.getByRole("textbox", { name: /任务内容/ });
+      const card = link.closest("article")!;
+      const previous = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        "scrollIntoView",
+      );
+      const reveal = vi.fn();
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+        configurable: true,
+        value: reveal,
+      });
+      try {
+        link.focus();
+        fireEvent.click(link, { detail: mode === "指针" ? 1 : 0 });
+        if (mode === "焦点已移开") draft.focus();
+        reveal.mockClear();
+        await act(async () => gate.resolve());
+        const status = await screen.findByText(/已完成官方引导/);
+        if (mode === "键盘") {
+          expect(card).toContainElement(status);
+          expect(reveal).toHaveBeenCalledExactlyOnceWith({
+            block: "nearest",
+            inline: "nearest",
+          });
+          expect(reveal.mock.contexts[0]).toBe(status);
+          expect(link).toHaveFocus();
+        } else {
+          expect(reveal).not.toHaveBeenCalled();
+          if (mode === "焦点已移开") expect(draft).toHaveFocus();
+          else expect(card).not.toContainElement(status);
+        }
+        expect(ports.settings.openExternal).toHaveBeenCalledTimes(1);
+      } finally {
+        if (previous)
+          Object.defineProperty(
+            HTMLElement.prototype,
+            "scrollIntoView",
+            previous,
+          );
+        else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+      }
+    },
+  );
+
   it("AC-5D 打开官方链接失败时不误报已完成，也不启动安装", async () => {
     const install = vi.spyOn(ports.agentInstallReadiness, "startAction");
     vi.mocked(ports.settings.openExternal).mockRejectedValueOnce(new Error());

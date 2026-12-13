@@ -1,4 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
 
 import { getAgentBrand } from "../../../shared/assets/agents";
 import { resolveAgentSourceLinks } from "../../../shared/features/agents";
@@ -20,6 +27,17 @@ export interface FirstUseOfficialHandoffProps {
   disabled: boolean;
   onHandoffTriggered: () => void;
   onRescan: () => void;
+}
+
+type KeyboardOrigin = { agentId: AgentCatalogId; button: HTMLButtonElement };
+
+function keyboardOrigin(
+  event: MouseEvent<HTMLButtonElement>,
+  agentId: AgentCatalogId,
+): KeyboardOrigin | null {
+  return event.detail === 0 && event.currentTarget === document.activeElement
+    ? { agentId, button: event.currentTarget }
+    : null;
 }
 
 function orderedHandoffEntries(
@@ -53,6 +71,16 @@ export function FirstUseOfficialHandoff({
   );
   const [copyError, setCopyError] = useState<string | null>(null);
   const ordered = orderedHandoffEntries(entries);
+  const linkOrigin = useRef<KeyboardOrigin | null>(null);
+  const [resultOrigin, setResultOrigin] = useState<KeyboardOrigin | null>(null);
+  useLayoutEffect(() => {
+    // Reveal only this action's result, never follow a user who has moved on.
+    if (resultOrigin?.button !== document.activeElement) return;
+    resultOrigin.button
+      .closest("article")
+      ?.querySelector<HTMLElement>('[role="status"], [role="alert"]')
+      ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [resultOrigin]);
   // Leaving the guide or starting a newer scan retires pending handoffs.
   const session = useMemo(
     () => (disabled || isProbing ? null : Symbol()),
@@ -64,6 +92,7 @@ export function FirstUseOfficialHandoff({
     current.current = session;
     return () => {
       current.current = null;
+      linkOrigin.current = null;
     };
   }, [session]);
   const isCurrent = () => session !== null && current.current === session;
@@ -78,6 +107,7 @@ export function FirstUseOfficialHandoff({
     agentId: AgentCatalogId,
     displayName: string,
     command: string,
+    origin: KeyboardOrigin | null,
   ) => {
     if (!isCurrent() || copying.current === session) return;
     copying.current = session;
@@ -88,10 +118,12 @@ export function FirstUseOfficialHandoff({
       }
       await navigator.clipboard.writeText(command);
       if (!isCurrent()) return;
+      setResultOrigin(origin);
       setCopiedAgentId(agentId);
       onHandoffTriggered();
     } catch {
       if (!isCurrent()) return;
+      setResultOrigin(origin);
       setCopyError(
         `暂时无法自动复制 ${displayName} 的安装命令，请手动选中命令文本复制。`,
       );
@@ -99,6 +131,15 @@ export function FirstUseOfficialHandoff({
       if (copying.current === session) copying.current = null;
     }
   };
+
+  const feedback = copyError ? (
+    <InlineNotice tone="error">{copyError}</InlineNotice>
+  ) : awaitingReturn ? (
+    <InlineNotice tone="info">
+      已完成官方引导跳转或复制命令。完成安装后切回 FyAgent
+      会自动复扫；安装完成不代表模型已就绪，届时会继续引导接通账号或模型，且保留你的草稿原文。
+    </InlineNotice>
+  ) : null;
 
   return (
     <section className="fy-first-use-handoff" aria-label="官方获取与安装引导">
@@ -114,14 +155,7 @@ export function FirstUseOfficialHandoff({
         </Button>
       </div>
 
-      {awaitingReturn ? (
-        <InlineNotice tone="info">
-          已完成官方引导跳转或复制命令。完成安装后切回 FyAgent
-          会自动复扫；安装完成不代表模型已就绪，届时会继续引导接通账号或模型，且保留你的草稿原文。
-        </InlineNotice>
-      ) : null}
-
-      {copyError ? <InlineNotice tone="error">{copyError}</InlineNotice> : null}
+      {!resultOrigin && feedback}
 
       <div className="fy-first-use-handoff-list">
         {ordered.map((entry) => {
@@ -153,8 +187,14 @@ export function FirstUseOfficialHandoff({
                   <span>
                     <ExternalLinkButton
                       url={primaryLink.url}
+                      onClickCapture={(event) => {
+                        linkOrigin.current = keyboardOrigin(event, entry.id);
+                      }}
                       onOpened={() => {
-                        if (isCurrent()) onHandoffTriggered();
+                        if (!isCurrent()) return;
+                        setResultOrigin(linkOrigin.current);
+                        setCopyError(null);
+                        onHandoffTriggered();
                       }}
                       disabled={disabled || isProbing}
                       className="fy-first-use-handoff-link"
@@ -172,11 +212,12 @@ export function FirstUseOfficialHandoff({
                     <Button
                       disabled={disabled || isProbing}
                       aria-label={`复制 ${entry.displayName} 官方安装命令`}
-                      onClick={() =>
+                      onClick={(event) =>
                         void handleCopyCommand(
                           entry.id,
                           entry.displayName,
                           cliCommand.command,
+                          keyboardOrigin(event, entry.id),
                         )
                       }
                     >
@@ -188,6 +229,7 @@ export function FirstUseOfficialHandoff({
                   </div>
                 ) : null}
               </div>
+              {resultOrigin?.agentId === entry.id && feedback}
             </article>
           );
         })}

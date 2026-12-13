@@ -458,6 +458,13 @@ export function SelectionRewritePanel({
           spellCheck={false}
           readOnly={paused}
           placeholder="输入正文，再选中要改写的文字"
+          onFocus={({ currentTarget }) => {
+            if (visible)
+              currentTarget.scrollIntoView?.({
+                block: "nearest",
+                inline: "nearest",
+              });
+          }}
           onCompositionStart={() => {
             composing.current = true;
             invalidate();
