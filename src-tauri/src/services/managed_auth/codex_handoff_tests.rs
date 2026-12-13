@@ -1562,3 +1562,57 @@ fn codex_handoff_lost_receipt_then_original_file_retries_retirement_without_reac
     assert_eq!(b.status, CredentialStatus::RequiresReauth);
     assert!(fence::require(&f.service.secrets, &b, GrantState::Suspended).is_ok());
 }
+
+#[test]
+fn codex_drift_unverified_reapply_target_requires_reauth_without_external_logout() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let external = f.replace_externally();
+
+    // Match a separate account saved after confirming a login without member evidence.
+    let mut input = native_input("unverified-target", RefreshOwner::Fyagent);
+    input.provider_tenant = format!("unverified-v2:{}", uuid::Uuid::new_v4());
+    let id = stable_identity_id(
+        input.provider,
+        &input.provider_subject,
+        &input.provider_tenant,
+    );
+    input.legacy_account_id = format!("{}:{id}", input.purpose.as_str());
+    let saved = f.service.provision_confirmed_grant(None, input).unwrap();
+    let verified = f
+        .service
+        .provision_confirmed_grant(None, team_grant("verified", RefreshOwner::Fyagent))
+        .unwrap();
+    let overview = f.service.overview();
+    let selected = overview
+        .accounts
+        .iter()
+        .find(|account| account.account_id == saved.identity_id)
+        .unwrap();
+    assert_eq!(selected.provider, ManagedAuthProvider::Openai);
+    assert_eq!(selected.health, ManagedAuthHealth::Ready);
+    assert!(selected.billing_identity.is_none());
+
+    // Isolate target eligibility from an actual change to the external login.
+    let mut request = f.drift_request(true);
+    request.account_id = Some(verified.identity_id);
+    assert!(
+        f.service
+            .preview_connection_action(&request)
+            .unwrap()
+            .can_apply
+    );
+    request.account_id = Some(selected.account_id.clone());
+    let refusal = f.service.preview_connection_action(&request).err();
+    assert!(std::fs::read(auth_path_in(&f.service.codex_home())).unwrap() == external);
+    assert_eq!(f.codex_connection().revision, request.expected_revision);
+    let bound = f.credential(&f.target.credential);
+    assert_eq!(bound.refresh_owner, RefreshOwner::CodexNative);
+    assert_eq!(bound.status, CredentialStatus::Ready);
+    assert!(fence::require(&f.service.secrets, &bound, GrantState::Active).is_ok());
+    assert_eq!(f.credential(&saved).refresh_owner, RefreshOwner::Fyagent);
+    assert_eq!(
+        refusal.map(|error| error.reason_code),
+        Some(ManagedAuthReasonCode::RequiresReauth)
+    );
+}
