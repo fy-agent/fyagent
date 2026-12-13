@@ -273,9 +273,20 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 .is_some_and(|time| time > chrono::Utc::now().timestamp());
             if joined || cooling {
                 if let Some(row) = rows.iter().find(|row| reading.matches(row)) {
-                    fence::require(&self.secrets, &row.credential, GrantState::Active)
-                        .map_err(ManagedAuthErrorDto::from_core)?;
-                    return Ok(reading.quota.clone());
+                    // An expired access backoff still requires renewal, but it
+                    // cannot shorten the independent server quota Retry-After.
+                    match fence::read_state(&self.secrets, &row.credential)
+                        .map_err(ManagedAuthErrorDto::from_core)?
+                    {
+                        GrantState::Active => return Ok(reading.quota.clone()),
+                        GrantState::Cooling { .. } if cooling => return Ok(reading.quota.clone()),
+                        GrantState::Cooling { .. } => {}
+                        _ => {
+                            return Err(ManagedAuthErrorDto::from_core(
+                                ManagedAuthCoreError::Conflict,
+                            ))
+                        }
+                    }
                 }
             }
         }

@@ -583,14 +583,18 @@ fn manual_resume_only_clears_local_backoff_for_the_reviewed_attempt() {
         account_id: None,
     };
     service.apply_connection_action(&request, None).unwrap();
-    fence::require(&service.secrets, &credential, GrantState::Active).unwrap();
+    let resumed = fence::read_state(&service.secrets, &credential).unwrap();
+    assert!(
+        matches!(resumed, GrantState::Cooling{retry_at,attempts:2,server:false} if retry_at<=chrono::Utc::now().timestamp())
+    );
+    assert!(service.apply_connection_action(&request, None).is_err());
     let limited = GrantState::Cooling {
         retry_at: chrono::Utc::now().timestamp() + 3600,
         attempts: 0,
         server: true,
     };
     service
-        .publish_grant_state(&credential, GrantState::Active, limited)
+        .publish_grant_state(&credential, resumed, limited)
         .unwrap();
     assert!(service.apply_connection_action(&request, None).is_err());
     fence::require(&service.secrets, &credential, limited).unwrap();
