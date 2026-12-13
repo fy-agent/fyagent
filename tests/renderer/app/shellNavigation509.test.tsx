@@ -610,6 +610,62 @@ describe("#509 3-navigation shell, zero-write legacy routes, and safe #515 comma
     view.unmount();
   });
 
+  it("keeps focus inside the compact menu until its inert controls become usable", async () => {
+    const user = userEvent.setup();
+    const restoreCompact = mockMediaQuery((q) =>
+      q.includes("max-width: 640px"),
+    );
+    const animate = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      "animate",
+    );
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    // WebKit exposes native animations and refuses focus inside inert content.
+    // Drawers settle in a microtask even though they skip the entry animation.
+    Object.defineProperty(Element.prototype, "animate", {
+      configurable: true,
+      value: vi.fn(),
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 440, 280),
+    );
+    const focus = HTMLElement.prototype.focus;
+    vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (
+      this: HTMLElement,
+      options?: FocusOptions,
+    ) {
+      if (!this.closest("[inert]")) focus.call(this, options);
+    });
+    try {
+      const { router, view } = renderApp(["/workbench"]);
+      await screen.findByTestId("sessions-page");
+      const trigger = screen.getByTestId("compact-nav-menu-trigger");
+      trigger.focus();
+      await user.keyboard("{Enter}");
+      const menu = await screen.findByRole("dialog", { name: "主导航" });
+      await waitFor(() =>
+        expect(menu).toHaveAttribute("data-motion-settled", "true"),
+      );
+      expect(within(menu).getByRole("link", { name: "工作台" })).toHaveFocus();
+      await user.keyboard("{ArrowDown}{Escape}");
+      await waitFor(() => expect(trigger).toHaveFocus());
+      await user.keyboard("{Enter}");
+      await waitFor(() =>
+        expect(screen.getByRole("link", { name: "工作台" })).toHaveFocus(),
+      );
+      await user.keyboard("{ArrowDown}{Enter}");
+      await waitFor(() =>
+        expect(router.state.location.pathname).toBe("/knowledge/instructions"),
+      );
+      view.unmount();
+    } finally {
+      restoreCompact();
+      vi.unstubAllGlobals();
+      if (animate) Object.defineProperty(Element.prototype, "animate", animate);
+      else Reflect.deleteProperty(Element.prototype, "animate");
+    }
+  });
+
   it("focuses the active nav link on compact-menu open for immediate keyboard navigation and auto-closes when leaving 200% zoom", async () => {
     const user = userEvent.setup();
     const media = createMutableMediaQuery(

@@ -392,7 +392,7 @@ function DialogLayer({
               document.activeElement;
             if (focused instanceof HTMLElement && focused !== document.body)
               restoreFocusRef.current = focused;
-            if (nativeAnimation && !reduce && presentation !== "drawer") {
+            if (nativeAnimation && !reduce) {
               event.preventDefault();
               contentRef.current?.focus({ preventScroll: true });
             } else {
