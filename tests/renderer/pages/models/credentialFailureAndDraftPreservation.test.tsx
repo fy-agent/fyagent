@@ -550,92 +550,121 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
       assertSecretNotLeaked(getQueryClient(), "sk-concurrent-edit-rev2");
     });
 
-    it("preserves Claude API key on unknown, reread failure, and reread mismatch, and keeps Grok Build key on rollback_failed or reread mismatch", async () => {
-      const user = userEvent.setup();
-      const secret = "sk-claude-keep-771";
-      const ports = createBrowserFeaturePorts();
-      let summaryCall = 0;
-      ports.providers.getSummary = vi.fn(async () => {
-        summaryCall += 1;
-        return {
-          providers: {},
-          currentId: summaryCall === 1 ? "" : "wrong-provider",
+    it.each(["different ID", "same-ID drift"])(
+      "keeps Claude and Grok Build drafts after %s",
+      async (mismatch) => {
+        function reread(target: "claude" | "grokbuild") {
+          const id = QUICK_SETUP_PROVIDER_IDS[target];
+          return {
+            providers: {
+              [id]: {
+                id,
+                name: "FyAgent",
+                connection: {
+                  baseUrl:
+                    target === "claude"
+                      ? "https://claude.example"
+                      : "https://grok.example/v1",
+                  modelId: "unexpected-model",
+                  protocol:
+                    target === "claude"
+                      ? ("anthropic" as const)
+                      : ("responses" as const),
+                },
+              },
+            },
+            currentId: mismatch === "same-ID drift" ? id : "another-source",
+            writeTargets: [...WRITE_TARGETS],
+          };
+        }
+        const user = userEvent.setup();
+        const secret = "sk-claude-keep-771";
+        const ports = createBrowserFeaturePorts();
+        let summaryCall = 0;
+        ports.providers.getSummary = vi.fn(async () => {
+          summaryCall += 1;
+          if (summaryCall > 1) return reread("claude");
+          return {
+            providers: {},
+            currentId: "",
+            writeTargets: [...WRITE_TARGETS],
+          };
+        });
+        ports.providers.previewClaudeQuickSetup = vi.fn(async () => ({
+          contractVersion: 1 as const,
+          previewId: CLAUDE_PREVIEW_ID,
           writeTargets: [...WRITE_TARGETS],
-        };
-      });
-      ports.providers.previewClaudeQuickSetup = vi.fn(async () => ({
-        contractVersion: 1 as const,
-        previewId: CLAUDE_PREVIEW_ID,
-        writeTargets: [...WRITE_TARGETS],
-        preservedPaths: [],
-      }));
-      ports.providers.applyClaudeQuickSetupPreview = vi.fn(
-        async (): Promise<ClaudeQuickSetupOutcome> => ({
+          preservedPaths: [],
+        }));
+        ports.providers.applyClaudeQuickSetupPreview = vi.fn(
+          async (): Promise<ClaudeQuickSetupOutcome> => ({
+            snapshotId: SNAPSHOT_ID,
+            contractVersion: 1,
+            overall: "applied",
+            providerState: "applied",
+            files: [
+              { target: "claude_settings", state: "applied" },
+              { target: "claude_mcp", state: "applied" },
+            ],
+          }),
+        );
+
+        const { getQueryClient, unmount } = renderModels(ports, "claude");
+        await screen.findByRole("heading", { name: "Claude Code" });
+        await user.type(
+          screen.getByLabelText("服务地址"),
+          "https://claude.example",
+        );
+        await user.type(screen.getByLabelText("API Key"), secret);
+        await user.type(screen.getByLabelText("模型 ID"), "claude-sonnet-4-6");
+        await user.click(
+          screen.getByRole("button", { name: "保存并设为当前配置" }),
+        );
+
+        await waitFor(() =>
+          expect(ports.providers.getSummary).toHaveBeenCalledTimes(2),
+        );
+        await screen.findByText("模型设置已保存，待确认");
+        expect(screen.getByLabelText("API Key")).toHaveValue(secret);
+        assertSecretNotLeaked(getQueryClient(), secret);
+        unmount();
+
+        // Grok Build reread mismatch also preserves API key and withholds undo toast
+        const grokSecret = "sk-grok-keep-772";
+        const grokPorts = createBrowserFeaturePorts();
+        let grokCalls = 0;
+        grokPorts.providers.getSummary = vi.fn(async () =>
+          ++grokCalls === 1
+            ? { providers: {}, currentId: "", writeTargets: [...WRITE_TARGETS] }
+            : reread("grokbuild"),
+        );
+        grokPorts.providers.applyQuickSetupWithResult = vi.fn(async () => ({
+          app: "grokbuild" as const,
+          liveConfigChanged: true,
           snapshotId: SNAPSHOT_ID,
-          contractVersion: 1,
-          overall: "applied",
-          providerState: "applied",
-          files: [
-            { target: "claude_settings", state: "applied" },
-            { target: "claude_mcp", state: "applied" },
-          ],
-        }),
-      );
-
-      const { getQueryClient, unmount } = renderModels(ports, "claude");
-      await screen.findByRole("heading", { name: "Claude Code" });
-      await user.type(
-        screen.getByLabelText("服务地址"),
-        "https://claude.example",
-      );
-      await user.type(screen.getByLabelText("API Key"), secret);
-      await user.type(screen.getByLabelText("模型 ID"), "claude-sonnet-4-6");
-      await user.click(
-        screen.getByRole("button", { name: "保存并设为当前配置" }),
-      );
-
-      await waitFor(() =>
-        expect(ports.providers.getSummary).toHaveBeenCalledTimes(2),
-      );
-      // Readback currentId did not match -> API key MUST remain intact
-      expect(screen.getByLabelText("API Key")).toHaveValue(secret);
-      assertSecretNotLeaked(getQueryClient(), secret);
-      unmount();
-
-      // Grok Build reread mismatch also preserves API key and withholds undo toast
-      const grokSecret = "sk-grok-keep-772";
-      const grokPorts = createBrowserFeaturePorts();
-      grokPorts.providers.getSummary = vi.fn(async () => ({
-        providers: {},
-        currentId: "wrong-grok-provider",
-        writeTargets: [...WRITE_TARGETS],
-      }));
-      grokPorts.providers.applyQuickSetupWithResult = vi.fn(async () => ({
-        app: "grokbuild" as const,
-        liveConfigChanged: true,
-        snapshotId: SNAPSHOT_ID,
-        value: {
-          warnings: [],
-        },
-        warningCodes: [],
-      }));
-      const grokView = renderModels(grokPorts, "grokbuild");
-      await screen.findByRole("heading", { name: "Grok Build" });
-      await user.type(
-        screen.getByLabelText("服务地址"),
-        "https://grok.example/v1",
-      );
-      await user.type(screen.getByLabelText("API Key"), grokSecret);
-      await user.type(screen.getByLabelText("模型 ID"), "grok-4");
-      await user.click(
-        screen.getByRole("button", { name: "保存并设为当前配置" }),
-      );
-      expect(await screen.findByText("模型设置已保存，待确认")).toBeVisible();
-      expect(screen.getByLabelText("API Key")).toHaveValue(grokSecret);
-      expect(getUndoToastsSnapshot()).toEqual([]);
-      assertSecretNotLeaked(grokView.getQueryClient(), grokSecret);
-      grokView.unmount();
-    });
+          value: {
+            warnings: [],
+          },
+          warningCodes: [],
+        }));
+        const grokView = renderModels(grokPorts, "grokbuild");
+        await screen.findByRole("heading", { name: "Grok Build" });
+        await user.type(
+          screen.getByLabelText("服务地址"),
+          "https://grok.example/v1",
+        );
+        await user.type(screen.getByLabelText("API Key"), grokSecret);
+        await user.type(screen.getByLabelText("模型 ID"), "grok-4");
+        await user.click(
+          screen.getByRole("button", { name: "保存并设为当前配置" }),
+        );
+        expect(await screen.findByText("模型设置已保存，待确认")).toBeVisible();
+        expect(screen.getByLabelText("API Key")).toHaveValue(grokSecret);
+        expect(getUndoToastsSnapshot()).toEqual([]);
+        assertSecretNotLeaked(grokView.getQueryClient(), grokSecret);
+        grokView.unmount();
+      },
+    );
 
     it("preserves OpenCode API key on reread failure, reread revision mismatch, expired overwrite token, unknown receipt, and concurrent edit", async () => {
       const user = userEvent.setup();
