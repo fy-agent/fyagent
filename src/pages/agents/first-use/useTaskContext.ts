@@ -6,6 +6,11 @@ import type {
   WorkbenchContextPort,
 } from "../../../shared/features/workbench-context";
 import { useFeatures } from "../../../shared/features/provider";
+import {
+  isToolExpired,
+  isValidToolExpiry,
+  useToolExpiry,
+} from "./useToolExpiry";
 
 const MAX_TOOL_IDS = 32;
 
@@ -25,6 +30,7 @@ interface Checked {
   scope: string;
   port: WorkbenchContextPort;
   preview: ContextPreview | null;
+  checkedAt: number;
 }
 
 function normalizeToolIds(ids: readonly string[]): string[] {
@@ -46,8 +52,7 @@ function toolSelectionMatches(
     if (
       !Number.isSafeInteger(tool.estimatedTokens) ||
       tool.estimatedTokens <= 0 ||
-      !Number.isSafeInteger(tool.expiresAt) ||
-      tool.expiresAt <= 0
+      !isValidToolExpiry(tool.expiresAt)
     ) {
       return false;
     }
@@ -120,6 +125,7 @@ export function useTaskContext(subject: Subject | null, scope: string | null) {
             scope,
             port: ports.workbenchContext,
             preview: toolSelectionMatches(preview, toolIds) ? preview : null,
+            checkedAt: Date.now(),
           });
       },
       () => {
@@ -129,6 +135,7 @@ export function useTaskContext(subject: Subject | null, scope: string | null) {
             scope,
             port: ports.workbenchContext,
             preview: null,
+            checkedAt: Date.now(),
           });
       },
     );
@@ -136,6 +143,22 @@ export function useTaskContext(subject: Subject | null, scope: string | null) {
       live = false;
     };
   }, [scope, subject, edit, ports.workbenchContext]);
+  const matchedCheck =
+    subject !== null &&
+    scope !== null &&
+    edit !== null &&
+    edit.subject === subject &&
+    edit.scope === scope &&
+    checked?.choice === edit &&
+    checked.scope === scope &&
+    checked.port === ports.workbenchContext
+      ? checked
+      : null;
+  const preview = matchedCheck ? matchedCheck.preview : undefined;
+  const selectedTools = preview?.availableTools?.filter(
+    (tool) => tool.selected,
+  );
+  const [now] = useToolExpiry(selectedTools, matchedCheck?.checkedAt);
   if (
     !subject ||
     !scope ||
@@ -145,14 +168,13 @@ export function useTaskContext(subject: Subject | null, scope: string | null) {
   )
     return null;
   const toolIds = normalizeToolIds(edit.toolIds);
-  const preview =
-    checked?.choice === edit &&
-    checked.scope === scope &&
-    checked.port === ports.workbenchContext
-      ? checked.preview
-      : undefined;
+  const hasExpiredSelectedTool =
+    selectedTools?.some((tool) => isToolExpired(tool.expiresAt, now)) ?? false;
   const approval: ContextApproval | null =
-    preview && !preview.blocked && toolSelectionMatches(preview, toolIds)
+    preview &&
+    !preview.blocked &&
+    !hasExpiredSelectedTool &&
+    toolSelectionMatches(preview, toolIds)
       ? {
           digest: preview.digest,
           excludedIds: edit.excludedIds,

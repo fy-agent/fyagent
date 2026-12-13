@@ -1,21 +1,18 @@
-import { useEffect, useState } from "react";
+import type { ContextPreview } from "../../../shared/features/workbench-context";
 import { Checkbox, InlineNotice } from "../../../shared/ui/primitives";
+import {
+  isToolExpired,
+  isValidToolExpiry,
+  useToolExpiry,
+} from "./useToolExpiry";
 import "./task-tool-picker.css";
 
-export interface TaskToolOption {
-  id: string;
-  serverId: string;
-  toolName: string;
-  estimatedTokens: number;
-  expiresAt: number;
-  selected: boolean;
-  schema: string | null;
-}
+export type TaskToolOption = NonNullable<
+  ContextPreview["availableTools"]
+>[number];
 
 const MAX_SELECTED_TOOLS = 32;
 const MAX_SCHEMA_UTF8_BYTES = 8192;
-const MAX_TIMEOUT_MS = 0x7fffffff;
-const MAX_SAFE_DATE_MS = 8_640_000_000_000_000;
 
 const utf8Encoder = new TextEncoder();
 const expiryFormatter = new Intl.DateTimeFormat("zh-CN", {
@@ -28,18 +25,6 @@ const expiryFormatter = new Intl.DateTimeFormat("zh-CN", {
   hour12: false,
 });
 
-function isValidTimestamp(expiresAt: number): boolean {
-  return (
-    Number.isSafeInteger(expiresAt) &&
-    expiresAt > 0 &&
-    expiresAt <= MAX_SAFE_DATE_MS
-  );
-}
-
-function isToolExpired(expiresAt: number, now: number): boolean {
-  return !isValidTimestamp(expiresAt) || expiresAt <= now;
-}
-
 function isValidSelectedSchema(schema: string | null): schema is string {
   if (typeof schema !== "string" || schema.length === 0) return false;
   return utf8Encoder.encode(schema).byteLength <= MAX_SCHEMA_UTF8_BYTES;
@@ -49,7 +34,7 @@ function formatExpiry(expiresAt: number): {
   text: string;
   iso: string | undefined;
 } {
-  if (!isValidTimestamp(expiresAt)) {
+  if (!isValidToolExpiry(expiresAt)) {
     return { text: "未知时间", iso: undefined };
   }
   const date = new Date(expiresAt);
@@ -68,29 +53,7 @@ export function TaskToolPicker({
   onChange: (ids: string[]) => void;
   disabled?: boolean;
 }) {
-  const [now, setNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (tools.length === 0) return;
-    const current = Date.now();
-    let nextExpiry: number | null = null;
-    for (const tool of tools) {
-      if (!isValidTimestamp(tool.expiresAt)) continue;
-      if (tool.expiresAt > now) {
-        if (nextExpiry === null || tool.expiresAt < nextExpiry) {
-          nextExpiry = tool.expiresAt;
-        }
-      }
-    }
-    if (nextExpiry === null) return;
-    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(0, nextExpiry - current));
-    const timer = window.setTimeout(() => {
-      setNow(Date.now());
-    }, delay);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [tools, now]);
+  const [now, refreshNow] = useToolExpiry(tools);
 
   if (tools.length === 0) return null;
 
@@ -182,7 +145,7 @@ export function TaskToolPicker({
                     }
                     const liveNow = Date.now();
                     if (isToolExpired(tool.expiresAt, liveNow)) {
-                      setNow(liveNow);
+                      refreshNow(liveNow);
                       return;
                     }
                     if (

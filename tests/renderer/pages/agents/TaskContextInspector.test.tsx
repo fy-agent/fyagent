@@ -5,7 +5,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { it, expect, vi } from "vitest";
+import { afterEach, it, expect, vi } from "vitest";
 import { useTaskContext } from "@/pages/agents/first-use/useTaskContext";
 import { TaskContextInspector } from "@/pages/agents/first-use/TaskContextInspector";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
@@ -68,12 +68,13 @@ const other = "c0000000-a001-8000-a000-000000000002";
 const id = "50000000-a001-4000-a000-000000000002";
 const toolIdA = "60000000-a001-4000-a000-000000000001";
 const toolIdB = "60000000-a001-4000-a000-000000000002";
+const futureExpiry = Date.now() + 60 * 60 * 1000;
 const toolA: ToolOptionFixture = {
   id: toolIdA,
   serverId: "mcp-docs",
   toolName: "read_doc",
   estimatedTokens: 24,
-  expiresAt: 1_900_000_000_000,
+  expiresAt: futureExpiry,
   selected: false,
   schema: null,
 };
@@ -82,7 +83,7 @@ const toolB: ToolOptionFixture = {
   serverId: "mcp-docs",
   toolName: "search_doc",
   estimatedTokens: 36,
-  expiresAt: 1_900_000_000_000,
+  expiresAt: futureExpiry,
   selected: false,
   schema: null,
 };
@@ -590,4 +591,182 @@ it("refuses approval when preview substitutes or drops a selected tool and allow
     preferProject: [],
   });
   expect(hasToolIds(recovered)).toBe(false);
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+it("invalidates approval automatically when a selected tool expires, ignores unselected expiry, and rechecks after unchecking", async () => {
+  vi.useFakeTimers();
+  const baseNow = new Date("2026-12-14T04:00:00.000Z").getTime();
+  vi.setSystemTime(baseNow);
+
+  const ports = createBrowserFeaturePorts();
+  const unselectedSoon: ToolOptionFixture = {
+    ...toolA,
+    expiresAt: baseNow + 5_000,
+  };
+  const selectedLater: ToolOptionFixture = {
+    ...toolB,
+    expiresAt: baseNow + 30_000,
+  };
+  let resolveRecheck!: (v: PreviewWithTools) => void;
+  const recheckPending = new Promise<PreviewWithTools>((done) => {
+    resolveRecheck = done;
+  });
+  const selectedDigest = "c".repeat(64);
+  const inspect = vi
+    .fn()
+    .mockResolvedValueOnce({
+      ...preview,
+      availableTools: [unselectedSoon, selectedLater],
+    } satisfies PreviewWithTools)
+    .mockResolvedValueOnce({
+      ...preview,
+      digest: selectedDigest,
+      toolTokens: selectedLater.estimatedTokens,
+      availableTools: [
+        unselectedSoon,
+        { ...selectedLater, selected: true, schema: schemaB },
+      ],
+    } satisfies PreviewWithTools)
+    .mockReturnValueOnce(recheckPending);
+  ports.workbenchContext = { inspect };
+
+  render(
+    <FeatureProvider ports={ports}>
+      <Fixture project={scope} />
+    </FeatureProvider>,
+  );
+  await act(async () => {
+    await Promise.resolve();
+  });
+
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: "mcp-docs/search_doc" }),
+  );
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(inspect).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("button", { name: "提交" })).toBeEnabled();
+  expect(JSON.parse(screen.getByTestId("approval").textContent!)).toEqual({
+    digest: selectedDigest,
+    excludedIds: [],
+    preferProject: [],
+    toolIds: [toolIdB],
+  });
+
+  // Unselected tool expires: must not block approval or re-inspect
+  act(() => {
+    vi.advanceTimersByTime(5_000);
+  });
+  expect(screen.getByRole("button", { name: "提交" })).toBeEnabled();
+  expect(JSON.parse(screen.getByTestId("approval").textContent!)).toEqual({
+    digest: selectedDigest,
+    excludedIds: [],
+    preferProject: [],
+    toolIds: [toolIdB],
+  });
+  expect(inspect).toHaveBeenCalledTimes(2);
+
+  // Selected tool expires: approval becomes null without extra user interaction
+  act(() => {
+    vi.advanceTimersByTime(25_000);
+  });
+  expect(screen.getByRole("button", { name: "提交" })).toBeDisabled();
+  expect(JSON.parse(screen.getByTestId("approval").textContent!)).toBeNull();
+  expect(inspect).toHaveBeenCalledTimes(2);
+
+  // No lingering timers or polling loops after expiry
+  act(() => {
+    vi.advanceTimersByTime(60_000);
+  });
+  expect(vi.getTimerCount()).toBe(0);
+  expect(inspect).toHaveBeenCalledTimes(2);
+
+  // Uncheck expired tool -> triggers fresh kernel inspect without toolIds
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: "mcp-docs/search_doc" }),
+  );
+  expect(screen.getByRole("button", { name: "提交" })).toBeDisabled();
+  expect(JSON.parse(screen.getByTestId("approval").textContent!)).toBeNull();
+  expect(inspect).toHaveBeenCalledTimes(3);
+  const recheckReq = inspect.mock.calls[2]![1] as object;
+  expect(recheckReq).toEqual({
+    promptText: "总结",
+    sourceRevision: "v1",
+    excludedIds: [],
+    preferProject: [],
+  });
+  expect(hasToolIds(recheckReq)).toBe(false);
+
+  const recheckedDigest = "d".repeat(64);
+  await act(async () => {
+    resolveRecheck({
+      ...preview,
+      digest: recheckedDigest,
+      availableTools: [unselectedSoon, selectedLater],
+    });
+    await recheckPending;
+  });
+  expect(screen.getByRole("button", { name: "提交" })).toBeEnabled();
+  const recovered = JSON.parse(screen.getByTestId("approval").textContent!);
+  expect(recovered).toEqual({
+    digest: recheckedDigest,
+    excludedIds: [],
+    preferProject: [],
+  });
+  expect(hasToolIds(recovered)).toBe(false);
+});
+it("keeps approval empty when inspect resolves with an already-expired selected tool", async () => {
+  vi.useFakeTimers();
+  const baseNow = new Date("2026-12-14T04:00:00.000Z").getTime();
+  vi.setSystemTime(baseNow);
+
+  const ports = createBrowserFeaturePorts();
+  const staleTool: ToolOptionFixture = {
+    ...toolA,
+    expiresAt: baseNow + 5_000,
+  };
+  let resolvePick!: (v: PreviewWithTools) => void;
+  const pickPending = new Promise<PreviewWithTools>((done) => {
+    resolvePick = done;
+  });
+  const inspect = vi
+    .fn()
+    .mockResolvedValueOnce({
+      ...preview,
+      availableTools: [staleTool],
+    } satisfies PreviewWithTools)
+    .mockReturnValueOnce(pickPending);
+  ports.workbenchContext = { inspect };
+
+  render(
+    <FeatureProvider ports={ports}>
+      <Fixture project={scope} />
+    </FeatureProvider>,
+  );
+  await act(async () => {
+    await Promise.resolve();
+  });
+  fireEvent.click(screen.getByRole("checkbox", { name: "mcp-docs/read_doc" }));
+  act(() => {
+    vi.advanceTimersByTime(10_000);
+  });
+  await act(async () => {
+    resolvePick({
+      ...preview,
+      digest: "e".repeat(64),
+      toolTokens: staleTool.estimatedTokens,
+      availableTools: [{ ...staleTool, selected: true, schema: schemaA }],
+    });
+    await pickPending;
+  });
+
+  expect(screen.getByRole("button", { name: "提交" })).toBeDisabled();
+  expect(JSON.parse(screen.getByTestId("approval").textContent!)).toBeNull();
+  expect(
+    screen.getByRole("checkbox", { name: "mcp-docs/read_doc" }),
+  ).toBeChecked();
+  expect(vi.getTimerCount()).toBe(0);
 });
