@@ -324,10 +324,21 @@ export function useAssignmentRecovery<
   // Confirm delivery after React commits the accepted result. An unmounted
   // page, stale scan or invalid reply must leave the native entry intact.
   const accepted = useRef(new Map<string, PendingAssignment>());
+  // A direct result waiting for the detail pane may be recovered by the
+  // inbox. Only the owner of that specific operation can still present it.
+  const presentations = useRef(new Map<string, PendingAssignment>());
+  const delivering = useRef(new Set<string>());
+  const reading = useRef<Set<string> | null>(null);
   const [deliveryRevision, setDeliveryRevision] = useState(0);
   const deliver = useCallback(
     (record: PendingAssignment) => {
-      if (!port.confirmAssignmentDelivery) return;
+      reading.current?.add(record.operationId);
+      if (
+        !port.confirmAssignmentDelivery ||
+        delivering.current.has(record.operationId)
+      )
+        return;
+      delivering.current.add(record.operationId);
       accepted.current.set(record.operationId, record);
       setDeliveryRevision((n) => n + 1);
     },
@@ -339,11 +350,12 @@ export function useAssignmentRecovery<
     accepted.current.clear();
     void (async () => {
       for (const row of rows) {
-        if (!activePage.current) break;
         try {
-          await port.confirmAssignmentDelivery!(row);
+          if (activePage.current) await port.confirmAssignmentDelivery!(row);
         } catch {
           if (activePage.current) setAckFailed(true);
+        } finally {
+          delivering.current.delete(row.operationId);
         }
       }
     })();
@@ -364,6 +376,7 @@ export function useAssignmentRecovery<
       const superseded = () =>
         options.scanGeneration !== undefined &&
         revision.current !== options.scanGeneration;
+      const page = presentations.current;
       const prior = expected ?? tracked.current.get(operationId);
       const remember = options.trackOnFailure && expected;
       if (remember) awaiting.set(operationId, remember);
@@ -415,11 +428,22 @@ export function useAssignmentRecovery<
         }
         if (remember) awaiting.delete(operationId);
         if (options.deferDelivery) {
+          const direct = options.scanGeneration === undefined;
+          if (direct && page === presentations.current)
+            page.set(operationId, reply);
           return {
             ok: true,
             record: reply,
             present(feedback) {
               if (!activePage.current || superseded()) return;
+              if (direct) {
+                if (
+                  page !== presentations.current ||
+                  page.get(operationId) !== reply
+                )
+                  return;
+                page.delete(operationId);
+              }
               // The detail pane may have closed during refresh. Its page-level
               // notice stays mounted even if the resource disappeared.
               setReport(feedback());
@@ -466,6 +490,10 @@ export function useAssignmentRecovery<
       if (!current()) return settled;
       setChecking(true);
       setReport(null);
+      // Native may have captured a row before its delivery was confirmed.
+      // Keep this set only for the lifetime of this inbox read.
+      const alreadyPresented = new Set(delivering.current);
+      reading.current = alreadyPresented;
       try {
         const records = await port.pendingAssignments(expectedKind);
         if (!current()) return settled;
@@ -503,11 +531,13 @@ export function useAssignmentRecovery<
         let conflicts = 0;
         const observed = candidates.filter((record) => {
           if (
+            alreadyPresented.has(record.operationId) ||
             (only && record.operationId !== only) ||
             (isBulkAssignmentOperationInFlight(record.operationId) &&
               record.operationId !== defer)
           )
             return false;
+          presentations.current.delete(record.operationId);
           const before = tracked.current.get(record.operationId);
           if (
             isConsistentPendingAssignment(before, record) ||
@@ -646,6 +676,7 @@ export function useAssignmentRecovery<
       } catch {
         if (current()) setUnavailable(true);
       } finally {
+        if (reading.current === alreadyPresented) reading.current = null;
         if (current()) {
           holdLocks(kind, tracked.current.values());
           setCount(tracked.current.size);
@@ -670,6 +701,7 @@ export function useAssignmentRecovery<
     return () => {
       active = false;
       activePage.current = false;
+      presentations.current = new Map();
       cancelScan();
     };
   }, [visible, scan, cancelScan]);
