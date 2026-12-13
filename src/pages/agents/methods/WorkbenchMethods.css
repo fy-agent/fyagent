@@ -414,12 +414,8 @@
 
 .fy-methods-bind-option:has(input:disabled) {
   cursor: not-allowed;
-  opacity: 0.72;
-}
-
-.fy-methods-bind-option:has(input:disabled):hover {
-  border-color: var(--fy-border-subtle);
-  background: var(--fy-surface-primary);
+  border-color: var(--fy-border-control);
+  background: var(--fy-surface-subtle);
 }
 
 .fy-methods-bind-option:has(input:focus-visible) {
