@@ -284,6 +284,14 @@ impl Workspace {
         }
         drop(tickets);
         let mut doc = self.catalog_storage()?;
+        // The cached project may have changed since the user reviewed it.
+        // Refuse an ambiguous baseline before contacting the service.
+        let project = self.id.to_string();
+        let old = doc
+            .value
+            .project_rows(&project)?
+            .get(req.server_id.as_str())
+            .copied();
         let server = self
             .db
             .get_mcp_server(&req.server_id)
@@ -348,11 +356,6 @@ impl Workspace {
         use sha2::Digest;
         let destination_hash: [u8; 32] =
             sha2::Sha256::digest(destination(&server).ok_or(Stale)?.as_bytes()).into();
-        let project = self.id.to_string();
-        let rows = &mut doc.value.entries;
-        let old = rows
-            .iter()
-            .find(|r| r.project == project && r.report.target_id == req.server_id);
         let prior = old.and_then(|r| r.previous_verified.clone());
         let latest = report
             .tool_names_digest
@@ -361,6 +364,7 @@ impl Workspace {
         let mut drift = old
             .is_some_and(|r| r.drift || r.report.source_digest != report.source_digest)
             || matches!((&prior,&latest),(Some(a),Some(b)) if a!=b);
+        let rows = &mut doc.value.entries;
         // An unauthenticated catalogue has no project input. A different
         // verified schema invalidates older copies, never overwrites evidence
         // for other projects or grants them the new observation.
