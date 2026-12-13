@@ -849,3 +849,19 @@ fn diff508_lists_verified_file_changes_without_reading_live_contents_or_exportin
     assert_eq!(fs::read(&remove).unwrap(), b"outside");
     assert!(!add.exists());
 }
+
+#[test]
+#[serial_test::parallel]
+fn diff508_unfinished_stage_is_not_evidence_that_an_existing_file_changed() {
+    let (_temp, root, history) = fixture();
+    let file = root.join("unmodified.json");
+    fs::write(&file, b"same").unwrap();
+    let mut pending = draft(&history, vec![file.clone()]);
+    pending.stage_recovery(&Value::Null).unwrap();
+    pending.preserve_staged();
+    drop(pending);
+    let listed = serde_json::to_value(list_at(&history, None).unwrap()).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert!(listed[0].get("fileChanges").is_none());
+    assert_eq!(fs::read(file).unwrap(), b"same");
+}
