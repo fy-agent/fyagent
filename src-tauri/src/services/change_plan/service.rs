@@ -181,12 +181,12 @@ fn store_workbuddy_draft(
 
 fn clone_workbuddy_draft(
     plan_id: &str,
-) -> Result<Option<SaveWorkBuddyModelsRequest>, ChangePlanErrorCode> {
+) -> Result<Option<(SaveWorkBuddyModelsRequest, String)>, ChangePlanErrorCode> {
     Ok(workbuddy_drafts()
         .lock()
         .map_err(|_| ChangePlanErrorCode::Internal)?
         .get(plan_id)
-        .map(|draft| draft.request.clone()))
+        .map(|draft| (draft.request.clone(), draft.expected_config.clone())))
 }
 
 fn take_workbuddy_draft(plan_id: &str) -> Result<Option<WorkBuddyDraft>, ChangePlanErrorCode> {
@@ -409,6 +409,7 @@ impl ChangePlanService {
             approval.check_replay(state, &context, plan_id)?;
             return Ok(existing);
         }
+        Review::check_header_input(plan_id).map_err(|_| HeaderCode::Stale)?;
         let provider = Review::clone_draft(plan_id)
             .map_err(|_| HeaderCode::Storage)?
             .ok_or(HeaderCode::PreviewExpired)?;
@@ -417,7 +418,11 @@ impl ChangePlanService {
             .as_ref()
             .and_then(|m| m.native_header_plan.as_ref())
             .ok_or(HeaderCode::Stale)?;
-        let _approval = plan.authorize(plan_id, state, &provider, approval, context)?;
+        let _approval = plan
+            .authorize(plan_id, state, &provider, approval, context)
+            .inspect_err(|_| {
+                let _ = Review::check_header_input(plan_id);
+            })?;
         run().map_err(|_| HeaderCode::Unknown.into())
     }
 
@@ -1613,7 +1618,8 @@ impl ChangePlanService {
         if stored.public.plan_digest != approval_for(&stored.public) {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         }
-        let Some(request) = clone_workbuddy_draft(&stored.public.plan_id)? else {
+        let Some((request, expected_config)) = clone_workbuddy_draft(&stored.public.plan_id)?
+        else {
             return Ok(ApplyChangePlanOutcome::rejected(ChangePlanErrorCode::Stale));
         };
         let mut adapter = WorkBuddySaveAdapter::for_execution(request, workbuddy_writer);
@@ -1796,7 +1802,14 @@ impl ChangePlanService {
         )?;
 
         let readback = adapter.verify();
-        classify_workbuddy_job(&stored, &mut job, writer_result, readback, now);
+        classify_workbuddy_job(
+            &stored,
+            &mut job,
+            writer_result,
+            readback,
+            Some(&expected_config),
+            now,
+        );
         let terminal_reason = job
             .diagnostic_code
             .clone()
@@ -1921,39 +1934,16 @@ impl ChangePlanService {
             .get_stored_change_plan(&job.plan_id)
             .map_err(|_| ChangePlanErrorCode::Internal)?
             .ok_or(ChangePlanErrorCode::PlanNotFound)?;
-        let managed_write_started = job
+        let pending = job
             .steps
             .iter()
             .find(|step| step.kind == ChangeStepKind::ManagedWrite)
-            .is_some_and(|step| step.status != ChangeStepStatus::Pending);
-        match stored.public.operation {
-            ChangeOperation::WorkbuddySubscriptionSave => {
-                classify_subscription_job(state, &stored, &mut job, false, now);
-            }
-            ChangeOperation::WorkbuddyModelsSave => {
-                classify_workbuddy_job(&stored, &mut job, Err(()), inspect_workbuddy_disk(), now);
-            }
-            ChangeOperation::CodexProviderSwitch
-            | ChangeOperation::CodexProviderUpsertAndSwitch => {
-                // A restarted palette job no longer has its reviewed secret.
-                // A routing-only match cannot attest credential readback.
-                let readback = if palette::is_order(&stored.contract_digest)
-                    || stored.contract_digest == HEADER_CONTRACT
-                {
-                    Err(ChangePlanErrorCode::Stale)
-                } else {
-                    inspect_codex_switch(
-                        state,
-                        &stored.public.target_provider_id,
-                        CodexSwitchIntent::Provider,
-                    )
-                };
-                classify_job(&stored, &mut job, Err(()), readback, now);
-            }
-        }
-        if !managed_write_started
-            && job.result_code == ChangeResultCode::WriterFailedBaselineRestored
-        {
+            .ok_or(ChangePlanErrorCode::Internal)?
+            .status
+            == ChangeStepStatus::Pending;
+        // The writer cannot run before this transition is durable. A later
+        // external edit belongs to the user even if it resembles our target.
+        if pending {
             job.status = ChangeJobStatus::Failed;
             job.result_code = ChangeResultCode::InterruptedBeforeWrite;
             job.recovery_state = RecoveryState::Succeeded;
@@ -1965,9 +1955,47 @@ impl ChangePlanService {
                 ChangeStepStatus::Skipped,
                 "interrupted_before_write",
             );
-        } else if managed_write_started
-            && job.result_code == ChangeResultCode::WriterErrorTargetReached
-        {
+            set_step(
+                &mut job,
+                ChangeStepKind::Readback,
+                ChangeStepStatus::Skipped,
+                "interrupted_before_write",
+            );
+        } else {
+            match stored.public.operation {
+                ChangeOperation::WorkbuddySubscriptionSave => {
+                    classify_subscription_job(state, &stored, &mut job, false, now);
+                }
+                ChangeOperation::WorkbuddyModelsSave => {
+                    classify_workbuddy_job(
+                        &stored,
+                        &mut job,
+                        Err(()),
+                        inspect_workbuddy_disk(),
+                        None,
+                        now,
+                    );
+                }
+                ChangeOperation::CodexProviderSwitch
+                | ChangeOperation::CodexProviderUpsertAndSwitch => {
+                    // A restarted palette job no longer has its reviewed secret.
+                    // A routing-only match cannot attest credential readback.
+                    let readback = if palette::is_order(&stored.contract_digest)
+                        || stored.contract_digest == HEADER_CONTRACT
+                    {
+                        Err(ChangePlanErrorCode::Stale)
+                    } else {
+                        inspect_codex_switch(
+                            state,
+                            &stored.public.target_provider_id,
+                            CodexSwitchIntent::Provider,
+                        )
+                    };
+                    classify_job(&stored, &mut job, Err(()), readback, now);
+                }
+            }
+        }
+        if !pending && job.result_code == ChangeResultCode::WriterErrorTargetReached {
             job.result_code = ChangeResultCode::RecoveredTargetReached;
             job.restart_requirement =
                 if stored.public.operation == ChangeOperation::WorkbuddyModelsSave {
@@ -3033,6 +3061,7 @@ fn classify_workbuddy_job(
     job: &mut ChangeJobSnapshot,
     writer_result: Result<WriterReceipt, ()>,
     readback: Result<WorkBuddySaveInspection, ChangePlanErrorCode>,
+    expected_config: Option<&str>,
     now: i64,
 ) {
     job.updated_at = now;
@@ -3054,7 +3083,7 @@ fn classify_workbuddy_job(
     let absent = workbuddy_file_digest(None);
     let original_existed = stored.target_definition_digest != absent;
     let config_at_baseline = readback.config_digest == stored.target_definition_digest;
-    let config_changed = !config_at_baseline;
+    let config_matches = expected_config == Some(readback.config_digest.as_str());
     let backup_at_baseline = readback.backup_digest == stored.live_baseline_digest;
     let backup_is_old_config = readback.backup_digest == stored.target_definition_digest;
     let backup_ok = if original_existed {
@@ -3062,17 +3091,17 @@ fn classify_workbuddy_job(
     } else {
         backup_at_baseline
     };
-    let target_reached = config_changed && backup_ok;
+    let target_reached = config_matches && backup_ok;
 
     set_resource(
         job,
         ChangeResourceKind::WorkBuddyModelsConfig,
-        if target_reached || config_at_baseline {
+        if config_matches || config_at_baseline {
             ChangeResourceStatus::Matched
         } else {
             ChangeResourceStatus::Mismatched
         },
-        if config_changed {
+        if config_matches {
             "config_matched"
         } else if config_at_baseline {
             "config_baseline"
@@ -3120,49 +3149,31 @@ fn classify_workbuddy_job(
             ChangeStepStatus::Succeeded,
             "target_matched",
         );
-    } else if config_at_baseline && (backup_at_baseline || backup_ok) {
-        match writer_result {
-            Ok(receipt) => {
-                job.live_config_changed = receipt.live_config_changed;
-                job.restart_requirement = RestartRequirement::NotRequired;
-                job.status = ChangeJobStatus::Succeeded;
-                job.result_code = ChangeResultCode::Applied;
-                job.recovery_state = RecoveryState::NotNeeded;
-                job.diagnostic_code = Some("target_readback_matched".to_string());
-                set_step(
-                    job,
-                    ChangeStepKind::Readback,
-                    ChangeStepStatus::Succeeded,
-                    "target_matched",
-                );
-            }
-            Err(()) => {
-                job.status = ChangeJobStatus::Failed;
-                job.result_code = ChangeResultCode::WriterFailedBaselineRestored;
-                job.restart_requirement = RestartRequirement::NotRequired;
-                job.recovery_state = RecoveryState::Succeeded;
-                job.diagnostic_code = Some("baseline_restored".to_string());
-                if job
-                    .steps
-                    .iter()
-                    .find(|step| step.kind == ChangeStepKind::ManagedWrite)
-                    .is_some_and(|step| step.status != ChangeStepStatus::Pending)
-                {
-                    set_step(
-                        job,
-                        ChangeStepKind::ManagedWrite,
-                        ChangeStepStatus::Compensated,
-                        "writer_owned_rollback_confirmed",
-                    );
-                }
-                set_step(
-                    job,
-                    ChangeStepKind::Readback,
-                    ChangeStepStatus::Succeeded,
-                    "baseline_restored",
-                );
-            }
+    } else if writer_result.is_err() && config_at_baseline && (backup_at_baseline || backup_ok) {
+        job.status = ChangeJobStatus::Failed;
+        job.result_code = ChangeResultCode::WriterFailedBaselineRestored;
+        job.restart_requirement = RestartRequirement::NotRequired;
+        job.recovery_state = RecoveryState::Succeeded;
+        job.diagnostic_code = Some("baseline_restored".to_string());
+        if job
+            .steps
+            .iter()
+            .find(|step| step.kind == ChangeStepKind::ManagedWrite)
+            .is_some_and(|step| step.status != ChangeStepStatus::Pending)
+        {
+            set_step(
+                job,
+                ChangeStepKind::ManagedWrite,
+                ChangeStepStatus::Compensated,
+                "writer_owned_rollback_confirmed",
+            );
         }
+        set_step(
+            job,
+            ChangeStepKind::Readback,
+            ChangeStepStatus::Succeeded,
+            "baseline_restored",
+        );
     } else {
         job.status = ChangeJobStatus::Failed;
         job.result_code = ChangeResultCode::PostWriteMismatch;

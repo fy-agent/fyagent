@@ -18,6 +18,9 @@ use super::{
 pub(super) struct Draft {
     pub request: Request,
     pub expires_at: i64,
+    // Process-local proof of the exact output. Never persist this fingerprint
+    // or use the mere presence of a changed file as evidence of our write.
+    pub expected_config: String,
     format: WorkBuddyConfigFormat,
     key: hmac::Key,
     before: Value,
@@ -69,10 +72,10 @@ impl Draft {
                 .map_err(|_| Error::InvalidConfiguration)?,
             &key,
         )?;
-        let proposed = protect(
-            project_save_file(&loaded, &request).map_err(|_| Error::InvalidConfiguration)?,
-            &key,
-        )?;
+        let serialized =
+            project_save_file(&loaded, &request).map_err(|_| Error::InvalidConfiguration)?;
+        let expected_config = workbuddy_file_digest(Some(&serialized));
+        let proposed = protect(serialized, &key)?;
         if let Some(old) = prior {
             let merged = merge::merge(&old.before, &before, &old.proposed, |path| {
                 (path == ["models"]).then_some("id")
@@ -90,6 +93,7 @@ impl Draft {
         Ok(Self {
             request,
             expires_at,
+            expected_config,
             format: inspection.format,
             key,
             before,

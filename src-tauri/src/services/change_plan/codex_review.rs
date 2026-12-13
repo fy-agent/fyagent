@@ -143,6 +143,27 @@ impl Review {
         );
         Ok(())
     }
+    // Header authorization runs before the regular apply precheck. Retire the
+    // ticket on file drift even when authorization fails early. Invalid form
+    // input alone is correctable while the exact original file is still live.
+    pub(super) fn check_header_input(id: &str) -> Result<(), Error> {
+        let evidence = tickets()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .get(id)
+            .map(|ticket| Arc::clone(&ticket.evidence));
+        let Some(evidence) = evidence else {
+            return Ok(());
+        };
+        let input = crate::config::read_user_file(&evidence.path).map(Zeroizing::new);
+        if input.is_ok_and(|bytes| crate::live::engine::digest(bytes.as_deref()) == evidence.exact)
+        {
+            return Ok(());
+        }
+        tickets().lock().map_err(|_| Error::Internal)?.remove(id);
+        Err(Error::Stale)
+    }
+
     // Header review validates the private draft before consuming the ticket.
     pub(super) fn clone_draft(id: &str) -> Result<Option<Provider>, Error> {
         let mut map = tickets().lock().map_err(|_| Error::Internal)?;
