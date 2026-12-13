@@ -9,12 +9,17 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 
-import { mcpAssignmentItem } from "@/shared/features/assignment-items";
+import {
+  mcpAssignmentItem,
+  skillAssignmentItem,
+} from "@/shared/features/assignment-items";
 import { settleMatrix } from "@/shared/features/controls/matrixVerification";
+import { executeTrackedAssignment } from "@/shared/features/controls/useAssignmentActions";
 import { McpPage } from "@/pages/mcp/Page";
 import { SkillsPage } from "@/pages/skills/Page";
 import {
   getBulkAssignmentPendingLocksSnapshot,
+  isBulkAssignmentOperationInFlight,
   resetBulkAssignmentPendingLocks,
 } from "@/shared/features/bulk-assignment";
 import type { PendingAssignment } from "@/shared/features/change-snapshots";
@@ -914,6 +919,163 @@ it.each(["timeout", "disputed"] as const)(
     expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({});
     expect(deliver).toHaveBeenCalledOnce();
     expect(getUndoToastsSnapshot()).toHaveLength(1);
+  },
+);
+
+it.each(["confirmed", "failed"] as const)(
+  "Skills afterBatch 核对在途遇到无关扫描跳过后，原生回复 %s 必须完成交付或保留重试身份",
+  async (outcome) => {
+    const { ports, list, ack, skill, pending, user } = fixture("skill");
+    const confirmed: PendingAssignment = {
+      ...pending,
+      state: "confirmed",
+      snapshotId,
+      changedIndices: [0],
+    };
+    const deliver = vi.fn(async () => {});
+    ports.changeSnapshots.confirmAssignmentDelivery = deliver;
+    ports.changeSnapshots.assign = vi.fn<typeof ports.changeSnapshots.assign>(
+      async (_targetId, args) => {
+        skill.apps.codex = true;
+        return {
+          contractVersion: 2,
+          operationId: args.operationId,
+          snapshotId,
+          submittedCount: 1,
+          confirmedNetChangedCount: 1,
+          items: [{ id: skill.id, status: "confirmed" as const }],
+        };
+      },
+    );
+    const readPage = async () => [
+      skillAssignmentItem({ ...skill, apps: { ...skill.apps } }),
+    ];
+    let api!: AssignmentRecovery<"Skills">;
+    function Harness() {
+      api = useAssignmentRecovery("Skills", ports.changeSnapshots, readPage);
+      return api.notice;
+    }
+    render(<Harness />);
+    await waitFor(() => expect(api.blocked).toBe(false));
+
+    list.mockResolvedValue([confirmed]);
+    let finish!: () => void;
+    ack.mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          finish = () =>
+            outcome === "confirmed"
+              ? resolve(confirmed)
+              : reject(new Error("synthetic-ack-timeout"));
+        }),
+    );
+
+    let running!: ReturnType<typeof executeTrackedAssignment>;
+    await act(async () => {
+      running = executeTrackedAssignment(
+        "Skills",
+        {
+          target: "codex",
+          enabled: true,
+          operationId,
+          items: [skillAssignmentItem({ ...skill, apps: { ...skill.apps } })],
+        },
+        ports,
+        readPage,
+        api,
+      );
+    });
+    await waitFor(() => expect(ack).toHaveBeenCalledTimes(1));
+    expect(isBulkAssignmentOperationInFlight(operationId)).toBe(true);
+
+    // An unrelated scan increments revision while skipping the in-flight operation.
+    const scansBefore = list.mock.calls.length;
+    await act(async () => {
+      await api.scan();
+    });
+    expect(list).toHaveBeenCalledTimes(scansBefore + 1);
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(deliver).not.toHaveBeenCalled();
+
+    let settled!: Awaited<ReturnType<typeof executeTrackedAssignment>>;
+    await act(async () => {
+      finish();
+      settled = await running;
+    });
+    expect(isBulkAssignmentOperationInFlight(operationId)).toBe(false);
+
+    if (outcome === "confirmed") {
+      expect(settled?.pendingVerificationCount).toBe(0);
+      expect(settled?.results[0]?.status).toBe("confirmed");
+      expect(settled?.snapshotId).toBe(snapshotId);
+      expect(settled?.canNotifyUndo).toBe(true);
+      expect(settled?.present).toEqual(expect.any(Function));
+      expect(deliver).not.toHaveBeenCalled();
+
+      const feedback = vi.fn(() => null);
+      await act(async () => {
+        settled?.present?.(feedback);
+      });
+      expect(feedback).toHaveBeenCalledOnce();
+      await waitFor(() =>
+        expect(deliver).toHaveBeenCalledExactlyOnceWith(confirmed),
+      );
+      expect(api.owns(operationId)).toBe(false);
+      expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({});
+      expect(
+        screen.queryByRole("button", { name: "重新读取分配结果" }),
+      ).toBeNull();
+      expect(screen.queryByText(/未能保存核对结果/)).toBeNull();
+
+      // Confirm no stale awaiting entry re-locks the operation on a later empty scan.
+      list.mockResolvedValue([]);
+      ack.mockResolvedValue(null);
+      await act(async () => {
+        await api.scan();
+      });
+      expect(ack).toHaveBeenCalledTimes(1);
+      expect(api.owns(operationId)).toBe(false);
+      expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({});
+      expect(
+        screen.queryByRole("button", { name: "重新读取分配结果" }),
+      ).toBeNull();
+      expect(ports.changeSnapshots.assign).toHaveBeenCalledOnce();
+      return;
+    }
+
+    expect(settled?.pendingVerificationCount).toBe(1);
+    expect(settled?.results[0]?.status).toBe("pending_verification");
+    expect(settled?.present).toBeUndefined();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(api.owns(operationId)).toBe(true);
+    expect(
+      Object.values(getBulkAssignmentPendingLocksSnapshot()),
+    ).toMatchObject([
+      { kind: "Skills", operationId, target: "codex", itemId: "sample" },
+    ]);
+    expect(screen.getByText(/上次有 1 次分配仍待核对/)).toBeVisible();
+    expect(screen.getByText(/未能保存核对结果/)).toBeVisible();
+    expect(document.body).not.toHaveTextContent("synthetic-ack-timeout");
+
+    const retry = screen.getByRole("button", { name: "重新读取分配结果" });
+    expect(retry).toBeVisible();
+    list.mockResolvedValue([]);
+    ack.mockResolvedValueOnce(confirmed);
+    await user.click(retry);
+    await waitFor(() =>
+      expect(deliver).toHaveBeenCalledExactlyOnceWith(confirmed),
+    );
+    expect(ack.mock.calls).toEqual([[operationId], [operationId]]);
+    expect(api.owns(operationId)).toBe(false);
+    expect(getBulkAssignmentPendingLocksSnapshot()).toEqual({});
+    expect(getUndoToastsSnapshot()).toHaveLength(1);
+    expect(getUndoToastsSnapshot()[0]).toMatchObject({
+      snapshotId,
+      summary: "已为 Codex 启用 演示资源",
+      apps: ["codex"],
+    });
+    expect(ports.changeSnapshots.assign).toHaveBeenCalledOnce();
   },
 );
 
