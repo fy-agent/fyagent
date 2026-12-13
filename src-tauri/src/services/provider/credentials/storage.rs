@@ -86,8 +86,20 @@ pub(super) fn selected(
     provider: &Provider,
     existing: Option<&Provider>,
     material: &CredentialMaterial,
+    target: SaveTarget,
 ) -> Result<Option<Intent>, AppError> {
     let choice = provider.meta.as_ref().and_then(|m| m.native_storage);
+    if target == SaveTarget::InactiveCopy
+        && !matches!(
+            choice,
+            Some(Intent::LocalVault {
+                plaintext_confirmed: false,
+                ..
+            })
+        )
+    {
+        return Err(invalid());
+    }
     let previous = existing
         .filter(|p| binding(p).is_some())
         .map(|p| ProviderCredentials::record(db, p))
@@ -113,7 +125,7 @@ pub(super) fn selected(
             revision,
             plaintext_confirmed,
         } => {
-            if !plaintext_confirmed {
+            if !plaintext_confirmed && target != SaveTarget::InactiveCopy {
                 return Err(vault_error(VaultError::ConfirmationRequired));
             }
             if previous.is_none() {

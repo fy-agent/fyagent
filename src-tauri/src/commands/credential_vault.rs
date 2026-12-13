@@ -57,6 +57,11 @@ pub(crate) enum VaultAction {
         revision: u64,
         provider_id: String,
     },
+    SaveOnly {
+        operation_id: String,
+        revision: u64,
+        request: super::provider::ProviderQuickSetupRequest,
+    },
     SessionOnly {
         base_url: String,
         api_key: String,
@@ -223,6 +228,36 @@ fn act(db: &Database, request: VaultAction) -> Result<VaultOverview, E> {
                 risk_acknowledged,
             )?;
         }
+        VaultAction::SaveOnly {
+            operation_id,
+            revision,
+            request,
+        } => {
+            let id = uuid::Uuid::parse_str(&operation_id).map_err(|_| E::InvalidInput)?;
+            if id.get_version() != Some(uuid::Version::Random)
+                || id.get_variant() != uuid::Variant::RFC4122
+                || id.to_string() != operation_id
+            {
+                return Err(E::InvalidInput);
+            }
+            let provider = request
+                .into_provider(&crate::app_config::AppType::Codex)
+                .map_err(|_| E::InvalidInput)?;
+            let _guard =
+                crate::services::change_snapshot::transaction_lock().map_err(|_| E::Busy)?;
+            ProviderCredentials::save_inactive_copy(db, provider, id, revision).map_err(|e| {
+                match &e {
+                    crate::error::AppError::Message(code) => match code.as_str() {
+                        "provider_secret_stale" => E::Stale,
+                        "provider_secret_locked" => E::Locked,
+                        "provider_secret_denied" => E::NativeDenied,
+                        "provider_secret_missing" => E::Missing,
+                        _ => E::Storage,
+                    },
+                    _ => E::Storage,
+                }
+            })?;
+        }
         VaultAction::SessionOnly { base_url, api_key } => {
             let key = Zeroizing::new(api_key);
             let rows = connections(db)?;
@@ -330,6 +365,52 @@ pub(crate) async fn manage_credential_vault(
 mod tests {
     use super::*;
     use crate::services::secret::{MemoryFailureMode, MemorySecretBackend, SecretService};
+    #[test]
+    fn local_only_save_is_a_verified_inactive_copy_and_replay_does_not_rewrite() {
+        let mut db = Database::memory().unwrap();
+        let backend = MemorySecretBackend::new();
+        db.provider_secrets = SecretService::new(Box::new(backend.clone()));
+        backend.set_mode(MemoryFailureMode::Unavailable);
+        let vault = &db.credential_stores.local;
+        let pass = || Zeroizing::new("temporary test phrase 456".to_string());
+        vault
+            .create(&uuid::Uuid::new_v4().to_string(), 0, pass(), true)
+            .unwrap();
+        let rev = vault.unlock(pass()).unwrap().revision;
+        let op = uuid::Uuid::new_v4().to_string();
+        let request = |model: &str| {
+            serde_json::from_value::<VaultAction>(serde_json::json!({
+                "kind":"saveOnly","operationId":op,"revision":rev,
+                "request":{"name":"Local copy","baseUrl":"https://example.invalid/v1",
+                   "apiKey":"vault-only-secret-synthetic","modelId":model}
+            }))
+            .expect("inactive save action")
+        };
+        let before = db.get_current_provider("codex").unwrap();
+        let status = act(&db, request("model-a")).unwrap();
+        let id = format!("local-{op}");
+        assert!(status
+            .connections
+            .iter()
+            .any(|c| c.provider_id == id && c.storage == "localVault"));
+        assert!(!serde_json::to_string(&status)
+            .unwrap()
+            .contains("vault-only-secret-synthetic"));
+        let stored = db.get_provider_by_id(&id, "codex").unwrap().unwrap();
+        assert!(!serde_json::to_string(&stored)
+            .unwrap()
+            .contains("vault-only-secret-synthetic"));
+        assert_eq!(db.get_current_provider("codex").unwrap(), before);
+        let after = vault.status().unwrap().revision;
+        assert!(act(&db, request("model-a")).is_ok());
+        assert!(act(&db, request("changed")).is_err());
+        assert_eq!(after, vault.status().unwrap().revision);
+        assert!(db
+            .get_provider_by_id("fyagent-v2-quick-setup-codex", "codex")
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn unavailable_only_session_is_exactly_scoped_and_forgets_on_lock() {
         let mut db = Database::memory().unwrap();

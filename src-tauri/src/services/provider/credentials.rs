@@ -23,6 +23,12 @@ const PURPOSE: SecretPurpose = SecretPurpose::CodexApiKey;
 
 pub(crate) struct ProviderCredentials;
 
+#[derive(Clone, Copy, PartialEq)]
+enum SaveTarget {
+    Provider,
+    InactiveCopy,
+}
+
 pub(crate) struct AdmittedUsageTest {
     pub api_key: String,
     pub base_url: String,
@@ -798,13 +804,82 @@ impl ProviderCredentials {
         ))
     }
 
+    /// This path has no client writer. It can only create a new, non-current
+    /// Codex row or verify a matching reply lost after the original commit.
+    pub(crate) fn save_inactive_copy(
+        db: &Database,
+        mut provider: Provider,
+        id: uuid::Uuid,
+        revision: u64,
+    ) -> Result<(), AppError> {
+        provider.id = format!("local-{id}");
+        if !is_api_provider(&provider, "codex")
+            || key(&provider)
+                .as_deref()
+                .is_none_or(|k| blank_or_masked(k) || provider.id.contains(k.as_str()))
+        {
+            return Err(invalid());
+        }
+        provider
+            .meta
+            .get_or_insert_with(Default::default)
+            .native_storage = Some(crate::provider::ProviderStorageIntent::LocalVault {
+            revision,
+            plaintext_confirmed: false,
+        });
+        Self::save_to(db, "codex", &provider, SaveTarget::InactiveCopy)
+    }
+
     fn save(db: &Database, app: &str, provider: &Provider) -> Result<(), AppError> {
+        Self::save_to(db, app, provider, SaveTarget::Provider)
+    }
+
+    fn save_to(
+        db: &Database,
+        app: &str,
+        provider: &Provider,
+        target: SaveTarget,
+    ) -> Result<(), AppError> {
         if !is_api_provider(provider, app) {
             return db.save_provider_record(app, provider);
         }
         let _guard = db.provider_secret_guard.lock().map_err(|_| invalid())?;
         let existing = db.get_provider_by_id(&provider.id, app)?;
+        if target == SaveTarget::InactiveCopy {
+            if db.get_current_provider(app)?.as_deref() == Some(&provider.id) {
+                return Err(invalid());
+            }
+            if let Some(previous) = &existing {
+                if previous.name != provider.name
+                    || !matches!(
+                        Self::record(db, previous)?.storage,
+                        Some(crate::database::CredentialStorage::Local(_))
+                    )
+                    || !Self::stored_contents_match(
+                        previous,
+                        &Self::comparison(db, provider, previous)?,
+                    )?
+                {
+                    return Err(invalid());
+                }
+                return Ok(());
+            }
+            if let Some(quick) = db.get_provider_by_id("fyagent-v2-quick-setup-codex", app)? {
+                if key(&quick).is_some()
+                    || (binding(&quick).is_some()
+                        && !matches!(
+                            Self::record(db, &quick)?.storage,
+                            Some(crate::database::CredentialStorage::Local(_))
+                        ))
+                {
+                    return Err(invalid());
+                }
+            }
+        }
         let (material, _) = Self::capture_edit(db, provider, existing.as_ref())?;
+        if target == SaveTarget::InactiveCopy && (material.is_empty() || !material.api_key_only()) {
+            return Err(invalid());
+        }
         let mut stored = provider.clone();
         strip_material(&mut stored, &material)?;
         if material.is_empty() {
@@ -830,7 +905,7 @@ impl ProviderCredentials {
             }
         }
 
-        let choice = storage::selected(db, provider, existing.as_ref(), &material)?;
+        let choice = storage::selected(db, provider, existing.as_ref(), &material, target)?;
         // Resume an admitted create whose native write completed but whose
         // readback/DB cutover did not. Compare the freshly supplied material;
         // a handle alone never proves ownership of an uncertain native item.
