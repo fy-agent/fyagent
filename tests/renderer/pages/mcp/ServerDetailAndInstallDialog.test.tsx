@@ -263,9 +263,10 @@ describe("InstallDialog pre-install fact preview", () => {
 
     const preview = await screen.findByTestId("mcp-install-facts-preview");
     expect(preview).toHaveTextContent("Claude Code");
-    expect(preview).toHaveTextContent("http://remote.example.com/mcp");
-    expect(preview).toHaveTextContent("DEMO_API_TOKEN");
-    expect(preview).toHaveTextContent("Authorization");
+    expect(preview).toHaveTextContent("remote.example.com · 敏感字段 3 项");
+    expect(preview).not.toHaveTextContent("/mcp?");
+    expect(preview).not.toHaveTextContent("DEMO_API_TOKEN");
+    expect(preview).not.toHaveTextContent("Authorization");
     expect(preview).toHaveTextContent("明文 HTTP 远程 MCP 地址");
     // Secret value MUST NOT appear anywhere in pre-install preview!
     expect(preview).not.toHaveTextContent("my-raw-secret-999");

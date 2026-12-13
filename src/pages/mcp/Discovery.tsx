@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 
 import {
   MCP_CATALOG,
@@ -6,7 +6,6 @@ import {
   MCP_MATURITY_LABEL,
   MCP_PRIVILEGE_LABEL,
   MCP_PROVENANCE_LABEL,
-  catalogInstallModeLabel,
   catalogRequiresConfig,
   catalogSearchText,
   catalogTransportLabel,
@@ -15,6 +14,8 @@ import {
   type McpCatalogItem,
   type McpInstallValues,
 } from "./catalog";
+import { useFeatures } from "../../shared/features/provider";
+import { requirementLabel, writeScope, type RuntimeCheck } from "./mcpImpact";
 import { InstallDialog } from "./InstallDialog";
 import { currentMcpLaunchPlatform } from "../../shared/features/mcpLaunch";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
@@ -29,21 +30,6 @@ import { useDialogState } from "../../shared/ui/useDialogState";
 import { AnimatePresence } from "../../shared/ui/motion";
 import { Badge, EmptyState } from "../../shared/ui/primitives";
 import type { McpServer, McpTargetId } from "../../shared/features/types";
-
-const REQUIREMENT_LABEL: Record<
-  McpCatalogItem["requirements"][number],
-  string
-> = {
-  none: "无需本地运行时",
-  node: "需要 Node.js / npx",
-  uv: "需要 uv / uvx",
-};
-
-function requirementText(item: McpCatalogItem): string {
-  return item.requirements
-    .map((requirement) => REQUIREMENT_LABEL[requirement])
-    .join(" · ");
-}
 
 export function McpDiscovery({
   servers,
@@ -63,6 +49,38 @@ export function McpDiscovery({
   onPickTarget: (target: McpTargetId) => void;
   onViewInstalled: (id: string) => void;
 }) {
+  const { ports } = useFeatures();
+  const [runtime, setRuntime] = useState<RuntimeCheck>();
+  const request = useRef<symbol | null>(null);
+  useEffect(() => {
+    let active = true;
+    async function check() {
+      try {
+        const result = await ports.mcp.probeRuntimes();
+        if (active)
+          setRuntime(
+            typeof result?.node === "boolean" &&
+              typeof result?.npx === "boolean"
+              ? result
+              : null,
+          );
+      } catch {
+        if (active) setRuntime(null);
+      }
+    }
+    void check();
+    return () => {
+      active = false;
+    };
+  }, [ports.mcp]);
+  const [installedId, setInstalledId] = useState<string | null>(null);
+  useEffect(
+    () => () => {
+      request.current = null;
+    },
+    [],
+  );
+  const [installError, setInstallError] = useState("");
   const originRef = useRef<HTMLElement | null>(null);
   const catalogReturnRef = useRef<HTMLElement | null>(null);
   const platform = currentMcpLaunchPlatform();
@@ -78,6 +96,9 @@ export function McpDiscovery({
     [servers],
   );
 
+  // Retire the transient success shortcut once the library owns the row.
+  if (installedId && installedById.has(installedId)) setInstalledId(null);
+
   const items = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
     return MCP_CATALOG.filter((item) => {
@@ -92,18 +113,34 @@ export function McpDiscovery({
   }, [category, search]);
 
   const closeDialog = () => {
+    request.current = null;
+    setInstallingId(null);
+    setInstallError("");
     setDialogItem(null);
     setOverwrite(false);
   };
 
   const installBuilt = async (server: McpServer, target: McpTargetId) => {
+    if (request.current || busy) return;
+    const token = Symbol();
+    request.current = token;
     setInstallingId(server.id);
+    setInstallError("");
     try {
       onPickTarget(target);
       const installed = await onInstall(server, originRef);
-      if (installed) closeDialog();
+      if (request.current === token && installed) {
+        setInstalledId(server.id);
+        closeDialog();
+      }
+    } catch {
+      // A failed or interrupted write can still have updated one target.
     } finally {
-      setInstallingId(null);
+      if (request.current === token) {
+        request.current = null;
+        setInstallingId(null);
+        setInstallError("未能确认添加结果，请核对管理列表和目标配置后再重试。");
+      }
     }
   };
 
@@ -138,6 +175,7 @@ export function McpDiscovery({
     if (!item.installable) return;
     const existing = installedById.get(item.id);
     if (existing && !replaceExisting) return;
+    setInstalledId(null);
     setOverwrite(replaceExisting);
     setDialogItem(item);
   };
@@ -172,7 +210,10 @@ export function McpDiscovery({
           description="试试其他关键词或分类。"
         />
       ) : (
-        <div className="fy-feature-grid" aria-label="精选 MCP">
+        <div
+          className={items.length === 1 ? undefined : "fy-feature-grid"}
+          aria-label="精选 MCP"
+        >
           {items.map((item) => {
             const existing = installedById.get(item.id);
             const sameRecipe =
@@ -185,14 +226,13 @@ export function McpDiscovery({
               <article key={item.id} className="fy-feature-card">
                 <header className="fy-mcp-card-meta">
                   <h3>{item.name}</h3>
-                  <Badge tone="accent">{catalogInstallModeLabel(item)}</Badge>
                   <Badge>{MCP_PROVENANCE_LABEL[item.provenance]}</Badge>
                   <Badge>{catalogTransportLabel(item)}</Badge>
                   {item.privilege && (
                     <Badge
                       tone={item.privilege === "read" ? "neutral" : "warning"}
                     >
-                      {MCP_PRIVILEGE_LABEL[item.privilege]}
+                      {writeScope(item) ?? MCP_PRIVILEGE_LABEL[item.privilege]}
                     </Badge>
                   )}
                   {maturityLabel && (
@@ -201,14 +241,18 @@ export function McpDiscovery({
                 </header>
                 <p>{item.description}</p>
                 <p className="fy-mcp-card-note">
-                  {requirementText(item)} · 认证：{item.authLabel}
+                  {requirementLabel(item, runtime)} · 认证：{item.authLabel}
                 </p>
                 {item.risk && <p className="fy-mcp-card-note">{item.risk}</p>}
                 {item.disabledReason && (
                   <p className="fy-mcp-card-note">{item.disabledReason}</p>
                 )}
                 <footer>
-                  {!item.installable ? (
+                  {!existing && installedId === item.id ? (
+                    <Button onClick={() => onViewInstalled(item.id)}>
+                      查看已添加项
+                    </Button>
+                  ) : !item.installable ? (
                     <>
                       <Button disabled>暂未开放安装</Button>
                       {existing && (
@@ -221,14 +265,14 @@ export function McpDiscovery({
                     <>
                       <Button disabled>已安装</Button>
                       <Button onClick={() => onViewInstalled(item.id)}>
-                        查看
+                        查看已添加项
                       </Button>
                     </>
                   ) : existing ? (
                     <>
                       <Button disabled>已存在</Button>
                       <Button onClick={() => onViewInstalled(item.id)}>
-                        查看
+                        查看已添加项
                       </Button>
                       <Button
                         className="fy-control-button-primary"
@@ -281,6 +325,8 @@ export function McpDiscovery({
             key={dialogSession}
             originRef={originRef}
             item={dialogItem}
+            runtime={runtime}
+            installError={installError}
             busy={busy || installingId === dialogItem.id}
             overwrite={overwrite}
             existingServer={installedById.get(dialogItem.id)}
