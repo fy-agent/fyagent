@@ -91,7 +91,7 @@
     ],
     [
       "src-tauri/src/app_config.rs",
-      "5739a46a16e28e79a113fd1a7664bb8043d7535a5a17c6b481777b48726ee4ae"
+      "b3ac780dcc28283e90975d34b9170f167e7545086b3f3ed83eccdb9c088e6e5f"
     ],
     [
       "src-tauri/src/app_store.rs",
@@ -167,7 +167,11 @@
     ],
     [
       "src-tauri/src/config.rs",
-      "752f6fd0b6af8932e94563417dc9ccfcba600146808313893c71336f74c97fc1"
+      "13446843f1667b49420033f3206cdb54223d1e05588386a5c55b5d3398c4ca42"
+    ],
+    [
+      "src-tauri/src/config/legacy.rs",
+      "71ac422a01bd05885819021e9fa351ed2fc0024feae6c7382da966ebe8d758ad"
     ],
     [
       "src-tauri/src/config/recovery.rs",
@@ -179,11 +183,15 @@
     ],
     [
       "src-tauri/src/database/backup.rs",
-      "1c48838a23a70a1329fff3dcf9d005f6778a122e969cc0173555c8afb3c9897d"
+      "d88d8f36889d0c2ddea92e4eb93842a24d7e3f977597fa95e8d8419250decc7d"
     ],
     [
       "src-tauri/src/database/backup/recovery_tests.rs",
       "9cd81006a1904ee810673ea2c9857a1632152c43480c53ebb833331aab39726f"
+    ],
+    [
+      "src-tauri/src/database/backup/upgrade.rs",
+      "a83014338aa7e8787562a29a40be978f4151ce3bdd3ecfc47fe43ef09a2dfde2"
     ],
     [
       "src-tauri/src/database/dao/delivery.rs",
@@ -195,7 +203,7 @@
     ],
     [
       "src-tauri/src/database/mod.rs",
-      "ed2b94ac881efb64ef299d0f60033756e14eb16b1a901b05dd5b576fce308153"
+      "4a8012e9e497591554abe8b2c80f8cf21362aae93bae6e048c5d107c497a7809"
     ],
     [
       "src-tauri/src/gemini_config.rs",
@@ -207,7 +215,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "5ce8fd3f06c16e4370e4fb331b524432ef23b5869253cf9ca2fad3e6a38ebbcc"
+      "db3b06c1bdd5919e4d518d7223ff27284c94bd2c0bdfa62cc259133ed46e0b18"
     ],
     [
       "src-tauri/src/lightweight.rs",
