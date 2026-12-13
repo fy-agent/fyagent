@@ -1657,7 +1657,9 @@ export function SingleSourceCreateDialog({
         },
         freshWrite,
       );
-      const reconciled = reconcileBatchOutcomes([target], res.outcomes);
+      const reconciled = reconcileBatchOutcomes([target], res.outcomes, [
+        submittedPreview.item,
+      ]);
       const targetOutcome = reconciled[0] ?? null;
       const view = targetOutcome
         ? describeBatchTargetOutcome(targetOutcome)
@@ -1701,6 +1703,7 @@ export function SingleSourceCreateDialog({
           {
             target,
             outcome: "unknown",
+            paths: submittedPreview.item.paths,
             stage: "Readback",
             reason:
               code === "reconciliation_required"

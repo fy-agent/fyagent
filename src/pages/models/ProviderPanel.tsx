@@ -1289,7 +1289,10 @@ export function ProviderPanel({
       };
       setNotice(notices[outcome.overall]);
     } catch {
-      onBlockWrites(app);
+      onBlockWrites(app, {
+        outcome: "unknown",
+        paths: preview.writeTargets.map((item) => item.path),
+      });
       if (mountedRef.current) {
         setClaudeOutcome({
           contractVersion: 1,

@@ -1,4 +1,5 @@
 import type {
+  BatchProviderPreviewItem,
   BatchSetupCommandErrorCode,
   BatchSetupTargetId,
   BatchTargetOutcome,
@@ -507,6 +508,7 @@ export function describeBatchTargetOutcome(
 export function reconcileBatchOutcomes(
   requestedTargets: readonly BatchSetupTargetId[],
   rawOutcomes: readonly BatchTargetOutcome[],
+  preview: readonly Pick<BatchProviderPreviewItem, "target" | "paths">[],
 ): BatchTargetOutcome[] {
   const byTarget = new Map<BatchSetupTargetId, BatchTargetOutcome>();
   const duplicateTargets = new Set<BatchSetupTargetId>();
@@ -519,12 +521,15 @@ export function reconcileBatchOutcomes(
   }
   return requestedTargets.map((target) => {
     const existing = byTarget.get(target);
+    const submitted =
+      preview.find((item) => item.target === target)?.paths ?? [];
+    const paths = [...new Set([...submitted, ...(existing?.paths ?? [])])];
     if (!existing || duplicateTargets.has(target)) {
       return {
         target,
         status: "failed",
         message: "",
-        paths: existing?.paths ?? [],
+        paths,
         receipt: {
           targetId: target,
           stage: "Readback",
@@ -534,7 +539,9 @@ export function reconcileBatchOutcomes(
         },
       };
     }
-    return existing;
+    return describeBatchTargetOutcome(existing).blocksRetry
+      ? { ...existing, paths }
+      : existing;
   });
 }
 

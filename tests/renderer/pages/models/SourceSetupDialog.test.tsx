@@ -639,7 +639,11 @@ describe("#512 source setup entry and capability filtering", () => {
       previewId: "isolated-create-preview-1",
       items: req.targets.map((item) => ({
         target: item.target,
-        paths: ["~/.claude/settings.json"],
+        paths: [
+          item.target === "workbuddy"
+            ? "~/.workbuddy/models.json"
+            : "~/.claude/settings.json",
+        ],
         baseUrl: item.baseUrl,
         modelId: item.modelId,
         ready: true,
@@ -652,7 +656,11 @@ describe("#512 source setup entry and capability filtering", () => {
         target: item.target,
         status: "applied" as const,
         message: "ok",
-        paths: ["~/.claude/settings.json"],
+        paths: [
+          item.target === "workbuddy"
+            ? "~/.workbuddy/models.json"
+            : "~/.claude/settings.json",
+        ],
         receipt: {
           targetId: item.target,
           stage: "Readback" as const,

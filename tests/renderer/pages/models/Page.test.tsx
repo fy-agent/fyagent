@@ -3173,7 +3173,11 @@ describe("production API presets", () => {
       previewId: "page-delayed-preview-1",
       items: req.targets.map((item) => ({
         target: item.target,
-        paths: [`~/.config/${item.target}/config`],
+        paths: [
+          item.target === "claude"
+            ? "~/.claude/settings.json"
+            : "~/.codex/config.toml",
+        ],
         baseUrl: item.baseUrl,
         modelId: item.modelId,
         ready: true,

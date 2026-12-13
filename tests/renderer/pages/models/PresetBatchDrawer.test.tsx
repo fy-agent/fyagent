@@ -404,7 +404,14 @@ describe("PresetBatchDrawer", () => {
         previewId: "native-preview-worker-1",
         items: req.targets.map((t) => ({
           target: t.target,
-          paths: [`~/.config/${t.target}/config`],
+          paths:
+            t.target === "omp"
+              ? ["~/.omp/agent/models.yml", "~/.omp/agent/config.yml"]
+              : t.target === "workbuddy"
+                ? ["~/.workbuddy/models.json"]
+                : t.target === "opencode"
+                  ? ["~/.config/opencode/opencode.json"]
+                  : [`~/.config/${t.target}/config`],
           baseUrl: t.baseUrl,
           modelId: t.modelId,
           ready: true,
@@ -418,6 +425,8 @@ describe("PresetBatchDrawer", () => {
       providers: {},
       currentId: "",
       writeTargets: [],
+      recoveryRevision: "d".repeat(64),
+      recoveryPaths: [`~/.config/${app}/config`],
       live: {
         target: app,
         state: "missing" as const,

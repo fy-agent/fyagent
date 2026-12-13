@@ -818,7 +818,11 @@ export function PresetBatchDrawer({
 
       // Reconcile and propagate unresolved blocks to parent BEFORE checking mountedRef
       // so delayed unknown/rollback_failed outcomes are never dropped if unmounted.
-      const reconciled = reconcileBatchOutcomes(submittedTargets, res.outcomes);
+      const reconciled = reconcileBatchOutcomes(
+        submittedTargets,
+        res.outcomes,
+        submittedPreview.items,
+      );
       const merged = mergeBatchOutcomes(outcomesRef.current, reconciled);
       const reconciledViews = reconciled.map((item) => ({
         outcome: item,
@@ -881,7 +885,8 @@ export function PresetBatchDrawer({
       const view = describeBatchCommandError(code);
       if (view.blocksWrites) {
         recordBlockedTargets(
-          submittedTargets.map((target) => ({
+          submittedPreview.items.map(({ target, paths }) => ({
+            paths,
             target,
             outcome: "unknown",
             stage: "Readback",

@@ -249,24 +249,6 @@ function isSafeRetryableOutcome(view: BatchTargetOutcomeView): boolean {
   );
 }
 
-function synthesizeUnknownOutcomes(
-  targets: readonly BatchSetupTargetId[],
-): BatchTargetOutcome[] {
-  return targets.map((target) => ({
-    target,
-    status: "failed",
-    message: "",
-    paths: [],
-    receipt: {
-      targetId: target,
-      stage: "Readback",
-      reason: "readback_failed",
-      outcome: "unknown",
-      beforeRevision: "unversioned",
-    },
-  }));
-}
-
 export function ModelHealthDialog({
   open,
   originRef,
@@ -1235,7 +1217,11 @@ export function ModelHealthDialog({
         payload,
         submittedPreviewId,
       );
-      const reconciled = reconcileBatchOutcomes(submittedTargets, res.outcomes);
+      const reconciled = reconcileBatchOutcomes(
+        submittedTargets,
+        res.outcomes,
+        submittedPreview.items,
+      );
       const merged = mergeBatchOutcomes(latestOutcomesRef.current, reconciled);
       const reconciledViews = reconciled.map((item) => ({
         outcome: item,
@@ -1287,7 +1273,8 @@ export function ModelHealthDialog({
         return;
       }
       recordBlockedTargets(
-        submittedTargets.map((target) => ({
+        submittedPreview.items.map(({ target, paths }) => ({
+          paths,
           target,
           outcome: "unknown",
           stage: "Readback",
@@ -1298,7 +1285,11 @@ export function ModelHealthDialog({
         setOutcomes(
           mergeBatchOutcomes(
             latestOutcomesRef.current,
-            synthesizeUnknownOutcomes(submittedTargets),
+            reconcileBatchOutcomes(
+              submittedTargets,
+              [],
+              submittedPreview.items,
+            ),
           ),
         );
         setError(
@@ -1545,7 +1536,11 @@ export function ModelHealthDialog({
         apiKey: trimmedKey,
         targets: submittedTargets,
       });
-      const reconciled = reconcileBatchOutcomes(submittedTargets, res.outcomes);
+      const reconciled = reconcileBatchOutcomes(
+        submittedTargets,
+        res.outcomes,
+        submittedPreview.items,
+      );
       const merged = mergeBatchOutcomes(latestOutcomesRef.current, reconciled);
       const reconciledViews = reconciled.map((item) => ({
         outcome: item,
@@ -1606,7 +1601,8 @@ export function ModelHealthDialog({
       await invalidateModelQueries();
     } catch {
       recordBlockedTargets(
-        submittedTargets.map((target) => ({
+        submittedPreview.items.map(({ target, paths }) => ({
+          paths,
           target,
           outcome: "unknown",
           stage: "Readback",
@@ -1617,7 +1613,11 @@ export function ModelHealthDialog({
         setOutcomes(
           mergeBatchOutcomes(
             latestOutcomesRef.current,
-            synthesizeUnknownOutcomes(submittedTargets),
+            reconcileBatchOutcomes(
+              submittedTargets,
+              [],
+              submittedPreview.items,
+            ),
           ),
         );
         setError(

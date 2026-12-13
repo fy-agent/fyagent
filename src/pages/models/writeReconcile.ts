@@ -136,13 +136,13 @@ async function inspectTarget(
       const currentPaths =
         summary.recoveryPaths ?? summary.writeTargets.map((item) => item.path);
       if (!coversOriginalFiles(currentPaths)) return wrongFiles;
-      if (record?.outcome === "rollback_failed") {
-        if (!summary.recoveryRevision)
-          return {
-            target,
-            ok: false,
-            message: "无法确认当前配置版本，请重新检查。",
-          };
+      if (record && !summary.recoveryRevision)
+        return {
+          target,
+          ok: false,
+          message: "无法核对全部配置文件，请检查后重试。",
+        };
+      if (record?.outcome === "rollback_failed" && summary.recoveryRevision) {
         return {
           target,
           ok: false,
