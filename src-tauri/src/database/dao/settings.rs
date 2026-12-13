@@ -389,3 +389,61 @@ impl Database {
         self.set_setting("log_config", &json)
     }
 }
+
+impl Database {
+    // The key is a digest of the resource kind, native ID and target. A
+    // disabled marker also carries a nonce so a later edit cannot silently
+    // replay the same preference under an older undo record.
+    pub(crate) fn assignment_preferences(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut read =
+            conn.prepare("SELECT key,value FROM settings WHERE key GLOB 'assignment_pref_v1:*'")?;
+        let rows = read.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn swap_assignment_preferences(
+        &self,
+        before: &std::collections::BTreeMap<String, Option<String>>,
+        after: &std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<(), AppError> {
+        use rusqlite::OptionalExtension;
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if before.is_empty() || before.keys().ne(after.keys()) || before.len() > 512 {
+            return Err(AppError::InvalidInput("无法核对预配置".into()));
+        }
+        for (key, old) in before {
+            if !key
+                .strip_prefix("assignment_pref_v1:")
+                .is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(AppError::InvalidInput("无法核对预配置".into()));
+            }
+            let get = || {
+                tx.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+            };
+            if &get()? != old {
+                return Err(AppError::Conflict("预配置已改变".into()));
+            }
+            match &after[key] {
+                Some(value) => {
+                    tx.execute("INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
+                }
+                None => {
+                    tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
+                }
+            }
+            if get()? != after[key] {
+                return Err(AppError::Conflict("预配置未能保存".into()));
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}

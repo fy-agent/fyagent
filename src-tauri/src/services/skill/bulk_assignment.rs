@@ -761,79 +761,9 @@ fn observe_inner(
 pub(crate) fn apply_locked(
     db: &Arc<Database>,
     operations: &[BatchToggleOperation],
-    preconfigure: bool,
     observed: &Observation,
 ) -> std::result::Result<Option<String>, AppError> {
-    if preconfigure {
-        preconfigure_locked(db, operations).map_err(err)
-    } else {
-        project_locked(db, operations, Some(observed)).map_err(err)
-    }
-}
-
-fn preconfigure_locked(
-    db: &Database,
-    operations: &[BatchToggleOperation],
-) -> Result<Option<String>> {
-    let mut selection = Selection {
-        target: None,
-        rows: Vec::new(),
-        paths: Vec::new(),
-    };
-    let mut flags = Vec::new();
-    for cell in operations {
-        let target = cell.target.parse::<SkillTargetId>()?;
-        let row = db
-            .get_installed_skill(&cell.id)?
-            .ok_or_else(|| anyhow!("条目已变化"))?;
-        if row.apps.is_enabled_for_target(&target) == cell.enabled {
-            continue;
-        }
-        selection.rows.push(Row {
-            id: row.id,
-            adopted: false,
-            directory: row.directory,
-            target: Some(target),
-        });
-        flags.push(json!(cell.enabled));
-    }
-    if flags.is_empty() {
-        return Ok(None);
-    }
-    let before = selection.read(db)?;
-    let after = State {
-        flags,
-        trees: vec![],
-    };
-    let apps = selection
-        .rows
-        .iter()
-        .filter_map(|r| r.target.map(|a| a.as_str().to_owned()))
-        .collect::<BTreeSet<_>>();
-    let mut draft = SnapshotDraft::capture(
-        "skill_batch_assign",
-        "更新 Skill 预配置",
-        apps.into_iter().collect(),
-        vec![],
-    )?;
-    draft.add_affected_paths(&[database_path()]);
-    let path = crate::services::change_snapshot::business_database_identity(db)?;
-    let domain = |flags: &[Value]| {
-        json!({"kind":"skillAssignment","assignment":{"selection":selection,"before":before,
-         "after_flags":flags,"after_trees":[],"database_path":path}})
-    };
-    draft.stage_recovery(&domain(&before.flags))?;
-    selection.replace(db, &before, &after)?;
-    match draft.publish(domain(&after.flags)) {
-        Ok(summary) => Ok(summary.filter(|s| s.can_undo).map(|s| s.snapshot_id)),
-        Err(e) => {
-            if let Err(compensation) = selection.replace(db, &after, &before) {
-                draft.preserve_staged();
-                return Err(compensation);
-            }
-            Err(e.into())
-        }
-    }
+    project_locked(db, operations, Some(observed)).map_err(err)
 }
 
 fn project_locked(

@@ -6198,7 +6198,16 @@ mod tests {
         assert!(!enabled(), "a preference cannot be an active skill");
         assert!(!dest.exists());
         assert_eq!(request.execute(&state, &preview).unwrap(), receipt);
-        let domain = super::bulk_assignment::SkillAssignmentDomain(&db);
+        let saved = || {
+            crate::services::batch_toggle::preferences::selected(
+                &db.assignment_preferences().unwrap(),
+                true,
+                "local:managed",
+                "codex",
+            )
+        };
+        assert!(saved());
+        let domain = crate::services::snapshot_domains::ManagedSnapshotDomain(&state);
         assert_eq!(
             undo(&receipt.snapshot_id.unwrap(), false, None, &domain)
                 .unwrap()
@@ -6206,6 +6215,7 @@ mod tests {
             "undone"
         );
         assert!(!enabled());
+        assert!(!saved());
         assert!(!dest.exists());
     }
 

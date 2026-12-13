@@ -147,7 +147,7 @@ fn identity_matches(expected: &Value, server: &McpServer) -> bool {
     for (field, value) in expected {
         match field.as_str() {
             // The read view also includes import provenance outside the writable row.
-            "apps" | "source" | "sources" => continue,
+            "apps" | "source" | "sources" | "preconfiguredTargets" => continue,
             "id" | "name" | "server" | "description" | "tags" | "homepage" | "docs" => {}
             _ => return false,
         }
@@ -196,7 +196,7 @@ pub(crate) fn apply_operations(
     if !before.changes.contains(&true) {
         return Ok(None);
     }
-    let snapshot = apply_locked(state, operations, false, Some(&before.files))?;
+    let snapshot = apply_locked(state, operations, &before.files)?;
     let after = observe(state, operations, false)?;
     if after.drift.contains(&true) || after.changes.contains(&true) {
         return Err(database_conflict());
@@ -289,8 +289,7 @@ pub(crate) fn observe(
 pub(crate) fn apply_locked(
     state: &AppState,
     operations: &[BatchToggleOperation],
-    preconfigure: bool,
-    baseline: Option<&BTreeMap<PathBuf, Option<String>>>,
+    expected: &BTreeMap<PathBuf, Option<String>>,
 ) -> Result<Option<String>, AppError> {
     let operations = operations
         .iter()
@@ -346,7 +345,6 @@ pub(crate) fn apply_locked(
         .collect();
     let paths: HashMap<_, _> = assignments
         .iter()
-        .filter(|_| !preconfigure)
         .map(|item| Ok((item.target, mcp::live_config_path(item.target)?)))
         .collect::<Result<_, AppError>>()?;
     let tracked_paths: Vec<_> = paths
@@ -360,9 +358,7 @@ pub(crate) fn apply_locked(
         .map(|item| target_name(item.target))
         .collect::<Vec<_>>()
         .join("、");
-    let action = if preconfigure {
-        "MCP 预配置"
-    } else if projections.len() == 1 {
+    let action = if projections.len() == 1 {
         "MCP 分配"
     } else {
         "MCP 批量分配"
@@ -376,7 +372,7 @@ pub(crate) fn apply_locked(
             .collect(),
         tracked_paths.clone(),
     )?;
-    if let Some(expected) = baseline {
+    {
         for path in &tracked_paths {
             if draft.preimage_hash(path).as_ref() != expected.get(path) {
                 return Err(database_conflict());
@@ -410,7 +406,7 @@ pub(crate) fn apply_locked(
     let _operation = config::file_mutation_scope();
     let scope = config::file_restore_scope(baseline)?;
     let outcome = (|| {
-        for (target, server, enabled) in projections.into_iter().filter(|_| !preconfigure) {
+        for (target, server, enabled) in projections {
             if enabled {
                 McpService::sync_server_to_target(&server, &target)?;
             } else {

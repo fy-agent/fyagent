@@ -96,7 +96,7 @@ impl Request {
     }
 
     fn inspect(&self, state: &AppState) -> Result<Observation, AppError> {
-        let observed = if self.skill() {
+        let mut observed = if self.skill() {
             skills::observe(&state.db, &self.operations, self.preconfigure_only)?
         } else {
             mcp::observe(state, &self.operations, self.preconfigure_only)?
@@ -105,6 +105,9 @@ impl Request {
             || observed.drift.len() != self.operations.len()
         {
             return Err(invalid());
+        }
+        if self.preconfigure_only {
+            super::preferences::observe(&state.db, self.skill(), &self.operations, &mut observed)?;
         }
         Ok(observed)
     }
@@ -188,15 +191,18 @@ impl Request {
         if !before.changes.contains(&true) {
             return Ok(OperationResult::uniform(count, Unchanged));
         }
-        let applied = if self.skill() {
-            skills::apply_locked(&state.db, &self.operations, self.preconfigure_only, &before)
-        } else {
-            mcp::apply_locked(
-                state,
+        let applied = if self.preconfigure_only {
+            super::preferences::save(
+                &state.db,
+                self.skill(),
                 &self.operations,
-                self.preconfigure_only,
-                Some(&before.files),
+                &before,
+                &self.operation_id,
             )
+        } else if self.skill() {
+            skills::apply_locked(&state.db, &self.operations, &before)
+        } else {
+            mcp::apply_locked(state, &self.operations, &before.files)
         };
         let snapshot = match applied {
             Ok(id) => id,
@@ -215,7 +221,12 @@ impl Request {
                 return Ok(OperationResult::uniform(count, status));
             }
         };
-        let after = self.inspect(state).ok();
+        let after = if self.skill() && !self.preconfigure_only {
+            skills::observe_after(&state.db, &self.operations, false, &before)
+        } else {
+            self.inspect(state)
+        }
+        .ok();
         let mut items = Vec::with_capacity(count);
         for (index, changed) in before.changes.iter().copied().enumerate() {
             let verified = after

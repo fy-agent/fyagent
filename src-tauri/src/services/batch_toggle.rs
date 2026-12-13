@@ -1,3 +1,4 @@
+pub(crate) mod preferences;
 pub(crate) mod recorded;
 use std::collections::BTreeMap;
 
@@ -21,6 +22,8 @@ pub struct BatchToggleOperation {
 #[derive(Default, Serialize)]
 pub(crate) struct Observation {
     pub(crate) changes: Vec<bool>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) preferences: BTreeMap<String, Option<String>>,
     pub(crate) drift: Vec<bool>,
     identities: Vec<Option<String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

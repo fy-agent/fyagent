@@ -830,18 +830,16 @@ fn review_499_sync_does_not_create_a_preconfigured_application_root() {
     let f = Fixture::new();
     let id = f.install("deferred");
     let target = SkillTargetId::Gemini;
-    let ops = [operation(&id, target, true)];
+    // Even legacy sync flags must not create a missing application root.
     let dest = Resource::resolve("deferred", Some(target)).unwrap();
     let root = dest.parent().unwrap().parent().unwrap();
-    let snapshot = preconfigure_locked(&f.db, &ops).unwrap().unwrap();
+    f.db.change_skill_assignment_flag(&id, target, false, true)
+        .unwrap();
     assert!(f.apps(&id).gemini);
     assert!(!root.exists());
     SkillService::sync_to_target(&f.db, &target).unwrap();
     assert!(!root.exists(), "sync created absent Gemini root");
-    let receipt = undo(&snapshot, false, None, &SkillAssignmentDomain(&f.db)).unwrap();
-    assert_eq!(receipt.status, "undone");
-    assert!(!f.apps(&id).gemini);
-    assert!(!root.exists());
+    assert!(f.apps(&id).gemini);
 }
 
 #[test]

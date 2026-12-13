@@ -987,12 +987,18 @@ fn explicit_mcp_preconfiguration_never_creates_a_client_directory() {
             .apps
             .codex
     );
+    let saved = || {
+        McpService::get_server_views(&state).unwrap()["managed"]
+            .preconfigured_targets
+            .clone()
+    };
+    assert_eq!(saved(), vec![Codex]);
     let id = receipt.snapshot_id.unwrap();
     crate::services::change_snapshot::undo(
         &id,
         false,
         None,
-        &super::bulk_assignment::McpAssignmentDomain(&state),
+        &crate::services::snapshot_domains::ManagedSnapshotDomain(&state),
     )
     .unwrap();
     assert!(
@@ -1005,6 +1011,7 @@ fn explicit_mcp_preconfiguration_never_creates_a_client_directory() {
             .codex
     );
     assert!(!parent.exists());
+    assert!(saved().is_empty());
 }
 
 #[test]
