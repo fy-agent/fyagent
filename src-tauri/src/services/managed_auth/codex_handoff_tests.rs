@@ -967,3 +967,69 @@ fn codex_handoff_inactive_store_cannot_identify_a_suspended_file_binding() {
     .unwrap();
     assert!(connection().account_id.is_some());
 }
+
+impl Switch {
+    fn codex_connection(&self) -> crate::services::managed_auth::ManagedAuthConnectionSummary {
+        self.service
+            .overview()
+            .connections
+            .into_iter()
+            .find(|c| c.consumer == ManagedAuthConsumer::Codex)
+            .unwrap()
+    }
+
+    fn replace_externally(&self) -> Vec<u8> {
+        let external = native_input("external", RefreshOwner::CodexNative);
+        let bytes = CodexChatGptAuthDocument::from_tokens(
+            external.id_token.as_ref().unwrap(),
+            external.access_token.as_ref().unwrap(),
+            "synthetic-external",
+            Some("external"),
+            Some(1_700_000_000),
+        )
+        .unwrap()
+        .serialize_bytes()
+        .unwrap();
+        std::fs::write(auth_path_in(&self.service.codex_home()), &bytes).unwrap();
+        bytes
+    }
+}
+
+#[test]
+fn codex_handoff_external_login_retires_preview_and_never_shows_previous_identity() {
+    use crate::services::managed_auth::{
+        ManagedAuthConnectionAction as Action, ManagedAuthConnectionActionRequest,
+    };
+    let f = Switch::new();
+    f.switch().unwrap();
+    let before = f.codex_connection();
+    let request = ManagedAuthConnectionActionRequest {
+        connection_id: before.connection_id,
+        action: Action::SwitchAccount,
+        account_id: Some(f.outgoing.identity_id.clone()),
+        expected_revision: before.revision,
+    };
+    let preview = f.service.preview_connection_action(&request).unwrap();
+    let external = f.replace_externally();
+    for reason in [
+        ManagedAuthReasonCode::ExternalChangeDetected,
+        ManagedAuthReasonCode::TargetChanged,
+    ] {
+        let result = f
+            .service
+            .apply_connection_action(&request, Some(&preview.preview_id));
+        assert_eq!(result.unwrap_err().reason_code, reason);
+    }
+    let now = f.codex_connection();
+    assert!(
+        now.reason_codes
+            .contains(&ManagedAuthReasonCode::ExternalChangeDetected),
+        "external login was silently treated as disconnected"
+    );
+    assert!(now.account_id.is_none());
+    assert!(!now.allowed_actions.iter().any(|a| matches!(
+        a,
+        Action::SwitchAccount | Action::ConnectAccount | Action::Disconnect
+    )));
+    assert!(std::fs::read(auth_path_in(&f.service.codex_home())).unwrap() == external);
+}
