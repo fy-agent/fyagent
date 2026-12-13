@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod draft;
 pub(crate) mod host;
 mod share;
 mod template;

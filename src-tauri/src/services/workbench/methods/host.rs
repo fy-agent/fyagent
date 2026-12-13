@@ -22,12 +22,24 @@ pub(crate) struct Pin {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PreviewRequest {
-    id: Uuid,
-    revision: u32,
-    values: BTreeMap<String, String>,
-    sample: bool,
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+pub(crate) enum PreviewRequest {
+    Render {
+        id: Uuid,
+        revision: u32,
+        values: BTreeMap<String, String>,
+        sample: bool,
+    },
+    FromResult {
+        op: DraftOp,
+        request_id: Uuid,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DraftOp {
+    DraftFromResult,
 }
 
 #[derive(Deserialize)]
@@ -164,12 +176,28 @@ impl Workspace {
         f: Focus,
         req: PreviewRequest,
     ) -> Result<Value> {
-        let PreviewRequest {
-            id,
-            revision,
-            values,
-            sample,
-        } = req;
+        let (id, revision, values, sample) = match req {
+            PreviewRequest::Render {
+                id,
+                revision,
+                values,
+                sample,
+            } => (id, revision, values, sample),
+            PreviewRequest::FromResult {
+                op: DraftOp::DraftFromResult,
+                request_id,
+            } => {
+                if !current(&f) || !self.active() {
+                    return Err(NotFocused);
+                }
+                let output = self.confirmed_result(request_id)?;
+                let content = super::draft::from_result(&output).map_err(translate)?;
+                if !current(&f) || !self.active() {
+                    return Err(NotFocused);
+                }
+                return Ok(json!({"scope":self.scope, "requestId":request_id, "content":content}));
+            }
+        };
         let book = self.book()?.value;
         let mut p = book
             .preview(id, revision, &values, sample)

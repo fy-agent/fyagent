@@ -192,6 +192,28 @@ impl Workspace {
         }
         Ok(record.result)
     }
+
+    // A completed provider call alone does not mean the user accepted the result.
+    pub(super) fn confirmed_result(&self, id: Uuid) -> Result<zeroize::Zeroizing<String>> {
+        let result = self.lookup(id, None)?.ok_or(Stale)?;
+        let output = zeroize::Zeroizing::new(result.output_text);
+        let metric = store::read::<Option<Metric>>(&self.key(&format!("confirmed/{id}")))
+            .map_err(storage)?
+            .value
+            .ok_or(Stale)?;
+        if metric.request_id != id
+            || metric.environment != Environment::Ready
+            || metric.interactive_at_ms == 0
+            || metric.interactive_at_ms > result.delivered_at_ms
+            || metric.confirmed_at_ms < result.delivered_at_ms
+            || metric.confirmed_at_ms > now().saturating_add(1000)
+            || self.review_head()?.value != Some(id)
+        {
+            return Err(Stale);
+        }
+        Ok(output)
+    }
+
     fn review_head(&self) -> Result<store::Document<Option<Uuid>>> {
         store::read(&self.key("review-head")).map_err(storage)
     }
