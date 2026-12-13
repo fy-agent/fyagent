@@ -607,7 +607,11 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       export: rejectNativeOnly,
       import: rejectNativeOnly,
     },
-    toolCatalog: { read: rejectNativeOnly, probe: rejectNativeOnly },
+    toolCatalog: {
+      readDrift: rejectNativeOnly,
+      read: rejectNativeOnly,
+      probe: rejectNativeOnly,
+    },
     workbenchMemory: { read: rejectNativeOnly, update: rejectNativeOnly },
     projectHome: {
       read: rejectNativeOnly,

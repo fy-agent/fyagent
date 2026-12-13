@@ -540,6 +540,7 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     read_only("preview_team_package"),
     write("accept_team_package", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("revoke_workbench_team", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
+    read_only("read_tool_catalog_drift"),
     read_only("read_tool_catalog"),
     write("probe_tool_catalog", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("update_workbench_memory", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),

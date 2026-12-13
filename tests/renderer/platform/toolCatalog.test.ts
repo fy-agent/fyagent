@@ -294,21 +294,48 @@ describe("Tauri tool catalog port", () => {
 
 describe("matrix catalog observations", () => {
   it("requests only the active scope, without probing or issuing per-server approval", async () => {
-    invoke.mockReset().mockResolvedValue({ scope: SCOPE_ID, entries: [
-      {serverId: "a", state:"current"}, {serverId: "b", state:"changed"}, {serverId: "c", state:"unknown"},
-    ] });
+    invoke.mockReset().mockResolvedValue({
+      scope: SCOPE_ID,
+      entries: [
+        { serverId: "a", state: "current" },
+        { serverId: "b", state: "changed" },
+        { serverId: "c", state: "unknown" },
+      ],
+    });
     const observed = await createToolCatalogPort().readDrift(SCOPE_ID);
-    expect(observed).toEqual(new Map([["a","current"],["b","changed"],["c","unknown"]]));
-    expect(invoke).toHaveBeenCalledExactlyOnceWith("read_tool_catalog_drift", {scope: SCOPE_ID});
+    expect(observed).toEqual(
+      new Map([
+        ["a", "current"],
+        ["b", "changed"],
+        ["c", "unknown"],
+      ]),
+    );
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("read_tool_catalog_drift", {
+      scope: SCOPE_ID,
+    });
   });
   it.each([
     { scope: OTHER_SCOPE_ID, entries: [] },
-    { scope: SCOPE_ID, entries: [{serverId:"a",state:"current"},{serverId:"a",state:"changed"}] },
-    { scope: SCOPE_ID, entries: [{serverId:"a",state:"current",token:TOKEN_ID}] },
-    { scope: SCOPE_ID, entries: [{serverId:"a",state:"verified"}] },
-    { scope: SCOPE_ID, entries: [{serverId:"",state:"current"}] },
-  ])("rejects stale, malformed or excessive drift projections %#", async (value) => {
-    invoke.mockReset().mockResolvedValue(value);
-    await expect(createToolCatalogPort().readDrift(SCOPE_ID)).rejects.toThrow();
-  });
+    {
+      scope: SCOPE_ID,
+      entries: [
+        { serverId: "a", state: "current" },
+        { serverId: "a", state: "changed" },
+      ],
+    },
+    {
+      scope: SCOPE_ID,
+      entries: [{ serverId: "a", state: "current", token: TOKEN_ID }],
+    },
+    { scope: SCOPE_ID, entries: [{ serverId: "a", state: "verified" }] },
+    { scope: SCOPE_ID, entries: [{ serverId: "", state: "current" }] },
+  ])(
+    "rejects stale, malformed or excessive drift projections %#",
+    async (value) => {
+      invoke.mockReset().mockResolvedValue(value);
+      await expect(
+        createToolCatalogPort().readDrift(SCOPE_ID),
+      ).rejects.toThrow();
+    },
+  );
 });

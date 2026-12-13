@@ -4,6 +4,7 @@ import {
   assertToolCatalogProbeRequest,
   assertToolCatalogScope,
   assertToolCatalogServerId,
+  parseCatalogDrift,
   parseToolCatalogResponse,
   type ToolCatalogPort,
   type ToolCatalogProbeRequest,
@@ -11,6 +12,13 @@ import {
 
 export function createToolCatalogPort(): ToolCatalogPort {
   return {
+    readDrift: async (scope) => {
+      const safeScope = assertToolCatalogScope(scope);
+      return parseCatalogDrift(
+        await invoke<unknown>("read_tool_catalog_drift", { scope: safeScope }),
+        safeScope,
+      );
+    },
     read: async (scope, serverId) => {
       const safeScope = assertToolCatalogScope(scope);
       const safeServerId = assertToolCatalogServerId(serverId);

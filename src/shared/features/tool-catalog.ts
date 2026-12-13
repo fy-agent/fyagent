@@ -82,7 +82,11 @@ export interface ToolCatalogProbeRequest {
   explicitConsent: true;
 }
 
+const CATALOG_DRIFT_STATES = ["changed", "current", "unknown"] as const;
+export type ToolCatalogDrift = (typeof CATALOG_DRIFT_STATES)[number];
+
 export interface ToolCatalogPort {
+  readDrift(scope: string): Promise<ReadonlyMap<string, ToolCatalogDrift>>;
   read(scope: string, serverId: string): Promise<ToolCatalogResponse>;
   probe(
     scope: string,
@@ -409,4 +413,32 @@ export function parseToolCatalogResponse(
     report,
     budget,
   };
+}
+
+export function parseCatalogDrift(
+  value: unknown,
+  scope: string,
+): ReadonlyMap<string, ToolCatalogDrift> {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, ["scope", "entries"]) ||
+    value.scope !== assertToolCatalogScope(scope) ||
+    !Array.isArray(value.entries)
+  ) {
+    throw new Error(UNAVAILABLE_RESPONSE_ERROR);
+  }
+  const states = new Map<string, ToolCatalogDrift>();
+  for (const row of value.entries) {
+    if (
+      !isRecord(row) ||
+      !hasExactKeys(row, ["serverId", "state"]) ||
+      !isValidId(row.serverId) ||
+      states.has(row.serverId) ||
+      !isOneOf(row.state, CATALOG_DRIFT_STATES)
+    ) {
+      throw new Error(UNAVAILABLE_RESPONSE_ERROR);
+    }
+    states.set(row.serverId, row.state);
+  }
+  return states;
 }

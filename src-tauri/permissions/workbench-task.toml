@@ -22,6 +22,7 @@ commands.allow = [
   "preview_team_package",
   "accept_team_package",
   "revoke_workbench_team",
+  "read_tool_catalog_drift",
   "read_tool_catalog",
   "probe_tool_catalog",
   "update_workbench_memory",

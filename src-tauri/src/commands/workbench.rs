@@ -299,6 +299,14 @@ pub(crate) async fn confirm_workbench_rules(
 }
 
 #[tauri::command]
+pub(crate) async fn read_tool_catalog_drift(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<Value> {
+    run(window, scope, |_, _, ctx| ctx.catalog_drift()).await
+}
+
+#[tauri::command]
 pub(crate) async fn read_tool_catalog(
     window: Window,
     scope: Option<uuid::Uuid>,

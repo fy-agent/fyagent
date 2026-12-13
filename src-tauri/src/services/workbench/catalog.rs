@@ -96,6 +96,56 @@ impl Workspace {
         Ok(doc)
     }
 
+    /// A matrix refresh is a local observation, not a request for a probe.
+    /// Read a single inventory and never mint or replace a consent ticket.
+    pub(crate) fn catalog_drift(&self) -> Result<Value> {
+        let scope = self.scope.ok_or(Stale)?;
+        let project = self.id.to_string();
+        let doc = self.catalog_storage()?;
+        let mut prior = BTreeMap::new();
+        for row in doc.value.entries.iter().filter(|r| r.project == project) {
+            if prior.insert(row.report.target_id.as_str(), row).is_some() {
+                return Err(Storage);
+            }
+        }
+        let servers = self.db.get_all_mcp_servers().map_err(storage)?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut entries = Vec::with_capacity(servers.len());
+        for (id, server) in &servers {
+            if server.id != *id {
+                return Err(Storage);
+            }
+            let state = if let Some(row) = prior.get(id.as_str()) {
+                let digest = list::source_digest(server);
+                if row.superseded || row.drift || row.report.source_digest != digest {
+                    "changed"
+                } else {
+                    let candidate = Entry {
+                        project_id: &project,
+                        source_id: id,
+                        source_digest: &digest,
+                        report: Some(&row.report),
+                    };
+                    if cost::evaluate(candidate, None, LIMITS, now)
+                        .single
+                        .is_some()
+                    {
+                        "current"
+                    } else {
+                        "unknown"
+                    }
+                }
+            } else {
+                "unknown"
+            };
+            entries.push(json!({"serverId":id,"state":state}));
+        }
+        if !self.active() {
+            return Err(Stale);
+        }
+        Ok(json!({"scope":scope,"entries":entries}))
+    }
+
     pub(crate) fn catalog(&self, host: &Host, id: &str) -> Result<Value> {
         if id.is_empty()
             || id.trim() != id

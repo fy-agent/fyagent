@@ -646,6 +646,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
       prepare: async (...args) => (await workbenchHandoff()).prepare(...args),
     },
     toolCatalog: {
+      readDrift: async (scope) => (await toolCatalog()).readDrift(scope),
       read: async (...args) => (await toolCatalog()).read(...args),
       probe: async (...args) => (await toolCatalog()).probe(...args),
     },

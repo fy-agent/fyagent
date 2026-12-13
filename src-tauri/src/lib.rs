@@ -2436,6 +2436,7 @@ pub fn run() {
             commands::preview_team_package,
             commands::accept_team_package,
             commands::revoke_workbench_team,
+            commands::read_tool_catalog_drift,
             commands::read_tool_catalog,
             commands::probe_tool_catalog,
             commands::update_workbench_memory,

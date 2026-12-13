@@ -81,6 +81,7 @@ function createMockPort(
   overrides: Partial<MockToolCatalogPort> = {},
 ): MockToolCatalogPort {
   return {
+    readDrift: vi.fn<ToolCatalogPort["readDrift"]>(async () => new Map()),
     read: vi.fn<ToolCatalogPort["read"]>(async () => makeResponse()),
     probe: vi.fn<ToolCatalogPort["probe"]>(async () =>
       makeResponse({ token: null }),
