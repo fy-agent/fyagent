@@ -3158,6 +3158,50 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial]
+    fn receipt515_completed_gui_write_remains_discoverable_after_lost_admission_reply() {
+        let (_home, _guard, db, state, _, target) = setup_switch_state();
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+        let calls = AtomicUsize::new(0);
+        let discarded = ChangePlanService::apply_codex_switch_at_with_writer(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            101,
+            |id| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ProviderService::with_live_config_result(AppType::Codex, || {
+                    ProviderService::switch_with_lock_held(&state, AppType::Codex, id).map(|_| true)
+                })
+                .map(|result| WriterReceipt {
+                    live_config_changed: result.live_config_changed,
+                })
+            },
+        )
+        .unwrap();
+        drop(discarded);
+        let saved = db
+            .get_change_job_by_plan_id(&plan.plan_id)
+            .unwrap()
+            .unwrap();
+        assert!(!saved.needs_reconcile());
+        let path = crate::codex_config::get_codex_config_path();
+        let before = std::fs::read(&path).unwrap();
+        let reopened = AppState::new(db.clone());
+        let visible =
+            ChangePlanService::list_recoverable_jobs_with_observer(&reopened, |_| {}).unwrap();
+        assert_eq!(
+            visible
+                .iter()
+                .find(|job| job.idempotency_key == plan.plan_id)
+                .map(|job| &job.job_id),
+            Some(&saved.job_id)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(before, std::fs::read(path).unwrap());
+    }
+
     fn palette_contract() -> String {
         let id = uuid::Uuid::nil();
         palette::contract(id, id, id)
