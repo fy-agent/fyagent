@@ -30,6 +30,8 @@ interface SplitPanesProps extends SplitSizing {
   paneCssVars?: string[];
   /** Forces vertical single-column stacking without remounting pane children. */
   forceStacked?: boolean;
+  /** Allow enough room for a multi-row toolbar before the first result. */
+  stackedPaneHeight?: number;
 }
 
 /** Product dimensions and labels wrap the library's pointer/keyboard/ARIA owner.
@@ -44,6 +46,7 @@ export function SplitPanes({
   separatorLabels,
   paneCssVars = NO_ALIASES,
   forceStacked = false,
+  stackedPaneHeight = 260,
 }: SplitPanesProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const id = useId();
@@ -92,7 +95,12 @@ export function SplitPanes({
     >
       {!canResize ? (
         panes.map((pane, index) => (
-          <div key={index} className="fy-split-pane" data-index={index}>
+          <div
+            key={index}
+            className="fy-split-pane"
+            data-index={index}
+            style={{ flexBasis: stackedPaneHeight, height: stackedPaneHeight }}
+          >
             {pane}
           </div>
         ))
@@ -102,7 +110,9 @@ export function SplitPanes({
           orientation={isStacked ? "vertical" : "horizontal"}
           disabled={isStacked || !hasLayout}
           style={
-            isStacked ? { minHeight: `${panes.length * 260}px` } : undefined
+            isStacked
+              ? { minHeight: `${panes.length * stackedPaneHeight}px` }
+              : undefined
           }
           resizeTargetMinimumSize={{ fine: SPLIT_GAP, coarse: 28 }}
         >

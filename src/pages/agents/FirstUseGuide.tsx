@@ -272,6 +272,8 @@ export function FirstUseGuide({
 
   const guideId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const sendOriginRef = useRef<HTMLButtonElement>(null);
+  const confirmationTitle = useRef<HTMLHeadingElement>(null);
   const originRef = useRef<HTMLElement | null>(null);
   const rewriteOriginRef = useRef<HTMLElement | null>(null);
   const clearDraftOriginRef = useRef<HTMLElement | null>(null);
@@ -1628,6 +1630,14 @@ export function FirstUseGuide({
     [],
   );
 
+  useEffect(() => {
+    if (!pendingConfirmation || !visible) return;
+    confirmationTitle.current?.focus({ preventScroll: true });
+    confirmationTitle.current
+      ?.closest("section")
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [pendingConfirmation, visible]);
+
   const selectionRewriteProps: SelectionRewriteHostProps = {
     text:
       selection?.surface === "real_result" && realResult
@@ -1982,6 +1992,7 @@ export function FirstUseGuide({
             </Button>
             <Button
               className="fy-control-button-primary"
+              ref={sendOriginRef}
               disabled={!canPrepareDispatch}
               onClick={() => void handlePrepareSubmitTask()}
             >
@@ -2048,7 +2059,9 @@ export function FirstUseGuide({
         <section className="fy-first-use-result" aria-label="发送前确认">
           <div className="fy-first-use-result-header">
             <div className="fy-first-use-result-title">
-              <h2>发送前确认</h2>
+              <h2 tabIndex={-1} ref={confirmationTitle}>
+                发送前确认
+              </h2>
               <Badge tone="accent">
                 {pendingConfirmation.source.displayName}
               </Badge>
@@ -2066,7 +2079,17 @@ export function FirstUseGuide({
           <div className="fy-first-use-result-footer">
             <Button
               disabled={submitting || !visible}
-              onClick={() => updatePendingConfirmation(null)}
+              onClick={() => {
+                updatePendingConfirmation(null);
+                requestAnimationFrame(() => {
+                  if (
+                    visibleRef.current &&
+                    mountedRef.current &&
+                    document.activeElement === document.body
+                  )
+                    sendOriginRef.current?.focus();
+                });
+              }}
             >
               取消
             </Button>

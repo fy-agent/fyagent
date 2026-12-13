@@ -1169,6 +1169,7 @@ export function SessionsPage() {
 
       <SplitPanes
         className="fy-sessions-split-layout"
+        stackedPaneHeight={500}
         minWidths={[280, 480]}
         defaultWidths={[340, 700]}
         flexiblePane={1}

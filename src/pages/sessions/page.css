@@ -1585,3 +1585,24 @@
   flex-direction: column;
   height: 100%;
 }
+
+/* At large zoom the toolbar must be able to scroll away with the list.
+   Retain a common scroll owner for both panels and the page header. */
+@media (max-height: 520px) {
+  .fy-sessions-page:has(.fy-sessions-split-layout[data-stacked="true"]) {
+    overflow-y: auto;
+  }
+
+  .fy-sessions-page .fy-sessions-split-layout[data-stacked="true"] {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+}
+
+.fy-sessions-split-layout[data-stacked="true"] .fy-sessions-master-pane {
+  overflow-y: auto;
+}
+
+.fy-sessions-split-layout[data-stacked="true"] .fy-sessions-list {
+  min-height: 128px;
+}
