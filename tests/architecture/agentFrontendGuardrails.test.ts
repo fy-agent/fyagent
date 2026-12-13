@@ -389,6 +389,7 @@ function isTauriInvokeCall(
 function analyzeFrontendTypeCheckerProgram(
   program: ts.Program,
   registeredHandlers: ReadonlySet<string>,
+  sources: readonly ts.SourceFile[] = program.getSourceFiles(),
 ): {
   scannedSrcFiles: string[];
   totalInvokeCalls: number;
@@ -417,7 +418,7 @@ function analyzeFrontendTypeCheckerProgram(
     return cur;
   };
 
-  for (const sourceFile of program.getSourceFiles()) {
+  for (const sourceFile of sources) {
     if (sourceFile.isDeclarationFile) continue;
     const relPath = toRepoPosixPath(sourceFile.fileName);
     if (!relPath || !relPath.startsWith("src/")) continue;
@@ -1092,6 +1093,10 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       if (hit) {
         return ts.createSourceFile(fileName, hit.text, languageVersion, true);
       }
+      if (!shouldCreateNewSourceFile) {
+        const unchanged = baseProgram.getSourceFile(fileName);
+        if (unchanged) return unchanged;
+      }
       return origGetSourceFile(
         fileName,
         languageVersion,
@@ -1120,10 +1125,14 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       baseProgram,
     );
 
-    // Ensure every virtual probe file compiles cleanly with 0 TypeScript semantic errors
+    // The clean audit already visits every production call. The overlay
+    // exercises just the synthetic files with the same scanner and full
+    // type information, without walking the whole application twice.
+    const probes: ts.SourceFile[] = [];
     for (const [rel] of virtualSources.entries()) {
       const sf = mutatedProgram.getSourceFile(path.join(repositoryRoot, rel));
       expect(sf, `overlay loaded ${rel}`).toBeDefined();
+      probes.push(sf!);
       const diags = mutatedProgram.getSemanticDiagnostics(sf!);
       expect(
         diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
@@ -1134,6 +1143,10 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
     const mutatedAudit = analyzeFrontendTypeCheckerProgram(
       mutatedProgram,
       registeredHandlers,
+      probes,
+    );
+    expect(mutatedAudit.scannedSrcFiles.sort()).toEqual(
+      [...virtualSources.keys()].sort(),
     );
 
     const observedSet = new Set(mutatedAudit.observedTypedInvokeKeys);
