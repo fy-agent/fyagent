@@ -710,6 +710,27 @@ export function parseChangeJobSnapshot(value: unknown): ChangeJobSnapshot {
   } as unknown as ChangeJobSnapshot;
 }
 
+/** A v2 job identifies its plan and target, and carries the operation's ordered read set. */
+export function matchesChangeJob(
+  job: ChangeJobSnapshot,
+  expected: ChangePlan | ChangeJobSnapshot,
+): boolean {
+  if (
+    job.planId !== expected.planId ||
+    job.idempotencyKey !== expected.planId ||
+    job.executionId !== job.jobId ||
+    job.targetProviderId !== expected.targetProviderId ||
+    ("jobId" in expected && job.jobId !== expected.jobId)
+  )
+    return false;
+  return isExactSequence(
+    job.resources.map((resource) => resource.kind),
+    "operation" in expected
+      ? resourcesForOperation(expected.operation).readSet
+      : expected.resources.map((resource) => resource.kind),
+  );
+}
+
 const ERROR_CODES = [
   "unsupported_operation",
   "invalid_target",

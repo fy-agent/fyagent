@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type {
-  ChangePlan,
-  ChangePlanErrorCode,
-  ChangeJobSnapshot,
+import {
+  matchesChangeJob,
+  type ChangePlan,
+  type ChangePlanErrorCode,
+  type ChangeJobSnapshot,
 } from "../change-plans";
 import { isChangeSnapshotId } from "../change-snapshots";
 import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
@@ -106,12 +107,13 @@ export function ChangePlanWorkspace({
   );
 
   useEffect(() => {
-    if (busy || !job || isActiveJobStatus(job.status)) return;
+    if (busy || error || readError || !job || isActiveJobStatus(job.status))
+      return;
     const key = `${job.jobId}:${job.revision}`;
     if (terminalSeen.current === key) return;
     terminalSeen.current = key;
     void reconcile(job);
-  }, [busy, job, reconcile]);
+  }, [busy, error, job, readError, reconcile]);
   useEffect(
     () => () => {
       requestRevision.current += 1;
@@ -151,6 +153,11 @@ export function ChangePlanWorkspace({
         await ports.changePlans.createCodexProviderSwitchPlan(
           effectiveTargetId,
         );
+      if (
+        nextPlan.operation !== "codex_provider_switch" ||
+        nextPlan.targetProviderId !== effectiveTargetId
+      )
+        throw new Error("Change Plan is unavailable");
       if (requestRevision.current === revision) {
         setPlanWriteTargets(
           providers[effectiveTargetId]?.writeTargets ?? writeTargets,
@@ -172,7 +179,17 @@ export function ChangePlanWorkspace({
     readonly planId: string;
     readonly planDigest: string;
   }) => {
-    if (!active || locked || busyRef.current) return;
+    if (
+      !active ||
+      locked ||
+      busyRef.current ||
+      !plan ||
+      plan.status !== "ready" ||
+      plan.planId !== input.planId ||
+      plan.planDigest !== input.planDigest ||
+      plan.targetProviderId !== effectiveTargetId
+    )
+      return;
     busyRef.current = true;
     const revision = ++requestRevision.current;
     setBusy(true);
@@ -191,6 +208,8 @@ export function ChangePlanWorkspace({
         setWritePending(false);
         return;
       }
+      if (!matchesChangeJob(outcome.job, plan))
+        throw new Error("Change Job is unavailable");
       admitted = true;
       setPlan((current) =>
         current?.planId === input.planId
@@ -199,6 +218,8 @@ export function ChangePlanWorkspace({
       );
       setJob(outcome.job);
       const refreshed = await ports.changePlans.getChangeJob(outcome.job.jobId);
+      if (!matchesChangeJob(refreshed, outcome.job))
+        throw new Error("Change Job is unavailable");
       if (requestRevision.current === revision) setJob(refreshed);
     } catch (cause) {
       if (requestRevision.current === revision) {
@@ -313,6 +334,9 @@ export function ChangePlanWorkspace({
                   if (revision !== requestRevision.current) return;
                   if (result.error || !result.data) return;
                   setError(null);
+                  terminalSeen.current = isActiveJobStatus(result.data.status)
+                    ? null
+                    : `${result.data.jobId}:${result.data.revision}`;
                   await reconcile(result.data);
                 } finally {
                   if (revision === requestRevision.current) {
@@ -330,6 +354,13 @@ export function ChangePlanWorkspace({
 
       {visiblePlan || visibleJob || displayError ? (
         <ApplyWorkspace
+          reconciliation={
+            displayError || settlementError
+              ? { status: "unconfirmed" }
+              : busy
+                ? { status: "pending" }
+                : undefined
+          }
           writeTargets={planWriteTargets}
           plan={visiblePlan}
           job={visibleJob}

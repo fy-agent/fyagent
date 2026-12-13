@@ -10,10 +10,11 @@ import {
   useState,
 } from "react";
 
-import type {
-  ChangeJobSnapshot,
-  ChangePlan,
-  ChangePlanErrorCode,
+import {
+  matchesChangeJob,
+  type ChangeJobSnapshot,
+  type ChangePlan,
+  type ChangePlanErrorCode,
 } from "../../../shared/features/change-plans";
 import { useFeatures } from "../../../shared/features/provider";
 import type { FileWriteTarget } from "../../../shared/features/file-writes";
@@ -89,14 +90,34 @@ export function SavePlanWorkspace<Request>({
     error: readError,
     setJob,
   } = useChangeJob(ports.changePlans, active && !busy);
-  const effectiveJob = job ?? initialJob;
-  const displayError = error ?? readError ?? previewError;
+  const receipt = job ?? initialJob;
+  const receiptMismatch =
+    !!receipt && (!plan || !matchesChangeJob(receipt, plan));
+  const effectiveJob = receiptMismatch ? null : receipt;
+  const displayError = receiptMismatch
+    ? { code: "internal" as const }
+    : (error ?? readError ?? previewError);
 
   useEffect(() => {
+    if (receiptMismatch || readError) {
+      if (terminalNotified.current === "unconfirmed") return;
+      terminalNotified.current = "unconfirmed";
+      if (onUnobservedApply) onUnobservedApply(null);
+      else onApplyError?.("internal");
+      return;
+    }
     if (initialJob && !job) {
       setJob(initialJob);
     }
-  }, [initialJob, job, setJob]);
+  }, [
+    initialJob,
+    job,
+    onApplyError,
+    onUnobservedApply,
+    readError,
+    receiptMismatch,
+    setJob,
+  ]);
 
   useEffect(
     () => () => {
@@ -119,8 +140,9 @@ export function SavePlanWorkspace<Request>({
   );
 
   useEffect(() => {
-    if (job) notifyTerminal(job);
-  }, [job, notifyTerminal]);
+    if (job && !busy && !error && !readError && !receiptMismatch)
+      notifyTerminal(job);
+  }, [busy, error, job, notifyTerminal, readError, receiptMismatch]);
 
   const begin = () => {
     if (!active || !visible || busyRef.current) return null;
@@ -167,7 +189,6 @@ export function SavePlanWorkspace<Request>({
     const revision = begin();
     if (revision === null) return;
     onApplyStart?.();
-    let admittedJob: ChangeJobSnapshot | null = null;
     try {
       const outcome = await ports.changePlans.applyChangePlan(input);
       if (outcome.kind === "rejected") {
@@ -177,7 +198,9 @@ export function SavePlanWorkspace<Request>({
         }
         return;
       }
-      admittedJob = outcome.job;
+      if (!matchesChangeJob(outcome.job, plan))
+        throw new Error("Change Job is unavailable");
+      const admittedJob = outcome.job;
       if (requestRevision.current !== revision) {
         onUnobservedApply?.(admittedJob);
         return;
@@ -186,29 +209,25 @@ export function SavePlanWorkspace<Request>({
         plan?.planId === input.planId ? { ...plan, status: "consumed" } : plan,
       );
       setJob(admittedJob);
-      notifyTerminal(admittedJob);
+      // Do not start the owner's success path until the immediate read agrees.
       const refreshed = await ports.changePlans.getChangeJob(admittedJob.jobId);
+      if (!matchesChangeJob(refreshed, admittedJob))
+        throw new Error("Change Job is unavailable");
+      const latest =
+        refreshed.revision < admittedJob.revision ? admittedJob : refreshed;
       if (requestRevision.current !== revision) {
-        if (
-          isActiveJobStatus(admittedJob.status) ||
-          refreshed.revision > admittedJob.revision
-        ) {
-          onUnobservedApply?.(refreshed);
-        }
+        onUnobservedApply?.(latest);
         return;
       }
-      setJob(refreshed);
-      notifyTerminal(refreshed);
+      setJob(latest);
+      notifyTerminal(latest);
     } catch (cause) {
-      if (!admittedJob && onUnobservedApply) {
-        onUnobservedApply(null);
-      } else if (requestRevision.current === revision) {
-        const code = changePlanErrorCode(cause);
-        onApplyError?.(code);
+      const code = changePlanErrorCode(cause);
+      if (requestRevision.current === revision) {
         setError({ code });
-      } else if (admittedJob && isActiveJobStatus(admittedJob.status)) {
-        onUnobservedApply?.(admittedJob);
+        if (!onUnobservedApply) onApplyError?.(code);
       }
+      onUnobservedApply?.(null);
     } finally {
       finish(revision);
     }
@@ -232,12 +251,16 @@ export function SavePlanWorkspace<Request>({
       {plan || effectiveJob || displayError ? (
         <ApplyWorkspace
           saveButtonRef={visible ? saveButtonRef : undefined}
-          reconciliation={reconciliation}
+          reconciliation={
+            error || readError
+              ? { status: "unconfirmed" }
+              : (reconciliation ?? (busy ? { status: "pending" } : undefined))
+          }
           writeTargets={writeTargets}
           plan={plan}
           job={effectiveJob}
           busy={busy}
-          actionsDisabled={!canApply}
+          actionsDisabled={!canApply || receiptMismatch}
           error={displayError}
           onConfirm={applyPlan}
           onRegenerate={() => void createPlan()}

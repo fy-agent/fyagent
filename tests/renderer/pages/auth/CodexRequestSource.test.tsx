@@ -196,4 +196,62 @@ describe("central Codex request source", () => {
     expect(onBusyChange).toHaveBeenLastCalledWith(true);
     expect(ports.changePlans.applyChangePlan).toHaveBeenCalledTimes(1);
   });
+
+  it("waits for the matching read even after a terminal admission and retries only that read", async () => {
+    const { ports, refreshOverview, renderSource } = setup();
+    vi.mocked(ports.changePlans.getChangeJob).mockResolvedValueOnce({
+      ...changeJobWire,
+      jobId: "other",
+      executionId: "other",
+      status: "succeeded",
+      resultCode: "applied",
+    });
+    render(renderSource());
+    await confirmSwitch();
+    expect(refreshOverview).not.toHaveBeenCalled();
+    expect(screen.queryByRole("heading", { name: "配置已应用" })).toBeNull();
+    const retry = screen.getByRole("button", { name: "重新检查切换结果" });
+    await act(async () => fireEvent.click(retry));
+    expect(refreshOverview).toHaveBeenCalledOnce();
+    expect(ports.changePlans.getChangeJob).toHaveBeenCalledTimes(2);
+    expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+  });
+
+  it.each(["admitted", "idempotent_replay", "get"] as const)(
+    "does not reconcile a different switch returned by %s",
+    async (stage) => {
+      const { ports, onBusyChange, refreshOverview, renderSource } = setup();
+      const other: ChangeJobSnapshot = {
+        ...changeJobWire,
+        ...(stage === "get"
+          ? { jobId: "job-other", executionId: "job-other" }
+          : { targetProviderId: "before" }),
+        status: "succeeded",
+        resultCode: "applied",
+        revision: changeJobWire.revision + 1,
+      };
+      vi.mocked(ports.changePlans.applyChangePlan).mockResolvedValue(
+        stage === "get"
+          ? { kind: "admitted", job: changeJobWire }
+          : { kind: stage, job: other },
+      );
+      vi.mocked(ports.changePlans.getChangeJob).mockResolvedValue(other);
+      render(renderSource());
+      await confirmSwitch();
+      expect(refreshOverview).not.toHaveBeenCalled();
+      expect(onBusyChange).toHaveBeenLastCalledWith(true);
+      expect(screen.getByRole("button", { name: "预览更改" })).toBeDisabled();
+      expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      expect(ports.changePlans.getChangeJob).toHaveBeenCalledTimes(
+        stage === "get" ? 1 : 0,
+      );
+      if (stage === "get") {
+        expect(
+          screen.getByRole("button", { name: "重新检查切换结果" }),
+        ).toBeVisible();
+      } else {
+        expect(screen.getByText(/无法确认本次切换是否已开始/)).toBeVisible();
+      }
+    },
+  );
 });

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   changeJobWire,
+  changePlanUpsertWire,
   changePlanWire,
   changePlanWorkBuddyWire,
   changePlanWorkBuddySubscriptionWire,
@@ -13,6 +14,66 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 describe("Tauri Change Plans port", () => {
   beforeEach(() => invoke.mockReset());
+
+  it.each(["admitted", "idempotent_replay"])(
+    "rejects an internally valid %s receipt from another plan",
+    async (kind) => {
+      invoke.mockResolvedValue({ kind, job: changeJobWire });
+      await expect(
+        createChangePlansPort().applyChangePlan({
+          planId: "plan-other",
+          planDigest: changePlanWire.planDigest,
+        }),
+      ).rejects.toThrow();
+      expect(invoke).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["getChangeJob", "cancelChangeJob"] as const)(
+    "rejects %s results belonging to another job",
+    async (method) => {
+      invoke.mockResolvedValue(
+        method === "getChangeJob"
+          ? changeJobWire
+          : { accepted: true, code: "accepted", jobId: changeJobWire.jobId },
+      );
+      await expect(
+        createChangePlansPort()[method]("job-other"),
+      ).rejects.toThrow();
+      expect(invoke).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    { ...changePlanWire, targetProviderId: "other" },
+    {
+      ...changePlanUpsertWire,
+      targetProviderId: changePlanWire.targetProviderId,
+    },
+  ])(
+    "checks the requested source and operation before confirmation",
+    async (reply) => {
+      invoke.mockResolvedValue(reply);
+      await expect(
+        createChangePlansPort().createCodexProviderSwitchPlan(
+          changePlanWire.targetProviderId,
+        ),
+      ).rejects.toThrow();
+      expect(invoke).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("rejects a saved-source switch offered as a Codex upsert", async () => {
+    invoke.mockResolvedValue(changePlanWire);
+    await expect(
+      createChangePlansPort().createCodexProviderUpsertPlan({
+        name: "Gateway",
+        baseUrl: "https://codex.example/v1",
+        apiKey: "",
+        modelId: "gpt-5",
+      }),
+    ).rejects.toThrow();
+  });
 
   it("binds regeneration to the previous ID and digest only", async () => {
     invoke.mockResolvedValue(changePlanWorkBuddyWire);
@@ -47,12 +108,14 @@ describe("Tauri Change Plans port", () => {
       }),
     ).rejects.toThrow();
     expect(invoke).toHaveBeenCalledTimes(1);
+    invoke.mockResolvedValue(changePlanWorkBuddySubscriptionWire);
+    await expect(port.createWorkBuddySavePlan(request)).rejects.toThrow();
   });
 
   it("uses the seven native commands and bounded payloads", async () => {
     invoke
       .mockResolvedValueOnce(changePlanWire)
-      .mockResolvedValueOnce(changePlanWire)
+      .mockResolvedValueOnce(changePlanUpsertWire)
       .mockResolvedValueOnce(changePlanWorkBuddyWire)
       .mockResolvedValueOnce({ kind: "admitted", job: changeJobWire })
       .mockResolvedValueOnce({
@@ -213,6 +276,12 @@ describe("WorkBuddy subscription plan port", () => {
     expect(invoke).toHaveBeenCalledWith("create_workbuddy_subscription_plan", {
       request,
     });
+  });
+  it("rejects a model save offered for a subscription on the same target", async () => {
+    invoke.mockResolvedValue(changePlanWorkBuddyWire);
+    await expect(
+      createChangePlansPort().createWorkBuddySubscriptionPlan(request),
+    ).rejects.toThrow();
   });
   it.each([
     { ...request, apiKey: "secret" },

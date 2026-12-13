@@ -5,7 +5,11 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
 
-import type { ChangeJobSnapshot, ChangePlansPort } from "../change-plans";
+import {
+  matchesChangeJob,
+  type ChangeJobSnapshot,
+  type ChangePlansPort,
+} from "../change-plans";
 import { featureKeys } from "../queries";
 import { usePersistentVisibility } from "../../ui/PersistentSurface";
 import {
@@ -31,9 +35,13 @@ export function useChangeJob(port: ChangePlansPort, active: boolean) {
         const current = client.getQueryData<ChangeJobSnapshot>(
           featureKeys.changeJob(jobId),
         );
-        return current && current.revision > snapshot.revision
-          ? current
-          : snapshot;
+        if (
+          !current ||
+          snapshot.jobId !== jobId ||
+          !matchesChangeJob(snapshot, current)
+        )
+          throw new Error("Change Job is unavailable");
+        return current.revision > snapshot.revision ? current : snapshot;
       } catch (cause) {
         if (signal.aborted) throw new CancelledError();
         throw { code: changePlanErrorCode(cause) };

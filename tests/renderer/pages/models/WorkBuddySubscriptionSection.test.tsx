@@ -179,14 +179,13 @@ function setup(
     snapshotId: WORKBUDDY_SUB_SNAPSHOT_ID,
     status: "succeeded" as const,
     resultCode: "applied" as const,
-    resources: [
-      {
-        kind: "work_buddy_subscription_binding" as const,
-        status: "matched" as const,
-        code: "target_matched",
-      },
-    ],
+    resources: planOverride.adapter.readSet.map((kind) => ({
+      kind,
+      status: "matched" as const,
+      code: "target_matched",
+    })),
     planId: planOverride.planId,
+    idempotencyKey: planOverride.planId,
   };
   ports.changePlans.applyChangePlan = vi.fn(async () => ({
     kind: "admitted" as const,
@@ -221,6 +220,7 @@ function setup(
   );
   const view = render(tree(true));
   return {
+    job,
     ports,
     props,
     view,
@@ -513,9 +513,11 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     "wrong-provider",
     "old-version",
     "failed-job",
+    "different-job",
+    "different-operation",
     "stale",
   ])("blocks rewrites and never claims saved on %s", async (failure) => {
-    const { ports, props } = setup(elevatedPlan);
+    const { ports, props, job } = setup(elevatedPlan);
     await chooseOpenAI();
     await previewSubscription();
     const source = {
@@ -544,11 +546,27 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
           ...(failure === "old-version" ? { bindingVersion: 0 } : {}),
         },
       });
-    if (failure === "failed-job")
+    if (failure === "failed-job") {
+      const failed = {
+        ...job,
+        status: "failed" as const,
+        resultCode: "recovery_required" as const,
+        recoveryState: "recovery_required" as const,
+      };
       vi.mocked(ports.changePlans.applyChangePlan).mockResolvedValue({
         kind: "admitted",
-        job: { ...changeJobWorkBuddyWire, status: "failed" },
+        job: failed,
       });
+      vi.mocked(ports.changePlans.getChangeJob).mockResolvedValue(failed);
+    }
+    if (failure === "different-job" || failure === "different-operation") {
+      vi.mocked(ports.changePlans.getChangeJob).mockResolvedValue({
+        ...job,
+        ...(failure === "different-job"
+          ? { jobId: "other-job", executionId: "other-job" }
+          : { resources: changeJobWorkBuddyWire.resources }),
+      });
+    }
     if (failure === "stale")
       vi.mocked(ports.changePlans.applyChangePlan).mockResolvedValue({
         kind: "rejected",
@@ -563,6 +581,9 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     expect(document.body).not.toHaveTextContent("设置已保存，并已确认当前配置");
     expect(document.body).not.toHaveTextContent("配置已应用");
     expect(props.onSaved).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    if (failure === "different-job" || failure === "different-operation")
+      expect(ports.workbuddy.getSubscriptionSource).toHaveBeenCalledOnce();
     expect(document.body).not.toHaveTextContent("secret-sentinel");
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "关闭" })).toBeEnabled(),
@@ -659,6 +680,7 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
     );
     fireEvent.click(screen.getByRole("button", { name: "应用更改" }));
     await screen.findAllByText("当前配置待确认");
+    expect(ports.workbuddy.getSubscriptionSource).toHaveBeenCalledOnce();
     await act(async () =>
       resolve({
         revision: "after",

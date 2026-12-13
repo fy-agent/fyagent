@@ -20,11 +20,17 @@ describe("Models Change Plan connection", () => {
       targetProviderId,
       targetProviderName: targetProviderId,
     }));
+    const admitted = {
+      ...changeJobWire,
+      planId: "plan-targetB",
+      idempotencyKey: "plan-targetB",
+      targetProviderId: "targetB",
+    };
     const apply = vi.fn(async () => ({
       kind: "admitted" as const,
-      job: changeJobWire,
+      job: admitted,
     }));
-    const get = vi.fn(async () => changeJobWire);
+    const get = vi.fn(async () => admitted);
     const cancel = vi.fn(async () => ({
       accepted: false,
       code: "not_active" as const,
@@ -103,6 +109,8 @@ describe("Models Change Plan connection", () => {
       status: "running" as const,
       resultCode: "running" as const,
       eventSeq: 4,
+      planId: "plan-targetA",
+      idempotencyKey: "plan-targetA",
       targetProviderId: "targetA",
     };
     const succeeded = {
@@ -249,6 +257,9 @@ describe("Models Change Plan connection", () => {
       ...changeJobWire,
       jobId: "job-recovered",
       executionId: "job-recovered",
+      planId: "plan-targetA",
+      idempotencyKey: "plan-targetA",
+      targetProviderId: "targetA",
       status: "warning" as const,
       resultCode: "recovered_target_reached" as const,
       recoveryState: "not_needed" as const,

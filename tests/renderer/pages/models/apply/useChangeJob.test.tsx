@@ -11,7 +11,10 @@ import type {
 import { featureKeys } from "@/shared/features/queries";
 import { PersistentSurface } from "@/shared/ui/PersistentSurface";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
-import { changeJobWire } from "../../../fixtures/changePlans";
+import {
+  changeJobWire,
+  changeJobWorkBuddyWire,
+} from "../../../fixtures/changePlans";
 
 const running: ChangeJobSnapshot = { ...changeJobWire, status: "running" };
 const terminal: ChangeJobSnapshot = {
@@ -134,6 +137,31 @@ describe("Change Job Query lifecycle", () => {
     ).not.toContain(secret);
     expect(client.getMutationCache().getAll()).toHaveLength(0);
   });
+
+  it.each([
+    ["execution", { jobId: "other-job", executionId: "other-job" }],
+    ["plan", { planId: "other-plan", idempotencyKey: "other-plan" }],
+    ["target", { targetProviderId: "other-target" }],
+    ["operation", { resources: changeJobWorkBuddyWire.resources }],
+  ] as const)(
+    "rejects a higher revision from another %s while polling",
+    async (_, changes) => {
+      const read = vi.fn(async () => ({
+        ...terminal,
+        ...changes,
+        revision: running.revision + 1,
+      }));
+      const { result, client } = harness(read);
+      await advance(1_001);
+      expect(result.current.error).toEqual({ code: "internal" });
+      expect(result.current.job).toEqual(running);
+      expect(client.getQueryData(featureKeys.changeJob(running.jobId))).toEqual(
+        running,
+      );
+      await advance(5_000);
+      expect(read).toHaveBeenCalledExactlyOnceWith(running.jobId);
+    },
+  );
 
   it("clearing or unmounting rejects a late read and releases the job cache", async () => {
     const pending = deferred();
