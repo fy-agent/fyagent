@@ -396,6 +396,17 @@ export function ProviderPanel({
       app === "codex" ? "/auth?consumer=codex&view=connections" : "/auth";
     navigate(descriptor ? appendAgentReturnToPath(path, descriptor) : path);
   }, [app, navigate, search]);
+  const apiKeyErrorRef = useRef<HTMLSpanElement>(null);
+  const [keyErrorFocusTick, setKeyErrorFocusTick] = useState(0);
+  useLayoutEffect(() => {
+    if (!keyErrorFocusTick || !apiKeyErrorRef.current) return;
+    // Wait for the description to be attached before announcing the field.
+    apiKeyErrorRef.current.scrollIntoView?.({
+      block: "nearest",
+      inline: "nearest",
+    });
+    focusControl(apiKeyInputRef.current);
+  }, [keyErrorFocusTick]);
   const presentCredentialError = useCallback(
     (code: CredentialChangePlanErrorCode) => {
       setSaveCredentialError(code);
@@ -405,7 +416,7 @@ export function ProviderPanel({
           ...current,
           apiKey: "尚未填写 API Key，请补充后再保存。",
         }));
-        focusControl(apiKeyInputRef.current);
+        setKeyErrorFocusTick((tick) => tick + 1);
         return;
       }
       setSaveFeedbackFocusTick((tick) => tick + 1);
@@ -2635,6 +2646,7 @@ export function ProviderPanel({
               ) : null}
               {errors.apiKey && (
                 <span
+                  ref={apiKeyErrorRef}
                   id={`${app}-quick-setup-api-key-error`}
                   className="fy-control-field-error"
                   role="alert"
