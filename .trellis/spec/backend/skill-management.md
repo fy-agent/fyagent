@@ -43,7 +43,7 @@ get_installed_skills() -> Vec<ObservedInstalledSkill>
 get_skill_backups() -> Vec<SkillBackupEntry>
 delete_skill_backup(backup_id) -> bool
 
-install_skill_unified(skill, current_app) -> InstalledSkill
+install_skill_unified(skill, current_app) -> SkillInstallReceipt
 uninstall_skill_unified(id) -> SkillUninstallResult
 restore_skill_backup(backup_id, current_app) -> InstalledSkill
 toggle_skill_app(id, app, enabled) -> bool
@@ -62,8 +62,8 @@ update_skill(id) -> InstalledSkill
 migrate_skill_storage(target) -> MigrationResult
 
 search_skillhub(query, limit, offset, category?) -> SkillHubSearchResult
-install_skillhub(slug, current_app) -> Vec<InstalledSkill>
-install_skills_from_zip(file_path, current_app) -> Vec<InstalledSkill>
+install_skillhub(slug, current_app) -> Vec<SkillInstallReceipt>
+install_skills_from_zip(file_path, current_app) -> Vec<SkillInstallReceipt>
 
 get_skill_repos() -> Vec<SkillRepo>
 add_skill_repo(repo) -> bool
@@ -85,11 +85,21 @@ InstalledSkill {
 }
 
 // Command-only flattened observations; not durable/mutation DTO fields.
-ObservedInstalledSkill { ...InstalledSkill, readOnly: bool, readOnlyTargets: string[] }
+SkillInstallReceipt { ...InstalledSkill, sourceRevision?: string }
+ObservedInstalledSkill { ...InstalledSkill, readOnly: bool, readOnlyTargets: string[], sourceRevision?: string }
 ObservedUnmanagedSkill { ...UnmanagedSkill, readOnly: bool }
 SkillUninstallResult { backupPath? }
 MigrationResult { migratedCount, skippedCount, errors[] }
 ```
+
+The installation source revision is an ephemeral native observation of the
+actual installed bytes. Return it only when both observations agree, including
+the same-repository fast path. Never persist it on the installation row.
+Before adding a second target, verify the original assignment, content hash
+and revision against a fresh catalogue observation. Missing or inconsistent
+evidence stops follow-up writes. Reuse and uninstall must check pending
+assignments before projection, backup or removal.
+
 
 The service and command layers return errors rather than converting a partial
 filesystem/database result into success.
