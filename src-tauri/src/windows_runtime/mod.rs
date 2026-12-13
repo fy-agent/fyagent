@@ -470,10 +470,6 @@ pub(crate) fn is_local_command_path(path: &Path) -> bool {
         .any(|path| native::is_local_fixed_drive_path(&path))
 }
 
-/// Clears the elevated process environment and installs the narrow environment
-/// shared by every Windows user-CLI child. All user projections and PATH come
-/// from the frozen Explorer context; required system constants come from the
-/// OS-resolved command processor path.
 #[cfg(all(test, target_os = "windows"))]
 thread_local! {
     static COMMAND_ENVIRONMENT: std::cell::RefCell<Option<WindowsInteractiveUserContext>> =
@@ -495,6 +491,10 @@ pub(crate) fn with_test_command_environment<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Clears the elevated process environment and installs the narrow environment
+/// shared by every Windows user-CLI child. All user projections and PATH come
+/// from the frozen Explorer context; required system constants come from the
+/// OS-resolved command processor path.
 #[cfg(target_os = "windows")]
 pub(crate) fn configure_shell_user_command(
     command: &mut std::process::Command,

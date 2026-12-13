@@ -137,6 +137,11 @@ pub(crate) fn configuration_target_installed(agent_id: AgentCatalogId, state: &A
             AgentCatalogId::ClaudeCode | AgentCatalogId::GrokBuild | AgentCatalogId::Omp => {
                 crate::services::tooling::configuration_cli_installed(agent_id).await
             }
+            #[cfg(target_os = "windows")]
+            AgentCatalogId::OpenCode
+            | AgentCatalogId::QoderWork
+            | AgentCatalogId::TraeWork
+            | AgentCatalogId::WorkBuddy => windows::configuration_desktop_installed(agent_id),
             _ => {
                 inventory_readiness_projection(agent_id, state).await.state
                     == InstallationInventoryState::Single

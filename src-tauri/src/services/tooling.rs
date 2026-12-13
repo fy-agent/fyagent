@@ -273,14 +273,7 @@ pub(crate) async fn configuration_cli_installed(
         #[cfg(target_os = "windows")]
         AgentCatalogId::ClaudeCode => claude::locally_installed().await,
         #[cfg(target_os = "windows")]
-        AgentCatalogId::GrokBuild => {
-            #[cfg(target_os = "windows")]
-            {
-                configuration_windows::installed(agent)
-            }
-        }
-        #[cfg(target_os = "windows")]
-        AgentCatalogId::Omp => configuration_windows::installed(agent),
+        AgentCatalogId::GrokBuild | AgentCatalogId::Omp => configuration_windows::installed(agent),
         _ => false,
     }
 }
