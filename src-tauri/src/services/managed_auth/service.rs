@@ -7,6 +7,8 @@ use crate::services::auth_fence::{self as fence, State as GrantState};
 mod codex_handoff;
 #[path = "opencode_handoff.rs"]
 mod opencode_handoff;
+#[path = "quota.rs"]
+mod quota;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -81,12 +83,14 @@ impl AccessMaterial {
             provider: self.credential.provider,
             access_token: self.access_token,
             routing_subject: self.routing_subject,
+            credential: self.credential,
             native_owned: false,
         }
     }
 }
 
 struct QuotaAccess {
+    credential: CredentialRecord,
     provider: ManagedAuthProvider,
     access_token: Zeroizing<String>,
     routing_subject: Option<String>,
@@ -185,6 +189,7 @@ where
     secrets: SecretService<B>,
     config_dir: PathBuf,
     refresh: RefreshCoordinator,
+    quota: quota::Readings,
     fail_closed: Mutex<FailClosedState>,
     pub(crate) login_sessions: LoginSessionStore,
     pub(crate) login_hooks: Mutex<LoginHooks>,
@@ -203,6 +208,7 @@ where
             secrets,
             config_dir,
             refresh: RefreshCoordinator::new(),
+            quota: Default::default(),
             fail_closed: Mutex::new(FailClosedState {
                 secret_unavailable: false,
                 migration_blocked: false,
@@ -485,77 +491,34 @@ where
         }])
     }
 
-    pub(crate) async fn get_account_quota(
+    async fn query_quota_serialized<F, Fut>(
         &self,
-        account_id: &str,
-    ) -> Result<ManagedAuthAccountQuota, ManagedAuthErrorDto> {
-        self.get_account_quota_with(account_id, query_managed_provider_quota)
-            .await
-    }
-
-    async fn get_account_quota_with<F, Fut>(
-        &self,
-        account_id: &str,
+        access: QuotaAccess,
         query: F,
-    ) -> Result<ManagedAuthAccountQuota, ManagedAuthErrorDto>
+    ) -> Result<Fut::Output, ManagedAuthCoreError>
     where
         F: FnOnce(QuotaAccess) -> Fut,
-        Fut: std::future::Future<
-            Output = Result<crate::services::subscription::SubscriptionQuota, String>,
-        >,
+        Fut: std::future::Future,
     {
-        let rows = self
-            .credentials_for_account(account_id)
-            .map_err(ManagedAuthErrorDto::from_core)?;
-        let provider = rows[0].identity.provider;
-        if !matches!(
-            provider,
-            ManagedAuthProvider::Openai | ManagedAuthProvider::Xai
-        ) {
-            return Err(ManagedAuthErrorDto::with_reason(
-                ManagedAuthReasonCode::ProviderNotSupported,
-            ));
-        }
-        let access = match self.proxy_account(account_id) {
-            Ok(selected) => match self.resolve_credential_access(selected.credential).await {
-                Ok(material) => material.into_quota_access(),
-                Err(ManagedAuthCoreError::Conflict) => {
-                    return Ok(closed_account_quota(
-                        account_id,
-                        provider,
-                        ManagedAuthQuotaStatus::RequiresReauth,
-                        Some(ManagedAuthReasonCode::RequiresReauth),
-                        Vec::new(),
-                    ));
-                }
-                Err(error) => return Err(ManagedAuthErrorDto::from_core(error)),
-            },
-            Err(proxy_error) => match self.read_native_quota_access(&rows, provider) {
-                Ok(access) => access,
-                Err(NativeQuotaRead::Expired) => {
-                    return Ok(closed_account_quota(
-                        account_id,
-                        provider,
-                        ManagedAuthQuotaStatus::NativeRefreshRequired,
-                        None,
-                        Vec::new(),
-                    ));
-                }
-                Err(NativeQuotaRead::Missing) => {
-                    return map_ineligible_proxy_quota(account_id, provider, &rows, proxy_error);
-                }
-                Err(NativeQuotaRead::Unavailable(error)) => {
-                    return Err(ManagedAuthErrorDto::from_core(error));
-                }
-            },
+        let expected = access.credential.clone();
+        let lock = self.refresh.lock_for(&expected.credential_id);
+        let _guard = lock.lock().await;
+        let check = || {
+            let current = self
+                .repository
+                .get_credential(&expected.credential_id)?
+                .ok_or(ManagedAuthCoreError::Stale)?;
+            if current.status != CredentialStatus::Ready
+                || fence::binding(&current) != fence::binding(&expected)
+            {
+                return Err(ManagedAuthCoreError::Stale);
+            }
+            fence::require(&self.secrets, &current, GrantState::Active)?;
+            Ok(())
         };
-        let native_owned = access.native_owned;
-        let quota = query(access).await;
-        let mut result = map_subscription_quota(account_id, provider, quota);
-        if native_owned && result.status == ManagedAuthQuotaStatus::RequiresReauth {
-            result.status = ManagedAuthQuotaStatus::NativeRefreshRequired;
-            result.reason_code = None;
-        }
+        check()?;
+        let result = query(access).await;
+        check()?;
         Ok(result)
     }
 
@@ -584,6 +547,7 @@ where
                         provider,
                         access_token: Zeroizing::new(token.to_string()),
                         routing_subject: Some(row.identity.provider_subject.clone()),
+                        credential: row.credential.clone(),
                         native_owned: true,
                     });
                 }
@@ -1740,6 +1704,7 @@ where
                         .retain(|action| !matches!(action, ManagedAuthAccountAction::SetDefault));
                 }
             }
+            self.quota.project(&mut account, &rows);
             accounts.push(account);
         }
         let mut reason_codes = Vec::new();
@@ -2334,31 +2299,6 @@ const CLOSED_QUOTA_WINDOW_IDS: &[&str] = &[
     "credits",
 ];
 
-async fn query_managed_provider_quota(
-    access: QuotaAccess,
-) -> Result<crate::services::subscription::SubscriptionQuota, String> {
-    match access.provider() {
-        ManagedAuthProvider::Openai => {
-            crate::services::subscription::query_codex_quota(
-                access.access_token(),
-                access.routing_subject(),
-                "codex_oauth",
-                "Codex OAuth access token expired or rejected. Please re-login via fyagent.",
-            )
-            .await
-        }
-        ManagedAuthProvider::Xai => {
-            crate::services::subscription_grok::query_grok_quota(
-                access.access_token(),
-                "xai_oauth",
-                "Please re-login via fyagent.",
-            )
-            .await
-        }
-        ManagedAuthProvider::GithubCopilot => Err("unsupported".to_string()),
-    }
-}
-
 fn bundle_matches_credential(
     bundle: &ManagedAuthSecretBundle,
     credential: &CredentialRecord,
@@ -2436,6 +2376,7 @@ fn closed_account_quota(
         status,
         reason_code,
         windows,
+        plan_summary: None,
     }
 }
 

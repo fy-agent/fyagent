@@ -232,6 +232,7 @@ pub struct ManagedAuthAccountSummary {
 #[serde(rename_all = "snake_case")]
 pub enum ManagedAuthQuotaStatus {
     Available,
+    Stale,
     Unavailable,
     RequiresReauth,
     NativeRefreshRequired,
@@ -255,6 +256,8 @@ pub struct ManagedAuthAccountQuota {
     pub status: ManagedAuthQuotaStatus,
     pub reason_code: Option<ManagedAuthReasonCode>,
     pub windows: Vec<ManagedAuthQuotaWindow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_summary: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]

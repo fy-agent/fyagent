@@ -486,3 +486,232 @@ fn quota_nonfinite_windows_are_not_success() {
     );
     assert!(mapped.windows.is_empty());
 }
+
+#[test]
+fn quota_rejects_response_when_another_writer_rotated_during_observation() {
+    let (service, _dir) = service();
+    let c = seed_proxy(
+        &service,
+        "epoch",
+        "quota-epoch",
+        ManagedAuthProvider::Openai,
+        true,
+    );
+    let observed = runtime().block_on(service.get_account_quota_with(&c.identity_id, |_| async {
+        // Simulate a different writer that does not share this process's async lock.
+        assert!(service
+            .repository
+            .update_secret_cas(
+                &c.credential_id,
+                c.generation,
+                c.refresh_owner,
+                c.generation + 1,
+                c.secret_handle.version(),
+                c.access_expires_at,
+                c.status,
+                chrono::Utc::now().timestamp(),
+                None,
+            )
+            .unwrap());
+        Ok(success_quota())
+    }));
+    assert_eq!(
+        observed.unwrap_err().reason_code,
+        ManagedAuthReasonCode::ExternalChangeDetected
+    );
+}
+
+#[test]
+fn quota_coalesces_only_simultaneous_queries_for_the_same_account() {
+    let (service, _dir) = service();
+    let a = seed_proxy(
+        &service,
+        "first",
+        "quota-first",
+        ManagedAuthProvider::Openai,
+        true,
+    );
+    let b = seed_proxy(
+        &service,
+        "second",
+        "quota-second",
+        ManagedAuthProvider::Openai,
+        false,
+    );
+    let calls = std::cell::Cell::new(0);
+    let query = |_| async {
+        calls.set(calls.get() + 1);
+        tokio::task::yield_now().await;
+        Ok(success_quota())
+    };
+    runtime().block_on(async {
+        let (first, second, other) = tokio::join!(
+            service.get_account_quota_with(&a.identity_id, query),
+            service.get_account_quota_with(&a.identity_id, query),
+            service.get_account_quota_with(&b.identity_id, query),
+        );
+        assert_eq!(first.unwrap(), second.unwrap());
+        assert_eq!(other.unwrap().account_id, b.identity_id);
+        assert_eq!(calls.get(), 2);
+        service
+            .get_account_quota_with(&a.identity_id, query)
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 3);
+    });
+}
+
+#[test]
+fn quota_stale_retains_the_verified_windows_only_until_the_generation_changes() {
+    let (service, _dir) = service();
+    let c = seed_proxy(
+        &service,
+        "stale",
+        "quota-stale",
+        ManagedAuthProvider::Openai,
+        true,
+    );
+    let rt = runtime();
+    let mut windows = success_quota();
+    windows.tiers.push(QuotaTier {
+        name: "seven_day".into(),
+        utilization: 58.0,
+        resets_at: None,
+        used_value_usd: None,
+        max_value_usd: None,
+    });
+    let fresh = rt
+        .block_on(service.get_account_quota_with(&c.identity_id, |_| async { Ok(windows) }))
+        .unwrap();
+    let fail = || {
+        rt.block_on(service.get_account_quota_with(&c.identity_id, |_| async {
+            Err("secret upstream details".into())
+        }))
+        .unwrap()
+    };
+    let stale = fail();
+    assert_eq!(stale.windows, fresh.windows);
+    assert_eq!(stale.windows.len(), 2);
+    assert_eq!(stale.checked_at, fresh.checked_at);
+    assert_eq!(serde_json::to_value(&stale).unwrap()["status"], "stale");
+    assert_eq!(
+        stale.reason_code,
+        Some(ManagedAuthReasonCode::ObserverUnavailable)
+    );
+    assert!(!leak_text(&stale).contains("secret"));
+    install_access(
+        &service,
+        &c,
+        "new-epoch",
+        chrono::Utc::now().timestamp() + 3600,
+    );
+    let failed = fail();
+    assert!(failed.windows.is_empty());
+    assert_eq!(failed.status, ManagedAuthQuotaStatus::Unavailable);
+}
+
+#[test]
+fn quota_projects_closed_plan_and_windows_to_the_same_tray_account() {
+    use crate::services::subscription::QuotaDetails;
+    let (service, _dir) = service();
+    let provider = ManagedAuthProvider::Openai;
+    let c = seed_proxy(&service, "bound", "quota-bound", provider, true);
+    let rt = runtime();
+    let read = |plan, quota| {
+        rt.block_on(service.observe_quota(&c.identity_id, |_| async move {
+            Ok((
+                quota,
+                QuotaDetails {
+                    plan: Some(plan),
+                    retry_at: None,
+                },
+            ))
+        }))
+        .unwrap()
+    };
+    let mut both = success_quota();
+    let mut day = both.tiers[0].clone();
+    day.name = "seven_day".into();
+    day.utilization = 58.0;
+    both.tiers.push(day);
+    let first = read("ChatGPT Plus", both);
+    assert_eq!(first.plan_summary, Some("ChatGPT Plus"));
+    let account = service
+        .observe_overview_inner_with_proxy_observer(|_, _, _| None)
+        .unwrap()
+        .accounts
+        .remove(0);
+    assert_eq!(account.plan_summary.as_deref(), first.plan_summary);
+    assert_eq!(
+        account.quota_summary.as_deref(),
+        Some("5 小时剩余 88% · 7 天剩余 42%")
+    );
+    let label = service
+        .tray_quota_summary(provider, &c.identity_id)
+        .unwrap();
+    assert_eq!(label, "ChatGPT Plus · 5 小时剩余 88% · 7 天剩余 42%");
+    assert_eq!(service.tray_quota_summary(provider, "bound"), Some(label));
+    assert_eq!(service.tray_quota_summary(provider, "other"), None);
+    assert_eq!(
+        service.tray_quota_summary(ManagedAuthProvider::Xai, "bound"),
+        None
+    );
+    read("ChatGPT Pro", success_quota());
+    assert_eq!(
+        service.tray_quota_summary(provider, "bound").as_deref(),
+        Some("ChatGPT Pro · 5 小时剩余 88%")
+    );
+    let mut no_limit = success_quota();
+    no_limit.tiers.clear();
+    let missing = read("ChatGPT Pro", no_limit);
+    assert!(missing.windows.is_empty());
+    assert_eq!(missing.status, ManagedAuthQuotaStatus::Unavailable);
+    install_access(&service, &c, "next", chrono::Utc::now().timestamp() + 3600);
+    assert_eq!(service.tray_quota_summary(provider, "bound"), None);
+}
+
+#[test]
+fn quota_server_cooldown_blocks_only_the_bound_grant_without_blind_retries() {
+    use crate::services::subscription::QuotaDetails;
+    let (service, _dir) = service();
+    let provider = ManagedAuthProvider::Openai;
+    let a = seed_proxy(&service, "limited", "quota-limited", provider, true);
+    let b = seed_proxy(&service, "other", "quota-other", provider, false);
+    let rt = runtime();
+    rt.block_on(service.get_account_quota_with(&a.identity_id, |_| async { Ok(success_quota()) }))
+        .unwrap();
+    let stale = rt
+        .block_on(service.observe_quota(&a.identity_id, |_| async {
+            Ok((
+                SubscriptionQuota::error(
+                    "codex_oauth",
+                    SubscriptionCredentialStatus::Valid,
+                    "private server body".into(),
+                ),
+                QuotaDetails {
+                    plan: None,
+                    retry_at: Some(chrono::Utc::now().timestamp() + 90),
+                },
+            ))
+        }))
+        .unwrap();
+    assert_eq!(stale.status, ManagedAuthQuotaStatus::Stale);
+    assert_eq!(
+        stale.reason_code,
+        Some(ManagedAuthReasonCode::RefreshRateLimited)
+    );
+    let cached = rt
+        .block_on(service.get_account_quota_with(&a.identity_id, |_| async {
+            panic!("cooldown must not query")
+        }))
+        .unwrap();
+    assert_eq!(cached, stale);
+    assert!(service
+        .tray_quota_summary(provider, "limited")
+        .unwrap()
+        .contains("已过时"));
+    let other = rt
+        .block_on(service.get_account_quota_with(&b.identity_id, |_| async { Ok(success_quota()) }))
+        .unwrap();
+    assert_eq!(other.status, ManagedAuthQuotaStatus::Available);
+}

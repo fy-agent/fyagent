@@ -844,9 +844,47 @@ struct CodexRateLimit {
 
 #[derive(Deserialize)]
 struct CodexUsageResponse {
+    plan_type: Option<serde_json::Value>,
     rate_limit: Option<CodexRateLimit>,
     /// 原样收下再挑字段：形状不对时只是不显示余额，不能让整份额度解析失败
     credits: Option<serde_json::Value>,
+}
+
+/// Supplemental evidence for managed account reads. No raw provider text
+/// crosses the native boundary, and an unknown plan is never guessed.
+#[derive(Default)]
+pub(crate) struct QuotaDetails {
+    pub(crate) plan: Option<&'static str>,
+    pub(crate) retry_at: Option<i64>,
+}
+
+impl QuotaDetails {
+    pub(crate) fn observe_rate_limit(&mut self, response: &reqwest::Response) {
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let value = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok());
+            self.retry_at = Some(crate::services::managed_auth::refresh_transport::retry_at(
+                value,
+                chrono::Utc::now().timestamp(),
+            ));
+        }
+    }
+}
+
+fn codex_plan(plan: Option<&serde_json::Value>) -> Option<&'static str> {
+    match plan?.as_str()? {
+        "free" => Some("ChatGPT Free"),
+        "go" => Some("ChatGPT Go"),
+        "plus" => Some("ChatGPT Plus"),
+        "pro" => Some("ChatGPT Pro"),
+        "team" => Some("ChatGPT Team"),
+        "business" => Some("ChatGPT Business"),
+        "enterprise" => Some("ChatGPT Enterprise"),
+        "edu" => Some("ChatGPT Edu"),
+        _ => None,
+    }
 }
 
 /// `wham/usage` 的 `credits`：`{has_credits, unlimited, balance}`，balance 实测是字符串
@@ -977,8 +1015,15 @@ pub(crate) async fn query_codex_quota(
     tool_label: &str,
     expired_message: &str,
 ) -> Result<SubscriptionQuota, String> {
+    let mut details = QuotaDetails::default();
     let (quota, reset_credits) = tokio::join!(
-        query_codex_usage(access_token, account_id, tool_label, expired_message),
+        query_codex_usage(
+            access_token,
+            account_id,
+            tool_label,
+            expired_message,
+            &mut details
+        ),
         query_codex_reset_credits(access_token, account_id),
     );
     let mut quota = quota?;
@@ -988,11 +1033,12 @@ pub(crate) async fn query_codex_quota(
     Ok(quota)
 }
 
-async fn query_codex_usage(
+pub(crate) async fn query_codex_usage(
     access_token: &str,
     account_id: Option<&str>,
     tool_label: &str,
     expired_message: &str,
+    details: &mut QuotaDetails,
 ) -> Result<SubscriptionQuota, String> {
     let client = crate::proxy::http_client::get();
 
@@ -1011,6 +1057,7 @@ async fn query_codex_usage(
         Err(e) => return Err(format!("Network error: {e}")),
     };
 
+    details.observe_rate_limit(&resp);
     let status = resp.status();
 
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -1045,6 +1092,15 @@ async fn query_codex_usage(
         }
     };
 
+    Ok(codex_usage_quota(body, tool_label, details))
+}
+
+fn codex_usage_quota(
+    body: CodexUsageResponse,
+    tool_label: &str,
+    details: &mut QuotaDetails,
+) -> SubscriptionQuota {
+    details.plan = codex_plan(body.plan_type.as_ref());
     let mut tiers = Vec::new();
 
     if let Some(rate_limit) = body.rate_limit {
@@ -1067,7 +1123,7 @@ async fn query_codex_usage(
         }
     }
 
-    Ok(SubscriptionQuota {
+    SubscriptionQuota {
         tool: tool_label.to_string(),
         credential_status: CredentialStatus::Valid,
         credential_message: None,
@@ -1082,7 +1138,7 @@ async fn query_codex_usage(
             .map(CreditBalance::Codex),
         error: None,
         queried_at: Some(now_millis()),
-    })
+    }
 }
 
 // ── Gemini 凭据读取 ──────────────────────────────────────
@@ -1698,6 +1754,39 @@ fn now_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_quota_recognizes_only_closed_plans_and_real_windows() {
+        let mut details = QuotaDetails::default();
+        let body = serde_json::from_value(serde_json::json!({
+            "plan_type":"plus",
+            "rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000},
+                          "secondary_window":{"used_percent":58,"limit_window_seconds":604800}}
+        }))
+        .unwrap();
+        let quota = codex_usage_quota(body, "codex_oauth", &mut details);
+        assert_eq!(details.plan, Some("ChatGPT Plus"));
+        assert_eq!(quota.tiers[0].name, "five_hour");
+        assert_eq!(quota.tiers[1].name, "seven_day");
+        for plan in [
+            serde_json::json!("unexpected raw account"),
+            serde_json::json!({"secret":"value"}),
+            serde_json::Value::Null,
+        ] {
+            let body = serde_json::from_value(serde_json::json!({"plan_type":plan})).unwrap();
+            let quota = codex_usage_quota(body, "codex_oauth", &mut details);
+            assert_eq!(details.plan, None);
+            assert!(quota.tiers.is_empty());
+        }
+        let before = chrono::Utc::now().timestamp();
+        let response = http::Response::builder()
+            .status(429)
+            .header("Retry-After", "35")
+            .body("")
+            .unwrap();
+        details.observe_rate_limit(&response.into());
+        assert!(details.retry_at.unwrap() >= before + 35);
+    }
 
     #[test]
     fn codex_reset_credits_count_only_unexpired_available() {
