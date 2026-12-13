@@ -1184,3 +1184,117 @@ fn codex_drift_changed_file_or_binding_cannot_consume_old_confirmation() {
         );
     }
 }
+
+#[test]
+fn codex_drift_disconnect_rechecks_storage_after_admission() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let home = f.service.codex_home();
+    let selector =
+        "#model_provider = \"local\"\n[model_providers.local]\nbase_url='https://example.test/'\n";
+    std::fs::write(home.join("config.toml"), selector).unwrap();
+    let current = f.codex_connection();
+    let request = ManagedAuthConnectionActionRequest {
+        connection_id: current.connection_id,
+        expected_revision: current.revision,
+        action: ManagedAuthConnectionAction::Disconnect,
+        account_id: None,
+    };
+    assert!(
+        f.service
+            .preview_connection_action(&request)
+            .unwrap()
+            .can_apply
+    );
+    let changed = format!("cli_auth_credentials_store='keyring'\n{selector}");
+    std::fs::write(home.join("config.toml"), &changed).unwrap();
+    let auth = std::fs::read(auth_path_in(&home)).unwrap();
+    assert!(f
+        .service
+        .apply_prepared_connection_action(&request, None)
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        changed
+    );
+    assert!(std::fs::read(auth_path_in(&home)).unwrap() == auth);
+    assert!(f
+        .service
+        .repository
+        .list_connections()
+        .unwrap()
+        .iter()
+        .any(|b| b.credential_id.as_ref() == Some(&f.target.credential.credential_id)));
+}
+
+#[test]
+fn codex_drift_adopted_logout_never_labels_a_spare_account_as_current() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    std::fs::remove_file(auth_path_in(&f.service.codex_home())).unwrap();
+    let request = f.drift_request(false);
+    let (proof, _) = f.service.codex_resolution_preview(&request).unwrap();
+    f.service
+        .resolve_external_codex(&request, &proof, || false)
+        .unwrap();
+    let current = f.codex_connection();
+    assert!(current.account_id.is_none());
+    assert!(!current
+        .reason_codes
+        .contains(&ManagedAuthReasonCode::ExternalChangeDetected));
+    assert!(current
+        .allowed_actions
+        .contains(&ManagedAuthConnectionAction::ConnectAccount));
+}
+
+#[test]
+fn codex_drift_adopted_login_remains_native_until_another_external_change() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    f.replace_externally();
+    let request = f.drift_request(false);
+    let (proof, _) = f.service.codex_resolution_preview(&request).unwrap();
+    f.service
+        .resolve_external_codex(&request, &proof, || false)
+        .unwrap();
+    let current = f.codex_connection();
+    assert_eq!(
+        current.reason_codes,
+        vec![ManagedAuthReasonCode::NativeOnly]
+    );
+    assert!(current.account_id.is_none());
+    assert!(!current
+        .allowed_actions
+        .contains(&ManagedAuthConnectionAction::AdoptExternal));
+    assert!(current
+        .allowed_actions
+        .contains(&ManagedAuthConnectionAction::ReapplyAccount));
+}
+
+#[test]
+fn codex_drift_suspension_survives_sql_miss_and_original_file_return() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let path = auth_path_in(&f.service.codex_home());
+    let old = std::fs::read(&path).unwrap();
+    f.replace_externally();
+    let request = f.drift_request(false);
+    let (proof, _) = f.service.codex_resolution_preview(&request).unwrap();
+    f.inject("credential_id ON managed_auth_connections", "IGNORE");
+    assert!(f
+        .service
+        .resolve_external_codex(&request, &proof, || false)
+        .is_err());
+    f.db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER handoff_fault;")
+        .unwrap();
+    std::fs::write(&path, &old).unwrap();
+    f.service.recover_credentials().unwrap();
+    let row = f.credential(&f.target.credential);
+    assert!(f.service.detached_codex(&row));
+    assert_eq!(row.status, CredentialStatus::RequiresReauth);
+    assert!(f.codex_connection().account_id.is_none());
+    assert!(std::fs::read(&path).unwrap() == old);
+}
