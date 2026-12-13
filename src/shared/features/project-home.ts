@@ -46,6 +46,8 @@ export const PROJECT_HOME_PENDING_VERIFICATION_CODE =
   "pending_verification" as const;
 export const PROJECT_HOME_NOT_WRITTEN_CODE = "not_written" as const;
 export const PROJECT_HOME_INVALID_RECEIPT_CODE = "invalid_receipt" as const;
+export const PROJECT_HOME_STALE_CODE = "stale" as const;
+export const PROJECT_HISTORY_PAGE_LIMIT = 500 as const;
 
 export const PROJECT_NAME_MAX_LENGTH = 80;
 export const PROJECT_BILLING_IDENTITY_MAX_LENGTH = 2048;
@@ -102,6 +104,7 @@ export interface ProjectOutcomeItem {
   fileState?: ProjectFilePresence;
   evidenceNote?: string | null;
   openable?: boolean;
+  manuallyReviewed?: boolean;
 }
 
 export interface ProjectPendingItem {
@@ -133,12 +136,20 @@ export interface ProjectDetail {
   pendingItems?: ProjectPendingItem[];
 }
 
+export interface ProjectHistoryPage {
+  offset: number;
+  total: number;
+  limit: typeof PROJECT_HISTORY_PAGE_LIMIT;
+}
+
 export interface ProjectHomeView {
   projects: ProjectSummary[];
   current: ProjectDetail | null;
   scope?: string | null;
   offline?: boolean;
   historyTruncated?: boolean;
+  removedItemId?: string;
+  historyPage?: ProjectHistoryPage;
 }
 
 export interface RemoveProjectIndexRequest {
@@ -170,6 +181,7 @@ export type ProjectExportOutcomeKind = "exported" | "cancelled" | "invalid";
 
 export interface ProjectHomePort {
   read(projectId?: string): Promise<ProjectHomeView>;
+  readPage?(offset: number): Promise<ProjectHomeView>;
   create(name: string): Promise<ProjectHomeView>;
   select(projectId: string): Promise<ProjectHomeView>;
   removeIndex(request: RemoveProjectIndexRequest): Promise<ProjectHomeView>;
@@ -258,12 +270,30 @@ export function countCompletedOutcomes(
   return count;
 }
 
+export function isManuallyReviewedOutcome(
+  item: Pick<ProjectOutcomeItem, "manuallyReviewed">,
+): boolean {
+  return item.manuallyReviewed === true;
+}
+
+export function isUnreviewedUnknownOutcome(
+  item: Pick<ProjectOutcomeItem, "stage" | "manuallyReviewed">,
+): boolean {
+  return item.stage === "unknown" && item.manuallyReviewed !== true;
+}
+
+export function canRemoveProjectOutcomeIndex(
+  item: Pick<ProjectOutcomeItem, "stage" | "manuallyReviewed">,
+): boolean {
+  return !isUnreviewedUnknownOutcome(item);
+}
+
 export function countUnknownOutcomes(
-  items: readonly Pick<ProjectOutcomeItem, "stage">[],
+  items: readonly Pick<ProjectOutcomeItem, "stage" | "manuallyReviewed">[],
 ): number {
   let count = 0;
   for (const item of items) {
-    if (item.stage === "unknown") count += 1;
+    if (isUnreviewedUnknownOutcome(item)) count += 1;
   }
   return count;
 }
@@ -322,17 +352,20 @@ export function findLatestCompletedOutcome(
  */
 export function resolveConfirmedCompletedOutcome(
   project: Pick<ProjectDetail, "items" | "resume">,
+  options?: { paged?: boolean },
 ): ProjectOutcomeItem | null {
-  if (
-    project.resume?.source === "native" &&
-    project.resume.lastCompletedItemId
-  ) {
-    const matched = project.items.find(
-      (item) =>
-        item.id === project.resume?.lastCompletedItemId &&
-        isCompletedOutcome(item),
-    );
-    if (matched) return matched;
+  if (project.resume?.source === "native") {
+    if (project.resume.lastCompletedItemId) {
+      const matched = project.items.find(
+        (item) =>
+          item.id === project.resume?.lastCompletedItemId &&
+          isCompletedOutcome(item),
+      );
+      if (matched) return matched;
+      if (options?.paged) return null;
+    } else if (options?.paged && project.resume.lastCompletedItemId === null) {
+      return null;
+    }
   }
   return findLatestCompletedOutcome(project.items);
 }
@@ -376,6 +409,9 @@ export function filterProjectOutcomes(
       item.agentId ? agentDisplayName(item.agentId) : "",
       item.agentId ?? "",
       PROJECT_OUTCOME_STAGE_META[item.stage].label,
+      item.stage === "unknown" && item.manuallyReviewed === true
+        ? "已人工核对"
+        : "",
       item.kind ? PROJECT_ITEM_KIND_LABELS[item.kind] : "",
       localCalendarDayKey(item.atMs),
     ]
@@ -404,6 +440,51 @@ export function hasValidProjectIdentity(
   return Array.isArray(detail.seats) && Array.isArray(detail.items);
 }
 
+export function isValidProjectHistoryPage(
+  value: unknown,
+  currentItemCount: number,
+): value is ProjectHistoryPage {
+  if (!isPlainObject(value)) return false;
+  const keys = Object.keys(value);
+  if (
+    keys.length !== 3 ||
+    !Object.prototype.hasOwnProperty.call(value, "offset") ||
+    !Object.prototype.hasOwnProperty.call(value, "total") ||
+    !Object.prototype.hasOwnProperty.call(value, "limit")
+  ) {
+    return false;
+  }
+  const { offset, total, limit } = value;
+  if (
+    typeof limit !== "number" ||
+    Object.is(limit, -0) ||
+    limit !== PROJECT_HISTORY_PAGE_LIMIT
+  ) {
+    return false;
+  }
+  if (
+    typeof total !== "number" ||
+    !Number.isSafeInteger(total) ||
+    total <= PROJECT_HISTORY_PAGE_LIMIT
+  ) {
+    return false;
+  }
+  if (
+    typeof offset !== "number" ||
+    !Number.isSafeInteger(offset) ||
+    Object.is(offset, -0) ||
+    offset < 0 ||
+    offset % PROJECT_HISTORY_PAGE_LIMIT !== 0 ||
+    offset >= total
+  ) {
+    return false;
+  }
+  return (
+    Number.isSafeInteger(currentItemCount) &&
+    currentItemCount === Math.min(total - offset, PROJECT_HISTORY_PAGE_LIMIT)
+  );
+}
+
 export function verifySelectProjectReadback(
   view: ProjectHomeView,
   expectedProjectId: string,
@@ -412,6 +493,13 @@ export function verifySelectProjectReadback(
     return false;
   }
   if (view.current.id !== expectedProjectId) return false;
+  if (
+    view.historyPage !== undefined &&
+    (!isValidProjectHistoryPage(view.historyPage, view.current.items.length) ||
+      view.historyPage.offset !== 0)
+  ) {
+    return false;
+  }
   const listed = view.projects.find(
     (project) => project.id === expectedProjectId,
   );
@@ -428,6 +516,13 @@ export function verifyCreateProjectReadback(
   const normalized = expectedName.trim();
   if (!normalized || !hasValidProjectIdentity(view.current)) return false;
   if (view.current.name.trim() !== normalized) return false;
+  if (
+    view.historyPage !== undefined &&
+    (!isValidProjectHistoryPage(view.historyPage, view.current.items.length) ||
+      view.historyPage.offset !== 0)
+  ) {
+    return false;
+  }
   return view.projects.some(
     (project) =>
       project.id === view.current?.id && project.name.trim() === normalized,
@@ -504,6 +599,11 @@ export function isProjectHomeInvalidReceiptError(error: unknown): boolean {
   }
   const record = error as { code?: unknown };
   return record.code === PROJECT_HOME_INVALID_RECEIPT_CODE;
+}
+
+export function isProjectHomeStaleError(error: unknown): boolean {
+  if (isProjectHomeCancelledError(error)) return false;
+  return matchesExactCode(error, [PROJECT_HOME_STALE_CODE]);
 }
 
 /**
@@ -601,9 +701,15 @@ export function isCancelledExportSentinel(value: unknown): boolean {
   );
 }
 
+export interface VerifyRemoveIndexReadbackOptions {
+  wasTruncatedOrPaged?: boolean;
+  requireRemovedItemId?: boolean;
+}
+
 export function verifyRemoveIndexReadback(
   view: ProjectHomeView,
   request: RemoveProjectIndexRequest,
+  options?: VerifyRemoveIndexReadbackOptions,
 ): boolean {
   if (!hasValidProjectIdentity(view.current)) return false;
   if (
@@ -615,11 +721,34 @@ export function verifyRemoveIndexReadback(
   }
   if (view.current.id !== request.projectId) return false;
   if (view.current.revision === request.revision) return false;
+  if (
+    view.historyPage !== undefined &&
+    (!isValidProjectHistoryPage(view.historyPage, view.current.items.length) ||
+      view.historyPage.offset !== 0)
+  ) {
+    return false;
+  }
   const listed = view.projects.find(
     (project) => project.id === request.projectId,
   );
   if (listed && listed.name.trim() !== view.current.name.trim()) return false;
-  return !view.current.items.some((item) => item.id === request.itemId);
+  if (view.current.items.some((item) => item.id === request.itemId)) {
+    return false;
+  }
+  if (view.removedItemId !== undefined) {
+    return view.removedItemId === request.itemId;
+  }
+  if (options?.requireRemovedItemId) {
+    return false;
+  }
+  const isTruncatedOrPaged =
+    options?.wasTruncatedOrPaged === true ||
+    view.historyTruncated === true ||
+    view.historyPage !== undefined;
+  if (isTruncatedOrPaged) {
+    return false;
+  }
+  return true;
 }
 
 const LOWERCASE_UUID_PATTERN =
@@ -745,7 +874,8 @@ function isEqualItem(a: ProjectOutcomeItem, b: ProjectOutcomeItem): boolean {
     a.seatId === b.seatId &&
     a.fileState === b.fileState &&
     a.evidenceNote === b.evidenceNote &&
-    a.openable === b.openable
+    a.openable === b.openable &&
+    a.manuallyReviewed === b.manuallyReviewed
   );
 }
 
@@ -825,6 +955,13 @@ export function verifySaveNextStepReadback(
     return false;
   }
   if (view.current.id !== request.projectId) return false;
+  if (
+    view.historyPage !== undefined &&
+    (!isValidProjectHistoryPage(view.historyPage, view.current.items.length) ||
+      view.historyPage.offset !== 0)
+  ) {
+    return false;
+  }
   const listed = view.projects.find(
     (project) => project.id === request.projectId,
   );

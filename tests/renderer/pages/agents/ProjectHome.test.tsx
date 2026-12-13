@@ -434,7 +434,13 @@ describe("ProjectHome (AC-6A / AC-6C / AC-6D)", () => {
 
   it("AC-6D: supports offline filtering, marks external missing files honestly, and verifies readback before reporting index removal success", async () => {
     const user = userEvent.setup();
-    const projectA = buildProjectA();
+    const projectA = buildProjectA({
+      items: buildProjectA().items.map((item) =>
+        item.id === "item-unknown-missing"
+          ? { ...item, manuallyReviewed: true }
+          : item,
+      ),
+    });
     const initialView: ProjectHomeView = {
       projects: [{ id: "proj-a", name: "首页重构" }],
       current: projectA,

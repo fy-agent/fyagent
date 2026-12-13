@@ -5,6 +5,7 @@ import {
   type AgentCatalogId,
 } from "../../../features/directory";
 import {
+  canRemoveProjectOutcomeIndex,
   countUnicodeChars,
   hasControlChar,
   isEqualProjectDetail,
@@ -12,15 +13,19 @@ import {
   isProjectHomeCancelledError,
   isProjectHomeExportNotWrittenError,
   isProjectHomePendingVerificationError,
+  isProjectHomeStaleError,
   isRevisionHex64,
+  isValidProjectHistoryPage,
   normalizeProjectNextStep,
   parseProjectOutcomeContent,
   PROJECT_FILE_PRESENCES,
+  PROJECT_HISTORY_PAGE_LIMIT,
   PROJECT_HOME_CANCELLED_CODE,
   PROJECT_HOME_INVALID_RECEIPT_CODE,
   PROJECT_HOME_LIMITS,
   PROJECT_HOME_NOT_WRITTEN_CODE,
   PROJECT_HOME_PENDING_VERIFICATION_CODE,
+  PROJECT_HOME_STALE_CODE,
   PROJECT_ITEM_KINDS,
   PROJECT_NAME_MAX_LENGTH,
   PROJECT_OUTCOME_STAGES,
@@ -28,6 +33,7 @@ import {
   type ProjectDetail,
   type ProjectExportReceipt,
   type ProjectFilePresence,
+  type ProjectHistoryPage,
   type ProjectHomePort,
   type ProjectHomeView,
   type ProjectItemKind,
@@ -257,6 +263,7 @@ function parseProjectOutcomeItem(
         "fileState",
         "evidenceNote",
         "openable",
+        "manuallyReviewed",
       ],
     ) ||
     !isLowercaseUuid(value.id) ||
@@ -319,6 +326,14 @@ function parseProjectOutcomeItem(
     openable = value.openable;
   }
 
+  let manuallyReviewed: boolean | undefined;
+  if (value.manuallyReviewed !== undefined) {
+    if (typeof value.manuallyReviewed !== "boolean") {
+      throw new Error("Project home payload is invalid");
+    }
+    manuallyReviewed = value.manuallyReviewed;
+  }
+
   return {
     id: value.id,
     title,
@@ -331,6 +346,7 @@ function parseProjectOutcomeItem(
     ...(fileState !== undefined ? { fileState } : {}),
     ...(evidenceNote !== undefined ? { evidenceNote } : {}),
     ...(openable !== undefined ? { openable } : {}),
+    ...(manuallyReviewed !== undefined ? { manuallyReviewed } : {}),
   };
 }
 
@@ -538,13 +554,19 @@ function parseProjectDetail(
   };
 }
 
-function parseNativeProjectHomeView(value: unknown): NativeProjectHomeView {
+function parseNativeProjectHomeView(
+  value: unknown,
+  options?: { allowRemovedItemId?: boolean },
+): NativeProjectHomeView {
+  const optionalRootKeys = options?.allowRemovedItemId
+    ? ["offline", "historyTruncated", "removedItemId", "historyPage"]
+    : ["offline", "historyTruncated", "historyPage"];
   if (
     !isPlainRecord(value) ||
     !hasRequiredAndOptionalKeys(
       value,
       ["projects", "current", "scope"],
-      ["offline", "historyTruncated"],
+      optionalRootKeys,
     ) ||
     !Array.isArray(value.projects) ||
     value.projects.length > PROJECT_HOME_LIMITS.maxProjects
@@ -573,6 +595,14 @@ function parseNativeProjectHomeView(value: unknown): NativeProjectHomeView {
     historyTruncated = value.historyTruncated;
   }
 
+  let removedItemId: string | undefined;
+  if (value.removedItemId !== undefined) {
+    if (!isLowercaseUuid(value.removedItemId)) {
+      throw new Error("Project home payload is invalid");
+    }
+    removedItemId = value.removedItemId;
+  }
+
   const projects: ProjectSummary[] = [];
   const projectMap = new Map<string, ProjectSummary>();
   for (const rawProject of value.projects) {
@@ -589,12 +619,30 @@ function parseNativeProjectHomeView(value: unknown): NativeProjectHomeView {
       ? null
       : parseProjectDetail(value.current, projectMap);
 
+  let historyPage: ProjectHistoryPage | undefined;
+  if (value.historyPage !== undefined) {
+    if (
+      !current ||
+      historyTruncated !== true ||
+      !isValidProjectHistoryPage(value.historyPage, current.items.length)
+    ) {
+      throw new Error("Project home payload is invalid");
+    }
+    historyPage = {
+      offset: value.historyPage.offset,
+      total: value.historyPage.total,
+      limit: value.historyPage.limit,
+    };
+  }
+
   return {
     projects,
     current,
     scope,
     ...(offline !== undefined ? { offline } : {}),
     ...(historyTruncated !== undefined ? { historyTruncated } : {}),
+    ...(removedItemId !== undefined ? { removedItemId } : {}),
+    ...(historyPage !== undefined ? { historyPage } : {}),
   };
 }
 
@@ -627,6 +675,12 @@ function cloneView(view: NativeProjectHomeView): NativeProjectHomeView {
     ...(view.historyTruncated !== undefined
       ? { historyTruncated: view.historyTruncated }
       : {}),
+    ...(view.removedItemId !== undefined
+      ? { removedItemId: view.removedItemId }
+      : {}),
+    ...(view.historyPage !== undefined
+      ? { historyPage: { ...view.historyPage } }
+      : {}),
     projects: view.projects.map((project) => ({ ...project })),
     current: view.current
       ? {
@@ -653,6 +707,41 @@ function cloneView(view: NativeProjectHomeView): NativeProjectHomeView {
         }
       : null,
   };
+}
+
+function stripRemovedItemId(
+  view: NativeProjectHomeView,
+): NativeProjectHomeView {
+  if (view.removedItemId === undefined) return view;
+  const copy = cloneView(view);
+  delete copy.removedItemId;
+  return copy;
+}
+
+function isSameRevisionCrossPageReturn(
+  baseView: NativeProjectHomeView,
+  baseCurrent: ProjectDetail,
+  parsed: NativeProjectHomeView,
+  parsedCurrent: ProjectDetail,
+): boolean {
+  if (
+    !baseView.historyPage ||
+    baseView.historyPage.offset === 0 ||
+    !parsed.historyPage ||
+    parsed.historyPage.offset !== 0
+  ) {
+    return false;
+  }
+  return (
+    parsed.scope === baseView.scope &&
+    parsed.historyPage.total === baseView.historyPage.total &&
+    parsedCurrent.id === baseCurrent.id &&
+    parsedCurrent.name === baseCurrent.name &&
+    parsedCurrent.updatedAtMs === baseCurrent.updatedAtMs &&
+    parsedCurrent.resume?.atMs === baseCurrent.resume?.atMs &&
+    parsedCurrent.resume?.nextStep === baseCurrent.resume?.nextStep &&
+    parsedCurrent.resume?.source === baseCurrent.resume?.source
+  );
 }
 
 function normalizeCreateProjectName(name: string): string {
@@ -703,6 +792,9 @@ export function createProjectHomePort(): ProjectHomePort {
       }
 
       const parsed = parseNativeProjectHomeView(raw);
+      if (parsed.historyPage !== undefined && parsed.historyPage.offset !== 0) {
+        throw new Error("Project home payload is invalid");
+      }
       if (
         targetProjectId !== null &&
         (!parsed.current || parsed.current.id !== targetProjectId)
@@ -710,6 +802,96 @@ export function createProjectHomePort(): ProjectHomePort {
         throw new Error("Project home readback mismatch");
       }
       if (seq < committedViewSeq || seq < latestMutationSeq) {
+        throw new Error("Project home response is stale");
+      }
+
+      committedViewSeq = seq;
+      authoritativeView = parsed;
+      return cloneView(parsed);
+    },
+
+    readPage: async (offset: number): Promise<ProjectHomeView> => {
+      const baseView = authoritativeView;
+      const baseCurrent = baseView?.current;
+      if (!baseView || !baseCurrent) {
+        throw new Error("Project home state is not loaded");
+      }
+      if (inFlightMutation) {
+        throw new Error("Project home mutation is already in flight");
+      }
+      if (
+        typeof offset !== "number" ||
+        !Number.isSafeInteger(offset) ||
+        Object.is(offset, -0) ||
+        offset < 0 ||
+        offset % PROJECT_HISTORY_PAGE_LIMIT !== 0 ||
+        !baseView.historyPage ||
+        offset >= baseView.historyPage.total
+      ) {
+        throw new Error("Project home request is invalid");
+      }
+
+      const scope = baseView.scope;
+      const projectId = baseCurrent.id;
+      const revision = baseCurrent.revision;
+      const expectedTotal = baseView.historyPage.total;
+      const seq = ++requestSeq;
+      const capturedMutationSeq = latestMutationSeq;
+
+      let raw: unknown;
+      let invokeOutcome: "ok" | "stale" | "failed" = "ok";
+      try {
+        raw = await invoke<unknown>("read_workbench_history_page", {
+          request: {
+            scope,
+            projectId,
+            revision,
+            offset,
+          },
+        });
+      } catch (error) {
+        invokeOutcome = isProjectHomeStaleError(error) ? "stale" : "failed";
+      }
+      if (invokeOutcome === "stale") {
+        throw Object.assign(new Error("Project history page is stale"), {
+          code: PROJECT_HOME_STALE_CODE,
+        });
+      }
+      if (invokeOutcome !== "ok") {
+        throw new Error("Project history page read failed");
+      }
+
+      const parsed = parseNativeProjectHomeView(raw);
+      if (
+        !parsed.current ||
+        parsed.current.id !== projectId ||
+        parsed.scope !== scope
+      ) {
+        throw new Error("Project history page readback mismatch");
+      }
+      if (parsed.current.revision !== revision) {
+        throw Object.assign(
+          new Error("Project history page revision mismatch"),
+          {
+            code: PROJECT_HOME_STALE_CODE,
+          },
+        );
+      }
+      if (
+        !parsed.historyPage ||
+        parsed.historyPage.offset !== offset ||
+        parsed.historyPage.total !== expectedTotal
+      ) {
+        throw new Error("Project history page readback mismatch");
+      }
+      if (
+        seq < committedViewSeq ||
+        seq < latestMutationSeq ||
+        latestMutationSeq !== capturedMutationSeq ||
+        authoritativeView?.scope !== scope ||
+        authoritativeView?.current?.id !== projectId ||
+        authoritativeView?.current?.revision !== revision
+      ) {
         throw new Error("Project home response is stale");
       }
 
@@ -765,6 +947,7 @@ export function createProjectHomePort(): ProjectHomePort {
       if (
         !parsed.current ||
         parsed.current.name !== trimmedName ||
+        (parsed.historyPage !== undefined && parsed.historyPage.offset !== 0) ||
         baseView.projects.some(
           (project) => project.id === parsed.current?.id,
         ) ||
@@ -821,14 +1004,24 @@ export function createProjectHomePort(): ProjectHomePort {
       }
 
       const parsed = parseNativeProjectHomeView(raw);
-      if (!parsed.current || parsed.current.id !== projectId) {
+      if (
+        !parsed.current ||
+        parsed.current.id !== projectId ||
+        (parsed.historyPage !== undefined && parsed.historyPage.offset !== 0)
+      ) {
         throw new Error("Project selection readback mismatch");
       }
       if (
         baseView.current &&
         baseView.current.id === projectId &&
         parsed.current.revision === baseView.current.revision &&
-        !isEqualProjectDetail(baseView.current, parsed.current)
+        !isEqualProjectDetail(baseView.current, parsed.current) &&
+        !isSameRevisionCrossPageReturn(
+          baseView,
+          baseView.current,
+          parsed,
+          parsed.current,
+        )
       ) {
         throw new Error("Project selection readback mismatch");
       }
@@ -852,6 +1045,10 @@ export function createProjectHomePort(): ProjectHomePort {
       if (inFlightMutation) {
         throw new Error("Project home mutation is already in flight");
       }
+      const targetItem =
+        isPlainRecord(request) && isLowercaseUuid(request.itemId)
+          ? baseCurrent.items.find((item) => item.id === request.itemId)
+          : undefined;
       if (
         !isPlainRecord(request) ||
         !hasExactKeys(request, ["projectId", "itemId", "revision"]) ||
@@ -860,7 +1057,8 @@ export function createProjectHomePort(): ProjectHomePort {
         !isRevisionHex64(request.revision) ||
         request.projectId !== baseCurrent.id ||
         request.revision !== baseCurrent.revision ||
-        !baseCurrent.items.some((item) => item.id === request.itemId)
+        !targetItem ||
+        !canRemoveProjectOutcomeIndex(targetItem)
       ) {
         throw new Error("Project home request is invalid");
       }
@@ -889,11 +1087,15 @@ export function createProjectHomePort(): ProjectHomePort {
         inFlightMutation = false;
       }
 
-      const parsed = parseNativeProjectHomeView(raw);
+      const parsed = parseNativeProjectHomeView(raw, {
+        allowRemovedItemId: true,
+      });
       if (
         !parsed.current ||
         parsed.current.id !== request.projectId ||
         parsed.current.revision === revision ||
+        parsed.removedItemId !== request.itemId ||
+        (parsed.historyPage !== undefined && parsed.historyPage.offset !== 0) ||
         parsed.current.items.some((item) => item.id === request.itemId)
       ) {
         throw new Error("Project index removal readback mismatch");
@@ -903,7 +1105,7 @@ export function createProjectHomePort(): ProjectHomePort {
       }
 
       committedViewSeq = seq;
-      authoritativeView = parsed;
+      authoritativeView = stripRemovedItemId(parsed);
       return cloneView(parsed);
     },
 
@@ -962,13 +1164,20 @@ export function createProjectHomePort(): ProjectHomePort {
       if (
         !parsed.current ||
         parsed.current.id !== request.projectId ||
-        parsed.current.resume?.nextStep !== trimmedNextStep
+        parsed.current.resume?.nextStep !== trimmedNextStep ||
+        (parsed.historyPage !== undefined && parsed.historyPage.offset !== 0)
       ) {
         throw new Error("Project next step readback mismatch");
       }
       if (
         parsed.current.revision === revision &&
-        !isEqualProjectDetail(baseCurrent, parsed.current)
+        !isEqualProjectDetail(baseCurrent, parsed.current) &&
+        !isSameRevisionCrossPageReturn(
+          baseView,
+          baseCurrent,
+          parsed,
+          parsed.current,
+        )
       ) {
         throw new Error("Project next step readback mismatch");
       }
@@ -1008,6 +1217,7 @@ export function createProjectHomePort(): ProjectHomePort {
 
       const scope = authoritativeView.scope;
       const revision = authoritativeView.current.revision;
+      const capturedOffset = authoritativeView.historyPage?.offset;
       const capturedMutationSeq = latestMutationSeq;
 
       let raw: unknown;
@@ -1031,7 +1241,8 @@ export function createProjectHomePort(): ProjectHomePort {
       if (
         latestMutationSeq !== capturedMutationSeq ||
         authoritativeView?.current?.id !== projectId ||
-        authoritativeView?.current?.revision !== revision
+        authoritativeView?.current?.revision !== revision ||
+        authoritativeView?.historyPage?.offset !== capturedOffset
       ) {
         throw new Error("Project outcome response is stale");
       }

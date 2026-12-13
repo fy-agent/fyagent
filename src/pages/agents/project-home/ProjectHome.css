@@ -314,6 +314,25 @@
   width: auto;
 }
 
+.fy-project-home-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fy-space-sm);
+  padding: var(--fy-space-sm) var(--fy-space-md);
+  border: 1px solid var(--fy-border-subtle);
+  border-radius: var(--fy-radius-item);
+  background: var(--fy-surface-subtle);
+}
+
+.fy-project-home-pagination-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fy-space-sm);
+}
+
 .fy-project-home-outcome-item {
   display: flex;
   flex-wrap: wrap;

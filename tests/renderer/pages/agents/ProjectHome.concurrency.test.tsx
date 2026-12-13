@@ -82,6 +82,7 @@ function buildProjectA(overrides: Partial<ProjectDetail> = {}): ProjectDetail {
         taskLabel: "历史归档",
         agentId: "codex",
         fileState: "missing",
+        manuallyReviewed: true,
       },
     ],
     ...overrides,
@@ -367,7 +368,7 @@ describe("ProjectHome concurrency, integrity, and P1/P2 regressions", () => {
     });
     expect(screen.queryByText(/已删除该条索引/)).toBeNull();
 
-    // Attempt 3: dropped receipt + readback fails -> must call read("proj-a") and NEVER claim "未改动"!
+    // Attempt 3: dropped receipt + readback fails -> must call targetless read() and NEVER claim "未改动"!
     row = screen.getByText("共享条目甲").closest("li") as HTMLElement;
     await user.click(within(row).getByRole("button", { name: /删除索引/ }));
     await user.click(
@@ -377,7 +378,7 @@ describe("ProjectHome concurrency, integrity, and P1/P2 regressions", () => {
     );
     expect(await screen.findByText(/无法确认/)).toBeVisible();
     expect(screen.queryByText(/均未改动|本地记录未改动/)).toBeNull();
-    expect(read).toHaveBeenCalledWith("proj-a");
+    expect(read.mock.calls.at(-1)).toEqual([]);
 
     // Attempt 4: dropped receipt + readback confirms rev-a-2 removed item -> updates A honestly!
     row = screen.getByText("共享条目甲").closest("li") as HTMLElement;

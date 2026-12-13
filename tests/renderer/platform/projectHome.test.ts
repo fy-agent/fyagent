@@ -106,6 +106,7 @@ function makeProjectA(overrides: Partial<ProjectDetail> = {}): ProjectDetail {
         seatId: SEAT_A_ID,
         fileState: "missing",
         openable: false,
+        manuallyReviewed: true,
       },
     ],
     ...overrides,
@@ -180,6 +181,7 @@ describe("createProjectHomePort (native Tauri port)", () => {
     const viewA = makeViewA();
     const viewARemoved: ProjectHomeView = {
       ...viewA,
+      removedItemId: ITEM_A2_ID,
       current: makeProjectA({
         revision: REV_A2,
         items: [makeProjectA().items[0]],
@@ -187,7 +189,7 @@ describe("createProjectHomePort (native Tauri port)", () => {
     };
     const revA3 = "3".repeat(64);
     const viewASaved: ProjectHomeView = {
-      ...viewARemoved,
+      ...viewA,
       current: makeProjectA({
         revision: revA3,
         items: [makeProjectA().items[0]],
@@ -1173,5 +1175,387 @@ describe("createProjectHomePort (native Tauri port)", () => {
     const callsBeforeFullCreate = invoke.mock.calls.length;
     await expect(fullPort.create("第501个项目")).rejects.toThrow();
     expect(invoke.mock.calls.length).toBe(callsBeforeFullCreate);
+  });
+
+  it("#511-1 & #511-2: validates removedItemId on removeIndex and manuallyReviewed gating on unknown items", async () => {
+    const port = createProjectHomePort();
+    const unreviewedId = "30000000-0000-4000-8000-000000000011";
+    const legacyUnknownId = "30000000-0000-4000-8000-000000000012";
+    const reviewedUnknownId = "30000000-0000-4000-8000-000000000013";
+
+    const view = makeViewA({
+      current: makeProjectA({
+        items: [
+          makeProjectA().items[0],
+          {
+            id: unreviewedId,
+            title: "未核对未知记录",
+            stage: "unknown",
+            atMs: TS_1,
+            agentId: "codex",
+            seatId: SEAT_A_ID,
+            openable: false,
+            manuallyReviewed: false,
+          } as ProjectDetail["items"][number],
+          {
+            id: legacyUnknownId,
+            title: "历史未知记录",
+            stage: "unknown",
+            atMs: TS_1,
+            agentId: "codex",
+            seatId: SEAT_A_ID,
+            openable: false,
+          },
+          {
+            id: reviewedUnknownId,
+            title: "已核对未知记录",
+            stage: "unknown",
+            atMs: TS_1,
+            agentId: "codex",
+            seatId: SEAT_A_ID,
+            openable: false,
+            manuallyReviewed: true,
+          } as ProjectDetail["items"][number],
+        ],
+      }),
+    });
+
+    invoke.mockResolvedValueOnce(view);
+    const loaded = await port.read();
+    expect(loaded).toEqual(view);
+
+    // Non-boolean manuallyReviewed must be rejected as malformed DTO.
+    const badReviewedPort = createProjectHomePort();
+    invoke.mockResolvedValueOnce(
+      makeViewA({
+        current: makeProjectA({
+          items: [
+            {
+              ...makeProjectA().items[0],
+              manuallyReviewed: "yes",
+            } as unknown as ProjectDetail["items"][number],
+          ],
+        }),
+      }),
+    );
+    await expect(badReviewedPort.read()).rejects.toThrow();
+
+    // Unreviewed unknown (both explicit false and legacy omitted) MUST be blocked before IPC.
+    const callsBeforeBlocked = invoke.mock.calls.length;
+    await expect(
+      port.removeIndex({
+        projectId: PROJ_A_ID,
+        itemId: unreviewedId,
+        revision: REV_A1,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      port.removeIndex({
+        projectId: PROJ_A_ID,
+        itemId: legacyUnknownId,
+        revision: REV_A1,
+      }),
+    ).rejects.toThrow();
+    expect(invoke.mock.calls.length).toBe(callsBeforeBlocked);
+
+    // Direct remove_workbench_index without removedItemId or with mismatched removedItemId MUST reject!
+    invoke.mockResolvedValueOnce(
+      makeViewA({
+        current: makeProjectA({
+          revision: REV_A2,
+          items: view.current!.items.filter((i) => i.id !== reviewedUnknownId),
+        }),
+      }),
+    );
+    await expect(
+      port.removeIndex({
+        projectId: PROJ_A_ID,
+        itemId: reviewedUnknownId,
+        revision: REV_A1,
+      }),
+    ).rejects.toThrow();
+
+    invoke.mockResolvedValueOnce({
+      ...makeViewA({
+        current: makeProjectA({
+          revision: REV_A2,
+          items: view.current!.items.filter((i) => i.id !== reviewedUnknownId),
+        }),
+      }),
+      removedItemId: ITEM_A1_ID,
+    });
+    await expect(
+      port.removeIndex({
+        projectId: PROJ_A_ID,
+        itemId: reviewedUnknownId,
+        revision: REV_A1,
+      }),
+    ).rejects.toThrow();
+
+    // Unexpected removedItemId on read() must be rejected.
+    const unexpectedRemovedPort = createProjectHomePort();
+    invoke.mockResolvedValueOnce({
+      ...view,
+      removedItemId: ITEM_A1_ID,
+    });
+    await expect(unexpectedRemovedPort.read()).rejects.toThrow();
+
+    // Direct remove_workbench_index WITH exact removedItemId + new revision + missing row succeeds!
+    const validRemoved = {
+      ...makeViewA({
+        current: makeProjectA({
+          revision: REV_A2,
+          items: view.current!.items.filter((i) => i.id !== reviewedUnknownId),
+        }),
+      }),
+      removedItemId: reviewedUnknownId,
+    };
+    invoke.mockResolvedValueOnce(validRemoved);
+    await expect(
+      port.removeIndex({
+        projectId: PROJ_A_ID,
+        itemId: reviewedUnknownId,
+        revision: REV_A1,
+      }),
+    ).resolves.toEqual(validRemoved);
+  });
+
+  it("#511-3: supports readPage via static read_workbench_history_page, validates historyPage strictly, opens page 2 items, and blocks stale/late page reads", async () => {
+    const makePageItems = (start: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = start + idx + 1;
+        return {
+          id: `${String(n).padStart(8, "0")}-3000-4000-8000-000000000001`,
+          title: `历史条目-${n}`,
+          stage: "completed" as const,
+          atMs: TS_2 - n * 1000,
+          kind: "result" as const,
+          agentId: "codex" as const,
+          seatId: SEAT_A_ID,
+          fileState: "present" as const,
+          openable: true,
+        };
+      });
+
+    const page1Items = makePageItems(0, 500);
+    const page2Items = makePageItems(500, 500);
+    const page3Items = makePageItems(1000, 40);
+
+    const page1View = {
+      ...makeViewA({
+        current: makeProjectA({
+          revision: REV_A1,
+          resume: {
+            atMs: TS_2,
+            lastCompletedItemId: page1Items[0].id,
+            nextStep: "继续推进",
+            source: "native",
+            pendingCount: 0,
+          },
+          pendingItems: [],
+          items: page1Items,
+        }),
+      }),
+      historyTruncated: true,
+      historyPage: { offset: 0, total: 1040, limit: 500 },
+    };
+
+    const page2View = {
+      ...makeViewA({
+        current: makeProjectA({
+          revision: REV_A1,
+          resume: {
+            atMs: TS_2,
+            lastCompletedItemId: null,
+            nextStep: "继续推进",
+            source: "native",
+            pendingCount: 0,
+          },
+          pendingItems: [],
+          items: page2Items,
+        }),
+      }),
+      historyTruncated: true,
+      historyPage: { offset: 500, total: 1040, limit: 500 },
+    };
+
+    const page3View = {
+      ...makeViewA({
+        current: makeProjectA({
+          revision: REV_A1,
+          resume: {
+            atMs: TS_2,
+            lastCompletedItemId: null,
+            nextStep: "继续推进",
+            source: "native",
+            pendingCount: 0,
+          },
+          pendingItems: [],
+          items: page3Items,
+        }),
+      }),
+      historyTruncated: true,
+      historyPage: { offset: 1000, total: 1040, limit: 500 },
+    };
+
+    // Malformed historyPage payloads MUST be rejected.
+    const malformedCases: Array<[string, unknown]> = [
+      [
+        "historyPage without historyTruncated: true",
+        { ...page1View, historyTruncated: undefined },
+      ],
+      [
+        "historyPage total <= 500",
+        {
+          ...page1View,
+          historyPage: { offset: 0, total: 500, limit: 500 },
+        },
+      ],
+      [
+        "historyPage limit !== 500",
+        {
+          ...page1View,
+          historyPage: { offset: 0, total: 1040, limit: 200 },
+        },
+      ],
+      [
+        "historyPage items length mismatch",
+        {
+          ...page1View,
+          current: {
+            ...page1View.current,
+            items: page1Items.slice(0, 499),
+          },
+        },
+      ],
+      ["read() returning non-zero offset", page2View],
+    ];
+    for (const [label, payload] of malformedCases) {
+      const badPort = createProjectHomePort();
+      invoke.mockResolvedValueOnce(payload);
+      await expect(badPort.read(), `reject ${label}`).rejects.toThrow();
+    }
+
+    const port = createProjectHomePort();
+    // readPage before initial read MUST fail without IPC.
+    const readPage = port.readPage;
+    expect(readPage).toBeTypeOf("function");
+    const callsBeforeInitialReadPage = invoke.mock.calls.length;
+    await expect(readPage!(500)).rejects.toThrow();
+    expect(invoke.mock.calls.length).toBe(callsBeforeInitialReadPage);
+
+    invoke.mockResolvedValueOnce(page1View);
+    await expect(port.read()).resolves.toEqual(page1View);
+
+    // Invalid offsets rejected before IPC.
+    const callsAfterRead = invoke.mock.calls.length;
+    await expect(readPage!(-500)).rejects.toThrow();
+    await expect(readPage!(250)).rejects.toThrow();
+    await expect(readPage!(1500)).rejects.toThrow();
+    expect(invoke.mock.calls.length).toBe(callsAfterRead);
+
+    // Valid readPage(500) invokes static read_workbench_history_page with exact camelCase fields and updates authoritativeView!
+    invoke.mockResolvedValueOnce(page2View);
+    await expect(readPage!(500)).resolves.toEqual(page2View);
+    expect(invoke).toHaveBeenLastCalledWith("read_workbench_history_page", {
+      request: {
+        scope: SCOPE_1,
+        projectId: PROJ_A_ID,
+        revision: REV_A1,
+        offset: 500,
+      },
+    });
+
+    // Can open any item on Page 2!
+    const page2Target = page2Items[42];
+    invoke.mockResolvedValueOnce({
+      projectId: PROJ_A_ID,
+      itemId: page2Target.id,
+      outputText: "第二页正文内容",
+    });
+    await expect(port.openItem(PROJ_A_ID, page2Target.id)).resolves.toEqual({
+      projectId: PROJ_A_ID,
+      itemId: page2Target.id,
+      outputText: "第二页正文内容",
+    });
+
+    // Version mismatch (different revision in response OR native "stale" rejection) rejects with code: "stale" and keeps Page 2!
+    invoke.mockResolvedValueOnce({
+      ...page3View,
+      current: { ...page3View.current, revision: REV_A2 },
+    });
+    await expect(readPage!(1000)).rejects.toMatchObject({ code: "stale" });
+
+    invoke.mockRejectedValueOnce("stale");
+    await expect(readPage!(1000)).rejects.toMatchObject({ code: "stale" });
+
+    // Mismatched scope / offset / project rejects without updating authoritativeView.
+    invoke.mockResolvedValueOnce({ ...page3View, scope: SCOPE_2 });
+    await expect(readPage!(1000)).rejects.toThrow();
+
+    invoke.mockResolvedValueOnce(page1View);
+    await expect(readPage!(1000)).rejects.toThrow();
+
+    // Out-of-order late readPage(0) after newer readPage(1000) MUST reject and NOT overwrite Page 3!
+    const slowPage0 = createDeferred<unknown>();
+    const fastPage3 = createDeferred<unknown>();
+    invoke
+      .mockImplementationOnce(() => slowPage0.promise)
+      .mockImplementationOnce(() => fastPage3.promise);
+    const pSlow = readPage!(0);
+    const pFast = readPage!(1000);
+    fastPage3.resolve(page3View);
+    await expect(pFast).resolves.toEqual(page3View);
+    slowPage0.resolve(page1View);
+    await expect(pSlow).rejects.toThrow();
+
+    // Authoritative view is still Page 3 -> can open Page 3 item, cannot open Page 1 item.
+    invoke.mockResolvedValueOnce({
+      projectId: PROJ_A_ID,
+      itemId: page3Items[0].id,
+      outputText: "第三页正文",
+    });
+    await expect(port.openItem(PROJ_A_ID, page3Items[0].id)).resolves.toEqual({
+      projectId: PROJ_A_ID,
+      itemId: page3Items[0].id,
+      outputText: "第三页正文",
+    });
+    await expect(port.openItem(PROJ_A_ID, page1Items[0].id)).rejects.toThrow();
+
+    // Write from Page 3 returning non-zero offset MUST reject; returning offset 0 succeeds!
+    const badRemovePage2 = {
+      ...page2View,
+      removedItemId: page3Items[0].id,
+      current: {
+        ...page2View.current,
+        revision: REV_A2,
+      },
+    };
+    invoke.mockResolvedValueOnce(badRemovePage2);
+    await expect(
+      port.removeIndex({
+        projectId: PROJ_A_ID,
+        itemId: page3Items[0].id,
+        revision: REV_A1,
+      }),
+    ).rejects.toThrow();
+
+    const goodRemovePage1 = {
+      ...page1View,
+      removedItemId: page3Items[0].id,
+      historyPage: { offset: 0, total: 1039, limit: 500 as const },
+      current: {
+        ...page1View.current,
+        revision: REV_A2,
+      },
+    };
+    invoke.mockResolvedValueOnce(goodRemovePage1);
+    await expect(
+      port.removeIndex({
+        projectId: PROJ_A_ID,
+        itemId: page3Items[0].id,
+        revision: REV_A1,
+      }),
+    ).resolves.toEqual(goodRemovePage1);
   });
 });

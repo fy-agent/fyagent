@@ -13,6 +13,7 @@ import type { AgentCatalogId } from "../../../shared/features/directory";
 import { isNativeOnlyError } from "../../../shared/features/helpers";
 import {
   agentDisplayName,
+  canRemoveProjectOutcomeIndex,
   countCompletedOutcomes,
   countUnicodeChars,
   countUnknownOutcomes,
@@ -20,9 +21,13 @@ import {
   formatLocalDateTime,
   hasControlChar,
   hasValidProjectIdentity,
+  isCompletedOutcome,
   isProjectHomeCancelledError,
   isProjectHomeExportNotWrittenError,
   isProjectHomeInvalidReceiptError,
+  isProjectHomeStaleError,
+  isUnreviewedUnknownOutcome,
+  isValidProjectHistoryPage,
   localCalendarDayKey,
   parseExportHistoryReceipt,
   parseProjectOutcomeContent,
@@ -185,7 +190,7 @@ function resolvePendingTarget(
           item.agentId === "codex");
       if (
         isCodexOrUnspecified &&
-        item.stage === "unknown" &&
+        isUnreviewedUnknownOutcome(item) &&
         item.openable === false &&
         item.fileState !== "missing"
       ) {
@@ -263,9 +268,11 @@ function ProjectHomeWorkspace({
   const saveNextStepTokenRef = useRef(0);
   const exportTokenRef = useRef(0);
   const openTokenRef = useRef(0);
+  const pageTokenRef = useRef(0);
 
   const switchingProjectIdRef = useRef<string | null>(null);
   const isRefreshingRef = useRef(false);
+  const isPagingRef = useRef(false);
   const isCreatingRef = useRef(false);
   const isRemovingRef = useRef(false);
   const isSavingNextStepRef = useRef(false);
@@ -273,6 +280,7 @@ function ProjectHomeWorkspace({
   const needsTargetlessReadRef = useRef(false);
   const activeProjectIdRef = useRef<string | null>(null);
   const currentRevisionRef = useRef<string | null>(null);
+  const currentOffsetRef = useRef<number | null>(null);
   const removeTargetRef = useRef<PendingRemoveTarget | null>(null);
   const correctionEditorRef = useRef<CorrectionEditorState | null>(null);
 
@@ -282,6 +290,7 @@ function ProjectHomeWorkspace({
     null,
   );
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isPaging, setIsPaging] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [isRemoving, setIsRemoving] = useState(false);
   const [isSavingNextStep, setIsSavingNextStep] = useState(false);
@@ -326,6 +335,7 @@ function ProjectHomeWorkspace({
     if (!active) {
       setOpeningItemId(null);
       setOutcomeViewer(null);
+      setIsPaging(false);
     }
   }
 
@@ -378,26 +388,33 @@ function ProjectHomeWorkspace({
     (nextView: ProjectHomeView) => {
       const prevProjectId = activeProjectIdRef.current;
       const prevRevision = currentRevisionRef.current;
+      const prevOffset = currentOffsetRef.current;
       const nextCurrent = nextView.current;
       const nextProjectId = nextCurrent?.id ?? null;
       const nextRevision = nextCurrent?.revision ?? null;
+      const nextOffset = nextView.historyPage?.offset ?? null;
       const projectChanged = nextProjectId !== prevProjectId;
       const revisionChanged =
         !projectChanged &&
         prevRevision !== null &&
         nextRevision !== prevRevision;
+      const pageChanged = !projectChanged && prevOffset !== nextOffset;
 
       updateNeedsTargetlessRead(false);
       activeProjectIdRef.current = nextProjectId;
       currentRevisionRef.current = nextRevision;
+      currentOffsetRef.current = nextOffset;
 
       if (projectChanged) {
         scopeEpochRef.current += 1;
         saveNextStepTokenRef.current += 1;
         exportTokenRef.current += 1;
         openTokenRef.current += 1;
+        pageTokenRef.current += 1;
+        isPagingRef.current = false;
         isSavingNextStepRef.current = false;
         isExportingRef.current = false;
+        setIsPaging(false);
         setIsSavingNextStep(false);
         setIsExporting(false);
         setOpeningItemId(null);
@@ -421,7 +438,7 @@ function ProjectHomeWorkspace({
         setDayFilter((prev) => (prev && !validDays.has(prev) ? "" : prev));
         setTaskFilter((prev) => (prev && !validTasks.has(prev) ? "" : prev));
 
-        if (revisionChanged) {
+        if (revisionChanged || pageChanged) {
           openTokenRef.current += 1;
           setOpeningItemId(null);
           setOutcomeViewer(null);
@@ -437,11 +454,16 @@ function ProjectHomeWorkspace({
         }
 
         const boundRemove = removeTargetRef.current;
+        const boundMatchedItem = boundRemove
+          ? nextCurrent.items.find((item) => item.id === boundRemove.item.id)
+          : undefined;
         if (
           boundRemove &&
           (boundRemove.projectId !== nextCurrent.id ||
             boundRemove.revision !== nextCurrent.revision ||
-            !nextCurrent.items.some((item) => item.id === boundRemove.item.id))
+            pageChanged ||
+            !boundMatchedItem ||
+            !canRemoveProjectOutcomeIndex(boundMatchedItem))
         ) {
           updateRemoveTarget(null);
           if (revisionChanged && !isRemovingRef.current) {
@@ -519,6 +541,9 @@ function ProjectHomeWorkspace({
         return;
       }
       const reqId = ++viewRequestIdRef.current;
+      pageTokenRef.current += 1;
+      isPagingRef.current = false;
+      setIsPaging(false);
       if (kind !== "initial") {
         isRefreshingRef.current = true;
         setIsRefreshing(true);
@@ -529,7 +554,16 @@ function ProjectHomeWorkspace({
       try {
         const nextView = await port.read(projectId);
         if (!mountedRef.current || reqId !== viewRequestIdRef.current) return;
-        if (nextView.current && !hasValidProjectIdentity(nextView.current)) {
+        if (
+          (nextView.current && !hasValidProjectIdentity(nextView.current)) ||
+          (nextView.historyPage !== undefined &&
+            (!nextView.current ||
+              !isValidProjectHistoryPage(
+                nextView.historyPage,
+                nextView.current.items.length,
+              ) ||
+              nextView.historyPage.offset !== 0))
+        ) {
           setLoading(false);
           setFeedback({
             tone: "warning",
@@ -593,6 +627,8 @@ function ProjectHomeWorkspace({
     wasActiveRef.current = active;
     if (!active) {
       openTokenRef.current += 1;
+      pageTokenRef.current += 1;
+      isPagingRef.current = false;
       if (!isRemovingRef.current) {
         updateRemoveTarget(null);
       }
@@ -643,10 +679,35 @@ function ProjectHomeWorkspace({
   const isOperationLocked =
     isSwitching || isCreating || isRemoving || isSavingNextStep;
   const isWorkspaceLocked = isOperationLocked || needsTargetlessRead;
-  const isMutationLocked = isWorkspaceLocked || isExporting || isRefreshing;
+  const isMutationLocked =
+    isWorkspaceLocked || isExporting || isRefreshing || isPaging;
   const isRefreshDisabled = isOperationLocked || isExporting || isRefreshing;
   const isProjectLimitReached =
     projects.length >= PROJECT_HOME_LIMITS.maxProjects;
+
+  const rawHistoryPage = view?.historyPage;
+  const historyPage = useMemo(() => {
+    if (!current || !rawHistoryPage) return null;
+    return isValidProjectHistoryPage(rawHistoryPage, current.items.length)
+      ? rawHistoryPage
+      : null;
+  }, [current, rawHistoryPage]);
+
+  const historyPageMeta = useMemo(() => {
+    if (!current || !historyPage) return null;
+    const currentPage = Math.floor(historyPage.offset / historyPage.limit) + 1;
+    const totalPages = Math.ceil(historyPage.total / historyPage.limit);
+    const rangeStart = historyPage.offset + 1;
+    const rangeEnd = historyPage.offset + current.items.length;
+    return {
+      currentPage,
+      totalPages,
+      rangeStart,
+      rangeEnd,
+      hasPrev: historyPage.offset > 0,
+      hasNext: historyPage.offset + historyPage.limit < historyPage.total,
+    };
+  }, [current, historyPage]);
 
   const selectedSeat: ProjectSeat | null = useMemo(() => {
     if (!current || !selectedSeatTarget || isWorkspaceLocked) return null;
@@ -663,6 +724,7 @@ function ProjectHomeWorkspace({
       !current ||
       !removeTarget ||
       isSwitching ||
+      isPaging ||
       needsTargetlessRead
     )
       return null;
@@ -672,11 +734,21 @@ function ProjectHomeWorkspace({
     ) {
       return null;
     }
-    if (!current.items.some((item) => item.id === removeTarget.item.id)) {
+    const matched = current.items.find(
+      (item) => item.id === removeTarget.item.id,
+    );
+    if (!matched || !canRemoveProjectOutcomeIndex(matched)) {
       return null;
     }
     return removeTarget;
-  }, [active, current, isSwitching, needsTargetlessRead, removeTarget]);
+  }, [
+    active,
+    current,
+    isPaging,
+    isSwitching,
+    needsTargetlessRead,
+    removeTarget,
+  ]);
 
   const activeCorrectionEditor = useMemo(() => {
     if (
@@ -789,11 +861,14 @@ function ProjectHomeWorkspace({
     saveNextStepTokenRef.current += 1;
     exportTokenRef.current += 1;
     openTokenRef.current += 1;
+    pageTokenRef.current += 1;
 
     switchingProjectIdRef.current = projectId;
     setSwitchingProjectId(projectId);
     isRefreshingRef.current = false;
     setIsRefreshing(false);
+    isPagingRef.current = false;
+    setIsPaging(false);
     isSavingNextStepRef.current = false;
     setIsSavingNextStep(false);
     isExportingRef.current = false;
@@ -875,6 +950,7 @@ function ProjectHomeWorkspace({
       isSavingNextStepRef.current ||
       isExportingRef.current ||
       isRefreshingRef.current ||
+      isPagingRef.current ||
       switchingProjectIdRef.current !== null ||
       needsTargetlessReadRef.current
     ) {
@@ -1023,9 +1099,139 @@ function ProjectHomeWorkspace({
     }
   };
 
+  const handleReadHistoryPage = async (targetOffset: number) => {
+    if (
+      !current ||
+      !historyPage ||
+      typeof port.readPage !== "function" ||
+      isPagingRef.current ||
+      isCreatingRef.current ||
+      isRemovingRef.current ||
+      isSavingNextStepRef.current ||
+      isExportingRef.current ||
+      isRefreshingRef.current ||
+      switchingProjectIdRef.current !== null ||
+      needsTargetlessReadRef.current
+    ) {
+      return;
+    }
+    if (
+      !Number.isSafeInteger(targetOffset) ||
+      targetOffset < 0 ||
+      targetOffset % historyPage.limit !== 0 ||
+      targetOffset >= historyPage.total ||
+      targetOffset === historyPage.offset
+    ) {
+      return;
+    }
+
+    const actionProjectId = current.id;
+    const actionRevision = current.revision;
+    const actionScope = view?.scope;
+    const actionTotal = historyPage.total;
+    const reqId = ++viewRequestIdRef.current;
+    const pageToken = ++pageTokenRef.current;
+    const scopeEpoch = scopeEpochRef.current;
+
+    isPagingRef.current = true;
+    setIsPaging(true);
+    openTokenRef.current += 1;
+    setOpeningItemId(null);
+    setOutcomeViewer(null);
+    updateRemoveTarget(null);
+    setLocatedItemId(null);
+    setFeedback(null);
+
+    try {
+      const nextView = await port.readPage(targetOffset);
+      if (
+        !mountedRef.current ||
+        reqId !== viewRequestIdRef.current ||
+        pageToken !== pageTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current ||
+        activeProjectIdRef.current !== actionProjectId ||
+        currentRevisionRef.current !== actionRevision ||
+        switchingProjectIdRef.current !== null
+      ) {
+        return;
+      }
+      if (!nextView.current || !hasValidProjectIdentity(nextView.current)) {
+        setFeedback({
+          tone: "warning",
+          text: "翻页读取返回的数据不完整，已保留当前页，请稍后重试或点击刷新。",
+        });
+        return;
+      }
+      if (
+        nextView.current.id !== actionProjectId ||
+        (actionScope !== undefined && nextView.scope !== actionScope)
+      ) {
+        setFeedback({
+          tone: "warning",
+          text: "翻页结果与当前项目不一致，已保留当前页，请点击刷新重新读取。",
+        });
+        return;
+      }
+      if (nextView.current.revision !== actionRevision) {
+        setFeedback({
+          tone: "warning",
+          text: "当前项目历史已更新，版本不一致，请点击刷新回到第一页查看最新记录。",
+        });
+        return;
+      }
+      if (
+        !isValidProjectHistoryPage(
+          nextView.historyPage,
+          nextView.current.items.length,
+        ) ||
+        nextView.historyPage.offset !== targetOffset ||
+        nextView.historyPage.total !== actionTotal
+      ) {
+        setFeedback({
+          tone: "warning",
+          text: "翻页结果与目标页码不一致，已保留当前页，请点击刷新核对。",
+        });
+        return;
+      }
+      applyView(nextView);
+    } catch (error) {
+      if (
+        !mountedRef.current ||
+        reqId !== viewRequestIdRef.current ||
+        pageToken !== pageTokenRef.current ||
+        scopeEpoch !== scopeEpochRef.current ||
+        activeProjectIdRef.current !== actionProjectId ||
+        currentRevisionRef.current !== actionRevision ||
+        switchingProjectIdRef.current !== null
+      ) {
+        return;
+      }
+      if (isProjectHomeStaleError(error)) {
+        setFeedback({
+          tone: "warning",
+          text: "当前项目历史已更新，版本不一致，请点击刷新回到第一页查看最新记录。",
+        });
+        return;
+      }
+      setFeedback({
+        tone: "error",
+        text: safeActionError(
+          error,
+          "未能读取目标历史页，已保留当前页，请稍后重试或点击刷新。",
+        ),
+      });
+    } finally {
+      if (mountedRef.current && pageToken === pageTokenRef.current) {
+        isPagingRef.current = false;
+        setIsPaging(false);
+      }
+    }
+  };
+
   const handleOpenItem = async (item: ProjectOutcomeItem) => {
     if (
       !current ||
+      isPagingRef.current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
@@ -1114,9 +1320,10 @@ function ProjectHomeWorkspace({
     removeToken: number,
     scopeEpoch: number,
     reason: "dropped_receipt" | "mismatch",
+    wasTruncatedOrPaged: boolean,
   ) => {
     try {
-      const readback = await port.read(request.projectId);
+      const readback = await port.read();
       if (
         !mountedRef.current ||
         removeToken !== removeTokenRef.current ||
@@ -1124,21 +1331,28 @@ function ProjectHomeWorkspace({
       ) {
         return;
       }
-      if (verifyRemoveIndexReadback(readback, request)) {
-        applyView(readback);
+      if (
+        (readback.current && !hasValidProjectIdentity(readback.current)) ||
+        (readback.historyPage !== undefined &&
+          (!readback.current ||
+            !isValidProjectHistoryPage(
+              readback.historyPage,
+              readback.current.items.length,
+            ) ||
+            readback.historyPage.offset !== 0))
+      ) {
         setFeedback({
-          tone: "info",
-          text:
-            reason === "dropped_receipt"
-              ? "删除回执丢失，已重新读取当前项目并确认该条索引已移除，磁盘原文件未受影响。"
-              : "返回结果异常，已重新读取当前项目并确认该条索引已移除，磁盘原文件未受影响。",
+          tone: "warning",
+          text: "索引删除回读返回的数据不完整，无法确认本地索引是否已改动，请刷新核对。",
         });
         return;
       }
+      const isSameValidProject = Boolean(
+        readback.current && readback.current.id === request.projectId,
+      );
       if (
-        hasValidProjectIdentity(readback.current) &&
-        readback.current.id === request.projectId &&
-        readback.current.items.some((entry) => entry.id === request.itemId)
+        isSameValidProject &&
+        readback.current?.items.some((entry) => entry.id === request.itemId)
       ) {
         applyView(readback);
         setFeedback({
@@ -1147,6 +1361,34 @@ function ProjectHomeWorkspace({
             reason === "dropped_receipt"
               ? "删除回执丢失；重新读取当前项目后该条索引仍在记录中，请核对后重试。"
               : "索引删除结果未确认，请核对当前记录后重试。",
+        });
+        return;
+      }
+      const isReadbackTruncatedOrPaged = Boolean(
+        wasTruncatedOrPaged ||
+          readback.historyTruncated === true ||
+          readback.historyPage !== undefined,
+      );
+      if (isSameValidProject && isReadbackTruncatedOrPaged) {
+        applyView(readback);
+        setFeedback({
+          tone: "warning",
+          text: "无法确认是否移除，请查历史记录。",
+        });
+        return;
+      }
+      if (
+        verifyRemoveIndexReadback(readback, request, {
+          wasTruncatedOrPaged,
+        })
+      ) {
+        applyView(readback);
+        setFeedback({
+          tone: "info",
+          text:
+            reason === "dropped_receipt"
+              ? "删除回执丢失，已重新读取当前项目并确认该条索引已移除，磁盘原文件未受影响。"
+              : "返回结果异常，已重新读取当前项目并确认该条索引已移除，磁盘原文件未受影响。",
         });
         return;
       }
@@ -1172,6 +1414,8 @@ function ProjectHomeWorkspace({
   const handleRequestRemoveIndex = (item: ProjectOutcomeItem) => {
     if (
       !current ||
+      !canRemoveProjectOutcomeIndex(item) ||
+      isPagingRef.current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
@@ -1194,6 +1438,7 @@ function ProjectHomeWorkspace({
     if (
       !current ||
       !target ||
+      isPagingRef.current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
@@ -1210,10 +1455,14 @@ function ProjectHomeWorkspace({
       });
       return;
     }
+    const latestTargetItem = current.items.find(
+      (entry) => entry.id === target.item.id,
+    );
     if (
       current.id !== target.projectId ||
       current.revision !== target.revision ||
-      !current.items.some((entry) => entry.id === target.item.id)
+      !latestTargetItem ||
+      !canRemoveProjectOutcomeIndex(latestTargetItem)
     ) {
       updateRemoveTarget(null);
       setFeedback({
@@ -1228,6 +1477,9 @@ function ProjectHomeWorkspace({
       itemId: target.item.id,
       revision: target.revision,
     };
+    const wasTruncatedOrPaged = Boolean(
+      view?.historyTruncated === true || view?.historyPage !== undefined,
+    );
     const removeToken = ++removeTokenRef.current;
     const scopeEpoch = scopeEpochRef.current;
     isRemovingRef.current = true;
@@ -1245,8 +1497,10 @@ function ProjectHomeWorkspace({
       }
       updateRemoveTarget(null);
 
-      // Verify same project and new revision BEFORE applyView!
-      if (verifyRemoveIndexReadback(nextView, request)) {
+      // Verify same project, new revision, and removedItemId/single-page rules BEFORE applyView!
+      if (
+        verifyRemoveIndexReadback(nextView, request, { wasTruncatedOrPaged })
+      ) {
         applyView(nextView);
         setFeedback({
           tone: "info",
@@ -1273,13 +1527,14 @@ function ProjectHomeWorkspace({
         return;
       }
 
-      // Wrong project (e.g. Project B), invalid identity, or same-revision missing row:
-      // NEVER applyView the unverified response; read back the original project.
+      // Wrong project, invalid identity, missing/mismatched removedItemId, or same-revision missing row:
+      // NEVER applyView the unverified response; read back via targetless read().
       await verifyRemovedViaReadback(
         request,
         removeToken,
         scopeEpoch,
         "mismatch",
+        wasTruncatedOrPaged,
       );
     } catch (error) {
       if (
@@ -1302,6 +1557,7 @@ function ProjectHomeWorkspace({
         removeToken,
         scopeEpoch,
         "dropped_receipt",
+        wasTruncatedOrPaged,
       );
     } finally {
       if (mountedRef.current && removeToken === removeTokenRef.current) {
@@ -1315,6 +1571,7 @@ function ProjectHomeWorkspace({
     if (
       !current ||
       isExportingRef.current ||
+      isPagingRef.current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
@@ -1498,10 +1755,41 @@ function ProjectHomeWorkspace({
   };
 
   const resumeCompletedItem = useMemo(
-    () => (current ? resolveConfirmedCompletedOutcome(current) : null),
-    [current],
+    () =>
+      current
+        ? resolveConfirmedCompletedOutcome(current, {
+            paged: historyPage !== null,
+          })
+        : null,
+    [current, historyPage],
   );
-  const resumeCompletedTitle = resumeCompletedItem?.title ?? null;
+  const resumeOffPageNativeTitle = useMemo(() => {
+    if (
+      !current ||
+      !historyPage ||
+      resumeCompletedItem ||
+      current.resume?.source !== "native" ||
+      current.resume.lastCompletedItemId !== null
+    ) {
+      return null;
+    }
+    return current.resume.lastCompletedTitle?.trim() || null;
+  }, [current, historyPage, resumeCompletedItem]);
+  const resumeCompletedTitle = useMemo(() => {
+    if (resumeCompletedItem) return resumeCompletedItem.title;
+    if (resumeOffPageNativeTitle) return resumeOffPageNativeTitle;
+    if (
+      current &&
+      historyPage &&
+      current.resume?.source === "native" &&
+      current.resume.lastCompletedItemId === null
+    ) {
+      return current.items.some(isCompletedOutcome)
+        ? "最新已完成成果不在当前历史页"
+        : "当前页暂无最新确认成果";
+    }
+    return null;
+  }, [current, historyPage, resumeCompletedItem, resumeOffPageNativeTitle]);
 
   const activeCorrection =
     current &&
@@ -1517,6 +1805,7 @@ function ProjectHomeWorkspace({
   const handlePendingAction = (pending: ProjectPendingItem) => {
     if (
       !current ||
+      isPagingRef.current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
@@ -1558,9 +1847,12 @@ function ProjectHomeWorkspace({
         text:
           resolution.item.fileState === "missing"
             ? `已在本地成果列表中定位「${resolution.item.title}」，原文件已缺失，仅保留本地记录。`
-            : resolution.item.stage === "unknown"
+            : isUnreviewedUnknownOutcome(resolution.item)
               ? `已在本地成果列表中定位「${resolution.item.title}」，该条请求结果尚未核实，请先核对服务记录。`
-              : `已在本地成果列表中定位「${resolution.item.title}」，该条记录暂不支持直接查看正文。`,
+              : resolution.item.stage === "unknown" &&
+                  resolution.item.manuallyReviewed === true
+                ? `已在本地成果列表中定位「${resolution.item.title}」，该条记录已人工核对，结果仍未确认完成。`
+                : `已在本地成果列表中定位「${resolution.item.title}」，该条记录暂不支持直接查看正文。`,
       });
       return;
     }
@@ -1573,6 +1865,7 @@ function ProjectHomeWorkspace({
   const handleOpenSeatDrawer = (seat: ProjectSeat) => {
     if (
       !current ||
+      isPagingRef.current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
@@ -1587,6 +1880,7 @@ function ProjectHomeWorkspace({
   const handleStartCorrection = () => {
     if (
       !current ||
+      isPagingRef.current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
@@ -1611,6 +1905,7 @@ function ProjectHomeWorkspace({
     if (
       !current ||
       !editor ||
+      isPagingRef.current ||
       isCreatingRef.current ||
       isRemovingRef.current ||
       isSavingNextStepRef.current ||
@@ -1929,7 +2224,10 @@ function ProjectHomeWorkspace({
                       <span className="fy-project-home-stat-label">
                         结果未知待核对
                       </span>
-                      <span className="fy-project-home-stat-value">
+                      <span
+                        className="fy-project-home-stat-value"
+                        data-testid="project-unknown-count"
+                      >
                         {unknownCount}
                       </span>
                     </div>
@@ -1980,6 +2278,11 @@ function ProjectHomeWorkspace({
                       <p className="fy-project-home-resume-value">
                         {resumeCompletedTitle ?? "暂无已确认成果"}
                       </p>
+                      {resumeOffPageNativeTitle ? (
+                        <p className="fy-project-home-muted">
+                          该成果不在当前历史页
+                        </p>
+                      ) : null}
                       {resumeCompletedItem ? (
                         <div>
                           <Button
@@ -1988,6 +2291,7 @@ function ProjectHomeWorkspace({
                             dialogOriginRef={outcomeOriginRef}
                             disabled={
                               isWorkspaceLocked ||
+                              isPaging ||
                               resumeCompletedItem.fileState === "missing" ||
                               resumeCompletedItem.openable === false ||
                               openingItemId === resumeCompletedItem.id
@@ -2134,6 +2438,7 @@ function ProjectHomeWorkspace({
                                     }
                                     disabled={
                                       isWorkspaceLocked ||
+                                      isPaging ||
                                       (resolution.kind === "open_item" &&
                                         openingItemId === resolution.item.id)
                                     }
@@ -2150,7 +2455,9 @@ function ProjectHomeWorkspace({
                         <p className="fy-project-home-muted">
                           {pendingTotal > 0
                             ? `当前有 ${pendingTotal} 项待确认事项。`
-                            : "暂无待处理事项。"}
+                            : historyPage
+                              ? "当前页暂无待处理事项。"
+                              : "暂无待处理事项。"}
                         </p>
                       )}
                     </div>
@@ -2187,7 +2494,7 @@ function ProjectHomeWorkspace({
                             className="fy-project-home-seat-card"
                             aria-expanded={isOpen}
                             dialogOriginRef={seatOriginRef}
-                            disabled={isWorkspaceLocked}
+                            disabled={isWorkspaceLocked || isPaging}
                             onClick={() => handleOpenSeatDrawer(seat)}
                           >
                             <div className="fy-project-home-seat-head">
@@ -2247,7 +2554,9 @@ function ProjectHomeWorkspace({
 
                   {view.historyTruncated ? (
                     <InlineNotice tone="info">
-                      这里只显示最近的记录，导出历史可查看全部。
+                      {historyPage && historyPageMeta
+                        ? `共 ${historyPage.total} 条本地历史记录，当前第 ${historyPageMeta.currentPage} / ${historyPageMeta.totalPages} 页（第 ${historyPageMeta.rangeStart}–${historyPageMeta.rangeEnd} 条），统计、待处理与筛选仅针对当前页，导出历史可查看全部。`
+                        : "这里只显示最近的记录，导出历史可查看全部。"}
                     </InlineNotice>
                   ) : null}
 
@@ -2255,7 +2564,7 @@ function ProjectHomeWorkspace({
                     <FeatureSearch
                       id={searchInputId}
                       value={searchQuery}
-                      disabled={isSwitching}
+                      disabled={isSwitching || isPaging}
                       onValueChange={setSearchQuery}
                       placeholder="按标题、任务、软件或日期检索（按 / 聚焦）"
                       ariaLabel="检索本地成果"
@@ -2264,7 +2573,7 @@ function ProjectHomeWorkspace({
                       className="fy-control-select"
                       aria-label="按软件筛选"
                       value={agentFilter}
-                      disabled={isSwitching}
+                      disabled={isSwitching || isPaging}
                       onChange={(event) =>
                         setAgentFilter(
                           event.target.value as AgentCatalogId | "all",
@@ -2282,7 +2591,7 @@ function ProjectHomeWorkspace({
                       className="fy-control-select"
                       aria-label="按日期筛选"
                       value={dayFilter}
-                      disabled={isSwitching}
+                      disabled={isSwitching || isPaging}
                       onChange={(event) => setDayFilter(event.target.value)}
                     >
                       <option value="">全部日期</option>
@@ -2296,7 +2605,7 @@ function ProjectHomeWorkspace({
                       className="fy-control-select"
                       aria-label="按任务筛选"
                       value={taskFilter}
-                      disabled={isSwitching}
+                      disabled={isSwitching || isPaging}
                       onChange={(event) => setTaskFilter(event.target.value)}
                     >
                       <option value="">全部任务</option>
@@ -2310,7 +2619,7 @@ function ProjectHomeWorkspace({
                       className="fy-control-select"
                       aria-label="按状态筛选"
                       value={stageFilter}
-                      disabled={isSwitching}
+                      disabled={isSwitching || isPaging}
                       onChange={(event) =>
                         setStageFilter(
                           event.target.value as ProjectOutcomeStage | "all",
@@ -2325,11 +2634,73 @@ function ProjectHomeWorkspace({
                       ))}
                     </select>
                     {hasActiveFilter ? (
-                      <Button disabled={isSwitching} onClick={resetFilters}>
+                      <Button
+                        disabled={isSwitching || isPaging}
+                        onClick={resetFilters}
+                      >
                         重置筛选
                       </Button>
                     ) : null}
                   </div>
+
+                  {historyPage && historyPageMeta ? (
+                    <>
+                      <p
+                        className="fy-project-home-muted"
+                        data-testid="project-history-filter-scope"
+                      >
+                        当前筛选仅作用于本页记录（第{" "}
+                        {historyPageMeta.rangeStart}–{historyPageMeta.rangeEnd}{" "}
+                        条，共 {historyPage.total}{" "}
+                        条）；翻页或导出可查看其余记录。
+                      </p>
+                      <nav
+                        className="fy-project-home-pagination"
+                        aria-label="历史记录翻页"
+                      >
+                        <span className="fy-project-home-muted">
+                          第 {historyPageMeta.currentPage} /{" "}
+                          {historyPageMeta.totalPages} 页 · 第{" "}
+                          {historyPageMeta.rangeStart}–
+                          {historyPageMeta.rangeEnd} 条（共 {historyPage.total}{" "}
+                          条）
+                        </span>
+                        <div className="fy-project-home-pagination-actions">
+                          <Button
+                            disabled={
+                              typeof port.readPage !== "function" ||
+                              !historyPageMeta.hasPrev ||
+                              isMutationLocked
+                            }
+                            onClick={() =>
+                              void handleReadHistoryPage(
+                                Math.max(
+                                  0,
+                                  historyPage.offset - historyPage.limit,
+                                ),
+                              )
+                            }
+                          >
+                            上一页
+                          </Button>
+                          <Button
+                            disabled={
+                              typeof port.readPage !== "function" ||
+                              !historyPageMeta.hasNext ||
+                              isMutationLocked
+                            }
+                            onClick={() =>
+                              void handleReadHistoryPage(
+                                historyPage.offset + historyPage.limit,
+                              )
+                            }
+                          >
+                            下一页
+                          </Button>
+                        </div>
+                      </nav>
+                    </>
+                  ) : null}
 
                   {current.items.length === 0 ? (
                     <p className="fy-project-home-muted">
@@ -2355,6 +2726,11 @@ function ProjectHomeWorkspace({
                           PROJECT_OUTCOME_STAGE_META[item.stage];
                         const isMissing = item.fileState === "missing";
                         const canOpen = !isMissing && item.openable !== false;
+                        const isManuallyReviewedUnknown =
+                          item.stage === "unknown" &&
+                          item.manuallyReviewed === true;
+                        const isUnreviewedUnknown =
+                          isUnreviewedUnknownOutcome(item);
                         const itemHint = buildEntryHint(
                           item.title,
                           item.atMs,
@@ -2375,6 +2751,9 @@ function ProjectHomeWorkspace({
                                 <Badge tone={stageMeta.tone}>
                                   {stageMeta.label}
                                 </Badge>
+                                {isManuallyReviewedUnknown ? (
+                                  <Badge tone="neutral">已人工核对</Badge>
+                                ) : null}
                                 {item.kind ? (
                                   <Badge tone="neutral">
                                     {PROJECT_ITEM_KIND_LABELS[item.kind]}
@@ -2406,7 +2785,9 @@ function ProjectHomeWorkspace({
                                 </p>
                               ) : item.stage === "unknown" ? (
                                 <p className="fy-project-home-muted">
-                                  {stageMeta.evidenceHint}
+                                  {isManuallyReviewedUnknown
+                                    ? "已人工核对，未确认完成，不计入完成"
+                                    : stageMeta.evidenceHint}
                                 </p>
                               ) : null}
                             </div>
@@ -2419,6 +2800,7 @@ function ProjectHomeWorkspace({
                                 disabled={
                                   !canOpen ||
                                   isWorkspaceLocked ||
+                                  isPaging ||
                                   openingItemId === item.id
                                 }
                                 onClick={() => void handleOpenItem(item)}
@@ -2428,9 +2810,15 @@ function ProjectHomeWorkspace({
                               <Button
                                 className="fy-control-button-danger"
                                 aria-label={`删除索引：${itemHint}`}
-                                title={`删除索引：${itemHint}`}
+                                title={
+                                  isUnreviewedUnknown
+                                    ? "结果未知且尚未人工核对，核对后才能移除索引"
+                                    : `删除索引：${itemHint}`
+                                }
                                 dialogOriginRef={removeOriginRef}
-                                disabled={isMutationLocked}
+                                disabled={
+                                  isMutationLocked || isUnreviewedUnknown
+                                }
                                 onClick={() => handleRequestRemoveIndex(item)}
                               >
                                 删除索引
@@ -2451,7 +2839,7 @@ function ProjectHomeWorkspace({
           projectId={current?.id ?? null}
           seat={selectedSeat}
           originRef={seatOriginRef}
-          disabled={isWorkspaceLocked}
+          disabled={isWorkspaceLocked || isPaging}
           onClose={() => setSelectedSeatTarget(null)}
           onSeatSettings={onSeatSettings}
           onHandoff={onHandoff}

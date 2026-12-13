@@ -1106,4 +1106,528 @@ describe("ProjectHome #511 regression suite (switch/create ACK loss, export pend
       ).toBeNull();
     });
   });
+
+  it("5. never claims removed on truncated or previously multi-page dropped-ACK readback, requires removedItemId on direct native removal, and never auto-resends", async () => {
+    const user = userEvent.setup();
+    const makeItems = (start: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = start + idx + 1;
+        return {
+          id: `${String(n).padStart(8, "0")}-4000-4000-8000-000000000001`,
+          title: `归档记录-${n}`,
+          stage: "completed" as const,
+          atMs: TS - n * 1000,
+          kind: "result" as const,
+          agentId: "codex" as const,
+          seatId: SEAT_A_ID,
+          fileState: "present" as const,
+          openable: true,
+        };
+      });
+
+    const initial501Page1 = makeItems(0, 500);
+    const targetItem = initial501Page1[0];
+    const page1Truncated = {
+      ...makeViewA({
+        current: buildProjectA({
+          revision: REV_A1,
+          resume: {
+            atMs: TS,
+            lastCompletedItemId: targetItem.id,
+            nextStep: "下一步",
+            source: "native",
+            pendingCount: 0,
+          },
+          pendingItems: [],
+          items: initial501Page1,
+        }),
+      }),
+      historyTruncated: true,
+      historyPage: { offset: 0, total: 501, limit: 500 },
+    } as ProjectHomeView;
+
+    // Dropped ACK while previously multi-page (501 -> 500 untruncated readback without targetItem):
+    // MUST call targetless read(), MUST NOT claim removed, MUST say "无法确认是否移除，请查历史记录", MUST NOT resend!
+    const after500Items = makeItems(1, 500);
+    const readback500 = makeViewA({
+      current: buildProjectA({
+        revision: REV_A2,
+        resume: {
+          atMs: TS,
+          lastCompletedItemId: after500Items[0].id,
+          nextStep: "下一步",
+          source: "native",
+          pendingCount: 0,
+        },
+        pendingItems: [],
+        items: after500Items,
+      }),
+    });
+
+    const nativePort = createProjectHomePort();
+    invoke
+      .mockResolvedValueOnce(page1Truncated) // initial read
+      .mockRejectedValueOnce(new Error("IPC ACK dropped")) // remove_workbench_index drops ACK
+      .mockResolvedValueOnce(readback500); // targetless read()
+
+    const { rerender } = render(
+      <ProjectHome port={nativePort} active={true} />,
+    );
+    await screen.findByRole("heading", { name: "首页重构" });
+
+    await user.click(
+      screen.getByRole("button", { name: `删除索引：${targetItem.title}` }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "确认删除这条索引？",
+    });
+    await user.click(
+      within(dialog).getByRole("button", { name: "确认删除索引" }),
+    );
+
+    expect(
+      await screen.findByText(/无法确认是否移除，请查历史记录/),
+    ).toBeVisible();
+    expect(screen.queryByText(/已删除|已移除|删除成功/)).toBeNull();
+    expect(invoke).toHaveBeenLastCalledWith("read_workbench_project", {
+      request: { projectId: null },
+    });
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "remove_workbench_index"),
+    ).toHaveLength(1);
+
+    // Also test truncated project where new items push the target item off Page 1 after dropped ACK:
+    // revision changes and item is missing from Page 1 -> STILL must NOT claim removed!
+    const pushedTarget = initial501Page1[499];
+    const newPage1AfterPush = makeItems(1000, 500);
+    const truncatedPushedReadback = {
+      ...makeViewA({
+        current: buildProjectA({
+          revision: "2".repeat(64),
+          resume: {
+            atMs: TS,
+            lastCompletedItemId: newPage1AfterPush[0].id,
+            nextStep: "下一步",
+            source: "native",
+            pendingCount: 0,
+          },
+          pendingItems: [],
+          items: newPage1AfterPush,
+        }),
+      }),
+      historyTruncated: true,
+      historyPage: { offset: 0, total: 1001, limit: 500 as const },
+    };
+    const nativePort2 = createProjectHomePort();
+    invoke
+      .mockResolvedValueOnce(page1Truncated)
+      .mockRejectedValueOnce(new Error("IPC ACK dropped"))
+      .mockResolvedValueOnce(truncatedPushedReadback);
+
+    rerender(<ProjectHome port={nativePort2} active={true} />);
+    await screen.findByText(pushedTarget.title);
+    await user.click(
+      screen.getByRole("button", { name: `删除索引：${pushedTarget.title}` }),
+    );
+    const dialog2 = await screen.findByRole("dialog", {
+      name: "确认删除这条索引？",
+    });
+    await user.click(
+      within(dialog2).getByRole("button", { name: "确认删除索引" }),
+    );
+    expect(
+      await screen.findByText(/无法确认是否移除，请查历史记录/),
+    ).toBeVisible();
+    expect(screen.queryByText(/已删除|已移除|删除成功/)).toBeNull();
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "remove_workbench_index"),
+    ).toHaveLength(2);
+  });
+
+  it("6. keeps manuallyReviewed unknown as unknown (never completed), excludes it from pending unknown count, gates remove on review, and stays consistent after refresh/restart", async () => {
+    const user = userEvent.setup();
+    const unreviewedId = "80000000-0000-4000-8000-000000000001";
+    const legacyUnknownId = "80000000-0000-4000-8000-000000000002";
+    const reviewedId = "80000000-0000-4000-8000-000000000003";
+
+    const view = makeViewA({
+      current: buildProjectA({
+        revision: REV_A1,
+        resume: {
+          atMs: TS,
+          lastCompletedItemId: null,
+          nextStep: "核对未知任务",
+          source: "native",
+          pendingCount: 2,
+        },
+        pendingItems: [],
+        items: [
+          {
+            id: unreviewedId,
+            title: "未核对任务A",
+            stage: "unknown",
+            atMs: TS,
+            kind: "result",
+            agentId: "codex",
+            seatId: SEAT_A_ID,
+            openable: false,
+            manuallyReviewed: false,
+          } as ProjectDetail["items"][number],
+          {
+            id: legacyUnknownId,
+            title: "历史未知任务B",
+            stage: "unknown",
+            atMs: TS - 1000,
+            kind: "result",
+            agentId: "codex",
+            seatId: SEAT_A_ID,
+            openable: false,
+          },
+          {
+            id: reviewedId,
+            title: "已核对未知任务C",
+            stage: "unknown",
+            atMs: TS - 2000,
+            kind: "result",
+            agentId: "codex",
+            seatId: SEAT_A_ID,
+            evidenceNote: "已人工核对，未确认完成",
+            openable: false,
+            manuallyReviewed: true,
+          } as ProjectDetail["items"][number],
+        ],
+      }),
+    });
+
+    const nativePort1 = createProjectHomePort();
+    invoke.mockResolvedValueOnce(view).mockResolvedValueOnce(view);
+
+    const { rerender } = render(
+      <ProjectHome port={nativePort1} active={true} />,
+    );
+    await screen.findByRole("heading", { name: "首页重构" });
+
+    // Completed count MUST be 0 (reviewed unknown NEVER upgraded to completed!).
+    expect(screen.getByTestId("project-completed-count")).toHaveTextContent(
+      "0",
+    );
+    // Unknown pending review count MUST be 2 (unreviewed A + legacy B; reviewed C excluded!).
+    expect(screen.getByTestId("project-unknown-count")).toHaveTextContent("2");
+
+    // Reviewed C stays "结果未知" AND displays "已人工核对" badge, and its delete button is ENABLED!
+    const reviewedRow = screen
+      .getByText("已核对未知任务C")
+      .closest("li") as HTMLElement;
+    expect(within(reviewedRow).getByText("结果未知")).toBeVisible();
+    expect(within(reviewedRow).getByText("已人工核对")).toBeVisible();
+    expect(within(reviewedRow).queryByText("已完成")).toBeNull();
+    expect(
+      within(reviewedRow).getByRole("button", {
+        name: "删除索引：已核对未知任务C",
+      }),
+    ).toBeEnabled();
+
+    // Unreviewed A and legacy B MUST have disabled delete buttons and NO "已人工核对" badge!
+    for (const title of ["未核对任务A", "历史未知任务B"]) {
+      const row = screen.getByText(title).closest("li") as HTMLElement;
+      expect(within(row).getByText("结果未知")).toBeVisible();
+      expect(within(row).queryByText("已人工核对")).toBeNull();
+      expect(
+        within(row).getByRole("button", { name: `删除索引：${title}` }),
+      ).toBeDisabled();
+    }
+
+    // Consistent after refresh AND simulated app restart (new port instance)!
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.getByTestId("project-completed-count")).toHaveTextContent(
+      "0",
+    );
+    expect(screen.getByTestId("project-unknown-count")).toHaveTextContent("2");
+
+    const nativePortRestart = createProjectHomePort();
+    invoke.mockResolvedValueOnce(view);
+    rerender(<ProjectHome port={nativePortRestart} active={true} />);
+    await screen.findByText("已核对未知任务C");
+    expect(screen.getByTestId("project-completed-count")).toHaveTextContent(
+      "0",
+    );
+    expect(screen.getByTestId("project-unknown-count")).toHaveTextContent("2");
+    expect(
+      screen.getByRole("button", { name: "删除索引：已核对未知任务C" }),
+    ).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "删除索引：未核对任务A" }),
+    ).toBeDisabled();
+
+    // Removing reviewed C succeeds when backend returns matching removedItemId!
+    const afterRemove = {
+      ...makeViewA({
+        current: buildProjectA({
+          revision: REV_A2,
+          resume: {
+            atMs: TS,
+            lastCompletedItemId: null,
+            nextStep: "核对未知任务",
+            source: "native",
+            pendingCount: 2,
+          },
+          pendingItems: [],
+          items: view.current!.items.filter((i) => i.id !== reviewedId),
+        }),
+      }),
+      removedItemId: reviewedId,
+    };
+    invoke.mockResolvedValueOnce(afterRemove);
+    await user.click(
+      screen.getByRole("button", { name: "删除索引：已核对未知任务C" }),
+    );
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "确认删除这条索引？",
+    });
+    await user.click(
+      within(confirmDialog).getByRole("button", { name: "确认删除索引" }),
+    );
+    expect(await screen.findByText(/已删除该条索引/)).toBeVisible();
+    expect(screen.queryByText("已核对未知任务C")).toBeNull();
+  });
+
+  it("7. renders true history pagination only when historyPage exists, flips pages, opens page 2 outcomes, requires explicit refresh on stale revision, and returns to page 1 after writes", async () => {
+    const user = userEvent.setup();
+    const makeItems = (start: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = start + idx + 1;
+        return {
+          id: `${String(n).padStart(8, "0")}-5000-4000-8000-000000000001`,
+          title: `分页成果-${n}`,
+          stage: "completed" as const,
+          atMs: TS - n * 1000,
+          kind: "result" as const,
+          agentId: "codex" as const,
+          seatId: SEAT_A_ID,
+          fileState: "present" as const,
+          openable: true,
+        };
+      });
+
+    const page1Items = makeItems(0, 500);
+    const page2Items = makeItems(500, 30);
+
+    const page1View = {
+      ...makeViewA({
+        current: buildProjectA({
+          revision: REV_A1,
+          resume: {
+            atMs: TS,
+            lastCompletedItemId: page1Items[0].id,
+            nextStep: "初始下一步",
+            source: "native",
+            pendingCount: 0,
+          },
+          pendingItems: [],
+          items: page1Items,
+        }),
+      }),
+      historyTruncated: true,
+      historyPage: { offset: 0, total: 530, limit: 500 },
+    } as ProjectHomeView;
+
+    const page2View = {
+      ...makeViewA({
+        current: buildProjectA({
+          revision: REV_A1,
+          resume: {
+            atMs: TS,
+            lastCompletedItemId: null,
+            nextStep: "初始下一步",
+            source: "native",
+            pendingCount: 0,
+          },
+          pendingItems: [],
+          items: page2Items,
+        }),
+      }),
+      historyTruncated: true,
+      historyPage: { offset: 500, total: 530, limit: 500 },
+    } as ProjectHomeView;
+
+    const page1AfterSave = {
+      ...makeViewA({
+        current: buildProjectA({
+          revision: REV_A2,
+          resume: {
+            atMs: TS,
+            lastCompletedItemId: page1Items[0].id,
+            nextStep: "保存后回到首页",
+            source: "native",
+            pendingCount: 0,
+          },
+          pendingItems: [],
+          items: page1Items,
+        }),
+      }),
+      historyTruncated: true,
+      historyPage: { offset: 0, total: 530, limit: 500 },
+    } as ProjectHomeView;
+
+    // 1) Without historyPage (even with historyTruncated: true) -> pagination MUST NOT be rendered.
+    const singlePort = createProjectHomePort();
+    invoke.mockResolvedValueOnce({ ...makeViewA(), historyTruncated: true });
+    const { rerender } = render(
+      <ProjectHome port={singlePort} active={true} />,
+    );
+    await screen.findByRole("heading", { name: "首页重构" });
+    expect(
+      screen.queryByRole("navigation", { name: "历史记录翻页" }),
+    ).toBeNull();
+
+    // 2) With historyPage -> renders pagination and filter-scope hint ("仅当前页").
+    const pagedPort = createProjectHomePort();
+    invoke.mockResolvedValueOnce(page1View);
+    rerender(<ProjectHome port={pagedPort} active={true} />);
+    const pagination = await screen.findByRole("navigation", {
+      name: "历史记录翻页",
+    });
+    expect(within(pagination).getByText(/第 1 \/ 2 页/)).toBeVisible();
+    expect(
+      screen.getByTestId("project-history-filter-scope"),
+    ).toHaveTextContent(/仅作用于本页/);
+    expect(
+      within(pagination).getByRole("button", { name: "上一页" }),
+    ).toBeDisabled();
+    expect(
+      within(pagination).getByRole("button", { name: "下一页" }),
+    ).toBeEnabled();
+
+    // Flip to Page 2 -> invokes read_workbench_history_page with offset 500.
+    invoke.mockResolvedValueOnce(page2View);
+    await user.click(
+      within(pagination).getByRole("button", { name: "下一页" }),
+    );
+    expect(await screen.findByText("分页成果-501")).toBeVisible();
+    expect(invoke).toHaveBeenLastCalledWith("read_workbench_history_page", {
+      request: {
+        scope: SCOPE_1,
+        projectId: PROJ_A_ID,
+        revision: REV_A1,
+        offset: 500,
+      },
+    });
+    expect(within(pagination).getByText(/第 2 \/ 2 页/)).toBeVisible();
+    expect(
+      within(pagination).getByRole("button", { name: "上一页" }),
+    ).toBeEnabled();
+    expect(
+      within(pagination).getByRole("button", { name: "下一页" }),
+    ).toBeDisabled();
+
+    // Resume MUST NOT fabricate Page 2's older item as latest completed outcome when lastCompletedItemId is null!
+    const resumeRegion = screen.getByRole("region", { name: "跨日续作摘要" });
+    expect(within(resumeRegion).queryByText("分页成果-501")).toBeNull();
+
+    // Open an item on Page 2 -> shows plain text preview dialog!
+    invoke.mockResolvedValueOnce({
+      projectId: PROJ_A_ID,
+      itemId: page2Items[0].id,
+      outputText: "来自第二页的真实成果内容",
+    });
+    await user.click(
+      screen.getByRole("button", { name: "打开原成果：分页成果-501" }),
+    );
+    const outcomeDialog = await screen.findByRole("dialog", {
+      name: /分页成果-501/,
+    });
+    expect(
+      within(outcomeDialog).getByText("来自第二页的真实成果内容"),
+    ).toBeVisible();
+    await user.click(
+      within(outcomeDialog).getByRole("button", { name: "关闭" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    // Stale revision on page flip -> stays on Page 2, does NOT auto-refresh, asks user to explicitly refresh!
+    invoke.mockRejectedValueOnce("stale");
+    await user.click(
+      within(pagination).getByRole("button", { name: "上一页" }),
+    );
+    expect(await screen.findByText(/版本不一致.*刷新/)).toBeVisible();
+    expect(screen.getByText("分页成果-501")).toBeVisible();
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "read_workbench_project"),
+    ).toHaveLength(2); // initial singlePort + initial pagedPort only!
+
+    // Dropped receipt on page flip -> stays on Page 2, shows error, NEVER auto-resends!
+    const pageCallsBeforeDrop = invoke.mock.calls.filter(
+      ([cmd]) => cmd === "read_workbench_history_page",
+    ).length;
+    invoke.mockRejectedValueOnce(new Error("IPC dropped /Users/secret/x"));
+    await user.click(
+      within(pagination).getByRole("button", { name: "上一页" }),
+    );
+    expect(await screen.findByText(/未能读取目标历史页/)).toBeVisible();
+    expect(screen.queryByText(/\/Users\/secret/)).toBeNull();
+    expect(screen.getByText("分页成果-501")).toBeVisible();
+    expect(
+      invoke.mock.calls.filter(
+        ([cmd]) => cmd === "read_workbench_history_page",
+      ),
+    ).toHaveLength(pageCallsBeforeDrop + 1);
+
+    // Write from Page 2 (saveNextStep) returns to Page 1!
+    invoke.mockResolvedValueOnce(page1AfterSave);
+    await user.click(
+      within(resumeRegion).getByRole("button", { name: "纠正摘要" }),
+    );
+    const nextStepInput = within(resumeRegion).getByLabelText("更正下一步");
+    await user.clear(nextStepInput);
+    await user.type(nextStepInput, "保存后回到首页");
+    await user.click(
+      within(resumeRegion).getByRole("button", { name: "应用更正" }),
+    );
+    expect(await screen.findByText("下一步已保存。")).toBeVisible();
+    expect(within(pagination).getByText(/第 1 \/ 2 页/)).toBeVisible();
+    expect(
+      within(screen.getByRole("list", { name: "成果列表" })).getByText(
+        "分页成果-1",
+      ),
+    ).toBeVisible();
+
+    // Late readPage superseded by explicit Refresh MUST be dropped!
+    const slowPage2 = createDeferred<unknown>();
+    const refreshedPage1 = {
+      ...page1AfterSave,
+      current: {
+        ...page1AfterSave.current!,
+        revision: "3".repeat(64),
+      },
+    };
+    invoke
+      .mockImplementationOnce(() => slowPage2.promise)
+      .mockResolvedValueOnce(refreshedPage1);
+
+    await user.click(
+      within(pagination).getByRole("button", { name: "下一页" }),
+    );
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => {
+      expect(
+        invoke.mock.calls.filter(([cmd]) => cmd === "read_workbench_project"),
+      ).toHaveLength(3);
+    });
+    slowPage2.resolve({
+      ...page2View,
+      current: {
+        ...page2View.current!,
+        revision: REV_A2,
+      },
+    });
+    await waitFor(() => {
+      expect(within(pagination).getByText(/第 1 \/ 2 页/)).toBeVisible();
+    });
+    expect(screen.queryByText("分页成果-501")).toBeNull();
+  });
 });
