@@ -15,8 +15,38 @@ import type {
   UndoChangeSnapshotResult,
 } from "../../../features/change-snapshots";
 
-export function listChangeSnapshots(limit?: number) {
-  return invoke<ChangeSnapshotSummary[]>("list_change_snapshots", { limit });
+function withVerifiedFileChanges(
+  item: ChangeSnapshotSummary,
+): ChangeSnapshotSummary {
+  const { fileChanges, ...base } = item;
+  if (
+    !Array.isArray(fileChanges) ||
+    !fileChanges.length ||
+    !Array.isArray(item.affectedPaths)
+  )
+    return base;
+  const paths = new Set(item.affectedPaths);
+  const verified: NonNullable<ChangeSnapshotSummary["fileChanges"]> = [];
+  for (const change of fileChanges) {
+    if (
+      !change ||
+      typeof change !== "object" ||
+      Object.keys(change).length !== 2 ||
+      typeof change.path !== "string" ||
+      !paths.delete(change.path) ||
+      !["created", "updated", "removed"].includes(change.kind)
+    )
+      return base;
+    verified.push({ path: change.path, kind: change.kind });
+  }
+  return { ...base, fileChanges: verified };
+}
+
+export async function listChangeSnapshots(limit?: number) {
+  const items = await invoke<ChangeSnapshotSummary[]>("list_change_snapshots", {
+    limit,
+  });
+  return items.map(withVerifiedFileChanges);
 }
 
 export async function undoChangeSnapshot(
