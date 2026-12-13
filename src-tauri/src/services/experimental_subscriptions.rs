@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 pub(crate) const BLOCKED: &str = "experimental_subscription_policy_blocked";
 const KEY: &str = "experimental_subscription_ledger_v1";
-const RISK: &str = "2026-12-13.1";
+const RISK: &str = "2026-12-13.2";
 const SCOPE: &str = "managed_proxy/v1:catalog,configure,local_forward";
 const TARGETS: [&str; 5] = ["codex", "claude", "grokbuild", "opencode", "workbuddy"];
 
@@ -294,16 +294,22 @@ pub(crate) fn allowed(db: &Database, target: &str, provider: &Provider) -> bool 
     if !provider.uses_subscription_proxy() {
         return true;
     }
+    proxy_identity(provider).is_some_and(|(source, id)| {
+        permits(db, target, Account::Legacy(&id), Some(source), None).is_ok()
+    })
+}
+
+fn proxy_identity(provider: &Provider) -> Option<(&'static str, String)> {
     let (kind, source) = if provider.is_xai_oauth() {
         ("xai_oauth", "xai")
     } else {
         ("codex_oauth", "openai")
     };
-    provider
+    let legacy = provider
         .meta
         .as_ref()
-        .and_then(|m| m.managed_account_id_for(kind))
-        .is_some_and(|id| permits(db, target, Account::Legacy(&id), Some(source), None).is_ok())
+        .and_then(|m| m.managed_account_id_for(kind))?;
+    Some((source, legacy))
 }
 pub(crate) fn workbuddy_allowed(db: &Database, account: &str, provider: &str) -> bool {
     permits(
@@ -384,6 +390,7 @@ fn has_projection(
 }
 
 fn cli_binding(
+    grant_ready: &impl Fn(&str, &str) -> bool,
     state: &crate::store::AppState,
     app: &crate::app_config::AppType,
 ) -> Result<Option<Binding>> {
@@ -399,8 +406,9 @@ fn cli_binding(
     let provider = if p.is_xai_oauth() { "xai" } else { "openai" };
     let status = if !allowed(db, target, &p) || !enabled {
         "paused"
-    } else if futures::executor::block_on(state.proxy_service.managed_binding_is_current(app, &p))
-        .unwrap_or(false)
+    } else if proxy_identity(&p).is_some_and(|(source, id)| grant_ready(source, &id))
+        && futures::executor::block_on(state.proxy_service.managed_binding_is_current(app, &p))
+            .unwrap_or(false)
     {
         "active"
     } else {
@@ -415,7 +423,19 @@ fn cli_binding(
 
 /// Read only local evidence, without a login, upstream request or selecting
 /// a default account. A local listener alone cannot prove a projected route.
-pub(crate) fn bindings(state: &crate::store::AppState) -> Result<Vec<Binding>> {
+pub(crate) fn bindings<B: super::secret::SecretBackend>(
+    state: &crate::store::AppState,
+    auth: Option<&super::managed_auth::ManagedAuthService<B>>,
+) -> Result<Vec<Binding>> {
+    inspect_bindings(state, |provider, id| {
+        auth.is_some_and(|a| a.proxy_grant_ready(provider, id))
+    })
+}
+
+fn inspect_bindings(
+    state: &crate::store::AppState,
+    grant_ready: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<Binding>> {
     use crate::app_config::AppType;
     let _transaction = super::change_snapshot::transaction_lock().map_err(|_| BLOCKED)?;
     let mut list = Vec::new();
@@ -428,7 +448,7 @@ pub(crate) fn bindings(state: &crate::store::AppState) -> Result<Vec<Binding>> {
         let _guard = super::provider::ProviderService::lock_provider_mutation(state, &app);
         let _activation =
             futures::executor::block_on(state.proxy_service.lock_managed_activation(&app));
-        if let Some(row) = cli_binding(state, &app)? {
+        if let Some(row) = cli_binding(&grant_ready, state, &app)? {
             list.push(row);
         }
     }
@@ -451,7 +471,9 @@ pub(crate) fn pause(state: &crate::store::AppState, target: &str) -> Result<Paus
     // Revoke admission even if we cannot inspect the live file. This also
     // blocks a request which was queued before the user clicked Pause.
     revoke_target(&state.db, target)?;
-    let bound = bindings(state)?.into_iter().any(|b| b.target == target);
+    let bound = inspect_bindings(state, |_, _| false)?
+        .into_iter()
+        .any(|b| b.target == target);
     if bound
         && ledger(&state.db)?
             .1

@@ -588,7 +588,10 @@ fn gate507_pausing_one_target_revokes_only_its_authority_without_touching_files(
     let other = gate::grant_for_test(&state.db, &account, "codex");
     let path = fixture.home.path().join(".workbuddy/models.json");
     let original = std::fs::read(&path).unwrap();
-    let rows = || serde_json::to_value(gate::bindings(state).unwrap()).unwrap();
+    let auth =
+        crate::services::workbuddy::subscription::workbuddy_subscription_auth_for_test().unwrap();
+    let rows =
+        || serde_json::to_value(gate::bindings(state, Some(auth.as_ref())).unwrap()).unwrap();
     assert_eq!(
         rows(),
         serde_json::json!([{"provider":"openai","target":"workbuddy","status":"active"}])
@@ -649,7 +652,8 @@ fn gate507_live_projection_cannot_claim_an_unresolved_exchange_is_active() {
     let plan = ChangePlanService::plan_workbuddy_subscription(state, fixture.request()).unwrap();
     let _ = apply(state, &plan, plan.created_at);
     let auth = workbuddy_subscription_auth_for_test().unwrap();
-    let rows = || serde_json::to_value(gate::bindings(state).unwrap()).unwrap();
+    let rows =
+        || serde_json::to_value(gate::bindings(state, Some(auth.as_ref())).unwrap()).unwrap();
     assert_eq!(rows()[0]["status"], "active");
     let proxy = || {
         state

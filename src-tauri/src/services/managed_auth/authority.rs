@@ -52,6 +52,26 @@ impl<B: SecretBackend> ManagedAuthService<B> {
 /// A database row only describes the last committed local state. A running
 /// listener cannot prove that the grant still has permission to refresh.
 impl<B: SecretBackend> ManagedAuthService<B> {
+    /// Observe the named proxy grant without loading access material, choosing
+    /// a default identity, or starting another exchange.
+    pub(crate) fn proxy_grant_ready(&self, provider: &str, legacy: &str) -> bool {
+        let Ok(rows) = self.repository.list_all_credentials() else {
+            return false;
+        };
+        let mut matching = rows.iter().filter(|row| {
+            let c = &row.credential;
+            c.provider.as_str() == provider
+                && c.legacy_account_id == legacy
+                && row.identity.identity_id == c.identity_id
+                && row.identity.provider == c.provider
+                && super::super::proxy_credential_ready(c)
+        });
+        let Some(row) = matching.next() else {
+            return false;
+        };
+        matching.next().is_none() && self.refresh_advisory(&row.credential).is_none()
+    }
+
     pub(super) fn refresh_advisory(&self, c: &CredentialRecord) -> Option<ManagedAuthReasonCode> {
         use ManagedAuthReasonCode as Reason;
         if c.status != CredentialStatus::Ready {

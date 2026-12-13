@@ -57,7 +57,8 @@ pub(crate) async fn list_experimental_subscription_bindings(
         let state = app_handle
             .try_state::<crate::store::AppState>()
             .ok_or(BLOCKED)?;
-        bindings(&state)
+        let auth = app_handle.try_state::<crate::commands::ManagedAuthState>();
+        bindings(&state, auth.as_ref().map(|auth| auth.0.as_ref()))
     })
     .await
     .map_err(|_| BLOCKED)?

@@ -1339,7 +1339,8 @@ fn gate507_opencode_unresolved_refresh_keeps_the_projection_but_is_not_active() 
     )
     .unwrap();
     let projected = std::fs::read(&path).unwrap();
-    let rows = || serde_json::to_value(gate::bindings(&state).unwrap()).unwrap();
+    let rows =
+        || serde_json::to_value(gate::bindings(&state, Some(auth.as_ref())).unwrap()).unwrap();
     assert_eq!(rows()[0]["status"], "active");
     auth.simulate_unknown_proxy_exchange(selected, "synthetic-access-selected");
     assert_eq!(rows()[0]["status"], "unknown");
