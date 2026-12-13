@@ -1053,6 +1053,11 @@ impl ChangePlanService {
             false,
         )
         .map_err(|_| ChangePlanErrorCode::Internal)?;
+        if let Some(preview) = &stored.public.request_header_preview {
+            snapshot
+                .bind_headers(&observed.target.id, preview.expected_version)
+                .map_err(|_| ChangePlanErrorCode::Internal)?;
+        }
         let writer_result = adapter.managed_write();
         if writer_result.is_ok() {
             job.snapshot_id = snapshot

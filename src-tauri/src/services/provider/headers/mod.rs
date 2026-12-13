@@ -470,6 +470,7 @@ impl From<rusqlite::Error> for HeaderError {
         HeaderCode::Storage.into()
     }
 }
+pub(crate) mod history;
 mod recovery;
 pub(crate) use recovery::reconcile;
 mod store;

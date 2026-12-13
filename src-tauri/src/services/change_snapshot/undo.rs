@@ -309,6 +309,8 @@ fn undo_reviewed_at(
     } else {
         domain.lock_for_undo(&document)?
     };
+    let guarded_headers = document.get("kind").and_then(Value::as_str) == Some("provider")
+        && document.pointer("/payload/headers").is_some();
     let guarded_assignment = matches!(
         document.get("kind").and_then(Value::as_str),
         Some("mcpAssignment" | "skillAssignment")
@@ -386,7 +388,9 @@ fn undo_reviewed_at(
             continue;
         }
         let observed = digest(current.as_deref());
-        if guarded_assignment && newer_file_owner(&db, &row.get::<_, String>(0)?, id)? {
+        if (guarded_assignment || guarded_headers)
+            && newer_file_owner(&db, &row.get::<_, String>(0)?, id)?
+        {
             // A later operation still owns this file, even when it reproduced
             // exactly the same bytes. Undo that operation first.
             conflicts.push(config::display_user_path(&path));
@@ -474,7 +478,8 @@ fn undo_reviewed_at(
     }
     // Guarded catalogue writes never overwrite an external edit, including
     // when an older renderer resubmits a confirmed list of conflict paths.
-    if document.get("kind").and_then(Value::as_str) == Some("configWrite") && !conflicts.is_empty()
+    if (guarded_headers || document.get("kind").and_then(Value::as_str) == Some("configWrite"))
+        && !conflicts.is_empty()
     {
         unrestorable = true;
     }

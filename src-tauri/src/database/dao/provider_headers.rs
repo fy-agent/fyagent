@@ -39,6 +39,7 @@ pub(crate) struct Orphan {
     pub origin: String,
 }
 
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Row {
     pub id: String,
     pub name: String,
@@ -47,6 +48,7 @@ pub(crate) struct Row {
     pub sensitive: bool,
 }
 
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Set {
     pub owner: String,
     pub definition: String,
@@ -141,11 +143,14 @@ impl Ledger {
         Ok(names)
     }
     pub(crate) fn get(&self, provider: &str) -> rusqlite::Result<Option<Set>> {
-        let mut set=self.0.query_row(
+        Self::read_set(&self.0, provider)
+    }
+    fn read_set(db: &Connection, provider: &str) -> rusqlite::Result<Option<Set>> {
+        let mut set=db.query_row(
             "SELECT owner,definition,origin,version FROM header_sets WHERE app_id='codex' AND provider_id=?1",
             [provider],|row|Ok(Set{owner:row.get(0)?,definition:row.get(1)?,origin:row.get(2)?,version:row.get(3)?,rows:Vec::new()})).optional()?;
         if let Some(set) = set.as_mut() {
-            let mut stmt=self.0.prepare("SELECT row_id,name,kind,argument,sensitive FROM header_rules WHERE app_id='codex' AND provider_id=?1 ORDER BY rowid")?;
+            let mut stmt=db.prepare("SELECT row_id,name,kind,argument,sensitive FROM header_rules WHERE app_id='codex' AND provider_id=?1 ORDER BY rowid")?;
             set.rows = stmt
                 .query_map([provider], |r| {
                     Ok(Row {
@@ -159,6 +164,81 @@ impl Ledger {
                 .collect::<rusqlite::Result<_>>()?;
         }
         Ok(set)
+    }
+
+    /// Replace exactly one observed set. Never replace the private database,
+    /// accept credentials from a snapshot, or affect an unrelated operation.
+    pub(crate) fn swap_snapshot(
+        &mut self,
+        provider: &str,
+        observed: Option<&Set>,
+        replacement: Option<&Set>,
+        compensating: bool,
+    ) -> rusqlite::Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let unsettled: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM header_operations WHERE app_id='codex'
+              AND provider_id=?1 AND status IN ('pending','unknown'))",
+            [provider],
+            |row| row.get(0),
+        )?;
+        if unsettled || Self::read_set(&tx, provider)?.as_ref() != observed {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.execute(
+            "DELETE FROM header_rules WHERE app_id='codex' AND provider_id=?1",
+            [provider],
+        )?;
+        tx.execute(
+            "DELETE FROM header_sets WHERE app_id='codex' AND provider_id=?1",
+            [provider],
+        )?;
+        if let Some(set) = replacement {
+            tx.execute(
+                "INSERT INTO header_sets(app_id,provider_id,owner,definition,origin,version)
+                VALUES('codex',?1,?2,?3,?4,?5)",
+                params![provider, set.owner, set.definition, set.origin, set.version],
+            )?;
+            for row in &set.rows {
+                if row.source == "credential" {
+                    // Only a failure of this very write may roll back its own
+                    // retirement. A user undo must never reactivate a reference.
+                    if !compensating
+                        || tx.execute(
+                            "UPDATE header_credentials SET status='ready'
+                         WHERE app_id='codex' AND provider_id=?1 AND owner=?2 AND origin=?3
+                           AND row_id=?4 AND normalized_name=?5 AND ref_id=?6
+                           AND status IN('ready','retired')",
+                            params![
+                                provider,
+                                set.owner,
+                                set.origin,
+                                row.id,
+                                row.name.to_ascii_lowercase(),
+                                row.argument
+                            ],
+                        )? != 1
+                    {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO header_rules(app_id,provider_id,row_id,name,kind,argument,sensitive)
+                    VALUES('codex',?1,?2,?3,?4,?5,?6)",
+                    params![provider,row.id,row.name,row.source,row.argument,row.sensitive],
+                )?;
+            }
+        }
+        tx.execute("UPDATE header_credentials SET status='retired' WHERE app_id='codex'
+            AND provider_id=?1 AND status='ready' AND ref_id NOT IN (
+            SELECT argument FROM header_rules WHERE app_id='codex' AND provider_id=?1 AND kind='credential')",
+            [provider])?;
+        if Self::read_set(&tx, provider)?.as_ref() != replacement {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()
     }
 
     pub(crate) fn admit(&self, a: &Admission<'_>) -> rusqlite::Result<()> {
