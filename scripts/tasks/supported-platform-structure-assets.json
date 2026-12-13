@@ -219,7 +219,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "95f0c5963d71e894f8d5f32be49811ffe092464a632794085e8ae24f73b4d688"
+      "a14a3b07a7ae41ce978c14b4f3d4be4e7d5749b9f209252f8a6dc18f082f126e"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -527,7 +527,7 @@
     ],
     [
       "src-tauri/src/services/workbench.rs",
-      "4f3b1d9779a93da4a0e574ada50709a2b05ad4efee0fc95a7cf177afc7cc1035"
+      "2de4ed3c7afdbee06a0a2f8bfb478c0e941cd6b7bd9f462af08516f5e097c00e"
     ],
     [
       "src-tauri/src/services/workbench/memory/rules/tests.rs",
