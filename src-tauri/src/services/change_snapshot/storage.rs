@@ -122,7 +122,7 @@ impl Drop for Lease {
     }
 }
 
-pub(super) fn lease_busy(source: &std::io::Error) -> bool {
+pub(crate) fn lease_busy(source: &std::io::Error) -> bool {
     #[cfg(target_os = "macos")]
     {
         source.kind() == std::io::ErrorKind::WouldBlock

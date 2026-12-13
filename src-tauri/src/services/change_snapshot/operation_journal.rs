@@ -154,7 +154,9 @@ pub(super) fn persist(receipt: &OperationReceipt, digest: &[u8; 32]) -> Result<(
             db.execute_batch("COMMIT")?;
             return Ok(());
         }
-        if observed.state != super::receipts::ItemState::PendingVerification {
+        if observed.state != super::receipts::ItemState::PendingVerification
+            || observed.assignment != receipt.assignment
+        {
             return Err(super::error("snapshot_receipt_invalid"));
         }
         let encoded = seal(&cipher, &binding, receipt)?;
@@ -350,4 +352,45 @@ pub(super) fn publish_config(
         return Err(super::error("snapshot_receipt_invalid"));
     }
     Ok(())
+}
+
+/// Called after all preview checks, under the same assignment lease as the
+/// reservation. A lost response here may leave an unknown, never a false
+/// "not started". Do not change the in-memory proof until the commit succeeds.
+pub(crate) fn begin_assignment(
+    id: &str,
+    proof: &mut crate::services::batch_toggle::recorded::Proof,
+) -> Result<(), AppError> {
+    as_user(|| {
+        let lease = storage::lease(&storage::directory())?;
+        let db = storage::writer(&lease)?;
+        let cipher = Cipher::load(&db)?;
+        let key = Sha256::digest(id.as_bytes());
+        let (binding, encoded): (Vec<u8>, String) = db.query_row(
+            "SELECT binding,state FROM write_operations WHERE operation=?",
+            [key.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut pending = decode(&cipher, id, &binding, &encoded)?;
+        let invalid = || super::error("snapshot_receipt_invalid");
+        if !proof.unstarted
+            || pending.assignment.as_ref() != Some(proof)
+            || pending.pending_verification_count != pending.submitted_count
+            || pending.items.iter().any(|item| item.committed)
+        {
+            return Err(invalid());
+        }
+        pending.assignment.as_mut().ok_or_else(invalid)?.unstarted = false;
+        let sealed = seal(&cipher, &binding, &pending)?;
+        if db.execute(
+            "UPDATE write_operations SET state=? WHERE operation=? AND binding=? AND state=?",
+            params![sealed, key.as_slice(), binding, encoded],
+        )? != 1
+        {
+            return Err(invalid());
+        }
+        db.execute_batch("COMMIT")?;
+        proof.unstarted = false;
+        Ok(())
+    })
 }

@@ -218,6 +218,10 @@ impl Request {
         if !before.changes.contains(&true) {
             return Ok(OperationResult::uniform(count, Unchanged));
         }
+        change_snapshot::begin_assignment(
+            &self.operation_id,
+            evidence.as_mut().ok_or_else(invalid)?,
+        )?;
         let operation = Some((self.operation_id.as_str(), before.changes.as_slice()));
         let applied = if self.preconfigure_only {
             super::preferences::save(

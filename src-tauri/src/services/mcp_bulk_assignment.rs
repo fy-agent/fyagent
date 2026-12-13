@@ -582,7 +582,7 @@ impl McpAssignmentDomain<'_> {
     }
 
     fn spec_drift_error() -> AppError {
-        AppError::Message(
+        AppError::Conflict(
             "MCP 服务器配置在快照后已修改，无法直接撤销此快照，请重新检查配置后再分配".into(),
         )
     }

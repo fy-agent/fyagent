@@ -754,11 +754,11 @@ fn bulk_assignment_undo_detects_server_spec_edit_while_disabled() {
     // Both normal undo and force undo must refuse when the server spec changed after the snapshot.
     assert!(matches!(
         undo(&snapshot_id, false, None, &domain),
-        Err(crate::error::AppError::Message(_))
+        Err(crate::error::AppError::Conflict(_))
     ));
     assert!(matches!(
         undo(&snapshot_id, true, Some(&[db_display]), &domain),
-        Err(crate::error::AppError::Message(_))
+        Err(crate::error::AppError::Conflict(_))
     ));
     assert_eq!(fs::read_to_string(&codex).unwrap(), live_after_disable);
     assert!(
@@ -1337,9 +1337,14 @@ fn review_499_restart_before_first_mutation_requires_a_new_preview_without_repla
             .apps
             .codex
     );
-    // An unreadable or different baseline must never infer a safe retry.
+    // The durable barrier proves the writer never started even if the
+    // file later changes. Replaying the old ticket cannot write that file.
     seed(&path, "# outside\n");
-    assert_eq!(current()["receipt"]["state"], "pending_verification");
+    assert_eq!(current()["receipt"]["state"], "failed");
+    let _ = request.execute(&restarted, &ticket);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# outside\n");
+    assert_eq!(snapshot_ids(), history);
+    assert!(request.preview(&restarted).is_err());
 }
 
 #[test]

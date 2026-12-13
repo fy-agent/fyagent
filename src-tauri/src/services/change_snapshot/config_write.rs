@@ -319,6 +319,11 @@ thread_local! {
 
 const PARTIAL_DELETE: &str = "已停用部分应用，其他应用清理失败。请检查剩余配置后重试删除。";
 
+pub(crate) fn check_mcp_write(db: &Database, id: &str) -> Result<(), AppError> {
+    super::config_head::Baseline::load(&business_database_identity(db)?, "mcp", id)?;
+    Ok(())
+}
+
 pub(crate) fn preview_user_config_write(
     state: &AppState,
     request: UserConfigWrite,
@@ -823,7 +828,9 @@ impl UserConfigWrite {
                 })
             }) {
                 draft.preserve_staged();
-                return Err(error("snapshot_compensation_incomplete"));
+                if write.is_some() {
+                    return Err(error("snapshot_compensation_incomplete"));
+                }
             }
             return Err(err);
         }

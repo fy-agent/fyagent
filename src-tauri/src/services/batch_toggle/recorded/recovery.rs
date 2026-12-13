@@ -12,6 +12,10 @@ pub(crate) struct Proof {
     database: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
+    // Only new reservations can prove that the writer never began. Legacy
+    // evidence and any operation which crossed the write barrier default off.
+    #[serde(default)]
+    pub(crate) unstarted: bool,
     preferences: bool,
     cells: Vec<(String, String, bool)>,
     pub(super) snapshot: Option<String>,
@@ -46,6 +50,15 @@ pub(crate) enum AssignmentTarget<'a> {
 
 impl AssignmentTarget<'_> {
     pub(crate) fn check(&self, db: &Database, reserving: Option<&str>) -> Result<(), AppError> {
+        if let Self::Cells {
+            skill: false,
+            cells,
+        } = self
+        {
+            for id in cells.iter().map(|cell| &cell.id).collect::<HashSet<_>>() {
+                change_snapshot::config_write::check_mcp_write(db, id)?;
+            }
+        }
         let skill = matches!(self, Self::Cells { skill: true, .. });
         for id in change_snapshot::pending_assignment_ids()? {
             if reserving == Some(id.as_str()) {
@@ -89,7 +102,7 @@ impl AssignmentTarget<'_> {
 
 impl Proof {
     pub(crate) fn mark_published(&mut self, id: &str) -> Result<(), AppError> {
-        if self.snapshot.is_some() {
+        if self.unstarted || self.snapshot.is_some() {
             return Err(invalid());
         }
         self.snapshot = Some(id.to_owned());
@@ -105,6 +118,7 @@ impl Proof {
         Ok(Self {
             database: database(state, id)?,
             revision: Some(write.expected_revision.clone()),
+            unstarted: true,
             preferences: request.preconfigure_only,
             cells: request
                 .operations
@@ -216,30 +230,18 @@ fn resolve_receipt(
     use ItemState::*;
     let snapshot = proof.snapshot.as_deref();
     if snapshot.is_none() && receipt.state != Unchanged {
-        if receipt.state == PendingVerification && receipt.items.iter().all(|i| !i.committed) {
-            // An absent postimage alone proves nothing. Exclude a writer in
-            // another process, then re-read the authenticated journal and the
-            // complete, versioned preimage before permitting a NEW preview.
-            let Ok(_lease) = change_snapshot::assignment_lease() else {
-                return Ok(());
-            };
-            let Some(mut current) = receipts::lookup_operation(&receipt.operation_id)? else {
-                return Err(invalid());
-            };
-            if current.assignment.take().as_ref() != Some(proof) || current != *receipt {
-                return Ok(());
-            }
-            let before = request.inspect(state)?;
-            let fresh = request.ticket(state, &before, receipt.preview_id.clone())?;
-            if proof.revision.as_ref() == Some(&fresh.expected_revision)
-                && !before.drift.contains(&true)
-            {
-                receipt.state = Failed;
-                receipt.failed_count = receipt.items.len();
-                receipt.pending_verification_count = 0;
-                for item in &mut receipt.items {
-                    item.state = Failed;
-                }
+        if proof.unstarted
+            && receipt.state == PendingVerification
+            && receipt.items.iter().all(|i| !i.committed)
+        {
+            // A full journal reservation precedes the first side effect.
+            // The writer lease and authenticated re-read were checked by
+            // the caller. No inference is made from coincident file bytes.
+            receipt.state = Failed;
+            receipt.failed_count = receipt.items.len();
+            receipt.pending_verification_count = 0;
+            for item in &mut receipt.items {
+                item.state = Failed;
             }
         }
         return Ok(());
@@ -288,6 +290,28 @@ fn resolve_receipt(
     Ok(())
 }
 
+// A stale list row cannot be acknowledged while its original writer is
+// active. Keep the lease until the delivery token is checked and removed.
+fn review_guard(
+    receipt: &OperationReceipt,
+    proof: &Proof,
+) -> Result<Option<change_snapshot::PrivateLease>, AppError> {
+    let lease = match change_snapshot::assignment_lease() {
+        Ok(lease) => lease,
+        Err(AppError::Io { source, .. }) if change_snapshot::assignment_busy(&source) => {
+            return Ok(None)
+        }
+        Err(err) => return Err(err),
+    };
+    let Some(mut current) = receipts::lookup_operation(&receipt.operation_id)? else {
+        return Err(invalid());
+    };
+    if current.assignment.take().as_ref() != Some(proof) || current != *receipt {
+        return Ok(None);
+    }
+    Ok(Some(lease))
+}
+
 pub(crate) fn lookup(state: &AppState, id: &str, resolve: bool) -> Result<Option<Value>, AppError> {
     let Some(mut receipt) = receipts::lookup_operation(id)? else {
         return Ok(None);
@@ -302,9 +326,16 @@ pub(crate) fn lookup(state: &AppState, id: &str, resolve: bool) -> Result<Option
     if missing != 0 {
         return Err(invalid());
     }
-    request.locked(state, || {
-        resolve_receipt(state, &mut receipt, &proof, &request)
-    })?;
+    let lease = if receipt.state == ItemState::PendingVerification {
+        review_guard(&receipt, &proof)?
+    } else {
+        None
+    };
+    if receipt.state != ItemState::PendingVerification || lease.is_some() {
+        request.locked(state, || {
+            resolve_receipt(state, &mut receipt, &proof, &request)
+        })?;
+    }
     if !resolve {
         return Ok(Some(json!(receipt)));
     }
@@ -354,14 +385,27 @@ fn review(
     review: Review<'_>,
 ) -> Result<Value, AppError> {
     use ItemState::*;
+    let guard = if receipt.state == PendingVerification {
+        review_guard(&receipt, proof)?
+    } else {
+        None
+    };
     // Resolve IDs before locking: scanning unmanaged Skills needs a read lock.
     let (request, missing) = proof.identify(state, &receipt)?;
     request.locked(state, || {
         if proof.database != database(state, &receipt.operation_id)? {
             return Err(invalid());
         }
+        if receipt.state == PendingVerification && guard.is_none() {
+            if matches!(review, Review::Acknowledge(_)) {
+                return Err(invalid());
+            }
+            return review_record(&request, &receipt, missing);
+        }
         if missing > 0 {
-            receipt.state = Conflict;
+            if receipt.state != PendingVerification || proof.unstarted || proof.snapshot.is_some() {
+                receipt.state = Conflict;
+            }
         } else if resolve_receipt(state, &mut receipt, proof, &request).is_err() {
             // Unknown is not evidence of drift. Leave the reference retriable.
             receipt.state = PendingVerification;
