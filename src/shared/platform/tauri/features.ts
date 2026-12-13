@@ -1,3 +1,4 @@
+import { withSharedReads } from "./feature-ports/queryReads";
 import type { FeaturePorts } from "../../features/ports";
 import { createAgentAuthPort } from "./feature-ports/agentAuth";
 import { createAgentFeaturePorts } from "./feature-ports/agents";
@@ -86,7 +87,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
     return createContentFeaturePorts();
   });
 
-  return {
+  return withSharedReads({
     usageQuota: {
       dashboard: async (...args) => (await usageQuota()).dashboard(...args),
       dayBreakdown: async (...args) =>
@@ -452,5 +453,5 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await workspaceTransfer()).applyWslSync(...args),
     },
     tooling: createGrokToolingPort(),
-  };
+  });
 }
