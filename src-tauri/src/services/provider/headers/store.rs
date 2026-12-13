@@ -143,7 +143,7 @@ fn check(path: &Path) -> Result<(), HeaderError> {
 }
 
 fn initialize_ledger(path: &Path) -> Result<(), HeaderError> {
-    config::write_backup_file(path, &[]).map_err(|_| HeaderCode::Storage.into())
+    config::create_private_file(path, &[]).map_err(|_| HeaderCode::Storage.into())
 }
 
 #[test]
