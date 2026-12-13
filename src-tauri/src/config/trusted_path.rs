@@ -70,13 +70,12 @@ fn trusted_alias(path: &Path, lexical: &Path, _: &fs::Metadata) -> Result<PathBu
         },
     };
     let home = super::get_home_dir();
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let root = [Some(home.as_path()), xdg.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter(|root| root.is_absolute() && lexical.starts_with(root))
-        .max_by_key(|root| root.components().count())
-        .ok_or_else(rejected)?;
+    // Only the desktop user's home can designate a Windows junction root.
+    // A process-level directory override must not change the owner boundary.
+    let root = home.as_path();
+    if !root.is_absolute() || !lexical.starts_with(root) {
+        return Err(rejected());
+    }
     #[cfg(test)]
     let (user, _) = crate::windows_runtime::test_snapshot_sids().map_err(|_| rejected())?;
     #[cfg(not(test))]
