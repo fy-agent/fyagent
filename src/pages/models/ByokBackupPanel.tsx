@@ -625,7 +625,7 @@ export function ByokBackupPanel({ port }: ByokBackupPanelProps) {
                     <InlineNotice tone="warning">
                       <div className="fy-byok-backup-notice-body">
                         <p>
-                          现有授权当前未满足执行条件（可能因来源已移除或配置变更、当前未接管主来源、授权额度已占满或已超过有效期），自动切换不会触发。
+                          现有授权当前未满足执行条件（可能因来源已移除或配置变更、当前未接管主来源、已指定上联网代理、有待核对的请求、授权额度已占满或已超过有效期），自动切换不会触发。
                         </p>
                       </div>
                     </InlineNotice>
@@ -1449,7 +1449,13 @@ export function ByokBackupPanel({ port }: ByokBackupPanelProps) {
                         >
                           <div className="fy-byok-backup-attempt-top">
                             <span className="fy-byok-backup-attempt-route">
-                              {primaryLabel} → {backupLabel}
+                              {attempt.reservedUsdMicros === 0 ? (
+                                primaryLabel + " · 未切换备用来源"
+                              ) : (
+                                <>
+                                  {primaryLabel} → {backupLabel}
+                                </>
+                              )}
                             </span>
                             <Badge tone={outcomeMeta.tone}>
                               {outcomeMeta.label}
@@ -1463,6 +1469,7 @@ export function ByokBackupPanel({ port }: ByokBackupPanelProps) {
                               预留额度：
                               {formatUsdMicros(attempt.reservedUsdMicros)}
                             </span>
+                            <span>核对编号 {attempt.id}</span>
                             <span>授权版本 {attempt.version}</span>
                           </div>
                         </li>

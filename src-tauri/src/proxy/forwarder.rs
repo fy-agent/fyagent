@@ -788,6 +788,11 @@ impl RequestForwarder {
             return None;
         };
         let (reply, outcome) = self.send_backup(&grant, body).await;
+        let reply = if matches!(outcome, byok::Outcome::Unknown) {
+            Err(ProxyError::ResultUnknown(grant.id.clone()))
+        } else {
+            reply
+        };
         // A failed acknowledgement leaves the on-disk Unknown and blocks any
         // further debit for this authorization. Never send again to settle it.
         if byok::finish(&grant.id, outcome).is_err() {
@@ -908,17 +913,78 @@ impl RequestForwarder {
                 outcome,
             );
         }
-        let status = response.status();
-        let headers = response.headers().clone();
-        match ProxyResponse::Reqwest(response)
-            .bytes_with_limit(MAX_RESPONSE_BODY_BYTES)
-            .await
-        {
-            Ok(bytes) => (
-                Ok(ProxyResponse::buffered(status, headers, bytes)),
-                Outcome::Received,
-            ),
+        match Self::checked_text_reply(ProxyResponse::Reqwest(response), body).await {
+            Ok(reply) => (Ok(reply), Outcome::Received),
             Err(e) => (Err(e), Outcome::Unknown),
+        }
+    }
+
+    // A complete transport is not a completed Responses result. A stream of
+    // bytes, a pending job or an unrelated protocol has no terminal evidence.
+    async fn checked_text_reply(
+        response: ProxyResponse,
+        request: &Value,
+    ) -> Result<ProxyResponse, ProxyError> {
+        let invalid = || ProxyError::ForwardFailed("尚未收到可核对的完整答复".to_owned());
+        let status = response.status();
+        if status != http::StatusCode::OK || !response.is_json() {
+            return Err(invalid());
+        }
+        let headers = response.headers().clone();
+        let bytes = response.bytes_with_limit(MAX_RESPONSE_BODY_BYTES).await?;
+        let value = serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid())?;
+        let model = request["model"].as_str().ok_or_else(invalid)?;
+        let same_model = value["model"].as_str().is_some_and(|returned| {
+            returned == model
+                || returned
+                    .strip_prefix(model)
+                    .and_then(|s| s.strip_prefix('-'))
+                    .is_some_and(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok())
+        });
+        if value["object"] != "response"
+            || value["status"] != "completed"
+            || !value["error"].is_null()
+            || !same_model
+            || !value["id"].as_str().is_some_and(|s| !s.is_empty())
+            || !value["output"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["type"] == "message"
+                        && row["role"] == "assistant"
+                        && row["content"].as_array().is_some_and(|content| {
+                            content.iter().any(|part| {
+                                (part["type"] == "output_text" && part["text"].is_string())
+                                    || (part["type"] == "refusal" && part["refusal"].is_string())
+                            })
+                        })
+                })
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(ProxyResponse::buffered(status, headers, bytes))
+    }
+
+    async fn uncertain_primary(
+        &self,
+        provider: &Provider,
+        ticket: &byok::Ticket,
+        half_open: bool,
+    ) -> ForwardError {
+        let id = byok::primary_unknown(ticket, &provider.id);
+        let error = ProxyError::ResultUnknown(id);
+        self.record_provider_failure(
+            provider,
+            "codex",
+            half_open,
+            &error,
+            summarize_proxy_error(&error),
+        )
+        .await;
+        self.record_failed_request(summarize_proxy_error(&error))
+            .await;
+        ForwardError {
+            error,
+            provider: Some(provider.clone()),
         }
     }
 
@@ -1056,7 +1122,17 @@ impl RequestForwarder {
                 )
                 .await
             {
-                Ok(forwarded) => {
+                Ok(mut forwarded) => {
+                    if let Some(ticket) = &authority {
+                        forwarded.0 = match Self::checked_text_reply(forwarded.0, &body).await {
+                            Ok(checked) => checked,
+                            Err(_) => {
+                                return Err(self
+                                    .uncertain_primary(provider, ticket, used_half_open_permit)
+                                    .await)
+                            }
+                        };
+                    }
                     return Ok(self
                         .finish_success(provider, app_type_str, used_half_open_permit, forwarded)
                         .await);
@@ -1077,6 +1153,19 @@ impl RequestForwarder {
                             {
                                 return reply;
                             }
+                        }
+                    }
+                    if let Some(ticket) = &authority {
+                        if matches!(
+                            &e,
+                            ProxyError::Timeout(_)
+                                | ProxyError::ForwardFailed(_)
+                                | ProxyError::StreamIdleTimeout(_)
+                                | ProxyError::ResponseBodyTooLarge(_)
+                        ) {
+                            return Err(self
+                                .uncertain_primary(provider, ticket, used_half_open_permit)
+                                .await);
                         }
                     }
                     // 检测是否需要触发整流器（仅 Claude/ClaudeAuth 供应商）
@@ -3574,6 +3663,7 @@ impl RequestForwarder {
             ProxyError::Timeout(_) => ErrorCategory::Retryable,
             ProxyError::NotSent(_) | ProxyError::ForwardFailed(_) => ErrorCategory::Retryable,
             ProxyError::ProviderUnhealthy(_) => ErrorCategory::Retryable,
+            ProxyError::ResultUnknown(_) => ErrorCategory::NonRetryable,
             // 上游 HTTP 错误：按状态码分桶。
             //
             // 客户端请求自身有问题的状态码无论换哪个 provider 都会被拒绝，

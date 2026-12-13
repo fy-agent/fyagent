@@ -35,6 +35,9 @@ pub enum ProxyError {
     #[error("上游连接未建立，请检查网络和来源地址。")]
     NotSent([u8; 32]),
 
+    #[error("请求结果未知，请先核对来源记录，避免重复提交。核对编号 {0}")]
+    ResultUnknown(String),
+
     #[error("无可用的Provider")]
     NoAvailableProvider,
 
@@ -102,7 +105,7 @@ impl ProxyError {
     pub(super) fn status_code(&self) -> StatusCode {
         match self {
             Self::RequestBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::AlreadyRunning => StatusCode::CONFLICT,
+            Self::AlreadyRunning | Self::ResultUnknown(_) => StatusCode::CONFLICT,
             Self::NotRunning
             | Self::NoAvailableProvider
             | Self::AllProvidersCircuitOpen

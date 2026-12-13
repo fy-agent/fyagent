@@ -196,6 +196,9 @@ fn transaction<T>(change: impl FnOnce(&mut Ledger) -> Result<T, AppError>) -> Re
 }
 
 fn active() -> Option<String> {
+    if crate::proxy::http_client::get_current_proxy_url().is_some() {
+        return None;
+    }
     let app = AppType::Codex;
     let state = crate::mode::current::mode_state(&app);
     if !state.is_proxy() || !state.attached || crate::mode::stack::stack_mode_now(&app) {
@@ -256,7 +259,6 @@ fn source(db: &Database, id: &str) -> Option<Candidate> {
             "env_http_headers",
             "query_params",
             "env_key",
-            "requires_openai_auth",
         ]
         .iter()
         .any(|k| section.contains_key(*k))
@@ -283,12 +285,19 @@ fn source(db: &Database, id: &str) -> Option<Candidate> {
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
-        || parsed.path() != "/v1"
+        || !matches!(parsed.path(), "/" | "/v1")
     {
         return None;
     }
     let origin = parsed.origin().ascii_serialization();
     let url = format!("{origin}/v1/responses");
+    if url::Url::parse(&adapter.build_url(&base, "/v1/responses"))
+        .ok()?
+        .as_str()
+        != url
+    {
+        return None;
+    }
     let revision = format!(
         "{:x}",
         Sha256::digest(
@@ -415,6 +424,7 @@ pub(crate) fn update(db: &Database, request: Update) -> Result<Overview, AppErro
 }
 
 pub(crate) struct Ticket {
+    request_id: String,
     pub(crate) destination: [u8; 32],
     version: String,
     pub(crate) backup_id: String,
@@ -449,6 +459,7 @@ pub(crate) fn ticket(db: &Database, primary: &Provider, body: &Value) -> Option<
         return None;
     }
     Some(Ticket {
+        request_id: Uuid::new_v4().to_string(),
         destination: Sha256::digest(a.url.as_bytes()).into(),
         version: state.version.clone()?,
         backup_id: policy.backup.id.clone(),
@@ -474,7 +485,10 @@ pub(crate) fn charge(db: &Database, primary: &Provider, ticket: &Ticket) -> Opti
             return Err(denied());
         }
         let policy = current.allowed().ok_or_else(denied)?;
-        let id = Uuid::new_v4().to_string();
+        let id = ticket.request_id.clone();
+        if current.attempts.iter().any(|a| a.id == id) {
+            return Err(denied());
+        }
         let cost = policy.backup.fixed_usd_micros;
         let attempt = Attempt {
             id: id.clone(),
@@ -517,4 +531,34 @@ impl Overview {
             policy: None,
         })
     }
+}
+
+// A failed or partial primary reply is evidence of uncertainty, never a debit.
+// Keep its ticket even if the authorization was withdrawn while in flight.
+pub(crate) fn primary_unknown(ticket: &Ticket, primary: &str) -> String {
+    let id = ticket.request_id.clone();
+    if transaction(|ledger| {
+        if !ledger.attempts.iter().any(|a| a.id == id) {
+            ledger.attempts.insert(
+                0,
+                Attempt {
+                    id: id.clone(),
+                    version: ticket.version.clone(),
+                    at_ms: now(),
+                    primary_id: primary.to_owned(),
+                    backup_id: ticket.backup_id.clone(),
+                    reserved_usd_micros: 0,
+                    outcome: Outcome::Unknown,
+                    reason: "primary_incomplete".into(),
+                },
+            );
+            ledger.attempts.truncate(100);
+        }
+        Ok(())
+    })
+    .is_err()
+    {
+        log::warn!("主来源待核对记录未能保存");
+    }
+    id
 }
