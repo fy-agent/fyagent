@@ -199,6 +199,20 @@ fn subject(db: &Database, provider: &str, account: Account<'_>) -> Result<String
     )))
 }
 
+pub(crate) fn binding_account_ready(
+    db: &Database,
+    account: &str,
+    provider: &str,
+    credential: &str,
+    legacy: &str,
+) -> bool {
+    let Ok(incarnation) = db.route_incarnation() else {
+        return false;
+    };
+    let expected = digest(&format!("{incarnation}\0{account}\0{credential}\0{legacy}"));
+    subject(db, provider, Account::Identity(account)).is_ok_and(|s| s == expected)
+}
+
 fn accept(db: &Database, request: Accept) -> Result<Accepted> {
     let Accept {
         provider,
@@ -228,9 +242,7 @@ fn accept(db: &Database, request: Accept) -> Result<Accepted> {
         if !ledger.visible {
             return;
         }
-        revoke(ledger, |old| {
-            old.target == row.target && old.provider == row.provider && old.subject == row.subject
-        });
+        revoke(ledger, |old| old.target == row.target);
         ledger.records.push(row);
     })?;
     require(db, &account_id, &target, Some(&id))?;

@@ -1587,7 +1587,10 @@ fn subscription_workbuddy_generic_bind_rejects_workbuddy_target() {
         )
         .unwrap_err();
         assert!(
-            matches!(error, BindXaiManagedError::InvalidRequest),
+            matches!(
+                error,
+                BindXaiManagedError::ExperimentalSubscriptionPolicyBlocked
+            ),
             "{app} {error:?}"
         );
     }

@@ -360,6 +360,13 @@ impl ProviderService {
         let _activation =
             futures::executor::block_on(state.proxy_service.lock_managed_activation(&app));
         let _config = crate::opencode_config::lock_opencode_config();
+        crate::services::experimental_subscriptions::require(
+            &state.db,
+            &request.account_id,
+            "opencode",
+            request.consent_id.as_deref(),
+        )
+        .map_err(|_| BindManagedProxyError::ExperimentalSubscriptionPolicyBlocked)?;
         let current_revision = crate::services::opencode_models::current_revision_locked()
             .map_err(|_| BindManagedProxyError::ApplyFailedRolledBack)?;
         if request.expected_revision != current_revision {
@@ -570,6 +577,13 @@ impl ProviderService {
             .transpose()
             .map_err(|_| BindManagedProxyError::ApplyFailedRolledBack)?;
         let _guard = Self::lock_provider_mutation(state, &app);
+        crate::services::experimental_subscriptions::require(
+            &state.db,
+            &request.account_id,
+            &request.app,
+            request.consent_id.as_deref(),
+        )
+        .map_err(|_| BindManagedProxyError::ExperimentalSubscriptionPolicyBlocked)?;
         let credential = auth.proxy_account(&request.account_id).map_err(|err| {
             log_proxy_bind_unavailable(&app, managed_proxy_unavailable_reason(&err));
             BindXaiManagedError::AccountUnavailable

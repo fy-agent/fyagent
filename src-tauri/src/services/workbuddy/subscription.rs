@@ -142,17 +142,25 @@ pub(crate) fn mark_listener_down(db: &Database) {
     }
     record.connected = false;
     if let Ok(encoded) = serde_json::to_string(&record) {
-        let _ = db.set_workbuddy_subscription_binding(&encoded);
+        let _ = db.compare_exchange_workbuddy_subscription_binding(Some(&raw), Some(&encoded));
     }
 }
 
-pub(crate) fn mark_account_unavailable(db: &Database) {
-    let Ok(Some(mut record)) = load_record(db) else {
+pub(crate) fn mark_account_unavailable(db: &Database, observed: &WorkBuddySubscriptionRecord) {
+    let Ok(Some(raw)) = db.get_workbuddy_subscription_binding() else {
         return;
     };
+    let Ok(mut record) = parse_record(&raw) else {
+        return;
+    };
+    if &record != observed {
+        return;
+    }
     record.status = STATUS_ACCOUNT_UNAVAILABLE.to_string();
     record.connected = false;
-    let _ = save_record(db, &record);
+    if let Ok(encoded) = serde_json::to_string(&record) {
+        let _ = db.compare_exchange_workbuddy_subscription_binding(Some(&raw), Some(&encoded));
+    }
 }
 
 /// `Ok(Some(true))` only when this binding is the connected route for the account.
@@ -173,6 +181,11 @@ pub(crate) fn observe_connected_binding(
         .parse::<IpAddr>()
         .is_ok_and(|address| address.is_loopback());
     let matched = record.is_servable()
+        && crate::services::experimental_subscriptions::workbuddy_allowed(
+            db,
+            &record.account_id,
+            &record.provider,
+        )
         && record.auth_kind() == auth_kind
         && record.legacy_account_id == legacy_account_id
         && record.listen_port == listener_port
@@ -273,6 +286,18 @@ pub(crate) async fn restore_workbuddy_subscription<B: SecretBackend>(
         record.connected = false;
         save_record(&state.db, &record)?;
         return Ok(Some(record.snapshot()));
+    }
+    if !crate::services::experimental_subscriptions::binding_account_ready(
+        &state.db,
+        &record.account_id,
+        &record.provider,
+        &record.credential_id,
+        &record.legacy_account_id,
+    ) {
+        record.status = STATUS_ACCOUNT_UNAVAILABLE.to_string();
+        record.connected = false;
+        save_record(&state.db, &record)?;
+        return Err(account_unavailable());
     }
     if !crate::services::experimental_subscriptions::workbuddy_allowed(
         &state.db,
@@ -1009,6 +1034,17 @@ pub(crate) fn commit_subscription_locked(
             return Err(stale());
         }
         subscription_fault(SubscriptionFaultPoint::BindingCommit)?;
+        crate::services::experimental_subscriptions::require(
+            &state.db,
+            &draft.request.account_id,
+            "workbuddy",
+            draft.request.consent_id.as_deref(),
+        )
+        .map_err(|_| {
+            WorkBuddySubscriptionError::new(
+                WorkBuddySubscriptionErrorCode::ExperimentalSubscriptionPolicyBlocked,
+            )
+        })?;
         if load_record(&state.db)? != draft.previous
             || admit_from_state(state, &draft.request.account_id)? != draft.admitted
         {
