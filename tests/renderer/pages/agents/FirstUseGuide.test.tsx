@@ -36,6 +36,11 @@ import type {
   ProviderAppId,
   ProviderLiveSummary,
 } from "@/shared/features/types";
+import {
+  contextApproval,
+  contextView,
+  inspectInput,
+} from "@/shared/features/workbench-context";
 import type {
   Review,
   Snapshot,
@@ -3376,5 +3381,129 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(
       screen.queryByRole("button", { name: "从刚确认的成果起草" }),
     ).toBeNull();
+  });
+
+  it("inspects TaskToolPicker toolIds, re-checks digest, and submits once without raw description or schema", async () => {
+    const user = userEvent.setup();
+    const docsId = "11111111-1111-4111-8111-111111111111";
+    const diffId = "22222222-2222-4222-8222-222222222222";
+    const [initialDigest, selectedDigest] = ["1".repeat(64), "2".repeat(64)];
+    const expiresAt = Date.now() + 3_600_000;
+    const docsSchema =
+      '{"name":"search_docs","description":"RAW_DESC_NO_ECHO","inputSchema":{"type":"object","properties":{"RAW_KEY_NO_ECHO":{"type":"string"}}}}';
+    const catalog = [
+      [docsId, "docs-mcp", "search_docs", 45, docsSchema],
+      [diffId, "git-mcp", "read_diff", 30, '{"name":"read_diff"}'],
+    ] as const;
+
+    const inspect = vi.fn<FeaturePorts["workbenchContext"]["inspect"]>(
+      async (_scope, req) => {
+        const picked = new Set(req.toolIds ?? []);
+        let toolTokens = 0;
+        const availableTools = catalog.map(([id, srv, name, tok, sc]) => {
+          const selected = picked.has(id);
+          if (selected) toolTokens += tok;
+          return {
+            id,
+            serverId: srv,
+            toolName: name,
+            estimatedTokens: tok,
+            expiresAt,
+            selected,
+            schema: selected ? sc : null,
+          };
+        });
+        const digest =
+          picked.size === 0
+            ? initialDigest
+            : picked.size === 1 && picked.has(docsId)
+              ? selectedDigest
+              : "3".repeat(64);
+        return contextView.parse({
+          digest,
+          agentId: "codex" as const,
+          sourceRevision: req.sourceRevision,
+          modelLabel: "file-model",
+          billingDisclosure: verifiedCodexSource.billingDisclosure,
+          estimatedTokens: 32 + toolTokens,
+          toolTokens,
+          conflicts: [],
+          sensitive: false,
+          redactedPrompt: null,
+          blocked: false,
+          memories: [],
+          availableTools,
+        });
+      },
+    );
+    const taskPort = createProjectBoundTaskPort(PROJECT_SCOPE_A);
+    const submitTask = vi.mocked(taskPort.submitTask);
+    ports.workbenchTask.forProject = () => taskPort;
+    ports.workbenchContext.inspect = inspect;
+
+    render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+              <FirstUseGuide entries={mockCatalogEntries} inWorkbench />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    const input = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(input, "请整理本周交付风险");
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+
+    const confirm = within(
+      await screen.findByRole("region", { name: "发送前确认" }),
+    );
+    const picker = await confirm.findByRole("group", {
+      name: "本次附带的 MCP 工具说明",
+    });
+    expect(confirm.getByText(/本次不附带工具说明/)).toBeVisible();
+    expect(inspect.mock.calls[0]?.[1].toolIds ?? []).toEqual([]);
+    expect(submitTask).not.toHaveBeenCalled();
+
+    const docsName = /docs-mcp · search_docs/;
+    const diffName = /git-mcp · read_diff/;
+    const choice = { excludedIds: [], preferProject: [], toolIds: [docsId] };
+    await user.click(within(picker).getByRole("checkbox", { name: docsName }));
+    expect(await confirm.findByText(/工具说明约 45 个 Token/)).toBeVisible();
+    expect(confirm.getByRole("checkbox", { name: docsName })).toBeChecked();
+    expect(confirm.getByRole("checkbox", { name: diffName })).not.toBeChecked();
+    expect(
+      confirm.getByText("查看实际发送的说明（docs-mcp · search_docs）"),
+    ).toBeVisible();
+    expect(inspect).toHaveBeenLastCalledWith(
+      PROJECT_SCOPE_A,
+      expect.objectContaining(choice),
+    );
+    expect(submitTask).not.toHaveBeenCalled();
+
+    const confirmSend = confirm.getByRole("button", { name: "确认发送" });
+    await waitFor(() => expect(confirmSend).toBeEnabled());
+    await user.click(confirmSend);
+
+    expect(await screen.findByDisplayValue("项目绑定发送结果")).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    const submitted = submitTask.mock.calls[0]![0];
+    expect(submitted).toMatchObject({
+      requestId: expect.stringMatching(UUID_REGEX),
+      promptText: "请整理本周交付风险",
+      sourceRevision: verifiedCodexSource.revision,
+      explicitUserDispatch: true,
+      context: { digest: selectedDigest, ...choice },
+    });
+    expect(submitted.context?.digest).not.toBe(initialDigest);
+    expect(contextApproval.parse(submitted.context)).toEqual(submitted.context);
+    for (const [, req] of inspect.mock.calls) inspectInput.parse(req);
+    const sent = JSON.stringify([inspect.mock.calls, submitTask.mock.calls]);
+    expect(sent).not.toMatch(
+      /RAW_DESC_NO_ECHO|RAW_KEY_NO_ECHO|description|schema|availableTools|search_docs|docs-mcp/i,
+    );
   });
 });
