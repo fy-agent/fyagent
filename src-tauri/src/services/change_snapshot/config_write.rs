@@ -444,7 +444,7 @@ impl UserConfigWrite {
                     {
                         // Keeping a historical library association is not
                         // permission to recreate an absent client directory.
-                        if previous && desired {
+                        if !editor && previous && desired {
                             continue;
                         }
                         return Err(AppError::Conflict(
