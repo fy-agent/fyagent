@@ -9,6 +9,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { settleMatrix } from "@/shared/features/controls/matrixVerification";
 import { McpPage } from "@/pages/mcp/Page";
 import { SkillsPage } from "@/pages/skills/Page";
 import {
@@ -1377,3 +1378,90 @@ it("恢复核对在确认时变为冲突，刷新挂起期间不移除尚未展�
   expect(ports.changeSnapshots.assign).not.toHaveBeenCalled();
   expect(getUndoToastsSnapshot()).toHaveLength(0);
 });
+
+it.each(["snapshot", "indices", "remount", "direct", "reordered"] as const)(
+  "回读与写入返回值不一致时，核对后才能显示成功并确认投递（%s）",
+  async (scenario) => {
+    const { ports, list, ack, service, pending } = fixture();
+    service.apps.codex = true;
+    service.apps.claude = true;
+    const deliver = vi.fn(async () => {});
+    ports.changeSnapshots.confirmAssignmentDelivery = deliver;
+    const notify = vi.fn();
+    const readPage = async () => [service];
+    let api!: AssignmentRecovery<"MCP">;
+    function Harness() {
+      api = useAssignmentRecovery(
+        "MCP",
+        ports.changeSnapshots,
+        readPage,
+        notify,
+      );
+      return api.notice;
+    }
+    const page = render(<Harness />);
+    await waitFor(() => expect(api.blocked).toBe(false));
+    const cells = [
+      { target: "codex", change: { itemId: "sample", enabled: true } },
+      { target: "claude", change: { itemId: "sample", enabled: true } },
+    ] as const;
+    // The host ack is internally consistent and reorders both operations.
+    const row: PendingAssignment = {
+      ...pending,
+      operations: [
+        { id: "sample", target: "claude", enabled: true },
+        ...pending.operations,
+      ],
+      state: "confirmed",
+      snapshotId:
+        scenario === "snapshot"
+          ? "77777777-aaaa-4aaa-8aaa-aaaaaaaaaaa3"
+          : snapshotId,
+      changedIndices:
+        scenario === "indices" ||
+        scenario === "direct" ||
+        scenario === "remount"
+          ? [0]
+          : [1],
+    };
+    list.mockResolvedValue([row]);
+    ack.mockResolvedValue(row);
+    if (scenario === "remount")
+      ack.mockRejectedValueOnce(new Error("lost ack"));
+    let result: Awaited<ReturnType<typeof settleMatrix>> | undefined;
+    await act(async () => {
+      result = await settleMatrix(
+        api,
+        "mcp.bulk",
+        operationId,
+        cells,
+        { snapshotId, changedIndices: [0] },
+        true,
+        scenario !== "direct",
+      );
+    });
+    if (scenario === "reordered") {
+      expect(result).toMatchObject({
+        changed: new Set([0]),
+        recovering: true,
+        snapshotId,
+      });
+      expect(getUndoToastsSnapshot()).toHaveLength(1);
+      expect(deliver).toHaveBeenCalledExactlyOnceWith(row);
+      return;
+    }
+    if (scenario === "remount") {
+      expect(result).toBe("pending_verification");
+      page.unmount();
+      render(<Harness />);
+      await waitFor(() => expect(ack).toHaveBeenCalledTimes(2));
+    } else {
+      expect(result).toBe("conflict");
+    }
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(notify).not.toHaveBeenCalled();
+    expect(screen.queryByText(/已核对上次分配/)).toBeNull();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(ports.changeSnapshots.batchToggleMcpApp).not.toHaveBeenCalled();
+  },
+);
