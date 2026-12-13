@@ -18,6 +18,7 @@ export function LegacyCleanup({
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
   const warningId = useId();
+  const scopeId = useId();
   const safeAction = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
 
@@ -98,18 +99,17 @@ export function LegacyCleanup({
     <section className="fy-legacy-cleanup" aria-label="本机旧版记录">
       {preview ? (
         <>
-          <p>
-            {preview.pendingCleanup ? "上次清理尚未完成。" : ""}涉及{" "}
+          <p id={scopeId}>
+            {preview.pendingCleanup ? "清理尚未完成。" : "涉及"}{" "}
             {preview.legacySnapshots} 条旧版记录、{preview.affectedFiles}{" "}
             个文件，约 {Math.ceil(preview.bytes / 1024)} KB。
           </p>
           <p id={warningId}>
-            这些记录可能含有敏感信息。仅清理本机旧版记录，当前配置不变。清理后无法再用这些记录撤销更改。FyAgent
-            无法清理你已自行导出的副本。
+            仅清理本机旧记录，当前配置不变。记录可能含敏感信息，清理后无法再用来撤销。无法清理已自行导出的副本。
           </p>
           <Button
             ref={safeAction}
-            aria-describedby={warningId}
+            aria-describedby={`${scopeId} ${warningId}`}
             onClick={() => {
               returnFocus.current = true;
               setPreview(null);
@@ -118,7 +118,7 @@ export function LegacyCleanup({
             取消
           </Button>{" "}
           <Button
-            aria-describedby={warningId}
+            aria-describedby={`${scopeId} ${warningId}`}
             className="fy-control-button-danger"
             disabled={disabled || busy}
             onClick={() => void run(preview)}
