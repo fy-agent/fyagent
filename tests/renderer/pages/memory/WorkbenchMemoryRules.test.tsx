@@ -187,9 +187,9 @@ describe("<WorkbenchMemory /> rules sync preview & confirm", () => {
     const inbox = await screen.findByRole("region", { name: "待审收件箱" });
     const confirmed = screen.getByRole("region", { name: "已确认记忆" });
 
-    const repoCaptureCard = within(inbox)
-      .getByText("来自仓库 AGENTS 规则的待审条目。")
-      .closest("article")!;
+    const repoCaptureCard = (
+      await within(inbox).findByText("来自仓库 AGENTS 规则的待审条目。")
+    ).closest("article")!;
     expect(
       within(repoCaptureCard).getByText("AGENTS.md 受管区段"),
     ).toBeInTheDocument();
