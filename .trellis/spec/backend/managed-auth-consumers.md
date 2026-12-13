@@ -216,6 +216,13 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
   No tokens, document contents or user paths belong in this intent. A failed
   comparison or zero affected rows must abort the transaction. Deletion,
   disconnect and further handoffs are blocked while an intent is outstanding.
+- For managed A → B, the OS grant for B starts in
+  `CodexReserved(operation)`. Move it to `Transferring(operation)` before
+  writing either file. Only that reservation proves an unstarted projection.
+  If B may have been used and the original A file returns, restore verified A
+  to Codex, keep B fenced and mark B `requires_reauth`. A failed retirement
+  must resume without enabling B. Test a lost write receipt, selector recovery,
+  a missed retirement update, a vault-ahead retry and a failed first freeze.
 - A rotated outgoing grant can reach the vault before SQLite. Advance only
   the reserved generation after verifying the vault and exact live grant.
   On restart, reconcile from a verified preimage or postimage at the original
@@ -229,7 +236,8 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
   is a pre-write refusal. Check again after publication. If an outgoing
   handoff or reapplication now needs restart, preserve the outstanding
   intent and return `pending_restart`. A successful local projection
-  remains partial while adoption is unverified.
+  remains partial while adoption is unverified. Return `partial_completion`
+  when no restart is needed, including a still-bound slot after restart.
 - `restart` acknowledges a pending transition. It does not launch or kill a
   client. If still running, retain `pending_restart`. Once stopped, reobserve
   the requested revision and move a bound slot to `checking`, or an unbound
@@ -252,6 +260,9 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
    locks. Accept only verified absence or a complete, matching ChatGPT
    document. Reject mixed API, agent, personal-token or Bedrock material,
    changed files and unavailable transfers before detaching anything.
+   A shared workspace without verifiable membership on either side blocks
+   both actions. Return `canApply=false` and `external_change_detected`, plus
+   `identity_mismatch` for adoption. Reject submission under the same guard.
 3. `adopt_external` requires the previous binding. Preview zero writes and
    preserve both vendor files. Suspend the previous grant in the native
    store, then compare and detach its exact connection in SQLite, marking

@@ -282,7 +282,10 @@ also applies when recovering active sessions from the account overview.
   A direct reapply starts without a selection. A fresh preview and a new
   confirmation are required after every change, including a second drift.
 - A refused reapply preview with `external_change_detected` asks the user
-  to sign out in Codex first. 「重新读取连接」 only reads. After logout,
+  to sign out in Codex first. A refused adoption needs both
+  `external_change_detected` and `identity_mismatch` for this guidance.
+  A changed file alone still invalidates the adoption preview. Keep confirmation
+  disabled and never resubmit. 「重新读取连接」 only reads. After logout,
   follow the newly advertised action. If only `connect_account` remains,
   close the obsolete choice and start a new connection preview.
 - A retained login has the same unbound Codex slot with the sole reason
