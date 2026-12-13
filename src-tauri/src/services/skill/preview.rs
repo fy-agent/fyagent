@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::LazyLock;
 
+mod safety;
+pub(super) use safety::ObservedFiles;
+use safety::Safety;
+
 const SUMMARY_NOTICE: &str = "未能拉取完整 SKILL.md，仅展示摘要";
 const UNAVAILABLE: &str = "未能读取完整 SKILL.md，且此条目没有可展示的摘要。";
 
@@ -52,6 +56,7 @@ pub enum PreviewSkillRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillPreview {
+    pub(crate) safety: Safety,
     name: String,
     summary: String,
     source_type: &'static str,
@@ -80,7 +85,7 @@ enum Document {
 }
 
 impl Document {
-    async fn read(&self, preview: &mut SkillPreview) -> Result<(Vec<u8>, Vec<String>), String> {
+    async fn read(&self, preview: &mut SkillPreview) -> Result<(Vec<u8>, ObservedFiles), String> {
         match self {
             Self::Github {
                 repo,
@@ -166,6 +171,7 @@ fn github_target(
         return Err("无效的 skills.sh Skill ID".into());
     }
     let slug = format!("{}/{}", repo.owner, repo.name);
+    let source_type = if skills_sh { "skills_sh" } else { "github" };
     let source_url = if skills_sh {
         format!("https://skills.sh/{slug}/{directory}")
     } else {
@@ -182,7 +188,8 @@ fn github_target(
     Ok(SkillPreview {
         name,
         summary: display_label(summary.as_deref()).unwrap_or_default(),
-        source_type: if skills_sh { "skills_sh" } else { "github" },
+        source_type,
+        safety: Safety::source(source_type, &[&slug, &repo.branch, directory]),
         source_repo: Some(slug),
         source_url,
         author: Some(repo.owner.clone()),
@@ -258,6 +265,15 @@ impl PreviewSkillRequest {
                         name: scene.name,
                         summary: scene.summary,
                         source_type: "curated",
+                        safety: Safety::source(
+                            "curated",
+                            &[
+                                &scene.id,
+                                &scene.source_repo,
+                                &repo.branch,
+                                &scene.install_spec.directory,
+                            ],
+                        ),
                         source_repo: Some(scene.source_repo),
                         source_url: scene.source_url,
                         author: Some(scene.author),
@@ -295,6 +311,10 @@ impl PreviewSkillRequest {
                         name: display_label(name.as_deref()).unwrap_or_else(|| slug.clone()),
                         summary: display_label(summary.as_deref()).unwrap_or_default(),
                         source_type: "skillhub",
+                        safety: Safety::source(
+                            "skillhub",
+                            &[&slug, version.as_deref().unwrap_or_default()],
+                        ),
                         source_repo: None,
                         source_url: url,
                         author: display_label(author.as_deref()),
@@ -409,6 +429,7 @@ fn declared_targets(header: &Value) -> Vec<SkillTargetId> {
 
 impl SkillPreview {
     fn apply_frontmatter(&mut self, header: &Value) {
+        self.safety.header(header);
         let metadata = &header["metadata"];
         // Published targets override path hints. Editorial labels remain the catalog's decision.
         if self.source_type != "curated" {
@@ -439,11 +460,15 @@ impl SkillPreview {
         }
     }
 
-    fn finish(mut self, document: Result<(Vec<u8>, Vec<String>), String>) -> Result<Self, String> {
+    fn finish(
+        mut self,
+        document: Result<(Vec<u8>, ObservedFiles), String>,
+    ) -> Result<Self, String> {
         if let Ok((bytes, files)) = document {
             if let Ok(raw) = std::str::from_utf8(&bytes) {
                 let markdown = clean_text(raw);
                 if !markdown.trim().is_empty() {
+                    self.safety.document(&bytes, &markdown, &files);
                     let body = if let Some((header, body)) = split_frontmatter(&markdown) {
                         self.apply_frontmatter(&header);
                         if body.trim().is_empty() {
@@ -455,7 +480,7 @@ impl SkillPreview {
                         &markdown
                     };
                     self.preview_markdown = body.into();
-                    self.files = files;
+                    self.files = files.names;
                     self.content_status = "full";
                     return Ok(self);
                 }
@@ -489,6 +514,58 @@ mod tests {
 
     fn request(json: Value) -> PreviewSkillRequest {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn safety_partial_docs_never_prove_absence_and_raw_bytes_are_bound() {
+        use sha2::{Digest, Sha256};
+        let inspect = |directory: &str, bytes: &[u8]| {
+            let (preview, _) = request(json!({
+                "sourceType":"github", "repoUrl":"https://github.com/org/repo",
+                "directory": directory, "summary":"示例"
+            }))
+            .prepare()
+            .unwrap();
+            let result = preview
+                .finish(Ok((bytes.to_vec(), ObservedFiles::default())))
+                .unwrap();
+            serde_json::to_value(result).unwrap()["safety"].clone()
+        };
+        let doc = b"---\r\ndata-access: [reports, notes]\r\n---\r\n# Task";
+        let partial = inspect("one", doc);
+        assert_eq!(partial["coverage"], "document");
+        assert_eq!(
+            partial["documentDigest"],
+            format!("{:x}", Sha256::digest(doc))
+        );
+        assert_eq!(partial["declaredData"], "reports、notes");
+        assert_eq!(partial["scripts"], "unknown");
+        assert_eq!(partial["nestedSkills"], "unknown");
+        assert!(partial["contentDigest"].is_null());
+        assert_ne!(partial["sourceDigest"], inspect("two", doc)["sourceDigest"]);
+        assert_eq!(
+            partial["sourceDigest"],
+            inspect("one", b"different")["sourceDigest"]
+        );
+        assert_eq!(
+            inspect("one", b"Use [helper](../other/SKILL.md)")["nestedSkills"],
+            "detected"
+        );
+        assert_eq!(inspect("one", &[255])["coverage"], "summary");
+    }
+
+    #[tokio::test]
+    async fn safety_pinned_tree_uses_subtree_before_the_display_limit() {
+        let (preview, document) = request(json!({"sourceType":"skills_sh","repoUrl":"https://github.com/org/repo","directory":"tool"})).prepare().unwrap();
+        let Document::Github { repo, .. } = document else {
+            unreachable!()
+        };
+        let result = repo.inspect_fixture_tree().await;
+        let preview = preview.finish(result).unwrap();
+        let summary = serde_json::to_value(preview).unwrap();
+        assert_eq!(summary["safety"]["coverage"], "tree");
+        assert_eq!(summary["safety"]["scripts"], "detected");
+        assert_eq!(summary["safety"]["nestedSkills"], "detected");
     }
 
     // Run explicitly when checking upstream API contracts. The normal suite is offline.
@@ -565,8 +642,8 @@ mod tests {
     fn incomplete_or_invalid_utf8_response_never_claims_full_content() {
         for document in [
             Err("too large".into()),
-            Ok((vec![0xff], vec![])),
-            Ok((vec![0], vec![])),
+            Ok((vec![0xff], ObservedFiles::default())),
+            Ok((vec![0], ObservedFiles::default())),
         ] {
             let (preview, _) = request(
                 json!({"sourceType":"skillhub","slug":"tool","summary":"目录摘要\u{0}\u{202e}"}),
@@ -636,7 +713,7 @@ mod tests {
         let (preview, _) = request(json!({"sourceType":"github","repoUrl":"https://github.com/org/repo","directory":".claude/skills/demo"})).prepare().unwrap();
         assert_eq!(preview.compatible_apps, [SkillTargetId::Claude]);
         let result = preview
-            .finish(Ok((text.as_bytes().into(), vec!["SKILL.md".into()])))
+            .finish(Ok((text.as_bytes().into(), ObservedFiles::document_only())))
             .unwrap();
         assert_eq!(result.preview_markdown, "# 使用\n读取说明。\n");
         assert_eq!(
@@ -678,7 +755,7 @@ mod tests {
                 .unwrap();
         let body = b"---\ncompatibility: Not compatible with Claude\n---\n# Any skill";
         let result = preview
-            .finish(Ok((body.to_vec(), vec!["SKILL.md".into()])))
+            .finish(Ok((body.to_vec(), ObservedFiles::document_only())))
             .unwrap();
         assert!(result.compatible_apps.is_empty());
         assert_eq!(

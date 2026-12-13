@@ -1,5 +1,6 @@
 //! Read SkillHub's public document, file manifest and publisher details in memory.
 use super::marketplace::is_valid_skillhub_slug;
+use super::preview::ObservedFiles;
 use super::{preview_fetch, preview_repository};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -55,7 +56,7 @@ struct FileEntry {
     sha256: String,
 }
 
-fn manifest_files(bytes: &[u8], document: &[u8], version: Option<&str>) -> Option<Vec<String>> {
+fn manifest_files(bytes: &[u8], document: &[u8], version: Option<&str>) -> Option<ObservedFiles> {
     let manifest: Manifest = serde_json::from_slice(bytes).ok()?;
     if version.is_some_and(|requested| requested != manifest.version) {
         return None;
@@ -78,17 +79,21 @@ fn manifest_files(bytes: &[u8], document: &[u8], version: Option<&str>) -> Optio
         .collect();
     paths.sort_unstable();
     paths.dedup();
-    Some(
-        std::iter::once(DOCUMENT.to_owned())
-            .chain(paths)
-            .take(MAX_FILES)
-            .collect(),
-    )
+    // The manifest does not attest that it contains the entire installed tree.
+    let mut files = ObservedFiles::default();
+    for path in &paths {
+        files.observe(path, false);
+    }
+    files.names = std::iter::once(DOCUMENT.to_owned())
+        .chain(paths)
+        .take(MAX_FILES)
+        .collect();
+    Some(files)
 }
 
 pub(super) struct HubDocument {
     pub(super) bytes: Vec<u8>,
-    pub(super) files: Vec<String>,
+    pub(super) files: ObservedFiles,
     pub(super) author: Option<String>,
     pub(super) source_repo: Option<String>,
 }
@@ -151,7 +156,7 @@ pub(super) async fn document(slug: &str, version: Option<&str>) -> Result<HubDoc
     let bytes = document?;
     let files = manifest
         .and_then(|manifest| manifest_files(&manifest, &bytes, version))
-        .unwrap_or_else(|| vec![DOCUMENT.to_owned()]);
+        .unwrap_or_else(ObservedFiles::document_only);
     let (author, source_repo) = detail.as_deref().and_then(publisher).unwrap_or_default();
     Ok(HubDocument {
         bytes,
@@ -220,6 +225,30 @@ mod tests {
     }
 
     #[test]
+    fn safety_manifest_does_not_prove_absence_but_checks_beyond_the_display_cap() {
+        let document = b"example";
+        let mut paths = vec![
+            serde_json::json!({"path":DOCUMENT,"sha256":format!("{:x}",Sha256::digest(document))}),
+        ];
+        paths.extend(
+            (0..70).map(|i| serde_json::json!({"path":format!("{i}.md"),"sha256":"1".repeat(64)})),
+        );
+        paths.extend(
+            ["z/run.py", "z/SKILL.md"]
+                .iter()
+                .map(|path| serde_json::json!({"path":path,"sha256":"2".repeat(64)})),
+        );
+        let manifest =
+            serde_json::to_vec(&serde_json::json!({"files":paths,"version":"1"})).unwrap();
+        let evidence = manifest_files(&manifest, document, Some("1")).unwrap();
+        assert_eq!(evidence.names.len(), MAX_FILES);
+        assert!(!evidence.names.contains(&"z/run.py".to_string()));
+        let (scripts, nested) = evidence.findings("example");
+        assert_eq!(scripts.detected(), Some(true));
+        assert_eq!(nested.detected(), Some(true));
+    }
+
+    #[test]
     fn manifest_requires_matching_version_and_document_before_listing_safe_paths() {
         let document = b"sample";
         let manifest = serde_json::json!({
@@ -233,10 +262,11 @@ mod tests {
             ]
         });
         let bytes = serde_json::to_vec(&manifest).unwrap();
-        assert_eq!(
-            manifest_files(&bytes, document, None).unwrap(),
-            [DOCUMENT, "example/input.csv"]
-        );
+        let files = manifest_files(&bytes, document, None).unwrap();
+        assert_eq!(files.names, [DOCUMENT, "example/input.csv"]);
+        let (scripts, nested) = files.findings("example");
+        assert_eq!(scripts.detected(), None);
+        assert_eq!(nested.detected(), None);
         assert!(manifest_files(&bytes, document, Some("2.0.0")).is_none());
         assert!(manifest_files(&bytes, b"different", None).is_none());
         assert!(manifest_files(b"{}", document, None).is_none());

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
 import { isNativeOnlyError } from "../../shared/features/helpers";
@@ -128,6 +128,85 @@ function SafeMarkdownPreview({ content }: { content: string }) {
   );
 }
 
+function PreviewSafety({
+  safety,
+  summary,
+}: {
+  safety: SkillPreview["safety"];
+  summary: string;
+}) {
+  const tree = safety?.coverage === "tree";
+  const detected =
+    safety?.scripts === "detected" || safety?.nestedSkills === "detected";
+  const finding = (value: string | undefined) =>
+    value === "detected"
+      ? "已发现"
+      : tree && value === "not_listed"
+        ? "目录中未发现"
+        : "未知";
+  return (
+    <section className="fy-discovery-preview-section" aria-label="安全摘要">
+      <h4>安全摘要</h4>
+      <dl className="fy-discovery-preview-facts">
+        <div>
+          <dt>用途</dt>
+          <dd>{summary || "未提供说明"}</dd>
+        </div>
+        <div>
+          <dt>作者声明访问的数据</dt>
+          <dd>{safety?.declaredData || "未知，请向作者核实"}</dd>
+        </div>
+        <div>
+          <dt>可执行脚本</dt>
+          <dd>{finding(safety?.scripts)}</dd>
+        </div>
+        <div>
+          <dt>嵌套 Skill 引用</dt>
+          <dd>{finding(safety?.nestedSkills)}</dd>
+        </div>
+        <div>
+          <dt>来源 SHA-256</dt>
+          <dd>{safety?.sourceDigest || "未知"}</dd>
+        </div>
+        <div>
+          <dt>说明原文 SHA-256</dt>
+          <dd>{safety?.documentDigest || "未知"}</dd>
+        </div>
+        <div>
+          <dt>目录清单与说明 SHA-256</dt>
+          <dd>{safety?.contentDigest || "未知，未取得完整目录"}</dd>
+        </div>
+      </dl>
+      <p className="fy-feature-description">
+        {tree
+          ? "已核对该版本的完整文件清单和 SKILL.md。目录摘要依据文件路径和版本记录生成，未逐个读取文件。"
+          : "仅列出本次预览发现的内容，其他文件仍需核对。"}
+        {detected ? "首次运行脚本或调用嵌套 Skill 前，需再次确认。" : ""}
+      </p>
+    </section>
+  );
+}
+
+function DocumentDisclosure({ content }: { content: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const bodyId = useId();
+  return (
+    <section className="fy-discovery-preview-doc" aria-label="SKILL.md 预览">
+      <Button
+        aria-controls={bodyId}
+        aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}
+      >
+        SKILL.md 预览
+        <span aria-hidden="true">{expanded ? "收起" : "展开"}</span>
+      </Button>
+      <div id={bodyId} hidden={!expanded}>
+        {expanded && <SafeMarkdownPreview content={content} />}
+      </div>
+    </section>
+  );
+}
+
 export function SkillPreviewDialog({
   originRef,
   target,
@@ -222,6 +301,14 @@ export function SkillPreviewDialog({
       }
     >
       <div className="fy-discovery-preview-body">
+        <PreviewSafety
+          summary={isFull && summary === markdown ? "" : summary}
+          safety={
+            previewQuery.isFetching || previewQuery.isError
+              ? undefined
+              : preview?.safety
+          }
+        />
         <div className="fy-discovery-preview-meta">
           <div className="fy-discovery-badge-row">
             <Badge tone={trustLevel === "curated" ? "accent" : "neutral"}>
@@ -305,18 +392,11 @@ export function SkillPreviewDialog({
           </section>
         )}
 
-        {isFull && summary && summary !== markdown ? (
-          <p className="fy-feature-intro">{summary}</p>
-        ) : null}
-
         {isFull ? (
-          <section
-            className="fy-discovery-preview-doc"
-            aria-label="SKILL.md 预览"
-          >
-            <h4>SKILL.md 预览</h4>
-            <SafeMarkdownPreview content={markdown} />
-          </section>
+          <DocumentDisclosure
+            key={preview.safety?.documentDigest ?? target.key}
+            content={markdown}
+          />
         ) : hasDisplayContent ? (
           <section className="fy-discovery-preview-doc" aria-label="内容摘要">
             <h4>内容摘要</h4>

@@ -52,21 +52,72 @@ export type PreviewSkillRequest =
     })
   | (RepositoryPreview & { sourceType: "github"; directory?: string | null });
 
-export const skillPreviewSchema = z.strictObject({
-  name: z.string(),
-  summary: z.string(),
-  sourceType: z.enum(["curated", "skillhub", "skills_sh", "github"]),
-  sourceRepo: z.nullable(z.string()),
-  sourceUrl: z.string(),
-  author: z.nullable(z.string()),
-  version: z.nullable(z.string()),
-  trustLevel: z.enum(["curated", "community"]),
-  compatibleApps: z.array(nativeTarget),
-  previewMarkdown: z.string(),
-  files: z.array(z.string()),
-  contentStatus: z.enum(["full", "summary"]),
-  notice: z.nullable(z.string()),
+const digest = z.string().check(z.regex(/^[0-9a-f]{64}$/));
+const finding = z.enum(["detected", "not_listed", "unknown"]);
+const previewSafety = z.strictObject({
+  coverage: z.enum(["tree", "document", "summary"]),
+  sourceDigest: digest,
+  contentDigest: z.nullable(digest),
+  documentDigest: z.nullable(digest),
+  scripts: finding,
+  nestedSkills: finding,
+  declaredData: z.nullable(z.string().check(z.maxLength(8192))),
 });
+
+export const skillPreviewSchema = z
+  .strictObject({
+    name: z.string(),
+    summary: z.string(),
+    sourceType: z.enum(["curated", "skillhub", "skills_sh", "github"]),
+    sourceRepo: z.nullable(z.string()),
+    sourceUrl: z.string(),
+    author: z.nullable(z.string()),
+    version: z.nullable(z.string()),
+    trustLevel: z.enum(["curated", "community"]),
+    compatibleApps: z.array(nativeTarget),
+    previewMarkdown: z.string(),
+    files: z.array(z.string()),
+    contentStatus: z.enum(["full", "summary"]),
+    notice: z.nullable(z.string()),
+    safety: z.optional(previewSafety),
+  })
+  .check(
+    z.refine(({ safety, sourceType, contentStatus, previewMarkdown }) => {
+      if (!safety) return true; // Older hosts can display the document with unknown coverage.
+      const {
+        coverage,
+        contentDigest,
+        documentDigest,
+        scripts,
+        nestedSkills,
+        declaredData,
+      } = safety;
+      if (coverage === "summary") {
+        return (
+          contentStatus === "summary" &&
+          documentDigest === null &&
+          contentDigest === null &&
+          scripts === "unknown" &&
+          nestedSkills === "unknown" &&
+          declaredData === null
+        );
+      }
+      if (
+        contentStatus !== "full" ||
+        !previewMarkdown.trim() ||
+        !documentDigest
+      )
+        return false;
+      return coverage === "tree"
+        ? sourceType === "skills_sh" &&
+            contentDigest !== null &&
+            scripts !== "unknown" &&
+            nestedSkills !== "unknown"
+        : contentDigest === null &&
+            scripts !== "not_listed" &&
+            nestedSkills !== "not_listed";
+    }),
+  );
 export type SkillPreview = z.infer<typeof skillPreviewSchema>;
 
 export const skillsShSearchSchema = z.strictObject({
