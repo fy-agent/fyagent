@@ -9,6 +9,8 @@ import { SessionUsageStrip } from "../../../shared/features/usage-quota-ui/Sessi
 import {
   getSessionExtractionCompatibility,
   PROVIDER_LABELS,
+  SUPPORTED_PROVIDER_IDS,
+  type SupportedProviderId,
   RESTORE_STAGE_LABELS,
   type LocalProviderProbe,
   type MigratableSession,
@@ -29,7 +31,20 @@ import { SessionEvidenceDetails } from "./SessionEvidenceDetails";
 import { SessionStages } from "./SessionStages";
 import { StatusBanners } from "./StatusBanners";
 
+// Examples of the native defaults, never evidence of this user's configured roots.
+const DEFAULT_SESSION_LOCATIONS: Record<SupportedProviderId, string> = {
+  codex: "~/.codex/sessions、~/.codex/archived_sessions",
+  opencode:
+    "~/.local/share/opencode/opencode.db、~/.local/share/opencode/storage/session",
+  hermes: "macOS ~/.hermes，Windows %LOCALAPPDATA%/hermes",
+  gemini: "~/.gemini/tmp/*/chats",
+  claude: "~/.claude/projects",
+  grokbuild: "~/.grok/sessions、~/.grok/archived_sessions",
+  openclaw: "~/.openclaw/agents/*/sessions",
+};
+
 export interface SessionsDetailPaneProps {
+  sessionListState?: "empty" | "filtered" | "error" | "loading" | "ready";
   viewMode: "sessions" | "attempts";
   selectedSession: SessionMeta | null;
   activeAttempt: RestoreAttempt | null;
@@ -64,6 +79,7 @@ export interface SessionsDetailPaneProps {
 }
 
 export function SessionsDetailPane({
+  sessionListState = "ready",
   viewMode,
   selectedSession,
   activeAttempt,
@@ -237,7 +253,7 @@ export function SessionsDetailPane({
             </div>
           </footer>
         </div>
-      ) : selectedSession ? (
+      ) : viewMode === "sessions" && selectedSession ? (
         <>
           <div className="fy-sessions-detail-header">
             <div className="fy-detail-top-row">
@@ -485,9 +501,37 @@ export function SessionsDetailPane({
             </div>
           </footer>
         </>
+      ) : viewMode === "sessions" && sessionListState === "empty" ? (
+        <section
+          className="fy-sessions-empty-state fy-sessions-locations"
+          aria-label="默认扫描位置"
+        >
+          <h2>默认扫描位置</h2>
+          <p>
+            如果使用了自定义目录，实际扫描位置可能不同。在软件中保存对话后，可重新扫描。
+          </p>
+          <dl>
+            {SUPPORTED_PROVIDER_IDS.map((id) => (
+              <div key={id}>
+                <dt>{PROVIDER_LABELS[id]}</dt>
+                <dd>
+                  <code>{DEFAULT_SESSION_LOCATIONS[id]}</code>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </section>
       ) : (
         <div className="fy-sessions-empty-state">
-          请从左侧选择一个会话以查看内容或导出迁移包
+          {viewMode === "attempts"
+            ? "导入会话包后，可在这里查看恢复详情。"
+            : sessionListState === "filtered"
+              ? "切换软件或清除搜索词后再试。"
+              : sessionListState === "loading"
+                ? "扫描完成后可查看会话内容。"
+                : sessionListState === "error"
+                  ? "请重新扫描，或导入已有会话包。"
+                  : "请从左侧选择一个会话以查看内容。"}
         </div>
       )}
     </main>

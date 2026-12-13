@@ -135,6 +135,48 @@ describe("Sessions visibility query ownership", () => {
   beforeEach(() => {
     delegates.import = null;
   });
+  it("keeps the local empty state actionable and scans only after an explicit retry", async () => {
+    const ports = pagePorts();
+    vi.mocked(ports.sessions.listSessions).mockResolvedValueOnce([]);
+    const user = userEvent.setup();
+    renderPage(ports);
+    expect(await screen.findByText("暂无本地会话")).toBeVisible();
+    expect(
+      screen.queryByRole("searchbox", { name: "搜索会话" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("按AI软件筛选")).not.toBeInTheDocument();
+    expect(screen.queryByText(/请从左侧选择/)).not.toBeInTheDocument();
+    expect(screen.getByText(/默认扫描位置/)).toBeVisible();
+    expect(screen.getByText(/自定义目录/)).toBeVisible();
+    expect(screen.getByText(/\.codex\/sessions/)).toBeVisible();
+    expect(screen.getByText(/\.claude\/projects/)).toBeVisible();
+    expect(screen.getByText("Grok Build")).toBeVisible();
+    expect(screen.getByRole("button", { name: /导出选中会话/ })).toBeDisabled();
+    expect(ports.sessions.getSessionMessages).not.toHaveBeenCalled();
+    const retry = screen.getByRole("button", { name: "重新扫描" });
+    retry.focus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(await screen.findByText("可见性样本")).toBeVisible();
+    expect(screen.getByRole("button", { name: /本地会话/ })).toHaveFocus();
+    expect(ports.sessions.listSessions).toHaveBeenCalledTimes(2);
+    expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(7);
+    expect(screen.queryByText(/默认扫描位置/)).not.toBeInTheDocument();
+    expect(screen.getByRole("searchbox", { name: "搜索会话" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Grok Build" }));
+    expect(screen.getByText("未找到匹配会话")).toBeVisible();
+    expect(screen.queryByText("暂无本地会话")).not.toBeInTheDocument();
+    expect(screen.queryByText(/请从左侧选择/)).not.toBeInTheDocument();
+    expect(screen.getByRole("searchbox", { name: "搜索会话" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /全部/ }));
+    await user.click(screen.getByRole("checkbox", { name: "勾选以导出" }));
+    expect(screen.getByRole("button", { name: /导出选中会话/ })).toBeEnabled();
+  });
+
   it("defers hidden reads, stops stale observations, and resumes them with the same search draft", async () => {
     const user = userEvent.setup();
     const ports = pagePorts();

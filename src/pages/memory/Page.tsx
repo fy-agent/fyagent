@@ -204,6 +204,11 @@ export function MemoryPage() {
     >
       <header className="fy-feature-header">
         <h1 className="fy-memory-page-title">记忆</h1>
+        <span>
+          {activeTab === "daily"
+            ? "每日记忆仅适用于 OpenClaw"
+            : "长期记忆仅适用于 OpenClaw 和 Hermes"}
+        </span>
       </header>
       <FeatureTabs
         originRef={dialogOriginRef}
@@ -537,10 +542,15 @@ function LongTermEditor({
                 打开 OpenClaw 工作区
               </Button>
             ) : null}
-            <CopyablePath label="记忆内容" value={draft} revealValue={false} />
+            <CopyablePath
+              disabled={!draft.trim()}
+              label="记忆内容"
+              value={draft}
+              revealValue={false}
+            />
             <Button
               className="fy-control-button-primary"
-              disabled={busy || (!dirty && !missing)}
+              disabled={busy || !draft.trim() || (!dirty && !missing)}
               onClick={() => {
                 void onSave(draft).then((content) => {
                   if (content === undefined) return;
@@ -656,6 +666,20 @@ function DailyWorkspace({
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const writeLock = useRef(false);
   const resolvedFile = selectedFile;
+  const recordButton = useRef<HTMLButtonElement>(null);
+  const dailyInput = useRef<HTMLTextAreaElement | null>(null);
+  const bindDailyInput = useCallback(
+    (input: HTMLTextAreaElement | null) => {
+      dailyInput.current = input;
+      if (
+        input &&
+        resolvedFile === todayFilename() &&
+        recordButton.current === document.activeElement
+      )
+        input.focus();
+    },
+    [resolvedFile],
+  );
   const fileQuery = useDailyMemoryFile(resolvedFile);
   const searchQuery = useDailyMemorySearch(debouncedSearch);
 
@@ -798,22 +822,39 @@ function DailyWorkspace({
         <InlineNotice tone={notice.tone}>{notice.message}</InlineNotice>
       )}
       <div className="fy-feature-toolbar">
-        <FeatureSearch
-          ariaLabel="搜索每日记忆"
-          placeholder="搜索每日记录"
-          value={search}
-          onValueChange={setSearch}
-        />
+        {((listQuery.data?.length ?? 0) > 0 || search) && (
+          <FeatureSearch
+            ariaLabel="搜索每日记忆"
+            placeholder="搜索每日记录"
+            value={search}
+            onValueChange={setSearch}
+          />
+        )}
         <Button disabled={directoryBusy} onClick={() => void openDirectory()}>
           打开记忆目录
         </Button>
         <Button
           className="fy-control-button-primary"
           disabled={busyOperation !== null}
-          onClick={() => selectFile(todayFilename())}
+          ref={recordButton}
+          onClick={() => {
+            const today = todayFilename();
+            if (resolvedFile === today && dailyInput.current) {
+              dailyInput.current.focus();
+              return;
+            }
+            const openToday = () => {
+              setSearch("");
+              setDebouncedSearch("");
+              setSelectedFile(today);
+              setNotice(null);
+            };
+            if (resolvedFile === today) openToday();
+            else requestTransition(openToday);
+          }}
           dialogOriginRef={originRef}
         >
-          创建或打开今天
+          记录今日内容
         </Button>
       </div>
       {listQuery.error && listQuery.data !== undefined && (
@@ -833,7 +874,7 @@ function DailyWorkspace({
       {(listQuery.data ?? []).length === 0 && !resolvedFile ? (
         <EmptyState
           title="还没有每日记忆"
-          description="打开并保存今天的记录后会自动创建。"
+          description="选择「记录今日内容」，填写后保存即可创建。"
         />
       ) : debouncedSearch &&
         !searchQuery.isFetching &&
@@ -895,6 +936,7 @@ function DailyWorkspace({
               </section>
             ) : (
               <DailyEditor
+                inputRef={bindDailyInput}
                 originRef={originRef}
                 key={`${resolvedFile}:${editorReset}`}
                 busy={busyOperation !== null}
@@ -932,6 +974,7 @@ function DailyWorkspace({
 }
 
 function DailyEditor({
+  inputRef,
   originRef,
   busy,
   filename,
@@ -941,6 +984,7 @@ function DailyEditor({
   onSave,
 }: {
   originRef?: DialogOriginRef;
+  inputRef: (input: HTMLTextAreaElement | null) => void;
   busy: boolean;
   filename: string;
   initialContent: string | null;
@@ -979,13 +1023,14 @@ function DailyEditor({
         <div className="fy-memory-editor-tools-wrapper">
           <div className="fy-memory-editor-tools">
             <CopyablePath
+              disabled={!draft.trim()}
               label="每日记忆内容"
               value={draft}
               revealValue={false}
             />
             <Button
               className="fy-control-button-primary"
-              disabled={busy || (!dirty && !missing)}
+              disabled={busy || !draft.trim() || (!dirty && !missing)}
               onClick={() => {
                 void onSave(draft).then((content) => {
                   if (content === undefined) return;
@@ -1021,6 +1066,7 @@ function DailyEditor({
         <span className="fy-memory-editor-field-label">每日记忆内容</span>
         <textarea
           className="fy-control-textarea fy-memory-editor-textarea"
+          ref={inputRef}
           aria-label="每日记忆内容"
           disabled={busy}
           value={draft}
