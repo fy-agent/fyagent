@@ -4,6 +4,7 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { AuthPage } from "@/pages/auth/Page";
+import { resolveLegacyRoute } from "@/shared/config/navigation";
 import type { AgentAuthPort } from "@/shared/features/agent-auth";
 import {
   parseManagedAuthOverview,
@@ -101,6 +102,19 @@ function withoutOpenAiAccount() {
     (connection) => connection.accountId !== OPENAI_ACCOUNT_ID,
   );
   return next;
+}
+
+function disconnectedOverview() {
+  const overview = managedAuthOverviewFixture();
+  overview.accounts = [];
+  overview.connections = overview.connections.map((item) => ({
+    ...item,
+    accountId: null,
+    authStatus: "disconnected",
+    requestMode: "none",
+    requestProviderLabel: null,
+  }));
+  return parseManagedAuthOverview(overview);
 }
 
 describe("AuthPage", () => {
@@ -942,19 +956,8 @@ describe("AuthPage", () => {
     expect(screen.queryByText("person@example.com")).not.toBeInTheDocument();
   });
   it("shows empty managed accounts and counts disconnected positions truthfully", async () => {
-    const overview = managedAuthOverviewFixture();
-    overview.accounts = [];
-    overview.connections = overview.connections.map((item) => ({
-      ...item,
-      accountId: null,
-      authStatus: "disconnected",
-      requestMode: "none",
-      requestProviderLabel: null,
-    }));
     renderPage(
-      managedPorts({
-        getOverview: vi.fn(async () => parseManagedAuthOverview(overview)),
-      }),
+      managedPorts({ getOverview: async () => disconnectedOverview() }),
       "/auth?view=connections&consumer=opencode",
     );
     const summary = await screen.findByTestId("managed-auth-overview-summary");
@@ -968,6 +971,111 @@ describe("AuthPage", () => {
       screen.queryByTestId("managed-auth-consumer-fyagent_proxy"),
     ).not.toBeInTheDocument();
   });
+
+  it("keeps an idle proxy bookmark unselected until the user chooses a visible connection", async ({
+    onTestFinished,
+  }) => {
+    const user = userEvent.setup();
+    const ports = managedPorts({
+      getOverview: async () => disconnectedOverview(),
+    });
+    const bookmark = resolveLegacyRoute(
+      "/auth",
+      "?consumer=fyagent_proxy&view=connections",
+    );
+    expect(bookmark).toBe(
+      "/connections/sources/auth?consumer=fyagent_proxy&view=connections",
+    );
+    renderPage(ports, bookmark ?? "");
+    const list = await screen.findByRole("region", { name: "软件连接列表" });
+    expect(within(list).queryByRole("button", { current: true })).toBeNull();
+    expect(screen.getByTestId("auth-page")).toHaveAttribute(
+      "data-mobile-detail",
+      "false",
+    );
+    expect(screen.getByText(/链接中的软件连接暂不可用/)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Codex 连接详情" })).toBeNull();
+    const add = screen.getByRole("button", { name: "添加账号" });
+    add.focus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    await user.keyboard("{Enter}");
+    const dialog = screen.getByRole("dialog", { name: "添加官方账号" });
+    expect(
+      within(dialog).getByRole("group", { name: "账号类型" }),
+    ).toBeVisible();
+    await user.click(within(dialog).getByRole("button", { name: "下一步" }));
+    expect(
+      within(dialog).getByRole("radio", { name: "仅保存账号" }),
+    ).toBeChecked();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(add).toHaveFocus());
+    const entry = screen.getByTestId("managed-auth-consumer-opencode");
+    entry.focus();
+    await user.keyboard(" ");
+    await waitFor(() => expect(entry).toHaveAttribute("aria-current", "true"));
+    expect(screen.getByTestId("test-location")).toHaveTextContent(
+      "consumer=opencode",
+    );
+    expect(screen.queryByText(/链接中的软件连接暂不可用/)).toBeNull();
+    expect(ports.managedAuth.startLogin).not.toHaveBeenCalled();
+    expect(ports.managedAuth.applyConnectionAction).not.toHaveBeenCalled();
+  });
+
+  it("keeps a hidden bookmark neutral across the account and connection tabs and source entry", async () => {
+    const user = userEvent.setup();
+    const ports = managedPorts({
+      getOverview: async () => disconnectedOverview(),
+    });
+    renderPage(ports, "/auth?consumer=fyagent_proxy&view=connections");
+    const connections = await screen.findByRole("tab", {
+      name: "软件连接 0/3",
+    });
+    act(() => connections.focus());
+    await user.keyboard("{ArrowLeft}");
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "账号 0" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.queryByRole("button", { name: /清除筛选/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "添加账号" })).toBeEnabled();
+    await user.keyboard("{ArrowRight}");
+    await waitFor(() =>
+      expect(connections).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(screen.getByTestId("test-location")).toHaveTextContent(
+      "consumer=fyagent_proxy",
+    );
+    await user.click(screen.getByRole("button", { name: "新增来源" }));
+    const dialog = await screen.findByRole("dialog", { name: "新增来源" });
+    expect(
+      within(dialog).getByRole("radio", { name: "仅保存官方账号（稍后分配）" }),
+    ).toBeChecked();
+    expect(ports.managedAuth.startLogin).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["/auth?consumer=fyagent_proxy&view=connections", "fyagent_proxy"],
+    ["/auth?view=connections", "codex"],
+  ])(
+    "keeps the available target or the unrequested default for %s",
+    async (url, target) => {
+      const user = userEvent.setup();
+      renderPage(managedPorts(), url);
+      const entry = await screen.findByTestId(
+        `managed-auth-consumer-${target}`,
+      );
+      expect(entry).toHaveAttribute("aria-current", "true");
+      await user.click(screen.getByRole("tab", { name: "账号 2" }));
+      await user.click(screen.getByRole("tab", { name: /软件连接/ }));
+      expect(entry).toHaveAttribute("aria-current", "true");
+      expect(screen.queryByText(/链接中的软件连接暂不可用/)).toBeNull();
+    },
+  );
 
   it.each([
     ["disconnected", "账号已登录，尚未连接软件"],

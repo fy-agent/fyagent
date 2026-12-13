@@ -156,12 +156,6 @@ export function AuthPage() {
       setDismissedPreferredConsumer(null);
     }
   }
-  const effectivePreferredConsumer =
-    requestedConsumer !== null &&
-    requestedConsumer !== dismissedPreferredConsumer
-      ? requestedConsumer
-      : null;
-
   const requestedView = authView(searchParams.get("view"));
   const view: AuthView =
     requestedView ?? (requestedConsumer ? "connections" : "accounts");
@@ -950,10 +944,15 @@ export function AuthPage() {
   }
   const summary = summarizeAuthOverview(overview);
   const visibleConsumers = summary.connections.visibleConsumers;
-  const selectedConsumer =
-    requestedConsumer !== null && visibleConsumers.includes(requestedConsumer)
-      ? requestedConsumer
-      : (visibleConsumers[0] ?? null);
+  const unavailableConsumer =
+    requestedConsumer !== null && !visibleConsumers.includes(requestedConsumer);
+  const selectedConsumer = unavailableConsumer
+    ? null
+    : (requestedConsumer ?? visibleConsumers[0] ?? null);
+  const effectivePreferredConsumer =
+    unavailableConsumer || requestedConsumer === dismissedPreferredConsumer
+      ? null
+      : requestedConsumer;
   const mobileDetailSelected =
     view === "accounts"
       ? requestedAccountId !== null && selectedAccountId !== null
@@ -1032,10 +1031,6 @@ export function AuthPage() {
             updateRoute({
               view: next,
               account: next === "accounts" ? requestedAccountId : null,
-              consumer:
-                next === "connections"
-                  ? (selectedConsumer ?? visibleConsumers[0] ?? "codex")
-                  : null,
             })
           }
         />
@@ -1055,6 +1050,11 @@ export function AuthPage() {
         </div>
       </div>
 
+      {unavailableConsumer ? (
+        <InlineNotice tone="info">
+          链接中的软件连接暂不可用。你可以先保存账号，或选择其他软件。
+        </InlineNotice>
+      ) : null}
       {removalReceipt ? (
         <InlineNotice
           tone={removalReceipt.local === "completed" ? "info" : "warning"}
