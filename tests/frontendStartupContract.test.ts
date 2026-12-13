@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import { describe, expect, it } from "vitest";
 
+import { PRODUCT_DIRECTORY } from "@/shared/features/directory";
+
 const read = (path: string) => fs.readFileSync(path, "utf8");
 
 describe("main-window presentation ownership", () => {
@@ -22,9 +24,13 @@ describe("main-window presentation ownership", () => {
     expect(read("src/shared/features/provider.tsx")).toContain(
       "focusManager.setFocused(true)",
     );
-    expect(read("src/shared/platform/tauri/feature-ports/agents.ts")).toMatch(
-      /"claude-code": \["product", "download", "terms"\]/,
-    );
+    expect(
+      PRODUCT_DIRECTORY.find((entry) => entry.agentId === "claude-code")
+        ?.officialLinkIds,
+    ).toEqual(["product", "download", "terms"]);
+    const catalog = read("src/shared/platform/tauri/feature-ports/agents.ts");
+    expect(catalog).toContain("const expectedLinkIds = entry.officialLinkIds");
+    expect(catalog).toContain("link.id !== expectedLinkIds[index]");
   });
 
   it("keeps ordinary reveals behind the existing activation gate", () => {

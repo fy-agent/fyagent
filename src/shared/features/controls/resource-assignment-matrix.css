@@ -303,7 +303,7 @@
   display: inline-block;
   width: 16px;
   height: 12px;
-  border-radius: 3px;
+  border-radius: var(--fy-radius-checkbox);
   flex-shrink: 0;
 }
 
