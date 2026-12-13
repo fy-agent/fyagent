@@ -209,12 +209,7 @@ export function createTauriFeaturePorts(): FeaturePorts {
       confirmLegacyCleanup: async (id) =>
         (await changeSnapshots()).confirmLegacyCleanup(id),
       list: async (limit) => (await changeSnapshots()).list(limit),
-      undo: async (snapshotId, forceOverwriteExternal, expectedConflictPaths) =>
-        (await changeSnapshots()).undo(
-          snapshotId,
-          forceOverwriteExternal,
-          expectedConflictPaths,
-        ),
+      undo: async (...args) => (await changeSnapshots()).undo(...args),
       batchToggleSkillApp: async (args) =>
         (await changeSnapshots()).batchToggleSkillApp(args),
       batchToggleMcpApp: async (args) =>

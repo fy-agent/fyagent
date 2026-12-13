@@ -882,3 +882,152 @@ it("rejects bad tickets and discards untrusted cleanup responses", async () => {
     previewId: SNAPSHOT_A,
   });
 });
+
+describe("撤销确认只对应用户看到的那次外部修改", () => {
+  const reviewX = "cccccccc-cccc-4ccc-8ccc-ccccccccccc1";
+  const reviewY = "cccccccc-cccc-4ccc-8ccc-ccccccccccc2";
+  const paths = ["~/.claude/skills/fixture/SKILL.md"];
+  const snapshot = makeSnapshot({
+    apps: ["claude"],
+    actionType: "skills_batch_assign",
+    summary: "分配 Skill",
+    affectedPaths: paths,
+  });
+  const conflict = (conflictReviewId: string) => ({
+    status: "conflict",
+    snapshot,
+    conflictPaths: paths,
+    conflictReviewId,
+  });
+  const restored = {
+    status: "undone",
+    snapshot: { ...snapshot, canUndo: false, undoneAt: snapshot.createdAt },
+    conflictPaths: [],
+  };
+
+  it.each(["变更历史", "撤销通知"])(
+    "%s 在同一文件被再次修改、回复丢失后仍只确认旧提示，收到新提示后才切换",
+    async (entry) => {
+      const { createTauriFeaturePorts } = await import(
+        "@/shared/platform/tauri/features"
+      );
+      const ports = createBrowserFeaturePorts();
+      ports.changeSnapshots.list = vi.fn(async () => [snapshot]);
+      const undo = vi.fn(createTauriFeaturePorts().changeSnapshots.undo);
+      ports.changeSnapshots.undo = undo;
+      invoke
+        .mockResolvedValueOnce(conflict(reviewX))
+        .mockRejectedValueOnce(new Error("LOST-REPLY-Y"))
+        .mockResolvedValueOnce(conflict(reviewY))
+        .mockResolvedValueOnce(restored);
+      const user = userEvent.setup();
+      render(
+        <FeatureProvider ports={ports}>
+          {entry === "变更历史" ? (
+            <ChangeHistoryDialog open onClose={vi.fn()} />
+          ) : (
+            <UndoToastRegion />
+          )}
+        </FeatureProvider>,
+      );
+      if (entry === "撤销通知") {
+        act(() => {
+          notifyUndoableChange({
+            snapshotId: SNAPSHOT_A,
+            summary: snapshot.summary,
+            apps: snapshot.apps,
+          });
+        });
+      }
+      await user.click(await screen.findByRole("button", { name: "撤销" }));
+      await act(async () => {
+        await vi.dynamicImportSettled();
+      });
+      const modal = within(
+        await screen.findByRole("dialog", { name: "检测到外部修改" }),
+      );
+      const confirm = () =>
+        user.click(modal.getByRole("button", { name: "仍要恢复" }));
+      expect(modal.getByText(paths[0])).toBeVisible();
+      await confirm();
+      expect(await modal.findByRole("alert")).toBeVisible();
+      expect(document.body).not.toHaveTextContent("LOST-REPLY-Y");
+      expect(invoke).toHaveBeenCalledTimes(2);
+      await confirm();
+      expect(
+        await modal.findByText(/确认期间检测到新的外部修改/),
+      ).toBeVisible();
+      expect(modal.getByText(paths[0])).toBeVisible();
+      expect(document.body).not.toHaveTextContent(reviewY);
+      await confirm();
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "检测到外部修改" }),
+        ).toBeNull(),
+      );
+      expect(undo.mock.calls).toEqual([
+        [SNAPSHOT_A, false],
+        [SNAPSHOT_A, true, paths, reviewX],
+        [SNAPSHOT_A, true, paths, reviewX],
+        [SNAPSHOT_A, true, paths, reviewY],
+      ]);
+      expect(invoke.mock.calls.slice(1)).toEqual(
+        [reviewX, reviewX, reviewY].map((expectedConflictReviewId) => [
+          "undo_change_snapshot",
+          {
+            snapshotId: SNAPSHOT_A,
+            forceOverwriteExternal: true,
+            expectedConflictPaths: paths,
+            expectedConflictReviewId,
+          },
+        ]),
+      );
+    },
+  );
+
+  it("拒绝伪造编号、错误快照和已带编号后缺失编号的冲突回复", async () => {
+    const { createTauriFeaturePorts } = await import(
+      "@/shared/platform/tauri/features"
+    );
+    const { undo } = createTauriFeaturePorts().changeSnapshots;
+    await expect(
+      undo(SNAPSHOT_A, true, paths, "../not-a-review"),
+    ).rejects.toThrow();
+    await expect(undo(SNAPSHOT_A, false, paths, reviewX)).rejects.toThrow();
+    await expect(undo(SNAPSHOT_A, true, undefined, reviewX)).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+    for (const response of [
+      conflict("bad"),
+      { ...restored, conflictReviewId: reviewX },
+      {
+        ...conflict(reviewX),
+        snapshot: { ...snapshot, snapshotId: SNAPSHOT_B },
+      },
+      { status: "conflict", snapshot, conflictPaths: paths },
+    ]) {
+      invoke.mockResolvedValueOnce(response);
+      await expect(undo(SNAPSHOT_A, true, paths, reviewX)).rejects.toThrow();
+    }
+    expect(invoke).toHaveBeenCalledTimes(4);
+  });
+
+  it("浏览器演示的旧编号不能恢复同一路径的下一次冲突", async () => {
+    const port = createBrowserFeaturePorts().changeSnapshots;
+    const id = (await port.list())[1].snapshotId;
+    const first = await port.undo(id, false);
+    expect(first.conflictReviewId).toEqual(expect.any(String));
+    const next = await port.undo(id, false);
+    expect(next.conflictReviewId).not.toBe(first.conflictReviewId);
+    const stale = await port.undo(
+      id,
+      true,
+      first.conflictPaths,
+      first.conflictReviewId,
+    );
+    expect(stale.status).toBe("conflict");
+    expect(
+      (await port.undo(id, true, stale.conflictPaths, stale.conflictReviewId))
+        .status,
+    ).toBe("undone");
+  });
+});
