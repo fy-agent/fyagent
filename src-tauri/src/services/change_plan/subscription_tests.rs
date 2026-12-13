@@ -13,16 +13,6 @@ fn subscription_plan_fixture() -> Fixture {
     fixture
 }
 
-fn request(account_id: &str) -> SaveWorkBuddySubscriptionRequest {
-    SaveWorkBuddySubscriptionRequest {
-        consent_id: None,
-        account_id: account_id.into(),
-        model_id: "probe-model".into(),
-        expected_revision: None,
-        expected_binding_version: None,
-    }
-}
-
 fn apply(state: &AppState, plan: &ChangePlan, now: i64) -> ApplyChangePlanOutcome {
     ChangePlanService::apply_workbuddy_subscription_inner(
         state,
@@ -49,7 +39,7 @@ fn workbuddy_subscription_plan_preview_is_readonly_and_secret_free() {
     let revision = subscription::read_subscription_source(state)
         .unwrap()
         .revision;
-    let mut input = request(&fixture.account_id);
+    let mut input = fixture.request();
     input.expected_revision = revision;
     let plan = ChangePlanService::plan_workbuddy_subscription(state, input.clone()).unwrap();
     let repeat = ChangePlanService::plan_workbuddy_subscription(state, input).unwrap();
@@ -99,11 +89,8 @@ fn workbuddy_subscription_plan_preview_is_readonly_and_secret_free() {
 #[serial]
 fn workbuddy_subscription_plan_expired_is_rejected_without_write() {
     let fixture = subscription_plan_fixture();
-    let plan = ChangePlanService::plan_workbuddy_subscription(
-        &fixture.state,
-        request(&fixture.account_id),
-    )
-    .unwrap();
+    let plan =
+        ChangePlanService::plan_workbuddy_subscription(&fixture.state, fixture.request()).unwrap();
     let outcome = apply(&fixture.state, &plan, plan.expires_at + 1);
     assert_eq!(outcome.kind, ChangeApplyOutcomeKind::Rejected);
     assert_eq!(outcome.error_code, Some(ChangePlanErrorCode::Expired));
@@ -120,11 +107,8 @@ fn workbuddy_subscription_plan_expired_is_rejected_without_write() {
 #[serial]
 fn workbuddy_subscription_plan_missing_process_draft_is_stale() {
     let fixture = subscription_plan_fixture();
-    let plan = ChangePlanService::plan_workbuddy_subscription(
-        &fixture.state,
-        request(&fixture.account_id),
-    )
-    .unwrap();
+    let plan =
+        ChangePlanService::plan_workbuddy_subscription(&fixture.state, fixture.request()).unwrap();
     subscription_drafts().lock().unwrap().remove(&plan.plan_id);
     let outcome = apply(&fixture.state, &plan, plan.created_at);
     assert_eq!(outcome.kind, ChangeApplyOutcomeKind::Rejected);
@@ -142,11 +126,8 @@ fn workbuddy_subscription_plan_missing_process_draft_is_stale() {
 #[serial]
 fn workbuddy_subscription_plan_external_edit_is_stale_and_preserved() {
     let fixture = subscription_plan_fixture();
-    let plan = ChangePlanService::plan_workbuddy_subscription(
-        &fixture.state,
-        request(&fixture.account_id),
-    )
-    .unwrap();
+    let plan =
+        ChangePlanService::plan_workbuddy_subscription(&fixture.state, fixture.request()).unwrap();
     let path = fixture.home.path().join(".workbuddy/models.json");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let external =
@@ -168,11 +149,8 @@ fn workbuddy_subscription_plan_external_edit_is_stale_and_preserved() {
 #[serial]
 fn workbuddy_subscription_plan_confirm_replays_without_rewriting_and_reads_source() {
     let fixture = subscription_plan_fixture();
-    let plan = ChangePlanService::plan_workbuddy_subscription(
-        &fixture.state,
-        request(&fixture.account_id),
-    )
-    .unwrap();
+    let plan =
+        ChangePlanService::plan_workbuddy_subscription(&fixture.state, fixture.request()).unwrap();
     let outcome = apply(&fixture.state, &plan, plan.created_at);
     assert_eq!(outcome.kind, ChangeApplyOutcomeKind::Admitted);
     let job = outcome.job.unwrap();
@@ -216,11 +194,8 @@ fn workbuddy_subscription_plan_confirm_replays_without_rewriting_and_reads_sourc
 #[serial]
 fn workbuddy_subscription_plan_binding_version_change_is_stale() {
     let fixture = subscription_plan_fixture();
-    let first = ChangePlanService::plan_workbuddy_subscription(
-        &fixture.state,
-        request(&fixture.account_id),
-    )
-    .unwrap();
+    let first =
+        ChangePlanService::plan_workbuddy_subscription(&fixture.state, fixture.request()).unwrap();
     assert_eq!(
         apply(&fixture.state, &first, first.created_at)
             .job
@@ -229,7 +204,7 @@ fn workbuddy_subscription_plan_binding_version_change_is_stale() {
         ChangeJobStatus::Succeeded
     );
     let observed = subscription::read_subscription_source(&fixture.state).unwrap();
-    let mut input = request(&fixture.account_id);
+    let mut input = fixture.request();
     input.expected_revision = observed.revision;
     input.expected_binding_version = Some(observed.source.unwrap().binding_version);
     let plan = ChangePlanService::plan_workbuddy_subscription(&fixture.state, input).unwrap();
@@ -273,11 +248,8 @@ fn workbuddy_subscription_plan_account_loses_admission_is_stale() {
         ManagedAuthProvider,
     };
     let fixture = subscription_plan_fixture();
-    let plan = ChangePlanService::plan_workbuddy_subscription(
-        &fixture.state,
-        request(&fixture.account_id),
-    )
-    .unwrap();
+    let plan =
+        ChangePlanService::plan_workbuddy_subscription(&fixture.state, fixture.request()).unwrap();
     let credential_id = stable_credential_id(
         ManagedAuthProvider::Openai,
         CredentialPurpose::ProxyUpstream,
@@ -309,11 +281,8 @@ fn workbuddy_subscription_plan_account_loses_admission_is_stale() {
 #[serial]
 fn workbuddy_subscription_plan_wrong_confirmation_digest_does_not_write() {
     let fixture = subscription_plan_fixture();
-    let mut plan = ChangePlanService::plan_workbuddy_subscription(
-        &fixture.state,
-        request(&fixture.account_id),
-    )
-    .unwrap();
+    let mut plan =
+        ChangePlanService::plan_workbuddy_subscription(&fixture.state, fixture.request()).unwrap();
     plan.plan_digest = "not-the-confirmed-digest".into();
     let outcome = apply(&fixture.state, &plan, plan.created_at);
     assert_eq!(outcome.kind, ChangeApplyOutcomeKind::Rejected);
@@ -337,11 +306,8 @@ fn workbuddy_subscription_plan_wrong_confirmation_digest_does_not_write() {
 #[serial]
 fn workbuddy_subscription_plan_interruption_before_write_recovers_without_writing() {
     let fixture = subscription_plan_fixture();
-    let plan = ChangePlanService::plan_workbuddy_subscription(
-        &fixture.state,
-        request(&fixture.account_id),
-    )
-    .unwrap();
+    let plan =
+        ChangePlanService::plan_workbuddy_subscription(&fixture.state, fixture.request()).unwrap();
     let result = ChangePlanService::apply_workbuddy_subscription_inner(
         &fixture.state,
         CodexApplyIdentity {
@@ -379,11 +345,8 @@ fn workbuddy_subscription_plan_interruption_before_write_recovers_without_writin
 #[serial]
 fn workbuddy_subscription_plan_interruption_after_write_remains_unconfirmed() {
     let fixture = subscription_plan_fixture();
-    let plan = ChangePlanService::plan_workbuddy_subscription(
-        &fixture.state,
-        request(&fixture.account_id),
-    )
-    .unwrap();
+    let plan =
+        ChangePlanService::plan_workbuddy_subscription(&fixture.state, fixture.request()).unwrap();
     let result = ChangePlanService::apply_workbuddy_subscription_inner(
         &fixture.state,
         CodexApplyIdentity {
@@ -439,8 +402,7 @@ fn workbuddy_subscription_plan_interruption_after_write_remains_unconfirmed() {
 fn workbuddy_subscription_same_model_wrong_route_or_account_never_confirms() {
     let fixture = subscription_plan_fixture();
     let state = &fixture.state;
-    let plan = ChangePlanService::plan_workbuddy_subscription(state, request(&fixture.account_id))
-        .unwrap();
+    let plan = ChangePlanService::plan_workbuddy_subscription(state, fixture.request()).unwrap();
     let mut job = apply(state, &plan, plan.created_at).job.unwrap();
     assert_eq!(job.status, ChangeJobStatus::Succeeded);
     let stored = state
@@ -481,7 +443,14 @@ fn gate507_no_workbuddy_preview_or_publication_without_consent() {
     let state = &fixture.state;
     let path = fixture.home.path().join(".workbuddy/models.json");
     let key_before = state.db.get_setting("proxy_access_key").unwrap();
-    let plan = ChangePlanService::plan_workbuddy_subscription(state, fixture.request());
+    let request = SaveWorkBuddySubscriptionRequest {
+        consent_id: None,
+        account_id: fixture.account_id.clone(),
+        model_id: "probe-model".into(),
+        expected_revision: None,
+        expected_binding_version: None,
+    };
+    let plan = ChangePlanService::plan_workbuddy_subscription(state, request);
     let key_changed = state.db.get_setting("proxy_access_key").unwrap() != key_before;
     if let Ok(public) = &plan {
         let _ = apply(state, public, public.created_at + 1);

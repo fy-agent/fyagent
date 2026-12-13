@@ -334,3 +334,76 @@ pub(crate) async fn accept_experimental_subscription(
 ) -> Result<Accepted> {
     with_db(app_handle, move |db| accept(db, request)).await
 }
+
+#[cfg(test)]
+pub(crate) fn grant_for_test(db: &Database, account: &str, target: &str) -> String {
+    let row = db
+        .managed_auth_list_all_credentials()
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.credential.purpose == CredentialPurpose::ProxyUpstream
+                && row.identity.identity_id == account
+        })
+        .expect("fixture needs an enrolled proxy account");
+    set_visible(db, true).unwrap();
+    accept(
+        db,
+        Accept {
+            provider: row.credential.provider.as_str().into(),
+            target: target.into(),
+            account_id: account.into(),
+            risk_version: RISK.into(),
+        },
+    )
+    .unwrap()
+    .consent_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::workbuddy::subscription::plan_tests::Fixture;
+    #[test]
+    #[serial_test::serial]
+    fn gate507_consent_is_scoped_and_revocation_survives_reopening() {
+        let f = Fixture::new();
+        let db = &f.state.db;
+        let account = &f.account_id;
+        assert!(!snapshot(db).unwrap().visible);
+        let id = grant_for_test(db, account, "workbuddy");
+        let expected = require(db, account, "workbuddy", Some(&id)).unwrap();
+        assert!(workbuddy_allowed(db, account, &expected));
+        assert!(require(db, account, "workbuddy", None).is_err());
+        assert!(require(db, account, "opencode", Some(&id)).is_err());
+        assert!(require(db, "other", "workbuddy", Some(&id)).is_err());
+        assert!(require(db, account, "gemini", Some(&id)).is_err());
+        assert!(accept(
+            db,
+            Accept {
+                account_id: account.clone(),
+                target: "workbuddy".into(),
+                provider: expected.clone(),
+                risk_version: "old".into()
+            }
+        )
+        .is_err());
+        assert!(!db.get_setting(KEY).unwrap().unwrap().contains(account));
+        let next = grant_for_test(db, account, "workbuddy");
+        assert!(require(db, account, "workbuddy", Some(&id)).is_err());
+        db.set_setting(
+            &format!("experimental_subscription_pause_v1:{expected}:workbuddy"),
+            "paused",
+        )
+        .unwrap();
+        assert!(!workbuddy_allowed(db, account, &expected));
+        assert!(require(db, account, "workbuddy", Some(&next)).is_err());
+        let other = grant_for_test(db, account, "codex");
+        set_visible(db, false).unwrap();
+        set_visible(db, true).unwrap();
+        assert!(require(db, account, "codex", Some(&other)).is_err());
+        let active = grant_for_test(db, account, "codex");
+        revoke_target(db, "codex").unwrap();
+        assert!(require(db, account, "codex", Some(&active)).is_err());
+    }
+}

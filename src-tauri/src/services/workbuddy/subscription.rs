@@ -181,8 +181,8 @@ pub(crate) fn observe_connected_binding(
     Ok(Some(matched))
 }
 
-// 第一刀仅测试覆盖，第二刀再挂命令。
-#[cfg_attr(not(test), allow(dead_code))]
+// Legacy loopback setup is restricted to the native transport test fixture.
+#[cfg(test)]
 pub(crate) async fn publish_workbuddy_subscription<B: SecretBackend>(
     state: &AppState,
     auth: &ManagedAuthService<B>,
@@ -1121,7 +1121,11 @@ pub(crate) mod plan_tests {
 
         pub(crate) fn request(&self) -> super::super::types::SaveWorkBuddySubscriptionRequest {
             super::super::types::SaveWorkBuddySubscriptionRequest {
-                consent_id: None,
+                consent_id: Some(crate::services::experimental_subscriptions::grant_for_test(
+                    &self.state.db,
+                    &self.account_id,
+                    "workbuddy",
+                )),
                 account_id: self.account_id.clone(),
                 model_id: "probe-model".into(),
                 expected_revision: None,

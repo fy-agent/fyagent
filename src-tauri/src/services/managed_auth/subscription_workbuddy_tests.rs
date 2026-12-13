@@ -592,6 +592,7 @@ async fn publish_probe(
     auth: &ManagedAuthService<MemorySecretBackend>,
     account_id: &str,
 ) -> WorkBuddySubscriptionSnapshot {
+    crate::services::experimental_subscriptions::grant_for_test(&state.db, account_id, "workbuddy");
     subscription::publish_workbuddy_subscription(state, auth, account_id, "probe-model")
         .await
         .unwrap()
