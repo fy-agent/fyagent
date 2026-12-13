@@ -69,6 +69,11 @@ export type SourceSetupKind =
   | "personal_api_key"
   | "custom_gateway";
 
+export interface SingleSourceOptions {
+  readonly target: BatchSetupTargetId;
+  readonly kind: "personal_api_key" | "custom_gateway";
+}
+
 export type SourceSetupHandoff =
   | {
       readonly kind: "official-login";
@@ -77,6 +82,10 @@ export type SourceSetupHandoff =
     }
   | {
       readonly kind: "api-key-batch";
+    }
+  | {
+      readonly kind: "single-source";
+      readonly options: SingleSourceOptions;
     }
   | {
       readonly kind: "gateway-template";
@@ -422,10 +431,7 @@ export interface SourceSetupDialogProps {
   }) => void;
   onOpenApiKeyBatch: () => void;
   onOpenCustomGatewayTemplate: () => void;
-  onOpenSingleSourceCreate?: (options: {
-    target: BatchSetupTargetId;
-    kind: "personal_api_key" | "custom_gateway";
-  }) => void;
+  onOpenSingleSourceCreate: (options: SingleSourceOptions) => void;
   onOpenModelTarget: (target: ModelTarget) => void;
   onOpenSoftwarePage: (destination: string) => void;
 }
@@ -508,15 +514,11 @@ export function SourceSetupDialog({
       case "personal_api_key":
         return apiKeyMode === "batch"
           ? "打开主流服务商配置"
-          : onOpenSingleSourceCreate
-            ? `新建 ${selectedTargetEntry?.displayName ?? "软件"} 空白 API Key 来源`
-            : `前往 ${selectedTargetEntry?.displayName ?? "软件"} 填写 API Key`;
+          : `新建 ${selectedTargetEntry?.displayName ?? "软件"} 空白 API Key 来源`;
       case "custom_gateway":
         return gatewayMode === "template"
           ? "打开自定义网关表单"
-          : onOpenSingleSourceCreate
-            ? `新建 ${selectedTargetEntry?.displayName ?? "软件"} 独立网关来源`
-            : `前往 ${selectedTargetEntry?.displayName ?? "软件"} 配置网关`;
+          : `新建 ${selectedTargetEntry?.displayName ?? "软件"} 独立网关来源`;
     }
   })();
 
@@ -528,34 +530,15 @@ export function SourceSetupDialog({
       });
       return;
     }
-    if (selectedKind === "personal_api_key") {
-      if (apiKeyMode === "batch") {
-        onOpenApiKeyBatch();
-      } else if (
-        onOpenSingleSourceCreate &&
-        isBatchSetupTargetId(selectedTarget)
-      ) {
-        onOpenSingleSourceCreate({
-          target: selectedTarget,
-          kind: "personal_api_key",
-        });
-      } else {
-        onOpenModelTarget(selectedTarget);
-      }
-      return;
-    }
-    if (gatewayMode === "template") {
-      onOpenCustomGatewayTemplate();
+    if (selectedKind === "personal_api_key" && apiKeyMode === "batch") {
+      onOpenApiKeyBatch();
     } else if (
-      onOpenSingleSourceCreate &&
-      isBatchSetupTargetId(selectedTarget)
+      selectedKind === "custom_gateway" &&
+      gatewayMode === "template"
     ) {
-      onOpenSingleSourceCreate({
-        target: selectedTarget,
-        kind: "custom_gateway",
-      });
-    } else {
-      onOpenModelTarget(selectedTarget);
+      onOpenCustomGatewayTemplate();
+    } else if (isBatchSetupTargetId(selectedTarget)) {
+      onOpenSingleSourceCreate({ target: selectedTarget, kind: selectedKind });
     }
   };
 
@@ -1099,7 +1082,7 @@ function defaultProtocolForBatchTarget(
 function buildIsolatedProviderId(
   target: BatchSetupTargetId,
   name: string,
-  sessionKey: number,
+  sessionKey: string,
 ): string {
   const slug = name
     .trim()
@@ -1157,11 +1140,9 @@ interface BoundSinglePreview {
   readonly hasUnready: boolean;
 }
 
-export interface SingleSourceCreateDialogProps {
+export interface SingleSourceCreateDialogProps extends SingleSourceOptions {
   open: boolean;
-  sessionKey: number;
-  target: BatchSetupTargetId;
-  kind: "personal_api_key" | "custom_gateway";
+  sessionKey: string;
   originRef: DialogOriginRef | undefined;
   blockedTargets?: BlockedWriteMap;
   onBlockTargets?: (records: readonly BlockedWriteRecord[]) => void;
@@ -1266,6 +1247,8 @@ export function SingleSourceCreateDialog({
     previewGenRef.current += 1;
     probeGenRef.current += 1;
     setPreviewState(null);
+    setOutcome(null);
+    setProbeBusy(false);
     setProbeFeedback(null);
     setError(null);
     setCommandError(null);
@@ -1447,14 +1430,11 @@ export function SingleSourceCreateDialog({
       return;
     }
     const submittedPreview = activePreview;
-    previewGenRef.current += 1;
-    setPreviewState(null);
+    invalidatePreviewAndProbe();
     writeLockRef.current = true;
     setBusy(true);
     setApplying(true);
     onApplyingChange?.(true);
-    setError(null);
-    setCommandError(null);
 
     try {
       const freshWrite = buildBatchSetupWriteRequest(
@@ -1674,6 +1654,8 @@ export function SingleSourceCreateDialog({
               value={baseUrl}
               onChange={(event) => {
                 setBaseUrl(event.target.value);
+                setApiKey("");
+                setApiKeyRevision((value) => value + 1);
                 invalidatePreviewAndProbe();
               }}
               placeholder={

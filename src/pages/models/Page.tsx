@@ -18,7 +18,6 @@ import {
 import { useCompactFeatureLayout } from "../../shared/features/responsive";
 import {
   isOfficialOnlyModelTarget,
-  type BatchSetupTargetId,
   type BatchTargetOutcome,
 } from "../../shared/features/types";
 import { Button } from "../../shared/ui/Button";
@@ -58,6 +57,7 @@ import {
   consumeSourceSetupHandoff,
   enqueueSourceSetupHandoff,
   readSourceSetupToken,
+  type SingleSourceOptions,
 } from "./SourceSetupDialog";
 import "./Page.css";
 
@@ -125,7 +125,12 @@ function ModelsTargetPanel({
 }) {
   switch (target) {
     case "workbuddy":
-      return <WorkBuddyPanel active={active} />;
+      return (
+        <WorkBuddyPanel
+          active={active}
+          writesBlocked={Boolean(blockedWrites.workbuddy)}
+        />
+      );
     case "codex":
     case "claude":
     case "grokbuild":
@@ -187,11 +192,9 @@ export function ModelsPage() {
     BatchTargetOutcome[]
   >([]);
   const batchApplyingRef = useRef(false);
-  const [singleSourceCreate, setSingleSourceCreate] = useState<{
-    key: number;
-    target: BatchSetupTargetId;
-    kind: "personal_api_key" | "custom_gateway";
-  } | null>(null);
+  const [singleSourceCreate, setSingleSourceCreate] = useState<
+    (SingleSourceOptions & { key: string }) | null
+  >(null);
   const singleSourceApplyingRef = useRef(false);
   const [sourceSetupOpen, setSourceSetupOpen] = useState(false);
   const sourceSetupOriginRef = useRef<HTMLElement | null>(null);
@@ -391,6 +394,15 @@ export function ModelsPage() {
     [],
   );
 
+  const openSingleSource = useCallback((options: SingleSourceOptions) => {
+    setSourceSetupOpen(false);
+    if (singleSourceApplyingRef.current) return;
+    setSingleSourceCreate({
+      ...options,
+      key: crypto.randomUUID().replace(/-/g, ""),
+    });
+  }, []);
+
   useEffect(() => {
     if (!visible) return;
     const token = readSourceSetupToken(location.state);
@@ -398,14 +410,19 @@ export function ModelsPage() {
     const handoff = consumeSourceSetupHandoff(token, [
       "api-key-batch",
       "gateway-template",
+      "single-source",
     ]);
     if (!handoff) return;
+    if (handoff.kind === "single-source") {
+      openSingleSource(handoff.options);
+      return;
+    }
     openBatchDrawer(sourceSetupOriginRef.current, {
       draft: null,
       openTemplateEditor: handoff.kind === "gateway-template",
       entryHint: handoff.kind === "gateway-template" ? "gateway" : "api-key",
     });
-  }, [location.state, openBatchDrawer, visible]);
+  }, [location.state, openBatchDrawer, openSingleSource, visible]);
 
   const openHealthDialog = (origin: HTMLElement | null) => {
     healthButtonOriginRef.current = origin;
@@ -688,15 +705,7 @@ export function ModelsPage() {
             entryHint: "gateway",
           });
         }}
-        onOpenSingleSourceCreate={({ target: nextTarget, kind }) => {
-          setSourceSetupOpen(false);
-          if (singleSourceApplyingRef.current) return;
-          setSingleSourceCreate((prev) => ({
-            key: (prev?.key ?? 0) + 1,
-            target: nextTarget,
-            kind,
-          }));
-        }}
+        onOpenSingleSourceCreate={openSingleSource}
         onOpenModelTarget={(nextTarget) => {
           setSourceSetupOpen(false);
           selectTarget(nextTarget);

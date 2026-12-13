@@ -2475,7 +2475,7 @@ describe("AuthPage", () => {
     );
     await user.click(
       within(secondDialog).getByRole("button", {
-        name: "前往 Codex 填写 API Key",
+        name: "新建 Codex 空白 API Key 来源",
       }),
     );
 

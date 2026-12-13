@@ -59,6 +59,7 @@ import {
   consumeSourceSetupHandoff,
   enqueueSourceSetupHandoff,
   readSourceSetupToken,
+  type SourceSetupHandoff,
 } from "../models/SourceSetupDialog";
 import "./page.css";
 
@@ -948,6 +949,22 @@ export function AuthPage() {
   const headerAddConsumer =
     view === "connections" ? selectedConsumer : effectivePreferredConsumer;
 
+  const openModelSource = (
+    intent: Exclude<SourceSetupHandoff, { kind: "official-login" }>,
+  ) => {
+    setSourceSetupOpen(false);
+    const descriptor = agentReturnDescriptorFromManagementSearch(
+      location.search,
+    );
+    const path =
+      intent.kind === "single-source"
+        ? `/connections/sources/models?target=${intent.options.target}`
+        : "/connections/sources/models";
+    navigate(descriptor ? appendAgentReturnToPath(path, descriptor) : path, {
+      state: { sourceSetupToken: enqueueSourceSetupHandoff(intent) },
+    });
+  };
+
   return (
     <div
       className="fy-feature-page fy-split-page fy-auth-page"
@@ -1238,30 +1255,13 @@ export function AuthPage() {
           dialogOriginRef.current = sourceSetupOriginRef.current;
           openLogin(null, consumer, provider);
         }}
-        onOpenApiKeyBatch={() => {
-          setSourceSetupOpen(false);
-          const token = enqueueSourceSetupHandoff({ kind: "api-key-batch" });
-          const descriptor = agentReturnDescriptorFromManagementSearch(
-            location.search,
-          );
-          const path = "/connections/sources/models";
-          navigate(
-            descriptor ? appendAgentReturnToPath(path, descriptor) : path,
-            { state: { sourceSetupToken: token } },
-          );
-        }}
-        onOpenCustomGatewayTemplate={() => {
-          setSourceSetupOpen(false);
-          const token = enqueueSourceSetupHandoff({ kind: "gateway-template" });
-          const descriptor = agentReturnDescriptorFromManagementSearch(
-            location.search,
-          );
-          const path = "/connections/sources/models";
-          navigate(
-            descriptor ? appendAgentReturnToPath(path, descriptor) : path,
-            { state: { sourceSetupToken: token } },
-          );
-        }}
+        onOpenApiKeyBatch={() => openModelSource({ kind: "api-key-batch" })}
+        onOpenCustomGatewayTemplate={() =>
+          openModelSource({ kind: "gateway-template" })
+        }
+        onOpenSingleSourceCreate={(options) =>
+          openModelSource({ kind: "single-source", options })
+        }
         onOpenModelTarget={(target) => {
           setSourceSetupOpen(false);
           const descriptor = agentReturnDescriptorFromManagementSearch(

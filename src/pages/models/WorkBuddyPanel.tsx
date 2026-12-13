@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -82,7 +82,13 @@ type WorkBuddyNoticeField =
   | "save"
   | "existing";
 
-export function WorkBuddyPanel({ active }: { active: boolean }) {
+export function WorkBuddyPanel({
+  active,
+  writesBlocked = false,
+}: {
+  active: boolean;
+  writesBlocked?: boolean;
+}) {
   const { ports } = useFeatures();
   const navigate = useNavigate();
   const { search } = useLocation();
@@ -110,6 +116,12 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
   const submittedSourceModeRef = useRef<"api" | "subscription">("api");
   const [subscriptionWriting, setSubscriptionWriting] = useState(false);
   const [subscriptionBlocked, setSubscriptionBlocked] = useState(false);
+  const writesPaused = writesBlocked || subscriptionBlocked;
+  // A later recheck must not revive a plan started before the block.
+  const writeGeneration = useRef(0);
+  useLayoutEffect(() => {
+    if (writesPaused) writeGeneration.current += 1;
+  }, [writesPaused]);
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKeyState] = useState("");
   const apiKeyRef = useRef("");
@@ -384,7 +396,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
   };
 
   const startSave = () => {
-    if (writeLock.current) return;
+    if (writeLock.current || writesPaused) return;
     const draftIds = collectDraftIds();
     const hasDraft = draftIds.length > 0;
     if (!hasDraft) {
@@ -432,7 +444,8 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
     request: WorkBuddySaveRequest,
     submittedRevision: number,
   ) => {
-    if (writeLock.current) return;
+    if (writeLock.current || writesPaused) return;
+    const generation = writeGeneration.current;
     writeLock.current = true;
     submittedRevisionRef.current = submittedRevision;
     submittedSourceModeRef.current = sourceModeRef.current;
@@ -449,6 +462,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
       writeLock.current = false;
       if (mountedRef.current) {
         setBusy(null);
+        if (generation !== writeGeneration.current) return;
         if (isCredentialChangePlanErrorCode(code)) {
           setWorkBuddySaveRequest(null);
           setWorkBuddySavePlan(null);
@@ -462,8 +476,9 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
       }
       return;
     }
-    if (!mountedRef.current) {
+    if (!mountedRef.current || generation !== writeGeneration.current) {
       writeLock.current = false;
+      if (mountedRef.current) setBusy(null);
       return;
     }
     if (nextPlan.status === "ready" && !hasElevatedPlanRisk(nextPlan)) {
@@ -639,7 +654,8 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
   };
 
   const deleteExistingModel = async (modelId: string) => {
-    if (writeLock.current) return;
+    if (writeLock.current || writesPaused) return;
+    const generation = writeGeneration.current;
     writeLock.current = true;
     setBusy("delete");
     dismiss("existing");
@@ -665,6 +681,8 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
     try {
       let result = await ports.workbuddy.saveModels(request);
       if (result.state === "overwrite_confirmation_required" && result.token) {
+        if (!mountedRef.current || generation !== writeGeneration.current)
+          return;
         result = await ports.workbuddy.saveModels({
           ...request,
           overwriteToken: result.token,
@@ -737,7 +755,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
           disabled={
             sourceMode !== "api" ||
             subscriptionWriting ||
-            subscriptionBlocked ||
+            writesPaused ||
             busy !== null ||
             loading ||
             readFailed ||
@@ -752,6 +770,11 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
           {busy === "save" ? "保存中…" : "保存并应用"}
         </Button>
       </ModelsPanelHeader>
+      {writesBlocked && (
+        <InlineNotice tone="warning">
+          已暂停写入，请在「一键配置主流大模型」中重新检查 WorkBuddy。
+        </InlineNotice>
+      )}
       <div className="fy-models-inline-fields" aria-label="WorkBuddy 配置来源">
         <Button
           aria-pressed={sourceMode === "api"}
@@ -786,11 +809,11 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
       </div>
       <div hidden={sourceMode !== "subscription"}>
         <WorkBuddySubscriptionSection
-          active={active && sourceMode === "subscription"}
+          active={active && sourceMode === "subscription" && !writesBlocked}
           disabled={
             loading ||
             readFailed ||
-            subscriptionBlocked ||
+            writesPaused ||
             subscriptionWriting ||
             busy !== null ||
             Boolean(workBuddySaveRequest)
@@ -807,8 +830,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
               : []
           }
           onBeginWrite={() => {
-            if (writeLock.current || subscriptionBlocked || !active)
-              return false;
+            if (writeLock.current || writesPaused || !active) return false;
             writeLock.current = true;
             setSubscriptionWriting(true);
             return true;
@@ -860,7 +882,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
                     ) : null}
                     <Button
                       className="fy-control-button-primary"
-                      disabled={busy !== null}
+                      disabled={busy !== null || writesPaused}
                       onClick={startSave}
                     >
                       {credentialErrorPresentation.retryLabel}
@@ -875,6 +897,7 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
         <WorkBuddySavePlanWorkspace
           key={workBuddySavePlan?.planId ?? "workbuddy-save-preview"}
           active={active}
+          canApply={!writesPaused}
           initialJob={workBuddyAutoJob}
           writeTargets={workBuddyWriteTargets}
           request={workBuddySaveRequest}
@@ -921,10 +944,12 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
             ids={filteredExistingIds}
             disableCollapse={Boolean(existingSearch.trim())}
             removable
-            removeDisabled={busy !== null || loading || readFailed}
+            removeDisabled={
+              writesPaused || busy !== null || loading || readFailed
+            }
             removeOriginRef={deleteOriginRef}
             onRemove={(modelId) => {
-              if (busy !== null || writeLock.current) return;
+              if (writesPaused || busy !== null || writeLock.current) return;
               setPendingDeleteId(modelId);
             }}
             renderTrailing={(modelId) => (
@@ -1156,7 +1181,9 @@ export function WorkBuddyPanel({ active }: { active: boolean }) {
               </Button>
               <Button
                 className="fy-control-button-danger"
-                disabled={busy === "delete" || pendingDeleteId === null}
+                disabled={
+                  writesPaused || busy === "delete" || pendingDeleteId === null
+                }
                 onClick={() => {
                   if (pendingDeleteId)
                     void deleteExistingModel(pendingDeleteId);

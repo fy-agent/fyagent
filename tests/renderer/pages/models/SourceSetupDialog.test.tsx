@@ -1,5 +1,12 @@
 import type { CSSProperties, ReactNode } from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
@@ -17,6 +24,7 @@ import { FeatureProvider } from "@/shared/features/provider";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import * as featureFactory from "@/shared/platform/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
+import { changePlanWorkBuddyWire } from "../../fixtures/changePlans";
 import { managedAuthOverviewFixture } from "../../fixtures/managedAuth";
 
 vi.mock("@samasante/liquid-glass", () => ({
@@ -560,8 +568,7 @@ describe("#512 source setup entry and capability filtering", () => {
     expect(ports.providers.previewBatchSetup).not.toHaveBeenCalled();
   });
 
-  it("isolates same-software manual API key create from existing unsaved edits and forbids credentialed calls before explicit new input", async () => {
-    const user = userEvent.setup();
+  function createSingleSourcePorts() {
     const ports = createSourceTestPorts();
     ports.agentInstallReadiness.get = vi.fn(async (agentId) => ({
       configurationEligibility: {
@@ -647,6 +654,335 @@ describe("#512 source setup entry and capability filtering", () => {
         },
       })),
     }));
+
+    return ports;
+  }
+
+  async function openSingleSource(
+    user: ReturnType<typeof userEvent.setup>,
+    target = "Claude Code",
+    gateway = false,
+  ) {
+    await user.click(await screen.findByRole("button", { name: "新增来源" }));
+    const wizard = within(
+      await screen.findByRole("dialog", { name: "新增来源" }),
+    );
+    await user.click(
+      wizard.getByRole("radio", {
+        name: gateway ? /接公司或第三方网关/ : /填自己的 API Key/,
+      }),
+    );
+    await user.click(
+      wizard.getByRole("radio", {
+        name: gateway
+          ? /在单款软件中手动接入网关/
+          : /为单款软件单独填写 API Key/,
+      }),
+    );
+    await user.click(wizard.getByRole("radio", { name: target }));
+    await user.click(
+      wizard.getByRole("button", { name: (name) => name.includes(target) }),
+    );
+    return within(
+      await screen.findByRole("dialog", { name: "新建来源 · " + target }),
+    );
+  }
+
+  type Draft = Awaited<ReturnType<typeof openSingleSource>>;
+
+  function fillSingleSource(draft: Draft) {
+    for (const [label, value] of [
+      ["配置名称", "企业网关"],
+      ["服务地址", "https://gateway-a.example"],
+      ["API Key", "placeholder-a"],
+      ["模型 ID", "model-a"],
+    ] as const) {
+      fireEvent.change(draft.getByLabelText(label), { target: { value } });
+    }
+  }
+
+  async function submitSingleSource(
+    user: ReturnType<typeof userEvent.setup>,
+    draft: Draft,
+  ) {
+    const preview = draft.getByRole("button", { name: "预览改动范围" });
+    await waitFor(() => expect(preview).toBeEnabled());
+    await user.click(preview);
+    await user.click(await draft.findByRole("button", { name: "确认写入" }));
+  }
+
+  it.each([false, true])(
+    "单软件新建从账号页进入空白会话，返回不会重放（网关 %s）",
+    async (gateway) => {
+      const user = userEvent.setup();
+      const ports = createSingleSourcePorts();
+      const { router } = renderAppRoute(
+        ["/connections/sources/auth?agentReturn=codex&agentSection=models"],
+        ports,
+        { strictMode: true },
+      );
+      await screen.findByTestId("auth-page");
+      const draft = await openSingleSource(user, "Claude Code", gateway);
+      for (const label of ["配置名称", "服务地址", "API Key", "模型 ID"]) {
+        expect(draft.getByLabelText(label)).toHaveValue("");
+      }
+      expect(router.state.location.search).toContain("target=claude");
+      expect(router.state.location.search).toContain("agentReturn=codex");
+      expect(
+        draft.getByText(gateway ? /独立空白网关表单/ : /独立空白表单/),
+      ).toBeVisible();
+      expect(ports.providers.checkModel).not.toHaveBeenCalled();
+      expect(ports.providers.previewBatchSetup).not.toHaveBeenCalled();
+      expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
+      await user.click(draft.getByRole("button", { name: "取消" }));
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      await screen.findByTestId("auth-page");
+      await act(async () => {
+        await router.navigate(1);
+      });
+      await screen.findByTestId("models-page");
+      expect(screen.queryByRole("dialog", { name: /新建来源/ })).toBeNull();
+    },
+  );
+
+  it("单软件新建换地址废弃预览和密钥，不能带旧输入测试或写入", async () => {
+    const user = userEvent.setup();
+    const ports = createSingleSourcePorts();
+    renderAppRoute(["/connections/sources/models?target=claude"], ports);
+    const draft = await openSingleSource(user);
+    fillSingleSource(draft);
+    await user.click(draft.getByRole("button", { name: "预览改动范围" }));
+    await draft.findByRole("button", { name: "确认写入" });
+    fireEvent.change(draft.getByLabelText("服务地址"), {
+      target: { value: "https://gateway-b.example" },
+    });
+    expect(draft.queryByRole("button", { name: "确认写入" })).toBeNull();
+    expect(draft.getByLabelText("API Key")).toHaveValue("");
+    expect(draft.getByRole("button", { name: "测试连通" })).toBeDisabled();
+    expect(draft.getByRole("button", { name: "预览改动范围" })).toBeDisabled();
+    expect(ports.providers.checkModel).not.toHaveBeenCalled();
+    expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
+    fireEvent.change(draft.getByLabelText("API Key"), {
+      target: { value: "placeholder-b" },
+    });
+    await user.click(draft.getByRole("button", { name: "测试连通" }));
+    expect(ports.providers.checkModel).toHaveBeenCalledWith(
+      expect.objectContaining({
+        baseUrl: "https://gateway-b.example",
+        apiKey: "placeholder-b",
+      }),
+    );
+    await submitSingleSource(user, draft);
+    expect(ports.providers.applyBatchSetup).toHaveBeenCalledWith(
+      expect.objectContaining({
+        apiKey: "placeholder-b",
+        targets: [
+          expect.objectContaining({ baseUrl: "https://gateway-b.example" }),
+        ],
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("单软件新建换地址时旧测试迟到不能显示，也不能卡住新输入", async () => {
+    const user = userEvent.setup();
+    const ports = createSingleSourcePorts();
+    const check = ports.providers.checkModel;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    ports.providers.checkModel = vi.fn<typeof check>(async (req) => {
+      await gate;
+      return check(req);
+    });
+    renderAppRoute(["/connections/sources/models?target=claude"], ports);
+    const draft = await openSingleSource(user);
+    fillSingleSource(draft);
+    await user.click(draft.getByRole("button", { name: "测试连通" }));
+    fireEvent.change(draft.getByLabelText("服务地址"), {
+      target: { value: "https://gateway-b.example" },
+    });
+    fireEvent.change(draft.getByLabelText("API Key"), {
+      target: { value: "placeholder-b" },
+    });
+    await act(async () => release());
+    expect(draft.queryByText(/连通测试成功/)).toBeNull();
+    expect(draft.getByRole("button", { name: "预览改动范围" })).toBeEnabled();
+    await user.click(draft.getByRole("button", { name: "测试连通" }));
+    expect(await draft.findByText(/连通测试成功/)).toBeVisible();
+    expect(ports.providers.checkModel).toHaveBeenCalledTimes(2);
+  });
+
+  it("单软件新建切换草稿后，旧成功结果不与新待确认混用", async () => {
+    const user = userEvent.setup();
+    const ports = createSingleSourcePorts();
+    renderAppRoute(["/connections/sources/models?target=claude"], ports);
+    const draft = await openSingleSource(user);
+    fillSingleSource(draft);
+    await submitSingleSource(user, draft);
+    expect(await draft.findByText("已生效")).toBeVisible();
+    vi.mocked(ports.providers.applyBatchSetup).mockRejectedValueOnce(
+      new Error("untrusted"),
+    );
+    fireEvent.change(draft.getByLabelText("模型 ID"), {
+      target: { value: "model-b" },
+    });
+    expect(draft.queryByText("已生效")).toBeNull();
+    fireEvent.change(draft.getByLabelText("API Key"), {
+      target: { value: "placeholder-b" },
+    });
+    await submitSingleSource(user, draft);
+    expect(await draft.findByText("结果待确认，已暂停写入")).toBeVisible();
+    expect(draft.queryByText("已生效")).toBeNull();
+    expect(draft.queryByText(/untrusted/)).toBeNull();
+  });
+
+  it("单软件新建两次同名中文 OMP 预览和保存各自同号，跨会话不同号", async () => {
+    const user = userEvent.setup();
+    const ports = createSingleSourcePorts();
+    renderAppRoute(["/connections/sources/models?target=omp"], ports);
+    const ids = new Set<string>();
+    for (let i = 0; i < 2; i++) {
+      const draft = await openSingleSource(user, "Oh My Pi (omp)", true);
+      fillSingleSource(draft);
+      await submitSingleSource(user, draft);
+      await draft.findByText("已生效");
+      const id = vi.mocked(ports.providers.previewBatchSetup).mock.calls[i][0]
+        .targets[0].providerId;
+      expect(id).toMatch(/^new-omp-source-/);
+      expect(
+        vi.mocked(ports.providers.applyBatchSetup).mock.calls[i][0].targets[0]
+          .providerId,
+      ).toBe(id);
+      ids.add(id);
+      await user.click(draft.getByRole("button", { name: "关闭" }));
+    }
+    expect(ids.size).toBe(2);
+  });
+
+  it.each([
+    { outcome: "unknown", inFlight: false },
+    { outcome: "rollback_failed", inFlight: false },
+    { outcome: "unknown", inFlight: true },
+  ] as const)(
+    "单软件新建 WorkBuddy 返回 $outcome 后，关闭、重开不能提交计划（已有在途预览 $inFlight）",
+    async ({ outcome, inFlight }) => {
+      const user = userEvent.setup();
+      const ports = createSingleSourcePorts();
+      vi.mocked(ports.providers.applyBatchSetup).mockResolvedValueOnce({
+        outcomes: [
+          {
+            target: "workbuddy",
+            status: "failed",
+            message: "failed",
+            paths: [],
+            receipt: {
+              targetId: "workbuddy",
+              stage: "Readback",
+              outcome,
+              reason: "readback_failed",
+              beforeRevision: "unversioned",
+            },
+          },
+        ],
+      });
+      ports.workbuddy.getStatus = vi.fn(async () => ({
+        path: "~/.workbuddy/models.json",
+        backupPath: "~/.workbuddy/models.json.backup",
+        exists: true,
+        modelCount: 1,
+        revision: "wb-r1",
+        backupExists: false,
+        format: "objectRoot" as const,
+      }));
+      ports.workbuddy.getModelIds = vi.fn(async () => ({
+        ids: ["m1"],
+        revision: "wb-r1",
+      }));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const create = vi
+        .spyOn(ports.changePlans, "createWorkBuddySavePlan")
+        .mockImplementation(async () => {
+          if (inFlight) await gate;
+          return { ...changePlanWorkBuddyWire, risks: [] };
+        });
+      const apply = vi.spyOn(ports.changePlans, "applyChangePlan");
+      renderAppRoute(["/connections/sources/models?target=workbuddy"], ports);
+      const save = await screen.findByRole("button", { name: "保存并应用" });
+      await waitFor(() => expect(save).toBeEnabled());
+      fireEvent.change(screen.getByLabelText("服务地址"), {
+        target: { value: "https://gateway-a.example/v1" },
+      });
+      fireEvent.change(screen.getByLabelText("API Key"), {
+        target: { value: "placeholder-a" },
+      });
+      fireEvent.change(screen.getByLabelText("自定义模型 ID"), {
+        target: { value: "model-a" },
+      });
+      if (inFlight) {
+        await user.click(save);
+        expect(create).toHaveBeenCalledTimes(1);
+      }
+      const draft = await openSingleSource(user, "WorkBuddy");
+      fillSingleSource(draft);
+      await submitSingleSource(user, draft);
+      const warning =
+        outcome === "unknown"
+          ? "结果待确认，已暂停写入"
+          : "恢复失败，已暂停写入";
+      expect(await draft.findByText(warning)).toBeVisible();
+      await user.click(draft.getByRole("button", { name: "关闭" }));
+      await act(async () => release());
+      await user.click(save);
+      expect(apply).not.toHaveBeenCalled();
+      expect(create).toHaveBeenCalledTimes(inFlight ? 1 : 0);
+      expect(save).toBeDisabled();
+      const reopened = await openSingleSource(user, "WorkBuddy");
+      fillSingleSource(reopened);
+      expect(reopened.getByText(warning)).toBeVisible();
+      expect(
+        reopened.getByRole("button", { name: "预览改动范围" }),
+      ).toBeDisabled();
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1);
+      if (outcome === "unknown" && !inFlight) {
+        await user.click(reopened.getByRole("button", { name: "取消" }));
+        expect(screen.getByLabelText("API Key")).toHaveValue("placeholder-a");
+        await user.click(
+          screen.getByRole("button", { name: "一键配置主流大模型" }),
+        );
+        const batch = within(
+          await screen.findByRole("dialog", { name: "一键配置主流大模型" }),
+        );
+        vi.mocked(ports.workbuddy.getModelIds).mockResolvedValueOnce({
+          ids: ["m1"],
+          revision: "wb-r2",
+        });
+        await user.click(batch.getByRole("button", { name: "重新检查" }));
+        expect(
+          await batch.findByText(/配置状态与模型列表版本不一致/),
+        ).toBeVisible();
+        expect(save).toBeDisabled();
+        await user.click(batch.getByRole("button", { name: "重新检查" }));
+        await waitFor(() => expect(save).toBeEnabled());
+        await user.click(batch.getByRole("button", { name: "关闭" }));
+        expect(create).not.toHaveBeenCalled();
+        expect(apply).not.toHaveBeenCalled();
+        await user.click(save);
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(apply).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
+  it("isolates same-software manual API key create from existing unsaved edits and forbids credentialed calls before explicit new input", async () => {
+    const user = userEvent.setup();
+    const ports = createSingleSourcePorts();
 
     const oldSecret = "sk-old-unsaved-claude-draft-111";
     const newSecret = "sk-brand-new-isolated-claude-222";
