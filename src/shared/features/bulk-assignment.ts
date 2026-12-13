@@ -1135,14 +1135,15 @@ export function partitionBulkAssignmentTargets<
 function assignmentView(
   items: readonly BulkAssignmentItem[],
   target: SkillTargetId,
-  preconfigureOnly?: boolean,
+  preconfigureOnly: boolean | undefined,
+  enabled: boolean,
 ) {
   if (!preconfigureOnly) return items;
   return items.map((item) => ({
     ...item,
     // Removing a saved preference does not edit an existing read-only
     // projection. Pending operation locks still apply at the action boundary.
-    ...(item.preconfiguredTargets?.includes(target)
+    ...(!enabled
       ? { readOnlyTargets: item.readOnlyTargets?.filter((id) => id !== target) }
       : {}),
     apps: {
@@ -1159,7 +1160,7 @@ export function analyzeBulkAssignmentPlan(
   preconfigureOnly = false,
 ): BulkAssignmentPreviewSummary {
   const resolved = resolveBulkAssignmentItems(
-    assignmentView(items, target, preconfigureOnly),
+    assignmentView(items, target, preconfigureOnly, enabled),
   );
   const entries: BulkAssignmentPreviewEntry[] = [];
   let netChangeCount = 0;
@@ -1772,7 +1773,12 @@ export async function executeBatchAssignmentWithSnapshot(
   onResult?: (result: BulkAssignmentResult) => void,
 ): Promise<BatchAssignmentOutcome> {
   const planResolved = resolveBulkAssignmentItems(
-    assignmentView(plan.items, plan.target, plan.preconfigureOnly),
+    assignmentView(
+      plan.items,
+      plan.target,
+      plan.preconfigureOnly,
+      plan.enabled,
+    ),
   );
   const plannedItems = planResolved.items;
 
@@ -1806,7 +1812,7 @@ export async function executeBatchAssignmentWithSnapshot(
   }
 
   const freshResolved = resolveBulkAssignmentItems(
-    assignmentView(fresh, plan.target, plan.preconfigureOnly),
+    assignmentView(fresh, plan.target, plan.preconfigureOnly, plan.enabled),
   );
   const preConflictedIds = new Set<string>([
     ...planResolved.conflictedIds,
@@ -1966,7 +1972,12 @@ export async function executeBatchAssignmentWithSnapshot(
     if (!mutateThrew) {
       try {
         observedAfterResolved = resolveBulkAssignmentItems(
-          assignmentView(await read(), plan.target, plan.preconfigureOnly),
+          assignmentView(
+            await read(),
+            plan.target,
+            plan.preconfigureOnly,
+            plan.enabled,
+          ),
         );
       } catch {
         readbackFailed = true;
@@ -2192,7 +2203,12 @@ export async function reconcilePendingAssignment(
 ): Promise<BulkAssignmentResult[]> {
   const uniquePendingIds = [...new Set(pendingIds)];
   const planResolved = resolveBulkAssignmentItems(
-    assignmentView(plan.items, plan.target, plan.preconfigureOnly),
+    assignmentView(
+      plan.items,
+      plan.target,
+      plan.preconfigureOnly,
+      plan.enabled,
+    ),
   );
   const plannedById = new Map(
     planResolved.items.map((item) => [item.id, item]),
@@ -2224,7 +2240,12 @@ export async function reconcilePendingAssignment(
       : null;
   const receiptById = validReceipt ? candidateReceiptById : null;
   const freshResolved = resolveBulkAssignmentItems(
-    assignmentView(await read(), plan.target, plan.preconfigureOnly),
+    assignmentView(
+      await read(),
+      plan.target,
+      plan.preconfigureOnly,
+      plan.enabled,
+    ),
   );
 
   const verified: BulkAssignmentResult[] = [];
