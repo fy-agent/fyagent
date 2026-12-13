@@ -352,6 +352,7 @@ async fn catalog514_matrix_observations_require_fresh_schema_evidence() {
         (false, false, false),
         (true, false, false),
         (false, true, false),
+        (true, true, false),
         (true, false, true),
     ] {
         let row = &mut doc.value.entries[0];
@@ -384,8 +385,52 @@ async fn catalog514_matrix_observations_require_fresh_schema_evidence() {
             json!(["schema_changed", "changed"]),
             json!(["expired", "unknown"]),
             json!(["unknown", "unknown"]),
+            json!(["unknown", "unknown"]),
             json!(["schema_changed", "changed"]),
         ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn catalog514_rejects_ambiguous_rows_and_does_not_call_unusable_evidence_expired() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let (url, _, hits, mut rx) = loopback_catalog_fixture().await;
+    save_http_server(&w, "fixture", &url);
+    let ticket = ticket_of(&w.catalog(&host, "fixture").unwrap());
+    probe_on(&w, &host, "fixture", ticket, true).unwrap();
+    drain_readonly_probe_exchange(&mut rx);
+    let mut doc = w.catalog_storage().unwrap();
+    let original = doc.value.entries[0].report.clone();
+    let mut states = Vec::new();
+    for when in [Some(0), Some(original.verified_at + 60_000), None] {
+        let row = &mut doc.value.entries[0];
+        row.report = original.clone();
+        if let Some(at) = when {
+            row.report.verified_at = at;
+        } else {
+            row.report.estimator_version = "unsupported".into();
+        }
+        doc.stamp =
+            Some(store::write(&w.catalogue_key(), doc.stamp, &doc.value, || w.active()).unwrap());
+        let detail = w.catalog(&host, "fixture").unwrap();
+        assert!(detail["budget"]["single"].is_null());
+        states.push(detail["state"].clone());
+    }
+    let duplicate = w.catalog_storage().unwrap().value.entries.pop().unwrap();
+    doc.value.entries.push(duplicate);
+    store::write(&w.catalogue_key(), doc.stamp, &doc.value, || w.active()).unwrap();
+    let ambiguous = (
+        w.catalog(&host, "fixture").is_err(),
+        w.catalog_drift().is_err(),
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        (states, ambiguous),
+        (vec![json!("unknown"); 3], (true, true))
     );
 }
 
