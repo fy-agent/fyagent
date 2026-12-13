@@ -1,3 +1,4 @@
+import { invalidateAfterSnapshotUndo } from "@/shared/features/change-snapshots-ui/invalidateAfterUndo";
 import { featureKeys } from "@/shared/features/queries";
 import {
   QueryClient,
@@ -987,6 +988,14 @@ describe("#500 independent review audit reproductions", () => {
     await user.click(screen.getByRole("button", { name: "保存并应用" }));
     expect(await screen.findByText("恢复失败")).toBeVisible();
     expect(screen.getByRole("button", { name: "进入恢复" })).toBeVisible();
+
+    // A successful prompt undo has no authority over this partial model write.
+    await act(async () => {
+      await invalidateAfterSnapshotUndo(queryClient, {
+        actionType: "prompt.upsert",
+        apps: ["claude"],
+      });
+    });
 
     // Recheck reads divergent partial revision -> MUST NOT auto-unblock!
     await user.click(screen.getByRole("button", { name: "重新检查" }));
