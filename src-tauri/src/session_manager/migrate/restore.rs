@@ -828,7 +828,7 @@ mod tests {
 
         // The first installer directory is shared by both desktop platforms.
         // Only resolve the quoted path here. Never run the fixture.
-        let executable = home.path().join(".local/bin/codex");
+        let executable = home.path().join(".local/bin").join("codex");
         std::fs::create_dir_all(executable.parent().expect("installer dir"))
             .expect("create installer dir");
         std::fs::write(&executable, b"").expect("write placeholder launcher");
