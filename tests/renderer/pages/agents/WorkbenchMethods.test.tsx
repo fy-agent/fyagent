@@ -553,7 +553,10 @@ it("cancelling replacement returns to the persistent preview trigger without alt
   await user.click(origin);
   await user.click(await screen.findByRole("button", { name: "带到工作台" }));
   await screen.findByRole("button", { name: "替换草稿" });
+  const reveal = vi.fn();
+  origin.scrollIntoView = reveal;
   await user.keyboard("{Escape}");
   await waitFor(() => expect(origin).toHaveFocus());
+  expect(reveal).toHaveBeenCalledOnce();
   expect(apply).not.toHaveBeenCalled();
 });

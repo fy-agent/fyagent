@@ -87,7 +87,18 @@ export function MethodsDialog({
         title="替换当前任务草稿？"
         description="现有正文会被刚才预览的内容替换。确认发送前，内容只留在本机。"
         confirmLabel="替换草稿"
-        onCancel={() => setReplacement(null)}
+        onCancel={() => {
+          // The parent may have scrolled down to the generated draft. Only
+          // reveal the trigger if Dialog actually restores focus there.
+          const trigger = formalPreviewRef.current;
+          trigger?.addEventListener(
+            "focus",
+            () =>
+              trigger.scrollIntoView?.({ block: "center", inline: "nearest" }),
+            { once: true },
+          );
+          setReplacement(null);
+        }}
         onConfirm={() => {
           if (replacement && draft === replacement.before)
             apply(replacement.run);
