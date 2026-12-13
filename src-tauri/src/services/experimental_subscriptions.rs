@@ -5,7 +5,6 @@ use super::managed_auth::{CredentialPurpose, CredentialStatus, ManagedAuthConsum
 use crate::{database::Database, provider::Provider};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 pub(crate) const BLOCKED: &str = "experimental_subscription_policy_blocked";
@@ -89,7 +88,7 @@ struct Record {
     revoked_at: Option<i64>,
 }
 
-type Result<T> = std::result::Result<T, &'static str>;
+pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 
 fn ledger(db: &Database) -> Result<(Option<String>, Ledger)> {
     let raw = db.get_setting(KEY).map_err(|_| BLOCKED)?;
@@ -112,7 +111,7 @@ fn update(db: &Database, edit: impl FnOnce(&mut Ledger)) -> Result<()> {
     Ok(())
 }
 
-fn snapshot(db: &Database) -> Result<Snapshot> {
+pub(crate) fn snapshot(db: &Database) -> Result<Snapshot> {
     let visible = ledger(db)?.1.visible;
     let mut capabilities = vec![];
     for provider in ["openai", "xai"] {
@@ -213,7 +212,7 @@ pub(crate) fn binding_account_ready(
     subject(db, provider, Account::Identity(account)).is_ok_and(|s| s == expected)
 }
 
-fn accept(db: &Database, request: Accept) -> Result<Accepted> {
+pub(crate) fn accept(db: &Database, request: Accept) -> Result<Accepted> {
     let Accept {
         provider,
         target,
@@ -408,50 +407,6 @@ pub(crate) fn disconnect(state: &crate::store::AppState, target: &str) -> Result
         return Ok(Disconnect::STOPPED);
     }
     Ok(Disconnect::RESTORED)
-}
-
-#[tauri::command]
-pub(crate) async fn disconnect_experimental_subscription(
-    app_handle: AppHandle,
-    target: String,
-) -> Result<Disconnect> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app_handle
-            .try_state::<crate::store::AppState>()
-            .ok_or(BLOCKED)?;
-        disconnect(&state, &target)
-    })
-    .await
-    .map_err(|_| BLOCKED)?
-}
-async fn with_db<T: Send + 'static>(
-    app: AppHandle,
-    run: impl FnOnce(&Database) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.try_state::<crate::store::AppState>().ok_or(BLOCKED)?;
-        run(&state.db)
-    })
-    .await
-    .map_err(|_| BLOCKED)?
-}
-#[tauri::command]
-pub(crate) async fn get_experimental_subscriptions(app_handle: AppHandle) -> Result<Snapshot> {
-    with_db(app_handle, snapshot).await
-}
-#[tauri::command]
-pub(crate) async fn set_experimental_subscriptions_visible(
-    app_handle: AppHandle,
-    visible: bool,
-) -> Result<Snapshot> {
-    with_db(app_handle, move |db| set_visible(db, visible)).await
-}
-#[tauri::command]
-pub(crate) async fn accept_experimental_subscription(
-    app_handle: AppHandle,
-    request: Accept,
-) -> Result<Accepted> {
-    with_db(app_handle, move |db| accept(db, request)).await
 }
 
 #[cfg(test)]

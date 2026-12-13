@@ -15,6 +15,7 @@ mod copilot;
 mod credential_vault;
 mod deeplink;
 mod env;
+mod experimental_subscriptions;
 mod failover;
 mod global_proxy;
 mod hermes;
@@ -92,7 +93,7 @@ pub use session_manager::*;
 pub use session_migration::*;
 // The pickers are `pub(crate)`: they are reachable from the invoke handler
 // and from nowhere else.
-pub(crate) use crate::services::experimental_subscriptions::*;
+pub(crate) use experimental_subscriptions::*;
 pub(crate) use session_migration_dialogs::*;
 pub use settings::*;
 pub use skill::*;
