@@ -10,6 +10,7 @@ import {
   hasHeaderControlChars,
   isSensitiveHeaderName,
   normalizeHttpOrigin,
+  parseHeaderError,
   utf8ByteLength,
   type HeaderCredentialStore,
   type HeaderDraft,
@@ -571,6 +572,12 @@ export function describeHeaderError(
         description: `${rowPrefix}请先解锁系统凭据库或本地加密口令仓，再点击「重试凭据读取」。`,
         action: "retry_credentials",
       };
+    case "credential_denied":
+      return {
+        title: "无权读取关联凭据",
+        description: `${rowPrefix}请核对凭据库的访问权限，允许访问后重试读取。`,
+        action: "retry_credentials",
+      };
     case "credential_unavailable":
     case "credential_store_unavailable":
     case "local_vault_unavailable":
@@ -586,6 +593,7 @@ export function describeHeaderError(
         description: `${rowPrefix}原有凭据引用仅绑定原连接与原名称，请更换新值后重试。`,
         action: "edit_row",
       };
+    case "environment_missing":
     case "env_var_missing":
     case "missing_env_var":
       return {
@@ -593,6 +601,7 @@ export function describeHeaderError(
         description: `${rowPrefix}当前运行环境中未找到该环境变量，请先配置变量或改用直接填写。`,
         action: "edit_row",
       };
+    case "invalid_environment":
     case "invalid_env_var":
     case "invalid_env_variable":
       return {
@@ -621,11 +630,18 @@ export function describeHeaderError(
         description: `${rowPrefix}Authorization 与 x-api-key 已由 API Key 管理，请勿重复配置。`,
         action: "edit_row",
       };
+    case "extension_conflict":
     case "image_extension_header_conflict":
     case "legacy_extension_conflict":
       return {
         title: "与内置生图扩展请求头冲突",
-        description: `${rowPrefix}自定义值与已启用的内置生图扩展不一致，请统一取值或移除冲突项。`,
+        description: `${rowPrefix}请核对自定义请求头和内置生图扩展的取值，统一后重新预览。`,
+        action: "edit_row",
+      };
+    case "external_conflict":
+      return {
+        title: "与现有请求头配置冲突",
+        description: `${rowPrefix}请核对配置文件中已有的请求头和服务地址，再重新预览。`,
         action: "edit_row",
       };
     case "external_header_conflict":
@@ -699,6 +715,31 @@ export function describeHeaderError(
         description: `${rowPrefix}当前草稿已保留，请检查请求头配置后重试。`,
         action: "edit_row",
       };
+  }
+}
+
+// The saved probe may also reject with generic provider errors. A read-only
+// probe must never turn an unrelated failure into a save or approval notice.
+export function savedProbeHeaderErrorTitle(cause: unknown): string | undefined {
+  const error = parseHeaderError(cause);
+  if (!error) return;
+  switch (error.code) {
+    case "credential_missing":
+    case "missing_credential":
+    case "credential_locked":
+    case "vault_locked":
+    case "credential_denied":
+    case "credential_unavailable":
+    case "credential_store_unavailable":
+    case "local_vault_unavailable":
+    case "environment_missing":
+    case "env_var_missing":
+    case "missing_env_var":
+    case "invalid_environment":
+    case "invalid_env_var":
+    case "invalid_env_variable":
+    case "unsupported_client":
+      return describeHeaderError(error).title;
   }
 }
 

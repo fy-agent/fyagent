@@ -41,6 +41,7 @@ import {
   sanitizeDisplayWarning,
   sanitizeUrlForDisplay,
 } from "./cloneFieldPlan";
+import { savedProbeHeaderErrorTitle } from "./customHeadersState";
 import { ModelClonePreview } from "./ModelClonePreview";
 import {
   filterEligibleCloneDestinations,
@@ -780,7 +781,7 @@ export function ModelHealthDialog({
         ...prev,
         [snapshot.target]: { scopeKey, status: "done", result },
       }));
-    } catch {
+    } catch (cause) {
       if (
         !mountedRef.current ||
         probeGenRef.current !== gen ||
@@ -788,12 +789,16 @@ export function ModelHealthDialog({
       ) {
         return;
       }
+      const reason =
+        snapshot.target === "codex"
+          ? savedProbeHeaderErrorTitle(cause)
+          : undefined;
       setProbeMap((prev) => ({
         ...prev,
         [snapshot.target]: {
           scopeKey,
           status: "error",
-          error: "测速请求失败",
+          error: reason ?? "测速请求失败",
         },
       }));
     }

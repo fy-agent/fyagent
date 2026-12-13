@@ -19,6 +19,7 @@ import {
   type EditableHeaderRow,
 } from "@/pages/models/customHeadersState";
 import {
+  parseHeaderError,
   MAX_HEADER_RULES,
   MAX_HEADER_VALUE_BYTES,
   type HeaderDraft,
@@ -240,6 +241,36 @@ describe("#502 customHeadersState pure logic", () => {
     });
     expect(vaultDraft.credentialStore).toBe("localVault");
   });
+
+  it.each([
+    ["environment_missing", "环境变量未定义"],
+    ["env_var_missing", "环境变量未定义"],
+    ["missing_env_var", "环境变量未定义"],
+    ["invalid_environment", "环境变量名无效"],
+    ["credential_missing", "关联凭据缺失"],
+    ["credential_denied", "无权读取关联凭据"],
+    ["unsupported_client", "当前客户端暂不支持自定义请求头"],
+    ["extension_conflict", "与内置生图扩展请求头冲突"],
+    ["legacy_extension_conflict", "与内置生图扩展请求头冲突"],
+    ["external_conflict", "与现有请求头配置冲突"],
+    ["external_header_conflict", "与外部手写请求头重名"],
+  ])(
+    "maps native header failure %s without echoing the response",
+    (code, title) => {
+      for (const input of [
+        code,
+        new Error(code),
+        { code },
+        { code, rowId: "hdr_1" },
+      ]) {
+        const result = parseHeaderError(input);
+        expect(result?.code).toBe(code);
+        expect(describeHeaderError(result!).title).toBe(title);
+      }
+      expect(parseHeaderError({ code, message: "raw-fixture" })).toBeNull();
+      expect(parseHeaderError(code + " raw-fixture")).toBeNull();
+    },
+  );
 
   it("maps closed header errors to plain Chinese copy with accurate recovery actions", () => {
     expect(

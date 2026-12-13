@@ -1182,6 +1182,43 @@ describe("ModelHealthDialog", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("reports only known saved Codex header failures and hides other probe errors", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    ports.providers.probeSavedModel = vi
+      .fn()
+      .mockRejectedValueOnce("environment_missing")
+      .mockRejectedValueOnce({
+        code: "credential_missing",
+        rowId: "hdr_fixture",
+      })
+      .mockRejectedValueOnce({ code: "unrecognized_fixture" })
+      .mockRejectedValueOnce("unknown")
+      .mockRejectedValueOnce("environment_missing");
+    renderDialog(ports);
+    const row = within(await screen.findByTestId("health-row-codex"));
+    for (const text of [
+      "环境变量未定义",
+      "关联凭据缺失",
+      "测速请求失败",
+      "测速请求失败",
+    ]) {
+      await user.click(row.getByRole("button", { name: "测速" }));
+      expect(await row.findByText(text)).toBeVisible();
+    }
+    const claude = within(screen.getByTestId("health-row-claude"));
+    await user.click(claude.getByRole("button", { name: "测速" }));
+    expect(await claude.findByText("测速请求失败")).toBeVisible();
+    expect(ports.providers.probeSavedModel).toHaveBeenCalledTimes(5);
+    expect(document.body.textContent).not.toMatch(
+      /hdr_fixture|unrecognized_fixture|environment_missing|无法确认本次保存结果/,
+    );
+  });
+
   it("never exposes raw exception text or secret tokens in probe failures or preview warnings", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();

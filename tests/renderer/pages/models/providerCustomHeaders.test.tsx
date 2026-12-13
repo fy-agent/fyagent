@@ -656,7 +656,68 @@ describe("#502 ProviderPanel custom HTTP headers end-to-end integration", () => 
     view2.unmount();
   });
 
-  it("AC-H2-1: pinpoints backend { code, rowId } env_var_missing while preserving draft, supports explicit localVault, and keeps browser-unavailable honest without breaking base saves", async () => {
+  it("AC-H2-1 & H3-1: explains native draft failures without retrying or applying a plan", async () => {
+    const user = userEvent.setup();
+    const ports = makeBaseCodexPorts({
+      version: 1,
+      origin: "https://gateway.example.com",
+      rules: [
+        {
+          id: "hdr_env",
+          name: "X-Flags",
+          sensitive: true,
+          source: { kind: "env", variable: "FIXTURE_FLAGS" },
+          state: "ready",
+        },
+      ],
+    });
+    vi.mocked(ports.providers.fetchModels).mockRejectedValueOnce(
+      "environment_missing",
+    );
+    vi.mocked(ports.providers.probeCodexDraft).mockRejectedValueOnce(
+      "environment_missing",
+    );
+    ports.changePlans.createCodexProviderUpsertPlan = vi
+      .fn()
+      .mockRejectedValueOnce({ code: "extension_conflict" })
+      .mockRejectedValueOnce({ code: "external_conflict", rowId: "hdr_env" });
+    ports.changePlans.applyChangePlan = vi.fn();
+    renderModels(ports);
+    await screen.findByTestId("provider-status");
+    await user.type(
+      screen.getByLabelText("服务地址"),
+      "https://gateway.example.com/v1",
+    );
+    await user.type(screen.getByLabelText("API Key"), "fixture-preserved");
+    await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
+    await user.click(screen.getByRole("button", { name: "拉取模型" }));
+    expect(await screen.findByText("环境变量未定义")).toBeVisible();
+    expect(ports.providers.fetchModels).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "试调当前草稿" }));
+    expect(ports.providers.probeCodexDraft).not.toHaveBeenCalled();
+    const probe = within(await screen.findByRole("dialog"));
+    await user.click(probe.getByRole("button", { name: "确认发起试调" }));
+    expect(await probe.findByText("环境变量未定义")).toBeVisible();
+    expect(ports.providers.probeCodexDraft).toHaveBeenCalledTimes(1);
+    await user.click(probe.getByRole("button", { name: "关闭" }));
+    const save = () =>
+      user.click(screen.getByRole("button", { name: "保存并设为当前配置" }));
+    await save();
+    expect(await screen.findByText("与内置生图扩展请求头冲突")).toBeVisible();
+    await save();
+    expect(await screen.findByText("与现有请求头配置冲突")).toBeVisible();
+    expect(
+      within(screen.getByTestId("header-row-hdr_env")).getByRole("alert"),
+    ).toHaveTextContent("X-Flags");
+    expect(screen.getByLabelText("API Key")).toHaveValue("fixture-preserved");
+    expect(screen.getByDisplayValue("FIXTURE_FLAGS")).toBeVisible();
+    expect(
+      ports.changePlans.createCodexProviderUpsertPlan,
+    ).toHaveBeenCalledTimes(2);
+    expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+  });
+
+  it("AC-H2-1: pinpoints backend { code, rowId } environment_missing while preserving draft, supports explicit localVault, and keeps browser-unavailable honest without breaking base saves", async () => {
     const user = userEvent.setup();
     const summary: HeaderSummary = {
       version: 1,
@@ -688,7 +749,7 @@ describe("#502 ProviderPanel custom HTTP headers end-to-end integration", () => 
     ports.changePlans.createCodexProviderUpsertPlan = vi
       .fn()
       .mockRejectedValueOnce({
-        code: "env_var_missing",
+        code: "environment_missing",
         rowId: "hdr_env_missing",
       })
       .mockResolvedValueOnce({
