@@ -115,6 +115,8 @@ pub(crate) struct Reference {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Preview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_packet: Option<HandoffPacket>,
     pub packet: HandoffPacket,
     pub source_session_ref: Option<Uuid>,
     pub target_seat_ref: Uuid,
@@ -160,7 +162,8 @@ pub(crate) fn confirm(
     if let Some(gap) = current.gaps.first() {
         return Err(*gap);
     }
-    if current.grant_generation != attempt.grant_generation
+    if current.expires_at_ms != expires
+        || current.grant_generation != attempt.grant_generation
         || current.context_manifest_digest != attempt.context_manifest_digest
     {
         return Err(Stale);
@@ -225,6 +228,12 @@ fn inspect(
     if !input.artifact_ids.is_subset(&ids) {
         gaps.insert(ArtifactUnavailable);
     }
+    // A visible rule is disclosed even if its checkbox has not been ticked.
+    // Neither that preview nor its prepared text may outlive the earliest grant.
+    let mut expires_at_ms = expires_at_ms;
+    if let Some(lease) = &live.team {
+        expires_at_ms = expires_at_ms.min(seconds_to_ms(lease.expires_at));
+    }
     let mut rules = Vec::new();
     let mut versions = Vec::new();
     if let Err(gap) = select_rules(
@@ -233,10 +242,12 @@ fn inspect(
         (now_ms / 1000) as i64,
         &mut rules,
         &mut versions,
+        &mut expires_at_ms,
     ) {
         gaps.insert(gap);
     }
     let mut result = Preview {
+        previous_packet: None,
         packet: input.packet.clone(),
         source_session_ref: live.source_session_ref,
         target_seat_ref: live.target_seat_ref,
@@ -280,12 +291,19 @@ fn inspect(
     Ok(result)
 }
 
+fn seconds_to_ms(seconds: i64) -> u64 {
+    u64::try_from(seconds)
+        .unwrap_or_default()
+        .saturating_mul(1000)
+}
+
 fn select_rules(
     input: &Input,
     live: &Live<'_>,
     now: i64,
     rules: &mut Vec<Rule>,
     versions: &mut Vec<[u8; 32]>,
+    expires: &mut u64,
 ) -> Result<(), Gap> {
     let project = live.project_id.to_string();
     let empty = BTreeSet::new();
@@ -329,6 +347,9 @@ fn select_rules(
         if !check::id(&item.id) || !check::portable(&item.text) {
             blocked |= required || selected;
             continue;
+        }
+        if let policy::Expiry::Until(end) = item.expiry {
+            *expires = (*expires).min(seconds_to_ms(end));
         }
         if selected {
             // A lease, scope or provenance can change without changing the rendered words.

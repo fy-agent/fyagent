@@ -233,6 +233,7 @@ fn handoff_team_publication_requires_explicit_selection_and_live_lease() {
         .contains(&MissingRule));
     req.rule_ids.insert(item.id.clone());
     let approved = approval(&preview(&req, &state, NOW).unwrap());
+    assert_eq!(approved.expires_at_ms, NOW + 1000);
     assert!(confirm(&req, &state, &approved, NOW + 999).is_ok());
     assert_eq!(
         confirm(&req, &state, &approved, NOW + 1000).err(),
@@ -311,6 +312,7 @@ fn handoff_expiry_and_narrowed_grant_under_same_display_require_a_new_review() {
     state.items = std::slice::from_ref(&limited);
     assert_eq!(confirm(&req, &state, &grant, NOW).err(), Some(Stale));
     let limited_grant = approval(&preview(&req, &state, NOW).unwrap());
+    assert_eq!(limited_grant.expires_at_ms, NOW + 1000);
     assert!(confirm(&req, &state, &limited_grant, NOW + 1000).is_err());
 }
 

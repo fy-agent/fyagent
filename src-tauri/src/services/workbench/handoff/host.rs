@@ -57,7 +57,7 @@ impl Workspace {
         &self,
         agent: Agent,
         nonce: Uuid,
-        consume: impl FnOnce(&Live<'_>) -> Checked<T>,
+        consume: impl FnOnce(&Live<'_>, Option<Uuid>, Option<HandoffPacket>) -> Checked<T>,
     ) -> Checked<T> {
         let scope = self.scope.ok_or(Stale)?;
         let (revision, available) = self.handoff_history().map_err(|_| Stale)?;
@@ -76,7 +76,9 @@ impl Workspace {
         let seat = Uuid::from_bytes(bytes);
         team.authorize(name, &seat.to_string(), "", false)
             .map_err(|_| RuleUnavailable)?;
-        let source = team.revision(&format!("{revision}/{nonce}"));
+        let prior = store::read::<Option<BoundDraft>>(&self.key(&format!("handoff/{seat}")))
+            .map_err(|_| Stale)?;
+        let source = team.revision(&format!("{revision}/{nonce}/{:?}", prior.stamp));
         let titles = available
             .iter()
             .map(|item| {
@@ -105,7 +107,7 @@ impl Workspace {
             })
             .collect::<Vec<_>>();
         let required = BTreeSet::new();
-        consume(&Live {
+        let live = Live {
             project_id: self.id,
             scope,
             source_session_ref: None,
@@ -121,7 +123,20 @@ impl Workspace {
             required_rule_ids: &required,
             artifacts: &artifacts,
             native: None,
-        })
+        };
+        // Only restore the user's own fields. Authorization, selected rules,
+        // rendered text and references have to be checked from scratch.
+        let previous = prior.value.and_then(|d| {
+            if d.seat != seat || d.agent.name() != name {
+                return None;
+            }
+            let clean = Input {
+                packet: d.input.packet,
+                ..Input::default()
+            };
+            check::input(&clean, &live).ok().map(|_| clean.packet)
+        });
+        consume(&live, prior.stamp, previous)
     }
     pub(crate) fn preview_handoff(
         &self,
@@ -132,10 +147,12 @@ impl Workspace {
         let mut slot = host.handoff.lock().map_err(|_| Stale)?;
         slot.take();
         let id = Uuid::new_v4();
-        let view = self.handoff_plan(request.target_agent, id, |live| {
-            preview(&request.input, live, now())
+        let view = self.handoff_plan(request.target_agent, id, |live, _, previous| {
+            let mut result = preview(&request.input, live, now())?;
+            result.previous_packet = previous;
+            Ok(result)
         })?;
-        if !current(&f) || !self.active() {
+        if !current(&f) || !self.active() || now() >= view.expires_at_ms {
             return Err(Stale);
         }
         if view.gaps.is_empty() {
@@ -167,15 +184,16 @@ impl Workspace {
             return Err(Expired);
         }
         let agent = req.target_agent;
-        let (draft, seat) = self.handoff_plan(agent, ticket.id, |live| {
+        let (draft, seat, prior) = self.handoff_plan(agent, ticket.id, |live, prior, _| {
             Ok((
                 confirm(&req.input, live, &req.approval, now())?,
                 live.target_seat_ref,
+                prior,
             ))
         })?;
         // Keep only the user's packet and versioned references. Rendered rules,
         // generated results and organization data are never copied to disk.
-        let key = self.key(&format!("handoff/{seat}/{}", ticket.id));
+        let key = self.key(&format!("handoff/{seat}"));
         let deadline = req.approval.expires_at_ms;
         let bound = BoundDraft {
             agent,
@@ -184,7 +202,7 @@ impl Workspace {
             approval: req.approval,
         };
         self.anchor().map_err(|_| Stale)?;
-        let stamp = store::write(&key, None, &bound, || {
+        let stamp = store::write(&key, prior, &bound, || {
             current(&f) && self.active() && now() < deadline
         })
         .map_err(|_| Stale)?;
@@ -261,6 +279,39 @@ mod tests {
             .prepare_handoff(&host, main_focus(), make(&p, Agent::ClaudeCode))
             .is_err());
         assert!(host.draft(&w).unwrap().draft.is_none());
+        let other = w
+            .preview_handoff(
+                &host,
+                main_focus(),
+                Request {
+                    target_agent: Agent::Omp,
+                    input: input.clone(),
+                },
+            )
+            .unwrap();
+        assert!(other.previous_packet.is_none());
+        let prior = review();
+        assert_eq!(json!(prior)["previousPacket"], json!(input.packet));
+        let second_host = Host::default();
+        let competing = w
+            .preview_handoff(
+                &second_host,
+                main_focus(),
+                Request {
+                    target_agent: Agent::ClaudeCode,
+                    input: input.clone(),
+                },
+            )
+            .unwrap();
+        w.prepare_handoff(&host, main_focus(), make(&prior, Agent::ClaudeCode))
+            .unwrap();
+        assert!(w
+            .prepare_handoff(
+                &second_host,
+                main_focus(),
+                make(&competing, Agent::ClaudeCode)
+            )
+            .is_err());
         let old = review();
         super::super::super::memory::tests::add(&w, "personal", "只包含重点");
         assert!(w
