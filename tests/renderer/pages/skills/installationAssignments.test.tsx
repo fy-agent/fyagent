@@ -212,3 +212,103 @@ it.each(["contentHash", "directory", "name", "path"] as const)(
     expect(ports.skills.toggleApp).not.toHaveBeenCalled();
   },
 );
+
+it("ZIP 多个 Skill 按目标登记，前一目标回执核对后才追加下一目标", async () => {
+  const { ports, skill, install, assign, start } = setup();
+  mockReadiness(ports, {
+    workbuddy: "installed",
+    "claude-code": "installed",
+    opencode: "installed",
+  });
+  const skills = [
+    skill,
+    {
+      ...structuredClone(skill),
+      id: "beta",
+      directory: "beta",
+      name: "第二项",
+      sourceRevision: "b".repeat(64),
+    },
+  ];
+  install.mockImplementation(async () => structuredClone(skills));
+  ports.skills.getInstalled = vi.fn(async () =>
+    install.mock.calls.length ? structuredClone(skills) : [],
+  );
+  const delivered: string[] = [];
+  const records = new Map<string, PendingAssignment>();
+  ports.changeSnapshots.acknowledgeAssignment = async (id) =>
+    records.get(id) ?? null;
+  ports.changeSnapshots.confirmAssignmentDelivery = async (record) => {
+    delivered.push(record.operationId);
+  };
+  assign.mockImplementation(async (targetId, args) => {
+    for (const s of skills) s.apps[args.target] = true;
+    const snapshotId = "77777777-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+    records.set(args.operationId!, {
+      operationId: args.operationId!,
+      targetId,
+      operations: args.ids.map((id) => ({
+        id,
+        target: args.target,
+        enabled: true,
+      })),
+      state: "confirmed",
+      snapshotId,
+      preconfigureOnly: false,
+      missingCount: 0,
+      changedIndices: [0, 1],
+    });
+    return {
+      operationId: args.operationId,
+      contractVersion: 2,
+      snapshotId,
+      submittedCount: 2,
+      confirmedNetChangedCount: 2,
+      pendingVerificationCount: 0,
+      conflictCount: 0,
+      failedCount: 0,
+      items: args.ids.map((id) => ({ id, status: "confirmed" as const })),
+    };
+  });
+  await start();
+  await waitFor(() => expect(delivered).toHaveLength(2));
+  expect(assign.mock.calls.map(([, args]) => args.target)).toEqual([
+    "claude",
+    "opencode",
+  ]);
+  for (const [, args] of assign.mock.calls) {
+    expect(args.ids).toEqual(["alpha", "beta"]);
+    expect(args.expectedVersions).toEqual({
+      alpha: "a".repeat(64),
+      beta: "b".repeat(64),
+    });
+  }
+  expect(new Set(delivered).size).toBe(2);
+  expect(ports.skills.toggleApp).not.toHaveBeenCalled();
+});
+
+it("一次来源失配后即使下个目标恢复同名，也要重新预览", async () => {
+  const { ports, skill, install, assign, start } = setup();
+  mockReadiness(ports, {
+    workbuddy: "installed",
+    "claude-code": "installed",
+    opencode: "installed",
+  });
+  let observations = 0;
+  ports.skills.getInstalled = vi.fn(async () => {
+    if (!install.mock.calls.length) return [];
+    observations++;
+    return [
+      {
+        ...structuredClone(skill),
+        sourceRevision:
+          observations === 1 ? "b".repeat(64) : skill.sourceRevision,
+      },
+    ];
+  });
+  await start();
+  await waitFor(() => expect(observations).toBeGreaterThanOrEqual(2));
+  expect(assign).not.toHaveBeenCalled();
+  expect(await screen.findByText(/未完成：Claude Code/)).toBeVisible();
+  expect(ports.skills.toggleApp).not.toHaveBeenCalled();
+});
