@@ -285,7 +285,7 @@ export function UndoToastRegion() {
         );
         if (result.status === "undone" || result.status === "already_undone") {
           markSnapshotUndoneInToasts(toast.snapshotId, result.status);
-          await invalidateAfterSnapshotUndo(queryClient);
+          await invalidateAfterSnapshotUndo(queryClient, result.snapshot);
           return;
         }
         updateUndoToast(toast.id, { status: "ready" });
@@ -331,7 +331,7 @@ export function UndoToastRegion() {
         markSnapshotUndoneInToasts(currentConflict.snapshotId, result.status);
         conflictOpenRef.current = false;
         setConflict(null);
-        await invalidateAfterSnapshotUndo(queryClient);
+        await invalidateAfterSnapshotUndo(queryClient, result.snapshot);
         return;
       }
       setConflict({

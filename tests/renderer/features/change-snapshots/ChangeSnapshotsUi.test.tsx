@@ -814,8 +814,8 @@ describe("ChangeSnapshots deferred port and atomic batch assignment", () => {
     expect(outcome.snapshotId).toBe(SNAPSHOT_A);
     expect(outcome.changedCount).toBe(1);
     expect(outcome.results).toEqual([
-      { id: "skill-1", name: "Skill 1", status: "confirmed" },
-      { id: "skill-2", name: "Skill 2", status: "confirmed" },
+      { id: "skill-1", name: "Skill 1", target: "claude", status: "confirmed" },
+      { id: "skill-2", name: "Skill 2", target: "claude", status: "unchanged" },
     ]);
   });
 });

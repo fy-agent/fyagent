@@ -220,7 +220,7 @@ export function ChangeHistoryDialog({
             ? `已撤销「${updated.summary}」并恢复原配置。`
             : `「${updated.summary}」已撤销，无需重复操作。`,
       });
-      await invalidateAfterSnapshotUndo(queryClient);
+      await invalidateAfterSnapshotUndo(queryClient, updated);
     },
     [patchSnapshotInCache, queryClient],
   );
