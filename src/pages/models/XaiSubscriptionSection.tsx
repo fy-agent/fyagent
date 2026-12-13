@@ -672,7 +672,7 @@ export function XaiSubscriptionSection(props: Props) {
           : {
               tone: "info",
               title: `已保存 ${EXPERIMENTAL_TARGET_LABELS[request.app]} 订阅配置`,
-              description: `请前往账号与认证，选择「${result.providerName}」并预览、确认应用。当前请求来源尚未切换。`,
+              description: `尚未启用新配置。若更换了账号，原订阅转发可能已暂停。请前往账号与认证，选择「${result.providerName}」并预览、确认应用。`,
             },
       });
     } catch (error) {
