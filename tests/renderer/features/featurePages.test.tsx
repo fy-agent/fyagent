@@ -355,6 +355,7 @@ describe("MCP management", () => {
     async (creationTarget) => {
       const store: Record<string, McpServer> = {};
       const ports = createBrowserFeaturePorts();
+      mockReadiness(ports, { codex: "installed" });
       ports.mcp.getAll = vi.fn(async () => structuredClone(store));
       ports.mcp.create = vi.fn(async (server: McpServer) => {
         store[server.id] = structuredClone(server);

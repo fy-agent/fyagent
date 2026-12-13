@@ -83,6 +83,7 @@ function requiresAdvancedJsonMode(spec: McpServerSpec): boolean {
 
 export function McpEditor({
   creationTarget,
+  targetInstallStates = {},
   originRef,
   initial,
   existingIds,
@@ -94,18 +95,23 @@ export function McpEditor({
 }: {
   originRef?: DialogOriginRef;
   creationTarget?: McpTargetId;
+  targetInstallStates?: Readonly<Partial<Record<McpTargetId, boolean>>>;
   initial: McpServer | null;
   existingIds: Set<string>;
   existingNames?: ReadonlySet<string>;
   onSaveMany?: (
     servers: readonly McpServer[],
-  ) => Promise<{ confirmedIds: string[]; failed: boolean }>;
+  ) => Promise<{
+    confirmedIds: string[];
+    failed: boolean;
+    unavailableTargets?: readonly McpTargetId[];
+  }>;
   busy: boolean;
   onClose: () => void;
   onSave: (
     server: McpServer,
     event: MouseEvent<HTMLButtonElement>,
-  ) => Promise<string | null>;
+  ) => Promise<string | null | { unavailableTargets: readonly McpTargetId[] }>;
 }) {
   const spec = initial?.server ?? {};
   const [id, setId] = useState(initial?.id ?? "");
@@ -135,8 +141,27 @@ export function McpEditor({
     initial
       ? { ...initial.apps }
       : createMcpAssignments(
-          creationTarget ? [creationTarget] : DEFAULT_NEW_APPS,
+          creationTarget && targetInstallStates[creationTarget] === true
+            ? [creationTarget]
+            : DEFAULT_NEW_APPS,
         ),
+  );
+  const [unavailable, setUnavailable] = useState<readonly McpTargetId[]>([]);
+  const installed = MCP_TARGETS.filter(
+    ({ id }) => targetInstallStates[id] === true && !unavailable.includes(id),
+  );
+  const missing = MCP_TARGETS.filter(
+    ({ id }) => targetInstallStates[id] === false,
+  );
+  const unknown = MCP_TARGETS.filter(
+    ({ id }) =>
+      targetInstallStates[id] === undefined ||
+      (targetInstallStates[id] === true && unavailable.includes(id)),
+  );
+  const inactive = [...missing, ...unknown];
+  const retained = inactive.filter(({ id }) => initial?.apps[id]);
+  const blockedChanges = inactive.filter(
+    ({ id }) => Boolean(apps[id]) !== Boolean(initial?.apps[id]),
   );
   const [mode, setMode] = useState<Mode>(() =>
     initial && requiresAdvancedJsonMode(spec) ? "advanced" : "quick",
@@ -344,12 +369,28 @@ export function McpEditor({
     const unconfirmed = "未能确认保存结果，请核对管理列表和目标配置后再重试。";
     const saveErrorTarget: ErrorFocusTarget =
       importing && !unnamed ? "error" : "name";
+    const blockAssignment = (targets: readonly McpTargetId[], saved = 0) => {
+      setUnavailable(targets);
+      const labels = MCP_TARGETS.filter(({ id }) => targets.includes(id))
+        .map(({ label }) => label)
+        .join("、");
+      showError(
+        `${saved ? `已确认保存 ${saved} 个服务。` : ""}无法确认 ${labels} 已安装，未保存的草稿已保留。请取消本次分配更改后再保存。`,
+        "error",
+      );
+    };
     try {
+      if (blockedChanges.length) {
+        blockAssignment(blockedChanges.map(({ id }) => id));
+        return;
+      }
       if (initial) {
         const failure = await onSave(servers[0], event);
         if (request.current !== token) return;
         if (failure !== null) {
-          showError(unconfirmed, "name");
+          if (typeof failure === "object" && failure.unavailableTargets?.length)
+            blockAssignment(failure.unavailableTargets);
+          else showError(unconfirmed, "name");
           return;
         }
       } else {
@@ -360,7 +401,8 @@ export function McpEditor({
           );
           return;
         }
-        const { confirmedIds, failed } = await onSaveMany(servers);
+        const { confirmedIds, failed, unavailableTargets } =
+          await onSaveMany(servers);
         if (request.current !== token) return;
         const confirmed = new Set(confirmedIds);
         const saved = servers.filter((server) => confirmed.has(server.id));
@@ -376,6 +418,10 @@ export function McpEditor({
                   !item.selected || !confirmed.has(item.id ?? id.trim()),
               ),
             );
+          }
+          if (unavailableTargets?.length) {
+            blockAssignment(unavailableTargets, saved.length);
+            return;
           }
           showError(
             saved.length
@@ -749,19 +795,65 @@ export function McpEditor({
         )}
         <div className="fy-feature-form-span">
           <p className="fy-feature-description">
-            {MCP_TARGETS.some((target) => apps[target.id])
+            {installed.some((target) => apps[target.id])
               ? "保存后仅分配给所选 Agent。"
-              : "仅保存到 MCP 库，尚未分配给任何 Agent。"}
+              : retained.length
+                ? "仅更新 MCP 库中的服务。"
+                : "仅保存到 MCP 库，尚未分配给任何 Agent。"}
           </p>
-          <AssignmentPanel
-            apps={apps}
-            disabled={busy}
-            labelSuffix="MCP 分配"
-            onToggle={(app, enabled) =>
-              setApps((current) => ({ ...current, [app]: enabled }))
-            }
-            targets={MCP_TARGETS}
-          />
+          {installed.length > 0 && (
+            <AssignmentPanel
+              apps={apps}
+              disabled={busy}
+              labelSuffix="MCP 分配"
+              onToggle={(app, enabled) =>
+                setApps((current) => ({ ...current, [app]: enabled }))
+              }
+              targets={installed}
+            />
+          )}
+          {retained.length > 0 && (
+            <p className="fy-feature-description">
+              保留 {retained.map(({ label }) => label).join("、")}{" "}
+              的原有关联，暂不写入这些软件。
+            </p>
+          )}
+          {unknown.length > 0 && (
+            <p className="fy-feature-description">
+              暂未确认安装状态的软件有{" "}
+              {unknown.map(({ label }) => label).join("、")}，可先保存到 MCP
+              库。
+            </p>
+          )}
+          {missing.length > 0 && (
+            <>
+              <details>
+                <summary>未安装软件（{missing.length} 个）</summary>
+                <p className="fy-feature-description">
+                  {missing.map(({ label }) => label).join("、")}
+                </p>
+              </details>
+              <p className="fy-feature-description">
+                如需提前配置，请先保存服务，再到分配中选择「仅保存预配置」。
+              </p>
+            </>
+          )}
+          {blockedChanges.length > 0 && (
+            <Button
+              disabled={busy}
+              onClick={() => {
+                setApps((current) => {
+                  const next = { ...current };
+                  for (const target of blockedChanges)
+                    next[target.id] = Boolean(initial?.apps[target.id]);
+                  return next;
+                });
+                setErrors([]);
+              }}
+            >
+              取消本次分配更改
+            </Button>
+          )}
         </div>
       </div>
     </Dialog>
