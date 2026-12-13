@@ -55,7 +55,7 @@ const applied: ClaudeQuickSetupOutcome = {
 };
 function setup(configure?: (ports: FeaturePorts) => void) {
   const ports = createBrowserFeaturePorts();
-  const id = "fyagent-v2-quick-setup-claude";
+  const id: string = "fyagent-v2-quick-setup-claude";
   let reads = 0;
   ports.providers.getSummary = vi.fn(async () => ({
     providers:
