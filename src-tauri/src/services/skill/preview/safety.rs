@@ -94,7 +94,7 @@ impl ObservedFiles {
 
     pub(crate) fn findings(&self, text: &str) -> (Finding, Finding) {
         static REFERENCES: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?im)(?:[/\\]skill\.md\b|skills?://|(?:^|\s)npx\s+skills\s+(?:add|install)\b|^\s*(?:skills|nested[-_]?skills|required[-_]?skills)\s*:)").unwrap()
+            Regex::new(r"(?im)(?:[/\\]skill\.md\b|skills?://|\bnpx\s+skills\s+(?:add|install)\b|^\s*(?:skills|nested[-_]?skills|required[-_]?skills)\s*:)").unwrap()
         });
         (
             Finding::from_index(self.scripts, self.tree.is_some()),
