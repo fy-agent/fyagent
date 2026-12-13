@@ -2,9 +2,9 @@
 //! transport. An interrupted delivery leaves the durable pending marker intact.
 pub(crate) mod catalog;
 pub(crate) mod context;
-pub(crate) mod handoff;
 mod delivery;
 mod draft;
+pub(crate) mod handoff;
 pub(crate) mod memory;
 pub(crate) mod methods;
 pub(crate) mod palette;
