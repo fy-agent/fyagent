@@ -258,6 +258,29 @@ fn detected_tool_execution_boundary_for(formal_windows_build: bool) -> Result<()
     }
 }
 
+/// Probe locally without contacting npm or invoking an updater.
+pub(crate) async fn configuration_cli_installed(
+    agent: crate::services::external_agents::AgentCatalogId,
+) -> bool {
+    use crate::services::external_agents::AgentCatalogId;
+    match agent {
+        AgentCatalogId::ClaudeCode => claude::locally_installed().await,
+        AgentCatalogId::GrokBuild => {
+            #[cfg(target_os = "windows")]
+            {
+                grok::observe_windows_grok_via_helper()
+                    .await
+                    .is_ok_and(|observed| observed.detected)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                local_tool_version("grok").is_some()
+            }
+        }
+        _ => false,
+    }
+}
+
 pub async fn get_tool_versions(tools: Option<Vec<String>>) -> Result<Vec<ToolVersion>, String> {
     let requested: Vec<&str> = if let Some(tools) = tools.as_ref() {
         let set: std::collections::HashSet<&str> = tools.iter().map(|s| s.as_str()).collect();
