@@ -1066,3 +1066,51 @@ fn new_login_after_empty_restore_retires_the_active_orphan() {
 
     assert!(!vault.contains(current.secret_handle.secret_ref()));
 }
+
+#[test]
+fn interrupted_first_login_never_loses_the_vault_handle_across_an_empty_restore() {
+    let mut interrupted = 0;
+    for n in 0..48 {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = MemorySecretBackend::new();
+        let open = || {
+            ManagedAuthService::new(
+                Arc::new(Database::memory().unwrap()),
+                SecretService::new(vault.clone()),
+                dir.path().into(),
+            )
+        };
+        let service = open();
+        vault.interrupt_after(n);
+        let result = service.provision_confirmed_grant(None, input());
+        if result.is_ok() {
+            break;
+        }
+        let Some(row) = service
+            .repository
+            .list_all_credentials()
+            .unwrap()
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        let handle = row.credential.secret_handle;
+        if !vault.contains(handle.secret_ref()) {
+            continue;
+        }
+        interrupted += 1;
+        drop(service);
+        let recovered = open();
+        recovered.startup().unwrap();
+        let mut fresh = input();
+        fresh.refresh_token = Some(Zeroizing::new("synthetic-recovery-login".into()));
+        let current = recovered.provision_confirmed_grant(None, fresh).unwrap();
+        recovered.remove_credential_record(&current).unwrap();
+        assert!(
+            !vault.contains(handle.secret_ref()),
+            "old login left in native store at interruption {n}"
+        );
+    }
+    assert!(interrupted > 0);
+}

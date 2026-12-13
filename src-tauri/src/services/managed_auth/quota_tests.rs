@@ -828,6 +828,49 @@ fn quota_access_failure(server: bool) {
         .remove(0);
     assert_eq!(account.health, ManagedAuthHealth::Ready);
     assert!(account.quota_summary.unwrap().contains("已过时"));
+    // A rejected access token may still have time left on its clock. The
+    // first request after the pause must renew it rather than reuse it.
+    let old = fence::read_state(&service.secrets, &c).unwrap();
+    let GrantState::Cooling { attempts, .. } = old else {
+        panic!("expected an active pause")
+    };
+    service
+        .publish_grant_state(
+            &c,
+            old,
+            GrantState::Cooling {
+                retry_at: chrono::Utc::now().timestamp() - 1,
+                attempts,
+                server,
+            },
+        )
+        .unwrap();
+    let resumed = rt
+        .block_on(service.observe_quota_using(
+            &c.identity_id,
+            |access| async move {
+                assert_eq!(access.access_token(), "renewed-after-pause");
+                Ok((
+                    success_quota(),
+                    crate::services::subscription::QuotaDetails::default(),
+                ))
+            },
+            |row| {
+                service.resolve_credential_access_with(row, None, |_, _| async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(RefreshedGrant {
+                        access_token: "renewed-after-pause".into(),
+                        refresh_token: Some("fixture-after-pause".into()),
+                        id_token: None,
+                        expires_in: Some(3600),
+                    })
+                })
+            },
+        ))
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(resumed.status, fresh.status);
+    assert_eq!(resumed.windows, fresh.windows);
 }
 
 #[test]
