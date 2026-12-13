@@ -25,6 +25,7 @@ import {
 import {
   AnimatePresence,
   motionDuration,
+  useIsPresent,
   usePresence,
   useReducedMotion,
 } from "./motion";
@@ -55,6 +56,7 @@ export interface DialogProps {
 
 export function Dialog(props: DialogProps) {
   const visible = usePersistentVisibility();
+  const ownerPresent = useIsPresent();
   const [lifetime, setLifetime] = useState({
     open: props.open,
     visible,
@@ -78,7 +80,9 @@ export function Dialog(props: DialogProps) {
         setLifetime((current) => ({ ...current, hasLayer: false }))
       }
     >
-      {props.open && <DialogLayer key="dialog" {...props} />}
+      {/* An exiting owner can still pass open=true. Let AnimatePresence
+          retain the outgoing layer once, without offering a second copy. */}
+      {ownerPresent && props.open && <DialogLayer key="dialog" {...props} />}
     </AnimatePresence>
   );
 }
