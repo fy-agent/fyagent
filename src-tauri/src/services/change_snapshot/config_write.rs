@@ -709,7 +709,9 @@ impl UserConfigWrite {
         }
         #[cfg(test)]
         if STOP_AFTER_CONFIG_STAGE.replace(false) {
-            panic!("injected shutdown after staging config");
+            draft.preserve_staged();
+            receipts::LOSE_CONFIG_RESULT.set(true);
+            return Err(error("injected_shutdown_after_staging"));
         }
         let _scope = config::file_mutation_scope();
         let legacy_delete = write.is_none() && matches!(self, Self::McpDelete { .. });

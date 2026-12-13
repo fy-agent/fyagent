@@ -875,3 +875,44 @@ fn crud508_config_unpublished_checkpoint_fences_related_actions_only() {
     };
     changed(&reopened, other);
 }
+
+#[test]
+#[serial_test::serial]
+fn crud508_config_interruption_also_fences_assignments_on_that_definition() {
+    use crate::services::batch_toggle::{recorded::Request, BatchToggleOperation};
+    let (_home, state) = setup();
+    let path = mcp::live_config_path(McpTargetId::Codex).unwrap();
+    config::write_text_file(&path, "# prior\n").unwrap();
+    state.db.save_mcp_server(&preference_server()).unwrap();
+    let deletion = UserConfigWrite::McpDelete {
+        id: "managed".into(),
+    };
+    let ticket = preview_user_config_write(&state, deletion.clone()).unwrap();
+    let assignment = Request {
+        operation_id: Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![BatchToggleOperation {
+            id: "managed".into(),
+            target: "codex".into(),
+            enabled: true,
+            expected_identity: None,
+        }],
+        preconfigure_only: false,
+    };
+    let prior = assignment.preview(&state).unwrap();
+    STOP_AFTER_CONFIG_STAGE.set(true);
+    assert!(deletion.execute(&state, &ticket).is_err());
+    let reopened = AppState::new(state.db.clone());
+    let blocked = assignment.preview(&reopened).is_err();
+    let old = McpService::toggle_target(&reopened, "managed", McpTargetId::Codex, true);
+    let prevented = assignment.execute(&reopened, &prior).is_err()
+        || lookup_operation(&prior.operation_id)
+            .unwrap()
+            .is_some_and(|r| r.confirmed_net_changed_count == 0);
+    assert!(
+        blocked && old.is_err() && prevented,
+        "preview blocked={blocked}, legacy blocked={}, prior refused={prevented}",
+        old.is_err()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "# prior\n");
+}
