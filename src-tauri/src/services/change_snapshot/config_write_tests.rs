@@ -558,3 +558,62 @@ fn prefs499_editor_cannot_enable_absent_targets_or_recreate_a_removed_client() {
     assert_eq!(row.description, update.description);
     assert!(!directory.exists());
 }
+
+#[test]
+#[serial_test::serial]
+fn prefs499_existing_editor_does_not_overwrite_a_foreign_target_on_enable_or_disable() {
+    let (_home, state) = setup();
+    let path = mcp::live_config_path(McpTargetId::WorkBuddy).unwrap();
+    let foreign = r#"{"mcpServers":{"managed":{"command":"external"}}}"#;
+    let codex = mcp::live_config_path(McpTargetId::Codex).unwrap();
+    let prior = "[mcp_servers.managed]\ncommand = 'first'\n";
+    config::write_text_file(&path, foreign).unwrap();
+    config::write_text_file(&codex, prior).unwrap();
+    for was_enabled in [false, true] {
+        let mut old = preference_server();
+        old.apps.codex = true;
+        old.apps.workbuddy = was_enabled;
+        state.db.save_mcp_server(&old).unwrap();
+        let mut server = old.clone();
+        server.apps.codex = false;
+        server.apps.workbuddy = !was_enabled;
+        let request = UserConfigWrite::McpUpsert {
+            server,
+            create_only: false,
+        };
+        assert!(matches!(
+            request.apply(&state, None),
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+        assert_eq!(fs::read_to_string(&codex).unwrap(), prior);
+        assert_eq!(
+            json!(state.db.get_mcp_server("managed").unwrap()),
+            json!(old)
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn prefs499_existing_editor_preserves_residual_files_when_installation_is_unknown() {
+    let (_home, state) = setup();
+    let path = mcp::live_config_path(McpTargetId::WorkBuddy).unwrap();
+    let prior = r#"{"mcpServers":{"managed":{"command":"first"}}}"#;
+    config::write_text_file(&path, prior).unwrap();
+    let mut old = preference_server();
+    old.apps.workbuddy = true;
+    state.db.save_mcp_server(&old).unwrap();
+    let mut server = old.clone();
+    server.server["command"] = json!("second");
+    let request = UserConfigWrite::McpUpsert {
+        server: server.clone(),
+        create_only: false,
+    };
+    request.apply(&state, None).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), prior);
+    assert_eq!(
+        json!(state.db.get_mcp_server("managed").unwrap()),
+        json!(server)
+    );
+}

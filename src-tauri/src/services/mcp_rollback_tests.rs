@@ -1341,3 +1341,47 @@ fn review_499_restart_before_first_mutation_requires_a_new_preview_without_repla
     seed(&path, "# outside\n");
     assert_eq!(current()["receipt"]["state"], "pending_verification");
 }
+
+#[test]
+#[serial_test::serial]
+fn review_499_contended_assignment_has_a_durable_unwritten_receipt() {
+    use crate::services::{
+        batch_toggle::recorded::{lookup, Request},
+        change_snapshot::receipts::ItemState,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# prior\n");
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    let mut request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![operation(Codex, true, None)],
+        preconfigure_only: false,
+    };
+    let ticket = request.preview(&state).unwrap();
+    let before = snapshot_ids();
+    let writer = crate::services::change_snapshot::assignment_lease().unwrap();
+    let blocked = request.execute(&state, &ticket);
+    drop(writer);
+    let receipt = blocked.unwrap();
+    assert_eq!(receipt.state, ItemState::Failed);
+    let restarted = AppState::new(state.db.clone());
+    assert_eq!(
+        lookup(&restarted, &request.operation_id, true)
+            .unwrap()
+            .unwrap()["receipt"]["state"],
+        "failed"
+    );
+    assert_eq!(request.execute(&restarted, &ticket).unwrap(), receipt);
+    assert_eq!(snapshot_ids(), before);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# prior\n");
+    request.operation_id = uuid::Uuid::new_v4().to_string();
+    let fresh = request.preview(&restarted).unwrap();
+    assert_eq!(
+        request.execute(&restarted, &fresh).unwrap().state,
+        ItemState::Confirmed
+    );
+}
