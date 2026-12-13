@@ -229,6 +229,7 @@ fn missing_bindings_and_variables_are_reported_without_disclosing_references() {
 #[test]
 #[serial_test::serial]
 fn mismatched_definitions_and_unresolved_ledger_writes_are_never_accepted() {
+    let _omp = crate::omp_config::test_support::TestOmpEnv::new();
     fixture(|db, source| {
         register(db, source, tenant());
         let mut different = source.clone();
@@ -433,6 +434,115 @@ fn only_the_validated_image_extension_is_codex_local() {
             let result = inspect(db, None, Codex, ID, ENDPOINT);
             assert_eq!(result.summary.blocker, expected);
             assert_eq!(result.can_write_direct(), expected.is_none());
+        }
+    });
+}
+
+fn omp_fixture(f: impl FnOnce(&Database, &std::path::Path)) {
+    fixture(|db, _| {
+        let home = tempfile::tempdir_in(crate::config::get_home_dir()).unwrap();
+        let path = home.path().join(".omp/profiles/team/agent/models.yaml");
+        let _env = crate::omp_config::test_support::TestOmpEnv::with_input(
+            home,
+            None,
+            Some("team"),
+            None,
+            None,
+            None,
+        );
+        f(db, &path);
+    });
+}
+
+fn omp_observation(db: &Database, side: HeaderSide, id: &str) -> HeaderProjection {
+    use BatchSetupTargetId::{Claude, Omp};
+    match side {
+        HeaderSide::Source => inspect_origin(db, Some((Omp, id, None)), Claude, "dest", ENDPOINT),
+        HeaderSide::Target => inspect(db, None, Omp, id, ENDPOINT),
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn omp_source_headers_cannot_be_omitted() {
+    check_omp_headers(HeaderSide::Source);
+}
+
+#[test]
+#[serial_test::serial]
+fn omp_existing_target_headers_cannot_follow_a_replacement_endpoint() {
+    check_omp_headers(HeaderSide::Target);
+}
+
+fn check_omp_headers(side: HeaderSide) {
+    omp_fixture(|db, path| {
+        let observe = |id| omp_observation(db, side, id);
+        let prefix = "providers:\n  demo: {models: [{id: plain}]}\n  fyagent-demo:\n    baseUrl: https://old.invalid/v1\n";
+        put_live(path, &format!("{prefix}    models: [{{id: first}}]"));
+        let before = observe("fyagent-demo");
+        assert!(before.can_write_direct());
+        for fields in [
+            "headers: {X-Route: synthetic-private}\n    models: [{id: first}]",
+            "models: [{id: first}, {id: second, headers: {X-Route: synthetic-private}}]",
+        ] {
+            let yaml = format!("{prefix}    {fields}");
+            put_live(path, &yaml);
+            let blocked = observe("fyagent-demo");
+            assert!(!blocked.can_write_direct());
+            assert_eq!(blocked.summary.blocker, Some(HeaderCode::ExternalConflict));
+            assert_eq!(
+                blocked.summary.has_custom_headers,
+                side == HeaderSide::Source
+            );
+            assert_eq!(blocked.summary.rows.len(), 1);
+            let row = &blocked.summary.rows[0];
+            assert_eq!(row.side, side);
+            assert_eq!(row.name, "x-route");
+            assert_eq!(row.kind, HeaderKind::External);
+            assert!(row.sensitive);
+            assert_eq!(row.action, HeaderAction::Conflict);
+            assert_eq!(
+                before.source_fingerprint != blocked.source_fingerprint,
+                side == HeaderSide::Source
+            );
+            assert_eq!(
+                before.target_fingerprint != blocked.target_fingerprint,
+                side == HeaderSide::Target
+            );
+            assert!(!serde_json::to_string(&blocked.summary)
+                .unwrap()
+                .contains("synthetic-private"));
+            assert!(observe("demo").can_write_direct());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), yaml);
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn omp_missing_source_or_ambiguous_yaml_does_not_grant_a_headerless_write() {
+    omp_fixture(|db, path| {
+        let observe = |side| omp_observation(db, side, "demo");
+        assert!(observe(HeaderSide::Target).can_write_direct());
+        assert!(!path.parent().unwrap().exists());
+        assert!(!observe(HeaderSide::Source).can_write_direct());
+        for yaml in [
+            "providers: {demo: {headers: synthetic-private}}",
+            "providers: {demo: {models: [{id: m, headers: [synthetic-private]}]}}",
+            "providers: {demo: {models: {m: {headers: {X: synthetic-private}}}}}",
+            "providers: {demo: {<<: {headers: {X: synthetic-private}}}}",
+            "providers: {demo: {headers: {}, headers: {X: synthetic-private}}}",
+            "providers: {demo: [synthetic-private]}",
+            "providers: {demo: {}}\n---\nproviders: {demo: {headers: {X: synthetic-private}}}",
+        ] {
+            put_live(path, yaml);
+            for side in [HeaderSide::Source, HeaderSide::Target] {
+                let result = observe(side);
+                assert!(!result.can_write_direct());
+                assert!(!serde_json::to_string(&result.summary)
+                    .unwrap()
+                    .contains("synthetic-private"));
+            }
         }
     });
 }
