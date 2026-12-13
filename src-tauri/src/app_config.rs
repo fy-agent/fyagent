@@ -830,14 +830,19 @@ impl MultiAppConfig {
             return Ok(config);
         }
 
-        // 尝试读取文件
         let content =
             std::fs::read_to_string(&config_path).map_err(|e| AppError::io(&config_path, e))?;
+        Self::decode_legacy(&content)
+    }
 
+    /// Decode into an in-memory candidate. The original must remain untouched
+    /// until the host has successfully published the complete database.
+    pub(crate) fn decode_legacy(content: &str) -> Result<Self, AppError> {
+        let config_path = get_app_config_path();
         // 先解析为 Value，以便严格判定是否为 v1 结构；
         // 满足：顶层同时包含 providers(object) + current(string)，且不包含 version/apps/mcp 关键键，即视为 v1
         let value: serde_json::Value =
-            serde_json::from_str(&content).map_err(|e| AppError::json(&config_path, e))?;
+            serde_json::from_str(content).map_err(|e| AppError::json(&config_path, e))?;
         let is_v1 = value.as_object().is_some_and(|map| {
             let has_providers = map.get("providers").map(|v| v.is_object()).unwrap_or(false);
             let has_current = map.get("current").map(|v| v.is_string()).unwrap_or(false);
@@ -860,65 +865,29 @@ impl MultiAppConfig {
         // 解析 v2 结构
         let mut config: Self =
             serde_json::from_value(value).map_err(|e| AppError::json(&config_path, e))?;
-        let mut updated = false;
-
         if !has_skills_in_config {
-            let skills_path = get_app_config_dir().join("skills.json");
-            if skills_path.exists() {
-                match std::fs::read_to_string(&skills_path) {
-                    Ok(content) => match serde_json::from_str::<SkillStore>(&content) {
-                        Ok(store) => {
-                            config.skills = store;
-                            updated = true;
-                            log::info!("已从旧版 skills.json 导入 Claude Skills 配置");
-                        }
-                        Err(e) => {
-                            log::warn!("解析旧版 skills.json 失败: {e}");
-                        }
-                    },
-                    Err(e) => {
-                        log::warn!("读取旧版 skills.json 失败: {e}");
-                    }
+            let path = get_app_config_dir().join("skills.json");
+            match std::fs::read_to_string(&path) {
+                Ok(s) => {
+                    config.skills =
+                        serde_json::from_str(&s).map_err(|e| AppError::json(&path, e))?
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(AppError::io(&path, e)),
             }
         }
-
-        // 确保 gemini 应用存在（兼容旧配置文件）
-        if !config.apps.contains_key("gemini") {
-            config
-                .apps
-                .insert("gemini".to_string(), ProviderManager::default());
-            updated = true;
+        config.apps.entry("gemini".to_owned()).or_default();
+        config.migrate_mcp_to_unified()?;
+        config.maybe_auto_import_prompts_for_existing_config()?;
+        if let Some(old) = config.claude_common_config_snippet.take() {
+            let current = &mut config.common_config_snippets.claude;
+            if current.as_ref().is_some_and(|new| *new != old) {
+                return Err(AppError::Config(
+                    "旧配置里有两份不同的 Claude 通用配置，请核对后再重试。".into(),
+                ));
+            }
+            *current = Some(old);
         }
-
-        // 执行 MCP 迁移（v3.6.x → v3.7.0）
-        let migrated = config.migrate_mcp_to_unified()?;
-        if migrated {
-            log::info!("MCP 配置已迁移到 v3.7.0 统一结构，保存配置...");
-            updated = true;
-        }
-
-        // 对于已经存在的配置文件，如果此前版本还没有 Prompt 功能，
-        // 且 prompts 仍然是空的，则尝试自动导入现有提示词文件。
-        let imported_prompts = config.maybe_auto_import_prompts_for_existing_config()?;
-        if imported_prompts {
-            updated = true;
-        }
-
-        // 迁移通用配置片段：claude_common_config_snippet → common_config_snippets.claude
-        if let Some(old_claude_snippet) = config.claude_common_config_snippet.take() {
-            log::info!(
-                "迁移通用配置：claude_common_config_snippet → common_config_snippets.claude"
-            );
-            config.common_config_snippets.claude = Some(old_claude_snippet);
-            updated = true;
-        }
-
-        if updated {
-            log::info!("配置结构已更新（包括 MCP 迁移或 Prompt 自动导入），保存配置...");
-            config.save()?;
-        }
-
         Ok(config)
     }
 
@@ -1103,52 +1072,45 @@ impl MultiAppConfig {
     /// 3. 生成统一的 McpServer 结构，标记应用到哪些客户端
     /// 4. 清空旧的分应用配置
     pub fn migrate_mcp_to_unified(&mut self) -> Result<bool, AppError> {
-        // 检查是否已经是新结构
-        if self.mcp.servers.is_some() {
-            log::debug!("MCP 配置已是统一结构，跳过迁移");
+        if !self.mcp.claude_desktop.is_empty() || !self.mcp.openclaw.is_empty() {
+            return Err(AppError::Config(
+                "旧配置包含暂不支持的工具分配，请先在原版本里核对。".into(),
+            ));
+        }
+        let legacy = [
+            (AppType::Claude, &self.mcp.claude),
+            (AppType::Codex, &self.mcp.codex),
+            (AppType::Gemini, &self.mcp.gemini),
+            (AppType::GrokBuild, &self.mcp.grokbuild),
+            (AppType::OpenCode, &self.mcp.opencode),
+            (AppType::Hermes, &self.mcp.hermes),
+        ];
+        if self.mcp.servers.is_some() && legacy.iter().all(|(_, config)| config.is_empty()) {
             return Ok(false);
         }
-
-        log::info!("检测到旧版 MCP 配置格式，开始迁移到 v3.7.0 统一结构...");
-
-        let mut unified_servers: HashMap<String, McpServer> = HashMap::new();
-        let mut conflicts = Vec::new();
-
-        // 收集所有应用的 MCP
-        for app in [
-            AppType::Claude,
-            AppType::Codex,
-            AppType::Gemini,
-            AppType::OpenCode,
-        ] {
-            let old_servers = match app {
-                AppType::Claude => &self.mcp.claude.servers,
-                AppType::ClaudeDesktop => continue, // Claude Desktop 3P profiles don't use MCP here
-                AppType::Codex => &self.mcp.codex.servers,
-                AppType::Gemini => &self.mcp.gemini.servers,
-                AppType::GrokBuild => continue,
-                AppType::OpenCode => &self.mcp.opencode.servers,
-                AppType::OpenClaw => continue, // OpenClaw MCP is still in development, skip
-                AppType::Hermes => continue,   // Hermes didn't exist in v3.6.x, skip
-            };
-
-            for (id, entry) in old_servers {
-                let enabled = entry
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-
+        let mut unified_servers = self.mcp.servers.clone().unwrap_or_default();
+        for (app, config) in legacy {
+            for (id, entry) in &config.servers {
+                let invalid =
+                    || AppError::Config("旧配置的工具内容不完整，请在原版本中核对后重试。".into());
+                let server = entry
+                    .get("server")
+                    .filter(|v| v.is_object())
+                    .ok_or_else(invalid)?;
+                let enabled = match entry.get("enabled") {
+                    Some(v) => v.as_bool().ok_or_else(invalid)?,
+                    None => true,
+                };
                 if let Some(existing) = unified_servers.get_mut(id) {
-                    // 该 ID 已存在，合并 apps 字段
-                    existing.apps.set_enabled_for(&app, enabled);
-
-                    // 检测配置冲突（同 ID 但配置不同）
-                    if existing.server != *entry.get("server").unwrap_or(&serde_json::json!({})) {
-                        conflicts.push(format!(
-                            "MCP '{id}' 在 {} 和之前的应用中配置不同，将使用首次遇到的配置",
-                            app.as_str()
+                    let conflicting_assignment = self.mcp.servers.as_ref().is_some_and(|all| {
+                        all.contains_key(id) && existing.apps.is_enabled_for(&app) != enabled
+                    });
+                    if existing.server != *server || conflicting_assignment {
+                        return Err(AppError::Config(
+                            "同名工具的配置或启用状态不一致。请在旧版中核对并为不同工具改名后重试。".into()
                         ));
                     }
+                    existing.apps.set_enabled_for(&app, enabled);
                 } else {
                     // 首次遇到该 MCP，创建新条目
                     let name = entry
@@ -1157,10 +1119,7 @@ impl MultiAppConfig {
                         .unwrap_or(id)
                         .to_string();
 
-                    let server = entry
-                        .get("server")
-                        .cloned()
-                        .unwrap_or(serde_json::json!({}));
+                    let server = server.clone();
 
                     let description = entry
                         .get("description")
@@ -1207,32 +1166,10 @@ impl MultiAppConfig {
             }
         }
 
-        // 记录冲突警告
-        if !conflicts.is_empty() {
-            log::warn!("MCP 迁移过程中检测到配置冲突：");
-            for conflict in &conflicts {
-                log::warn!("  - {conflict}");
-            }
-        }
-
-        log::info!(
-            "MCP 迁移完成，共迁移 {} 个服务器{}",
-            unified_servers.len(),
-            if !conflicts.is_empty() {
-                format!("（存在 {} 个冲突）", conflicts.len())
-            } else {
-                String::new()
-            }
-        );
-
-        // 替换为新结构
-        self.mcp.servers = Some(unified_servers);
-
-        // 清空旧的分应用配置
-        self.mcp.claude = McpConfig::default();
-        self.mcp.codex = McpConfig::default();
-        self.mcp.gemini = McpConfig::default();
-
+        self.mcp = McpRoot {
+            servers: Some(unified_servers),
+            ..McpRoot::default()
+        };
         Ok(true)
     }
 }

@@ -77,7 +77,10 @@ fn mcp_target_column(target: &McpTargetId) -> &'static str {
     }
 }
 
-fn save_mcp_server_on(conn: &Connection, server: &McpServer) -> Result<(), AppError> {
+pub(in crate::database) fn save_mcp_server_on(
+    conn: &Connection,
+    server: &McpServer,
+) -> Result<(), AppError> {
     let server_config = serde_json::to_string(&server.server)
         .map_err(|e| AppError::Database(format!("Failed to serialize server config: {e}")))?;
     let tags = serde_json::to_string(&server.tags)
