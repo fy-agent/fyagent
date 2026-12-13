@@ -64,7 +64,7 @@ async fn exchange_tls(
         assert_eq!(tls.get_ref().1.server_name(), Some(name));
         respond(tls, name, packets).await
     };
-    tokio::join!(
+    let (observation, requests) = tokio::join!(
         probe_via(
             &server,
             Some(&digest),
@@ -79,7 +79,8 @@ async fn exchange_tls(
             roots
         ),
         serve
-    )
+    );
+    (observation.report, requests)
 }
 
 #[tokio::test(start_paused = true)]
@@ -263,7 +264,7 @@ async fn no_connection_for_empty_mixed_special_or_unbounded_answers() {
         (vec![good, "1.1.1.1:80".parse().unwrap()], UnsupportedSource),
         (vec![good; 65], UnsupportedSource),
     ] {
-        let report = probe_via(
+        let Observation { report, .. } = probe_via(
             &s,
             Some(&approved),
             |_| async { Ok(answers) },
@@ -278,7 +279,7 @@ async fn no_connection_for_empty_mixed_special_or_unbounded_answers() {
 #[tokio::test(start_paused = true)]
 async fn late_resolution_cannot_start_a_connection() {
     let s = remote(NAME);
-    let report = probe_via(
+    let Observation { report, .. } = probe_via(
         &s,
         Some(&source_digest(&s)),
         |_| async {
@@ -300,7 +301,7 @@ async fn peer_drift_aborts_before_tls_and_dns_shares_the_overall_deadline() {
     for drift in [true, false] {
         let (client, mut peer) = duplex(8192);
         let start = tokio::time::Instant::now();
-        let report = probe_via(
+        let Observation { report, .. } = probe_via(
             &s,
             Some(&approved),
             |_| async {

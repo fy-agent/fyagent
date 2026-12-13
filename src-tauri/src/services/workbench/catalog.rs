@@ -14,6 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod selection;
+pub(super) use selection::Selection;
+
 const LIMITS: Limits = Limits {
     project: 8192,
     global: 32768,
@@ -33,6 +36,8 @@ pub(crate) struct Probe {
 struct Row {
     project: String,
     report: ProbeReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    descriptions: Option<selection::Descriptions>,
     previous_verified: Option<(String, String)>,
     drift: bool,
     #[serde(default)]
@@ -337,7 +342,7 @@ impl Workspace {
             return Err(Stale);
         }
         let handle = tokio::runtime::Handle::try_current().map_err(|_| Unavailable)?;
-        let report = tokio::task::block_in_place(|| {
+        let list::Observation { report, captured } = tokio::task::block_in_place(|| {
             handle.block_on(list::probe_saved(&server, Some(digest)))
         });
         let fresh = self
@@ -385,6 +390,7 @@ impl Workspace {
         rows.push(Row {
             project,
             report,
+            descriptions: captured.and_then(selection::Descriptions::from_probe),
             drift,
             previous_verified: latest.or(prior),
             superseded: false,

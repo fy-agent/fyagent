@@ -14,6 +14,8 @@ pub(crate) struct InspectRequest {
     pub source_revision: String,
     pub excluded_ids: BTreeSet<Uuid>,
     pub prefer_project: BTreeSet<String>,
+    #[serde(default)]
+    pub tool_ids: Vec<Uuid>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -26,9 +28,18 @@ pub(crate) struct Approval {
     pub digest: String,
     pub excluded_ids: BTreeSet<Uuid>,
     pub prefer_project: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_ids: Vec<Uuid>,
+}
+
+pub(super) struct TaskInput {
+    pub instructions: Option<String>,
+    pub schemas: Vec<String>,
 }
 
 struct Plan {
+    tools: catalog::Selection,
+    authority: Option<Uuid>,
     view: Value,
     digest: String,
     instructions: Option<String>,
@@ -104,7 +115,12 @@ impl Workspace {
             None
         };
         let bytes = req.prompt_text.len() + instructions.as_ref().map_or(0, String::len);
-        let too_large = bytes > 65536;
+        // A missing local catalogue must not prevent a plain text task.
+        let tools = match self.task_tools(&req.tool_ids, team.stamp) {
+            Err(_) if req.tool_ids.is_empty() => catalog::Selection::default(),
+            result => result?,
+        };
+        let too_large = bytes + tools.tokens > 65536 || tools.over_budget();
         let blocked = blocked || too_large;
         let instructions = instructions.filter(|_| !blocked);
         let digest = format!(
@@ -127,6 +143,7 @@ impl Workspace {
                 .map_err(|_| Storage)?
             )
         );
+        let digest = tools.bind(digest)?;
         let redacted = sensitive
             .then(|| {
                 req.prompt_text
@@ -142,8 +159,10 @@ impl Workspace {
                     .join("\n")
             })
             .filter(|s| !privacy::sensitive(s));
-        let view = json!({"digest":digest,"sourceRevision":source.revision,"agentId":"codex","modelLabel":source.model_id,"billingDisclosure":source.billing_disclosure,"estimatedTokens":bytes.div_ceil(3),"toolTokens":0,"memories":memories,"conflicts":inspection.conflicts,"sensitive":sensitive,"redactedPrompt":redacted,"blocked":blocked,"tooLarge":too_large});
+        let view = json!({"digest":digest,"sourceRevision":source.revision,"agentId":"codex","modelLabel":source.model_id,"billingDisclosure":source.billing_disclosure,"estimatedTokens":bytes.div_ceil(3)+tools.tokens,"toolTokens":tools.tokens,"availableTools":tools.options,"memories":memories,"conflicts":inspection.conflicts,"sensitive":sensitive,"redactedPrompt":redacted,"blocked":blocked,"tooLarge":too_large});
         Ok(Plan {
+            tools,
+            authority: team.stamp,
             view,
             digest,
             instructions,
@@ -161,7 +180,17 @@ impl Workspace {
         revision: &str,
         approval: Option<&Approval>,
     ) -> Result<Option<String>> {
+        Ok(self.task_input(text, revision, approval)?.instructions)
+    }
+
+    pub(super) fn task_input(
+        &self,
+        text: &str,
+        revision: &str,
+        approval: Option<&Approval>,
+    ) -> Result<TaskInput> {
         let req = InspectRequest {
+            tool_ids: approval.map(|a| a.tool_ids.clone()).unwrap_or_default(),
             prompt_text: text.to_owned(),
             source_revision: revision.to_owned(),
             excluded_ids: approval.map(|a| a.excluded_ids.clone()).unwrap_or_default(),
@@ -179,7 +208,10 @@ impl Workspace {
         match approval {
             Some(approved) if plan.digest != approved.digest => Err(Stale),
             None if plan.has_options => Err(Stale),
-            _ => Ok(plan.instructions),
+            _ => Ok(TaskInput {
+                instructions: plan.instructions,
+                schemas: plan.tools.authorize(self, &plan.digest, plan.authority)?,
+            }),
         }
     }
 }

@@ -334,6 +334,12 @@ fn evaluate(reviewed: Option<&Snapshot>, live: &Live<'_>) -> Result<(), Denied> 
     combination(live)
 }
 
+/// Check visibility of a description without creating any permission.
+pub(crate) fn can_preview_schema(live: &Live<'_>) -> bool {
+    matches!(live.current.operation, Operation::LoadSchema(_))
+        && evaluate(Some(live.current), live).is_ok()
+}
+
 pub(crate) fn approve(
     first: Option<Confirmation<'_>>,
     second: Option<Confirmation<'_>>,

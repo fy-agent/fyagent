@@ -1046,3 +1046,79 @@ async fn catalog514_tool_only_ban_allows_readonly_connect_without_granting_tool_
         Err(policy::Denied::TeamBan)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn catalog514_only_reviewed_descriptions_reach_user_input_without_tool_permissions() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (model, mut seen) = super::super::tests::server().await;
+    let w = workspace(&model);
+    let source = w.source().unwrap().unwrap().selection().revision;
+    let host = Host::default();
+    let (url, _, hits, mut rx) = loopback_catalog_fixture().await;
+    save_http_server(&w, "fixture", &url);
+    let probe = || {
+        let ticket = ticket_of(&w.catalog(&host, "fixture").unwrap());
+        probe_on(&w, &host, "fixture", ticket, true).unwrap();
+    };
+    probe();
+    drain_readonly_probe_exchange(&mut rx);
+    let inspect = |ids: Value| {
+        w.inspect_context(serde_json::from_value(json!({
+        "promptText":"列出字段","sourceRevision":source,"excludedIds":[],"preferProject":[],"toolIds":ids
+    })).unwrap()).unwrap()
+    };
+    let submit = |context| {
+        w.submit(
+            main_focus(),
+            Submission {
+                request_id: Uuid::new_v4(),
+                prompt_text: "列出字段".into(),
+                source_revision: source.clone(),
+                explicit_user_dispatch: true,
+                context,
+                interactive_at_ms: now(),
+                environment: delivery::Environment::Ready,
+            },
+        )
+    };
+    let plain = inspect(json!([]));
+    assert!(submit(None).is_ok());
+    let body = seen.try_recv().unwrap();
+    assert_eq!(body["input"], "列出字段");
+    assert!(!body.to_string().contains("private-fixture-marker"));
+    let first = &plain["availableTools"][0]["id"];
+    let picked = inspect(json!([first]));
+    let schema = picked["availableTools"][0]["schema"].as_str().unwrap();
+    let approval = || {
+        serde_json::from_value(json!({
+            "digest":picked["digest"],"toolIds":[first],"excludedIds":[],"preferProject":[]
+        }))
+        .unwrap()
+    };
+    assert!(submit(Some(approval())).is_ok());
+    let body = seen.try_recv().unwrap();
+    assert_eq!(body["input"][0]["role"], "user");
+    let content = &body["input"][0]["content"];
+    assert_eq!(content[0]["type"], "input_text");
+    assert!(content[0]["text"].as_str().unwrap().contains(schema));
+    assert_eq!(content[1], json!({"type":"input_text","text":"列出字段"}));
+    assert!(!body.to_string().contains("second"));
+    assert!(!body.to_string().contains(&url));
+    for field in [
+        "instructions",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+    ] {
+        assert!(body.get(field).is_none());
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    // Even an identical new probe represents a different review.
+    probe();
+    drain_readonly_probe_exchange(&mut rx);
+    assert!(submit(Some(approval())).is_err());
+    assert!(seen.try_recv().is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 8);
+}

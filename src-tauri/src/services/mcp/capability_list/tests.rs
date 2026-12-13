@@ -18,6 +18,7 @@ where
         https::roots,
     )
     .await
+    .report
 }
 
 const BASE: &str = "http://127.0.0.1:31456/mcp";
@@ -409,7 +410,7 @@ async fn rejects_invalid_handshake_and_ambiguous_schema_members() {
 async fn only_canonical_loopback_routes_are_eligible_even_when_explicitly_bound() {
     let mut s = fixture();
     unknown(
-        &probe_saved(&s, None).await,
+        &probe_saved(&s, None).await.report,
         UnknownReason::ApprovalRequired,
     );
     let first = source_digest(&s);

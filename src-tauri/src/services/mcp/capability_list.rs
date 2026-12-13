@@ -77,17 +77,29 @@ pub(crate) struct ProbeReport {
     pub(crate) unknown_reason: Option<UnknownReason>,
 }
 
+/// Native-only probe output. Only the report may cross the renderer boundary.
+pub(crate) struct Observation {
+    pub report: ProbeReport,
+    pub captured: Option<Captured>,
+}
+
+pub(crate) struct Captured {
+    pub version: String,
+    pub tools: Vec<Value>,
+}
+
 struct Catalog {
+    captured: Captured,
     count: u32,
     names_digest: String,
     digest: String,
     bytes: u32,
 }
 
-impl ProbeReport {
+impl Observation {
     fn from_result(server: &McpServer, result: Result<Catalog>) -> Self {
         let catalog = result.as_ref().ok();
-        Self {
+        let report = ProbeReport {
             target_id: server.id.clone(),
             source_digest: source_digest(server),
             tool_names_digest: catalog.map(|c| c.names_digest.clone()),
@@ -100,10 +112,16 @@ impl ProbeReport {
             schema_bytes: catalog.map(|c| c.bytes),
             estimator_version: ESTIMATOR_VERSION.into(),
             verified_at: chrono::Utc::now().timestamp_millis(),
-            unknown_reason: result.err(),
+            unknown_reason: result.as_ref().err().copied(),
+        };
+        Self {
+            report,
+            captured: result.ok().map(|c| c.captured),
         }
     }
+}
 
+impl ProbeReport {
     /// Validate the accounting invariants of a previously authenticated complete report.
     pub(super) fn verified_cost(&self) -> Option<u64> {
         let count = self.tool_count? as usize;
@@ -232,7 +250,7 @@ fn catalog_route(server: &McpServer) -> Result<Route<'_>> {
 
 /// The caller checks the explicit probe gesture and policy, fetches the saved row
 /// and supplies its previously approved native binding. Renderer input is never a grant.
-pub(crate) async fn probe_saved(server: &McpServer, approved_digest: Option<&str>) -> ProbeReport {
+pub(crate) async fn probe_saved(server: &McpServer, approved_digest: Option<&str>) -> Observation {
     probe_via(
         server,
         approved_digest,
@@ -254,7 +272,7 @@ async fn probe_via<R, Answers, F, Fut, S>(
     resolve: R,
     dial: F,
     roots: fn() -> rustls::RootCertStore,
-) -> ProbeReport
+) -> Observation
 where
     R: FnOnce(String) -> Answers,
     Answers: Future<Output = io::Result<Vec<SocketAddr>>>,
@@ -295,7 +313,7 @@ where
         .await
         .unwrap_or(Err(Timeout));
     // An immediately ready future can finish in the same poll as the timer.
-    ProbeReport::from_result(server, before(end).and(result))
+    Observation::from_result(server, before(end).and(result))
 }
 
 fn before(end: tokio::time::Instant) -> Result<()> {
@@ -395,7 +413,14 @@ async fn collect(mut channel: wire::Channel) -> Result<Catalog> {
         let mut digest = Sha256::new();
         digest.update(json!([VERSION, name, version]).to_string());
         digest.update(&encoded);
+        let Value::Array(tools) = catalogue else {
+            return Err(InvalidResponse);
+        };
         return Ok(Catalog {
+            captured: Captured {
+                version: version.to_owned(),
+                tools,
+            },
             count,
             names_digest,
             digest: format!("{:x}", digest.finalize()),
