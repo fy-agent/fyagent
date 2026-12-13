@@ -127,6 +127,8 @@ pub struct ProviderPublicSummaryResult {
     current_id: String,
     write_targets: Vec<QuickSetupWriteTarget>,
     live: ProviderLiveSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_revision: Option<String>,
 }
 
 const PROVIDER_PUBLIC_SUMMARY_UNAVAILABLE: &str = "Provider public summary is unavailable";
@@ -637,7 +639,7 @@ fn build_provider_public_summary_result(
         targets_unreadable = true;
         Vec::new()
     });
-    let live = if targets_unreadable {
+    let mut live = if targets_unreadable {
         ProviderLiveSummary::unreadable(app_type, None)
     } else {
         live_summary::observe(app_type, &write_targets, &known_credentials)
@@ -646,6 +648,7 @@ fn build_provider_public_summary_result(
         providers,
         current_id,
         write_targets,
+        recovery_revision: live.recovery_revision.take(),
         live,
     })
 }
