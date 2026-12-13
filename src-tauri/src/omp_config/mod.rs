@@ -26,6 +26,8 @@ use std::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
+mod headers;
+pub(crate) use headers::observe_header_names;
 mod yaml_patch;
 use yaml_patch::{parse_yaml_strict, patch_default_model_in_yaml, patch_provider_in_yaml};
 

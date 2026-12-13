@@ -229,8 +229,7 @@ fn missing_bindings_and_variables_are_reported_without_disclosing_references() {
 #[test]
 #[serial_test::serial]
 fn mismatched_definitions_and_unresolved_ledger_writes_are_never_accepted() {
-    let _omp = crate::omp_config::test_support::TestOmpEnv::new();
-    fixture(|db, source| {
+    omp_fixture(|db, source, _| {
         register(db, source, tenant());
         let mut different = source.clone();
         different.name.push_str("-different");
@@ -438,8 +437,8 @@ fn only_the_validated_image_extension_is_codex_local() {
     });
 }
 
-fn omp_fixture(f: impl FnOnce(&Database, &std::path::Path)) {
-    fixture(|db, _| {
+fn omp_fixture(f: impl FnOnce(&Database, &Provider, &std::path::Path)) {
+    fixture(|db, source| {
         let home = tempfile::tempdir_in(crate::config::get_home_dir()).unwrap();
         let path = home.path().join(".omp/profiles/team/agent/models.yaml");
         let _env = crate::omp_config::test_support::TestOmpEnv::with_input(
@@ -450,7 +449,7 @@ fn omp_fixture(f: impl FnOnce(&Database, &std::path::Path)) {
             None,
             None,
         );
-        f(db, &path);
+        f(db, source, &path);
     });
 }
 
@@ -475,7 +474,7 @@ fn omp_existing_target_headers_cannot_follow_a_replacement_endpoint() {
 }
 
 fn check_omp_headers(side: HeaderSide) {
-    omp_fixture(|db, path| {
+    omp_fixture(|db, _, path| {
         let observe = |id| omp_observation(db, side, id);
         let prefix = "providers:\n  demo: {models: [{id: plain}]}\n  fyagent-demo:\n    baseUrl: https://old.invalid/v1\n";
         put_live(path, &format!("{prefix}    models: [{{id: first}}]"));
@@ -515,17 +514,22 @@ fn check_omp_headers(side: HeaderSide) {
             assert!(observe("demo").can_write_direct());
             assert_eq!(std::fs::read_to_string(path).unwrap(), yaml);
         }
+        // models.yml takes priority over the stale models.yaml sibling.
+        put_live(&path.with_extension("yml"), prefix);
+        assert!(observe("fyagent-demo").can_write_direct());
     });
 }
 
 #[test]
 #[serial_test::serial]
 fn omp_missing_source_or_ambiguous_yaml_does_not_grant_a_headerless_write() {
-    omp_fixture(|db, path| {
+    omp_fixture(|db, _, path| {
         let observe = |side| omp_observation(db, side, "demo");
         assert!(observe(HeaderSide::Target).can_write_direct());
         assert!(!path.parent().unwrap().exists());
         assert!(!observe(HeaderSide::Source).can_write_direct());
+        put_live(&path.with_extension("json"), "{}");
+        assert!(!observe(HeaderSide::Target).can_write_direct());
         for yaml in [
             "providers: {demo: {headers: synthetic-private}}",
             "providers: {demo: {models: [{id: m, headers: [synthetic-private]}]}}",

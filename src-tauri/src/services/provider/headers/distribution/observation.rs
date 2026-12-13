@@ -122,6 +122,13 @@ pub(super) fn read_provider(
                 native_headers(facts, config)?;
             }
         }
+        if app == BatchSetupTargetId::Omp {
+            let found = crate::omp_config::observe_header_names(id, |name| facts.external(name))
+                .map_err(|_| HeaderCode::ExternalConflict)?;
+            if !found && facts.side == HeaderSide::Source {
+                return Err(HeaderCode::Stale.into());
+            }
+        }
         if app == BatchSetupTargetId::Opencode {
             let path = crate::opencode_config::try_get_opencode_config_path()
                 .map_err(|_| HeaderCode::Storage)?;

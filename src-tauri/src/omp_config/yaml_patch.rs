@@ -15,7 +15,10 @@ pub(super) fn parse_yaml_strict(content: &str, label: &str) -> Result<(), AppErr
     Ok(())
 }
 
-fn parse_single_root_mapping(content: &str, label: &str) -> Result<YamlMapping, AppError> {
+pub(super) fn parse_single_root_mapping(
+    content: &str,
+    label: &str,
+) -> Result<YamlMapping, AppError> {
     if content.trim().is_empty() {
         return Ok(YamlMapping::new());
     }
