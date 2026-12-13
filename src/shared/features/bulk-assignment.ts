@@ -80,6 +80,7 @@ export interface BulkAssignmentItem {
   apps: Record<string, boolean | undefined>;
   readOnly?: boolean;
   readOnlyTargets?: readonly string[];
+  preconfiguredTargets?: readonly string[];
   /** Optional display source label (e.g. "本地" / "远程"). */
   sourceLabel?: string;
   /** Optional resource kind label override for row context. */
@@ -245,6 +246,7 @@ export interface BatchAssignmentReceiptItem {
   id: string;
   status: BulkAssignmentResultStatus;
   verificationReason?: PendingVerificationReason;
+  verifiedProjection?: boolean;
 }
 
 export interface BatchAssignmentMutationArgs {
@@ -761,6 +763,7 @@ export async function runTrackedBulkAssignmentExecution(
     planToExecute.items,
     planToExecute.target,
     planToExecute.enabled,
+    planToExecute.preconfigureOnly,
   );
   const netChangeItems = preview.entries
     .filter((entry) => entry.state === "net_change")
@@ -1115,12 +1118,30 @@ export function partitionBulkAssignmentTargets<
   };
 }
 
+function assignmentView(
+  items: readonly BulkAssignmentItem[],
+  target: SkillTargetId,
+  preconfigureOnly?: boolean,
+) {
+  if (!preconfigureOnly) return items;
+  return items.map((item) => ({
+    ...item,
+    apps: {
+      ...item.apps,
+      [target]: item.preconfiguredTargets?.includes(target) ?? false,
+    },
+  }));
+}
+
 export function analyzeBulkAssignmentPlan(
   items: readonly BulkAssignmentItem[],
   target: SkillTargetId,
   enabled: boolean,
+  preconfigureOnly = false,
 ): BulkAssignmentPreviewSummary {
-  const resolved = resolveBulkAssignmentItems(items);
+  const resolved = resolveBulkAssignmentItems(
+    assignmentView(items, target, preconfigureOnly),
+  );
   const entries: BulkAssignmentPreviewEntry[] = [];
   let netChangeCount = 0;
   let unchangedCount = 0;
@@ -1731,7 +1752,9 @@ export async function executeBatchAssignmentWithSnapshot(
   ) => Promise<BatchAssignmentMutationResponse>,
   onResult?: (result: BulkAssignmentResult) => void,
 ): Promise<BatchAssignmentOutcome> {
-  const planResolved = resolveBulkAssignmentItems(plan.items);
+  const planResolved = resolveBulkAssignmentItems(
+    assignmentView(plan.items, plan.target, plan.preconfigureOnly),
+  );
   const plannedItems = planResolved.items;
 
   let fresh: BulkAssignmentItem[];
@@ -1763,7 +1786,9 @@ export async function executeBatchAssignmentWithSnapshot(
     };
   }
 
-  const freshResolved = resolveBulkAssignmentItems(fresh);
+  const freshResolved = resolveBulkAssignmentItems(
+    assignmentView(fresh, plan.target, plan.preconfigureOnly),
+  );
   const preConflictedIds = new Set<string>([
     ...planResolved.conflictedIds,
     ...freshResolved.conflictedIds,
@@ -1907,7 +1932,9 @@ export async function executeBatchAssignmentWithSnapshot(
 
     if (!mutateThrew) {
       try {
-        observedAfterResolved = resolveBulkAssignmentItems(await read());
+        observedAfterResolved = resolveBulkAssignmentItems(
+          assignmentView(await read(), plan.target, plan.preconfigureOnly),
+        );
       } catch {
         readbackFailed = true;
         observedAfterResolved = null;
@@ -2026,8 +2053,15 @@ export async function executeBatchAssignmentWithSnapshot(
           }
         } else if (observedConflicted || !observed || !identityValid) {
           status = "conflict";
-        } else if (observedReadOnly) {
-          // Read-only observation takes priority over target value match.
+        } else if (
+          observedReadOnly &&
+          !(
+            receiptItem?.status === "confirmed" &&
+            receiptItem.verifiedProjection &&
+            appsMatchExpected
+          )
+        ) {
+          // A confirmed managed link is read-only for subsequent operations.
           status = "read_only";
         } else if (receiptItem?.status === "unchanged") {
           status = appsMatchExpected ? "unchanged" : "conflict";
@@ -2124,7 +2158,9 @@ export async function reconcilePendingAssignment(
   ) => Promise<BackendOperationReconciliationReceipt | null>,
 ): Promise<BulkAssignmentResult[]> {
   const uniquePendingIds = [...new Set(pendingIds)];
-  const planResolved = resolveBulkAssignmentItems(plan.items);
+  const planResolved = resolveBulkAssignmentItems(
+    assignmentView(plan.items, plan.target, plan.preconfigureOnly),
+  );
   const plannedById = new Map(
     planResolved.items.map((item) => [item.id, item]),
   );
@@ -2154,7 +2190,9 @@ export async function reconcilePendingAssignment(
       ? receipt
       : null;
   const receiptById = validReceipt ? candidateReceiptById : null;
-  const freshResolved = resolveBulkAssignmentItems(await read());
+  const freshResolved = resolveBulkAssignmentItems(
+    assignmentView(await read(), plan.target, plan.preconfigureOnly),
+  );
 
   const verified: BulkAssignmentResult[] = [];
   for (const id of uniquePendingIds) {
@@ -2243,8 +2281,15 @@ export async function reconcilePendingAssignment(
       }
     } else if (!observed || !identityValid) {
       status = "conflict";
-    } else if (observedReadOnly) {
-      // Read-only observation takes priority over target value match.
+    } else if (
+      observedReadOnly &&
+      !(
+        receiptItem?.status === "confirmed" &&
+        receiptItem.verifiedProjection &&
+        appsMatchExpected
+      )
+    ) {
+      // A confirmed managed link is read-only for subsequent operations.
       status = "read_only";
     } else if (receiptItem?.status === "unchanged") {
       status = appsMatchExpected ? "unchanged" : "conflict";
