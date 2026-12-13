@@ -260,6 +260,29 @@ export async function invokeCreateWorkBuddySubscriptionPlan(
 
 export function createExperimentalSubscriptionsPort(): ExperimentalSubscriptionsPort {
   return {
+    async disconnect(target) {
+      if (!isExperimentalSubscriptionTarget(target)) {
+        throw new Error("Invalid experimental subscription target");
+      }
+      let result: unknown;
+      try {
+        result = await invoke<unknown>("disconnect_experimental_subscription", {
+          target,
+        });
+      } catch {
+        throw new Error("Experimental subscription exit was not confirmed");
+      }
+      if (
+        !isRecord(result) ||
+        !hasExactKeys(result, ["disconnected", "restored"]) ||
+        typeof result.disconnected !== "boolean" ||
+        typeof result.restored !== "boolean" ||
+        (result.restored && !result.disconnected)
+      ) {
+        throw new Error("Invalid experimental subscription exit receipt");
+      }
+      return { disconnected: result.disconnected, restored: result.restored };
+    },
     get: async () =>
       parseExperimentalSubscriptionsSnapshot(
         await invoke<unknown>("get_experimental_subscriptions"),

@@ -107,7 +107,15 @@ export interface XaiManagedModelsScope {
   consentId: string;
 }
 
+export interface ExperimentalSubscriptionDisconnectResult {
+  disconnected: boolean;
+  restored: boolean;
+}
+
 export interface ExperimentalSubscriptionsPort {
+  disconnect(
+    target: ExperimentalSubscriptionTarget,
+  ): Promise<ExperimentalSubscriptionDisconnectResult>;
   get(): Promise<ExperimentalSubscriptionsSnapshot>;
   setVisible(visible: boolean): Promise<ExperimentalSubscriptionsSnapshot>;
   accept(

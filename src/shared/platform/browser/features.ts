@@ -246,6 +246,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       get: rejectNativeOnly,
     },
     experimentalSubscriptions: {
+      disconnect: rejectNativeOnly,
       get: rejectNativeOnly,
       setVisible: rejectNativeOnly,
       accept: rejectNativeOnly,

@@ -293,3 +293,55 @@ describe("Experimental subscriptions transport", () => {
     ).rejects.toThrow(NATIVE_ONLY_ERROR);
   });
 });
+
+describe("退出实验性订阅", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+  });
+  it.each(["workbuddy", "codex", "claude", "grokbuild", "opencode"] as const)(
+    "只发送已登记的目标 %s",
+    async (target) => {
+      const ports = await tauriPorts();
+      for (const result of [
+        { disconnected: true, restored: true },
+        { disconnected: true, restored: false },
+        { disconnected: false, restored: false },
+      ]) {
+        invoke.mockResolvedValueOnce(result);
+        await expect(
+          ports.experimentalSubscriptions.disconnect(target),
+        ).resolves.toEqual(result);
+        expect(invoke).toHaveBeenLastCalledWith(
+          "disconnect_experimental_subscription",
+          { target },
+        );
+      }
+      expect(invoke).toHaveBeenCalledTimes(3);
+    },
+  );
+  it("拒绝未知目标、矛盾或夹带秘密的回执，错误不可透传", async () => {
+    const { experimentalSubscriptions: port } = await tauriPorts();
+    for (const bad of ["other", { target: "codex" }, null]) {
+      await expect(port.disconnect(bad as "codex")).rejects.toThrow();
+    }
+    expect(invoke).not.toHaveBeenCalled();
+    for (const bad of [
+      null,
+      {},
+      true,
+      { disconnected: true, restored: 1 },
+      { disconnected: false, restored: true },
+      { disconnected: true, restored: true, token: "private-secret" },
+    ]) {
+      invoke.mockResolvedValueOnce(bad);
+      await expect(port.disconnect("codex")).rejects.toThrow();
+    }
+    invoke.mockRejectedValueOnce(new Error("private-secret"));
+    await expect(port.disconnect("codex")).rejects.not.toThrow(
+      /private-secret/,
+    );
+    await expect(
+      createBrowserFeaturePorts().experimentalSubscriptions.disconnect("codex"),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
+  });
+});
