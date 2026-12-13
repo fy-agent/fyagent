@@ -64,7 +64,8 @@ type Props = {
   onPlanWriting?: (pending: boolean) => void;
   onEndWrite: () => void;
   onUnconfirmed: () => void;
-  onSaved: () => void;
+  onApplyStart?: (planId: string) => void;
+  onSaved: (job: ChangeJobSnapshot) => void;
 };
 
 export function WorkBuddySubscriptionSection(props: Props) {
@@ -568,7 +569,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
             "请保持 FyAgent 运行，并在 WorkBuddy 中检查模型。保存配置不代表对话调用成功。",
         },
       });
-      props.onSaved();
+      props.onSaved(job);
     } catch {
       if (
         mounted.current &&
@@ -831,6 +832,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
               )
             }
             onApplyStart={() => {
+              props.onApplyStart?.(pending.plan.planId);
               attempted.current = true;
               setHasAttemptedApply(true);
             }}

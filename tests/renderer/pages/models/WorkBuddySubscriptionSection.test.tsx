@@ -205,6 +205,7 @@ function setup(
     onBeginWrite: vi.fn(() => true),
     onEndWrite: vi.fn(),
     onUnconfirmed: vi.fn(),
+    onApplyStart: vi.fn(),
     onSaved: vi.fn(),
   };
   const tree = (active: boolean) => (
@@ -490,6 +491,10 @@ describe("WorkBuddy subscription selection, risk gate, and silent snapshot apply
       planDigest: plan.planDigest,
     });
     expect(ports.workbuddy.getSubscriptionSource).toHaveBeenCalledTimes(2);
+    expect(props.onApplyStart).toHaveBeenCalledExactlyOnceWith(plan.planId);
+    expect(props.onSaved).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ planId: plan.planId, status: "succeeded" }),
+    );
     expect(props.onSaved).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     expect(props.onEndWrite).toHaveBeenCalledOnce();

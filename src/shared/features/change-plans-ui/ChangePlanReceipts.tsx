@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Ref } from "react";
 
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
@@ -56,9 +56,15 @@ interface Props {
   operation: ChangePlanOperation;
   active: boolean;
   current?: ChangePlan | ChangeJobSnapshot;
+  buttonRef?: Ref<HTMLButtonElement>;
 }
 
-export function ChangePlanReceipts({ active, operation, current }: Props) {
+export function ChangePlanReceipts({
+  active,
+  operation,
+  current,
+  buttonRef,
+}: Props) {
   const visible = usePersistentVisibility();
   if (!active || !visible) return null;
   return (
@@ -66,12 +72,17 @@ export function ChangePlanReceipts({ active, operation, current }: Props) {
       key={JSON.stringify([operation, current && identity(current)])}
       operation={operation}
       current={current}
+      buttonRef={buttonRef}
     />
   );
 }
 
 // No job observer, settlement callback or write controls belong to a historical read.
-function ReceiptLookup({ operation, current }: Omit<Props, "active">) {
+function ReceiptLookup({
+  operation,
+  current,
+  buttonRef,
+}: Omit<Props, "active">) {
   const { ports } = useFeatures();
   const origin = useRef<HTMLElement | null>(null);
   const summary = useRef<HTMLParagraphElement>(null);
@@ -149,6 +160,7 @@ function ReceiptLookup({ operation, current }: Omit<Props, "active">) {
   return (
     <>
       <Button
+        ref={buttonRef}
         dialogOriginRef={origin}
         aria-haspopup="dialog"
         onClick={() => void read({ operation, cursors: [], selected: current })}

@@ -39,6 +39,7 @@ import {
   isErrorNotice,
   ModelsSection,
   useFieldNotices,
+  useSaveReceiptFocus,
   type Notice,
 } from "./feedback";
 import { isHttpUrl, parseManualModelIds } from "./quickSetup";
@@ -118,6 +119,8 @@ export function WorkBuddyPanel({
     useState<CredentialChangePlanErrorCode | null>(null);
   const [saveFeedbackFocusTick, setSaveFeedbackFocusTick] = useState(0);
   const saveButtonRef = useRef<HTMLButtonElement>(null);
+  const { receiptButtonRef, rememberSave, focusSavedReceipt } =
+    useSaveReceiptFocus();
   const saveFeedbackRef = useRef<HTMLDivElement>(null);
   const submittedSourceModeRef = useRef<"api" | "subscription">("api");
   const [subscriptionWriting, setSubscriptionWriting] = useState(false);
@@ -599,6 +602,7 @@ export function WorkBuddyPanel({
           ) {
             draftCommit.commitRevision(submittedRevision);
             clearApiKey();
+            focusSavedReceipt(job);
           }
         }
         show("save", {
@@ -784,6 +788,7 @@ export function WorkBuddyPanel({
           </Button>
         )}
         <ChangePlanReceipts
+          buttonRef={receiptButtonRef}
           active={active}
           operation={
             sourceMode === "subscription"
@@ -833,7 +838,10 @@ export function WorkBuddyPanel({
               setSubscriptionWriting(false);
             }
           }}
-          onSaved={() => {
+          onApplyStart={rememberSave}
+          onSaved={(job) => {
+            if (sourceModeRef.current === "subscription")
+              focusSavedReceipt(job);
             void refreshAuthoritativeState();
           }}
         />
@@ -890,6 +898,7 @@ export function WorkBuddyPanel({
           onPlanWriting={reportPlanWriting}
           canApply={!writesPaused && busy === null}
           onApplyStart={() => {
+            rememberSave(workBuddySavePlan?.planId);
             writeLock.current = true;
           }}
           onUnobservedApply={handleUnobservedWorkBuddyApply}

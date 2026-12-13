@@ -76,7 +76,12 @@ import {
   Spinner,
 } from "../../shared/ui/primitives";
 import { CatalogDetail } from "../../shared/ui/catalog";
-import { FieldFeedback, focusControl, type Notice } from "./feedback";
+import {
+  FieldFeedback,
+  focusControl,
+  useSaveReceiptFocus,
+  type Notice,
+} from "./feedback";
 import {
   buildQuickSetupRequest,
   CLAUDE_EXPLICIT_V1_WARNING,
@@ -414,6 +419,8 @@ export function ProviderPanel({
     getUndoEpochSnapshot,
   );
   const saveButtonRef = useRef<HTMLButtonElement>(null);
+  const { receiptButtonRef, rememberSave, focusSavedReceipt } =
+    useSaveReceiptFocus();
   const saveFeedbackRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const baseUrlInputRef = useRef<HTMLInputElement>(null);
@@ -1900,6 +1907,11 @@ export function ProviderPanel({
             }
           }
         }
+        if (
+          currentScopeKey() === submittedScopeKey &&
+          draftCommit.isCurrentRevision(submittedRevision)
+        )
+          focusSavedReceipt(job);
         setNotice({
           tone: job.status === "warning" ? "warning" : "info",
           title: "模型设置已保存并设为当前配置",
@@ -1916,6 +1928,7 @@ export function ProviderPanel({
       clearPlaintextConfirmation,
       currentScopeKey,
       draftCommit,
+      focusSavedReceipt,
       headerLoadState,
       loadCodexHeaderSummary,
       onBlockWrites,
@@ -2199,6 +2212,7 @@ export function ProviderPanel({
         {app === "codex" && summaryQuery.data ? (
           <CodexSavePlanWorkspace
             saveButtonRef={saveButtonRef}
+            onApplyStart={() => rememberSave(codexSavePlan?.planId)}
             onPlanWriting={reportPlanWriting}
             key={codexSavePlan?.planId ?? "codex-save-preview"}
             active={active}
@@ -2249,6 +2263,7 @@ export function ProviderPanel({
                 <ChangePlanReceipts
                   active={active && modeView === "direct"}
                   operation="codex_provider_upsert_and_switch"
+                  buttonRef={receiptButtonRef}
                 />
               ) : null}
               <Button

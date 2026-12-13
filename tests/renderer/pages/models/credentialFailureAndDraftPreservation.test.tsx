@@ -370,6 +370,9 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
         expect(screen.getByLabelText("API Key")).toHaveValue(
           matches ? "" : secret,
         );
+        const history = screen.getByRole("button", { name: "查看保存记录" });
+        if (matches) await waitFor(() => expect(history).toHaveFocus());
+        else expect(history).not.toHaveFocus();
         if (!matches) expect(getUndoToastsSnapshot()).toEqual([]);
         assertSecretNotLeaked(view.getQueryClient(), secret);
       },

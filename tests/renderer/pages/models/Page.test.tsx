@@ -1817,6 +1817,11 @@ describe("Models page", () => {
 
     await user.click(screen.getByRole("button", { name: "应用更改" }));
     await screen.findByText("WorkBuddy 模型配置已保存");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "查看保存记录" }),
+      ).toHaveFocus(),
+    );
     expect(ports.changePlans.applyChangePlan).toHaveBeenCalledWith({
       planId: changePlanWorkBuddyWire.planId,
       planDigest: changePlanWorkBuddyWire.planDigest,
