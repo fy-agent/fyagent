@@ -168,7 +168,7 @@ pub(crate) async fn prepare_selection_rewrite(
     request: SelectionRequest,
 ) -> Result<Review> {
     run(window, scope, move |window, host, ctx| {
-        host.prepare(&ctx, focus(&window, true)?, request)
+        host.prepare_selection(&ctx, focus(&window, true)?, request)
     })
     .await
 }

@@ -167,7 +167,10 @@ async fn task510_only_selected_text_leaves_and_lost_focus_preserves_preview() {
         start: 7,
         end: 9,
     };
-    let req = grant(host.prepare(&ctx, main_focus(), select(0)).unwrap());
+    let req = grant(
+        host.prepare_selection(&ctx, main_focus(), select(0))
+            .unwrap(),
+    );
     focus_changed();
     assert!(matches!(
         host.generate(&ctx, main_focus(), req.clone()),
@@ -175,7 +178,7 @@ async fn task510_only_selected_text_leaves_and_lost_focus_preserves_preview() {
     ));
     assert!(seen.try_recv().is_err());
     let req = grant(
-        host.prepare(&ctx, main_focus(), select(req.document_revision))
+        host.prepare_selection(&ctx, main_focus(), select(req.document_revision))
             .unwrap(),
     );
     let result = host.generate(&ctx, main_focus(), req.clone()).unwrap();
@@ -213,7 +216,7 @@ async fn task510_resume_after_verified_delivery_before_preview_commit() {
     let host = Host::default();
     let f = main_focus();
     let r = host
-        .prepare(
+        .prepare_selection(
             &ctx,
             f.clone(),
             SelectionRequest {

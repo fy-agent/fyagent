@@ -10,7 +10,7 @@ pub(crate) mod coding_plan;
 pub(crate) mod config;
 pub(crate) mod config_pack;
 pub(crate) mod database_restore;
-pub mod delivery_contract;
+pub(crate) mod delivery_contract;
 pub(crate) mod env_checker;
 pub(crate) mod env_manager;
 pub(crate) mod experimental_subscriptions;

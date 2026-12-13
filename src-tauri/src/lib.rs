@@ -80,7 +80,10 @@ pub use prompt::Prompt;
 pub use provider::{Provider, ProviderMeta};
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub use services::change_snapshot::register_snapshot_test_home;
-pub use services::delivery_contract;
+/// Public adapter contract. Service internals remain crate-scoped.
+pub mod delivery_contract {
+    pub use crate::services::delivery_contract::*;
+}
 pub use services::provider::{EditorSave, EditorView};
 pub use services::{
     profile::{ProfilePayload, ProfileScope, ProfileService},

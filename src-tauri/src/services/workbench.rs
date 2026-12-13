@@ -289,7 +289,7 @@ impl Host {
     pub(crate) fn save(&self, ctx: &Workspace, f: Focus, req: SaveRequest) -> Result<Snapshot> {
         self.edit(ctx, Some(&f), true, |s| s.save(f.clone(), req))
     }
-    pub(crate) fn prepare(
+    pub(crate) fn prepare_selection(
         &self,
         ctx: &Workspace,
         f: Focus,
