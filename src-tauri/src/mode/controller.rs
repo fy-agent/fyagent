@@ -5903,7 +5903,8 @@ model_provider = "c"
             .await
             .expect("routing");
         let ctx = context().await.expect("routing context");
-        assert_eq!(chain(&ctx), vec!["a", "kimi"]);
+        // A legacy queue is not permission to bill a second provider.
+        assert_eq!(chain(&ctx), vec!["a"]);
         assert!(ctx.app_config.auto_failover_enabled);
 
         enter(&state, &AppType::Claude, true)
@@ -5912,8 +5913,23 @@ model_provider = "c"
         let ctx = context().await.expect("stack mode context");
         assert_eq!(chain(&ctx), vec!["a"]);
         assert!(!ctx.app_config.auto_failover_enabled);
-        // 队列留着，回到路由模式恢复。
-        assert_eq!(state.db.get_failover_queue("claude").unwrap().len(), 2);
+        let queued = || {
+            state
+                .db
+                .get_failover_queue("claude")
+                .unwrap()
+                .into_iter()
+                .map(|item| item.provider_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(queued(), ["a", "kimi"]);
+        enter(&state, &AppType::Claude, false)
+            .await
+            .expect("return to routing");
+        let ctx = context().await.expect("restored routing context");
+        assert_eq!(chain(&ctx), vec!["a"]);
+        assert!(ctx.app_config.auto_failover_enabled);
+        assert_eq!(queued(), ["a", "kimi"]);
     }
 
     #[tokio::test]
