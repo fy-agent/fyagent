@@ -203,7 +203,7 @@
     ],
     [
       "src-tauri/src/database/mod.rs",
-      "4a8012e9e497591554abe8b2c80f8cf21362aae93bae6e048c5d107c497a7809"
+      "3cb2a50afa357c9cc3674e43f4505df7d0b679d2f466072ba771fe96d3de9adc"
     ],
     [
       "src-tauri/src/gemini_config.rs",
@@ -215,7 +215,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "db3b06c1bdd5919e4d518d7223ff27284c94bd2c0bdfa62cc259133ed46e0b18"
+      "4f1f646440a047449ef57b3ea256458e4e091eed961ab9ea74d8ef34d709440f"
     ],
     [
       "src-tauri/src/lightweight.rs",
