@@ -223,6 +223,7 @@ export interface ManagedAuthProviderSummary {
 }
 
 export interface ManagedAuthAccountSummary {
+  quotaRevision?: string;
   reauthConsumers?: ManagedAuthConsumer[];
   accountId: string;
   revision: string;
@@ -578,6 +579,9 @@ function parseAccount(value: unknown): ManagedAuthAccountSummary {
   if (
     !isRecord(value) ||
     !hasExactKeys(value, [
+      ...(Object.prototype.hasOwnProperty.call(value, "quotaRevision")
+        ? ["quotaRevision"]
+        : []),
       ...(Object.prototype.hasOwnProperty.call(value, "reauthConsumers")
         ? ["reauthConsumers"]
         : []),
@@ -612,6 +616,9 @@ function parseAccount(value: unknown): ManagedAuthAccountSummary {
             MANAGED_AUTH_CONSUMERS,
           ),
         }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(value, "quotaRevision")
+      ? { quotaRevision: parseRevision(value.quotaRevision) }
       : {}),
     accountId: parseAccountId(value.accountId),
     revision: parseRevision(value.revision),

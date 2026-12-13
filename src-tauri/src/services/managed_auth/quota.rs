@@ -33,7 +33,7 @@ impl Reading {
             && subject(row) == self.subject
     }
 
-    fn summary(&self) -> String {
+    fn summary(&self, paused: bool) -> String {
         match self.quota.status {
             Status::NativeRefreshRequired | Status::RequiresReauth => {
                 return "请重新登录以读取额度".into()
@@ -41,7 +41,8 @@ impl Reading {
             Status::Unavailable => return "暂不可查".into(),
             Status::Stale | Status::Available => {}
         }
-        let stale = self.quota.status == Status::Stale
+        let stale = paused
+            || self.quota.status == Status::Stale
             || chrono::DateTime::parse_from_rfc3339(&self.quota.checked_at).map_or(true, |stamp| {
                 chrono::Utc::now().timestamp() - stamp.timestamp() >= 900
             });
@@ -101,6 +102,17 @@ impl Readings {
             account.quota_summary = Some("暂不可查".into());
             return;
         }
+        // Write previews still use their original target revision. A reading can
+        // use a different grant, so include every sibling of this identity.
+        let mut versions: Vec<_> = rows
+            .iter()
+            .filter(|r| r.identity.identity_id == account.account_id)
+            .map(account_revision)
+            .collect();
+        versions.sort_unstable();
+        account.quota_revision = Some(stable_revision(
+            &versions.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
         if account.health != ManagedAuthHealth::Ready {
             return;
         }
@@ -109,12 +121,68 @@ impl Readings {
             .filter(|r| rows.iter().any(|row| r.matches(row)))
         {
             account.plan_summary = reading.quota.plan_summary.map(str::to_owned);
-            account.quota_summary = Some(reading.summary());
+            account.quota_summary = Some(
+                reading.summary(
+                    account
+                        .reason_codes
+                        .iter()
+                        .any(|r| matches!(r, Reason::RefreshRateLimited | Reason::RefreshPaused)),
+                ),
+            );
         }
     }
 }
 
 impl<B: SecretBackend> ManagedAuthService<B> {
+    // Grant backoff is separate from a quota endpoint's Retry-After. Never
+    // extend it here: an approved local resume must take effect immediately.
+    fn cooling_quota(&self, row: &CredentialWithIdentity) -> Option<ManagedAuthAccountQuota> {
+        let credential = &row.credential;
+        let GrantState::Cooling {
+            retry_at, server, ..
+        } = fence::read_state(&self.secrets, credential).ok()?
+        else {
+            return None;
+        };
+        if retry_at <= chrono::Utc::now().timestamp() {
+            return None;
+        }
+        let reason = if server {
+            Reason::RefreshRateLimited
+        } else {
+            Reason::ObserverUnavailable
+        };
+        let id = &row.identity.identity_id;
+        let old = self.quota.get(id).filter(|reading| reading.matches(row));
+        let mut quota = old
+            .as_ref()
+            .filter(|r| !r.quota.windows.is_empty())
+            .map(|r| r.quota.clone())
+            .unwrap_or_else(|| {
+                closed_account_quota(
+                    id,
+                    credential.provider,
+                    Status::Unavailable,
+                    Some(reason),
+                    vec![],
+                )
+            });
+        if !quota.windows.is_empty() {
+            quota.status = Status::Stale;
+        }
+        quota.reason_code = Some(reason);
+        self.quota.set(
+            id,
+            Some(Reading {
+                binding: fence::binding(credential),
+                subject: subject(row),
+                retry_at: old.and_then(|r| r.retry_at),
+                quota: quota.clone(),
+            }),
+        );
+        Some(quota)
+    }
+
     pub(crate) async fn get_account_quota(
         &self,
         account_id: &str,
@@ -148,6 +216,22 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         F: FnOnce(QuotaAccess) -> Fut,
         Fut: std::future::Future<Output = Result<(SubscriptionQuota, QuotaDetails), String>>,
     {
+        self.observe_quota_using(account_id, query, |row| self.resolve_credential_access(row))
+            .await
+    }
+
+    pub(super) async fn observe_quota_using<F, Fut, R, Resolved>(
+        &self,
+        account_id: &str,
+        query: F,
+        resolve: R,
+    ) -> Result<ManagedAuthAccountQuota, ManagedAuthErrorDto>
+    where
+        F: FnOnce(QuotaAccess) -> Fut,
+        Fut: std::future::Future<Output = Result<(SubscriptionQuota, QuotaDetails), String>>,
+        R: FnOnce(CredentialRecord) -> Resolved,
+        Resolved: std::future::Future<Output = Result<AccessMaterial, ManagedAuthCoreError>>,
+    {
         let credentials = || {
             self.credentials_for_account(account_id)
                 .map_err(ManagedAuthErrorDto::from_core)
@@ -170,6 +254,18 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         let _guard = gate.lock().await;
         let current = self.quota.get(account_id);
         let rows = credentials()?;
+        let bound_proxy = |row: &&CredentialWithIdentity| {
+            is_proxy_quota_credential(row)
+                && row.credential.status == CredentialStatus::Ready
+                && row.credential.refresh_owner == RefreshOwner::Fyagent
+        };
+        if let Some(cooling) = rows
+            .iter()
+            .find(bound_proxy)
+            .and_then(|row| self.cooling_quota(row))
+        {
+            return Ok(cooling);
+        }
         if let Some(reading) = current.as_ref() {
             let joined = before.as_ref().is_none_or(|old| !Arc::ptr_eq(old, reading));
             let cooling = reading
@@ -185,9 +281,25 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         }
 
         let access = match self.proxy_account(account_id) {
-            Ok(selected) => match self.resolve_credential_access(selected.credential).await {
+            Ok(selected) => match resolve(selected.credential.clone()).await {
                 Ok(material) => material.into_quota_access(),
                 Err(error) => {
+                    if matches!(
+                        error,
+                        ManagedAuthCoreError::Io | ManagedAuthCoreError::Conflict
+                    ) {
+                        if let Some(cooling) = credentials()?
+                            .iter()
+                            .find(bound_proxy)
+                            .filter(|r| {
+                                fence::binding(&r.credential)
+                                    == fence::binding(&selected.credential)
+                            })
+                            .and_then(|r| self.cooling_quota(r))
+                        {
+                            return Ok(cooling);
+                        }
+                    }
                     self.quota.set(account_id, None);
                     if matches!(error, ManagedAuthCoreError::Conflict) {
                         return Ok(closed_account_quota(
@@ -296,9 +408,13 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             }
         });
         let row = candidates.next()?;
+        let advisory = self.refresh_advisory(&row.credential);
         if candidates.next().is_some()
             || row.credential.refresh_owner != RefreshOwner::Fyagent
-            || self.refresh_advisory(&row.credential).is_some()
+            || !matches!(
+                advisory,
+                None | Some(Reason::RefreshRateLimited | Reason::RefreshPaused)
+            )
         {
             return None;
         }
@@ -306,7 +422,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .quota
             .get(&row.identity.identity_id)
             .filter(|r| r.matches(row))?;
-        let summary = reading.summary();
+        let summary = reading.summary(advisory.is_some());
         Some(match reading.quota.plan_summary {
             Some(plan) => format!("{plan} · {summary}"),
             None => summary,

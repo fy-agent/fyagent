@@ -254,6 +254,20 @@ describe("managed auth wire contract", () => {
     });
   });
 
+  it("accepts a separate quota revision without changing the action revision", () => {
+    const overview = managedAuthOverviewFixture();
+    const quotaRevision = `mr1:${"e".repeat(64)}`;
+    Object.assign(overview.accounts[0], { quotaRevision });
+    expect(parseManagedAuthOverview(overview).accounts[0]).toMatchObject({
+      quotaRevision,
+      revision: ACCOUNT_REVISION,
+    });
+    Object.assign(overview.accounts[0], { quotaRevision: "raw-secret" });
+    expect(() => parseManagedAuthOverview(overview)).toThrow(
+      "账号与认证数据不可用",
+    );
+  });
+
   it("binds quota DTO to the requested account and rejects leaks", () => {
     expect(
       parseManagedAuthAccountQuota(

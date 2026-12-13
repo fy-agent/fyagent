@@ -744,3 +744,147 @@ fn quota_deleted_during_refresh_cannot_restore_a_reading_or_a_tray_label() {
         .is_empty());
     assert_eq!(service.tray_quota_summary(provider, "removed"), None);
 }
+
+fn quota_access_failure(server: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (service, _dir) = service();
+    let c = seed_proxy(
+        &service,
+        "access-failed",
+        "quota-access-failed",
+        ManagedAuthProvider::Openai,
+        true,
+    );
+    let calls = AtomicUsize::new(0);
+    let rt = runtime();
+    let fresh = rt
+        .block_on(service.get_account_quota_with(&c.identity_id, |_| async { Ok(success_quota()) }))
+        .unwrap();
+    let resolve = |row| {
+        service.resolve_credential_access_with(
+            row,
+            Some("quota-access-access-failed"),
+            |_, _| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if server {
+                    Err(ProxyRefreshFailure::RateLimited(
+                        chrono::Utc::now().timestamp() + 90,
+                    ))
+                } else {
+                    Err(ProxyRefreshFailure::Retriable)
+                }
+            },
+        )
+    };
+    let observe = || {
+        rt.block_on(service.observe_quota_using(
+            &c.identity_id,
+            |_| async { panic!("billing must not run while access is cooling") },
+            resolve,
+        ))
+    };
+    let first = observe();
+    let again = observe();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for reading in [first, again] {
+        let stale = reading.expect("a cooling credential is not an expired login");
+        assert_eq!(stale.status, ManagedAuthQuotaStatus::Stale);
+        assert_eq!(
+            stale.reason_code,
+            Some(if server {
+                ManagedAuthReasonCode::RefreshRateLimited
+            } else {
+                ManagedAuthReasonCode::ObserverUnavailable
+            })
+        );
+        assert_eq!(stale.windows, fresh.windows);
+        assert_eq!(stale.checked_at, fresh.checked_at);
+    }
+    assert!(service
+        .tray_quota_summary(c.provider, "access-failed")
+        .unwrap()
+        .contains("已过时"));
+    let account = service
+        .observe_overview_inner_with_proxy_observer(|_, _, _| None)
+        .unwrap()
+        .accounts
+        .remove(0);
+    assert_eq!(account.health, ManagedAuthHealth::Ready);
+    assert!(account.quota_summary.unwrap().contains("已过时"));
+}
+
+#[test]
+fn quota_preserves_windows_when_access_refresh_returns_429() {
+    quota_access_failure(true);
+}
+
+#[test]
+fn quota_preserves_windows_when_access_refresh_temporarily_fails() {
+    quota_access_failure(false);
+}
+
+#[test]
+fn quota_version_changes_with_proxy_when_newer_native_login_owns_the_action_revision() {
+    let (service, _dir) = service();
+    let provider = ManagedAuthProvider::Openai;
+    let proxy = seed_proxy(&service, "proxy", "same-member", provider, true);
+    let mut native = input(
+        "later-codex",
+        "same-member",
+        provider,
+        CredentialPurpose::CodexNative,
+        Some(ManagedAuthConsumer::Codex),
+        RefreshOwner::CodexNative,
+        false,
+    );
+    native.authenticated_at += 300;
+    let native = service.provision_legacy_credential(native).unwrap();
+    install_access(
+        &service,
+        &native,
+        "later-codex",
+        chrono::Utc::now().timestamp() + 3600,
+    );
+    let rows = service.credentials_for_account(&proxy.identity_id).unwrap();
+    assert_eq!(rows[0].credential.credential_id, native.credential_id);
+    let read = || {
+        service
+            .observe_overview_inner_with_proxy_observer(|_, _, _| None)
+            .unwrap()
+            .accounts
+            .remove(0)
+    };
+    let rt = runtime();
+    rt.block_on(
+        service.get_account_quota_with(&proxy.identity_id, |access| {
+            assert_eq!(access.credential.credential_id, proxy.credential_id);
+            async { Ok(success_quota()) }
+        }),
+    )
+    .unwrap();
+    let first = read();
+    assert_eq!(first.revision, account_revision(&rows[0]));
+    let preview = service
+        .preview_account_removal(&proxy.identity_id, &first.revision)
+        .unwrap();
+    install_access(
+        &service,
+        &proxy,
+        "rotated",
+        chrono::Utc::now().timestamp() + 3600,
+    );
+    let rotated = read();
+    assert_eq!(first.revision, rotated.revision);
+    assert_ne!(
+        preview.preview_id,
+        service
+            .preview_account_removal(&proxy.identity_id, &rotated.revision)
+            .unwrap()
+            .preview_id
+    );
+    assert_ne!(
+        serde_json::to_value(&first).unwrap()["quotaRevision"],
+        serde_json::to_value(&rotated).unwrap()["quotaRevision"]
+    );
+    assert!(rotated.quota_summary.is_none());
+}
