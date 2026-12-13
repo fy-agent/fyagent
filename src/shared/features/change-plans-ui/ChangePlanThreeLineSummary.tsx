@@ -2,11 +2,13 @@ import type { ChangePlanThreeLineSummaryModel } from "./view-model";
 
 export type ChangePlanThreeLineSummaryProps = {
   readonly headingId: string;
+  readonly focusableHeading?: boolean;
   readonly summary: ChangePlanThreeLineSummaryModel;
 };
 
 export function ChangePlanThreeLineSummary({
   headingId,
+  focusableHeading,
   summary,
 }: ChangePlanThreeLineSummaryProps) {
   return (
@@ -16,7 +18,9 @@ export function ChangePlanThreeLineSummary({
       aria-labelledby={headingId}
     >
       <div className="fy-apply-summary-header">
-        <h3 id={headingId}>本次变更摘要</h3>
+        <h3 id={headingId} tabIndex={focusableHeading ? -1 : undefined}>
+          本次变更摘要
+        </h3>
         <p className="fy-apply-summary-note">{summary.adoptionNote}</p>
       </div>
       <dl className="fy-apply-summary-list">

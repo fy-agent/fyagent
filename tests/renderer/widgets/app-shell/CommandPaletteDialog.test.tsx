@@ -324,6 +324,11 @@ describe("CommandPaletteDialog #515 native clipboard import UX and guardrails", 
     const summary = await within(dialog).findByTestId(
       "change-plan-three-line-summary",
     );
+    expect(
+      within(summary).getByRole("heading", { name: "本次变更摘要" }),
+    ).toHaveFocus();
+    await user.tab();
+    expect(within(dialog).getByRole("button", { name: "取消" })).toHaveFocus();
     expect(summary).toHaveTextContent("仅影响本机 Codex 全局");
     expect(summary).toHaveTextContent("新增");
     expect(summary).toHaveTextContent("API Key");

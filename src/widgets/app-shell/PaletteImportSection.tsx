@@ -216,16 +216,17 @@ export function PaletteImportSection({
   // Keep keyboard focus anchored cleanly across state transitions.
   useEffect(() => {
     if (!open) return;
-    if (state.phase === "ready") {
-      cancelButtonRef.current?.focus({ preventScroll: true });
-      return;
-    }
-    if (state.phase === "unchanged") {
-      dismissButtonRef.current?.focus({ preventScroll: true });
+    if (state.phase === "ready" || state.phase === "unchanged") {
+      // Review starts at the summary. The first tab stop is always the
+      // non-writing action, even when the details extend below the window.
+      const heading = document.getElementById(summaryHeadingId);
+      heading?.focus({ preventScroll: true });
+      heading?.scrollIntoView?.({ block: "start", behavior: "instant" });
       return;
     }
     if (state.phase === "submitted") {
-      resultActionRef.current?.focus({ preventScroll: true });
+      resultActionRef.current?.focus();
+      resultActionRef.current?.scrollIntoView?.({ block: "nearest" });
       return;
     }
     if (
@@ -233,9 +234,10 @@ export function PaletteImportSection({
       restorePreviewFocusRef.current
     ) {
       restorePreviewFocusRef.current = false;
-      previewButtonRef.current?.focus({ preventScroll: true });
+      previewButtonRef.current?.focus();
+      previewButtonRef.current?.scrollIntoView?.({ block: "nearest" });
     }
-  }, [open, state.phase]);
+  }, [open, state.phase, summaryHeadingId]);
 
   const handleStartPreview = async () => {
     if (
@@ -398,6 +400,14 @@ export function PaletteImportSection({
       className="fy-system-safety-section"
       aria-label="本机剪贴板 Codex 配置预览"
       data-testid="palette-import-section"
+      onFocusCapture={(event) => {
+        if (event.target instanceof HTMLButtonElement) {
+          event.target.scrollIntoView?.({
+            block: "nearest",
+            behavior: "instant",
+          });
+        }
+      }}
     >
       {showTrigger ? (
         <>

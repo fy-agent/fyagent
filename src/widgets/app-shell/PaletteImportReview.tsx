@@ -101,6 +101,7 @@ export function PaletteImportReview({
       data-disposition={preview.disposition}
     >
       <ChangePlanThreeLineSummary
+        focusableHeading
         headingId={summaryHeadingId}
         summary={summary}
       />
