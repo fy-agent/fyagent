@@ -769,6 +769,21 @@ describe("ChangeHistoryDialog and shell integration", () => {
         within(dialog).getByRole("button", { name: "关闭" }),
       ).toHaveFocus(),
     );
+    const close = within(dialog).getByRole("button", { name: "关闭" });
+    for (const modifier of ["ctrlKey", "metaKey", "shiftKey"]) {
+      expect(
+        fireEvent.keyDown(close, {
+          key: "Tab",
+          altKey: true,
+          [modifier]: true,
+        }),
+      ).toBe(true);
+    }
+    expect(close).toHaveFocus();
+    await user.keyboard("{Alt>}{Tab}{/Alt}");
+    const filter = within(dialog).getByRole("checkbox", { name: "仅看可撤销" });
+    expect(filter).toHaveFocus();
+    expect(filter).not.toBeChecked();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(safety).toHaveFocus());
   });
@@ -985,10 +1000,14 @@ it.each([false, true])(
     await waitFor(() => expect(close).toHaveFocus());
     await user.tab({ shift: true });
     const check = () => screen.getByRole("button", { name: "检查旧版记录" });
+    const area = screen.getByRole("region", { name: "本机旧版记录" });
+    const reveal = vi.fn();
+    area.scrollIntoView = reveal;
     expect(check()).toHaveFocus();
     await user.keyboard("{Enter}");
     const cancel = await screen.findByRole("button", { name: "取消" });
     expect(cancel).toHaveFocus();
+    expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
     expect(screen.getByText(/已自行导出/u)).toHaveTextContent(/无法清理/u);
     expect(screen.getByText(/无法再用/u)).toBeVisible();
     expect(confirm).not.toHaveBeenCalled();
@@ -1005,6 +1024,7 @@ it.each([false, true])(
     expect(action).toHaveFocus();
     expect(action).toHaveClass("fy-control-button-danger");
     expect(confirm).not.toHaveBeenCalled();
+    reveal.mockClear();
     await user.keyboard(" ");
     expect(screen.getByRole("button", { name: "处理中…" })).toBeDisabled();
     await act(async () => finish());
@@ -1012,6 +1032,7 @@ it.each([false, true])(
       "本机已清理 2 条旧版记录",
     );
     expect(check()).toHaveFocus();
+    expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
     expect(confirm).toHaveBeenCalledExactlyOnceWith(SNAPSHOT_A);
     expect(ports.changeSnapshots.list).toHaveBeenCalledTimes(2);
     expect(preview).toHaveBeenCalledTimes(2);

@@ -29,10 +29,23 @@ export function LegacyCleanup({
     const active = document.activeElement;
     const action = safeAction.current;
     if (
-      active === document.body ||
-      active === action?.closest('[role="dialog"]')
+      !action ||
+      (active !== document.body &&
+        active !== action &&
+        active !== action.closest('[role="dialog"]'))
     )
-      action?.focus();
+      return;
+    action.focus();
+    // Include the warning or outcome if it fits, without hiding the control.
+    const area = action.closest("section");
+    const pane = area?.closest(".fy-control-dialog-content");
+    if (
+      (preview || notice) &&
+      area &&
+      pane &&
+      area.offsetHeight <= pane.clientHeight
+    )
+      area.scrollIntoView?.({ block: "nearest" });
   }, [busy, preview, notice]);
 
   const run = async (confirmation: LegacyCleanupPreview | null) => {
@@ -82,7 +95,7 @@ export function LegacyCleanup({
     }
   };
   return (
-    <section aria-label="本机旧版记录">
+    <section className="fy-legacy-cleanup" aria-label="本机旧版记录">
       {preview ? (
         <>
           <p>

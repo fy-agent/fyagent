@@ -362,6 +362,12 @@ body:has([role="dialog"]:not([aria-label="变更历史"])) .fy-undo-toast-region
   margin: 0;
 }
 
+@media (max-height: 480px) {
+  .fy-legacy-cleanup p {
+    margin: 0 0 var(--fy-space-xs);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .fy-undo-toast,
   .fy-undo-toast[data-state="leaving"] {

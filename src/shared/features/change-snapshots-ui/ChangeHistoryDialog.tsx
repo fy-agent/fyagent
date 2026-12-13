@@ -158,6 +158,7 @@ export function ChangeHistoryDialog({
   const isBrowserPreview = !detectRuntime().isNative;
   const queryClient = useQueryClient();
   const closeRef = useRef<HTMLButtonElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
   const conflictOriginRef = useRef<HTMLElement | null>(null);
   const [onlyUndoable, setOnlyUndoable] = useState(false);
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(
@@ -322,6 +323,21 @@ export function ChangeHistoryDialog({
         actions={
           <Button
             ref={closeRef}
+            onKeyDown={(event) => {
+              // WebKit can loop Option+Tab back to this same footer button.
+              if (
+                event.key === "Tab" &&
+                event.altKey &&
+                !event.shiftKey &&
+                !event.ctrlKey &&
+                !event.metaKey &&
+                !event.defaultPrevented
+              ) {
+                filterRef.current?.focus();
+                if (filterRef.current === document.activeElement)
+                  event.preventDefault();
+              }
+            }}
             disabled={undoingId !== null || forcePending}
             onClick={onClose}
           >
@@ -339,6 +355,7 @@ export function ChangeHistoryDialog({
             <div className="fy-change-history-toolbar-left">
               <label className="fy-snapshot-filter-toggle">
                 <Checkbox
+                  ref={filterRef}
                   checked={onlyUndoable}
                   onCheckedChange={setOnlyUndoable}
                   label="仅看可撤销"
