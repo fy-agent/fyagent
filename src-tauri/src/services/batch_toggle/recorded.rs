@@ -21,7 +21,7 @@ use crate::{
     },
     store::AppState,
 };
-pub(crate) use recovery::{acknowledge, lookup, pending, Proof};
+pub(crate) use recovery::{acknowledge, delivery_id, lookup, pending, Proof};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;

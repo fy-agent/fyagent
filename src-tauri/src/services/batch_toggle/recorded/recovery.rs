@@ -162,6 +162,32 @@ fn resolve_receipt(
     use ItemState::*;
     let snapshot = proof.snapshot.as_deref();
     if snapshot.is_none() && receipt.state != Unchanged {
+        if receipt.state == PendingVerification && receipt.items.iter().all(|i| !i.committed) {
+            // An absent postimage alone proves nothing. Exclude a writer in
+            // another process, then re-read the authenticated journal and the
+            // complete, versioned preimage before permitting a NEW preview.
+            let Ok(_lease) = change_snapshot::assignment_lease() else {
+                return Ok(());
+            };
+            let Some(mut current) = receipts::lookup_operation(&receipt.operation_id)? else {
+                return Err(invalid());
+            };
+            if current.assignment.take().as_ref() != Some(proof) || current != *receipt {
+                return Ok(());
+            }
+            let before = request.inspect(state)?;
+            let fresh = request.ticket(state, &before, receipt.preview_id.clone())?;
+            if proof.revision.as_ref() == Some(&fresh.expected_revision)
+                && !before.drift.contains(&true)
+            {
+                receipt.state = Failed;
+                receipt.failed_count = receipt.items.len();
+                receipt.pending_verification_count = 0;
+                for item in &mut receipt.items {
+                    item.state = Failed;
+                }
+            }
+        }
         return Ok(());
     }
     if !projection_matches(state, receipt, proof, request)? {
@@ -248,9 +274,20 @@ pub(crate) fn pending(state: &AppState, kind: &str) -> Result<Vec<Value>, AppErr
         if proof.database != database(state, &id)? {
             continue;
         }
-        rows.push(review(state, receipt, &proof, false)?);
+        rows.push(review(state, receipt, &proof, Review::List)?);
     }
     Ok(rows)
+}
+
+enum Review<'a> {
+    List,
+    Acknowledge(Option<&'a str>),
+}
+
+// Bound to the operation ID, final state, snapshot and exact cell set.
+// Only an observed result may be removed, never a new or pending result.
+pub(crate) fn delivery_id(record: &Value) -> String {
+    hash("assignment-delivery/v1", &record.to_string())
 }
 
 // Both list and acknowledgement return the same shape. Recompute it from the
@@ -260,7 +297,7 @@ fn review(
     state: &AppState,
     mut receipt: OperationReceipt,
     proof: &Proof,
-    acknowledge: bool,
+    review: Review<'_>,
 ) -> Result<Value, AppError> {
     use ItemState::*;
     // Resolve IDs before locking: scanning unmanaged Skills needs a read lock.
@@ -276,11 +313,16 @@ fn review(
             receipt.state = PendingVerification;
         }
         let record = review_record(&request, &receipt, missing)?;
-        if acknowledge {
+        if let Review::Acknowledge(delivered) = review {
             if receipt.state == PendingVerification {
                 return Err(invalid());
             }
-            change_snapshot::acknowledge_assignment(&receipt.operation_id)?;
+            if let Some(delivered) = delivered {
+                if delivered != delivery_id(&record) {
+                    return Err(invalid());
+                }
+                change_snapshot::acknowledge_assignment(&receipt.operation_id)?;
+            }
         }
         Ok(record)
     })
@@ -323,8 +365,12 @@ fn review_record(
     }))
 }
 
-pub(crate) fn acknowledge(state: &AppState, id: &str) -> Result<Value, AppError> {
+pub(crate) fn acknowledge(
+    state: &AppState,
+    id: &str,
+    delivered: Option<&str>,
+) -> Result<Value, AppError> {
     let mut receipt = receipts::lookup_operation(id)?.ok_or_else(invalid)?;
     let proof = receipt.assignment.take().ok_or_else(invalid)?;
-    review(state, receipt, &proof, true)
+    review(state, receipt, &proof, Review::Acknowledge(delivered))
 }

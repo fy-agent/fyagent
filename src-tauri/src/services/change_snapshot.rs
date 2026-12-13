@@ -27,7 +27,9 @@ mod registry;
 mod storage;
 mod undo;
 pub(crate) mod workbuddy;
-pub(crate) use storage::{business_database_identity, verify_legacy_database_identity};
+pub(crate) use storage::{
+    assignment_lease, business_database_identity, verify_legacy_database_identity,
+};
 pub(crate) use storage::{
     check_file as check_private_file, lease as private_lease, Lease as PrivateLease,
 };

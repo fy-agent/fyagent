@@ -181,9 +181,12 @@ fn recovery499_missing_observation_releases_only_the_conflicted_batch() {
         json!([{"id": managed,"target":"codex","enabled":true}])
     );
     assert_eq!(
-        serde_json::json!(acknowledge(&reopened, &request.operation_id).unwrap()),
+        serde_json::json!(acknowledge(&reopened, &request.operation_id, None).unwrap()),
         rows[0]
     );
+    assert_eq!(pending(&reopened, "skill").unwrap(), rows);
+    let delivery = crate::services::batch_toggle::recorded::delivery_id(&rows[0]);
+    acknowledge(&reopened, &request.operation_id, Some(&delivery)).unwrap();
     assert!(pending(&reopened, "skill").unwrap().is_empty());
     assert!(f.apps(&managed).codex);
     assert!(!existing.exists());

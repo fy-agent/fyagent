@@ -613,6 +613,11 @@ pub(crate) fn execute_with_proof<I: Serialize>(
             .map_err(|_| unknown())?
             .ok_or_else(unknown)
     };
+    let _exclusive = assignment
+        .as_ref()
+        .map(|_| super::storage::assignment_lease())
+        .transpose()
+        .map_err(|_| unknown())?;
     match operation_journal::reserve_with_record(&write.operation_id, &digest, Some(&pending))
         .map_err(|_| unknown())?
     {
