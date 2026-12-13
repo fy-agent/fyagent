@@ -1403,3 +1403,40 @@ fn codex_drift_database_freeze_failure_cannot_strand_the_intent() {
         assert!(std::fs::read(auth_path_in(&f.service.codex_home())).unwrap() == external);
     }
 }
+
+#[test]
+fn codex_drift_first_connection_then_logout_is_also_unknown() {
+    let f = Switch::new();
+    f.switch().unwrap();
+    let path = auth_path_in(&f.service.codex_home());
+    std::fs::remove_file(&path).unwrap();
+    let request = f.drift_request(false);
+    let (proof, _) = f.service.codex_resolution_preview(&request).unwrap();
+    f.service
+        .resolve_external_codex(&request, &proof, || false)
+        .unwrap();
+    let selected = f
+        .service
+        .repository
+        .list_all_credentials()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.credential.credential_id == f.outgoing.credential_id)
+        .unwrap();
+    crate::services::managed_auth::consumers::codex::FAIL_AFTER_REPLACE.set(true);
+    let revision = f.codex_connection().revision;
+    assert!(f
+        .service
+        .apply_codex_handoff(&selected, &revision, || false)
+        .is_err());
+    assert!(path.exists());
+    std::fs::remove_file(&path).unwrap();
+    f.service.recover_codex_handoff_with(|| false).unwrap();
+    f.service.recover_codex_handoff_with(|| false).unwrap();
+    assert!(fence::require(&f.service.secrets, &selected.credential, GrantState::Active).is_err());
+    assert_eq!(
+        f.credential(&selected.credential).status,
+        CredentialStatus::RequiresReauth
+    );
+    assert!(!path.exists());
+}
