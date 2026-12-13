@@ -4903,6 +4903,17 @@ mod tests {
             apply("different", true).unwrap_err().code,
             HeaderCode::Stale
         );
+        let omitted = ChangePlanService::apply_with_writers(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            |_| Err::<WriterReceipt, ()>(()),
+            |_| Err::<WriterReceipt, ()>(()),
+            |_| Err::<WriterReceipt, ()>(()),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(omitted.kind, ChangeApplyOutcomeKind::Rejected);
         let bad =
             HeaderContext::new("restored".into(), None).with_verifier(|_| Ok("restored".into()));
         assert!(headers::summary(&state, &bad, QUICK_SETUP_CODEX_PROVIDER_ID).is_err());

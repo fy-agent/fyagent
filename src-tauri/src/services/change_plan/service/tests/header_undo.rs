@@ -253,3 +253,28 @@ fn headers_502_unchanged_external_headers_and_comments_allow_ordinary_undo() {
         assert!(std::fs::read_to_string(&path).unwrap()==before);
     }
 }
+
+#[test]
+#[serial]
+fn headers_502_undo_stays_bound_to_the_reviewed_codex_directory() {
+    let (_home, _guard, db, state, _, _) = setup_switch_state();
+    db.ensure_route_incarnation().unwrap();
+    std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+    save_team_header(&state, 0, "team-a");
+    let id = save_team_header(&state, 1, "team-b");
+    let original = crate::codex_config::get_codex_config_path();
+    let bytes = std::fs::read(&original).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("config.toml"), &bytes).unwrap();
+    let mut settings = crate::settings::get_settings();
+    settings.codex_config_dir = Some(other.path().to_str().unwrap().to_string());
+    crate::settings::update_settings(settings).unwrap();
+    assert_ne!(crate::codex_config::get_codex_config_path(), original);
+    let owner = crate::services::provider::snapshot::ProviderDomain(&state);
+    for force in [false, true] {
+        let result = crate::services::change_snapshot::undo(&id, force, None, &owner).unwrap();
+        assert_eq!(result.status, "conflict");
+    }
+    assert!(std::fs::read(&original).unwrap() == bytes);
+    assert_eq!(summary(&state)["rules"][0]["source"]["value"], "team-b");
+}
