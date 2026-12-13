@@ -902,6 +902,14 @@ async fn catalog514_tool_only_ban_allows_readonly_connect_without_granting_tool_
     // Reconstruct the live team bans and verify Connect never authorizes LoadSchema or Execute
     // for either the banned tool ("first") or the unbanned sibling tool ("second").
     let team = w.team_policy().unwrap();
+    let listed = w.task_tools(&[], team.stamp).unwrap();
+    assert_eq!(listed.options.len(), 1);
+    assert_eq!(listed.options[0]["toolName"], "second");
+    let stored =
+        serde_json::to_value(&w.catalog_storage().unwrap().value.entries[0].descriptions).unwrap();
+    assert_eq!(stored["tools"][0]["name"], "first");
+    let first_id = Uuid::parse_str(stored["tools"][0]["id"].as_str().unwrap()).unwrap();
+    assert!(matches!(w.task_tools(&[first_id], team.stamp), Err(Stale)));
     let bans = team.catalog_bans(&origin);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let until = now_ms + 60_000;
@@ -1121,4 +1129,85 @@ async fn catalog514_only_reviewed_descriptions_reach_user_input_without_tool_per
     assert!(submit(Some(approval())).is_err());
     assert!(seen.try_recv().is_err());
     assert_eq!(hits.load(Ordering::SeqCst), 8);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn catalog514_selection_invalidates_across_project_ttl_change_and_supersede() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let (url, _, hits, mut rx) = loopback_catalog_fixture().await;
+    save_http_server(&w, "fixture", &url);
+    let ticket = ticket_of(&w.catalog(&host, "fixture").unwrap());
+    let checked = probe_on(&w, &host, "fixture", ticket, true).unwrap();
+    assert_eq!(checked["state"], "verified");
+    drain_readonly_probe_exchange(&mut rx);
+    let rev_of = |ctx: &Workspace| ctx.source().unwrap().unwrap().selection().revision;
+    let inspect = |ctx: &Workspace, ids: Value| {
+        let raw = json!({
+            "promptText": "列出字段", "sourceRevision": rev_of(ctx),
+            "excludedIds": [], "preferProject": [], "toolIds": ids
+        });
+        ctx.inspect_context(serde_json::from_value(raw).unwrap())
+    };
+    let stamp = w.team_policy().unwrap().stamp;
+    let initial = w.task_tools(&[], stamp).unwrap();
+    assert_eq!(initial.options.len(), 2);
+    let old_id = Uuid::parse_str(initial.options[0]["id"].as_str().unwrap()).unwrap();
+    let picked = inspect(&w, json!([old_id])).unwrap();
+    let approval = serde_json::from_value(
+        json!({"digest":picked["digest"],"toolIds":[old_id],"excludedIds":[],"preferProject":[]}),
+    )
+    .unwrap();
+    let approved_input = w.task_input("列出字段", &rev_of(&w), Some(&approval)).unwrap();
+    assert_eq!(approved_input.schemas.len(), 1);
+    let mut assert_invalidated = |ctx: &Workspace| {
+        let s = ctx.team_policy().unwrap().stamp;
+        assert!(ctx.task_tools(&[], s).unwrap().options.is_empty());
+        let plain = inspect(ctx, json!([])).unwrap();
+        assert_eq!((&plain["availableTools"], &plain["toolTokens"]), (&json!([]), &json!(0)));
+        assert!(matches!(ctx.task_tools(&[old_id], s), Err(Stale)));
+        assert!(matches!(inspect(ctx, json!([old_id])), Err(Stale)));
+        assert!(matches!(ctx.task_input("列出字段", &rev_of(ctx), Some(&approval)), Err(Stale)));
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert!(rx.try_recv().is_err());
+    };
+    let mut doc = w.catalog_storage().unwrap();
+    let base = doc.value.entries[0].report.clone();
+    for (age, drift, superseded) in [
+        (LIMITS.max_age_ms, false, false),
+        (0, true, false),
+        (0, false, true),
+    ] {
+        let row = &mut doc.value.entries[0];
+        row.report = base.clone();
+        row.report.verified_at -= age;
+        row.drift = drift;
+        row.superseded = superseded;
+        doc.stamp =
+            Some(store::write(&w.catalogue_key(), doc.stamp, &doc.value, || w.active()).unwrap());
+        assert_invalidated(&w);
+    }
+    doc.value.entries[0].superseded = false;
+    store::write(&w.catalogue_key(), doc.stamp, &doc.value, || w.active()).unwrap();
+    assert_eq!(w.task_tools(&[old_id], stamp).unwrap().options.len(), 2);
+    save_http_server(&w, "fixture", "http://127.0.0.1:9/mcp");
+    assert_invalidated(&w);
+    save_http_server(&w, "fixture", &url);
+    assert_eq!(w.task_tools(&[old_id], stamp).unwrap().options.len(), 2);
+    let proj = w.project(projects::Read { project_id: Some(w.id) }).unwrap();
+    let rev = proj["current"]["revision"].as_str().unwrap().to_owned();
+    w.create(projects::Create {
+        name: "项目 B".into(),
+        request_id: Uuid::new_v4(),
+        scope: w.scope,
+        revision: rev,
+    })
+    .unwrap();
+    let project_b = Workspace::open(w.db.clone()).unwrap();
+    assert_ne!(project_b.id, w.id);
+    assert_invalidated(&project_b);
+    assert!(matches!(w.task_input("列出字段", &rev_of(&w), Some(&approval)), Err(Stale)));
 }
