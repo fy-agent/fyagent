@@ -668,3 +668,22 @@ it("expires a displayed publication without requiring a refresh", async () => {
     vi.useRealTimers();
   }
 });
+
+it("hides the old policy while a lost revocation reply is being reconciled", async () => {
+  const user = userEvent.setup();
+  const { port, revoke } = createMockPort(makeActiveTeam());
+  revoke.mockRejectedValueOnce(new Error("pending_verification"));
+  render(<WorkbenchTeam scope={SCOPE_A} active port={port} />);
+  await user.click(await screen.findByRole("button", { name: "主动撤权" }));
+  const region = screen.getByRole("region", { name: "确认主动撤权" });
+  await user.click(within(region).getByRole("checkbox"));
+  await user.click(
+    within(region).getByRole("button", { name: "确认主动撤权" }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByText("已生效")).not.toBeInTheDocument(),
+  );
+  expect(screen.queryByText("禁止外发敏感源码")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "刷新状态" })).toBeEnabled();
+  expect(revoke).toHaveBeenCalledOnce();
+});

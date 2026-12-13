@@ -1260,6 +1260,13 @@ function TeamEntry({
       <Dialog
         open={open}
         originRef={origin}
+        onEscapeKeyDown={(event) => {
+          if (
+            event.target instanceof Element &&
+            event.target.closest("[data-team-review]")
+          )
+            event.preventDefault();
+        }}
         title="团队规范与撤权"
         size="wide"
         onOpenChange={setOpen}

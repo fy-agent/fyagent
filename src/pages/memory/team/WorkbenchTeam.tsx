@@ -627,6 +627,22 @@ function WorkbenchTeamWorkspace({
 
   if (!visible) return null;
 
+  if (verificationRequired) {
+    return (
+      <div className="fy-workbench-team" data-testid="workbench-team">
+        <div className="fy-wt-toolbar">
+          <Badge tone="warning">结果待核对</Badge>
+          <Button disabled>选择团队规范包</Button>
+          <Button disabled={busyOp !== null} onClick={() => void runRead(true)}>
+            刷新状态
+          </Button>
+        </div>
+        <InlineNotice tone="error">
+          {notice?.text ?? "暂时无法确定规范是否已更改，请刷新状态后核对。"}
+        </InlineNotice>
+      </div>
+    );
+  }
   const isBusy = busyOp !== null;
   const writesLocked = isBusy || verificationRequired;
   const stateMeta = team ? TEAM_STATE_META[team.state] : null;
@@ -745,6 +761,7 @@ function WorkbenchTeamWorkspace({
           className="fy-wt-card fy-wt-preview"
           role="region"
           aria-label="规范包变更预览"
+          data-team-review=""
           onKeyDown={(event) => handleReviewKeyDown(event, "preview")}
         >
           <div className="fy-wt-section-head">
@@ -769,7 +786,7 @@ function WorkbenchTeamWorkspace({
             tone={preview.proposed.state === "revoked" ? "warning" : "info"}
           >
             {preview.proposed.state === "revoked"
-              ? "此规范包为团队撤权包。确认后将在 FyAgent 本机工作台停用团队规范与连接权限，不再展示旧规则；个人笔记与指令不受影响，仍需管理员在上游撤销长期密钥。"
+              ? "这是团队撤权包。确认后，本机工作台的所有项目都会停用团队规范与连接权限，无法再次启用该组织。个人笔记与指令不受影响，仍需管理员在上游撤销长期密钥。"
               : "请先核对下方与当前本机状态的差异、只读规范、禁用项与有效期；确认前不会改动本机设置。"}
           </InlineNotice>
 
@@ -974,6 +991,7 @@ function WorkbenchTeamWorkspace({
           className="fy-wt-card fy-wt-card-danger"
           role="region"
           aria-label="确认主动撤权"
+          data-team-review=""
           onKeyDown={(event) => handleReviewKeyDown(event, "revoke")}
         >
           <div className="fy-wt-section-head">

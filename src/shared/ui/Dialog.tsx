@@ -42,6 +42,7 @@ export interface DialogProps {
   size?: "standard" | "comfortable" | "wide";
   presentation?: "modal" | "drawer";
   initialFocusRef?: RefObject<HTMLElement>;
+  onEscapeKeyDown?: (event: KeyboardEvent) => void;
   originRef: DialogOriginRef | undefined;
   /** Closed presentation stage, not a new editor/session identity. */
   presentationKey?: string | number;
@@ -91,6 +92,7 @@ function DialogLayer({
   size = "standard",
   presentation = "modal",
   initialFocusRef,
+  onEscapeKeyDown,
   originRef,
   presentationKey,
   exitContent = "clear",
@@ -348,6 +350,7 @@ function DialogLayer({
           className="fy-control-dialog-overlay"
         />
         <DialogPrimitive.Content
+          onEscapeKeyDown={onEscapeKeyDown}
           ref={setContent}
           data-presentation={presentation}
           data-motion-phase={present ? "open" : "exit"}

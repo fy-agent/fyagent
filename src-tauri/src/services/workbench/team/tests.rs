@@ -336,3 +336,31 @@ fn team516_published_rule_ids_do_not_alias_personal_memory_ids() {
     assert_eq!(ctx["memories"].as_array().unwrap().len(), 2);
     assert_ne!(ctx["memories"][0]["id"], ctx["memories"][1]["id"]);
 }
+#[test]
+#[serial_test::serial]
+fn team516_explicit_revoke_during_expiry_cleanup_must_retire_the_organization() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let org = Uuid::new_v4();
+    let host = Host::default();
+    apply(&w, &host, &signed(2, org, 1, now() + 60000, false, false)).unwrap();
+    let before = w.authority().unwrap();
+    let mut head = before.value.unwrap();
+    head.state = State::Pending;
+    head.expired = true;
+    store::write(&w.team_key(), before.stamp, &Some(&head), || true).unwrap();
+    let result = w
+        .revoke_team(
+            main_focus(),
+            Revoke {
+                organization_id: org,
+                generation: 1,
+                explicit_consent: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(result["state"], "revoked");
+    assert_eq!(result["generation"], 2);
+    assert!(review(&w, &host, &signed(2, org, 3, now() + 120000, false, false)).is_err());
+}

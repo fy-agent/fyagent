@@ -249,7 +249,7 @@ impl Workspace {
         {
             return Err(Stale);
         }
-        if h.state == State::Pending {
+        if h.state == State::Pending && !h.expired {
             return self.finish_cleanup(h, auth.stamp);
         }
         if h.state == State::Revoked {
