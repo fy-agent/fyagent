@@ -147,7 +147,7 @@ it("recovers the ordered assignment after the port was rebuilt, without resubmit
   });
   const result =
     await createChangeSnapshotsPort().lookupAssignment(operationId);
-  expect(result.items).toEqual([
+  expect(result?.items).toEqual([
     { id: "b", status: "unchanged" },
     { id: "a", status: "confirmed" },
   ]);
@@ -193,7 +193,7 @@ it("binds the Skill source digest and distinguishes verified links from preferen
     preconfigureOnly: true,
   });
   const saved = await createChangeSnapshotsPort().lookupAssignment(operationId);
-  expect(saved.items[1]).toEqual({ id: "a", status: "confirmed" });
+  expect(saved?.items[1]).toEqual({ id: "a", status: "confirmed" });
 });
 it("rejects bad or inconsistent skill digests before preview", async () => {
   for (const value of ["raw", "a".repeat(64)]) {
