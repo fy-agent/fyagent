@@ -86,8 +86,8 @@ impl Selection {
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
-    pub fn over_budget(&self) -> bool {
-        self.tokens as u64 >= LIMITS.project
+    pub fn budget(&self) -> Option<cost::BudgetLine> {
+        (self.tokens > 0).then(|| cost::line(Some(self.tokens as u64), LIMITS.project))
     }
 
     pub fn authorize(

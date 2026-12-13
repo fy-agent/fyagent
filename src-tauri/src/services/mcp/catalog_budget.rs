@@ -78,7 +78,7 @@ impl Entry<'_> {
     }
 }
 
-fn line(estimated_tokens: Option<u64>, limit: u64) -> BudgetLine {
+pub(crate) fn line(estimated_tokens: Option<u64>, limit: u64) -> BudgetLine {
     let status = match estimated_tokens {
         None => Status::Unknown,
         _ if limit == 0 => Status::Unknown,

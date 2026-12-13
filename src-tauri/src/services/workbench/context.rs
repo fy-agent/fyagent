@@ -120,7 +120,11 @@ impl Workspace {
             Err(_) if req.tool_ids.is_empty() => catalog::Selection::default(),
             result => result?,
         };
-        let too_large = bytes + tools.tokens > 65536 || tools.over_budget();
+        let budget = tools.budget();
+        let too_large = bytes + tools.tokens > 65536
+            || budget.as_ref().is_some_and(|b| {
+                b.status == crate::services::mcp::catalog_budget::Status::RequiresConfirmation
+            });
         let blocked = blocked || too_large;
         let instructions = instructions.filter(|_| !blocked);
         let digest = format!(
@@ -159,7 +163,16 @@ impl Workspace {
                     .join("\n")
             })
             .filter(|s| !privacy::sensitive(s));
-        let view = json!({"digest":digest,"sourceRevision":source.revision,"agentId":"codex","modelLabel":source.model_id,"billingDisclosure":source.billing_disclosure,"estimatedTokens":bytes.div_ceil(3)+tools.tokens,"toolTokens":tools.tokens,"availableTools":tools.options,"memories":memories,"conflicts":inspection.conflicts,"sensitive":sensitive,"redactedPrompt":redacted,"blocked":blocked,"tooLarge":too_large});
+        let mut view = json!({
+            "digest":digest, "sourceRevision":source.revision, "agentId":"codex",
+            "modelLabel":source.model_id, "billingDisclosure":source.billing_disclosure,
+            "estimatedTokens":bytes.div_ceil(3)+tools.tokens, "toolTokens":tools.tokens,
+            "availableTools":tools.options, "memories":memories, "conflicts":inspection.conflicts,
+            "sensitive":sensitive, "redactedPrompt":redacted, "blocked":blocked, "tooLarge":too_large
+        });
+        if let Some(budget) = budget {
+            view["toolBudget"] = json!(budget);
+        }
         Ok(Plan {
             tools,
             authority: team.stamp,
