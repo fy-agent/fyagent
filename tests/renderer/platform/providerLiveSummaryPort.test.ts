@@ -47,6 +47,42 @@ async function read(live: unknown, target: ProviderAppId = "codex") {
 describe("actual Provider target summary boundary", () => {
   beforeEach(() => invoke.mockReset());
 
+  it("admits only a bounded list of distinct recovery paths with a readable revision", async () => {
+    const ports = createModelFeaturePorts();
+    const recoveryPaths = [
+      "~/.codex/config.toml",
+      "~/.codex/auth.json",
+      "~/.codex/models.json",
+    ];
+    const response = {
+      ...saved,
+      live: configured,
+      recoveryRevision: "b".repeat(64),
+      recoveryPaths,
+    };
+    invoke.mockResolvedValue(response);
+    expect((await ports.providers.getSummary("codex")).recoveryPaths).toEqual(
+      recoveryPaths,
+    );
+    for (const invalid of [
+      [],
+      [""],
+      ["a", "a"],
+      [1],
+      ["one\ntwo"],
+      [...recoveryPaths, "extra"],
+    ]) {
+      invoke.mockResolvedValue({ ...response, recoveryPaths: invalid });
+      await expect(ports.providers.getSummary("codex")).rejects.toThrow();
+    }
+    invoke.mockResolvedValue({ ...response, recoveryRevision: undefined });
+    await expect(ports.providers.getSummary("codex")).rejects.toThrow();
+    invoke.mockResolvedValue({ ...response, live: unknownLive });
+    expect(await ports.providers.getSummary("codex")).not.toHaveProperty(
+      "recoveryPaths",
+    );
+  });
+
   it("accepts only an opaque native revision alongside a readable current file", async () => {
     const recoveryRevision = "b".repeat(64);
     const ports = createModelFeaturePorts();

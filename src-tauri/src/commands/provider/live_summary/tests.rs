@@ -397,3 +397,82 @@ fn recovery500_requires_the_reviewed_settings_even_when_the_projected_model_is_u
     assert_eq!(unreadable["live"]["state"], "unreadable");
     assert!(unreadable.get("recoveryRevision").is_none());
 }
+
+#[test]
+#[serial]
+fn recovery500_must_observe_raw_codex_settings_catalog_and_auth_as_one_revision() {
+    let (_home, _guard, path, db) = setup();
+    write(&path, "model = 'example'\n");
+    let first = read_summary(&db);
+    write(&path, "model = 'example'\n# revised\n");
+    let edited = read_summary(&db);
+    let catalog = crate::codex_config::get_codex_model_catalog_path();
+    write(&catalog, r#"{"models":[]}"#);
+    let added = read_summary(&db);
+    let auth = crate::codex_config::get_codex_auth_path();
+    write(&auth, r#"{"test_sentinel":"private_test_value"}"#);
+    let changed = read_summary(&db);
+    for (before, after) in [(&first, &edited), (&edited, &added), (&added, &changed)] {
+        assert!(before["recoveryRevision"].is_string());
+        assert!(after["recoveryRevision"].is_string());
+        assert_ne!(before["recoveryRevision"], after["recoveryRevision"]);
+    }
+    assert!(!changed.to_string().contains("private_test_value"));
+    assert!(changed["recoveryPaths"]
+        .as_array()
+        .is_some_and(|paths| paths.len() == 3));
+    fs::remove_file(&catalog).unwrap();
+    fs::create_dir(&catalog).unwrap();
+    assert!(read_summary(&db).get("recoveryRevision").is_none());
+}
+
+#[test]
+#[serial]
+fn recovery500_must_include_the_second_claude_target() {
+    let (_home, _guard, _, _db) = setup();
+    let read = || {
+        serde_json::to_value(
+            build_provider_public_summary_result(
+                &AppType::Claude,
+                Default::default(),
+                String::new(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    write(&crate::config::get_claude_settings_path(), "{}");
+    let before = read();
+    write(
+        &crate::config::get_claude_mcp_path(),
+        r#"{"mcpServers":{}}"#,
+    );
+    let current = read();
+    assert!(current["recoveryRevision"].is_string());
+    assert_ne!(before["recoveryRevision"], current["recoveryRevision"]);
+    assert!(current["recoveryPaths"]
+        .as_array()
+        .is_some_and(|paths| paths.len() == 2));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[serial]
+fn recovery500_distinguishes_a_retargeted_directory_with_identical_bytes() {
+    use std::os::unix::fs::symlink;
+    let (home, _guard, path, db) = setup();
+    let directory = path.parent().unwrap();
+    let a = home.path().join("first");
+    let b = home.path().join("second");
+    for dir in [&a, &b] {
+        write(&dir.join(path.file_name().unwrap()), "model = 'example'\n");
+    }
+    symlink(&a, directory).unwrap();
+    let before = read_summary(&db);
+    fs::remove_file(directory).unwrap();
+    symlink(&b, directory).unwrap();
+    let after = read_summary(&db);
+    assert!(before["recoveryRevision"].is_string());
+    assert!(after["recoveryRevision"].is_string());
+    assert_ne!(before["recoveryRevision"], after["recoveryRevision"]);
+}
