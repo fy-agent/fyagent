@@ -12,6 +12,7 @@ import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimpl
 import { UploadSimpleIcon } from "@phosphor-icons/react/dist/csr/UploadSimple";
 
 import { useFeatures } from "../../shared/features/provider";
+import { featureKeys } from "../../shared/features/queries";
 import { detectRuntime } from "../../shared/platform/runtime";
 import {
   formatPrimaryShortcut,
@@ -179,7 +180,7 @@ export function SessionsPage() {
     error: attemptsLoadError,
     refetch: refetchAttempts,
   } = useQuery<RestoreAttempt[]>({
-    queryKey: ["sessions-attempts"],
+    queryKey: featureKeys.sessionRestoreAttempts,
     queryFn: async () => ports.sessions.listRestoreAttempts(),
     enabled: isNative && visible,
   });
@@ -353,11 +354,18 @@ export function SessionsPage() {
 
   const refreshRestoreAttempts = useCallback(async () => {
     await queryClient.cancelQueries(
-      { queryKey: ["sessions-attempts"], exact: true },
+      { queryKey: featureKeys.sessionRestoreAttempts, exact: true },
       { revert: true },
     );
+    // A clock rollback can put the cached read in the future even with
+    // staleTime zero. Mark it stale without starting a second observer read.
+    await queryClient.invalidateQueries({
+      queryKey: featureKeys.sessionRestoreAttempts,
+      exact: true,
+      refetchType: "none",
+    });
     return queryClient.fetchQuery<RestoreAttempt[]>({
-      queryKey: ["sessions-attempts"],
+      queryKey: featureKeys.sessionRestoreAttempts,
       queryFn: () => ports.sessions.listRestoreAttempts(),
       staleTime: 0,
     });
@@ -1006,7 +1014,10 @@ export function SessionsPage() {
         const refreshed = await refreshRestoreAttempts();
         receipts = mergeRestoreAttempts(refreshed, reconciled);
         if (reconciled.length > 0) {
-          queryClient.setQueryData(["sessions-attempts"], receipts);
+          queryClient.setQueryData(
+            featureKeys.sessionRestoreAttempts,
+            receipts,
+          );
         }
       } catch (refreshError) {
         if (reconciled.length === 0) {
@@ -1014,10 +1025,11 @@ export function SessionsPage() {
         }
         receipts = reconciled;
         const cached =
-          queryClient.getQueryData<RestoreAttempt[]>(["sessions-attempts"]) ??
-          rawAttempts;
+          queryClient.getQueryData<RestoreAttempt[]>(
+            featureKeys.sessionRestoreAttempts,
+          ) ?? rawAttempts;
         queryClient.setQueryData(
-          ["sessions-attempts"],
+          featureKeys.sessionRestoreAttempts,
           mergeRestoreAttempts(cached, reconciled),
         );
       }

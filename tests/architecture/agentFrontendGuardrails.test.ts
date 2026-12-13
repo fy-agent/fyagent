@@ -116,13 +116,6 @@ const LEGACY_INLINE_QUERY_KEY_RATCHET: readonly RatchetEntry[] = [
     trackingIssue: "#440",
   },
   {
-    key: 'src/pages/sessions/Page.tsx::useQuery::["sessions-attempts"]',
-    count: 1,
-    category: "legacy-page-query",
-    reason: "Pending migration of sessions page keys into featureKeys",
-    trackingIssue: "#440",
-  },
-  {
     key: 'src/pages/sessions/Page.tsx::useQuery::["sessions-local-probes"]',
     count: 1,
     category: "legacy-page-query",
@@ -145,20 +138,6 @@ const LEGACY_INLINE_QUERY_KEY_RATCHET: readonly RatchetEntry[] = [
   },
   {
     key: 'src/pages/sessions/Page.tsx::queryClient.invalidateQueries::["session-detail"]',
-    count: 1,
-    category: "legacy-page-query",
-    reason: "Pending migration of sessions page keys into featureKeys",
-    trackingIssue: "#440",
-  },
-  {
-    key: 'src/pages/sessions/Page.tsx::queryClient.cancelQueries::["sessions-attempts"]',
-    count: 1,
-    category: "legacy-page-query",
-    reason: "Pending migration of sessions page keys into featureKeys",
-    trackingIssue: "#440",
-  },
-  {
-    key: 'src/pages/sessions/Page.tsx::queryClient.fetchQuery::["sessions-attempts"]',
     count: 1,
     category: "legacy-page-query",
     reason: "Pending migration of sessions page keys into featureKeys",
@@ -1041,7 +1020,7 @@ describe("Portable frontend guardrails: ESLint matrix, UserFacingError safety, a
       "LEGACY_INLINE_QUERY_KEY_RATCHET",
     );
     expect(queryKeyRatchetResult.violations).toEqual([]);
-    expect(queryKeyRatchetResult.observedTotal).toBe(15);
+    expect(queryKeyRatchetResult.observedTotal).toBe(12);
 
     // Single batched overlay Program testing all negative & positive TypeChecker probes
     const virtualSources = new Map<string, string>([

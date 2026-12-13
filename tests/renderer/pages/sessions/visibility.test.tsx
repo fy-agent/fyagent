@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionsPage } from "@/pages/sessions/Page";
 import type { ImportPackageDialogProps } from "@/pages/sessions/components/ImportPackageDialog";
 import { FeatureProvider } from "@/shared/features/provider";
+import { featureKeys } from "@/shared/features/queries";
 import {
   localProviderProbeSchema,
   migratableSessionSchema,
@@ -275,7 +276,7 @@ describe("Sessions visibility query ownership", () => {
       if (operation === "review-rejection") {
         // Reproduce a wall-clock adjustment between the cached read and
         // reconciliation. The persisted receipt must still replace the cache.
-        view.client().setQueryData(["sessions-attempts"], [], {
+        view.client().setQueryData(featureKeys.sessionRestoreAttempts, [], {
           updatedAt: Date.now() + 60_000,
         });
       }
@@ -286,12 +287,11 @@ describe("Sessions visibility query ownership", () => {
         release();
         await settled;
       });
-      // The cache was populated just before the operation (inside 15s).
-      // Explicit staleTime: 0 must still reread the persisted terminal receipt.
+      // The terminal operation must reread even a fresh or future-dated cache.
       expect(ports.sessions.listRestoreAttempts).toHaveBeenCalledTimes(2);
-      expect(view.client().getQueryData(["sessions-attempts"])).toEqual([
-        receipt,
-      ]);
+      expect(
+        view.client().getQueryData(featureKeys.sessionRestoreAttempts),
+      ).toEqual([receipt]);
       expect(ports.sessions.listSessions).toHaveBeenCalledTimes(1);
       expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(14);
       if (
@@ -343,9 +343,9 @@ describe("Sessions visibility query ownership", () => {
     });
     await waitFor(() => {
       expect(ports.sessions.listRestoreAttempts).toHaveBeenCalledTimes(2);
-      expect(view.client().getQueryData(["sessions-attempts"])).toEqual([
-        after,
-      ]);
+      expect(
+        view.client().getQueryData(featureKeys.sessionRestoreAttempts),
+      ).toEqual([after]);
     });
     expect(ports.sessions.listSessions).toHaveBeenCalledTimes(1);
     expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(7);
@@ -366,7 +366,9 @@ describe("Sessions visibility query ownership", () => {
       ]);
       const view = renderPage(ports);
       await settledReads(ports);
-      view.client().setQueryDefaults(["sessions-attempts"], { retry: false });
+      view
+        .client()
+        .setQueryDefaults(featureKeys.sessionRestoreAttempts, { retry: false });
       const operationError = new Error("original operation rejected");
       const readError = new Error("persisted receipt read failed");
       ports.sessions.restoreSessionPackage = vi.fn(async () => {
@@ -393,7 +395,9 @@ describe("Sessions visibility query ownership", () => {
           error = reason;
         }
       });
-      const state = view.client().getQueryState(["sessions-attempts"]);
+      const state = view
+        .client()
+        .getQueryState(featureKeys.sessionRestoreAttempts);
       expect(state?.status).toBe("error");
       expect(state?.error).toBe(readError);
       expect(state?.data).toEqual([receipt]);
@@ -435,7 +439,7 @@ describe("Sessions visibility query ownership", () => {
       oldRead = view
         .client()
         .fetchQuery({
-          queryKey: ["sessions-attempts"],
+          queryKey: featureKeys.sessionRestoreAttempts,
           queryFn: () => ports.sessions.listRestoreAttempts(),
           staleTime: 0,
         })
@@ -461,12 +465,16 @@ describe("Sessions visibility query ownership", () => {
       expect(await restored).toEqual([after]);
     });
     expect(ports.sessions.listRestoreAttempts).toHaveBeenCalledTimes(3);
-    expect(view.client().getQueryData(["sessions-attempts"])).toEqual([after]);
+    expect(
+      view.client().getQueryData(featureKeys.sessionRestoreAttempts),
+    ).toEqual([after]);
     await act(async () => {
       releaseOldRead();
       await oldRead;
     });
-    expect(view.client().getQueryData(["sessions-attempts"])).toEqual([after]);
+    expect(
+      view.client().getQueryData(featureKeys.sessionRestoreAttempts),
+    ).toEqual([after]);
     expect(ports.sessions.restoreSessionPackage).toHaveBeenCalledTimes(1);
     expect(ports.sessions.listSessions).toHaveBeenCalledTimes(1);
     expect(ports.sessions.probeLocalProvider).toHaveBeenCalledTimes(14);

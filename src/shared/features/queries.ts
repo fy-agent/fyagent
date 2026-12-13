@@ -36,6 +36,7 @@ const dailyMemorySearchKey = [scope, "memory", "daily", "search"] as const;
 
 export const featureKeys = {
   ...queryReadKeys,
+  sessionRestoreAttempts: [scope, "sessions", "restore-attempts"] as const,
   providerMode: (app: "claude" | "codex") =>
     ["fyagent", "provider-mode", app] as const,
   providerStack: (app: "claude" | "codex") =>
