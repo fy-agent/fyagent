@@ -359,10 +359,15 @@ export function useAssignmentRecovery<
       } = {},
     ): Promise<AssignmentAckOutcome> => {
       const generation = revision.current;
+      // A newer read can settle the same operation while this acknowledgement
+      // is in flight. Its locks and feedback belong to that newer read.
+      const superseded = () =>
+        options.deferDelivery && revision.current !== generation;
       const prior = expected ?? tracked.current.get(operationId);
       const remember = options.trackOnFailure && expected;
       if (remember) awaiting.set(operationId, remember);
       const retry = (): AssignmentAckOutcome => {
+        if (superseded()) return { ok: false };
         if (remember && awaiting.get(operationId) === remember) {
           tracked.current.set(operationId, remember);
           holdLocks(kind, [remember]);
@@ -377,6 +382,7 @@ export function useAssignmentRecovery<
         return retry();
       try {
         const reply = await port.acknowledgeAssignment(operationId);
+        if (superseded()) return { ok: false };
         if (!activePage.current) return retry();
         // Only browser simulations can lack a ledger entry. Native IPC rejects
         // null; an operation already read from the inbox always needs a record.
@@ -555,8 +561,7 @@ export function useAssignmentRecovery<
             detached.has(operationId) &&
             reference.targetId === "mcp.bulk" &&
             !!reference.matrixResponse &&
-            !reference.matrixResponse.changedIndices &&
-            matches(kind, reference, fresh);
+            !reference.matrixResponse.changedIndices;
           const ackResult = await ack(operationId, reference, {
             deferDelivery: true,
             allowUnrecorded,
