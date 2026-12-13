@@ -1,10 +1,11 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { StrictMode, type ReactNode } from "react";
+import { StrictMode, useEffect, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useMatrixDrift } from "@/pages/mcp/useMatrixDrift";
 import { usePublishProject } from "@/shared/features/active-project";
+import type { FeaturePorts } from "@/shared/features/ports";
 import type { ProjectHomeView } from "@/shared/features/project-home";
 import { FeatureProvider } from "@/shared/features/provider";
 import { createMcpAssignments, type McpServer } from "@/shared/features/types";
@@ -13,26 +14,16 @@ import { PersistentSurface } from "@/shared/ui/PersistentSurface";
 
 type DriftStatus = "current" | "changed" | "unknown";
 type DriftMap = ReadonlyMap<string, DriftStatus>;
+type DriftRecord = Record<string, DriftStatus>;
+type DriftInput = DriftMap | Readonly<DriftRecord>;
 type DriftReader = (scope: string) => Promise<DriftMap>;
 
+const ACTIVE_PROJECT_QUERY_KEY = [
+  "fyagent",
+  "active-workbench-project",
+] as const;
 const SCOPE_A = "11111111-1111-4111-8111-111111111111";
 const SCOPE_B = "22222222-2222-4222-8222-222222222222";
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-}
-
-function createDeferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 function makeServer(id: string, command = "npx"): McpServer {
   return {
@@ -61,37 +52,186 @@ function makeProjectView(
       };
 }
 
-function toRecord(map: DriftMap): Record<string, DriftStatus> {
+const PROJECT_A = makeProjectView(SCOPE_A, "project-a", "项目 A");
+const PROJECT_B = makeProjectView(SCOPE_B, "project-b", "项目 B");
+const NO_PROJECT = makeProjectView(null);
+
+function toRecord(map: DriftMap): DriftRecord {
   return Object.fromEntries(map.entries());
 }
 
-function driftMap(
-  entries: ReadonlyArray<readonly [string, DriftStatus]>,
-): DriftMap {
-  return new Map<string, DriftStatus>(entries);
+function isDriftMap(input: DriftInput): input is DriftMap {
+  return input instanceof Map;
+}
+
+function toDriftMap(input: DriftInput): DriftMap {
+  if (isDriftMap(input)) {
+    return input;
+  }
+  return new Map<string, DriftStatus>(
+    Object.entries(input) as Array<[string, DriftStatus]>,
+  );
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+interface PendingDriftRead {
+  readonly scope: string;
+  resolve: (input: DriftInput) => Promise<void>;
+  reject: (reason?: unknown) => Promise<void>;
+}
+
+function createDriftReader() {
+  const requests: Array<PendingDriftRead | null> = [];
+  let pendingSyncError: unknown = null;
+
+  const read = vi.fn<DriftReader>((scope: string) => {
+    if (pendingSyncError !== null) {
+      const error = pendingSyncError;
+      pendingSyncError = null;
+      requests.push(null);
+      throw error;
+    }
+
+    const deferred = createDeferred<DriftMap>();
+    requests.push({
+      scope,
+      resolve: async (input: DriftInput) => {
+        await act(async () => {
+          deferred.resolve(toDriftMap(input));
+          await deferred.promise;
+        });
+      },
+      reject: async (reason?: unknown) => {
+        await act(async () => {
+          deferred.reject(reason);
+          await deferred.promise.catch(() => {});
+        });
+      },
+    });
+    return deferred.promise;
+  });
+
+  const getCall = (
+    callNumber: number,
+    expectedScope?: string,
+  ): PendingDriftRead => {
+    if (expectedScope !== undefined) {
+      expect(read).toHaveBeenNthCalledWith(callNumber, expectedScope);
+    }
+    const pending = requests[callNumber - 1];
+    if (!pending) {
+      throw new Error(`Missing pending drift read #${callNumber}`);
+    }
+    return pending;
+  };
+
+  const waitForCall = async (
+    callNumber: number,
+    expectedScope?: string,
+  ): Promise<PendingDriftRead> => {
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(callNumber));
+    return getCall(callNumber, expectedScope);
+  };
+
+  const resolveCall = async (
+    callNumber: number,
+    expectedScope: string,
+    input: DriftInput,
+  ): Promise<void> => {
+    const pending = await waitForCall(callNumber, expectedScope);
+    await pending.resolve(input);
+  };
+
+  const throwSyncOnce = (error: unknown): void => {
+    pendingSyncError = error;
+  };
+
+  return {
+    read,
+    getCall,
+    waitForCall,
+    resolveCall,
+    throwSyncOnce,
+  };
+}
+
+function createTestPorts(
+  projectSource: ProjectHomeView | (() => Promise<ProjectHomeView>) = PROJECT_A,
+) {
+  const ports = createBrowserFeaturePorts();
+  const readProject = vi.fn(
+    typeof projectSource === "function"
+      ? projectSource
+      : async () => projectSource,
+  );
+  ports.projectHome.read = readProject;
+  return { ports, readProject };
+}
+
+function MatrixDriftHost({
+  ports,
+  surfaceActive = true,
+  children,
+}: {
+  ports: FeaturePorts;
+  surfaceActive?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <FeatureProvider ports={ports}>
+      <PersistentSurface active={surfaceActive}>{children}</PersistentSurface>
+    </FeatureProvider>
+  );
 }
 
 interface HarnessProps {
   active: boolean;
-  surfaceActive?: boolean;
+  surfaceActive: boolean;
   revision: readonly McpServer[];
   read: DriftReader;
 }
 
-function renderMatrixDriftHarness(
-  ports: ReturnType<typeof createBrowserFeaturePorts>,
-  initialProps: HarnessProps,
-) {
-  let currentSurfaceActive = initialProps.surfaceActive ?? true;
-  const observedRenders: Array<Record<string, DriftStatus>> = [];
+interface MountMatrixDriftOptions {
+  active?: boolean;
+  surfaceActive?: boolean;
+  revision?: readonly McpServer[];
+  read: DriftReader;
+  initialProject?: ProjectHomeView;
+  readProject?: () => Promise<ProjectHomeView>;
+}
+
+function mountMatrixDrift(options: MountMatrixDriftOptions) {
+  const { ports, readProject } = createTestPorts(
+    options.readProject ?? options.initialProject ?? PROJECT_A,
+  );
+  let currentProps: HarnessProps = {
+    active: options.active ?? true,
+    surfaceActive: options.surfaceActive ?? true,
+    revision: options.revision ?? [makeServer("alpha")],
+    read: options.read,
+  };
+  const observedRenders: DriftRecord[] = [];
 
   function Wrapper({ children }: { children: ReactNode }) {
     return (
-      <FeatureProvider ports={ports}>
-        <PersistentSurface active={currentSurfaceActive}>
-          {children}
-        </PersistentSurface>
-      </FeatureProvider>
+      <MatrixDriftHost ports={ports} surfaceActive={currentProps.surfaceActive}>
+        {children}
+      </MatrixDriftHost>
     );
   }
 
@@ -104,347 +244,285 @@ function renderMatrixDriftHarness(
       return { drift, publishProject, queryClient };
     },
     {
-      initialProps,
+      initialProps: currentProps,
       wrapper: Wrapper,
     },
   );
 
-  const rerender = (next: HarnessProps) => {
-    currentSurfaceActive = next.surfaceActive ?? true;
-    hook.rerender(next);
+  const rerender = (patch: Partial<HarnessProps>) => {
+    observedRenders.length = 0;
+    currentProps = { ...currentProps, ...patch };
+    hook.rerender(currentProps);
+  };
+
+  const switchProject = (projectView: ProjectHomeView) => {
+    observedRenders.length = 0;
+    act(() => {
+      hook.result.current.publishProject(projectView);
+    });
+  };
+
+  const refetchProject = async () => {
+    observedRenders.length = 0;
+    await act(async () => {
+      await hook.result.current.queryClient.refetchQueries({
+        queryKey: ACTIVE_PROJECT_QUERY_KEY,
+      });
+    });
+  };
+
+  const projectQueryState = () =>
+    hook.result.current.queryClient.getQueryState(ACTIVE_PROJECT_QUERY_KEY);
+
+  const drift = () => hook.result.current.drift;
+  const driftRecord = () => toRecord(hook.result.current.drift);
+
+  const expectResetWithoutLeaking = async (staleSnapshot: DriftRecord) => {
+    await waitFor(() => {
+      expect(observedRenders.length).toBeGreaterThan(0);
+    });
+    expect(observedRenders).not.toContainEqual(staleSnapshot);
+    expect(hook.result.current.drift.size).toBe(0);
   };
 
   return {
-    ...hook,
-    rerender,
+    ports,
+    readProject,
     observedRenders,
+    rerender,
+    switchProject,
+    refetchProject,
+    projectQueryState,
+    drift,
+    driftRecord,
+    expectResetWithoutLeaking,
+    unmount: hook.unmount,
+  };
+}
+
+function StrictDriftProbe({
+  revision,
+  read,
+  onDrift,
+}: {
+  revision: readonly McpServer[];
+  read: DriftReader;
+  onDrift: (drift: DriftMap) => void;
+}) {
+  const drift = useMatrixDrift(true, revision, read);
+  useEffect(() => {
+    onDrift(drift);
+  }, [drift, onDrift]);
+  return null;
+}
+
+function mountStrictMatrixDrift(options: {
+  prepublishedProject: ProjectHomeView;
+  revision?: readonly McpServer[];
+  read: DriftReader;
+}) {
+  const { ports } = createTestPorts(options.prepublishedProject);
+  const revision = options.revision ?? [makeServer("alpha")];
+  let latestDrift: DriftMap = new Map();
+  let probeMounted = false;
+  const handleDrift = (next: DriftMap) => {
+    latestDrift = next;
+  };
+
+  function StrictWrapper({ children }: { children: ReactNode }) {
+    return (
+      <MatrixDriftHost ports={ports}>
+        {children}
+        {probeMounted ? (
+          <StrictMode>
+            <StrictDriftProbe
+              revision={revision}
+              read={options.read}
+              onDrift={handleDrift}
+            />
+          </StrictMode>
+        ) : null}
+      </MatrixDriftHost>
+    );
+  }
+
+  const host = renderHook(() => usePublishProject(), {
+    wrapper: StrictWrapper,
+  });
+  act(() => {
+    host.result.current(options.prepublishedProject);
+  });
+  probeMounted = true;
+  host.rerender();
+
+  return {
+    drift: () => latestDrift,
+    driftRecord: () => toRecord(latestDrift),
+    unmount: host.unmount,
   };
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   delete (globalThis as { isTauri?: unknown }).isTauri;
 });
 
 describe("useMatrixDrift", () => {
   it("跨项目切换时立即清空旧项目记录，迟到的旧项目响应不得覆盖新项目，切回原项目也不得复活旧缓存", async () => {
-    const ports = createBrowserFeaturePorts();
-    ports.projectHome.read = vi.fn(async () =>
-      makeProjectView(SCOPE_A, "project-a", "项目 A"),
-    );
+    const reader = createDriftReader();
+    const harness = mountMatrixDrift({ read: reader.read });
 
-    const readA1 = createDeferred<DriftMap>();
-    const readB1 = createDeferred<DriftMap>();
-    const readA2 = createDeferred<DriftMap>();
-    const read = vi
-      .fn<DriftReader>()
-      .mockImplementationOnce(() => readA1.promise)
-      .mockImplementationOnce(() => readB1.promise)
-      .mockImplementationOnce(() => readA2.promise);
+    const readA1 = await reader.waitForCall(1, SCOPE_A);
+    expect(harness.drift().size).toBe(0);
 
-    const revision = [makeServer("alpha")];
-    const harness = renderMatrixDriftHarness(ports, {
-      active: true,
-      revision,
-      read,
+    await readA1.resolve({
+      alpha: "changed",
+      beta: "unknown",
     });
-
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    expect(read).toHaveBeenNthCalledWith(1, SCOPE_A);
-    expect(harness.result.current.drift.size).toBe(0);
-
-    await act(async () => {
-      readA1.resolve(
-        driftMap([
-          ["alpha", "changed"],
-          ["beta", "unknown"],
-        ]),
-      );
-      await readA1.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    expect(harness.driftRecord()).toEqual({
       alpha: "changed",
       beta: "unknown",
     });
 
     // 切到项目 B：切换瞬间立即清空，绝不向项目 B 泄漏项目 A 的漂移记录
-    harness.observedRenders.length = 0;
-    act(() => {
-      harness.result.current.publishProject(
-        makeProjectView(SCOPE_B, "project-b", "项目 B"),
-      );
-    });
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-    expect(harness.observedRenders.length).toBeGreaterThan(0);
-    expect(harness.observedRenders).not.toContainEqual({
+    harness.switchProject(PROJECT_B);
+    const readB1 = await reader.waitForCall(2, SCOPE_B);
+    await harness.expectResetWithoutLeaking({
       alpha: "changed",
       beta: "unknown",
     });
-    expect(harness.result.current.drift.size).toBe(0);
-    expect(read).toHaveBeenNthCalledWith(2, SCOPE_B);
 
     // 项目 B 请求尚未返回时切回项目 A：既不得复活项目 A 旧记录，也必须重新读取一次
-    harness.observedRenders.length = 0;
-    act(() => {
-      harness.result.current.publishProject(
-        makeProjectView(SCOPE_A, "project-a", "项目 A"),
-      );
-    });
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
-    expect(harness.observedRenders.length).toBeGreaterThan(0);
-    expect(harness.observedRenders).not.toContainEqual({
+    harness.switchProject(PROJECT_A);
+    const readA2 = await reader.waitForCall(3, SCOPE_A);
+    await harness.expectResetWithoutLeaking({
       alpha: "changed",
       beta: "unknown",
     });
-    expect(harness.result.current.drift.size).toBe(0);
-    expect(read).toHaveBeenNthCalledWith(3, SCOPE_A);
 
     // 迟到的项目 B 响应必须被丢弃
-    await act(async () => {
-      readB1.resolve(driftMap([["gamma", "changed"]]));
-      await readB1.promise;
-    });
-    expect(harness.result.current.drift.size).toBe(0);
+    await readB1.resolve({ gamma: "changed" });
+    expect(harness.drift().size).toBe(0);
 
     // 当前项目 A 的新响应正常生效
-    await act(async () => {
-      readA2.resolve(driftMap([["alpha", "current"]]));
-      await readA2.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    await readA2.resolve({ alpha: "current" });
+    expect(harness.driftRecord()).toEqual({
       alpha: "current",
     });
   });
 
   it("并发竞态下先切走后旧项目的迟到响应不得覆盖已就绪的新项目结果", async () => {
-    const ports = createBrowserFeaturePorts();
-    ports.projectHome.read = vi.fn(async () =>
-      makeProjectView(SCOPE_A, "project-a", "项目 A"),
-    );
+    const reader = createDriftReader();
+    const harness = mountMatrixDrift({ read: reader.read });
 
-    const slowA = createDeferred<DriftMap>();
-    const fastB = createDeferred<DriftMap>();
-    const read = vi
-      .fn<DriftReader>()
-      .mockImplementationOnce(() => slowA.promise)
-      .mockImplementationOnce(() => fastB.promise);
+    const slowA = await reader.waitForCall(1, SCOPE_A);
 
-    const revision = [makeServer("alpha")];
-    const harness = renderMatrixDriftHarness(ports, {
-      active: true,
-      revision,
-      read,
-    });
+    harness.switchProject(PROJECT_B);
+    const fastB = await reader.waitForCall(2, SCOPE_B);
+    expect(harness.drift().size).toBe(0);
 
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-
-    await act(async () => {
-      harness.result.current.publishProject(
-        makeProjectView(SCOPE_B, "project-b", "项目 B"),
-      );
-    });
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-
-    await act(async () => {
-      fastB.resolve(driftMap([["beta", "changed"]]));
-      await fastB.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    await fastB.resolve({ beta: "changed" });
+    expect(harness.driftRecord()).toEqual({
       beta: "changed",
     });
 
     // 项目 A 迟到响应在项目 B 完成后才抵达，必须丢弃
-    await act(async () => {
-      slowA.resolve(driftMap([["alpha", "unknown"]]));
-      await slowA.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    await slowA.resolve({ alpha: "unknown" });
+    expect(harness.driftRecord()).toEqual({
       beta: "changed",
     });
   });
 
   it("遵守可见性约束：不可见或切页隐藏时不读项目也不读漂移，切页立即清空并丢弃在途响应，切回后重新读取", async () => {
-    const ports = createBrowserFeaturePorts();
-    const readProject = vi.fn(async () =>
-      makeProjectView(SCOPE_A, "project-a", "项目 A"),
-    );
-    ports.projectHome.read = readProject;
-
-    const firstRead = createDeferred<DriftMap>();
-    const secondRead = createDeferred<DriftMap>();
-    const thirdRead = createDeferred<DriftMap>();
-    const read = vi
-      .fn<DriftReader>()
-      .mockImplementationOnce(() => firstRead.promise)
-      .mockImplementationOnce(() => secondRead.promise)
-      .mockImplementationOnce(() => thirdRead.promise);
-
-    const revision = [makeServer("alpha")];
-    const harness = renderMatrixDriftHarness(ports, {
+    const reader = createDriftReader();
+    const harness = mountMatrixDrift({
       active: false,
       surfaceActive: true,
-      revision,
-      read,
+      read: reader.read,
     });
 
-    expect(readProject).not.toHaveBeenCalled();
-    expect(read).not.toHaveBeenCalled();
-    expect(harness.result.current.drift.size).toBe(0);
+    expect(harness.readProject).not.toHaveBeenCalled();
+    expect(reader.read).not.toHaveBeenCalled();
+    expect(harness.drift().size).toBe(0);
 
     // 矩阵激活但页面位于隐藏的 PersistentSurface 中：仍不得发起任何读取
-    harness.rerender({
-      active: true,
-      surfaceActive: false,
-      revision,
-      read,
-    });
-    expect(readProject).not.toHaveBeenCalled();
-    expect(read).not.toHaveBeenCalled();
-    expect(harness.result.current.drift.size).toBe(0);
+    harness.rerender({ active: true, surfaceActive: false });
+    expect(harness.readProject).not.toHaveBeenCalled();
+    expect(reader.read).not.toHaveBeenCalled();
+    expect(harness.drift().size).toBe(0);
 
-    // 页面与矩阵同时可见：仅读一次本地批量视图
-    harness.rerender({
-      active: true,
-      surfaceActive: true,
-      revision,
-      read,
-    });
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    expect(readProject).toHaveBeenCalledTimes(1);
-    expect(read).toHaveBeenNthCalledWith(1, SCOPE_A);
+    // 页面与矩阵同时可见：仅读一次项目与本地批量视图
+    harness.rerender({ active: true, surfaceActive: true });
+    const firstRead = await reader.waitForCall(1, SCOPE_A);
+    expect(harness.readProject).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      firstRead.resolve(driftMap([["alpha", "changed"]]));
-      await firstRead.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    await firstRead.resolve({ alpha: "changed" });
+    expect(harness.driftRecord()).toEqual({
       alpha: "changed",
     });
 
-    // 同 scope、同 revision 下以新内联 read 引用重渲染，不得重复读取或自动轮询
-    harness.rerender({
-      active: true,
-      surfaceActive: true,
-      revision,
-      read: (scope) => read(scope),
-    });
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    // 同 scope、同 revision 下以新内联 read 引用重渲染，不得重复读取或自动轮询，但后续重读必须使用最新引用
+    const latestRead = vi.fn<DriftReader>((scope) => reader.read(scope));
+    harness.rerender({ read: latestRead });
+    expect(latestRead).not.toHaveBeenCalled();
+    expect(reader.read).toHaveBeenCalledTimes(1);
+    expect(harness.driftRecord()).toEqual({
       alpha: "changed",
     });
 
     // 切页（PersistentSurface 隐藏）：立刻清空旧记录
-    harness.rerender({
-      active: true,
-      surfaceActive: false,
-      revision,
-      read,
-    });
-    expect(harness.result.current.drift.size).toBe(0);
+    harness.rerender({ surfaceActive: false });
+    await harness.expectResetWithoutLeaking({ alpha: "changed" });
 
-    // 切回页面：不复用旧记录，重新读一次；中途切出矩阵（active=false）后迟到响应必须丢弃
-    harness.rerender({
-      active: true,
-      surfaceActive: true,
-      revision,
-      read,
-    });
-    expect(harness.result.current.drift.size).toBe(0);
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    // 切回页面：不复用旧记录，通过最新 read 引用重新读一次；中途切出矩阵（active=false）后迟到响应必须丢弃
+    harness.rerender({ surfaceActive: true });
+    expect(harness.drift().size).toBe(0);
+    const secondRead = await reader.waitForCall(2, SCOPE_A);
+    expect(latestRead).toHaveBeenCalledTimes(1);
+    expect(latestRead).toHaveBeenNthCalledWith(1, SCOPE_A);
+    expect(harness.readProject).toHaveBeenCalledTimes(1);
 
-    harness.rerender({
-      active: false,
-      surfaceActive: true,
-      revision,
-      read,
-    });
-    expect(harness.result.current.drift.size).toBe(0);
+    harness.rerender({ active: false });
+    expect(harness.drift().size).toBe(0);
 
-    await act(async () => {
-      secondRead.resolve(driftMap([["alpha", "unknown"]]));
-      await secondRead.promise;
-    });
-    expect(harness.result.current.drift.size).toBe(0);
+    await secondRead.resolve({ alpha: "unknown" });
+    expect(harness.drift().size).toBe(0);
 
     // 再次切回矩阵：重新读一次并生效
-    harness.rerender({
-      active: true,
-      surfaceActive: true,
-      revision,
-      read,
-    });
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
-    await act(async () => {
-      thirdRead.resolve(driftMap([["alpha", "current"]]));
-      await thirdRead.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    harness.rerender({ active: true });
+    await reader.resolveCall(3, SCOPE_A, { alpha: "current" });
+    expect(latestRead).toHaveBeenCalledTimes(2);
+    expect(harness.driftRecord()).toEqual({
       alpha: "current",
     });
   });
 
   it("revision 引用更新时立即丢弃旧响应并重新读取当前 scope", async () => {
-    const ports = createBrowserFeaturePorts();
-    ports.projectHome.read = vi.fn(async () =>
-      makeProjectView(SCOPE_A, "project-a", "项目 A"),
-    );
-
-    const rev1Read = createDeferred<DriftMap>();
-    const rev2Read = createDeferred<DriftMap>();
-    const rev3Read = createDeferred<DriftMap>();
-    const read = vi
-      .fn<DriftReader>()
-      .mockImplementationOnce(() => rev1Read.promise)
-      .mockImplementationOnce(() => rev2Read.promise)
-      .mockImplementationOnce(() => rev3Read.promise);
-
-    const revision1 = [makeServer("alpha", "npx")];
-    const harness = renderMatrixDriftHarness(ports, {
-      active: true,
-      revision: revision1,
-      read,
+    const reader = createDriftReader();
+    const harness = mountMatrixDrift({
+      revision: [makeServer("alpha", "npx")],
+      read: reader.read,
     });
 
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      rev1Read.resolve(driftMap([["alpha", "changed"]]));
-      await rev1Read.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    await reader.resolveCall(1, SCOPE_A, { alpha: "changed" });
+    expect(harness.driftRecord()).toEqual({
       alpha: "changed",
     });
 
     // revision 引用变化（如 useMemo 返回新数组）：立即清空旧记录并发起新读
-    const revision2 = [makeServer("alpha", "node")];
-    harness.observedRenders.length = 0;
-    harness.rerender({
-      active: true,
-      revision: revision2,
-      read,
-    });
-    expect(harness.observedRenders).not.toContainEqual({ alpha: "changed" });
-    expect(harness.result.current.drift.size).toBe(0);
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    harness.rerender({ revision: [makeServer("alpha", "node")] });
+    await harness.expectResetWithoutLeaking({ alpha: "changed" });
+    const rev2Read = await reader.waitForCall(2, SCOPE_A);
 
     // revision2 尚未完成时又更新为 revision3：revision2 迟到响应必须被丢弃
-    const revision3 = [makeServer("alpha", "uvx")];
-    harness.rerender({
-      active: true,
-      revision: revision3,
-      read,
-    });
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    harness.rerender({ revision: [makeServer("alpha", "uvx")] });
+    const rev3Read = await reader.waitForCall(3, SCOPE_A);
 
-    await act(async () => {
-      rev2Read.resolve(driftMap([["alpha", "unknown"]]));
-      await rev2Read.promise;
-    });
-    expect(harness.result.current.drift.size).toBe(0);
+    await rev2Read.resolve({ alpha: "unknown" });
+    expect(harness.drift().size).toBe(0);
 
-    await act(async () => {
-      rev3Read.resolve(driftMap([["alpha", "current"]]));
-      await rev3Read.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    await rev3Read.resolve({ alpha: "current" });
+    expect(harness.driftRecord()).toEqual({
       alpha: "current",
     });
   });
@@ -454,277 +532,136 @@ describe("useMatrixDrift", () => {
       value: true,
       configurable: true,
     });
-    const ports = createBrowserFeaturePorts();
     let projectReadShouldFail = false;
-    ports.projectHome.read = vi.fn(async () => {
-      if (projectReadShouldFail) {
-        throw new Error("project read unavailable");
-      }
-      return makeProjectView(SCOPE_A, "project-a", "项目 A");
+    const reader = createDriftReader();
+    const harness = mountMatrixDrift({
+      read: reader.read,
+      readProject: async () => {
+        if (projectReadShouldFail) {
+          throw new Error("project read unavailable");
+        }
+        return PROJECT_A;
+      },
     });
 
-    const read = vi
-      .fn<DriftReader>()
-      .mockResolvedValueOnce(driftMap([["alpha", "changed"]]))
-      .mockResolvedValueOnce(driftMap([["alpha", "unknown"]]))
-      .mockResolvedValueOnce(driftMap([["alpha", "current"]]));
-
-    const revision = [makeServer("alpha")];
-    const harness = renderMatrixDriftHarness(ports, {
-      active: true,
-      revision,
-      read,
+    await reader.resolveCall(1, SCOPE_A, { alpha: "changed" });
+    expect(harness.driftRecord()).toEqual({
+      alpha: "changed",
     });
-
-    await waitFor(() =>
-      expect(toRecord(harness.result.current.drift)).toEqual({
-        alpha: "changed",
-      }),
-    );
-    expect(read).toHaveBeenCalledTimes(1);
 
     // 切到无项目（current: null, scope: null）：立刻清空，不得再次调 read
-    harness.observedRenders.length = 0;
-    act(() => {
-      harness.result.current.publishProject(makeProjectView(null));
-    });
-    await waitFor(() =>
-      expect(harness.observedRenders.length).toBeGreaterThan(0),
-    );
-    expect(harness.observedRenders).not.toContainEqual({ alpha: "changed" });
-    expect(harness.result.current.drift.size).toBe(0);
-    expect(read).toHaveBeenCalledTimes(1);
+    harness.switchProject(NO_PROJECT);
+    await harness.expectResetWithoutLeaking({ alpha: "changed" });
+    expect(reader.read).toHaveBeenCalledTimes(1);
 
     // 再次选中项目 A：恢复并重新读取
-    act(() => {
-      harness.result.current.publishProject(
-        makeProjectView(SCOPE_A, "project-a", "项目 A"),
-      );
+    harness.switchProject(PROJECT_A);
+    await reader.resolveCall(2, SCOPE_A, { alpha: "unknown" });
+    expect(harness.driftRecord()).toEqual({
+      alpha: "unknown",
     });
-    await waitFor(() =>
-      expect(toRecord(harness.result.current.drift)).toEqual({
-        alpha: "unknown",
-      }),
-    );
-    expect(read).toHaveBeenCalledTimes(2);
 
     // 项目查询刷新失败（isError: true，即使缓存里仍有旧 data）：必须清空旧漂移记录
     projectReadShouldFail = true;
-    harness.observedRenders.length = 0;
-    await act(async () => {
-      await harness.result.current.queryClient.refetchQueries({
-        queryKey: ["fyagent", "active-workbench-project"],
-      });
+    await harness.refetchProject();
+    expect(harness.projectQueryState()?.status).toBe("error");
+    expect(harness.projectQueryState()?.data).toEqual({
+      id: "project-a",
+      name: "项目 A",
+      scope: SCOPE_A,
     });
-    expect(
-      harness.result.current.queryClient.getQueryState([
-        "fyagent",
-        "active-workbench-project",
-      ])?.status,
-    ).toBe("error");
-    await waitFor(() =>
-      expect(harness.observedRenders.length).toBeGreaterThan(0),
-    );
-    expect(harness.observedRenders).not.toContainEqual({ alpha: "unknown" });
-    expect(harness.result.current.drift.size).toBe(0);
-    expect(read).toHaveBeenCalledTimes(2);
+    await harness.expectResetWithoutLeaking({ alpha: "unknown" });
+    expect(reader.read).toHaveBeenCalledTimes(2);
 
     // 项目查询恢复成功：重新读取当前 scope
     projectReadShouldFail = false;
-    await act(async () => {
-      await harness.result.current.queryClient.refetchQueries({
-        queryKey: ["fyagent", "active-workbench-project"],
-      });
+    await harness.refetchProject();
+    await reader.resolveCall(3, SCOPE_A, { alpha: "current" });
+    expect(harness.driftRecord()).toEqual({
+      alpha: "current",
     });
-    await waitFor(() =>
-      expect(toRecord(harness.result.current.drift)).toEqual({
-        alpha: "current",
-      }),
-    );
-    expect(read).toHaveBeenCalledTimes(3);
   });
 
   it("read 异步失败或同步抛错时不泄漏旧记录，且后续变更可正常恢复", async () => {
-    const ports = createBrowserFeaturePorts();
-    ports.projectHome.read = vi.fn(async () =>
-      makeProjectView(SCOPE_A, "project-a", "项目 A"),
-    );
-
-    const firstSuccess = createDeferred<DriftMap>();
-    const secondFailure = createDeferred<DriftMap>();
-    const fourthRecovery = createDeferred<DriftMap>();
-    const read = vi
-      .fn<DriftReader>()
-      .mockImplementationOnce(() => firstSuccess.promise)
-      .mockImplementationOnce(() => secondFailure.promise)
-      .mockImplementationOnce(() => {
-        throw new Error("sync read failure");
-      })
-      .mockImplementationOnce(() => fourthRecovery.promise);
-
-    const rev1 = [makeServer("alpha", "v1")];
-    const harness = renderMatrixDriftHarness(ports, {
-      active: true,
-      revision: rev1,
-      read,
+    const reader = createDriftReader();
+    const harness = mountMatrixDrift({
+      revision: [makeServer("alpha", "v1")],
+      read: reader.read,
     });
 
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      firstSuccess.resolve(driftMap([["alpha", "changed"]]));
-      await firstSuccess.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    await reader.resolveCall(1, SCOPE_A, { alpha: "changed" });
+    expect(harness.driftRecord()).toEqual({
       alpha: "changed",
     });
 
     // revision 更新后读取 reject：不得保留或回退为 rev1 的旧结果
-    const rev2 = [makeServer("alpha", "v2")];
-    harness.rerender({
-      active: true,
-      revision: rev2,
-      read,
-    });
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-    await act(async () => {
-      secondFailure.reject(new Error("local drift view unavailable"));
-      await secondFailure.promise.catch(() => {});
-    });
-    expect(harness.result.current.drift.size).toBe(0);
+    harness.rerender({ revision: [makeServer("alpha", "v2")] });
+    await harness.expectResetWithoutLeaking({ alpha: "changed" });
+    const secondFailure = await reader.waitForCall(2, SCOPE_A);
+    await secondFailure.reject(new Error("local drift view unavailable"));
+    expect(harness.drift().size).toBe(0);
 
     // 同步 throw 也被隔离为空 Map
-    const rev3 = [makeServer("alpha", "v3")];
-    harness.rerender({
-      active: true,
-      revision: rev3,
-      read,
-    });
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
-    expect(harness.result.current.drift.size).toBe(0);
+    reader.throwSyncOnce(new Error("sync read failure"));
+    harness.rerender({ revision: [makeServer("alpha", "v3")] });
+    await waitFor(() => expect(reader.read).toHaveBeenCalledTimes(3));
+    expect(reader.read).toHaveBeenNthCalledWith(3, SCOPE_A);
+    expect(harness.drift().size).toBe(0);
 
     // 后续 revision 更新后读取成功：正常恢复
-    const rev4 = [makeServer("alpha", "v4")];
-    harness.rerender({
-      active: true,
-      revision: rev4,
-      read,
+    harness.rerender({ revision: [makeServer("alpha", "v4")] });
+    await reader.resolveCall(4, SCOPE_A, {
+      alpha: "current",
+      beta: "changed",
     });
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(4));
-    await act(async () => {
-      fourthRecovery.resolve(
-        driftMap([
-          ["alpha", "current"],
-          ["beta", "changed"],
-        ]),
-      );
-      await fourthRecovery.promise;
-    });
-    expect(toRecord(harness.result.current.drift)).toEqual({
+    expect(harness.driftRecord()).toEqual({
       alpha: "current",
       beta: "changed",
     });
   });
 
   it("组件卸载时丢弃在途响应且不触发 React act 警告", async () => {
-    const ports = createBrowserFeaturePorts();
-    ports.projectHome.read = vi.fn(async () =>
-      makeProjectView(SCOPE_A, "project-a", "项目 A"),
-    );
+    const consoleError = vi.spyOn(console, "error");
+    const reader = createDriftReader();
+    const harness = mountMatrixDrift({ read: reader.read });
 
-    const pending = createDeferred<DriftMap>();
-    const read = vi.fn<DriftReader>(() => pending.promise);
-
-    const harness = renderMatrixDriftHarness(ports, {
-      active: true,
-      revision: [makeServer("alpha")],
-      read,
-    });
-
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    const pending = await reader.waitForCall(1, SCOPE_A);
     harness.unmount();
 
-    await act(async () => {
-      pending.resolve(driftMap([["alpha", "changed"]]));
-      await pending.promise;
-    });
+    await pending.resolve({ alpha: "changed" });
+    expect(consoleError).not.toHaveBeenCalled();
   });
 
   it("初始无项目时不调用 read；读到结果后隔离外部 Map 变更，且在 StrictMode 下丢弃首轮过期响应", async () => {
-    const emptyPorts = createBrowserFeaturePorts();
-    const readEmptyProject = vi.fn(async () => makeProjectView(null));
-    emptyPorts.projectHome.read = readEmptyProject;
-    const unusedRead = vi.fn<DriftReader>(async () => new Map());
-
-    const emptyHarness = renderMatrixDriftHarness(emptyPorts, {
-      active: true,
-      revision: [makeServer("alpha")],
-      read: unusedRead,
+    const unusedReader = createDriftReader();
+    const emptyHarness = mountMatrixDrift({
+      initialProject: NO_PROJECT,
+      read: unusedReader.read,
     });
 
-    await waitFor(() => expect(readEmptyProject).toHaveBeenCalledTimes(1));
-    expect(unusedRead).not.toHaveBeenCalled();
-    expect(emptyHarness.result.current.drift.size).toBe(0);
+    await waitFor(() =>
+      expect(emptyHarness.readProject).toHaveBeenCalledTimes(1),
+    );
+    expect(unusedReader.read).not.toHaveBeenCalled();
+    expect(emptyHarness.drift().size).toBe(0);
     emptyHarness.unmount();
 
-    const strictPorts = createBrowserFeaturePorts();
-    strictPorts.projectHome.read = vi.fn(async () =>
-      makeProjectView(SCOPE_A, "project-a", "项目 A"),
-    );
-    const firstMountRead = createDeferred<DriftMap>();
-    const secondMountRead = createDeferred<DriftMap>();
-    const strictRead = vi
-      .fn<DriftReader>()
-      .mockImplementationOnce(() => firstMountRead.promise)
-      .mockImplementationOnce(() => secondMountRead.promise);
-
-    const revision = [makeServer("alpha")];
-    let latestStrictDrift: DriftMap = new Map();
-    function StrictProbe() {
-      latestStrictDrift = useMatrixDrift(true, revision, strictRead);
-      return null;
-    }
-
-    let mountProbe = false;
-    function StrictWrapper({ children }: { children: ReactNode }) {
-      return (
-        <FeatureProvider ports={strictPorts}>
-          <PersistentSurface active={true}>
-            {children}
-            {mountProbe ? (
-              <StrictMode>
-                <StrictProbe />
-              </StrictMode>
-            ) : null}
-          </PersistentSurface>
-        </FeatureProvider>
-      );
-    }
-
-    const strictHost = renderHook(() => usePublishProject(), {
-      wrapper: StrictWrapper,
+    const strictReader = createDriftReader();
+    const strictHarness = mountStrictMatrixDrift({
+      prepublishedProject: PROJECT_A,
+      read: strictReader.read,
     });
-    act(() => {
-      strictHost.result.current(
-        makeProjectView(SCOPE_A, "project-a", "项目 A"),
-      );
-    });
-    mountProbe = true;
-    strictHost.rerender();
 
-    await waitFor(() => expect(strictRead).toHaveBeenCalledTimes(2));
+    const secondMountRead = await strictReader.waitForCall(2, SCOPE_A);
+    const firstMountRead = strictReader.getCall(1, SCOPE_A);
 
-    await act(async () => {
-      firstMountRead.resolve(driftMap([["alpha", "unknown"]]));
-      await firstMountRead.promise;
-    });
-    expect(latestStrictDrift.size).toBe(0);
+    await firstMountRead.resolve({ alpha: "unknown" });
+    expect(strictHarness.drift().size).toBe(0);
 
     const returned = new Map<string, DriftStatus>([["alpha", "changed"]]);
-    await act(async () => {
-      secondMountRead.resolve(returned);
-      await secondMountRead.promise;
-    });
+    await secondMountRead.resolve(returned);
     returned.set("alpha", "current");
-    expect(toRecord(latestStrictDrift)).toEqual({ alpha: "changed" });
+    expect(strictHarness.driftRecord()).toEqual({ alpha: "changed" });
+    strictHarness.unmount();
   });
 });

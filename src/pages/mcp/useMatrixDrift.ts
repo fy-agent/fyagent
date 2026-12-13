@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 
 import { useActiveProject } from "../../shared/features/active-project";
+import type {
+  ToolCatalogDrift,
+  ToolCatalogPort,
+} from "../../shared/features/tool-catalog";
 import type { McpServer } from "../../shared/features/types";
 import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
 
-type MatrixDriftStatus = "current" | "changed" | "unknown";
-type MatrixDriftMap = ReadonlyMap<string, MatrixDriftStatus>;
+type MatrixDriftMap = ReadonlyMap<string, ToolCatalogDrift>;
 
 const EMPTY_DRIFT: MatrixDriftMap = new Map();
 
@@ -20,10 +23,8 @@ interface DriftState {
 export function useMatrixDrift(
   active: boolean,
   revision: readonly McpServer[],
-  read: (
-    scope: string,
-  ) => Promise<ReadonlyMap<string, "current" | "changed" | "unknown">>,
-): ReadonlyMap<string, "current" | "changed" | "unknown"> {
+  read: ToolCatalogPort["readDrift"],
+): MatrixDriftMap {
   const visible = usePersistentVisibility() && active;
   const project = useActiveProject(visible);
   const scope =
