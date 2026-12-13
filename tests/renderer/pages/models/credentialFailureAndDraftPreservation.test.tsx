@@ -304,6 +304,70 @@ describe("#501 AC-1 & AC-2: 4 credential causes, 401/403, and draft/key preserva
   });
 
   describe("AC-2: draft and API key preservation across failure, unknown, expired, readback mismatch, concurrent edit, and source isolation", () => {
+    it.each([
+      ["model", { modelId: "other-model" }, false],
+      ["address", { baseUrl: "https://other.example/v1" }, false],
+      ["protocol", { protocol: "chat" as const }, false],
+      ["unavailable", null, false],
+      ["trimmed match", {}, true],
+    ] as const)(
+      "checks Codex settings after a same-ID readback (%s)",
+      async (_label, difference, matches) => {
+        const user = userEvent.setup();
+        const secret = "sk-synthetic-readback";
+        const ports = createBrowserFeaturePorts();
+        const id = QUICK_SETUP_PROVIDER_IDS.codex;
+        const connection = difference && {
+          baseUrl: "https://codex.example/v1/",
+          modelId: "gpt-5",
+          protocol: "responses" as const,
+          ...difference,
+        };
+        let saved = false;
+        ports.providers.getSummary = vi.fn(async () => ({
+          providers: saved
+            ? {
+                [id]: {
+                  id,
+                  name: "FyAgent Codex",
+                  ...(connection ? { connection } : {}),
+                },
+              }
+            : {},
+          currentId: saved ? id : "",
+          writeTargets: [...WRITE_TARGETS],
+        }));
+        const job = succeededCodexJob();
+        ports.changePlans.createCodexProviderUpsertPlan = vi.fn(
+          async () => changePlanUpsertWire,
+        );
+        ports.changePlans.applyChangePlan = vi.fn(async () => {
+          saved = true;
+          return { kind: "admitted" as const, job };
+        });
+        ports.changePlans.getChangeJob = vi.fn(async () => job);
+        const view = renderModels(ports, "codex");
+        await screen.findByTestId("provider-status");
+        await user.type(
+          screen.getByLabelText("服务地址"),
+          " https://codex.example/v1/ ",
+        );
+        await user.type(screen.getByLabelText("API Key"), secret);
+        await user.type(screen.getByLabelText("模型 ID"), " gpt-5 ");
+        await user.click(
+          screen.getByRole("button", { name: "保存并设为当前配置" }),
+        );
+        await screen.findByText(
+          matches ? "模型设置已保存并设为当前配置" : "模型设置已保存，待确认",
+        );
+        expect(screen.getByLabelText("API Key")).toHaveValue(
+          matches ? "" : secret,
+        );
+        if (!matches) expect(getUndoToastsSnapshot()).toEqual([]);
+        assertSecretNotLeaked(view.getQueryClient(), secret);
+      },
+    );
+
     it("preserves Codex API key on unknown admission throw, baseline-restored failure, expired plan, and readback mismatch (never clearing by toast)", async () => {
       const user = userEvent.setup();
       const secret = "sk-codex-preserve-882";
