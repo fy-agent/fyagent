@@ -32,6 +32,7 @@ pub(crate) mod qoderwork;
 pub(crate) mod remote_push;
 pub(crate) mod saved_model_probe;
 pub(crate) mod secret;
+pub(crate) mod selection_rewrite;
 pub(crate) mod session_usage;
 pub(crate) mod session_usage_codex;
 pub(crate) mod session_usage_gemini;
