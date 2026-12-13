@@ -940,3 +940,54 @@ fn ignored_rotation_can_be_retired_after_restart_without_reenabling_refresh() {
     recovered.remove_credential_record(&current).unwrap();
     assert!(!vault.contains(old.secret_handle.secret_ref()));
 }
+
+#[test]
+fn new_login_after_restoring_a_database_without_the_replacing_row_retires_both_slots() {
+    use crate::services::secret::MemoryFailureMode;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let service = ManagedAuthService::new(
+        db.clone(),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    let old = service.provision_legacy_credential(input()).unwrap();
+    let injected = vault.clone();
+    db.set_change_listener(move |table| {
+        if table == "managed_auth_credentials" {
+            injected.set_mode(MemoryFailureMode::Locked);
+        }
+    })
+    .unwrap();
+    let mut fresh = input();
+    fresh.refresh_token = Some(Zeroizing::new("synthetic-second".into()));
+    assert!(service
+        .provision_confirmed_grant(Some(&old), fresh)
+        .is_err());
+    vault.set_mode(MemoryFailureMode::Healthy);
+    db.set_change_listener(|_| {}).unwrap();
+    let second = service
+        .repository
+        .get_credential(&old.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        old.secret_handle.secret_ref(),
+        second.secret_handle.secret_ref()
+    );
+    drop(service);
+    let restored = ManagedAuthService::new(
+        Arc::new(Database::memory().unwrap()),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    restored.startup().unwrap();
+    let mut third = input();
+    third.refresh_token = Some(Zeroizing::new("synthetic-third".into()));
+    let current = restored.provision_confirmed_grant(None, third).unwrap();
+    assert!(restored.admitted_bundle(&current).is_ok());
+    restored.remove_credential_record(&current).unwrap();
+    assert!(!vault.contains(old.secret_handle.secret_ref()));
+    assert!(!vault.contains(second.secret_handle.secret_ref()));
+}
