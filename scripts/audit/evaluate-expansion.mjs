@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-// #514 / #504. Consume an already de-identified, consented export on stdin.
+// #514 / #511 / #504. Consume an already de-identified, consented export on stdin.
 // Never inspect the application, its database, or a user's files.
 import { readFileSync } from "node:fs";
 import process from "node:process";
@@ -223,7 +223,11 @@ function assessActivity(data, kind) {
     "incomplete_history",
   );
   const day = calendarDay(timeZone);
-  const weeklyStart = monday(day(observedThroughMs)) - 7;
+  const observedDay = day(observedThroughMs);
+  const lastCompleteDay = observedDay - 1;
+  const previousDay = observedDay - 2;
+  const matureFirstDayThrough = lastCompleteDay - 7;
+  const weeklyStart = monday(observedDay) - 7;
   const lastMature = monday(day(observedThroughMs - WEEK)) - 7;
   const inWeek = (d) => d >= weeklyStart && d < weeklyStart + 7;
   const active = new Set();
@@ -278,6 +282,8 @@ function assessActivity(data, kind) {
   // Lifetime history establishes first successes and existing projects across weeks.
   const users = new Map();
   const returning = new Set();
+  const previousProjects = new Map();
+  const followUpProjects = new Map();
   const ordered = [...work.values()].sort(
     (a, b) => a.confirmedAtMs - b.confirmedAtMs,
   );
@@ -286,9 +292,11 @@ function assessActivity(data, kind) {
     const d = day(at);
     const person = users.get(userId) ?? {
       start: at,
+      firstDay: d,
       cohort: monday(d),
       projects: new Map(),
       reused: false,
+      sevenDayReused: false,
       capability: null,
     };
     // Reuse is scoped to this person and project, never to a display label.
@@ -299,6 +307,17 @@ function assessActivity(data, kind) {
       active.add(userId);
       if (crossDay) returning.add(userId);
     }
+    if (d === previousDay) {
+      let projects = previousProjects.get(userId);
+      if (!projects) previousProjects.set(userId, (projects = new Set()));
+      projects.add(projectId);
+    } else if (d === lastCompleteDay) {
+      let projects = followUpProjects.get(userId);
+      if (!projects) followUpProjects.set(userId, (projects = new Set()));
+      projects.add(projectId);
+    }
+    if (d >= person.firstDay + 1 && d <= person.firstDay + 7)
+      person.sevenDayReused = true;
     if (crossDay && at <= person.start + WEEK) person.reused = true;
     if (capabilityId !== null) {
       person.capability ??= { start: at, candidates: new Map() };
@@ -311,6 +330,21 @@ function assessActivity(data, kind) {
   }
 
   const people = [...users.values()];
+  let nextDayReused = 0;
+  for (const [userId, projects] of previousProjects) {
+    const nextProjects = followUpProjects.get(userId);
+    if (
+      nextProjects &&
+      [...projects].some((project) => nextProjects.has(project))
+    )
+      nextDayReused++;
+  }
+  const sevenDayMature = people.filter(
+    (person) => person.firstDay <= matureFirstDayThrough,
+  );
+  const sevenDayReused = sevenDayMature.filter(
+    (person) => person.sevenDayReused,
+  ).length;
   const cohorts = [lastMature - 7, lastMature].map((week) => {
     const members = people.filter((u) => u.cohort === week);
     return {
@@ -326,6 +360,16 @@ function assessActivity(data, kind) {
       activeUsers: active.size,
       reusedUsers: returning.size,
       rate: active.size ? returning.size / active.size : null,
+    },
+    nextDay: {
+      previousDay: label(previousDay),
+      followUpDay: label(lastCompleteDay),
+      ...reuseCounts(previousProjects.size, nextDayReused),
+    },
+    sevenDay: {
+      firstDayThrough: label(matureFirstDayThrough),
+      observedThroughDay: label(lastCompleteDay),
+      ...reuseCounts(sevenDayMature.length, sevenDayReused),
     },
     pilot: assessPilot(people, observedThroughMs, kind),
     store: {
@@ -362,6 +406,20 @@ function assess(input) {
     weekly: {
       weekStart: null,
       activeUsers: null,
+      reusedUsers: null,
+      rate: null,
+    },
+    nextDay: {
+      previousDay: null,
+      followUpDay: null,
+      eligibleUsers: null,
+      reusedUsers: null,
+      rate: null,
+    },
+    sevenDay: {
+      firstDayThrough: null,
+      observedThroughDay: null,
+      eligibleUsers: null,
       reusedUsers: null,
       rate: null,
     },

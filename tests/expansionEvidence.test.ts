@@ -90,6 +90,20 @@ describe("offline expansion evidence", () => {
       reductionRate: 0.3,
     });
     expect(report.weekly).toMatchObject({ activeUsers: 1, rate: 0 });
+    expect(report.nextDay).toEqual({
+      previousDay: "2025-01-25",
+      followUpDay: "2025-01-26",
+      eligibleUsers: 0,
+      reusedUsers: 0,
+      rate: null,
+    });
+    expect(report.sevenDay).toEqual({
+      firstDayThrough: "2025-01-19",
+      observedThroughDay: "2025-01-26",
+      eligibleUsers: 1,
+      reusedUsers: 1,
+      rate: 1,
+    });
     expect(report.pilot.eligibleUsers).toBe(1);
     expect(report.store.cohorts).toMatchObject([
       { eligibleUsers: 1 },
@@ -106,6 +120,8 @@ describe("offline expansion evidence", () => {
     expect(blank.store.status).toBe("insufficient");
     expect(blank.pilot.rate).toBeNull();
     expect(blank.weekly.rate).toBeNull();
+    expect(blank.nextDay.rate).toBeNull();
+    expect(blank.sevenDay.rate).toBeNull();
     const data = {
       ...prefix,
       gateway: gateway(triple("w")),
@@ -120,6 +136,8 @@ describe("offline expansion evidence", () => {
     const demo = evaluate({ ...data, kind: "sample_demo" });
     expect(demo.store.status).toBe("insufficient");
     expect(demo.gateway.reductionRate).toBeNull();
+    expect(demo.nextDay.rate).toBeNull();
+    expect(demo.sevenDay.rate).toBeNull();
   });
   it("computes nearest-rank P95 of matched per-task differences, independent of row order and full-load cost", () => {
     const measurements = Array.from({ length: 20 }, (_, i) => {
@@ -474,6 +492,8 @@ describe("offline expansion evidence", () => {
       activity([first, { ...first, projectId: "other" }]),
       activity([first, completion("future", 30)]),
       activity([{ ...first, body: "private-marker" }]),
+      activity([{ ...first, type: "delivered" }]),
+      activity([{ type: "unknown", userId: "u", atMs: start }]),
       { ...activity([first]), completeHistory: false },
     ]) {
       const report = evaluate({
@@ -483,6 +503,8 @@ describe("offline expansion evidence", () => {
       });
       expect(report.store.status).toBe("insufficient");
       expect(report.weekly.rate).toBeNull();
+      expect(report.nextDay.rate).toBeNull();
+      expect(report.sevenDay.rate).toBeNull();
       expect(report.gateway.criteriaMet).toBe(true);
       expect(JSON.stringify(report)).not.toContain("private-marker");
     }
@@ -495,5 +517,215 @@ describe("offline expansion evidence", () => {
       },
       2,
     );
+  });
+  it("computes next-day same-project continuation and 7-day any-project calendar reuse without inflating non-completions", () => {
+    const dupNext = completion("dupNext", 19, "p");
+    const dupSeven = completion("dupSeven", 13, "p");
+    const events = [
+      // nextDay window (UTC, asOf=21): 2025-01-25 (19) -> 2025-01-26 (20)
+      completion("sameDay", 19, "p"),
+      completion("sameDay", 19.5, "p"),
+      completion("diffProj", 16, "q"),
+      completion("diffProj", 19, "p"),
+      completion("diffProj", 20, "q"),
+      completion("multiOne", 19, "p"),
+      completion("multiOne", 19.25, "q"),
+      completion("multiOne", 20, "q"),
+      completion("multiBoth", 19, "p"),
+      completion("multiBoth", 19.25, "q"),
+      { ...completion("multiBoth", 20, "p"), type: "verified_completion" },
+      completion("multiBoth", 20.25, "q"),
+      dupNext,
+      { ...dupNext, confirmedAtMs: start + 20 * day },
+      completion("tail", 20, "p"),
+      completion("tail", 21, "p"),
+      // sevenDay mature cutoff (UTC, asOf=21): firstDay <= 2025-01-19 (13)
+      completion("sevenSame", 13, "p"),
+      completion("sevenSame", 13.5, "q"),
+      completion("sevenAny", 13, "p", null),
+      completion("sevenAny", 20, "q", null),
+      completion("sevenLate", 13, "p"),
+      completion("sevenLate", 21, "p"),
+      completion("crossWeek", 3, "p"),
+      completion("crossWeek", 8, "q"),
+      dupSeven,
+      { ...dupSeven, confirmedAtMs: start + 15 * day },
+      completion("immature", 14, "p"),
+      completion("immature", 15, "p"),
+      ...[
+        "sample_demo_viewed",
+        "active",
+        "browse",
+        "configuration",
+        "probe",
+      ].flatMap((type) => [
+        { type, userId: "noise", atMs: start + 19 * day },
+        { type, userId: "noise", atMs: start + 20 * day },
+        { type, userId: "sevenSame", atMs: start + 15 * day },
+      ]),
+    ];
+    const report = evaluate({
+      ...prefix,
+      activity: activity(events.reverse()),
+    });
+    expect(report.nextDay).toEqual({
+      previousDay: "2025-01-25",
+      followUpDay: "2025-01-26",
+      eligibleUsers: 5,
+      reusedUsers: 2,
+      rate: 0.4,
+    });
+    expect(report.sevenDay).toEqual({
+      firstDayThrough: "2025-01-19",
+      observedThroughDay: "2025-01-26",
+      eligibleUsers: 5,
+      reusedUsers: 2,
+      rate: 0.4,
+    });
+    expect(JSON.stringify(report)).not.toMatch(/multiBoth|sevenAny|noise/);
+    const empty = evaluate({
+      ...prefix,
+      activity: activity([
+        { type: "sample_demo_viewed", userId: "d", atMs: start + 19 * day },
+        { type: "configuration", userId: "c", atMs: start + 19 * day },
+        { type: "probe", userId: "p", atMs: start + 20 * day },
+        completion("tooNew", 14),
+      ]),
+    });
+    expect(empty.nextDay).toMatchObject({
+      eligibleUsers: 0,
+      reusedUsers: 0,
+      rate: null,
+    });
+    expect(empty.sevenDay).toMatchObject({
+      eligibleUsers: 0,
+      reusedUsers: 0,
+      rate: null,
+    });
+  });
+  it("applies local calendar day and maturity boundaries across timezones, weeks and DST transitions", () => {
+    const at = (userId: string, ms: number, projectId = "p") => ({
+      type: "real_task_confirmed",
+      userId,
+      projectId,
+      requestId: `${userId}-${ms}-${projectId}`,
+      confirmedAtMs: ms,
+      capabilityId: null,
+    });
+    const run = (
+      timeZone: string,
+      observedThroughMs: number,
+      events: unknown[],
+    ) =>
+      evaluate({
+        ...prefix,
+        activity: {
+          timeZone,
+          observedThroughMs,
+          completeHistory: true,
+          events,
+        },
+      });
+    // US spring forward (2025-03-09, 23h) + Sun->Mon rollover
+    const spring = [
+      at("short", Date.UTC(2025, 2, 9, 5, 0, 0)),
+      at("short", Date.UTC(2025, 2, 10, 4, 0, 0)),
+      at("edge", Date.UTC(2025, 2, 9, 4, 30, 0)), // Mar 8 23:30 EST
+      at("edge", Date.UTC(2025, 2, 16, 4, 0, 0)), // Mar 16 00:00 EDT (+167.5h, day +8)
+      at("hit", Date.UTC(2025, 2, 9, 4, 30, 0)),
+      at("hit", Date.UTC(2025, 2, 16, 3, 59, 59, 999), "q"), // Mar 15 23:59:59.999 EDT (day +7)
+    ];
+    expect(
+      run(
+        "America/New_York",
+        Date.UTC(2025, 2, 11, 3, 59, 59, 999),
+        spring.slice(0, 2),
+      ).nextDay,
+    ).toEqual({
+      previousDay: "2025-03-08",
+      followUpDay: "2025-03-09",
+      eligibleUsers: 0,
+      reusedUsers: 0,
+      rate: null,
+    });
+    expect(
+      run(
+        "America/New_York",
+        Date.UTC(2025, 2, 11, 4, 0, 0),
+        spring.slice(0, 2),
+      ).nextDay,
+    ).toEqual({
+      previousDay: "2025-03-09",
+      followUpDay: "2025-03-10",
+      eligibleUsers: 1,
+      reusedUsers: 1,
+      rate: 1,
+    });
+    expect(
+      run("America/New_York", Date.UTC(2025, 2, 16, 4, 0, 0), spring).sevenDay,
+    ).toEqual({
+      firstDayThrough: "2025-03-08",
+      observedThroughDay: "2025-03-15",
+      eligibleUsers: 2,
+      reusedUsers: 1,
+      rate: 0.5,
+    });
+    // US fall back (2025-11-02, 25h): +24.5h is still same day; day +7 exceeds 168h
+    const fall = [
+      at("same", Date.UTC(2025, 10, 2, 4, 0, 0)),
+      at("same", Date.UTC(2025, 10, 3, 4, 30, 0)), // Nov 2 23:30 EST
+      at("wide", Date.UTC(2025, 10, 1, 4, 0, 0)),
+      at("wide", Date.UTC(2025, 10, 9, 4, 30, 0), "q"), // Nov 8 23:30 EST (+192.5h, day +7)
+    ];
+    expect(
+      run("America/New_York", Date.UTC(2025, 10, 4, 5, 0, 0), fall.slice(0, 2))
+        .nextDay,
+    ).toEqual({
+      previousDay: "2025-11-02",
+      followUpDay: "2025-11-03",
+      eligibleUsers: 1,
+      reusedUsers: 0,
+      rate: 0,
+    });
+    expect(
+      run("America/New_York", Date.UTC(2025, 10, 9, 4, 59, 59, 999), fall)
+        .sevenDay,
+    ).toEqual({
+      firstDayThrough: "2025-10-31",
+      observedThroughDay: "2025-11-07",
+      eligibleUsers: 0,
+      reusedUsers: 0,
+      rate: null,
+    });
+    expect(
+      run("America/New_York", Date.UTC(2025, 10, 9, 5, 0, 0), fall).sevenDay,
+    ).toEqual({
+      firstDayThrough: "2025-11-01",
+      observedThroughDay: "2025-11-08",
+      eligibleUsers: 1,
+      reusedUsers: 1,
+      rate: 1,
+    });
+    // Non-UTC maturity boundary (Asia/Shanghai)
+    const sh = [
+      at("cn", Date.UTC(2025, 0, 19, 16, 0, 0)), // 2025-01-20 00:00+08
+      at("cn", Date.UTC(2025, 0, 20, 16, 0, 0), "q"), // 2025-01-21 00:00+08
+    ];
+    expect(
+      run("Asia/Shanghai", Date.UTC(2025, 0, 27, 15, 59, 59, 999), sh).sevenDay,
+    ).toMatchObject({
+      firstDayThrough: "2025-01-19",
+      eligibleUsers: 0,
+      rate: null,
+    });
+    expect(
+      run("Asia/Shanghai", Date.UTC(2025, 0, 27, 16, 0, 0), sh).sevenDay,
+    ).toMatchObject({
+      firstDayThrough: "2025-01-20",
+      observedThroughDay: "2025-01-27",
+      eligibleUsers: 1,
+      reusedUsers: 1,
+      rate: 1,
+    });
   });
 });
