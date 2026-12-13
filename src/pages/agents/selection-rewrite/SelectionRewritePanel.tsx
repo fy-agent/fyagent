@@ -53,20 +53,28 @@ function checked(snapshot: Snapshot, proof: Verification) {
   );
 }
 
-function ordinaryInput(body: HTMLTextAreaElement | null, composing: boolean) {
+function ordinaryInput(
+  body: HTMLTextAreaElement | null,
+  composing: boolean,
+  acknowledging = false,
+) {
   if (
     !body ||
     !body.isConnected ||
-    body.disabled ||
+    body.matches(":disabled, [aria-disabled=true], [aria-readonly=true]") ||
+    (body.readOnly && !acknowledging) ||
     composing ||
     body.hasAttribute("type") ||
+    body.getAttribute("autocomplete") !== "off" ||
     body.closest("[inert], [hidden], [aria-hidden=true]")
   )
     return false;
   const focused = body.ownerDocument.activeElement;
   if (
     focused !== body &&
-    focused?.matches("input, textarea, [contenteditable=true]")
+    focused?.closest(
+      "input, textarea, [contenteditable]:not([contenteditable=false])",
+    )
   )
     return false;
   const security = getComputedStyle(body).getPropertyValue(
@@ -221,15 +229,21 @@ export function SelectionRewritePanel({
     setUndoText(null);
   };
 
-  const checkInput = () => {
+  const checkedBody = (acknowledging = false) => {
     const body = input.current;
-    if (!body || !ordinaryInput(body, composing.current)) {
+    if (!ordinaryInput(body, composing.current, acknowledging)) {
+      selectedHere.current = false;
       invalidate();
       setNotice(errors.unsafe_input);
-      return false;
+      return null;
     }
-    if (body.value !== text) {
-      setText(body.value);
+    return body;
+  };
+  const matchesText = (body: HTMLTextAreaElement | null) => {
+    if (!body) return false;
+    const current = body.value;
+    if (current !== text) {
+      setText(current);
       invalidate();
       setNotice(errors.stale);
       return false;
@@ -237,8 +251,8 @@ export function SelectionRewritePanel({
     return true;
   };
   const currentSelection = () => {
-    const body = input.current;
-    if (!body || !checkInput()) return null;
+    const body = checkedBody();
+    if (!body) return null;
     if (!selectedHere.current) {
       setNotice(errors.invalid_selection);
       return null;
@@ -254,7 +268,7 @@ export function SelectionRewritePanel({
       setNotice(errors.invalid_selection);
       return null;
     }
-    return { start, end };
+    return matchesText(body) ? { start, end } : null;
   };
   const requirePermission = () => {
     const selected = currentSelection();
@@ -283,8 +297,11 @@ export function SelectionRewritePanel({
       setUnverified(proof ?? true);
   };
   const save = () => {
-    if (!local || !visible || unverified || !checkInput()) return;
+    if (!local || !visible || unverified) return;
     const { documentRevision, pendingId } = local;
+    // Acknowledgement uses the stored snapshot and never reads the locked field.
+    const body = checkedBody(Boolean(pendingId));
+    if (!body || (!pendingId && !matchesText(body))) return;
     const submitted = pendingId ? local.text : text;
     void run(
       "正在保存…",
@@ -388,7 +405,7 @@ export function SelectionRewritePanel({
       !local ||
       !replaceActionId ||
       undoText === null ||
-      !checkInput()
+      !matchesText(checkedBody())
     )
       return;
     const actionId = crypto.randomUUID();
@@ -441,9 +458,6 @@ export function SelectionRewritePanel({
           spellCheck={false}
           readOnly={paused}
           placeholder="输入正文，再选中要改写的文字"
-          onFocus={() => {
-            selectedHere.current = true;
-          }}
           onCompositionStart={() => {
             composing.current = true;
             invalidate();
@@ -451,15 +465,24 @@ export function SelectionRewritePanel({
           onCompositionEnd={() => {
             composing.current = false;
           }}
-          onChange={(event) => {
-            setText(event.target.value);
+          onChange={({ currentTarget }) => {
             invalidate();
+            // Normal IME editing stays local. Only explicit actions check composition.
+            if (!ordinaryInput(currentTarget, false)) {
+              selectedHere.current = false;
+              setNotice(errors.unsafe_input);
+              return;
+            }
+            setText(currentTarget.value);
             setNotice("");
           }}
           onSelect={({ currentTarget: el }) => {
+            if (paused) return;
+            selectedHere.current = ordinaryInput(el, composing.current);
             if (
               permission &&
-              (el.selectionStart !== permission.start ||
+              (!selectedHere.current ||
+                el.selectionStart !== permission.start ||
                 el.selectionEnd !== permission.end)
             )
               invalidate();

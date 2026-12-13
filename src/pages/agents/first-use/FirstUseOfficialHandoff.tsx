@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { getAgentBrand } from "../../../shared/assets/agents";
 import { resolveAgentSourceLinks } from "../../../shared/features/agents";
@@ -53,6 +53,20 @@ export function FirstUseOfficialHandoff({
   );
   const [copyError, setCopyError] = useState<string | null>(null);
   const ordered = orderedHandoffEntries(entries);
+  // Leaving the guide or starting a newer scan retires pending handoffs.
+  const session = useMemo(
+    () => (disabled || isProbing ? null : Symbol()),
+    [disabled, isProbing],
+  );
+  const current = useRef<symbol | null>(null);
+  const copying = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    current.current = session;
+    return () => {
+      current.current = null;
+    };
+  }, [session]);
+  const isCurrent = () => session !== null && current.current === session;
 
   useEffect(() => {
     if (!copiedAgentId) return;
@@ -65,18 +79,24 @@ export function FirstUseOfficialHandoff({
     displayName: string,
     command: string,
   ) => {
+    if (!isCurrent() || copying.current === session) return;
+    copying.current = session;
     setCopyError(null);
     try {
       if (!navigator.clipboard?.writeText) {
         throw new Error("clipboard_unavailable");
       }
       await navigator.clipboard.writeText(command);
+      if (!isCurrent()) return;
       setCopiedAgentId(agentId);
       onHandoffTriggered();
     } catch {
+      if (!isCurrent()) return;
       setCopyError(
         `暂时无法自动复制 ${displayName} 的安装命令，请手动选中命令文本复制。`,
       );
+    } finally {
+      if (copying.current === session) copying.current = null;
     }
   };
 
@@ -130,10 +150,13 @@ export function FirstUseOfficialHandoff({
 
               <div className="fy-first-use-handoff-actions">
                 {primaryLink ? (
-                  <span onClickCapture={onHandoffTriggered}>
+                  <span>
                     <ExternalLinkButton
                       url={primaryLink.url}
-                      disabled={disabled}
+                      onOpened={() => {
+                        if (isCurrent()) onHandoffTriggered();
+                      }}
+                      disabled={disabled || isProbing}
                       className="fy-first-use-handoff-link"
                     >
                       {primaryLink.label}
@@ -147,7 +170,7 @@ export function FirstUseOfficialHandoff({
                       {cliCommand.command}
                     </code>
                     <Button
-                      disabled={disabled}
+                      disabled={disabled || isProbing}
                       aria-label={`复制 ${entry.displayName} 官方安装命令`}
                       onClick={() =>
                         void handleCopyCommand(

@@ -34,6 +34,7 @@ interface FeatureContextValue {
 
 export interface OpenExternalOptions {
   errorTitle?: string;
+  onOpened?: () => void;
 }
 
 interface ExternalOpenContextValue {
@@ -158,10 +159,12 @@ export function FeatureProvider({
           title: options?.errorTitle ?? "无法打开链接",
           description: errorMessage(error),
         });
+        return;
       } finally {
         openLock.current = false;
         setOpeningUrl(null);
       }
+      options?.onOpened?.();
     },
     [notify, ports.settings],
   );

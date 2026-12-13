@@ -118,6 +118,160 @@ describe("工作台划词改写", () => {
     expect(port.save).not.toHaveBeenCalled();
   });
 
+  it.each([
+    "未授权",
+    "密码框",
+    "只读",
+    "一次性码",
+    "隐藏区域",
+    "组合输入",
+    "空选区",
+  ])("AC-5B 在读取正文前拒绝%s", async (reason) => {
+    const port = ports();
+    render(<SelectionRewritePanel port={port} />);
+    const body = await screen.findByDisplayValue<HTMLTextAreaElement>(text);
+    const trigger = button("检查选区");
+    if (reason !== "未授权") select(body, 1, reason === "空选区" ? 1 : 5);
+    else body.setSelectionRange(1, 5);
+    trigger.focus();
+    if (reason === "密码框") body.setAttribute("type", "password");
+    if (reason === "只读") body.readOnly = true;
+    if (reason === "一次性码")
+      body.setAttribute("autocomplete", "one-time-code");
+    if (reason === "隐藏区域") body.parentElement!.hidden = true;
+    if (reason === "组合输入") fireEvent.compositionStart(body);
+    const value = vi.spyOn(body, "value", "get");
+    const start = vi.spyOn(body, "selectionStart", "get");
+    const end = vi.spyOn(body, "selectionEnd", "get");
+    // Limit reads to the handler. React reconciles the controlled value after act.
+    act(() => {
+      trigger.click();
+      expect(value).not.toHaveBeenCalled();
+      if (reason !== "空选区") {
+        expect(start).not.toHaveBeenCalled();
+        expect(end).not.toHaveBeenCalled();
+      }
+    });
+    expect(screen.getByText(/请在正文框内选中|请结束安全输入/)).toBeVisible();
+    for (const fn of [
+      port.prepare,
+      port.save,
+      port.generate,
+      port.replace,
+      port.copy,
+    ])
+      expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("AC-5B 预览后正文变成受保护输入，不能重新读取或发送", async () => {
+    const port = ports();
+    const { body, user } = await open(port);
+    select(body);
+    await user.click(button("检查选区"));
+    const send = await screen.findByRole("button", { name: "确认发送" });
+    body.setAttribute("autocomplete", "current-password");
+    const value = vi.spyOn(body, "value", "get");
+    act(() => {
+      send.click();
+      expect(value).not.toHaveBeenCalled();
+    });
+    expect(screen.getByText(/请结束安全输入/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "确认发送" })).toBeNull();
+    expect(port.generate).not.toHaveBeenCalled();
+    expect(port.copy).not.toHaveBeenCalled();
+  });
+
+  it("AC-5B 其他密码框持有焦点时不读取任何输入，随后也不能复用旧选区", async () => {
+    const port = ports();
+    const { body } = await open(port);
+    select(body);
+    const outside = document.createElement("input");
+    outside.type = "password";
+    document.body.append(outside);
+    try {
+      act(() => outside.focus());
+      const trigger = button("检查选区");
+      const external = vi.spyOn(outside, "value", "get");
+      const start = vi.spyOn(outside, "selectionStart", "get");
+      const end = vi.spyOn(outside, "selectionEnd", "get");
+      const internal = vi.spyOn(body, "value", "get");
+      act(() => {
+        trigger.click();
+        // React saves the active caret during its later commit, outside the action.
+        for (const getter of [internal, external, start, end])
+          expect(getter).not.toHaveBeenCalled();
+      });
+      expect(screen.getByText(/请结束安全输入/)).toBeVisible();
+      trigger.focus();
+      internal.mockClear();
+      act(() => {
+        trigger.click();
+        expect(internal).not.toHaveBeenCalled();
+      });
+      for (const fn of [external, port.prepare, port.generate])
+        expect(fn).not.toHaveBeenCalled();
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it("AC-5B 受保护输入的变更不能保留为正文并在稍后保存", async () => {
+    const port = ports();
+    const { body, user } = await open(port);
+    body.setAttribute("autocomplete", "new-password");
+    fireEvent.change(body, { target: { value: "受保护内容" } });
+    body.setAttribute("autocomplete", "off");
+    expect(body).toHaveValue(text);
+    await user.click(button("保存草稿"));
+    expect(port.save).toHaveBeenCalledExactlyOnceWith({
+      text,
+      documentRevision: 1,
+    });
+  });
+
+  it("AC-5B 离开工作台后不恢复上次发送确认，即使重新选择相同文本", async () => {
+    const port = ports();
+    const { user, body, rerender } = await open(port);
+    select(body);
+    await user.click(button("检查选区"));
+    expect(
+      await screen.findByRole("button", { name: "确认发送" }),
+    ).toBeVisible();
+    rerender(<SelectionRewritePanel port={port} active={false} />);
+    rerender(<SelectionRewritePanel port={port} />);
+    select(body);
+    expect(screen.queryByRole("button", { name: "确认发送" })).toBeNull();
+    expect(port.generate).not.toHaveBeenCalled();
+    expect(port.prepare).toHaveBeenCalledTimes(1);
+  });
+
+  it("AC-5B 核对待定请求只能确认本机快照，其他受保护输入聚焦时拒绝", async () => {
+    const port = ports();
+    vi.mocked(port.read).mockResolvedValueOnce({
+      ...snapshot,
+      pendingId: "pending-local",
+    });
+    const { body, user } = await open(port);
+    const confirm = button("我已核对本次请求");
+    const outside = document.createElement("input");
+    outside.type = "password";
+    document.body.append(outside);
+    try {
+      act(() => outside.focus());
+      await act(async () => confirm.click());
+      expect(port.save).not.toHaveBeenCalled();
+      expect(body).toHaveAttribute("readonly");
+      await user.click(confirm);
+      expect(port.save).toHaveBeenCalledExactlyOnceWith({
+        documentRevision: 1,
+        text,
+        acknowledgePendingId: "pending-local",
+      });
+    } finally {
+      outside.remove();
+    }
+  });
+
   it("确认前显示发送范围、模型与计费，显式替换仅改变选区且可撤销", async () => {
     const port = ports();
     const { body, user } = await open(port);

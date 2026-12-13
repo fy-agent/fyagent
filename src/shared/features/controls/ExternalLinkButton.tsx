@@ -8,6 +8,7 @@ type ExternalLinkButtonProps = {
   children: ReactNode;
   errorTitle?: string;
   busyLabel?: string;
+  onOpened?: () => void;
 } & Omit<
   ButtonHTMLAttributes<HTMLButtonElement>,
   "children" | "onClick" | "type"
@@ -18,6 +19,7 @@ export function ExternalLinkButton({
   children,
   errorTitle = "无法打开链接",
   busyLabel = "正在打开…",
+  onOpened,
   disabled,
   className,
   ...props
@@ -33,7 +35,7 @@ export function ExternalLinkButton({
       aria-busy={opening || undefined}
       onClick={() => {
         if (!url) return;
-        void openExternal(url, { errorTitle });
+        void openExternal(url, { errorTitle, onOpened });
       }}
     >
       {opening ? busyLabel : children}

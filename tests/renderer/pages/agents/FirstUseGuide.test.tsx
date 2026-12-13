@@ -8,6 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createRef } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -22,6 +23,8 @@ import {
   type FirstUseTaskDeliveryPort,
   type SelectionRewriteHostProps,
 } from "@/pages/agents/FirstUseGuide";
+import { createIdleUpdaterSnapshot } from "@/shared/features/app-updater";
+import UpdateSection from "@/shared/features/app-updater-ui/UpdateSection";
 import { FeatureProvider, ProjectTaskScope } from "@/shared/features/provider";
 import { useFirstUseGuideState } from "@/shared/features/queries";
 import { PersistentSurface } from "@/shared/ui/PersistentSurface";
@@ -617,6 +620,187 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
       });
     });
     for (const call of forbiddenCalls) expect(call).not.toHaveBeenCalled();
+  });
+
+  it("AC-5D 打开官方链接失败时不误报已完成，也不启动安装", async () => {
+    const install = vi.spyOn(ports.agentInstallReadiness, "startAction");
+    vi.mocked(ports.settings.openExternal).mockRejectedValueOnce(new Error());
+    renderGuide();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Codex 官方下载" }),
+    );
+    expect(await screen.findByText("无法打开链接")).toBeVisible();
+    expect(screen.queryByText(/已完成官方引导/)).toBeNull();
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it.each(["官方链接", "复制命令"])(
+    "AC-5D %s不重复执行，离开再回到页面不接收迟到回执",
+    async (action) => {
+      const gate = deferred<void>();
+      userEvent.setup();
+      const dispatch =
+        action === "官方链接"
+          ? vi.mocked(ports.settings.openExternal)
+          : vi.spyOn(navigator.clipboard, "writeText");
+      dispatch.mockReturnValue(gate.promise);
+      const guide = (active: boolean) => (
+        <MemoryRouter>
+          <FeatureProvider ports={ports}>
+            <PersistentSurface active={active}>
+              <FirstUseGuide entries={mockCatalogEntries} />
+            </PersistentSurface>
+          </FeatureProvider>
+        </MemoryRouter>
+      );
+      const view = render(guide(true));
+      const trigger = await screen.findByRole("button", {
+        name:
+          action === "官方链接"
+            ? "Codex 官方下载"
+            : "复制 Claude Code 官方安装命令",
+      });
+      fireEvent.click(trigger);
+      fireEvent.click(trigger);
+      expect.soft(dispatch).toHaveBeenCalledTimes(1);
+      expect.soft(screen.queryByText(/已完成官方引导/)).toBeNull();
+      view.rerender(guide(false));
+      view.rerender(guide(true));
+      await screen.findByText("未检测到已装软件");
+      await act(async () => gate.resolve());
+      expect(screen.queryAllByText(/已完成官方引导|已复制命令/)).toHaveLength(
+        0,
+      );
+    },
+  );
+
+  it("AC-5D 命令复制失败后允许主动再试，不误报或执行安装", async () => {
+    const user = userEvent.setup();
+    const copy = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockRejectedValueOnce(new Error("private"))
+      .mockResolvedValueOnce(undefined);
+    const install = vi.spyOn(ports.agentInstallReadiness, "startAction");
+    renderGuide();
+    const button = await screen.findByRole("button", {
+      name: "复制 Claude Code 官方安装命令",
+    });
+    await user.click(button);
+    expect(await screen.findByText(/暂时无法自动复制/)).toBeVisible();
+    expect(screen.queryByText(/已完成官方引导|private/)).toBeNull();
+    await user.click(button);
+    expect(await screen.findByText(/已完成官方引导/)).toBeVisible();
+    expect(screen.queryByText(/暂时无法自动复制/)).toBeNull();
+    expect(copy).toHaveBeenCalledTimes(2);
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it("AC-5D 键盘打开官方目录链接，回到应用自动复扫，自身更新仍独立可用", async () => {
+    const user = userEvent.setup();
+    const idle = { ...createIdleUpdaterSnapshot(), requestRevision: 7 };
+    const check = vi.fn(async () => ({
+      ...idle,
+      requestRevision: 8,
+      hasChecked: true,
+      status: "upToDate" as const,
+    }));
+    const install = vi.spyOn(ports.agentInstallReadiness, "startAction");
+    const submit = vi.spyOn(ports.workbenchTask, "submitTask");
+    ports.appUpdater = {
+      ...ports.appUpdater,
+      isSupported: true,
+      subscribe: async () => () => undefined,
+      getState: async () => idle,
+      checkForUpdate: check,
+      downloadUpdate: vi.fn(),
+      applyUpdate: vi.fn(),
+    };
+    ports.workbenchTask.getSource = vi.fn(async () => null);
+    render(
+      <MemoryRouter>
+        <FeatureProvider ports={ports}>
+          <FirstUseGuide entries={mockCatalogEntries} />
+          <UpdateSection dialogReturnRef={createRef()} />
+        </FeatureProvider>
+      </MemoryRouter>,
+    );
+    const reach = async (target: HTMLElement) => {
+      for (let n = 0; n < 40 && document.activeElement !== target; n++)
+        await user.tab();
+      expect(target).toHaveFocus();
+    };
+    await screen.findByText("未检测到已装软件");
+    const draft = screen.getByRole("textbox", { name: /任务内容/ });
+    await reach(draft);
+    await user.keyboard("保留原文");
+    await reach(screen.getByRole("button", { name: "Codex 官方下载" }));
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+      expect(ports.settings.openExternal).toHaveBeenCalledExactlyOnceWith(
+        mockCatalogEntries[0].officialLinks![0].url,
+      );
+      expect(await screen.findByText(/已完成官方引导/)).toBeVisible();
+      fireEvent(window, new Event("blur"));
+      vi.mocked(ports.agentInstallReadiness.get)
+        .mockClear()
+        .mockImplementation(async (id) =>
+          makeReadiness(id, id === "codex" ? "installed" : "not_installed"),
+        );
+      vi.mocked(ports.workbenchTask.getSource).mockResolvedValue(
+        verifiedCodexSource,
+      );
+      fireEvent(document, new Event("visibilitychange"));
+      expect(await screen.findByText("已就绪")).toBeVisible();
+      expect(ports.agentInstallReadiness.get).toHaveBeenCalledWith("codex");
+      expect(draft).toHaveValue("保留原文");
+      expect(check).not.toHaveBeenCalled();
+      await reach(screen.getByRole("button", { name: "检查更新" }));
+      await user.keyboard("{Enter}");
+      expect(await screen.findByText("已是最新版本")).toBeVisible();
+      expect(check).toHaveBeenCalledExactlyOnceWith({
+        manual: true,
+        requestRevision: 7,
+      });
+      expect(ports.appUpdater.downloadUpdate).not.toHaveBeenCalled();
+      expect(ports.appUpdater.applyUpdate).not.toHaveBeenCalled();
+      expect(install).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("AC-5D 官方引导前保存多行草稿，离线重开后逐字恢复且不自动外发", async () => {
+    let saved: FirstUseDraftSnapshot | null = null;
+    const draftStorage: FirstUseDraftStoragePort = {
+      loadDraft: async () => saved,
+      saveDraft: async (next) => {
+        saved = next;
+      },
+      clearDraft: vi.fn(),
+    };
+    const submit = vi.spyOn(ports.workbenchTask, "submitTask");
+    const original = "  项目甲🙂\n第二段  ";
+    const view = renderGuide({ draftStorage });
+    await screen.findByText("未检测到已装软件");
+    fireEvent.change(screen.getByRole("textbox", { name: /任务内容/ }), {
+      target: { value: original },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存本地草稿" }));
+    await screen.findByText(/草稿已保存到本机/);
+    view.unmount();
+    renderGuide({
+      draftStorage,
+      networkMonitor: createControllableNetwork(false).monitor,
+    });
+    expect(await screen.findByText("离线模式")).toBeVisible();
+    expect(screen.getByRole("textbox", { name: /任务内容/ })).toHaveValue(
+      original,
+    );
+    expect(draftStorage.clearDraft).not.toHaveBeenCalled();
+    expect(ports.settings.openExternal).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("handles AC-5D not_installed #467 handoff, window-return auto re-scan, and never treats install-only as model-ready", async () => {
