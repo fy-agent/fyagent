@@ -990,6 +990,8 @@ mod tests {
             ExportDestination::capture(&path, true)
                 .unwrap()
                 .publish(b"third")
+                .unwrap()
+                .canonicalize()
                 .unwrap(),
             path.canonicalize().unwrap()
         );

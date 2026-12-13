@@ -5089,8 +5089,16 @@ mod tests {
             canonical.display()
         );
 
-        let output = run_windows_tool_version_command(&canonical)
-            .expect("canonicalized cmd shim should execute");
+        if crate::windows_runtime::interactive_user_context().is_none() {
+            let failure = run_windows_tool_version_command(&canonical).unwrap_err();
+            assert!(failure
+                .to_string()
+                .contains("WIN_INTERACTIVE_USER_UNAVAILABLE"));
+        }
+        let output = crate::windows_runtime::with_test_command_environment(|| {
+            run_windows_tool_version_command(&canonical)
+        })
+        .expect("canonicalized cmd shim should execute");
         let stderr = decode_command_output(&output.stderr);
 
         assert!(output.status.success(), "cmd shim failed: {stderr}");
