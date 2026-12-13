@@ -15,6 +15,7 @@ pub(crate) mod bulk_assignment;
 
 pub(crate) mod capability_list;
 pub(crate) mod capability_policy;
+pub(crate) mod catalog_budget;
 
 #[path = "mcp_live_changes.rs"]
 mod live_changes;

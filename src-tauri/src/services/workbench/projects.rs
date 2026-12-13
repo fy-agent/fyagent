@@ -152,7 +152,7 @@ impl State {
     }
     fn view_page(&self, ctx: &Workspace, export: bool, offset: usize) -> Result<Value> {
         const LIMIT: usize = 500;
-        if !offset.is_multiple_of(LIMIT) {
+        if offset % LIMIT != 0 {
             return Err(Stale);
         }
         let row = self.current();
