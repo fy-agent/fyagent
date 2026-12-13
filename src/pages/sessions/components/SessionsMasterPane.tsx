@@ -1,4 +1,4 @@
-import type { MouseEvent } from "react";
+import { useRef, type MouseEvent } from "react";
 import { Link } from "react-router-dom";
 import { BookOpenIcon } from "@phosphor-icons/react/dist/csr/BookOpen";
 import { ChatsCircleIcon } from "@phosphor-icons/react/dist/csr/ChatsCircle";
@@ -71,12 +71,20 @@ export function SessionsMasterPane({
   activeAttemptId,
   onSelectAttemptId,
 }: SessionsMasterPaneProps) {
+  const sessionsButton = useRef<HTMLButtonElement>(null);
+  const retryScan = () => {
+    if (loadingSessions) return;
+    sessionsButton.current?.focus({ preventScroll: true });
+    onRefetchSessions();
+  };
   return (
     <aside className="fy-sessions-master-pane" aria-label="会话列表">
-      <div className="fy-sessions-mode-bar" role="tablist">
+      <div className="fy-sessions-mode-bar" role="group" aria-label="会话视图">
         <button
           type="button"
           className={`fy-mode-tab ${viewMode === "sessions" ? "active" : ""}`}
+          ref={sessionsButton}
+          aria-pressed={viewMode === "sessions"}
           onClick={() => onChangeViewMode("sessions")}
         >
           <ChatsCircleIcon size={14} />
@@ -85,6 +93,7 @@ export function SessionsMasterPane({
         <button
           type="button"
           className={`fy-mode-tab ${viewMode === "attempts" ? "active" : ""}`}
+          aria-pressed={viewMode === "attempts"}
           onClick={() => onChangeViewMode("attempts")}
         >
           <ClockCounterClockwiseIcon size={14} />
@@ -94,68 +103,77 @@ export function SessionsMasterPane({
 
       {viewMode === "sessions" ? (
         <>
-          <div className="fy-sessions-master-header">
-            <div
-              className="fy-provider-chips-row"
-              role="tablist"
-              aria-label="按AI软件筛选"
-            >
-              <button
-                type="button"
-                className={`fy-provider-chip ${providerFilter === "all" ? "active" : ""}`}
-                onClick={() => onChangeProviderFilter("all")}
+          {sessions.length > 0 && (
+            <div className="fy-sessions-master-header">
+              <div
+                className="fy-provider-chips-row"
+                role="group"
+                aria-label="按AI软件筛选"
               >
-                全部 ({sessions.length})
-              </button>
-              {SUPPORTED_PROVIDER_IDS.map((pId: string) => {
-                const count = sessions.filter(
-                  (s: SessionMeta) => s.providerId === pId,
-                ).length;
-                return (
-                  <button
-                    key={pId}
-                    type="button"
-                    className={`fy-provider-chip ${providerFilter === pId ? "active" : ""}`}
-                    onClick={() => onChangeProviderFilter(pId)}
-                  >
-                    {PROVIDER_LABELS[pId] ?? pId}
-                    {count > 0 ? ` (${count})` : ""}
-                  </button>
-                );
-              })}
-            </div>
-
-            <FeatureSearch
-              value={searchQuery}
-              onValueChange={onChangeSearchQuery}
-              placeholder="搜索会话标题、摘要、源ID..."
-              ariaLabel="搜索会话"
-            />
-
-            {selectedKeys.size > 0 && (
-              <div className="fy-selection-toolbar">
-                <span>已选择 {selectedKeys.size} 个会话</span>
-                <div style={{ display: "flex", gap: "8px" }}>
-                  <button
-                    type="button"
-                    className="fy-link-btn"
-                    onClick={onSelectAllFiltered}
-                  >
-                    全选
-                  </button>
-                  <button
-                    type="button"
-                    className="fy-link-btn"
-                    onClick={onClearSelection}
-                  >
-                    取消
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className={`fy-provider-chip ${providerFilter === "all" ? "active" : ""}`}
+                  aria-pressed={providerFilter === "all"}
+                  onClick={() => onChangeProviderFilter("all")}
+                >
+                  全部 ({sessions.length})
+                </button>
+                {SUPPORTED_PROVIDER_IDS.map((pId: string) => {
+                  const count = sessions.filter(
+                    (s: SessionMeta) => s.providerId === pId,
+                  ).length;
+                  return (
+                    <button
+                      key={pId}
+                      type="button"
+                      className={`fy-provider-chip ${providerFilter === pId ? "active" : ""}`}
+                      aria-pressed={providerFilter === pId}
+                      onClick={() => onChangeProviderFilter(pId)}
+                    >
+                      {PROVIDER_LABELS[pId] ?? pId}
+                      {count > 0 ? ` (${count})` : ""}
+                    </button>
+                  );
+                })}
               </div>
-            )}
-          </div>
 
-          <div className="fy-sessions-list" role="list">
+              <FeatureSearch
+                value={searchQuery}
+                onValueChange={onChangeSearchQuery}
+                placeholder="搜索会话标题、摘要、源ID..."
+                ariaLabel="搜索会话"
+              />
+
+              {selectedKeys.size > 0 && (
+                <div className="fy-selection-toolbar">
+                  <span>已选择 {selectedKeys.size} 个会话</span>
+                  <div style={{ display: "flex", gap: "8px" }}>
+                    <button
+                      type="button"
+                      className="fy-link-btn"
+                      onClick={onSelectAllFiltered}
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      className="fy-link-btn"
+                      onClick={onClearSelection}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div
+            className="fy-sessions-list"
+            role={
+              filteredSessions.length && !sessionsError ? "list" : undefined
+            }
+          >
             {sessionsError ? (
               <div
                 style={{
@@ -187,13 +205,15 @@ export function SessionsMasterPane({
                 <Button
                   type="button"
                   className="fy-btn-subtle"
-                  onClick={onRefetchSessions}
+                  disabled={loadingSessions}
+                  onClick={retryScan}
                 >
                   重新扫描
                 </Button>
               </div>
             ) : loadingSessions && sessions.length === 0 ? (
               <div
+                role="status"
                 style={{
                   padding: "24px",
                   textAlign: "center",
@@ -212,7 +232,12 @@ export function SessionsMasterPane({
                   fontSize: "13px",
                 }}
               >
-                {searchQuery ? "未找到匹配会话" : "暂无本地会话"}
+                <p role="status">
+                  {sessions.length > 0 ? "未找到匹配会话" : "暂无本地会话"}
+                </p>
+                {sessions.length === 0 && (
+                  <Button onClick={retryScan}>重新扫描</Button>
+                )}
               </div>
             ) : (
               filteredSessions.map((s: SessionMeta) => {
