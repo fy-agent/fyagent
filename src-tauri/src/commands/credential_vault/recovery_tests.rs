@@ -81,7 +81,7 @@ fn vault506_restored_business_database_cannot_offer_a_retired_binding_after_recr
         .windows(MARKER.len())
         .any(|w| w == MARKER.as_bytes()));
     let preview = act(&db, VaultAction::PrepareReset).unwrap().reset.unwrap();
-    assert_eq!(preview.provider_ids, [old.clone()]);
+    assert_eq!(preview.provider_ids.as_slice(), std::slice::from_ref(&old));
     act(
         &db,
         VaultAction::Reset {
