@@ -59,6 +59,8 @@ pub struct UndoChangeSnapshotResult {
     pub status: String,
     pub snapshot: ChangeSnapshotSummary,
     pub conflict_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_review_id: Option<String>,
 }
 
 /// The caller owns the assignment transaction, app locks and restore guard.
@@ -147,21 +149,42 @@ pub(crate) fn undo(
     expected_conflict_paths: Option<&[String]>,
     domain: &impl SnapshotDomain,
 ) -> Result<UndoChangeSnapshotResult, AppError> {
+    undo_reviewed(id, force, expected_conflict_paths, None, domain)
+}
+
+pub(crate) fn undo_reviewed(
+    id: &str,
+    force: bool,
+    expected_conflict_paths: Option<&[String]>,
+    review: Option<&str>,
+    domain: &impl SnapshotDomain,
+) -> Result<UndoChangeSnapshotResult, AppError> {
     let _guard = transaction_lock()?;
     as_user(|| {
-        undo_at(
+        undo_reviewed_at(
             &storage::directory(),
             id,
             force,
             expected_conflict_paths,
+            review,
             domain,
         )
     })
 }
 
+// One prompt authorizes one set of observed bytes. The identifier and digests
+// never enter the history DB, and a later conflict invalidates an older reply.
+#[derive(Clone)]
+struct Review {
+    token: String,
+    paths: Vec<String>,
+    images: Vec<(PathBuf, Option<String>)>,
+}
+
 // Older callers confirm by UUID alone. Keep their displayed paths in memory so
 // cancelling, losing a prompt or restarting the app never writes to the ledger.
 struct ReportedConflicts {
+    latest: Review,
     id: String,
     paths: Vec<String>,
     multiple_prompts: bool,
@@ -175,14 +198,23 @@ fn remember_conflicts(
     retry: bool,
     writes: &[ChangeSnapshotFileEntry],
     trees: &[(PathBuf, Option<String>)],
-) {
+) -> String {
     let images: Vec<_> = writes
         .iter()
         .map(|w| (w.path.clone(), w.observed.clone()))
         .chain(trees.iter().cloned())
         .collect();
+    let token = uuid::Uuid::new_v4().to_string();
+    let latest = Review {
+        token: token.clone(),
+        paths: paths.to_vec(),
+        images: images.clone(),
+    };
     let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = reported.iter_mut().find(|entry| entry.id == id) {
+        entry.latest = latest;
+        // An unacknowledged retry cannot expand a legacy confirmation to
+        // include another version of a file at the same path.
         if !retry {
             entry.multiple_prompts = true;
         }
@@ -192,20 +224,30 @@ fn remember_conflicts(
             entry.paths.retain(|path| paths.contains(path));
             entry.images.retain(|image| images.contains(image));
         } else {
+            // A newly reported path can be explicitly added by legacy
+            // callers. Never refresh the proof for an already displayed path.
+            entry.images = images
+                .into_iter()
+                .filter(|image| {
+                    !entry.paths.contains(&config::display_user_path(&image.0))
+                        || entry.images.contains(image)
+                })
+                .collect();
             entry.paths = paths.to_vec();
-            entry.images = images;
         }
     } else {
         if reported.len() >= 30 {
             reported.pop_front();
         }
         reported.push_back(ReportedConflicts {
+            latest,
             id: id.to_owned(),
             paths: paths.to_vec(),
             multiple_prompts: false,
             images,
         });
     }
+    token
 }
 
 struct ChangeSnapshotFileEntry {
@@ -215,11 +257,23 @@ struct ChangeSnapshotFileEntry {
     observed: Option<String>,
 }
 
+#[cfg(test)]
 pub(super) fn undo_at(
     dir: &Path,
     id: &str,
     force: bool,
     expected_conflict_paths: Option<&[String]>,
+    domain: &impl SnapshotDomain,
+) -> Result<UndoChangeSnapshotResult, AppError> {
+    undo_reviewed_at(dir, id, force, expected_conflict_paths, None, domain)
+}
+
+fn undo_reviewed_at(
+    dir: &Path,
+    id: &str,
+    force: bool,
+    expected_conflict_paths: Option<&[String]>,
+    review: Option<&str>,
     domain: &impl SnapshotDomain,
 ) -> Result<UndoChangeSnapshotResult, AppError> {
     if !uuid::Uuid::try_parse(id).is_ok_and(|uuid| {
@@ -242,6 +296,7 @@ pub(super) fn undo_at(
             status: "already_undone".into(),
             snapshot,
             conflict_paths: vec![],
+            conflict_review_id: None,
         });
     }
     if !private_image::available(&document) {
@@ -261,20 +316,42 @@ pub(super) fn undo_at(
     let mut writes = vec![];
     let mut conflicts = vec![];
     let mut unrestorable = false;
-    let legacy_paths;
-    let confirmed = if !force {
-        &[][..]
-    } else if let Some(paths) = expected_conflict_paths {
-        paths
-    } else {
-        legacy_paths = REPORTED
+    let reviewed = if force {
+        REPORTED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.paths.clone())
-            .unwrap_or_default();
-        &legacy_paths
+            .find(|e| e.id == id)
+            .and_then(|entry| {
+                if let Some(token) = review {
+                    (entry.latest.token == token
+                        && expected_conflict_paths == Some(entry.latest.paths.as_slice()))
+                    .then(|| entry.latest.clone())
+                } else {
+                    Some(Review {
+                        token: String::new(),
+                        paths: entry.paths.clone(),
+                        images: entry.images.clone(),
+                    })
+                }
+            })
+    } else {
+        None
+    };
+    let confirmed = if !force {
+        &[][..]
+    } else if review.is_none() && expected_conflict_paths.is_some() {
+        expected_conflict_paths.unwrap_or_default()
+    } else {
+        reviewed
+            .as_ref()
+            .map(|r| r.paths.as_slice())
+            .unwrap_or_default()
+    };
+    let was_shown = |path: &Path, hash: &Option<String>| {
+        reviewed
+            .as_ref()
+            .is_some_and(|r| r.images.iter().any(|(p, h)| p == path && h == hash))
     };
     let mut stmt =
         db.prepare("SELECT path,preimage,posthash FROM files WHERE id=? ORDER BY path")?;
@@ -316,20 +393,8 @@ pub(super) fn undo_at(
             unrestorable = true;
         }
         if row.get::<_, Option<String>>(2)? != observed {
-            if guarded_assignment && force {
-                let reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
-                let reviewed = reported
-                    .iter()
-                    .find(|entry| entry.id == id)
-                    .is_some_and(|entry| {
-                        entry
-                            .images
-                            .iter()
-                            .any(|(file, hash)| *file == path && *hash == observed)
-                    });
-                if !reviewed {
-                    unrestorable = true;
-                }
+            if force && (guarded_assignment || review.is_some()) && !was_shown(&path, &observed) {
+                unrestorable = true;
             }
             conflicts.push(config::display_user_path(&path));
         }
@@ -381,12 +446,7 @@ pub(super) fn undo_at(
                 || (force
                     && conflicts.contains(&display)
                     && confirmed.contains(&display)
-                    && !REPORTED
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .find(|e| e.id == id)
-                        .is_some_and(|e| e.images.contains(image)))
+                    && !was_shown(&image.0, &image.1))
             {
                 conflicts.push(display);
                 unrestorable = true;
@@ -402,13 +462,12 @@ pub(super) fn undo_at(
     if unrestorable || conflicts.iter().any(|path| !confirmed.contains(path)) {
         conflicts.sort();
         conflicts.dedup();
-        if expected_conflict_paths.is_none() || !trees.is_empty() {
-            remember_conflicts(id, &conflicts, force, &writes, &trees);
-        }
+        let token = remember_conflicts(id, &conflicts, force, &writes, &trees);
         return Ok(UndoChangeSnapshotResult {
             status: "conflict".into(),
             snapshot,
             conflict_paths: conflicts,
+            conflict_review_id: Some(token),
         });
     }
 
@@ -482,5 +541,6 @@ pub(super) fn undo_at(
         status: "undone".into(),
         snapshot,
         conflict_paths: vec![],
+        conflict_review_id: None,
     })
 }

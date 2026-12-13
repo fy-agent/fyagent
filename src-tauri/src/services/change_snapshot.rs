@@ -28,7 +28,9 @@ pub(crate) use storage::{business_database_identity, verify_legacy_database_iden
 pub(crate) use storage::{
     check_file as check_private_file, lease as private_lease, Lease as PrivateLease,
 };
-pub(crate) use undo::{assignment_current, undo, SnapshotDomain, UndoChangeSnapshotResult};
+pub(crate) use undo::{
+    assignment_current, undo, undo_reviewed, SnapshotDomain, UndoChangeSnapshotResult,
+};
 
 static TRANSACTION: Mutex<()> = Mutex::new(());
 pub(crate) fn transaction_lock() -> Result<MutexGuard<'static, ()>, AppError> {

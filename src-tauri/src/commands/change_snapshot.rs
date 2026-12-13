@@ -118,13 +118,15 @@ pub(crate) async fn undo_change_snapshot(
     snapshot_id: String,
     force_overwrite_external: Option<bool>,
     expected_conflict_paths: Option<Vec<String>>,
+    expected_conflict_review_id: Option<String>,
 ) -> Result<UndoChangeSnapshotResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
-        let result = change_snapshot::undo(
+        let result = change_snapshot::undo_reviewed(
             &snapshot_id,
             force_overwrite_external.unwrap_or(false),
             expected_conflict_paths.as_deref(),
+            expected_conflict_review_id.as_deref(),
             &ManagedSnapshotDomain(&state),
         )
         .map_err(|error| match error {

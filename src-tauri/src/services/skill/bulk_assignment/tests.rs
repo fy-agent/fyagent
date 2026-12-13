@@ -1038,3 +1038,44 @@ fn review_499_skill_copy_undo_rejects_identical_newer_owner() {
 
 #[path = "preference_tests.rs"]
 mod preference_tests;
+
+#[test]
+#[serial_test::serial]
+fn review_499_skill_copy_requires_the_latest_reopened_prompt() {
+    use crate::services::change_snapshot::undo_reviewed;
+    let f = Fixture::new();
+    review_copy_mode();
+    let id = f.install("prompt-copy");
+    let target = SkillTargetId::Claude;
+    let path = Resource::resolve("prompt-copy", Some(target))
+        .unwrap()
+        .join("SKILL.md");
+    let snapshot = apply_operations(&f.db, &[operation(&id, target, true)])
+        .unwrap()
+        .unwrap();
+    let domain = SkillAssignmentDomain(&f.db);
+    fs::write(&path, "first").unwrap();
+    let first = undo(&snapshot, false, None, &domain).unwrap();
+    let click = |token: &str| {
+        undo_reviewed(
+            &snapshot,
+            true,
+            Some(&first.conflict_paths),
+            Some(token),
+            &domain,
+        )
+        .unwrap()
+    };
+    let old = first.conflict_review_id.as_deref().unwrap();
+    fs::write(&path, "second").unwrap();
+    let blocked = click(old);
+    assert_eq!(blocked.status, "conflict");
+    assert_ne!(blocked.conflict_review_id, first.conflict_review_id);
+    assert_eq!(click(old).status, "conflict");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+    let reopened = undo(&snapshot, false, None, &domain).unwrap();
+    let approved = click(reopened.conflict_review_id.as_deref().unwrap());
+    assert_eq!(approved.status, "undone");
+    assert!(approved.conflict_review_id.is_none());
+    assert!(!path.exists());
+}
