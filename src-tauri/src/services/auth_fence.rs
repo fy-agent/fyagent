@@ -90,6 +90,64 @@ pub(crate) fn open_authority_lock(dir: &std::path::Path) -> Result<std::fs::File
     Ok(lock)
 }
 
+/// Use the same OS exclusion as File::lock, including with older clients.
+/// The synchronous handle is held until the caller drops the file. Database
+/// recovery and native handoff must fail fast rather than wait on a publisher.
+#[cfg(target_os = "macos")]
+pub(crate) fn lock_file(file: &std::fs::File, wait: bool) -> std::io::Result<()> {
+    use rustix::fs::{flock, FlockOperation};
+    let op = if wait {
+        FlockOperation::LockExclusive
+    } else {
+        FlockOperation::NonBlockingLockExclusive
+    };
+    loop {
+        match flock(file, op) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => return result.map_err(Into::into),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn lock_file(file: &std::fs::File, wait: bool) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY},
+        System::IO::OVERLAPPED,
+    };
+    let mut flags = LOCKFILE_EXCLUSIVE_LOCK;
+    if !wait {
+        flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    }
+    let mut offset = OVERLAPPED::default();
+    // SAFETY: The borrowed synchronous File and zero-offset OVERLAPPED live
+    // throughout this call. Lock the entire range including an empty file.
+    unsafe {
+        LockFileEx(
+            HANDLE(file.as_raw_handle()),
+            flags,
+            None,
+            u32::MAX,
+            u32::MAX,
+            &mut offset,
+        )
+    }
+    .map_err(|_| std::io::Error::other("authorization_lock_unavailable"))
+}
+
+#[test]
+fn authority_guard_excludes_a_second_handle_until_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = open_authority_lock(dir.path()).unwrap();
+    let second = open_authority_lock(dir.path()).unwrap();
+    lock_file(&owner, true).unwrap();
+    assert!(lock_file(&second, false).is_err());
+    drop(owner);
+    lock_file(&second, false).unwrap();
+}
+
 pub(crate) fn binding(c: &CredentialRecord) -> [u8; 32] {
     let mut h = Sha256::new();
     for part in [

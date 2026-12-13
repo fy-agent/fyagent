@@ -85,7 +85,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .truncate(false)
             .open(path)
             .map_err(|_| UNKNOWN)?;
-        lock.try_lock().map_err(|_| Reason::OperationConflict)?;
+        fence::lock_file(&lock, false).map_err(|_| Reason::OperationConflict)?;
         Ok(lock)
     }
 

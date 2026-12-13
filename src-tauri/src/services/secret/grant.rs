@@ -50,7 +50,7 @@ impl Head {
         raw[35..].copy_from_slice(&self.nonce);
         let mut out = PREFIX.to_vec();
         out.resize(PREFIX.len() + 79, 0);
-        B64.encode_slice(&*raw, &mut out[PREFIX.len()..])
+        B64.encode_slice(raw.as_slice(), &mut out[PREFIX.len()..])
             .map_err(|_| Error::internal())?;
         SecretMaterial::from_native_input(out, PURPOSE)
     }

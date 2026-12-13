@@ -20,9 +20,8 @@ fn restore(before: &Value, projected: &Value, current: &Value) -> Value {
 }
 
 fn assert_conflict(before: Option<&[u8]>, projected: &[u8], current: &[u8]) {
-    let error = restore_projection(before, projected, current)
-        .err()
-        .expect("must stop before writing");
+    let error =
+        restore_projection(before, projected, current).expect_err("must stop before writing");
     assert!(
         matches!(error, AppError::Conflict(ref code) if code == "workbuddy_subscription_drift")
     );
