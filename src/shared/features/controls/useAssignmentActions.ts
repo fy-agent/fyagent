@@ -1,5 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
-import type { AssignmentRecovery } from "./useAssignmentRecovery";
+import type {
+  AssignmentMessage,
+  AssignmentPresentation,
+  AssignmentRecovery,
+} from "./useAssignmentRecovery";
 import { assignmentRequest } from "../assignment-request";
 import type { AgentInstallReadiness } from "../agent-install-readiness";
 import { featureKeys } from "../queries";
@@ -106,11 +110,7 @@ export interface SingleMcpPreconfigurePrompt<
   readonly enabled: boolean;
 }
 
-export interface SingleMcpFeedback {
-  readonly tone: "info" | "warning" | "error";
-  readonly badge?: string;
-  readonly text: string;
-}
+export type SingleMcpFeedback = AssignmentMessage;
 
 export interface UseSingleMcpAssignmentActionOptions<
   T extends SingleResource = McpServer,
@@ -253,7 +253,8 @@ async function executeWithReceipt(
   ) => Promise<BatchAssignmentMutationResponse>,
   onResult: (result: BulkAssignmentResult) => void,
   recovery: AssignmentRecovery | undefined,
-): Promise<BatchAssignmentOutcome> {
+  deferDelivery = false,
+): Promise<BatchAssignmentOutcome & { present?: AssignmentPresentation }> {
   const submission: { record?: PendingAssignment; received?: boolean } = {};
   const outcome = await executeBatchAssignmentWithSnapshot(
     plan,
@@ -282,8 +283,14 @@ async function executeWithReceipt(
   );
   const { record, received } = submission;
   let final = outcome;
+  let present: AssignmentPresentation | undefined;
   if (record && recovery) {
-    const acked = await recovery.afterBatch(outcome, Boolean(received), record);
+    const acked = await recovery.afterBatch(
+      outcome,
+      Boolean(received),
+      record,
+      deferDelivery,
+    );
     const submitted = new Set(record.operations.map((op) => op.id));
     const submittedResults = outcome.results.filter((row) =>
       submitted.has(row.id),
@@ -296,6 +303,7 @@ async function executeWithReceipt(
       outcome.pendingVerificationCount > 0 ||
       acked?.ok === false ||
       reconciled?.ok === false;
+    if (!pending && acked?.ok) present = acked.present;
     if (pending || reconciled) {
       const verified = new Map(
         reconciled?.results.map((result) => [result.id, result]),
@@ -335,7 +343,7 @@ async function executeWithReceipt(
     }
   }
   for (const row of final.results) onResult(row);
-  return final;
+  return present ? { ...final, present } : final;
 }
 
 export async function resolveFreshTargetInstallState(
@@ -727,7 +735,9 @@ export function useSingleAssignmentAction<T extends SingleResource>({
         items: [toBulkItem(server)],
         ...(preconfigureOnly ? { preconfigureOnly: true } : {}),
       };
-      const outcomeBox: { current: BatchAssignmentOutcome | null } = {
+      const outcomeBox: {
+        current: Awaited<ReturnType<typeof executeWithReceipt>> | null;
+      } = {
         current: null,
       };
       await runTrackedBulkAssignmentExecution({
@@ -742,6 +752,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
             (args) => ports.changeSnapshots.assign(targetId, args),
             onResult,
             recovery,
+            true,
           );
         },
       });
@@ -755,78 +766,80 @@ export function useSingleAssignmentAction<T extends SingleResource>({
           /* Keep cached data visible if refresh fails. */
         }
       }
-      const itemResult = outcome?.results[0];
-      const authStatus = itemResult
-        ? toAuthoritativeAssignmentStatus(itemResult.status)
-        : "pending_verification";
-      const targetLabel = assignmentTargetLabel(app);
+      // Refresh may still be pending when the user leaves. Keep the receipt
+      // recoverable until this page can publish its feedback and undo action.
+      const publish = (): SingleMcpFeedback | null => {
+        const itemResult = outcome?.results[0];
+        const authStatus = itemResult
+          ? toAuthoritativeAssignmentStatus(itemResult.status)
+          : "pending_verification";
+        const targetLabel = assignmentTargetLabel(app);
 
-      if (authStatus === "confirmed" && outcome) {
-        if (preconfigureOnly) {
-          setServerFeedback(
-            server.id,
-            enabled
-              ? null
-              : {
-                  tone: "info",
-                  text: `已撤销 ${targetLabel} 的预配置，软件中的分配未变。`,
-                },
+        if (authStatus === "confirmed" && outcome) {
+          if (preconfigureOnly) {
+            if (enabled && !outcome.present) return null;
+            return {
+              tone: "info",
+              text: enabled
+                ? `已保存 ${targetLabel} 的预配置，安装后请手动应用。`
+                : `已撤销 ${targetLabel} 的预配置，软件中的分配未变。`,
+            };
+          }
+          const toast = resolveUndoToastForBulkAssignment(
+            plan,
+            outcome,
+            kind,
+            targetLabel,
           );
-          return;
+          if (toast && isChangeSnapshotId(toast.snapshotId)) {
+            notifyUndoableChange({
+              snapshotId: toast.snapshotId,
+              summary: toast.summary,
+              apps: [...toast.apps],
+            });
+          }
+          if (app === "workbuddy" && enabled) {
+            onWorkBuddyConfirmed?.(server.id);
+          }
+          return null;
         }
-        setServerFeedback(server.id, null);
-        const toast = resolveUndoToastForBulkAssignment(
-          plan,
-          outcome,
-          kind,
-          targetLabel,
-        );
-        if (toast && isChangeSnapshotId(toast.snapshotId)) {
-          notifyUndoableChange({
-            snapshotId: toast.snapshotId,
-            summary: toast.summary,
-            apps: [...toast.apps],
-          });
-        }
-        if (app === "workbuddy" && enabled) {
-          onWorkBuddyConfirmed?.(server.id);
-        }
-        return;
-      }
 
-      if (authStatus === "unchanged") {
-        setServerFeedback(server.id, {
-          tone: "info",
+        if (authStatus === "unchanged") {
+          return {
+            tone: "info",
+            text: preconfigureOnly
+              ? "预配置已是目标状态，无需更改。"
+              : "已保存的配置相同，无需更改。",
+          };
+        }
 
-          text: preconfigureOnly
-            ? "预配置已是目标状态，无需更改。"
-            : "已保存的配置相同，无需更改。",
+        if (authStatus === "pending_verification") return null;
+
+        if (authStatus === "conflict") {
+          return {
+            tone: "warning",
+            text: "配置已变化，未覆盖写入。检测到配置冲突或目标受限，请核对最新状态后再操作。",
+          };
+        }
+
+        const uncommitted =
+          itemResult?.failureReason === "pre_read_failed" ||
+          itemResult?.failureReason === "uncommitted";
+        return {
+          tone: "error",
+          text: uncommitted
+            ? "分配未完成：尚未写入更改，请刷新后重试。"
+            : "分配未完成：操作未完成，请刷新核对最新状态后再试。",
+        };
+      };
+      if (outcome?.present) {
+        outcome.present(() => {
+          setServerFeedback(server.id, null);
+          return publish();
         });
-        return;
+      } else {
+        setServerFeedback(server.id, publish());
       }
-
-      if (authStatus === "pending_verification") {
-        setServerFeedback(server.id, null);
-        return;
-      }
-
-      if (authStatus === "conflict") {
-        setServerFeedback(server.id, {
-          tone: "warning",
-          text: "配置已变化，未覆盖写入：检测到配置冲突或目标受限，已刷新最新状态，请核对后再操作。",
-        });
-        return;
-      }
-
-      const uncommitted =
-        itemResult?.failureReason === "pre_read_failed" ||
-        itemResult?.failureReason === "uncommitted";
-      setServerFeedback(server.id, {
-        tone: "error",
-        text: uncommitted
-          ? "分配未完成：尚未写入更改，请刷新后重试。"
-          : "分配未完成：操作未完成，请刷新核对最新状态后再试。",
-      });
     },
     [
       kind,

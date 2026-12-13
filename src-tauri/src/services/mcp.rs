@@ -133,6 +133,7 @@ impl McpService {
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
         UserConfigWrite::McpUpsert {
+            expected: None,
             server,
             create_only: false,
         }
@@ -283,6 +284,22 @@ impl McpService {
         state
             .db
             .import_mcp_servers_with_implicit_http(&imported, &target, &implicit_http)
+    }
+
+    pub(crate) fn live_definition_matches(
+        target: McpTargetId,
+        server: &McpServer,
+    ) -> Result<bool, AppError> {
+        let (catalog, _) = Self::read_target(target)?;
+        Ok(catalog.get(&server.id).is_some_and(|live| {
+            live.apps.is_enabled_for_target(&target)
+                && mcp::source_server_is_enabled(&live.server)
+                && (mcp::server_specs_are_equivalent(&server.server, &live.server)
+                    || (target == McpTargetId::Gemini
+                        && mcp::gemini_import_matches(&server.server, &live.server))
+                    || (target == McpTargetId::Codex
+                        && mcp::codex_import_matches(&server.server, &live.server)))
+        }))
     }
 
     fn read_target(

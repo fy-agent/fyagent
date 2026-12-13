@@ -45,8 +45,22 @@ function awaitingFor(port: ChangeSnapshotsPort, kind: BulkAssignmentKind) {
   return byKind[kind];
 }
 
+export interface AssignmentMessage {
+  readonly tone: "info" | "warning" | "error";
+  readonly badge?: string;
+  readonly text: string;
+}
+
+export type AssignmentPresentation = (
+  feedback: () => AssignmentMessage | null,
+) => void;
+
 export type AssignmentAckOutcome =
-  | { readonly ok: true; readonly record: PendingAssignment | null }
+  | {
+      readonly ok: true;
+      readonly record: PendingAssignment | null;
+      readonly present?: AssignmentPresentation;
+    }
   | { readonly ok: false };
 
 // The native check covers identities and projections. Confirm the same cells in
@@ -212,7 +226,9 @@ export function useAssignmentRecovery(
   const [checking, setChecking] = useState(true);
   const [unavailable, setUnavailable] = useState(false);
   const [count, setCount] = useState(0);
-  const [report, setReport] = useState<"conflict" | "checked" | null>(null);
+  const [report, setReport] = useState<
+    "conflict" | "checked" | AssignmentMessage | null
+  >(null);
   const [ackFailed, setAckFailed] = useState(false);
   // Confirm delivery after React commits the accepted result. An unmounted
   // page, stale scan or invalid reply must leave the native entry intact.
@@ -248,9 +264,10 @@ export function useAssignmentRecovery(
       options: {
         trackOnFailure?: boolean;
         allowUnrecorded?: boolean;
-        fromScan?: boolean;
+        deferDelivery?: boolean;
       } = {},
     ): Promise<AssignmentAckOutcome> => {
+      const generation = revision.current;
       const prior = expected ?? tracked.current.get(operationId);
       const remember = options.trackOnFailure && expected;
       if (remember) awaiting.set(operationId, remember);
@@ -285,7 +302,21 @@ export function useAssignmentRecovery(
         )
           return retry();
         if (remember) awaiting.delete(operationId);
-        if (!options.fromScan) deliver(reply);
+        if (options.deferDelivery) {
+          return {
+            ok: true,
+            record: reply,
+            present(feedback) {
+              if (!activePage.current || revision.current !== generation)
+                return;
+              // The detail pane may have closed during refresh. Its page-level
+              // notice stays mounted even if the resource disappeared.
+              setReport(feedback());
+              deliver(reply);
+            },
+          };
+        }
+        deliver(reply);
         return { ok: true, record: reply };
       } catch {
         return retry();
@@ -387,6 +418,7 @@ export function useAssignmentRecovery(
         );
         const fresh = needsPage ? await readPage().catch(() => null) : null;
         if (!current()) return settled;
+        const acceptedRows: PendingAssignment[] = [];
         let checked = 0,
           needsPostAckRefresh = false;
         for (const record of observed) {
@@ -406,7 +438,7 @@ export function useAssignmentRecovery(
           // Register before IPC: the page can unmount after native commit.
           awaiting.set(operationId, reference);
           const ackResult = await ack(operationId, reference, {
-            fromScan: true,
+            deferDelivery: true,
           });
           if (!current()) return settled;
           if (!ackResult.ok || !ackResult.record) continue;
@@ -428,7 +460,7 @@ export function useAssignmentRecovery(
             setAckFailed(true);
             continue;
           }
-          deliver(ackResult.record);
+          acceptedRows.push(ackResult.record);
           releaseOperationLocks(kind, operationId, [prior, record, acked]);
           tracked.current.delete(operationId);
           awaiting.delete(operationId);
@@ -449,6 +481,7 @@ export function useAssignmentRecovery(
         }
         if (conflicts) setReport("conflict");
         else if (checked) setReport("checked");
+        for (const row of acceptedRows) deliver(row);
       } catch {
         if (current()) setUnavailable(true);
       } finally {
@@ -485,6 +518,7 @@ export function useAssignmentRecovery(
       outcome: BatchAssignmentOutcome,
       received: boolean,
       submitted: PendingAssignment,
+      deferDelivery = false,
     ) => {
       const id = submitted.operationId;
       if (outcome.pendingVerificationCount) {
@@ -493,6 +527,7 @@ export function useAssignmentRecovery(
         return ack(id, submitted, {
           trackOnFailure: true,
           allowUnrecorded: true,
+          deferDelivery,
         });
       }
     },
@@ -630,9 +665,15 @@ export function useAssignmentRecovery(
   };
 
   const retry = unavailable || count > 0 || ackFailed;
+  const message = typeof report === "object" ? report : null;
   const notice =
     retry || report ? (
-      <InlineNotice tone={retry || report === "conflict" ? "warning" : "info"}>
+      <InlineNotice
+        tone={
+          retry || report === "conflict" ? "warning" : (message?.tone ?? "info")
+        }
+      >
+        {message?.text}
         {report === "conflict" && (
           <p>上次分配有冲突或未完成，请核对最新状态后重新预览。</p>
         )}

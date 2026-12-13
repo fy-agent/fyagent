@@ -335,6 +335,8 @@
 }
 
 .fy-matrix-scroll {
+  /* Keep absolute screen-reader labels inside the table's scroll area. */
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   max-height: max(180px, 75vh);

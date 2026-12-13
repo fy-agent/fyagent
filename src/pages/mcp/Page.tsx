@@ -56,6 +56,7 @@ import { useAssignmentRecovery } from "../../shared/features/controls/useAssignm
 import { BulkAssignmentDialog } from "../../shared/features/controls/BulkAssignmentDialog";
 import {
   rejectUninstalledMatrixTargets,
+  resolveFreshTargetInstallState,
   useBulkAssignmentActions,
   useSingleMcpAssignmentAction,
 } from "../../shared/features/controls/useAssignmentActions";
@@ -117,8 +118,9 @@ export function McpPage({
   const [matrixDraft, setMatrixDraft] = useState<ResourceMatrixDraft>({});
   const [search, setSearch] = useState("");
   const [bulkOpen, setBulkOpen] = useState(false);
+  const [editing, setEditing, editingKey] = useDialogState<McpServer | "new">();
   const targetInstallStates = useAssignmentTargetInstallStates(
-    bulkOpen || tab === "installed",
+    bulkOpen || editing !== null || tab === "installed",
   );
   const matrixTargets = useMemo<ResourceMatrixTarget[]>(
     () =>
@@ -152,7 +154,6 @@ export function McpPage({
     [matrixDraft, matrixItems, matrixTargets],
   );
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [editing, setEditing, editingKey] = useDialogState<McpServer | "new">();
   const [inspecting, setInspecting, inspectingKey] =
     useDialogState<McpServer>();
   const [deleteTarget, setDeleteTarget] = useState<McpServer | null>(null);
@@ -235,6 +236,42 @@ export function McpPage({
       setBusy(false);
       writeLock.current = false;
     }
+  };
+  const editorBaseline = (original: McpServer) => ({
+    original,
+    retainOnly: MCP_TARGET_IDS.filter(
+      (id) => original.apps[id] && targetInstallStates[id] !== true,
+    ),
+  });
+  // Recheck only changed cells, after duplicate/identity checks and immediately
+  // before each write. An existing association is not a new activation.
+  const editorWriter = (persist: (server: McpServer) => Promise<void>) => {
+    const unavailableTargets: McpTargetId[] = [];
+    const previous = editing && editing !== "new" ? editing.apps : undefined;
+    const save = async (server: McpServer) => {
+      const changed = MCP_TARGET_IDS.filter(
+        (id) => Boolean(server.apps[id]) !== Boolean(previous?.[id]),
+      );
+      await Promise.all(
+        changed.map(async (id) => {
+          const state = await resolveFreshTargetInstallState(
+            ports,
+            id,
+            (readiness) => {
+              queryClient.setQueryData(
+                featureKeys.agentInstallReadiness(readiness.agentId),
+                readiness,
+              );
+            },
+          );
+          if (state !== "installed") unavailableTargets.push(id);
+        }),
+      );
+      if (unavailableTargets.length)
+        throw new UserFacingError("无法确认所选软件已安装。");
+      await persist(server);
+    };
+    return { save, unavailableTargets };
   };
   const noteWorkBuddyTrust = useCallback((serverIds: readonly string[]) => {
     if (serverIds.length === 0) return;
@@ -812,7 +849,7 @@ export function McpPage({
                     if (initial) {
                       if (!sameSavedServer(initial, current))
                         throw new Error("配置已改变，请重新确认");
-                      await ports.mcp.upsert(server);
+                      await ports.mcp.upsert(server, editorBaseline(initial));
                     } else {
                       if (current)
                         throw new Error("已有同名服务，请核对后再添加");
@@ -1113,13 +1150,22 @@ export function McpPage({
             originRef={dialogOriginRef}
             initial={editing === "new" ? null : editing}
             creationTarget={creationTarget}
+            targetInstallStates={targetInstallStates}
             existingIds={new Set(servers.map((server) => server.id))}
             existingNames={new Set(servers.map((server) => server.name))}
             onSaveMany={async (batch) => {
               const confirmedIds: string[] = [];
+              const { save, unavailableTargets } = editorWriter((server) =>
+                ports.mcp.create(server),
+              );
               const ok = await write(
                 "MCP 已添加",
-                () => saveNewServers(ports.mcp, batch, confirmedIds),
+                () =>
+                  saveNewServers(
+                    { ...ports.mcp, create: save },
+                    batch,
+                    confirmedIds,
+                  ),
                 () =>
                   noteWorkBuddyTrust(
                     batch
@@ -1131,13 +1177,26 @@ export function McpPage({
                   /* The editor preserves unconfirmed entries and owns inline feedback. */
                 },
               );
-              return { confirmedIds, failed: !ok };
+              return { confirmedIds, failed: !ok, unavailableTargets };
             }}
             busy={busy}
             onClose={() => setEditing(null)}
             onSave={async (server) => {
               const wasAssigned =
                 editing !== "new" && Boolean(editing.apps.workbuddy);
+              const { save, unavailableTargets } = editorWriter(
+                async (value) => {
+                  if (
+                    editing === "new" ||
+                    !sameSavedServer(
+                      editing,
+                      (await ports.mcp.getAll())[editing.id],
+                    )
+                  )
+                    throw new Error("配置已改变，请重新确认");
+                  await ports.mcp.upsert(value, editorBaseline(editing));
+                },
+              );
               let failure =
                 "MCP 操作未确认完成，请核对管理列表和目标配置后再继续。";
               const saved = await write(
@@ -1151,7 +1210,7 @@ export function McpPage({
                     )
                   )
                     throw new Error("配置已改变，请重新确认");
-                  await ports.mcp.upsert(server);
+                  await save(server);
                   if (
                     !sameSavedServer(
                       server,
@@ -1169,6 +1228,7 @@ export function McpPage({
                   failure = message;
                 },
               );
+              if (unavailableTargets.length) return { unavailableTargets };
               return saved
                 ? null
                 : `${failure}。管理库或部分目标可能已更改；草稿已保留，请先核对管理列表和目标配置，再决定是否重试。`;

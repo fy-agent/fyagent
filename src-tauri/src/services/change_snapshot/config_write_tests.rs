@@ -222,6 +222,9 @@ fn crud508_preview_binds_payload_file_rows_operation_and_database_incarnation() 
 #[test]
 #[serial_test::serial]
 fn crud508_mcp_delete_undo_preserves_import_sources_and_live_config() {
+    let _installed = crate::agent_install::mock_configuration_targets(|_| {
+        crate::agent_install::InstallationInventoryState::Single
+    });
     let (_home, state) = setup();
     let mut server = McpServer {
         id: "managed".into(),
@@ -240,15 +243,18 @@ fn crud508_mcp_delete_undo_preserves_import_sources_and_live_config() {
     let insert = changed(
         &state,
         UserConfigWrite::McpUpsert {
+            expected: None,
             create_only: true,
             server: server.clone(),
         },
     );
     let raw = fs::read(&path).unwrap();
+    let original = server.clone();
     server.server["command"] = json!("edited");
     assert!(preview_user_config_write(
         &state,
         UserConfigWrite::McpUpsert {
+            expected: None,
             create_only: true,
             server: server.clone()
         }
@@ -258,6 +264,10 @@ fn crud508_mcp_delete_undo_preserves_import_sources_and_live_config() {
     let edit = changed(
         &state,
         UserConfigWrite::McpUpsert {
+            expected: Some(Box::new(McpEditorBaseline {
+                original: original.clone(),
+                retain_only: vec![],
+            })),
             create_only: false,
             server: server.clone(),
         },
@@ -411,6 +421,7 @@ fn prefs499_mcp_create_rejects_normalized_duplicate_id_or_name() {
     let (_home, state) = setup();
     let original = preference_server();
     let pending = UserConfigWrite::McpUpsert {
+        expected: None,
         create_only: true,
         server: McpServer {
             id: "second".into(),
@@ -427,6 +438,7 @@ fn prefs499_mcp_create_rejects_normalized_duplicate_id_or_name() {
     ));
     for (id, name) in [("second", "project ä"), (" MANAGED ", "Different")] {
         let request = UserConfigWrite::McpUpsert {
+            expected: None,
             create_only: true,
             server: McpServer {
                 id: id.into(),
@@ -508,6 +520,9 @@ fn prefs499_mcp_old_image_keeps_its_two_field_encoding() {
 #[test]
 #[serial_test::serial]
 fn prefs499_editor_cannot_enable_absent_targets_or_recreate_a_removed_client() {
+    let _installed = crate::agent_install::mock_configuration_targets(|_| {
+        crate::agent_install::InstallationInventoryState::Single
+    });
     let (_home, state) = setup();
     let mut server = preference_server();
     server.apps.workbuddy = true;
@@ -515,6 +530,7 @@ fn prefs499_editor_cannot_enable_absent_targets_or_recreate_a_removed_client() {
     let directory = path.parent().unwrap();
     assert!(!mcp::target_ready_for_assignment(McpTargetId::WorkBuddy).unwrap());
     let request = |create_only| UserConfigWrite::McpUpsert {
+        expected: None,
         server: server.clone(),
         create_only,
     };
@@ -548,6 +564,7 @@ fn prefs499_editor_cannot_enable_absent_targets_or_recreate_a_removed_client() {
     let mut update = server.clone();
     update.description = Some("library edit".into());
     let plan = UserConfigWrite::McpUpsert {
+        expected: None,
         server: update.clone(),
         create_only: false,
     };
@@ -557,4 +574,136 @@ fn prefs499_editor_cannot_enable_absent_targets_or_recreate_a_removed_client() {
     assert!(row.apps.workbuddy);
     assert_eq!(row.description, update.description);
     assert!(!directory.exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn prefs499_existing_editor_does_not_overwrite_a_foreign_target_on_enable_or_disable() {
+    let _installed = crate::agent_install::mock_configuration_targets(|_| {
+        crate::agent_install::InstallationInventoryState::Single
+    });
+    let (_home, state) = setup();
+    let path = mcp::live_config_path(McpTargetId::WorkBuddy).unwrap();
+    let foreign = r#"{"mcpServers":{"managed":{"command":"external"}}}"#;
+    let codex = mcp::live_config_path(McpTargetId::Codex).unwrap();
+    let prior = "[mcp_servers.managed]\ncommand = 'first'\n";
+    config::write_text_file(&path, foreign).unwrap();
+    config::write_text_file(&codex, prior).unwrap();
+    for was_enabled in [false, true] {
+        let mut old = preference_server();
+        old.apps.codex = true;
+        old.apps.workbuddy = was_enabled;
+        state.db.save_mcp_server(&old).unwrap();
+        let mut server = old.clone();
+        server.apps.codex = false;
+        server.apps.workbuddy = !was_enabled;
+        let request = UserConfigWrite::McpUpsert {
+            expected: Some(Box::new(McpEditorBaseline {
+                original: old.clone(),
+                retain_only: vec![],
+            })),
+            server,
+            create_only: false,
+        };
+        assert!(matches!(
+            request.apply(&state, None),
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+        assert_eq!(fs::read_to_string(&codex).unwrap(), prior);
+        assert_eq!(
+            json!(state.db.get_mcp_server("managed").unwrap()),
+            json!(old)
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn prefs499_existing_editor_preserves_residual_files_when_installation_is_unknown() {
+    let (_home, state) = setup();
+    let path = mcp::live_config_path(McpTargetId::WorkBuddy).unwrap();
+    let prior = r#"{"mcpServers":{"managed":{"command":"first"}}}"#;
+    config::write_text_file(&path, prior).unwrap();
+    let mut old = preference_server();
+    old.apps.workbuddy = true;
+    state.db.save_mcp_server(&old).unwrap();
+    let mut server = old.clone();
+    server.server["command"] = json!("second");
+    let request = UserConfigWrite::McpUpsert {
+        expected: Some(Box::new(McpEditorBaseline {
+            original: old.clone(),
+            retain_only: vec![],
+        })),
+        server: server.clone(),
+        create_only: false,
+    };
+    request.apply(&state, None).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), prior);
+    assert_eq!(
+        json!(state.db.get_mcp_server("managed").unwrap()),
+        json!(server)
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn prefs499_existing_editor_requires_the_original_row_before_preview_and_apply() {
+    let (_home, state) = setup();
+    let original = preference_server();
+    let mut edited = original.clone();
+    edited.description = Some("stale".into());
+    let request = UserConfigWrite::McpUpsert {
+        expected: Some(Box::new(McpEditorBaseline {
+            original: original.clone(),
+            retain_only: vec![],
+        })),
+        server: edited,
+        create_only: false,
+    };
+    assert!(matches!(request.plan(&state), Err(AppError::Conflict(_))));
+    assert!(request.apply(&state, None).is_err());
+    assert!(state.db.get_mcp_server("managed").unwrap().is_none());
+    state.db.save_mcp_server(&original).unwrap();
+    let preview = preview_user_config_write(&state, request.clone()).unwrap();
+    let mut newer = original;
+    newer.description = Some("newer".into());
+    state.db.save_mcp_server(&newer).unwrap();
+    assert!(matches!(request.plan(&state), Err(AppError::Conflict(_))));
+    assert!(request.apply(&state, Some(&preview)).is_err());
+    assert_eq!(
+        json!(state.db.get_mcp_server("managed").unwrap()),
+        json!(newer)
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn prefs499_existing_editor_preserves_explicit_retained_file_even_if_installed_again() {
+    let (_home, state) = setup();
+    let _installed = crate::agent_install::mock_configuration_targets(|_| {
+        crate::agent_install::InstallationInventoryState::Single
+    });
+    let path = mcp::live_config_path(McpTargetId::WorkBuddy).unwrap();
+    let prior = r#"{"mcpServers":{"managed":{"command":"external"}}}"#;
+    config::write_text_file(&path, prior).unwrap();
+    let mut original = preference_server();
+    original.apps.workbuddy = true;
+    state.db.save_mcp_server(&original).unwrap();
+    let mut server = original.clone();
+    server.server["command"] = json!("second");
+    let request = UserConfigWrite::McpUpsert {
+        expected: Some(Box::new(McpEditorBaseline {
+            original,
+            retain_only: vec![McpTargetId::WorkBuddy],
+        })),
+        server: server.clone(),
+        create_only: false,
+    };
+    changed(&state, request);
+    assert_eq!(fs::read_to_string(path).unwrap(), prior);
+    assert_eq!(
+        json!(state.db.get_mcp_server("managed").unwrap()),
+        json!(server)
+    );
 }

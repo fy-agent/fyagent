@@ -25,7 +25,23 @@ pub(super) fn reserve_with_record(
     pending: Option<&OperationReceipt>,
 ) -> Result<Admission, AppError> {
     as_user(|| {
-        let lease = storage::lease(&storage::directory())?;
+        // A different assignment can briefly hold the journal writer while
+        // persisting its own receipt. Only wait for the lock, before any SQL.
+        let dir = storage::directory();
+        let mut waits = 0;
+        let lease = loop {
+            match storage::lease(&dir) {
+                Err(AppError::Io { source, .. })
+                    if pending.is_some_and(|r| r.assignment.is_some())
+                        && storage::lease_busy(&source)
+                        && waits < 40 =>
+                {
+                    waits += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => break result?,
+            }
+        };
         let db = storage::writer(&lease)?;
         let cipher = Cipher::create_or_load(&db)?;
         let operation = Sha256::digest(id.as_bytes());

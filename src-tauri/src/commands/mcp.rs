@@ -191,11 +191,17 @@ pub async fn upsert_mcp_server(
     state: State<'_, AppState>,
     server: McpServer,
     create_only: Option<bool>,
+    expected: Option<Box<crate::services::change_snapshot::config_write::McpEditorBaseline>>,
     write: Option<WriteRequest>,
 ) -> Result<serde_json::Value, String> {
+    let create_only = create_only.unwrap_or(false);
+    if create_only == expected.is_some() || write.is_none() {
+        return Err("请刷新服务列表并重新核对。".into());
+    }
     UserConfigWrite::McpUpsert {
         server,
-        create_only: create_only.unwrap_or(false),
+        expected,
+        create_only,
     }
     .command(&state, write)
     .await
