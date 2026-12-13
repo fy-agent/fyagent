@@ -441,6 +441,79 @@ async fn catalog514_rejects_ambiguous_rows_and_does_not_call_unusable_evidence_e
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn catalog514_context_requires_explicit_selection_and_rechecks_source() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let source = w.source().unwrap().unwrap().selection().revision;
+    let (url, _, hits, mut rx) = loopback_catalog_fixture().await;
+    save_http_server(&w, "fixture", &url);
+    let ticket = ticket_of(&w.catalog(&host, "fixture").unwrap());
+    let report = probe_on(&w, &host, "fixture", ticket, true).unwrap();
+    drain_readonly_probe_exchange(&mut rx);
+    assert!(!report.to_string().contains("private-fixture-marker"));
+    let inspect = |ids: Value| {
+        let mut input = json!({"promptText":"列出字段","sourceRevision":source,"excludedIds":[],"preferProject":[]});
+        if !ids.is_null() {
+            input["toolIds"] = ids;
+        }
+        w.inspect_context(serde_json::from_value(input).unwrap())
+    };
+    let plain = inspect(Value::Null).unwrap();
+    assert_eq!(plain["toolTokens"], 0);
+    assert!(!plain.to_string().contains("private-fixture-marker"));
+    let options = plain["availableTools"]
+        .as_array()
+        .expect("locally verified catalogue");
+    assert_eq!(options.len(), 2);
+    assert!(options
+        .iter()
+        .all(|t| t["schema"].is_null() && t["selected"] == false));
+    let id = &options.iter().find(|t| t["toolName"] == "first").unwrap()["id"];
+    let picked = inspect(json!([id])).unwrap();
+    assert_ne!(plain["digest"], picked["digest"]);
+    let selected = picked["availableTools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["selected"] == true)
+        .unwrap();
+    assert_eq!(&selected["id"], id);
+    let schema = selected["schema"].as_str().unwrap();
+    assert!(schema.contains("private-fixture-marker"));
+    assert_eq!(picked["toolTokens"], schema.len());
+    assert!(!picked["blocked"].as_bool().unwrap());
+    assert!(inspect(json!([id, id])).is_err());
+    assert!(inspect(json!([Uuid::new_v4()])).is_err());
+    let approval = serde_json::from_value(
+        json!({"digest":picked["digest"],"toolIds":[id],"excludedIds":[],"preferProject":[]}),
+    )
+    .unwrap();
+    // Untrusted descriptions must not become privileged model instructions.
+    assert!(w
+        .instructions("列出字段", &source, Some(&approval))
+        .unwrap()
+        .is_none());
+    assert!(w
+        .instructions("其他问题", &source, Some(&approval))
+        .is_err());
+    let mut server = w.db.get_mcp_server("fixture").unwrap().unwrap();
+    server.server["headers"] = json!({"X-Test":"changed"});
+    w.db.save_mcp_server(&server).unwrap();
+    assert!(inspect(json!([id])).is_err());
+    assert!(w
+        .instructions("列出字段", &source, Some(&approval))
+        .is_err());
+    assert!(!inspect(Value::Null)
+        .unwrap()
+        .to_string()
+        .contains("private-fixture-marker"));
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+}
+
 fn live_at<'a>(
     current: &'a policy::Snapshot,
     now: i64,
