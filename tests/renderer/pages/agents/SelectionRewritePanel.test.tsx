@@ -1,0 +1,332 @@
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, it, vi, expect } from "vitest";
+import { SelectionRewritePanel } from "@/pages/agents/selection-rewrite";
+import type {
+  SelectionRewritePort,
+  Snapshot,
+  Review,
+} from "@/pages/agents/selection-rewrite/types";
+
+const text = "前🙂原文后";
+const snapshot: Snapshot = {
+  text,
+  documentRevision: 1,
+  pendingId: null,
+  draft: null,
+  receipt: null,
+};
+const review: Review = {
+  documentRevision: 1,
+  draftId: "draft-1",
+  draftVersion: 1,
+  original: "🙂原文",
+  model: "本机模型 A",
+  billing: "本机运行",
+};
+const generated: Snapshot = {
+  ...snapshot,
+  draft: {
+    draftId: review.draftId,
+    draftVersion: 1,
+    original: review.original,
+    proposed: "🙂新版",
+  },
+};
+const replaced = (actionId: string): Snapshot => ({
+  ...generated,
+  text: "前🙂新版后",
+  documentRevision: 2,
+  receipt: { kind: "replace", actionId, confirmedVersion: 2 },
+});
+function ports(): SelectionRewritePort {
+  return {
+    read: vi.fn(async () => snapshot),
+    save: vi.fn(async (req) => ({
+      ...snapshot,
+      text: req.text,
+      documentRevision: req.documentRevision + 1,
+    })),
+    prepare: vi.fn(async () => review),
+    generate: vi.fn(async () => generated),
+    replace: vi.fn(async (req) => replaced(req.actionId)),
+    undo: vi.fn(async (req) => ({
+      ...generated,
+      documentRevision: 3,
+      receipt: {
+        kind: "undo" as const,
+        actionId: req.actionId,
+        confirmedVersion: 3,
+      },
+    })),
+    copy: vi.fn(async () => undefined),
+  };
+}
+
+const button = (name: string) => screen.getByRole("button", { name });
+async function open(port: SelectionRewritePort) {
+  const user = userEvent.setup();
+  const view = render(<SelectionRewritePanel port={port} />);
+  const body = await screen.findByDisplayValue<HTMLTextAreaElement>(text);
+  body.focus();
+  return { user, body, ...view };
+}
+function select(body: HTMLTextAreaElement, start = 1, end = 5) {
+  body.focus();
+  body.setSelectionRange(start, end);
+  fireEvent.select(body);
+}
+async function generate(port: SelectionRewritePort) {
+  const view = await open(port);
+  select(view.body);
+  await view.user.click(button("检查选区"));
+  await view.user.click(button("确认发送"));
+  await screen.findByText("新版");
+  return view;
+}
+
+describe("工作台划词改写", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  it("安全输入、组合输入、空选区、半个表情和其他控件均不采集", async () => {
+    const port = ports();
+    const { body, user } = await open(port);
+    await user.click(button("检查选区"));
+    select(body, 2, 5);
+    await user.click(button("检查选区"));
+    select(body);
+    fireEvent.compositionStart(body);
+    await user.click(button("检查选区"));
+    fireEvent.compositionEnd(body);
+    body.setAttribute("type", "password");
+    await user.click(button("检查选区"));
+    body.removeAttribute("type");
+    const other = document.createElement("input");
+    other.type = "password";
+    document.body.append(other);
+    try {
+      other.focus();
+      fireEvent.click(button("检查选区"));
+      await user.click(button("检查选区"));
+    } finally {
+      other.remove();
+    }
+    expect(port.prepare).not.toHaveBeenCalled();
+    expect(port.generate).not.toHaveBeenCalled();
+    expect(port.copy).not.toHaveBeenCalled();
+    expect(port.save).not.toHaveBeenCalled();
+  });
+
+  it("确认前显示发送范围、模型与计费，显式替换仅改变选区且可撤销", async () => {
+    const port = ports();
+    const { body, user } = await open(port);
+    select(body);
+    expect(port.prepare).not.toHaveBeenCalled();
+    await user.tab();
+    expect(button("检查选区")).toHaveFocus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    await user.keyboard("{Enter}");
+    expect(port.prepare).toHaveBeenCalledWith({
+      text,
+      documentRevision: 1,
+      start: 1,
+      end: 5,
+    });
+    const disclosure = within(
+      await screen.findByRole("region", { name: "发送前确认" }),
+    );
+    for (const value of [review.original, review.model, review.billing])
+      expect(disclosure.getByText(value)).toBeVisible();
+    expect(port.generate).not.toHaveBeenCalled();
+    await user.click(button("确认发送"));
+    expect(port.generate).toHaveBeenCalledWith({
+      draftId: "draft-1",
+      draftVersion: 1,
+      documentRevision: 1,
+      start: 1,
+      end: 5,
+    });
+    expect((await screen.findByText("原文")).tagName).toBe("DEL");
+    expect(screen.getByText("新版").tagName).toBe("INS");
+    expect(body).toHaveValue(text);
+    expect(port.replace).not.toHaveBeenCalled();
+    expect(port.copy).not.toHaveBeenCalled();
+    await user.click(button("确认替换"));
+    expect(body).toHaveValue("前🙂新版后");
+    expect(port.replace).toHaveBeenCalledTimes(1);
+    await user.click(button("撤销替换"));
+    expect(body).toHaveValue(text);
+    expect(port.undo).toHaveBeenCalledTimes(1);
+    expect(port.copy).not.toHaveBeenCalled();
+  });
+
+  it.each(["编辑后恢复", "改选", "失焦"] as const)(
+    "%s 后留下可复制草稿，阻止旧替换",
+    async (reason) => {
+      const port = ports();
+      const { body, user } = await generate(port);
+      if (reason === "编辑后恢复") {
+        fireEvent.change(body, { target: { value: "改动原文" } });
+        fireEvent.change(body, { target: { value: text } });
+        select(body);
+      } else if (reason === "改选") {
+        select(body, 3, 5);
+      } else {
+        vi.mocked(port.replace).mockRejectedValueOnce("not_focused");
+        await user.click(button("确认替换"));
+      }
+      if (reason !== "失焦") expect(port.replace).not.toHaveBeenCalled();
+      expect(screen.queryByRole("button", { name: "确认替换" })).toBeNull();
+      expect(body).toHaveValue(text);
+      expect(port.copy).not.toHaveBeenCalled();
+      await user.click(button("复制结果"));
+      expect(port.copy).toHaveBeenCalledWith("🙂新版");
+    },
+  );
+
+  it("未收到替换回复时只能按回执核对，重复点击不会重发", async () => {
+    const port = ports();
+    const { body, user } = await generate(port);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(port.replace).mockImplementationOnce(async (req) => {
+      await gate;
+      vi.mocked(port.read).mockResolvedValueOnce(replaced(req.actionId));
+      throw new Error("PRIVATE_NATIVE_ERROR");
+    });
+    const replace = button("确认替换");
+    fireEvent.click(replace);
+    fireEvent.click(replace);
+    expect(port.replace).toHaveBeenCalledTimes(1);
+    await act(async () => release());
+    expect(body).toHaveValue(text);
+    expect(screen.queryByText(/PRIVATE_NATIVE_ERROR/)).toBeNull();
+    await user.click(button("重新核对"));
+    expect(body).toHaveValue("前🙂新版后");
+    expect(port.replace).toHaveBeenCalledTimes(1);
+    expect(port.undo).not.toHaveBeenCalled();
+  });
+
+  it("重启后旧草稿只能复制，未知投递明确核对后才能继续", async () => {
+    const port = ports();
+    vi.mocked(port.read).mockResolvedValueOnce({
+      ...generated,
+      pendingId: "uncertain",
+    });
+    const { user } = await open(port);
+    expect(screen.queryByRole("button", { name: "确认替换" })).toBeNull();
+    await user.click(button("复制结果"));
+    expect(port.copy).toHaveBeenCalledWith("🙂新版");
+    expect(button("检查选区")).toBeDisabled();
+    await user.click(button("我已核对本次请求"));
+    expect(port.save).toHaveBeenCalledWith({
+      text,
+      documentRevision: 1,
+      acknowledgePendingId: "uncertain",
+    });
+    expect(port.generate).not.toHaveBeenCalled();
+    expect(port.replace).not.toHaveBeenCalled();
+  });
+
+  it("缺少真实投递能力时保留本地正文，禁止编造结果", async () => {
+    const port = ports();
+    vi.mocked(port.prepare).mockRejectedValueOnce("unavailable");
+    const { body, user } = await open(port);
+    select(body);
+    await user.click(button("检查选区"));
+    expect(await screen.findByText(/暂无可用的改写模型/)).toBeVisible();
+    expect(body).toHaveValue(text);
+    expect(port.generate).not.toHaveBeenCalled();
+    expect(port.replace).not.toHaveBeenCalled();
+    await user.click(button("保存草稿"));
+    expect(port.save).toHaveBeenCalledWith({ text, documentRevision: 1 });
+  });
+
+  it("隐藏页面不读正文，检查选区的晚到结果也不能跨页面授权", async () => {
+    const port = ports();
+    const user = userEvent.setup();
+    let resolve!: (value: Review) => void;
+    vi.mocked(port.prepare).mockImplementationOnce(
+      () =>
+        new Promise<Review>((accept) => {
+          resolve = accept;
+        }),
+    );
+    const view = render(<SelectionRewritePanel port={port} active={false} />);
+    expect(port.read).not.toHaveBeenCalled();
+    view.rerender(<SelectionRewritePanel port={port} />);
+    const body = await screen.findByDisplayValue<HTMLTextAreaElement>(text);
+    select(body);
+    await user.click(button("检查选区"));
+    view.rerender(<SelectionRewritePanel port={port} active={false} />);
+    await act(async () => resolve(review));
+    view.rerender(<SelectionRewritePanel port={port} />);
+    expect(screen.queryByRole("button", { name: "确认发送" })).toBeNull();
+    expect(port.generate).not.toHaveBeenCalled();
+  });
+
+  it("保存失败后重新核对不能用旧正文覆盖尚未保存的输入", async () => {
+    const port = ports();
+    vi.mocked(port.save).mockRejectedValueOnce("storage");
+    const { body, user } = await open(port);
+    fireEvent.change(body, { target: { value: "尚未保存的文字" } });
+    await user.click(button("保存草稿"));
+    await user.click(button("重新核对"));
+    expect(body).toHaveValue("尚未保存的文字");
+    expect(port.save).toHaveBeenCalledTimes(1);
+  });
+
+  it("外部修改导致旧版本回执时不声称成功，不自动重试", async () => {
+    const port = ports();
+    vi.mocked(port.replace).mockResolvedValueOnce(replaced("different-action"));
+    const { user, body } = await generate(port);
+    await user.click(button("确认替换"));
+    expect(body).toHaveValue(text);
+    expect(screen.queryByText(/已替换正文/)).toBeNull();
+    expect(button("重新核对")).toBeEnabled();
+    expect(port.replace).toHaveBeenCalledTimes(1);
+    expect(port.copy).not.toHaveBeenCalled();
+  });
+
+  it("正文控件内容与已保存版本不符时，即使选区范围和选中文字相同仍拒绝替换", async () => {
+    const port = ports();
+    const { body } = await generate(port);
+    body.value = "前🙂原文变";
+    body.setSelectionRange(1, 5);
+    fireEvent.click(button("确认替换"));
+    expect(port.replace).not.toHaveBeenCalled();
+    expect(button("复制结果")).toBeEnabled();
+  });
+
+  it("改写请求超时后只允许核对，迟到结果不能恢复旧替换许可", async () => {
+    const port = ports();
+    const { body, user } = await open(port);
+    select(body);
+    await user.click(button("检查选区"));
+    let finish!: (snapshot: Snapshot) => void;
+    vi.mocked(port.generate).mockImplementationOnce(
+      () =>
+        new Promise<Snapshot>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(button("确认发送"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(90000);
+      });
+      expect(button("重新核对")).toBeEnabled();
+      expect(button("检查选区")).toBeDisabled();
+      await act(async () => finish(generated));
+      expect(screen.queryByRole("button", { name: "确认替换" })).toBeNull();
+      expect(port.generate).toHaveBeenCalledTimes(1);
+      expect(port.replace).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
