@@ -755,3 +755,42 @@ fn prefs499_writer_and_assignment_contention_cannot_orphan_an_operation_id() {
         json!(old)
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn prefs499_grok_first_file_rechecked_under_the_same_user_as_the_snapshot() {
+    use crate::agent_install::{
+        mock_configuration_targets, InstallationInventoryState as Inventory,
+    };
+    let (_home, state) = setup();
+    let path = mcp::live_config_path(McpTargetId::GrokBuild).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(!path.exists());
+    let probe_path = path.clone();
+    let rechecked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let check = rechecked.clone();
+    // Model a process user distinct from the owner of the interactive profile.
+    // Work on an actual initially absent file, with a synthetic identity only.
+    let _installed = mock_configuration_targets(move |_| {
+        if probe_path.exists() {
+            check.set(true);
+            if !super::super::USER_SCOPE.get() {
+                return Inventory::Unknown;
+            }
+        }
+        Inventory::Single
+    });
+    let mut server = preference_server();
+    server.apps.grokbuild = true;
+    let result = UserConfigWrite::McpUpsert {
+        server,
+        create_only: true,
+        expected: None,
+    }
+    .apply(&state, None);
+    assert!(rechecked.get());
+    result.unwrap();
+    assert!(!super::super::USER_SCOPE.get());
+    assert!(fs::read_to_string(&path).unwrap().contains("first"));
+    assert!(state.db.get_mcp_server("managed").unwrap().is_some());
+}
