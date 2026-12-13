@@ -802,3 +802,35 @@ fn memory513_readonly_file_in_writable_dir_rejects_sync_without_overwrite() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     assert_eq!(w.memory().unwrap()["cleanupPending"], 0);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial]
+fn memory513_permission_change_invalidates_preview_even_if_still_writable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let repo = tempfile::tempdir().unwrap();
+    let path = repo.path().join("AGENTS.md");
+    fs::write(&path, b"manual\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let item = add(&w, "project", "规则")["items"][0].clone();
+    let (p, _) = w
+        .preview_rules(repo.path(), request(&w, &item["id"], "AGENTS.md"))
+        .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(confirm(&w, p, Decision::Bind), Err(Stale)));
+    assert_eq!(fs::read(&path).unwrap(), b"manual\n");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(w.memory().unwrap()["cleanupPending"], 0);
+    bind(&w, repo.path(), &item["id"], "AGENTS.md");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}

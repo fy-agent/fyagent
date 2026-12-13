@@ -1,7 +1,7 @@
 //! Only the native picker supplies a parent. A renderer can confirm the exact
 //! short-lived preview once. Never store unowned sections in the memory ledger.
 use super::*;
-use crate::config::{ExportFailure, RuleStage};
+use crate::config::{ExportFailure, RulePermissions, RuleStage};
 use sha2::{Digest, Sha256};
 
 fn user<T>(op: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -377,6 +377,7 @@ pub(crate) struct Plan {
     plan: block::Preview,
     original: Option<Vec<u8>>,
     file_identity: Option<Identity>,
+    permissions: Option<RulePermissions>,
 }
 impl Workspace {
     pub(crate) fn preview_rules(&self, dir: &Path, req: Select) -> Result<(Plan, Value)> {
@@ -466,6 +467,7 @@ impl Workspace {
                 plan,
                 original,
                 file_identity: dest.file_identity(),
+                permissions: dest.rule_permissions(),
             },
             view,
         ))
@@ -481,6 +483,7 @@ impl Workspace {
             plan,
             original,
             file_identity,
+            permissions,
         } = p;
         if token != confirm.token || self.id != project || self.scope != scope {
             return Err(Stale);
@@ -494,7 +497,11 @@ impl Workspace {
         }
         let t = target(&link.path)?;
         let (dest, parent, live) = read(&link.path)?;
-        if live != original || parent != link.parent || dest.file_identity() != file_identity {
+        if live != original
+            || parent != link.parent
+            || dest.file_identity() != file_identity
+            || dest.rule_permissions() != permissions
+        {
             return Err(Stale);
         }
         link.clear_stage(self, &dest)?;
@@ -527,6 +534,9 @@ impl Workspace {
             _ => return Err(UnsafeInput),
         };
         let applied = plan.apply(t, live.as_deref(), consent).map_err(|_| Stale)?;
+        if applied.next.is_some() && !dest.allows_rule_write() {
+            return Err(Stale);
+        }
         let body = Body {
             item: select.item_id,
             text: String::from_utf8(applied.base.ok_or(Storage)?).map_err(|_| Storage)?,
