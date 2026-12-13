@@ -88,12 +88,19 @@ test("dark blue text and controls remain readable on actual composited page and 
       ).toBeVisible();
     }
     if (route === "agents") {
-      // Scan completion removes the progress block and commits the card order.
-      // Capture glyph coordinates only after those geometry changes settle.
+      // Scan completion removes the progress block, commits the card order,
+      // and enables compact auth queries whose rows expand Claude Code and
+      // OpenCode cards. Capture glyph coordinates only after they settle.
       await expect(
         routeScope.getByRole("button", { name: "重新扫描", exact: true }),
       ).toBeEnabled();
       await expect(routeScope.getByRole("progressbar")).toHaveCount(0);
+      await expect(
+        routeScope.getByText("未登录", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        routeScope.getByText("已连接 1 个 Provider", { exact: true }),
+      ).toBeVisible();
     }
     if (route === "auth") {
       await expect(
