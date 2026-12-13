@@ -79,6 +79,35 @@ pub(crate) async fn get_write_operation_receipt(
 }
 
 #[tauri::command]
+pub(crate) async fn preview_interrupted_config(
+    app_handle: AppHandle,
+    snapshot_id: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        change_snapshot::config_write::preview_interrupted_config(&state, &snapshot_id)
+            .map_err(|_| "无法核对这次更改，请刷新变更历史后重试".to_owned())
+    })
+    .await
+    .map_err(|_| "未能读取当前配置，请稍后再试".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn keep_interrupted_config(
+    app_handle: AppHandle,
+    snapshot_id: String,
+    review_id: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        change_snapshot::config_write::keep_interrupted_config(&state, &snapshot_id, &review_id)
+            .map_err(|_| "未能确认当前配置，请刷新变更历史并重新核对".to_owned())
+    })
+    .await
+    .map_err(|_| "结果尚未确认，请刷新变更历史".to_owned())?
+}
+
+#[tauri::command]
 pub(crate) async fn preview_legacy_snapshot_cleanup(
 ) -> Result<change_snapshot::LegacyCleanupPreview, String> {
     tauri::async_runtime::spawn_blocking(change_snapshot::preview_legacy_cleanup)

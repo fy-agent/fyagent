@@ -1257,3 +1257,90 @@ fn crud508_interrupted_operations_remain_reviewable_beyond_normal_retention() {
     );
     assert!(preview_user_config_write(&state, request).is_err());
 }
+
+#[test]
+#[serial_test::serial]
+fn crud508_interrupted_review_cannot_force_undo_or_accept_changed_bytes() {
+    let (_home, state) = setup();
+    let old = upsert(prompt("old", true));
+    let ticket = preview_user_config_write(&state, old.clone()).unwrap();
+    STOP_AFTER_CONFIG_STAGE.set(true);
+    assert!(old.execute(&state, &ticket).is_err());
+    let entry = list(Some(1)).unwrap().remove(0);
+    let id = &entry.snapshot_id;
+    assert_eq!(entry.interrupted, Some(true));
+    assert!(!entry.can_undo);
+    assert!(undo(id, true, None, &ManagedSnapshotDomain(&state)).is_err());
+    let before = preview_interrupted_config(&state, id).unwrap();
+    assert_eq!(before["filesChanged"], false);
+    assert_eq!(before["databaseChanged"], false);
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "external-private-sentinel").unwrap();
+    assert!(keep_interrupted_config(&state, id, before["reviewId"].as_str().unwrap()).is_err());
+    assert!(preview_user_config_write(&state, old.clone()).is_err());
+    let second = preview_interrupted_config(&state, id).unwrap();
+    assert_eq!(second["filesChanged"], true);
+    assert_ne!(second["reviewId"], before["reviewId"]);
+    state
+        .db
+        .save_prompt("claude", &prompt("old", false))
+        .unwrap();
+    assert!(keep_interrupted_config(&state, id, second["reviewId"].as_str().unwrap()).is_err());
+    let final_review = preview_interrupted_config(&state, id).unwrap();
+    assert_eq!(final_review["databaseChanged"], true);
+    assert!(!final_review.to_string().contains("sentinel"));
+    let token = final_review["reviewId"].as_str().unwrap();
+    let rows = json!(state.db.get_prompts("claude").unwrap());
+    assert_eq!(
+        keep_interrupted_config(&state, id, token).unwrap(),
+        json!({"snapshotId":id,"status":"kept"})
+    );
+    assert!(keep_interrupted_config(&state, id, token).is_err());
+    assert!(preview_interrupted_config(&state, id).is_err());
+    assert_eq!(json!(state.db.get_prompts("claude").unwrap()), rows);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "external-private-sentinel"
+    );
+    let kept = list(Some(1)).unwrap().remove(0);
+    assert_eq!(kept.interrupted, None);
+    assert!(!kept.can_undo);
+    assert!(preview_user_config_write(&state, old.clone()).is_ok());
+    assert_eq!(
+        old.execute(&state, &ticket).unwrap().state,
+        ItemState::PendingVerification
+    );
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "external-private-sentinel"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_interrupted_protected_mcp_uses_only_its_own_current_review() {
+    let (_home, state) = setup();
+    let mut server = preference_server();
+    server.server = json!({"command":"echo","env":{"refresh_token":"PRIVATE-SENTINEL"}});
+    state.db.save_mcp_server(&server).unwrap();
+    let request = UserConfigWrite::McpDelete {
+        id: server.id.clone(),
+    };
+    let write = preview_user_config_write(&state, request.clone()).unwrap();
+    STOP_AFTER_CONFIG_STAGE.set(true);
+    assert!(request.execute(&state, &write).is_err());
+    let id = list(Some(1)).unwrap().remove(0).snapshot_id;
+    let review = preview_interrupted_config(&state, &id).unwrap();
+    assert!(!review.to_string().contains("PRIVATE-SENTINEL"));
+    assert!(keep_interrupted_config(&state, &id, &Uuid::new_v4().to_string()).is_err());
+    assert!(request.apply(&state, None).is_err());
+    let token = review["reviewId"].as_str().unwrap();
+    assert!(keep_interrupted_config(&state, &Uuid::new_v4().to_string(), token).is_err());
+    keep_interrupted_config(&state, &id, token).unwrap();
+    assert_eq!(
+        json!(state.db.get_mcp_server(&server.id).unwrap()),
+        json!(server)
+    );
+    assert!(preview_user_config_write(&state, request).is_ok());
+}

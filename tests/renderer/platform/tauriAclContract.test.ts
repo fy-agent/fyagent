@@ -370,6 +370,8 @@ describe("Native ACL contract", () => {
         "get_write_operation_receipt",
         "list_change_snapshots",
         "undo_change_snapshot",
+        "preview_interrupted_config",
+        "keep_interrupted_config",
         "preview_legacy_snapshot_cleanup",
         "confirm_legacy_snapshot_cleanup",
       ]),

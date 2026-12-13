@@ -291,6 +291,9 @@ fn undo_reviewed_at(
         .query_row(&sql, [id], |row| Ok((storage::summary(row)?, row.get(7)?)))
         .optional()?
         .ok_or_else(|| error("snapshot_not_found"))?;
+    if config_head::requires_review(&db, id)? {
+        return Err(error("snapshot_config_review_required"));
+    }
     if !snapshot.can_undo {
         return Ok(UndoChangeSnapshotResult {
             status: "already_undone".into(),

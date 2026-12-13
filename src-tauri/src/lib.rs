@@ -2111,6 +2111,8 @@ pub fn run() {
             commands::list_experimental_subscription_bindings,
             commands::pause_experimental_subscription,
             commands::list_change_snapshots,
+            commands::preview_interrupted_config,
+            commands::keep_interrupted_config,
             commands::preview_legacy_snapshot_cleanup,
             commands::confirm_legacy_snapshot_cleanup,
             commands::undo_change_snapshot,

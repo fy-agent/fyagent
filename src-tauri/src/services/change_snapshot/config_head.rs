@@ -22,6 +22,7 @@ pub(super) struct Baseline {
 pub(super) struct Checkpoint {
     slot: [u8; 32],
     previous: Option<String>,
+    evidence: serde_json::Value,
     operation: Option<String>,
 }
 
@@ -132,10 +133,15 @@ impl Baseline {
         Ok(Self { slot, previous })
     }
 
-    pub(super) fn checkpoint(&self, operation: Option<&str>) -> Checkpoint {
+    pub(super) fn checkpoint(
+        &self,
+        operation: Option<&str>,
+        evidence: serde_json::Value,
+    ) -> Checkpoint {
         Checkpoint {
             slot: self.slot,
             previous: self.previous.clone(),
+            evidence,
             operation: operation.map(str::to_owned),
         }
     }
@@ -167,6 +173,16 @@ impl Checkpoint {
         if current(db, cipher, &slot)? != self.previous {
             return Err(AppError::Conflict("预览已失效，请刷新后重试。".into()));
         }
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS config_reviews(
+                snapshot TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,
+                slot BLOB NOT NULL UNIQUE, evidence TEXT NOT NULL)",
+        )?;
+        let sealed = cipher.domain(&review_scope(snapshot, &slot), &self.evidence, true)?;
+        db.execute(
+            "INSERT INTO config_reviews(snapshot,slot,evidence) VALUES(?,?,?)",
+            params![snapshot, slot, sealed],
+        )?;
         save(db, cipher, &slot, self.head(snapshot, true))
     }
 
@@ -196,6 +212,89 @@ impl Checkpoint {
             }
             None => head.operation = None,
         }
+        clear_review(db, snapshot, &slot)?;
         save(db, cipher, &slot, head)
     }
+}
+
+fn review_scope(snapshot: &str, slot: &[u8]) -> String {
+    format!("config-review/v1/{snapshot}/{:x}", Sha256::digest(slot))
+}
+
+pub(super) fn review_predicate(db: &Connection) -> Result<&'static str, AppError> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='config_reviews')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(if exists {
+        "EXISTS(SELECT 1 FROM config_reviews r WHERE r.snapshot=history.id)"
+    } else {
+        "0"
+    })
+}
+
+pub(super) fn requires_review(db: &Connection, snapshot: &str) -> Result<bool, AppError> {
+    let query = format!("SELECT {} FROM history WHERE id=?", review_predicate(db)?);
+    Ok(db.query_row(&query, [snapshot], |r| r.get(0))?)
+}
+
+fn clear_review(db: &Connection, snapshot: &str, slot: &[u8]) -> Result<(), AppError> {
+    if db.execute(
+        "DELETE FROM config_reviews WHERE snapshot=? AND slot=?",
+        params![snapshot, slot],
+    )? != 1
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// Only promoted orphan records are reviewable. A live writer keeps its
+// published=2 checkpoint private while holding the exclusive history lease.
+pub(super) fn review_data(
+    db: &Connection,
+    cipher: &Cipher,
+    snapshot: &str,
+) -> Result<serde_json::Value, AppError> {
+    let (slot, encoded): (Vec<u8>, String) = db.query_row(
+        "SELECT r.slot,r.evidence FROM config_reviews r JOIN history h ON r.snapshot=h.id
+         WHERE r.snapshot=? AND h.published=1 AND h.undone IS NULL",
+        [snapshot],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let head = read(db, cipher, &slot)?.ok_or_else(invalid)?;
+    if !head.staged || head.snapshot != snapshot {
+        return Err(invalid());
+    }
+    cipher.open_domain(&review_scope(snapshot, &slot), &encoded)
+}
+
+pub(super) fn keep(db: &Connection, cipher: &Cipher, snapshot: &str) -> Result<(), AppError> {
+    let slot: Vec<u8> = db.query_row(
+        "SELECT slot FROM config_reviews WHERE snapshot=?",
+        [snapshot],
+        |r| r.get(0),
+    )?;
+    let mut head = read(db, cipher, &slot)?.ok_or_else(invalid)?;
+    if !head.staged || head.snapshot != snapshot {
+        return Err(invalid());
+    }
+    head.staged = false;
+    head.operation = None;
+    clear_review(db, snapshot, &slot)?;
+    // Preserve the original indeterminate receipt. This decision cannot
+    // authorize an undo or convert a missing result into a successful write.
+    if db.execute(
+        "UPDATE history SET title=?,domain=? WHERE id=? AND published=1 AND undone IS NULL",
+        params![
+            "操作中断，结果未知。已保留核对时的配置。",
+            cipher.domain(snapshot, &serde_json::Value::Null, false)?,
+            snapshot
+        ],
+    )? != 1
+    {
+        return Err(invalid());
+    }
+    save(db, cipher, &slot, head)
 }

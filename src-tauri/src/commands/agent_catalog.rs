@@ -1838,6 +1838,8 @@ mod tests {
             "get_curated_skill_scenes",
             "preview_discoverable_skill",
             "managed_auth_confirm_login",
+            "preview_interrupted_config",
+            "keep_interrupted_config",
             "preview_legacy_snapshot_cleanup",
             "confirm_legacy_snapshot_cleanup",
             "preview_user_config_write",

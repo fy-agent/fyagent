@@ -1,5 +1,7 @@
 //! Native preview and guarded transaction for one MCP definition or prompt.
 //! Previews carry a process-bound proof, while durable receipts survive restart.
+#[path = "config_review.rs"]
+mod review;
 use super::{
     business_database_identity, config, digest, error,
     receipts::{self, ItemState, OperationReceipt, OperationResult, TargetReceipt, WriteRequest},
@@ -14,6 +16,7 @@ use crate::{
     services::{database_restore, prompt, McpService, PromptService},
     store::AppState,
 };
+pub(crate) use review::{keep_interrupted_config, preview_interrupted_config};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -770,7 +773,10 @@ impl UserConfigWrite {
         draft.info.can_undo &=
             !change.before.contains_authorization() && !plan.after.contains_authorization();
         draft.add_affected_paths(&[PathBuf::from(&change.database)]);
-        draft.config = Some(plan.head.checkpoint(write.map(|w| w.operation_id.as_str())));
+        draft.config = Some(plan.head.checkpoint(
+            write.map(|w| w.operation_id.as_str()),
+            review::evidence(change, &draft)?,
+        ));
         if let Err(err) = draft.stage_recovery(&json!(change)) {
             draft.config = None;
             return Err(err);

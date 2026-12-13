@@ -550,6 +550,7 @@ pub(super) fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeSnapsho
         apps: strings(row, 4)?,
         affected_paths: strings(row, 5)?,
         file_changes: Vec::new(),
+        interrupted: None,
         can_undo: undone_at.is_none(),
         undone_at,
     })

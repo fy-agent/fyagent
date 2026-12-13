@@ -186,6 +186,8 @@ pub struct ChangeSnapshotSummary {
     pub affected_paths: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     file_changes: Vec<file_changes::FileChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<bool>,
     pub can_undo: bool,
     pub undone_at: Option<String>,
 }
@@ -230,6 +232,7 @@ impl SnapshotDraft {
                 apps,
                 affected_paths: vec![],
                 file_changes: vec![],
+                interrupted: None,
                 can_undo: true,
                 undone_at: None,
             };
@@ -701,8 +704,14 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
             Err(err) => return Err(err),
         }
     }
+    let interrupted = config_head::review_predicate(&db)?;
+    // Outstanding reviews survive turnover of the ordinary timeline. Small
+    // callers asking only for the newest entry still get exactly that.
     let sql = format!(
-        "SELECT {},published,domain FROM history WHERE published IN (1,-3,-4,-5) ORDER BY seq DESC LIMIT ?",
+        "SELECT {},published,domain,{interrupted} FROM history
+         WHERE published IN (1,-3,-4,-5)
+           AND (seq IN (SELECT seq FROM history WHERE published IN (1,-3,-4,-5) ORDER BY seq DESC LIMIT ?1)
+                OR (?1=30 AND {interrupted})) ORDER BY seq DESC",
         storage::COLUMNS
     );
     let mut stmt = db.prepare(&sql)?;
@@ -711,7 +720,8 @@ fn list_at(dir: &Path, limit: Option<usize>) -> Result<Vec<ChangeSnapshotSummary
         let mut item = storage::summary(row)?;
         let published = row.get::<_, i64>(7)?;
         let available = published == 1 && private_image::available(&row.get::<_, String>(8)?);
-        item.can_undo &= available;
+        item.interrupted = row.get::<_, bool>(9)?.then_some(true);
+        item.can_undo &= available && item.interrupted.is_none();
         if published == 1 {
             if let Some(files) = files.as_mut() {
                 item.file_changes = file_changes::list(files, &item)?;

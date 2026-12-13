@@ -1,0 +1,201 @@
+//! Acknowledgement accepts the current state; it never replays a writer.
+//! The sealed witness contains only closed selectors and digests. It works
+//! even when the history deliberately excluded the original secret material.
+use super::super::{as_user, config_head, private_image::Cipher, storage};
+use super::*;
+
+#[derive(Serialize, Deserialize)]
+enum Selector {
+    Mcp {
+        id: String,
+        targets: Vec<McpTargetId>,
+    },
+    Prompts {
+        app: AppType,
+        enabled_set: bool,
+        ids: Vec<String>,
+        live: bool,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Witness {
+    selector: Selector,
+    database: String,
+    incarnation: Option<String>,
+    rows: String,
+    files: Vec<(String, Option<String>)>,
+}
+
+fn path_digest(path: &std::path::Path) -> Result<String, AppError> {
+    digest(Some(path.to_str().ok_or_else(invalid)?.as_bytes())).ok_or_else(invalid)
+}
+
+pub(super) fn evidence(change: &Change, draft: &SnapshotDraft) -> Result<Value, AppError> {
+    let selector = match &change.before {
+        Image::Mcp { id, .. } => Selector::Mcp {
+            id: id.clone(),
+            targets: change.targets.clone(),
+        },
+        Image::Prompts {
+            app,
+            enabled_set,
+            rows,
+        } => Selector::Prompts {
+            app: app.clone(),
+            enabled_set: *enabled_set,
+            ids: rows.keys().cloned().collect(),
+            live: !change.paths.is_empty(),
+        },
+    };
+    let files = change
+        .paths
+        .iter()
+        .map(|path| {
+            Ok((
+                path_digest(path)?,
+                draft.preimage_hash(path).ok_or_else(invalid)?,
+            ))
+        })
+        .collect::<Result<_, AppError>>()?;
+    serde_json::to_value(Witness {
+        selector,
+        database: change.database.clone(),
+        incarnation: change.incarnation.clone(),
+        rows: hash(&change.before)?,
+        files,
+    })
+    .map_err(|_| invalid())
+}
+
+impl Selector {
+    fn current(&self, db: &Database) -> Result<(Image, Vec<PathBuf>), AppError> {
+        Ok(match self {
+            Self::Mcp { id, targets } => (
+                Image::Mcp {
+                    id: id.clone(),
+                    row: Box::new(db.mcp_image(id)?),
+                },
+                targets
+                    .iter()
+                    .copied()
+                    .map(mcp::live_config_path)
+                    .collect::<Result<_, _>>()?,
+            ),
+            Self::Prompts {
+                app,
+                enabled_set,
+                ids,
+                live,
+            } => {
+                let catalogue = db.get_prompts(app.as_str())?;
+                let mut rows: BTreeMap<_, _> = ids
+                    .iter()
+                    .map(|id| (id.clone(), catalogue.get(id).cloned()))
+                    .collect();
+                if *enabled_set {
+                    for (id, row) in catalogue {
+                        if row.enabled {
+                            rows.insert(id, Some(row));
+                        }
+                    }
+                }
+                (
+                    Image::Prompts {
+                        app: app.clone(),
+                        enabled_set: *enabled_set,
+                        rows,
+                    },
+                    if *live {
+                        vec![prompt_file_path(app)?]
+                    } else {
+                        vec![]
+                    },
+                )
+            }
+        })
+    }
+}
+
+fn load(db: &rusqlite::Connection, cipher: &Cipher, id: &str) -> Result<Witness, AppError> {
+    serde_json::from_value(config_head::review_data(db, cipher, id)?).map_err(|_| invalid())
+}
+
+fn inspect(
+    state: &AppState,
+    id: &str,
+    witness: &Witness,
+) -> Result<(String, bool, bool), AppError> {
+    let db = &state.db;
+    if business_database_identity(db)? != witness.database {
+        return Err(invalid());
+    }
+    let generation = db.get_setting(Database::ROUTE_INCARNATION)?;
+    let (rows, paths) = witness.selector.current(db)?;
+    let current = hash(&rows)?;
+    let files = paths
+        .iter()
+        .map(|path| {
+            let raw = Zeroizing::new(config::read_user_file(path)?);
+            Ok((path_digest(path)?, digest(raw.as_deref())))
+        })
+        .collect::<Result<Vec<_>, AppError>>()?;
+    let bound = proof(("keep-config/v1", id, witness, &generation, &current, &files))?;
+    let bytes = *Uuid::parse_str(&bound[..32])
+        .map_err(|_| invalid())?
+        .as_bytes();
+    let review_id = uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string();
+    Ok((
+        review_id,
+        files != witness.files,
+        current != witness.rows || generation != witness.incarnation,
+    ))
+}
+
+fn mcp_record(id: &str) -> Result<bool, AppError> {
+    if Uuid::parse_str(id).is_err() {
+        return Err(invalid());
+    }
+    let db = storage::reader(&storage::directory())?.ok_or_else(invalid)?;
+    let witness = load(&db, &Cipher::load(&db)?, id)?;
+    Ok(matches!(witness.selector, Selector::Mcp { .. }))
+}
+
+pub(crate) fn preview_interrupted_config(state: &AppState, id: &str) -> Result<Value, AppError> {
+    as_user(|| {
+        let mcp = mcp_record(id)?;
+        let _domain = lock(state, mcp)?;
+        let db = storage::reader(&storage::directory())?.ok_or_else(invalid)?;
+        let witness = load(&db, &Cipher::load(&db)?, id)?;
+        let (review_id, files_changed, database_changed) = inspect(state, id, &witness)?;
+        Ok(
+            json!({"snapshotId":id,"reviewId":review_id,"filesChanged":files_changed,"databaseChanged":database_changed}),
+        )
+    })
+}
+
+pub(crate) fn keep_interrupted_config(
+    state: &AppState,
+    id: &str,
+    review_id: &str,
+) -> Result<Value, AppError> {
+    as_user(|| {
+        let mcp = mcp_record(id)?;
+        let _assignment = mcp.then(super::super::assignment_lease).transpose()?;
+        let _tx = transaction_lock()?;
+        let _domain = lock(state, mcp)?;
+        let lease = storage::lease(&storage::directory())?;
+        let db = storage::writer(&lease)?;
+        let cipher = Cipher::load(&db)?;
+        let witness = load(&db, &cipher, id)?;
+        if inspect(state, id, &witness)?.0 != review_id {
+            return Err(AppError::Conflict("配置又有变化，请重新核对。".into()));
+        }
+        config_head::keep(&db, &cipher, id)?;
+        db.execute_batch("COMMIT")?;
+        Ok(json!({"snapshotId":id,"status":"kept"}))
+    })
+}

@@ -18,9 +18,12 @@ pub(super) fn has_staged(db: &Connection) -> Result<bool, AppError> {
 }
 
 pub(super) fn trim_history(db: &Connection) -> Result<(), AppError> {
+    let protected = config_head::review_predicate(db)?;
     db.execute(
-        "DELETE FROM history WHERE published IN (1,-3) AND seq NOT IN
-        (SELECT seq FROM history WHERE published IN (1,-3) ORDER BY seq DESC LIMIT 30)",
+        &format!(
+            "DELETE FROM history WHERE published IN (1,-3) AND NOT ({protected}) AND seq NOT IN
+        (SELECT seq FROM history WHERE published IN (1,-3) ORDER BY seq DESC LIMIT 30)"
+        ),
         [],
     )?;
     Ok(())
