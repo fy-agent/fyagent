@@ -12,11 +12,17 @@ export function createContextPort(): WorkbenchContextPort {
       const input = inspectInput.safeParse(request);
       if (!contextId.safeParse(scope).success || !input.success)
         throw new Error("unsafe_input");
+      const { toolIds, ...baseRequest } = input.data;
+      const requestedToolIds = toolIds ?? [];
+      const payload =
+        requestedToolIds.length > 0
+          ? { ...baseRequest, toolIds: requestedToolIds }
+          : baseRequest;
       let raw: unknown;
       try {
         raw = await invoke<unknown>("inspect_workbench_context", {
           scope,
-          request: input.data,
+          request: payload,
         });
       } catch {
         throw new Error("unavailable");
@@ -25,6 +31,9 @@ export function createContextPort(): WorkbenchContextPort {
       if (!reply.success) throw new Error("invalid_result");
       const v = reply.data;
       const entries = new Map(v.memories.map((m) => [m.id, m]));
+      const selectedToolIds = new Set(
+        (v.availableTools ?? []).filter((t) => t.selected).map((t) => t.id),
+      );
       if (
         v.sourceRevision !== input.data.sourceRevision ||
         entries.size !== v.memories.length ||
@@ -32,6 +41,9 @@ export function createContextPort(): WorkbenchContextPort {
           const m = entries.get(id);
           return !m || m.required || m.selected;
         }) ||
+        (requestedToolIds.length > 0 && v.availableTools === undefined) ||
+        selectedToolIds.size !== requestedToolIds.length ||
+        requestedToolIds.some((id) => !selectedToolIds.has(id)) ||
         (!v.blocked &&
           (v.tooLarge ||
             v.sensitive ||
