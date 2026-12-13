@@ -2429,6 +2429,8 @@ pub fn run() {
             commands::get_workbench_source,
             commands::submit_workbench_task,
             commands::read_workbench_memory,
+            commands::read_tool_catalog,
+            commands::probe_tool_catalog,
             commands::update_workbench_memory,
             commands::preview_workbench_rules,
             commands::confirm_workbench_rules,

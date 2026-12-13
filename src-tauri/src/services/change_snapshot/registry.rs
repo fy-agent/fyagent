@@ -520,6 +520,8 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     read_only("get_workbench_source"),
     write("submit_workbench_task", WriteDomain::ModelsAndProviders, UndoTier::AuditOnly),
     read_only("read_workbench_memory"),
+    read_only("read_tool_catalog"),
+    write("probe_tool_catalog", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     write("update_workbench_memory", WriteDomain::ProjectAndClientRules, UndoTier::AuditOnly),
     read_only("preview_workbench_rules"),
     write("confirm_workbench_rules", WriteDomain::ProjectAndClientRules, UndoTier::Guarded),

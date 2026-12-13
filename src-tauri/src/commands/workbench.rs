@@ -288,3 +288,30 @@ pub(crate) async fn confirm_workbench_rules(
     })
     .await
 }
+
+#[tauri::command]
+pub(crate) async fn read_tool_catalog(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    server_id: String,
+) -> Result<serde_json::Value> {
+    run(window, scope, move |_, host, ctx| {
+        ctx.catalog(host, &server_id)
+    })
+    .await
+}
+#[tauri::command]
+pub(crate) async fn probe_tool_catalog(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: catalog::Probe,
+) -> Result<serde_json::Value> {
+    run(window, scope, move |window, host, ctx| {
+        let _single = host
+            .review_gate
+            .try_lock()
+            .map_err(|_| RewriteError::Stale)?;
+        ctx.probe_catalog(host, focus(&window, false)?, request)
+    })
+    .await
+}
