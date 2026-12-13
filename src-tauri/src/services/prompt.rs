@@ -1182,6 +1182,32 @@ mod tests {
 
     #[test]
     #[serial]
+    fn crud508_external_catalog_edit_between_live_write_and_commit_wins() {
+        let (_home, _guard, state, live) = setup();
+        let original = prompt("original", true);
+        let mut target = prompt("target", false);
+        state.db.save_prompt("claude", &original).unwrap();
+        state.db.save_prompt("claude", &target).unwrap();
+        write_text_file(&live, &original.content).unwrap();
+        target.content = "independent edit".into();
+        let edit = target.clone();
+        let db = state.db.clone();
+        AFTER_PROMPT_RECEIPT_VALIDATION_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || db.save_prompt("claude", &edit).unwrap()));
+        });
+        assert!(matches!(
+            PromptService::enable_prompt(&state, AppType::Claude, &target.id),
+            Err(AppError::Conflict(_))
+        ));
+        let rows = state.db.get_prompts("claude").unwrap();
+        assert_eq!(rows[&target.id].content, target.content);
+        assert!(!rows[&target.id].enabled);
+        assert!(rows[&original.id].enabled);
+        assert_eq!(fs::read_to_string(live).unwrap(), original.content);
+    }
+
+    #[test]
+    #[serial]
     fn prompt_enable_during_database_restore_keeps_library_and_live_unchanged() {
         let (_home, _guard, state, live) = setup();
         let original = prompt("restore-a", true);

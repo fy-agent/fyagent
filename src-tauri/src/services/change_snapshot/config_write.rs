@@ -40,11 +40,13 @@ pub(crate) enum UserConfigWrite {
     PromptEnable { app: AppType, id: String },
 }
 
+type McpRow = (Option<McpServer>, Option<Vec<McpTargetId>>);
+
 #[derive(Clone, Serialize, Deserialize)]
 enum Image {
     Mcp {
         id: String,
-        row: (Option<McpServer>, Option<Vec<McpTargetId>>),
+        row: Box<McpRow>,
     },
     Prompts {
         app: AppType,
@@ -58,10 +60,28 @@ fn invalid() -> AppError {
 }
 
 impl Image {
+    fn contains_authorization(&self) -> bool {
+        use super::private_image::rotating;
+        fn nested(value: &Value) -> bool {
+            match value {
+                Value::String(value) => rotating(value.as_bytes()),
+                Value::Array(values) => values.iter().any(nested),
+                Value::Object(fields) => fields
+                    .iter()
+                    .any(|(name, value)| rotating(name.as_bytes()) || nested(value)),
+                _ => false,
+            }
+        }
+        let image = json!(self);
+        // Inspect decoded prompt contents as well as the serialized envelope.
+        // Escaped authorization lines must not become recoverable after undo.
+        nested(&image) || rotating(Zeroizing::new(image.to_string()).as_bytes())
+    }
+
     fn read(&self, db: &Database) -> Result<Self, AppError> {
         let mut result = self.clone();
         match &mut result {
-            Self::Mcp { id, row } => *row = db.mcp_image(id)?,
+            Self::Mcp { id, row } => **row = db.mcp_image(id)?,
             Self::Prompts {
                 app,
                 enabled_set,
@@ -127,6 +147,53 @@ struct Plan {
     apps: Vec<String>,
 }
 
+impl Plan {
+    fn summary(&self) -> String {
+        match (&self.record.before, &self.after) {
+            (Image::Mcp { row: before, .. }, Image::Mcp { row: after, .. }) => {
+                let (Some(old), Some(new)) = (&before.0, &after.0) else {
+                    return self.summary.to_owned();
+                };
+                let mut fields = Vec::new();
+                if old.server != new.server {
+                    fields.push("连接配置".to_owned());
+                }
+                if json!(old.apps) != json!(new.apps) {
+                    let previous = old.apps.enabled_targets().len();
+                    let current = new.apps.enabled_targets().len();
+                    fields.push(if previous == current {
+                        "启用范围".into()
+                    } else {
+                        format!("启用的应用从 {previous} 个变为 {current} 个")
+                    });
+                }
+                if old.name != new.name
+                    || old.homepage != new.homepage
+                    || old.docs != new.docs
+                    || old.tags != new.tags
+                    || old.description != new.description
+                {
+                    fields.push("服务信息".into());
+                }
+                format!("修改 MCP 服务，{}", fields.join("、"))
+            }
+            (Image::Prompts { rows: old, .. }, Image::Prompts { rows: next, .. }) => {
+                let content = old.iter().any(|(id, p)| {
+                    p.as_ref()
+                        .zip(next[id].as_ref())
+                        .is_some_and(|(a, b)| a.content != b.content)
+                });
+                if content {
+                    format!("{}，正文已更新", self.summary)
+                } else {
+                    self.summary.to_owned()
+                }
+            }
+            _ => self.summary.to_owned(),
+        }
+    }
+}
+
 fn hash(image: &Image) -> Result<String, AppError> {
     let body = Zeroizing::new(serde_json::to_vec(image).map_err(|_| invalid())?);
     digest(Some(&body)).ok_or_else(invalid)
@@ -152,6 +219,57 @@ fn proof(value: impl Serialize) -> Result<String, AppError> {
     let encoded = Zeroizing::new(serde_json::to_vec(&value).map_err(|_| invalid())?);
     digest(Some(hmac::sign(&KEY, &encoded).as_ref())).ok_or_else(invalid)
 }
+
+// The legacy API reports failure if a later target cannot be cleaned,
+// but keeps the successful prefix disabled for a retry. Capture that prefix
+// as one checked change. Versioned deletes keep their all-or-nothing preview.
+fn project_legacy_delete(plan: &mut Plan, draft: &SnapshotDraft) -> Result<bool, AppError> {
+    let Image::Mcp { id, row } = &plan.record.before else {
+        return Err(invalid());
+    };
+    let server = row.0.as_ref().ok_or_else(invalid)?;
+    let mut remaining = server.clone();
+    for (index, target) in plan.record.targets.iter().enumerate() {
+        if let Err(error) =
+            McpService::commit_snapshot(server, std::slice::from_ref(target), false, draft, || {
+                Ok(())
+            })
+        {
+            if index == 0 {
+                return Err(error);
+            }
+            plan.after = Image::Mcp {
+                id: id.clone(),
+                row: Box::new((Some(remaining), row.1.clone())),
+            };
+            plan.record.after_digest = hash(&plan.after)?;
+            draft.checkpoint_domain(&json!(plan.record))?;
+            return Ok(true);
+        }
+        remaining.apps.set_enabled_for_target(target, false);
+    }
+    Ok(false)
+}
+
+fn rollback_projected(draft: &mut SnapshotDraft, paths: &[PathBuf]) -> Result<(), AppError> {
+    let mut expected = Vec::new();
+    let mut unknown = false;
+    for path in paths {
+        match config::file_mutation_expected_hash(path) {
+            Ok(Some(post)) => expected.push((path.clone(), post)),
+            Ok(None) => (),
+            Err(_) => unknown = true,
+        }
+    }
+    draft.rollback_expected_in_place(&expected)?;
+    if unknown {
+        draft.preserve_staged();
+        return Err(error("snapshot_compensation_incomplete"));
+    }
+    Ok(())
+}
+
+const PARTIAL_DELETE: &str = "已停用部分应用，其他应用清理失败。请检查剩余配置后重试删除。";
 
 pub(crate) fn preview_user_config_write(
     state: &AppState,
@@ -256,11 +374,11 @@ impl UserConfigWrite {
                 (
                     Image::Mcp {
                         id: id.clone(),
-                        row,
+                        row: Box::new(row),
                     },
                     Image::Mcp {
                         id: id.clone(),
-                        row: (next, sources),
+                        row: Box::new((next, sources)),
                     },
                     summary,
                 )
@@ -373,7 +491,7 @@ impl UserConfigWrite {
         }
         let _guard = transaction_lock()?;
         let _domain = lock(state, self.is_mcp())?;
-        let plan = self.plan(state)?;
+        let mut plan = self.plan(state)?;
         let change = &plan.record;
         let verify = |draft: Option<&SnapshotDraft>| -> Result<(), AppError> {
             if let Some(write) = write {
@@ -398,15 +516,33 @@ impl UserConfigWrite {
         }
         let mut draft = SnapshotDraft::capture(
             self.target(),
-            plan.summary,
+            &plan.summary(),
             plan.apps.clone(),
             change.paths.clone(),
         )?;
         verify(Some(&draft))?;
+        draft.info.can_undo &=
+            !change.before.contains_authorization() && !plan.after.contains_authorization();
         draft.add_affected_paths(&[PathBuf::from(&change.database)]);
-        let document = json!(change);
-        draft.stage_recovery(&document)?;
+        draft.stage_recovery(&json!(change))?;
         let _scope = config::file_mutation_scope();
+        let legacy_delete = write.is_none() && matches!(self, Self::McpDelete { .. });
+        let partial = if legacy_delete {
+            match project_legacy_delete(&mut plan, &draft) {
+                Ok(partial) => partial,
+                Err(err) => {
+                    rollback_projected(&mut draft, &plan.record.paths)?;
+                    return Err(err);
+                }
+            }
+        } else {
+            false
+        };
+        if partial {
+            draft.info.summary = "仅停用部分应用，MCP 服务仍保留".into();
+        }
+        let change = &plan.record;
+        let document = json!(change);
         let commit = || {
             // Checkpoint each writer receipt before SQLite can commit. A crash
             // after this commit can be reconciled against the staged hashes.
@@ -428,6 +564,7 @@ impl UserConfigWrite {
             change.before.swap(&state.db, &plan.after)
         };
         let result = match (&change.before, &plan.after) {
+            (Image::Mcp { .. }, _) if legacy_delete => commit(),
             (Image::Mcp { row, .. }, Image::Mcp { row: next, .. }) => {
                 let server = next.0.as_ref().or(row.0.as_ref()).ok_or_else(invalid)?;
                 McpService::commit_snapshot(
@@ -461,6 +598,9 @@ impl UserConfigWrite {
             _ => return Err(invalid()),
         };
         if let Err(err) = result {
+            if legacy_delete {
+                rollback_projected(&mut draft, &change.paths)?;
+            }
             if change.paths.iter().any(|p| {
                 config::read_user_file(p).map_or(true, |bytes| {
                     Some(digest(bytes.as_deref())) != draft.preimage_hash(p)
@@ -481,19 +621,14 @@ impl UserConfigWrite {
         });
         let result = match verified {
             Ok(()) => draft.publish(document),
-            Err(err) => {
-                let mut expected = Vec::new();
-                for path in &change.paths {
-                    if let Ok(Some(post)) = config::file_mutation_expected_hash(path) {
-                        expected.push((path.clone(), post));
-                    }
-                }
-                draft.rollback_expected_in_place(&expected).and(Err(err))
-            }
+            Err(err) => rollback_projected(&mut draft, &change.paths).and(Err(err)),
         };
         if result.is_err() && plan.after.swap(&state.db, &change.before).is_err() {
             draft.preserve_staged();
             return Err(error("snapshot_compensation_incomplete"));
+        }
+        if partial && result.is_ok() {
+            return Err(AppError::Message(PARTIAL_DELETE.into()));
         }
         result
     }
@@ -542,7 +677,10 @@ impl UserConfigWrite {
                             Value::Null
                         }
                     })
-                    .map_err(|_| "配置更新未确认，请刷新后核对。".to_string())
+                    .map_err(|error| match error {
+                        AppError::Message(text) if text == PARTIAL_DELETE => text,
+                        _ => "配置更新未确认，请刷新后核对。".to_string(),
+                    })
             }
         })
         .await

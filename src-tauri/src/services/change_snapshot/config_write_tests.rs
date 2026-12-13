@@ -306,3 +306,90 @@ fn crud508_rotating_preimage_never_offers_an_undo() {
     )
     .is_err());
 }
+
+#[test]
+#[serial_test::serial]
+fn crud508_escaped_authorization_and_postimage_do_not_issue_restore_authority() {
+    let (_home, state) = setup();
+    let mut p = prompt("nested", false);
+    p.content = r#"{"Authorization":"Bearer PRIVATE-SENTINEL"}"#.into();
+    let saved = apply(&state, upsert(p.clone()));
+    assert_eq!(saved.state, ItemState::Confirmed);
+    assert!(saved.snapshot_id.is_none());
+    let removed = apply(
+        &state,
+        UserConfigWrite::PromptDelete {
+            app: AppType::Claude,
+            id: p.id,
+        },
+    );
+    assert_eq!(removed.state, ItemState::Confirmed);
+    assert!(removed.snapshot_id.is_none());
+    for entry in list(Some(2)).unwrap() {
+        assert!(!entry.can_undo);
+        assert!(!entry.summary.contains("PRIVATE-SENTINEL"));
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_new_enabled_draft_refused_by_database_is_fully_compensated() {
+    let (_home, state) = setup();
+    let p = prompt("refused", true);
+    let live = prompt_file_path(&AppType::Claude).unwrap();
+    let old = prompt("original", true);
+    changed(&state, upsert(old.clone()));
+    let baseline = json!(list(None).unwrap());
+    state.db.reject_prompt_state_for_test(&p.id, true, true);
+    assert!(upsert(p.clone()).apply(&state, None).is_err());
+    let current = state.db.get_prompts("claude").unwrap();
+    assert!(current[&old.id].enabled);
+    assert!(!current.contains_key(&p.id));
+    assert_eq!(fs::read_to_string(live).unwrap(), old.content);
+    assert_eq!(json!(list(None).unwrap()), baseline);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_legacy_delete_preserves_successful_targets_as_one_reversible_partial_change() {
+    let (_home, state) = setup();
+    let mut server = McpServer {
+        id: "retry".into(),
+        name: "synthetic".into(),
+        server: json!({"command":"synthetic"}),
+        apps: Default::default(),
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: vec![],
+    };
+    server.apps.claude = true;
+    server.apps.codex = true;
+    let claude = mcp::live_config_path(McpTargetId::Claude).unwrap();
+    let codex = mcp::live_config_path(McpTargetId::Codex).unwrap();
+    let first = r#"{"mcpServers":{"retry":{"command":"synthetic"}},"keep":true}"#;
+    let broken = "[mcp_servers.retry\ncommand = \"synthetic\"";
+    config::write_text_file(&claude, first).unwrap();
+    config::write_text_file(&codex, broken).unwrap();
+    state.db.save_mcp_server(&server).unwrap();
+    let error = McpService::delete_server(&state, &server.id).unwrap_err();
+    let remaining = state.db.get_mcp_server(&server.id).unwrap().unwrap();
+    assert!(remaining.apps.codex);
+    assert!(
+        !remaining.apps.claude,
+        "successful cleanup must remain committed"
+    );
+    assert!(error.to_string().contains("部分"));
+    assert_eq!(fs::read_to_string(&codex).unwrap(), broken);
+    let next: Value = serde_json::from_slice(&fs::read(&claude).unwrap()).unwrap();
+    assert!(next.pointer("/mcpServers/retry").is_none());
+    let summary = &list(Some(1)).unwrap()[0];
+    assert!(summary.summary.contains("部分"));
+    restore(&state, &summary.snapshot_id);
+    assert_eq!(fs::read_to_string(&claude).unwrap(), first);
+    assert_eq!(fs::read_to_string(&codex).unwrap(), broken);
+    assert_eq!(
+        json!(state.db.get_mcp_server(&server.id).unwrap()),
+        json!(server)
+    );
+}
