@@ -50,6 +50,7 @@ fn input(
         access_token: None,
         refresh_token: Some(Zeroizing::new(format!("quota-refresh-{legacy}"))),
         id_token: None,
+        access_expires_at: None,
         desired_status: CredentialStatus::Ready,
         refresh_owner: owner,
         authenticated_at: 1_700_000_000,
@@ -137,6 +138,22 @@ fn seed_native(
         ))
         .unwrap();
     install_access(service, &credential, legacy, expires_at)
+}
+
+impl ManagedAuthService<MemorySecretBackend> {
+    pub(in crate::services::managed_auth) async fn assert_exchange_quota(&self, account: &str) {
+        let mut queried = false;
+        let quota = self
+            .get_account_quota_with(account, |access| {
+                queried = true;
+                assert!(!access.access_token().is_empty());
+                async { Ok(success_quota()) }
+            })
+            .await
+            .unwrap();
+        assert!(queried);
+        assert_eq!(quota.account_id, account);
+    }
 }
 
 fn success_quota() -> SubscriptionQuota {

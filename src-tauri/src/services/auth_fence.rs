@@ -40,6 +40,10 @@ struct Anchor {
     epoch: u64,
     fingerprint: [u8; 32],
     state: State,
+    // Only the OS vault may identify an orphan after a catalog rollback.
+    // This handle never grants admission and is never copied into a backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handle: Option<SecretHandle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement: Option<Replacement>,
     // An in-place refresh may switch banks before the SQL CAS fails. This
@@ -52,6 +56,8 @@ struct Anchor {
 #[serde(deny_unknown_fields)]
 struct Replacement {
     previous: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_retirement_generation: Option<u64>,
     previous_handle: SecretHandle,
     successor_handle: SecretHandle,
 }
@@ -238,6 +244,7 @@ pub(crate) fn advance<B: SecretBackend>(
         installation: invalidate(store)?.installation,
         epoch,
         fingerprint: binding(subject),
+        handle: Some(subject.secret_handle.clone()),
         retirement_generation: old
             .as_ref()
             .filter(|a| state == State::Deleted && a.fingerprint == binding(subject))
@@ -248,10 +255,37 @@ pub(crate) fn advance<B: SecretBackend>(
     publish(store, &key, &mark, old.is_some())
 }
 
+/// Resolve a lost catalog row only against the OS-owned handoff receipt.
+/// No native token is read, replaced or promoted. Suspension is durable
+/// before clearing the pending receipt, including after a crash between writes.
+pub(crate) fn suspend_missing_transfer<B: SecretBackend>(
+    store: &SecretService<B>,
+    proof: &SlotProof,
+) -> Result<(), Error> {
+    let key = slot(&proof.credential);
+    let Some(mut mark) = load::<_, Anchor>(store, &key)? else {
+        return Ok(());
+    };
+    let State::Transferring(nonce) = mark.state else {
+        return Ok(());
+    };
+    if nonce != proof.receipt
+        || mark.replacement.is_some()
+        || mark.epoch == 0
+        || mark.installation != current_in(store)?.installation
+    {
+        return Err(Error::Conflict);
+    }
+    mark.epoch = mark.epoch.checked_add(1).ok_or(Error::InvalidData)?;
+    mark.state = State::Suspended;
+    invalidate(store)?;
+    publish(store, &key, &mark, true)
+}
+
 /// A confirmed new login may follow restoration of an older catalog with
-/// no account row. The OS record remains the only source of both handles.
+/// no account row. The OS record remains the only source of the grant handles.
 /// Keep it intact until all deletions succeed, so a crash can be retried.
-pub(crate) fn retire_orphaned_replacement<B: SecretBackend>(
+pub(crate) fn retire_orphaned_grant<B: SecretBackend>(
     store: &SecretService<B>,
     id: &str,
     check: impl Fn(&SecretHandle) -> Result<(), Error>,
@@ -260,23 +294,24 @@ pub(crate) fn retire_orphaned_replacement<B: SecretBackend>(
     let Some(mut mark) = load::<_, Anchor>(store, &key)? else {
         return Ok(());
     };
-    let Some(proof) = mark.replacement.as_ref() else {
-        return if matches!(mark.state, State::Transferring(_) | State::Replacing(_)) {
-            Err(Error::Stale)
-        } else {
-            Ok(())
-        };
-    };
-    if !matches!(mark.state, State::Replacing(_))
-        || mark.epoch == 0
-        || mark.installation != current_in(store)?.installation
-    {
+    if mark.epoch == 0 || mark.installation != current_in(store)?.installation {
         return Err(Error::Conflict);
     }
-    let mut handles = vec![&proof.previous_handle];
-    if proof.previous_handle.secret_ref() != proof.successor_handle.secret_ref() {
-        handles.push(&proof.successor_handle);
-    }
+    let handles = match (&mark.state, &mark.replacement, &mark.handle) {
+        (State::Replacing(_), Some(proof), None) => {
+            let mut handles = vec![&proof.previous_handle];
+            if proof.previous_handle.secret_ref() != proof.successor_handle.secret_ref() {
+                handles.push(&proof.successor_handle);
+            }
+            handles
+        }
+        (State::Transferring(_) | State::Replacing(_), _, _) | (_, Some(_), _) => {
+            return Err(Error::Stale)
+        }
+        (_, None, Some(handle)) => vec![handle],
+        (State::Deleted, None, None) => return Ok(()),
+        (_, None, None) => return Err(Error::Conflict),
+    };
     for handle in &handles {
         check(handle)?;
     }
@@ -290,6 +325,7 @@ pub(crate) fn retire_orphaned_replacement<B: SecretBackend>(
     mark.state = State::Deleted;
     mark.epoch = mark.epoch.checked_add(1).ok_or(Error::InvalidData)?;
     mark.replacement = None;
+    mark.handle = None;
     mark.retirement_generation = None;
     invalidate(store)?;
     publish(store, &key, &mark, true)
@@ -341,10 +377,12 @@ fn stage_successor<B: SecretBackend>(
         installation: invalidate(store)?.installation,
         epoch: old.epoch.checked_add(1).ok_or(Error::InvalidData)?,
         fingerprint: binding(next),
+        handle: None,
         state: State::Replacing(Uuid::new_v4()),
         retirement_generation: None,
         replacement: Some(Replacement {
             previous: binding(before),
+            previous_retirement_generation: old.retirement_generation,
             previous_handle: before.secret_handle.clone(),
             successor_handle: next.secret_handle.clone(),
         }),
@@ -401,11 +439,14 @@ pub(crate) fn reconcile_replacement<B: SecretBackend>(
         installation: invalidate(store)?.installation,
         epoch: mark.epoch.checked_add(1).ok_or(Error::InvalidData)?,
         fingerprint: current,
+        handle: Some(row.secret_handle.clone()),
         retirement_generation: if state == State::Suspended
             && pending.previous == current
             && pending.successor_handle.secret_ref() == row.secret_handle.secret_ref()
         {
             row.generation.checked_add(1)
+        } else if state == State::Suspended && pending.previous == current {
+            pending.previous_retirement_generation
         } else {
             None
         },

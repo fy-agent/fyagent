@@ -24,9 +24,10 @@ impl ManagedAuthRepository {
         current: &CredentialRecord,
         next: &SecretHandle,
         authenticated_at: i64,
+        access_expires_at: Option<i64>,
     ) -> Result<bool, ManagedAuthCoreError> {
         self.db
-            .managed_auth_publish_login(current, next, authenticated_at)
+            .managed_auth_publish_login(current, next, authenticated_at, access_expires_at)
             .map_err(Into::into)
     }
 

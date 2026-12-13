@@ -1030,6 +1030,7 @@ pub(crate) mod plan_tests {
                     access_token: None,
                     refresh_token: Some(zeroize::Zeroizing::new("synthetic-refresh".into())),
                     id_token: None,
+                    access_expires_at: None,
                     desired_status: CredentialStatus::Ready,
                     refresh_owner: RefreshOwner::Fyagent,
                     authenticated_at: 1_700_000_000,

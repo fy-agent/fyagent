@@ -275,6 +275,7 @@ impl Database {
         current: &CredentialRecord,
         next: &SecretHandle,
         authenticated_at: i64,
+        access_expires_at: Option<i64>,
     ) -> Result<bool, AppError> {
         let generation = i64::try_from(current.generation)
             .ok()
@@ -285,7 +286,7 @@ impl Database {
             .execute(
                 "UPDATE managed_auth_credentials
              SET secret_ref=?1,secret_version=?2,generation=generation+1,status='ready',refresh_owner='fyagent',
-                 access_expires_at=NULL,authenticated_at=?3,refreshed_at=?4,updated_at=?4
+                 access_expires_at=?12,authenticated_at=?3,refreshed_at=?4,updated_at=?4
              WHERE credential_id=?5 AND identity_id=?6 AND generation=?7 AND refresh_owner=?8
                 AND status=?9 AND secret_ref=?10 AND secret_version=?11",
                 params![
@@ -299,7 +300,8 @@ impl Database {
                     current.refresh_owner.as_str(),
                     current.status.as_str(),
                     current.secret_handle.secret_ref().as_str(),
-                    current.secret_handle.version().as_str()
+                    current.secret_handle.version().as_str(),
+                    access_expires_at
                 ],
             )
             .map_err(|e| database_error("publish verified login", e))?;

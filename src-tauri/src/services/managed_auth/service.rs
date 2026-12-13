@@ -802,7 +802,7 @@ where
                 secret_handle: reserved.clone(),
                 refresh_owner: input.refresh_owner,
                 generation: 1,
-                access_expires_at: None,
+                access_expires_at: input.access_expires_at,
                 status: CredentialStatus::Provisioning,
                 authenticated_at: input.authenticated_at,
                 refreshed_at: None,
@@ -824,7 +824,7 @@ where
                 token_type: None,
                 granted_scopes: Vec::new(),
                 issued_at: Some(input.authenticated_at),
-                expires_at: None,
+                expires_at: input.access_expires_at,
             })?;
             if stored.purpose == CredentialPurpose::CodexNative {
                 bundle.require_lossless_encoding()?;
@@ -870,7 +870,7 @@ where
             }
         }
         if existing.is_none() && input.migration_id.is_none() {
-            fence::retire_orphaned_replacement(&self.secrets, &credential_id, |key| {
+            fence::retire_orphaned_grant(&self.secrets, &credential_id, |key| {
                 match self.readback_bundle(key) {
                     Ok(bundle)
                         if bundle.credential_id() == credential_id
@@ -1186,7 +1186,7 @@ where
             token_type: None,
             granted_scopes: Vec::new(),
             issued_at: Some(authenticated_at),
-            expires_at: None,
+            expires_at: input.access_expires_at,
         })?;
         if input.purpose == CredentialPurpose::CodexNative {
             bundle.require_lossless_encoding()?;
@@ -1209,11 +1209,13 @@ where
                 fence::claim_rotation(&self.secrets, token, next.version())?;
             }
         }
+        let access_expires_at = bundle.expires_at();
         let encoded = bundle.encode()?;
         let mut successor = current.clone();
         successor.generation = next_generation;
         successor.secret_handle = next.clone();
         successor.authenticated_at = authenticated_at;
+        successor.access_expires_at = access_expires_at;
         successor.refresh_owner = RefreshOwner::Fyagent;
         // Invalidate the previous grant *before* publishing the successor.
         // On a lost acknowledgement, the durable OS intent and a fresh DB
@@ -1237,9 +1239,9 @@ where
             self.finish_login_replacement(&current, Some(previous))?;
             return Err(error);
         }
-        let published = self
-            .repository
-            .publish_login(&current, &next, authenticated_at);
+        let published =
+            self.repository
+                .publish_login(&current, &next, authenticated_at, access_expires_at);
         let committed = self
             .repository
             .get_credential(&current.credential_id)?
@@ -1472,11 +1474,7 @@ where
             .refresh_token
             .clone()
             .unwrap_or_else(|| refresh_token.to_string());
-        let expires_at = refreshed.expires_in.map(|seconds| {
-            chrono::Utc::now()
-                .timestamp()
-                .saturating_add(seconds.max(0))
-        });
+        let expires_at = exchange_expiry(chrono::Utc::now().timestamp(), refreshed.expires_in);
         let next_bundle = ManagedAuthSecretBundle::new(ManagedAuthSecretBundleParts {
             credential_id: current.credential_id.clone(),
             provider: current.provider,
@@ -2154,6 +2152,12 @@ fn source_filename(migration_id: &str) -> &'static str {
     }
 }
 
+// Measure lifetime at exchange, before waiting for the human review.
+pub(super) fn exchange_expiry(issued_at: i64, lifetime: Option<i64>) -> Option<i64> {
+    let expires = issued_at.checked_add(lifetime?.max(0))?;
+    chrono::DateTime::from_timestamp(expires, 0).map(|v| v.timestamp())
+}
+
 fn access_expired(expires_at: Option<i64>) -> bool {
     match expires_at {
         Some(expires_at) => expires_at <= chrono::Utc::now().timestamp() + 60,
@@ -2348,7 +2352,7 @@ fn is_native_quota_session(credential: &CredentialRecord) -> bool {
         ),
         (
             CredentialPurpose::CodexNative,
-            RefreshOwner::CodexNative,
+            RefreshOwner::CodexNative | RefreshOwner::Fyagent,
             Some(ManagedAuthConsumer::Codex)
         ) | (
             CredentialPurpose::GrokNative,
@@ -2356,7 +2360,7 @@ fn is_native_quota_session(credential: &CredentialRecord) -> bool {
             Some(ManagedAuthConsumer::Grokbuild)
         ) | (
             CredentialPurpose::OpencodeProvider,
-            RefreshOwner::Opencode,
+            RefreshOwner::Opencode | RefreshOwner::Fyagent,
             Some(ManagedAuthConsumer::Opencode)
         )
     )
@@ -2903,6 +2907,7 @@ mod tests {
             access_token: None,
             refresh_token: Some(Zeroizing::new(token.to_string())),
             id_token: None,
+            access_expires_at: None,
             desired_status: CredentialStatus::Ready,
             refresh_owner: RefreshOwner::Fyagent,
             authenticated_at: 1_700_000_000,
@@ -2977,6 +2982,7 @@ mod tests {
         renewed.migration_id = None;
         renewed.access_token = Some(Zeroizing::new("access-after".into()));
         renewed.authenticated_at = 1_700_000_060;
+        renewed.access_expires_at = Some(1_700_003_660);
         let after = service
             .provision_legacy_credential(renewed)
             .expect("a fresh login grant must replace the prior proxy grant");
@@ -2988,6 +2994,8 @@ mod tests {
         assert_eq!(after.status, CredentialStatus::Ready);
         assert!(after.generation > before.generation);
         assert_eq!(after.authenticated_at, 1_700_000_060);
+        assert_eq!(after.access_expires_at, Some(1_700_003_660));
+        assert_eq!(bundle.expires_at(), after.access_expires_at);
         assert_eq!(bundle.access_token(), Some("access-after"));
         assert_eq!(bundle.refresh_token(), Some("refresh-after"));
         assert!(!same_proxy_lineage(&before, &after));
@@ -3802,11 +3810,59 @@ mod tests {
             access_token: Some(Zeroizing::new("at-opencode".to_string())),
             refresh_token: Some(Zeroizing::new("rt-opencode".to_string())),
             id_token: None,
+            access_expires_at: None,
             desired_status: CredentialStatus::Ready,
             refresh_owner: RefreshOwner::Fyagent,
             authenticated_at: 1_700_000_000,
             make_default: false,
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn empty_restore_after_opencode_publication_allows_fresh_login_without_touching_native() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = TestHome::set(dir.path());
+        let db = Arc::new(Database::memory().unwrap());
+        let vault = MemorySecretBackend::new();
+        let open = || {
+            ManagedAuthService::new(
+                db.clone(),
+                SecretService::new(vault.clone()),
+                dir.path().into(),
+            )
+        };
+        let service = open();
+        let first = service
+            .provision_legacy_credential(opencode_input("handoff"))
+            .unwrap();
+        let provider = first.provider;
+        let path = service.opencode_auth_path();
+        let action = ManagedAuthConnectionActionRequest {
+            connection_id: opencode::slot_connection_id(provider),
+            expected_revision: opencode::observe_auth_store(&path).revision,
+            action: ManagedAuthConnectionAction::ConnectAccount,
+            account_id: Some(first.identity_id.clone()),
+        };
+        let preview = service.preview_connection_action(&action).unwrap();
+        db.conn.lock().unwrap().execute_batch("CREATE TEMP TRIGGER reject_oc BEFORE UPDATE OF refresh_owner ON managed_auth_credentials WHEN NEW.refresh_owner='opencode' BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert!(service
+            .apply_connection_action(&action, Some(&preview.preview_id))
+            .is_err());
+        let bytes = std::fs::read(&path).unwrap();
+        drop(service);
+        let restored = ManagedAuthService::new(
+            Arc::new(Database::memory().unwrap()),
+            SecretService::new(vault.clone()),
+            dir.path().into(),
+        );
+        restored.recover_opencode().unwrap();
+        let mut fresh = opencode_input("handoff");
+        fresh.refresh_token = Some(Zeroizing::new("synthetic-new-opencode-grant".into()));
+        let current = restored.provision_confirmed_grant(None, fresh).unwrap();
+        restored.remove_credential_record(&current).unwrap();
+        assert!(!vault.contains(first.secret_handle.secret_ref()));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

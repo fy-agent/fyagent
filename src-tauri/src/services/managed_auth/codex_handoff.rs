@@ -158,7 +158,13 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             token_type: Some("Bearer".into()),
             granted_scopes: Vec::new(),
             issued_at: Some(chrono::Utc::now().timestamp()),
-            expires_at: None,
+            expires_at: if previous.access_token() == Some(document.access_token()) {
+                previous.expires_at()
+            } else {
+                crate::services::managed_auth::providers::openai::native_access_expiry(
+                    document.access_token(),
+                )
+            },
         })
         .map_err(|e| e.reason_code())?;
         bundle

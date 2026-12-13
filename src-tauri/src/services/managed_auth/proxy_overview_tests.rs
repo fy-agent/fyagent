@@ -59,6 +59,7 @@ fn seed(
         access_token: Some(Zeroizing::new(format!("synthetic-access-{legacy}"))),
         refresh_token: Some(Zeroizing::new(format!("synthetic-refresh-{legacy}"))),
         id_token: None,
+        access_expires_at: None,
         desired_status: CredentialStatus::Ready,
         refresh_owner: RefreshOwner::Fyagent,
         authenticated_at: 1_700_000_000,

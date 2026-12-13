@@ -35,6 +35,7 @@ fn input() -> LegacyCredentialInput {
         access_token: None,
         refresh_token: Some(Zeroizing::new("synthetic-refresh".into())),
         id_token: None,
+        access_expires_at: None,
         desired_status: CredentialStatus::Ready,
         refresh_owner: RefreshOwner::Fyagent,
         authenticated_at: 1_700_000_000,
@@ -990,4 +991,78 @@ fn new_login_after_restoring_a_database_without_the_replacing_row_retires_both_s
     restored.remove_credential_record(&current).unwrap();
     assert!(!vault.contains(old.secret_handle.secret_ref()));
     assert!(!vault.contains(second.secret_handle.secret_ref()));
+}
+
+#[test]
+fn ignored_rotation_then_unpublished_login_retains_the_retirement_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let open = || {
+        ManagedAuthService::new(
+            db.clone(),
+            SecretService::new(vault.clone()),
+            dir.path().into(),
+        )
+    };
+    let service = open();
+    let old = service.provision_legacy_credential(input()).unwrap();
+    db.conn.lock().unwrap().execute_batch("CREATE TEMP TRIGGER refuse_version BEFORE UPDATE OF generation ON managed_auth_credentials BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let result = runtime().block_on(service.resolve_credential_access_with(
+        old.clone(),
+        None,
+        |_, _| async { Ok(grant("fixture-rotated")) },
+    ));
+    assert!(result.is_err());
+    drop(service);
+    let retry = open();
+    retry.startup().unwrap();
+    let mut fresh = input();
+    fresh.refresh_token = Some(Zeroizing::new("synthetic-second".into()));
+    assert!(retry.provision_confirmed_grant(Some(&old), fresh).is_err());
+    drop(retry);
+    db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_version")
+        .unwrap();
+    let recovered = open();
+    recovered.startup().unwrap();
+    let current = recovered
+        .repository
+        .get_credential(&old.credential_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.generation, old.generation);
+    assert!(recovered.admitted_bundle(&current).is_err());
+    recovered.remove_credential_record(&current).unwrap();
+    assert!(!vault.contains(old.secret_handle.secret_ref()));
+}
+
+#[test]
+fn new_login_after_empty_restore_retires_the_active_orphan() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = MemorySecretBackend::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let service = ManagedAuthService::new(
+        db.clone(),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    let old = service.provision_legacy_credential(input()).unwrap();
+    drop(service);
+    let restored = ManagedAuthService::new(
+        Arc::new(Database::memory().unwrap()),
+        SecretService::new(vault.clone()),
+        dir.path().into(),
+    );
+    restored.startup().unwrap();
+    let mut third = input();
+    third.refresh_token = Some(Zeroizing::new("synthetic-third".into()));
+    let current = restored.provision_confirmed_grant(None, third).unwrap();
+    assert!(restored.admitted_bundle(&current).is_ok());
+    restored.remove_credential_record(&current).unwrap();
+    assert!(!vault.contains(old.secret_handle.secret_ref()));
+
+    assert!(!vault.contains(current.secret_handle.secret_ref()));
 }

@@ -177,6 +177,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                     // A removed account must not permanently reserve a native
                     // slot. Dropping the intent confers no authority to the
                     // current file and does not touch the native grant.
+                    fence::suspend_missing_transfer(&self.secrets, proof)?;
                     fence::commit_slot(&self.secrets, provider.as_str(), &slot, &next)?;
                     return Ok(());
                 };

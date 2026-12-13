@@ -437,6 +437,8 @@ struct DevicePollSuccess {
 #[derive(Debug, Clone, Default, Deserialize)]
 struct IdTokenClaims {
     #[serde(default)]
+    exp: Option<i64>,
+    #[serde(default)]
     sub: Option<String>,
     #[serde(default)]
     chatgpt_user_id: Option<String>,
@@ -781,6 +783,13 @@ fn unique_claim<'a>(
         found = Some(value);
     }
     Ok(found.map(str::to_owned))
+}
+
+// A timestamp hint for an already identity-checked native grant. It
+// never establishes identity or authorizes ownership of a refresh token.
+pub(crate) fn native_access_expiry(token: &str) -> Option<i64> {
+    let timestamp = parse_jwt_claims(token)?.exp?;
+    chrono::DateTime::from_timestamp(timestamp, 0).map(|v| v.timestamp())
 }
 
 fn parse_jwt_claims(token: &str) -> Option<IdTokenClaims> {

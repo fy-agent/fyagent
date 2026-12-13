@@ -71,6 +71,7 @@ fn seed_provider(
                 "synthetic-refresh-{account}"
             ))),
             id_token: None,
+            access_expires_at: None,
             desired_status: CredentialStatus::Ready,
             refresh_owner: RefreshOwner::Fyagent,
             authenticated_at: 1_700_000_000,
