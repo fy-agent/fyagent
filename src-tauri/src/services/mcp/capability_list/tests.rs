@@ -624,3 +624,62 @@ fn explicitly_bound_https_catalogue_is_structurally_supported_without_network() 
         Some(ApprovalChanged)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn normalized_catalogue_cost_matches_verified_cost_byte_limit() {
+    let sample = format!("{}1e4", "1e4,".repeat(10_499));
+    let item = |name: &str, pad: usize| {
+        let description = "x".repeat(pad);
+        format!(
+            r#"{{"description":"{description}","inputSchema":{{"properties":{{"n":{{"examples":[{sample}],"type":"number"}}}},"type":"object"}},"name":"{name}"}}"#
+        )
+    };
+    let first = item("private-a", 1);
+    let second = item("private-b", 1);
+    let mut base = Value::Array(vec![
+        serde_json::from_str(&first).unwrap(),
+        serde_json::from_str(&second).unwrap(),
+        serde_json::from_str(&item("private-c", 1)).unwrap(),
+    ]);
+    base.sort_all_objects();
+    let base_bytes = base.to_string().len();
+    assert!(base_bytes < TOTAL_LIMIT);
+    let pad = TOTAL_LIMIT - base_bytes;
+
+    for (extra, ok) in [(0, true), (1, false)] {
+        let third = item("private-c", 1 + pad + extra);
+        let page1 = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{first}],"nextCursor":"private-1"}}}}"#
+        );
+        let page2 = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"result":{{"tools":[{second}],"nextCursor":"private-2"}}}}"#
+        );
+        let page3 = format!(r#"{{"jsonrpc":"2.0","id":4,"result":{{"tools":[{third}]}}}}"#);
+        assert!(
+            page1.len() <= BODY_LIMIT && page2.len() <= BODY_LIMIT && page3.len() <= BODY_LIMIT
+        );
+        assert!(rpc(1, init()).len() + page1.len() + page2.len() + page3.len() <= TOTAL_LIMIT);
+        let mut wire = handshake();
+        wire.push(packet(200, "application/json", "", &page1));
+        wire.push(packet(200, "application/json", "", &page2));
+        wire.push(packet(200, "application/json", "", &page3));
+        let (report, requests) = exchange(wire).await;
+        assert_eq!(requests.len(), 5);
+        if ok {
+            assert!(report.pagination_complete);
+            assert_eq!(report.unknown_reason, None);
+            assert_eq!(report.tool_count, Some(3));
+            assert_eq!(report.schema_bytes, Some(TOTAL_LIMIT as u32));
+            assert_eq!(report.estimated_tokens, Some(TOTAL_LIMIT as u32));
+            assert_eq!(report.verified_cost(), Some(TOTAL_LIMIT as u64));
+            let mut forged = report;
+            forged.schema_bytes = Some((TOTAL_LIMIT + 1) as u32);
+            forged.estimated_tokens = Some((TOTAL_LIMIT + 1) as u32);
+            assert_eq!(forged.verified_cost(), None);
+        } else {
+            unknown(&report, UnknownReason::LimitExceeded);
+            assert!(report.tool_names_digest.is_none());
+            assert_eq!(report.verified_cost(), None);
+        }
+    }
+}
