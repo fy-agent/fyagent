@@ -335,9 +335,23 @@ pub(crate) fn inspect<'a>(
     if resolved.len() != context.prefer_project.len() {
         return Err(Stale);
     }
+    let conflicts = conflicting_keys(candidates.iter().copied());
+    let selected = conflicts.is_empty().then_some(candidates);
+    Ok(Inspection {
+        visible,
+        conflicts,
+        selected,
+    })
+}
+
+/// Use the same explicit conflict identities for final sends and for checking
+/// whether a subset of mandatory rules can be used together.
+pub(super) fn conflicting_keys<'a>(
+    candidates: impl IntoIterator<Item = &'a MemoryItem>,
+) -> BTreeSet<&'a str> {
     let mut seen = BTreeMap::new();
     let mut conflicts = BTreeSet::new();
-    for item in &candidates {
+    for item in candidates {
         if let Some(key) = item.rule_key.as_deref() {
             if seen
                 .insert(key, &item.text)
@@ -347,12 +361,7 @@ pub(crate) fn inspect<'a>(
             }
         }
     }
-    let selected = conflicts.is_empty().then_some(candidates);
-    Ok(Inspection {
-        visible,
-        conflicts,
-        selected,
-    })
+    conflicts
 }
 
 #[derive(Clone, Serialize, Deserialize)]

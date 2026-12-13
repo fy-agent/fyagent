@@ -1,9 +1,41 @@
 use super::super::{Content, ContextRef, LocalBinding, Revision};
 use super::*;
 use crate::services::memory_policy::{self as policy, Scope};
-use std::collections::BTreeSet;
+use std::{cell::OnceCell, collections::BTreeSet};
 
 const LIMIT: usize = 8;
+
+// Reused only during one read of the personal book. Never use a cached
+// preview to authorize a send. Unbound, optional entries can be deselected.
+#[derive(Default)]
+struct Sources {
+    required: Vec<policy::MemoryItem>,
+    users: BTreeMap<Uuid, policy::MemoryItem>,
+}
+
+impl Sources {
+    fn validate(&self, items: &[ContextRef]) -> Result<()> {
+        if items.is_empty() || items.len() > LIMIT {
+            return Err(Stale);
+        }
+        let mut unique = BTreeSet::new();
+        let mut selected = Vec::with_capacity(items.len());
+        for entry in items {
+            if entry.id.is_nil() || !unique.insert(entry.id) || entry.version == 0 {
+                return Err(Stale);
+            }
+            let item = self.users.get(&entry.id).ok_or(Stale)?;
+            if item.revision != entry.version || privacy::sensitive(&item.text) {
+                return Err(Stale);
+            }
+            selected.push(item);
+        }
+        if !policy::conflicting_keys(self.required.iter().chain(selected)).is_empty() {
+            return Err(Stale);
+        }
+        Ok(())
+    }
+}
 
 impl Workspace {
     // A plain edit may retain the previous revision's links, never replace
@@ -19,7 +51,8 @@ impl Workspace {
                 expected_revision,
                 bindings,
             } => {
-                self.valid_method_sources(&bindings)
+                self.method_sources()
+                    .and_then(|sources| sources.validate(&bindings))
                     .map_err(|_| Error::Stale)?;
                 let previous = book.get(id, expected_revision)?;
                 let mut content = previous.content.clone();
@@ -64,8 +97,8 @@ impl Workspace {
         }
     }
 
-    fn valid_method_sources(&self, items: &[ContextRef]) -> Result<()> {
-        if items.is_empty() || items.len() > LIMIT || !self.active() {
+    fn method_sources(&self) -> Result<Sources> {
+        if !self.active() {
             return Err(Stale);
         }
         let doc = self.load_memory()?;
@@ -81,22 +114,35 @@ impl Workspace {
         };
         let inspection = policy::inspect(&doc.library.items, &doc.library.floors, &context)
             .map_err(|_| Stale)?;
-        let mut unique = BTreeSet::new();
-        for entry in items {
-            if entry.id.is_nil() || !unique.insert(entry.id) || entry.version == 0 {
-                return Err(Stale);
-            }
-            let id = entry.id.to_string();
-            if !inspection.visible.iter().any(|m| {
-                m.id == id
-                    && m.revision == entry.version
-                    && matches!(m.scope, Scope::User(_))
-                    && !privacy::sensitive(&m.text)
-            }) {
-                return Err(Stale);
+        let mut sources = Sources::default();
+        for item in inspection.visible {
+            match item.scope {
+                Scope::User(_) => {
+                    let id = Uuid::parse_str(&item.id).map_err(|_| Stale)?;
+                    if id.to_string() != item.id || sources.users.insert(id, item.clone()).is_some()
+                    {
+                        return Err(Stale);
+                    }
+                }
+                Scope::TeamReadOnly { required: true, .. } => {
+                    if privacy::sensitive(&item.text) {
+                        return Err(Stale);
+                    }
+                    sources.required.push(item.clone());
+                }
+                _ => {}
             }
         }
-        Ok(())
+        Ok(sources)
+    }
+
+    pub(super) fn bound_methods_view(&self, book: &Book) -> Value {
+        let sources = OnceCell::new();
+        let mut view = book.view_with(now(), |row| {
+            self.validate_binding(row, None, &sources).is_err()
+        });
+        view["scope"] = json!(self.scope);
+        view
     }
 
     // A ticket pins the exact historical revision. The actual send must still
@@ -108,6 +154,15 @@ impl Workspace {
         selected: Option<&BTreeMap<Uuid, u64>>,
     ) -> Result<()> {
         let row = book.get(pin.id, pin.revision).map_err(translate)?;
+        self.validate_binding(row, selected, &OnceCell::new())
+    }
+
+    fn validate_binding(
+        &self,
+        row: &Revision,
+        selected: Option<&BTreeMap<Uuid, u64>>,
+        sources: &OnceCell<Option<Sources>>,
+    ) -> Result<()> {
         let (refs, locks) = row.content.references();
         if row.needs.any() || !locks.is_empty() {
             return Err(Stale);
@@ -136,7 +191,11 @@ impl Workspace {
             }
             Ok(())
         } else {
-            self.valid_method_sources(&binding.items)
+            sources
+                .get_or_init(|| self.method_sources().ok())
+                .as_ref()
+                .ok_or(Stale)?
+                .validate(&binding.items)
         }
     }
 }

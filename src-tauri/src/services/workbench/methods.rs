@@ -322,7 +322,12 @@ impl Book {
         Ok(())
     }
 
-    pub(crate) fn view(&self, now_ms: u64) -> Value {
+    #[cfg(test)]
+    fn view(&self, now_ms: u64) -> Value {
+        self.view_with(now_ms, |row| row.needs.any())
+    }
+
+    fn view_with(&self, now_ms: u64, requires_rebind: impl Fn(&Revision) -> bool) -> Value {
         let mut counts = BTreeMap::new();
         let mut first = None;
         let mut events = self.completed.iter().filter_map(|(run_id, e)| {
@@ -351,7 +356,7 @@ impl Book {
                     "restoredFrom": row.restored_from,
                     "createdAtMs": row.created_at_ms,
                     "content": row.content,
-                    "requiresRebind": row.needs.any(),
+                    "requiresRebind": requires_rebind(row),
                     "verified": count >= 2,
                     "completedRuns": count
                 }));

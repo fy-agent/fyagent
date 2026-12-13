@@ -72,9 +72,7 @@ impl Workspace {
         store::read(&self.methods_key()).map_err(storage)
     }
     pub(crate) fn methods_view(&self) -> Result<Value> {
-        let mut view = self.book()?.value.view(now());
-        view["scope"] = json!(self.scope);
-        Ok(view)
+        Ok(self.bound_methods_view(&self.book()?.value))
     }
     fn edit_methods(
         &self,
@@ -95,9 +93,7 @@ impl Workspace {
         if doc.stamp != Some(stamp) {
             return Err(PendingVerification);
         }
-        let mut view = doc.value.view(now());
-        view["scope"] = json!(self.scope);
-        Ok(view)
+        Ok(self.bound_methods_view(&doc.value))
     }
     pub(crate) fn update_methods(&self, f: Focus, change: Change) -> Result<Value> {
         self.edit_methods(f, |book| self.apply_method_change(book, change))
@@ -178,8 +174,9 @@ impl Workspace {
         let mut p = book
             .preview(id, revision, &values, sample)
             .map_err(translate)?;
+        // Samples expose no references, but should still report expired bindings.
         p.requires_rebind |= !p.capability_lock_refs.is_empty()
-            || (!p.context_refs.is_empty()
+            || ((sample || !p.context_refs.is_empty())
                 && self
                     .check_method_binding(&book, Pin { id, revision }, None)
                     .is_err());
