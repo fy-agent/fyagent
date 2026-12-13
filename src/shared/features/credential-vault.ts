@@ -1,3 +1,5 @@
+import type { ProviderQuickSetupRequest } from "./models";
+
 export const CREDENTIAL_VAULT_NATIVE_STATES = [
   "ready",
   "unavailable",
@@ -71,6 +73,12 @@ export type CredentialVaultAction =
       riskAcknowledged: true;
     }
   | { kind: "sessionOnly"; baseUrl: string; apiKey: string }
+  | {
+      kind: "saveOnly";
+      operationId: string;
+      revision: number;
+      request: ProviderQuickSetupRequest;
+    }
   | { kind: "unlock"; passphrase: string }
   | { kind: "lock" | "clearSession" | "prepareReset" }
   | { kind: "setIdle"; seconds: number }
@@ -221,6 +229,99 @@ function isValidIdentifier(value: unknown): value is string {
     value.trim() === value &&
     !hasControlChars(value)
   );
+}
+
+function isStrictHttpUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || hasControlChars(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      Boolean(parsed.hostname) &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      parsed.search === "" &&
+      parsed.hash === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+const UPSERT_REQUEST_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "apiKey",
+  "baseUrl",
+  "codexFeatures",
+  "modelId",
+  "name",
+  "protocol",
+]);
+
+const CODEX_FEATURES_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "imageExtension",
+  "websockets",
+]);
+
+export function assertUpsertRequest(
+  request: ProviderQuickSetupRequest,
+): ProviderQuickSetupRequest {
+  if (!isPlainRecord(request)) {
+    throw new Error("Change Plan upsert request is invalid");
+  }
+  const keys = Object.keys(request);
+  if (
+    keys.some((key) => !UPSERT_REQUEST_ALLOWED_KEYS.has(key)) ||
+    (request.protocol !== undefined &&
+      request.protocol !== "responses" &&
+      request.protocol !== "chat") ||
+    typeof request.name !== "string" ||
+    !request.name.trim() ||
+    typeof request.baseUrl !== "string" ||
+    !request.baseUrl.trim() ||
+    typeof request.apiKey !== "string" ||
+    typeof request.modelId !== "string" ||
+    !request.modelId.trim()
+  ) {
+    throw new Error("Change Plan upsert request is invalid");
+  }
+  let codexFeatures: ProviderQuickSetupRequest["codexFeatures"];
+  if (request.codexFeatures !== undefined) {
+    if (!isPlainRecord(request.codexFeatures)) {
+      throw new Error("Change Plan upsert request is invalid");
+    }
+    const featureKeys = Object.keys(request.codexFeatures);
+    if (
+      featureKeys.some((key) => !CODEX_FEATURES_ALLOWED_KEYS.has(key)) ||
+      Object.values(request.codexFeatures).some(
+        (item) => typeof item !== "boolean",
+      )
+    ) {
+      throw new Error("Change Plan upsert request is invalid");
+    }
+    const imageExtension = request.codexFeatures.imageExtension as
+      | boolean
+      | undefined;
+    const websockets = request.codexFeatures.websockets as boolean | undefined;
+    if (
+      request.protocol === "chat" &&
+      (imageExtension === true || websockets === true)
+    ) {
+      throw new Error("Change Plan upsert request is invalid");
+    }
+    codexFeatures = {
+      ...(imageExtension !== undefined ? { imageExtension } : {}),
+      ...(websockets !== undefined ? { websockets } : {}),
+    };
+  }
+  return {
+    name: request.name,
+    baseUrl: request.baseUrl,
+    apiKey: request.apiKey,
+    modelId: request.modelId,
+    ...(request.protocol !== undefined ? { protocol: request.protocol } : {}),
+    ...(codexFeatures !== undefined ? { codexFeatures } : {}),
+  };
 }
 
 function parseConnection(value: unknown): CredentialVaultConnection {
@@ -408,12 +509,51 @@ export function assertCredentialVaultAction(
         typeof value.apiKey !== "string" ||
         !value.apiKey.trim() ||
         typeof value.baseUrl !== "string" ||
-        !value.baseUrl.trim() ||
-        /[\r\n\0]/u.test(value.apiKey + value.baseUrl)
+        !isStrictHttpUrl(value.baseUrl) ||
+        hasControlChars(value.apiKey) ||
+        hasControlChars(value.baseUrl)
       ) {
         throw new CredentialVaultPortError("invalid_input");
       }
       return { kind: value.kind, baseUrl: value.baseUrl, apiKey: value.apiKey };
+    }
+    case "saveOnly": {
+      if (
+        !hasExactOwnKeys(value, [
+          "kind",
+          "operationId",
+          "revision",
+          "request",
+        ]) ||
+        !isLowercaseUuidV4(value.operationId) ||
+        !isSafeNonNegativeInt(value.revision)
+      ) {
+        throw new CredentialVaultPortError("invalid_input");
+      }
+      let checkedRequest: ProviderQuickSetupRequest;
+      try {
+        checkedRequest = assertUpsertRequest(
+          value.request as ProviderQuickSetupRequest,
+        );
+      } catch {
+        throw new CredentialVaultPortError("invalid_input");
+      }
+      if (
+        !checkedRequest.apiKey.trim() ||
+        !isStrictHttpUrl(checkedRequest.baseUrl) ||
+        hasControlChars(checkedRequest.name) ||
+        hasControlChars(checkedRequest.baseUrl) ||
+        hasControlChars(checkedRequest.apiKey) ||
+        hasControlChars(checkedRequest.modelId)
+      ) {
+        throw new CredentialVaultPortError("invalid_input");
+      }
+      return {
+        kind: "saveOnly",
+        operationId: value.operationId,
+        revision: value.revision,
+        request: checkedRequest,
+      };
     }
     case "unlock": {
       if (

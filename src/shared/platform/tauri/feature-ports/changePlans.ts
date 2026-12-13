@@ -1,10 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import type {
-  ProviderQuickSetupRequest,
   WorkBuddySaveModelsRequest,
   WorkBuddySubscriptionPlanRequest,
 } from "../../../features/models";
+import { assertUpsertRequest } from "../../../features/credential-vault";
 import {
   parseApplyChangePlanOutcome,
   parseCancelChangeJobOutcome,
@@ -24,43 +24,6 @@ const DIGEST = /^[0-9a-f]{64}$/u;
 function assertOpaqueId(value: string, label: string): string {
   if (!OPAQUE_ID.test(value)) throw new Error(`${label} is invalid`);
   return value;
-}
-
-function assertUpsertRequest(
-  request: ProviderQuickSetupRequest,
-): ProviderQuickSetupRequest {
-  if (
-    typeof request !== "object" ||
-    request === null ||
-    Array.isArray(request)
-  ) {
-    throw new Error("Change Plan upsert request is invalid");
-  }
-  const keys = Object.keys(request).sort();
-  const allowed = new Set([
-    "apiKey",
-    "baseUrl",
-    "codexFeatures",
-    "modelId",
-    "name",
-    "protocol",
-  ]);
-  if (
-    keys.some((key) => !allowed.has(key)) ||
-    (request.protocol !== undefined &&
-      request.protocol !== "responses" &&
-      request.protocol !== "chat") ||
-    typeof request.name !== "string" ||
-    !request.name ||
-    typeof request.baseUrl !== "string" ||
-    !request.baseUrl ||
-    typeof request.apiKey !== "string" ||
-    typeof request.modelId !== "string" ||
-    !request.modelId
-  ) {
-    throw new Error("Change Plan upsert request is invalid");
-  }
-  return request;
 }
 
 function assertWorkBuddySaveRequest(
@@ -153,6 +116,8 @@ export function createChangePlansPort(): ChangePlansPort {
       if (
         storage !== undefined &&
         (!storage ||
+          typeof storage !== "object" ||
+          Array.isArray(storage) ||
           !["localVault", "wrapped"].includes(storage.kind) ||
           storage.plaintextConfirmed !== true ||
           !Number.isSafeInteger(storage.revision) ||

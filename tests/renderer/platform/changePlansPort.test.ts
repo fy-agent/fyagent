@@ -113,6 +113,16 @@ describe("Tauri Change Plans port", () => {
         expectedRevision: null,
       } as never),
     ).rejects.toThrow("Change Plan WorkBuddy save request is invalid");
+
+    await expect(
+      port.createCodexProviderUpsertPlan({
+        name: "Gateway",
+        baseUrl: "https://codex.example/v1",
+        apiKey: "secret",
+        modelId: "gpt-5",
+        codexFeatures: { imageExtension: true, unknownField: true } as never,
+      }),
+    ).rejects.toThrow("Change Plan upsert request is invalid");
   });
 
   it("allows empty apiKey when retaining a saved Codex credential and preserves the 4 credential rejection codes", async () => {

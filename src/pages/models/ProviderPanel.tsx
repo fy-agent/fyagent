@@ -31,6 +31,7 @@ import type {
   ChangeJobSnapshot,
   ChangePlan,
   ChangePlanErrorCode,
+  CredentialStorageIntent,
 } from "../../shared/features/change-plans";
 import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
 import { formatSnapshotAppLabel } from "../../shared/features/change-snapshots-ui/formatters";
@@ -83,6 +84,8 @@ import {
 import { GroupedModelChips, ModelVendorIcon } from "./modelChips";
 import { ModelConnectivityTest } from "./ModelConnectivityTest";
 import { CodexDraftProbeDialog } from "./CodexDraftProbeDialog";
+import { CodexCredentialStorageSection } from "./CodexCredentialStorageSection";
+import { useCodexCredentialVault } from "./useCodexCredentialVault";
 import {
   CustomHeadersSection,
   type CustomHeadersLoadState,
@@ -215,6 +218,7 @@ export function ProviderPanel({
     initialForm?.name ?? PROVIDER_DEFAULT_NAMES[app],
   );
   const [baseUrl, setBaseUrl] = useState(initialForm?.connection.baseUrl ?? "");
+  const baseUrlRef = useRef(initialForm?.connection.baseUrl ?? "");
   const [apiKey, setApiKeyState] = useState("");
   const apiKeyRef = useRef("");
   const [modelId, setModelId] = useState(initialForm?.connection.modelId ?? "");
@@ -318,10 +322,13 @@ export function ProviderPanel({
   const [codexHeaderDraft, setCodexHeaderDraft] = useState<HeaderDraft | null>(
     null,
   );
+  const [codexCredentialStorage, setCodexCredentialStorage] =
+    useState<CredentialStorageIntent | null>(null);
   const [codexHeaderApplyBusy, setCodexHeaderApplyBusy] = useState(false);
   const [codexHeaderApplyError, setCodexHeaderApplyError] =
     useState<HeaderError | null>(null);
   const headerLoadSeqRef = useRef(0);
+  const fetchSeqRef = useRef(0);
   const draftProbeOriginRef = useRef<HTMLElement | null>(null);
   const [saveCredentialError, setSaveCredentialError] =
     useState<CredentialChangePlanErrorCode | null>(null);
@@ -598,6 +605,7 @@ export function ProviderPanel({
         codexSavePlan ||
         codexSavePreviewError ||
         codexHeaderDraft ||
+        codexCredentialStorage ||
         codexHeaderApplyError)
     ) {
       setCodexSaveRequest(null);
@@ -605,6 +613,7 @@ export function ProviderPanel({
       setCodexSavePlan(null);
       setCodexSavePreviewError(null);
       setCodexHeaderDraft(null);
+      setCodexCredentialStorage(null);
       setCodexHeaderApplyError(null);
       writeLock.current = false;
     }
@@ -667,6 +676,7 @@ export function ProviderPanel({
     setHeadersDirty(nextDirty);
     setHeaderRowErrors({});
     setHeaderSummaryError(null);
+    codexVault.onSensitiveDraftChange("headers");
     clearPendingDirectWrite();
     draftCommit.markDirty();
   };
@@ -713,19 +723,10 @@ export function ProviderPanel({
       providerId,
     ]);
 
-  const setApiKey = (value: string) => {
-    apiKeyRef.current = value;
-    setApiKeyState(value);
-    setErrors((current) =>
-      current.apiKey ? { ...current, apiKey: undefined } : current,
-    );
-    clearPendingDirectWrite();
-    draftCommit.markDirty();
-  };
-  const clearApiKey = () => {
+  const clearApiKey = useCallback(() => {
     apiKeyRef.current = "";
     if (mountedRef.current) setApiKeyState("");
-  };
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -752,14 +753,90 @@ export function ProviderPanel({
     savedConnection.protocol === protocol;
 
   const restrictedPlan = isToolOnlyApi(baseUrl, apiKey);
+  const focusFormField = useCallback(
+    (field: "name" | "baseUrl" | "apiKey" | "modelId") => {
+      const refs = {
+        name: nameInputRef,
+        baseUrl: baseUrlInputRef,
+        apiKey: apiKeyInputRef,
+        modelId: modelIdInputRef,
+      };
+      focusControl(refs[field].current);
+    },
+    [],
+  );
+  const codexVault = useCodexCredentialVault({
+    app,
+    active,
+    undoEpoch,
+    providerId,
+    providerExists,
+    summaryReady:
+      !summaryQuery.isLoading &&
+      !summaryQuery.isError &&
+      summaryQuery.data !== undefined,
+    credentialVaultPort: ports.credentialVault,
+    baseUrl,
+    baseUrlRef,
+    apiKey,
+    apiKeyRef,
+    protocol,
+    name,
+    modelId,
+    imageExtension,
+    websockets,
+    restrictedPlan,
+    hasHeaderDraftOrRules: shouldIncludeHeaderDraft || headerRows.length > 0,
+    headerLoadReadyForSaveOnly:
+      headerLoadState === "ready" || headerLoadState === "native_only",
+    formBusy:
+      busy ||
+      fetchBusy ||
+      probeBusy ||
+      subscriptionBusy ||
+      Boolean(codexSaveRequest || codexSavePlan),
+    writesBlocked,
+    writeLockRef: writeLock,
+    captureDraftRevision: draftCommit.captureRevision,
+    isCurrentDraftRevision: draftCommit.isCurrentRevision,
+    getScopeKey: currentScopeKey,
+    clearApiKey,
+    setErrors,
+    setNotice,
+    setSaveCredentialError,
+    focusField: focusFormField,
+  });
+  const {
+    clearPlaintextConfirmation,
+    handlePlanCredentialFailure,
+    refreshStatusIfObserved,
+  } = codexVault;
+
+  const setApiKey = (value: string) => {
+    apiKeyRef.current = value;
+    setApiKeyState(value);
+    setErrors((current) =>
+      current.apiKey ? { ...current, apiKey: undefined } : current,
+    );
+    fetchSeqRef.current += 1;
+    setFetchBusy(false);
+    codexVault.onSensitiveDraftChange("apiKey");
+    clearPendingDirectWrite();
+    draftCommit.markDirty();
+  };
+
   const fillApiForm = (value: ProviderApiFormFill) => {
     draftScopeEpochRef.current += 1;
+    fetchSeqRef.current += 1;
+    setFetchBusy(false);
     setRequiresFreshKey(true);
     setName(value.name);
+    baseUrlRef.current = value.connection.baseUrl;
     setBaseUrl(value.connection.baseUrl);
     setModelId(value.connection.modelId);
     setProtocol(value.connection.protocol);
     clearApiKey();
+    codexVault.onSensitiveDraftChange("fill");
     setFetchedModelIds([]);
     setOwnedByById({});
     setImageExtension(false);
@@ -775,6 +852,7 @@ export function ProviderPanel({
     setCodexAutoJob(null);
     setCodexSavePreviewError(null);
     setCodexHeaderDraft(null);
+    setCodexCredentialStorage(null);
     setCodexHeaderApplyError(null);
     setAuthorizedByRowId({});
     setBackendOriginRequiredRowIds(new Set());
@@ -785,8 +863,16 @@ export function ProviderPanel({
   };
 
   const fetchProviderModels = async () => {
-    if (fetchBusy || busy || writesBlocked || restrictedPlan) return;
-    if (!isHttpUrl(baseUrl.trim())) {
+    if (
+      fetchBusy ||
+      busy ||
+      codexVault.saveOnlyBusy ||
+      writesBlocked ||
+      restrictedPlan
+    )
+      return;
+    const trimmedUrl = baseUrl.trim();
+    if (!isHttpUrl(trimmedUrl)) {
       setErrors((current) => ({
         ...current,
         baseUrl: invalidBaseUrlMessage(app),
@@ -794,19 +880,22 @@ export function ProviderPanel({
       baseUrlInputRef.current?.focus();
       return;
     }
-    if (!apiKeyRef.current.trim()) {
-      setErrors((current) => ({ ...current, apiKey: "请输入 API Key" }));
-      apiKeyInputRef.current?.focus();
-      return;
-    }
-    const credentialError = providerApiCredentialError(
-      baseUrl,
-      apiKeyRef.current,
-      protocol,
-    );
-    if (credentialError) {
-      setErrors((current) => ({ ...current, apiKey: credentialError }));
-      return;
+    const useSession = codexVault.isSessionActive;
+    if (!useSession) {
+      if (!apiKeyRef.current.trim()) {
+        setErrors((current) => ({ ...current, apiKey: "请输入 API Key" }));
+        apiKeyInputRef.current?.focus();
+        return;
+      }
+      const credentialError = providerApiCredentialError(
+        baseUrl,
+        apiKeyRef.current,
+        protocol,
+      );
+      if (credentialError) {
+        setErrors((current) => ({ ...current, apiKey: credentialError }));
+        return;
+      }
     }
     let headerDraft: HeaderDraft | undefined;
     if (shouldIncludeHeaderDraft) {
@@ -814,6 +903,9 @@ export function ProviderPanel({
       if (!built) return;
       headerDraft = built;
     }
+    const fetchSeq = ++fetchSeqRef.current;
+    const capturedSessionEpoch = codexVault.sessionEpochRef.current;
+    const capturedScope = currentScopeKey();
     setFetchBusy(true);
     setErrors((current) => ({
       ...current,
@@ -821,17 +913,33 @@ export function ProviderPanel({
       apiKey: undefined,
     }));
     try {
-      const models = headerDraft
+      const models = useSession
         ? await ports.providers.fetchModels(
-            baseUrl.trim(),
-            apiKeyRef.current.trim(),
-            { requestHeaderDraft: headerDraft },
+            trimmedUrl,
+            "",
+            headerDraft
+              ? { useSession: true, requestHeaderDraft: headerDraft }
+              : { useSession: true },
           )
-        : await ports.providers.fetchModels(
-            baseUrl.trim(),
-            apiKeyRef.current.trim(),
-          );
-      if (!mountedRef.current) return;
+        : headerDraft
+          ? await ports.providers.fetchModels(
+              trimmedUrl,
+              apiKeyRef.current.trim(),
+              { requestHeaderDraft: headerDraft },
+            )
+          : await ports.providers.fetchModels(
+              trimmedUrl,
+              apiKeyRef.current.trim(),
+            );
+      if (
+        !mountedRef.current ||
+        fetchSeqRef.current !== fetchSeq ||
+        codexVault.sessionEpochRef.current !== capturedSessionEpoch ||
+        currentScopeKey() !== capturedScope ||
+        baseUrlRef.current.trim() !== trimmedUrl
+      ) {
+        return;
+      }
       const ids = models.map((model) => model.id);
       const nextOwned: Record<string, string> = {};
       for (const model of models) {
@@ -847,32 +955,51 @@ export function ProviderPanel({
         });
       }
     } catch (cause) {
-      if (mountedRef.current) {
-        const headerError = parseHeaderError(cause);
-        if (headerError) {
-          applyBackendHeaderError(headerError, headerRows);
-          const matchedRow = headerError.rowId
-            ? headerRows.find((item) => item.id === headerError.rowId)
-            : undefined;
-          const view = describeHeaderError(
-            headerError,
-            matchedRow?.name.trim() || undefined,
-          );
-          setNotice({
-            tone: "error",
-            title: view.title,
-            description: view.description,
-          });
-        } else {
-          setNotice({
-            tone: "error",
-            title: "模型读取失败",
-            description: "请检查地址、凭据和服务状态后重试。",
-          });
+      if (
+        !mountedRef.current ||
+        fetchSeqRef.current !== fetchSeq ||
+        codexVault.sessionEpochRef.current !== capturedSessionEpoch ||
+        currentScopeKey() !== capturedScope ||
+        baseUrlRef.current.trim() !== trimmedUrl
+      ) {
+        return;
+      }
+      const headerError = parseHeaderError(cause);
+      if (headerError) {
+        applyBackendHeaderError(headerError, headerRows);
+        const matchedRow = headerError.rowId
+          ? headerRows.find((item) => item.id === headerError.rowId)
+          : undefined;
+        const view = describeHeaderError(
+          headerError,
+          matchedRow?.name.trim() || undefined,
+        );
+        setNotice({
+          tone: "error",
+          title: view.title,
+          description: view.description,
+        });
+      } else {
+        if (useSession) {
+          const ended = await codexVault.handleSessionFetchFailure();
+          if (
+            ended ||
+            !mountedRef.current ||
+            fetchSeqRef.current !== fetchSeq
+          ) {
+            return;
+          }
         }
+        setNotice({
+          tone: "error",
+          title: "模型读取失败",
+          description: "请检查地址、凭据和服务状态后重试。",
+        });
       }
     } finally {
-      if (mountedRef.current) setFetchBusy(false);
+      if (mountedRef.current && fetchSeqRef.current === fetchSeq) {
+        setFetchBusy(false);
+      }
     }
   };
 
@@ -882,7 +1009,7 @@ export function ProviderPanel({
   );
 
   const prepareModelProbe = () => {
-    if (restrictedPlan) return false;
+    if (restrictedPlan || codexVault.isSessionActive) return false;
     const credentialError = providerApiCredentialError(
       baseUrl,
       apiKeyRef.current,
@@ -917,6 +1044,9 @@ export function ProviderPanel({
     if (
       writeLock.current ||
       subscriptionBusy ||
+      codexVault.saveOnlyBusy ||
+      codexVault.isSessionActive ||
+      codexVault.saveBlockedByVault ||
       writesBlocked ||
       !hasUnsavedDraft
     )
@@ -974,7 +1104,13 @@ export function ProviderPanel({
     };
     if (app === "codex") {
       setCodexWriteTargets(targets);
-      void submit(request, revision, scopeKey, headerDraft);
+      void submit(
+        request,
+        revision,
+        scopeKey,
+        headerDraft,
+        codexVault.activeCredentialStorage,
+      );
     } else if (app === "claude") {
       void saveClaude(request, revision, scopeKey);
     } else {
@@ -1203,6 +1339,7 @@ export function ProviderPanel({
     submittedRevision: number,
     submittedScopeKey: string,
     headerDraft?: HeaderDraft,
+    credentialStorage?: CredentialStorageIntent,
   ) => {
     if (writeLock.current || writesBlocked) return;
     writeLock.current = true;
@@ -1222,12 +1359,18 @@ export function ProviderPanel({
       setCodexAutoJob(null);
       let nextPlan: ChangePlan;
       try {
-        nextPlan = headerDraft
+        nextPlan = credentialStorage
           ? await ports.changePlans.createCodexProviderUpsertPlan(
               request,
               headerDraft,
+              credentialStorage,
             )
-          : await ports.changePlans.createCodexProviderUpsertPlan(request);
+          : headerDraft
+            ? await ports.changePlans.createCodexProviderUpsertPlan(
+                request,
+                headerDraft,
+              )
+            : await ports.changePlans.createCodexProviderUpsertPlan(request);
       } catch (cause) {
         const headerError = parseHeaderError(cause);
         writeLock.current = false;
@@ -1245,6 +1388,7 @@ export function ProviderPanel({
             setCodexSaveRequest(null);
             setCodexSavePlan(null);
             setCodexHeaderDraft(null);
+            setCodexCredentialStorage(null);
             setNotice({
               tone: "error",
               title: view.title,
@@ -1253,15 +1397,18 @@ export function ProviderPanel({
             return;
           }
           const code = changePlanErrorCode(cause);
+          codexVault.handlePlanCredentialFailure(code);
           if (isCredentialChangePlanErrorCode(code)) {
             setCodexSaveRequest(null);
             setCodexSavePlan(null);
             setCodexHeaderDraft(null);
+            setCodexCredentialStorage(null);
             setCodexSavePreviewError(null);
             presentCredentialError(code);
           } else {
             setCodexSaveRequest(request);
             setCodexHeaderDraft(headerDraft ?? null);
+            setCodexCredentialStorage(credentialStorage ?? null);
             setCodexSavePlan(null);
             setCodexSavePreviewError({ code });
           }
@@ -1278,12 +1425,17 @@ export function ProviderPanel({
       if (headerDraft || nextPlan.requestHeaderPreview) {
         setCodexSaveRequest(request);
         setCodexHeaderDraft(headerDraft ?? null);
+        setCodexCredentialStorage(credentialStorage ?? null);
         setCodexSavePlan(nextPlan);
         setCodexHeaderApplyError(null);
         setBusy(false);
         return;
       }
-      if (nextPlan.status === "ready" && !hasElevatedPlanRisk(nextPlan)) {
+      if (
+        !credentialStorage &&
+        nextPlan.status === "ready" &&
+        !hasElevatedPlanRisk(nextPlan)
+      ) {
         let outcome: Awaited<
           ReturnType<typeof ports.changePlans.applyChangePlan>
         >;
@@ -1380,6 +1532,7 @@ export function ProviderPanel({
         return;
       }
       setCodexSaveRequest(request);
+      setCodexCredentialStorage(credentialStorage ?? null);
       setCodexSavePlan(nextPlan);
       setBusy(false);
       return;
@@ -1527,6 +1680,7 @@ export function ProviderPanel({
     setCodexAutoJob(null);
     setCodexSavePreviewError(null);
     setCodexHeaderDraft(null);
+    setCodexCredentialStorage(null);
     setCodexHeaderApplyBusy(false);
     setCodexHeaderApplyError(null);
     writeLock.current = false;
@@ -1546,11 +1700,16 @@ export function ProviderPanel({
     setCodexHeaderApplyBusy(true);
     setCodexHeaderApplyError(null);
     try {
-      const refreshedPlan =
-        await ports.changePlans.createCodexProviderUpsertPlan(
-          codexSaveRequest,
-          codexHeaderDraft,
-        );
+      const refreshedPlan = codexCredentialStorage
+        ? await ports.changePlans.createCodexProviderUpsertPlan(
+            codexSaveRequest,
+            codexHeaderDraft,
+            codexCredentialStorage,
+          )
+        : await ports.changePlans.createCodexProviderUpsertPlan(
+            codexSaveRequest,
+            codexHeaderDraft,
+          );
       if (!mountedRef.current) return;
       setCodexSavePlan(refreshedPlan);
       setWarningCodes(
@@ -1564,6 +1723,7 @@ export function ProviderPanel({
         setCodexHeaderApplyError(headerError);
       } else {
         const code = changePlanErrorCode(cause);
+        handlePlanCredentialFailure(code);
         if (isCredentialChangePlanErrorCode(code)) {
           handleCodexSaveDismiss();
           presentCredentialError(code);
@@ -1577,10 +1737,12 @@ export function ProviderPanel({
   }, [
     app,
     applyBackendHeaderError,
+    codexCredentialStorage,
     codexHeaderApplyBusy,
     codexHeaderDraft,
     codexSaveRequest,
     handleCodexSaveDismiss,
+    handlePlanCredentialFailure,
     headerRows,
     ports.changePlans,
     presentCredentialError,
@@ -1715,6 +1877,9 @@ export function ProviderPanel({
           setErrors({});
           setRequiresFreshKey(false);
           clearApiKey();
+          setCodexCredentialStorage(null);
+          clearPlaintextConfirmation();
+          void refreshStatusIfObserved();
           if (app === "codex" && headerLoadState !== "native_only") {
             const refreshedHeaders = await loadCodexHeaderSummary({
               shouldSyncRows: () =>
@@ -1744,6 +1909,8 @@ export function ProviderPanel({
     },
     [
       app,
+      clearApiKey,
+      clearPlaintextConfirmation,
       currentScopeKey,
       draftCommit,
       headerLoadState,
@@ -1752,6 +1919,7 @@ export function ProviderPanel({
       ports,
       providerId,
       queryClient,
+      refreshStatusIfObserved,
       setCommittedSnapshot,
       summaryQuery,
       refreshProviderModes,
@@ -1780,6 +1948,7 @@ export function ProviderPanel({
         });
         if (!mountedRef.current) return;
         if (outcome.kind === "rejected") {
+          handlePlanCredentialFailure(outcome.errorCode);
           if (isCredentialChangePlanErrorCode(outcome.errorCode)) {
             handleCodexSaveDismiss();
             presentCredentialError(outcome.errorCode);
@@ -1820,6 +1989,7 @@ export function ProviderPanel({
           setCodexSaveRequest(null);
           setCodexSavePlan(null);
           setCodexHeaderDraft(null);
+          setCodexCredentialStorage(null);
           setCodexHeaderApplyError(null);
           handleCodexSaveTerminal(finalJob);
           return;
@@ -1852,6 +2022,7 @@ export function ProviderPanel({
       codexSaveRequest,
       handleCodexSaveDismiss,
       handleCodexSaveTerminal,
+      handlePlanCredentialFailure,
       headerRows,
       onBlockWrites,
       ports.changePlans,
@@ -1914,6 +2085,8 @@ export function ProviderPanel({
             disabled={
               busy ||
               subscriptionBusy ||
+              codexVault.saveOnlyBusy ||
+              codexVault.isSessionActive ||
               writesBlocked ||
               Boolean(codexSaveRequest || codexSavePlan)
             }
@@ -1967,7 +2140,13 @@ export function ProviderPanel({
                       providerId={providerId}
                       modelId={savedModelId}
                       configRevision={`${summaryQuery.dataUpdatedAt}:${savedConnection?.baseUrl ?? ""}:${savedConnection?.protocol ?? ""}:${savedConnection?.modelId ?? ""}`}
-                      disabled={busy || fetchBusy || probeBusy}
+                      disabled={
+                        busy ||
+                        fetchBusy ||
+                        probeBusy ||
+                        codexVault.saveOnlyBusy ||
+                        codexVault.isSessionActive
+                      }
                     />
                   </div>
                 ) : null}
@@ -2005,6 +2184,7 @@ export function ProviderPanel({
             writeTargets={codexWriteTargets}
             request={codexSaveRequest}
             requestHeaderDraft={codexHeaderDraft}
+            credentialStorage={codexCredentialStorage}
             plan={codexSavePlan}
             previewError={codexSavePreviewError}
             headerApplyBusy={codexHeaderApplyBusy}
@@ -2015,6 +2195,7 @@ export function ProviderPanel({
             onConfirmWithHeaderApproval={handleConfirmWithHeaderApproval}
             onRecheckUnknownHeaders={() => void handleRecheckUnknownHeaders()}
             onApplyError={(code) => {
+              codexVault.handlePlanCredentialFailure(code);
               if (isCredentialChangePlanErrorCode(code)) {
                 handleCodexSaveDismiss();
                 presentCredentialError(code);
@@ -2046,6 +2227,9 @@ export function ProviderPanel({
                   busy ||
                   subscriptionBusy ||
                   probeBusy ||
+                  codexVault.saveOnlyBusy ||
+                  codexVault.isSessionActive ||
+                  codexVault.saveBlockedByVault ||
                   writesBlocked ||
                   queryPending ||
                   queryUnavailable ||
@@ -2054,7 +2238,7 @@ export function ProviderPanel({
                   (app !== "claude" &&
                     (summaryQuery.data?.writeTargets.length ?? 0) === 0)
                 }
-                onClick={requestSave}
+                onClick={() => requestSave()}
               >
                 {busy
                   ? "配置中…"
@@ -2099,8 +2283,14 @@ export function ProviderPanel({
                       ) : null}
                       <Button
                         className="fy-control-button-primary"
-                        disabled={busy || writesBlocked}
-                        onClick={requestSave}
+                        disabled={
+                          busy ||
+                          codexVault.saveOnlyBusy ||
+                          codexVault.isSessionActive ||
+                          codexVault.saveBlockedByVault ||
+                          writesBlocked
+                        }
+                        onClick={() => requestSave()}
                       >
                         {credentialErrorPresentation.retryLabel}
                       </Button>
@@ -2264,6 +2454,7 @@ export function ProviderPanel({
                 busy ||
                 fetchBusy ||
                 probeBusy ||
+                codexVault.saveOnlyBusy ||
                 writesBlocked ||
                 Boolean(codexSaveRequest || codexSavePlan)
               }
@@ -2275,6 +2466,7 @@ export function ProviderPanel({
                   setImageExtension(false);
                   setWebsockets(false);
                 }
+                codexVault.onSensitiveDraftChange("protocol");
                 clearPendingDirectWrite();
                 draftCommit.markDirty();
               }}
@@ -2320,12 +2512,17 @@ export function ProviderPanel({
                 type="url"
                 value={baseUrl}
                 onChange={(event) => {
-                  setBaseUrl(event.target.value);
+                  const nextUrl = event.target.value;
+                  baseUrlRef.current = nextUrl;
+                  setBaseUrl(nextUrl);
                   setErrors((current) =>
                     current.baseUrl
                       ? { ...current, baseUrl: undefined }
                       : current,
                   );
+                  fetchSeqRef.current += 1;
+                  setFetchBusy(false);
+                  codexVault.onSensitiveDraftChange("baseUrl");
                   clearPendingDirectWrite();
                   draftCommit.markDirty();
                 }}
@@ -2405,6 +2602,55 @@ export function ProviderPanel({
                 </span>
               )}
             </div>
+            {app === "codex" ? (
+              <CodexCredentialStorageSection
+                vaultStatus={codexVault.vaultStatus}
+                nativeUnavailable={codexVault.nativeUnavailable}
+                recoveryDismissed={codexVault.recoveryDismissed}
+                recoveryNative={codexVault.recoveryNative}
+                recoveryHasExisting={codexVault.recoveryHasExisting}
+                recoveryRequiresDisk={codexVault.recoveryRequiresDisk}
+                isSessionActive={codexVault.isSessionActive}
+                isLocalVaultSelected={codexVault.isLocalVaultSelected}
+                plaintextConfirmed={codexVault.plaintextConfirmed}
+                canSaveOnly={codexVault.canSaveOnly}
+                saveOnlyBusy={codexVault.saveOnlyBusy}
+                saveOnlyDisabledReason={codexVault.saveOnlyDisabledReason}
+                controlsDisabled={
+                  busy ||
+                  fetchBusy ||
+                  probeBusy ||
+                  subscriptionBusy ||
+                  writesBlocked ||
+                  Boolean(codexSaveRequest || codexSavePlan)
+                }
+                endSessionDisabled={
+                  busy ||
+                  subscriptionBusy ||
+                  writesBlocked ||
+                  codexVault.saveOnlyBusy ||
+                  Boolean(codexSaveRequest || codexSavePlan)
+                }
+                onRecoveryAction={codexVault.handleRecoveryAction}
+                onCancelRecovery={() => {
+                  fetchSeqRef.current += 1;
+                  setFetchBusy(false);
+                  codexVault.handleCancelRecovery();
+                }}
+                onReopenRecovery={() => {
+                  fetchSeqRef.current += 1;
+                  setFetchBusy(false);
+                  codexVault.handleReopenRecovery();
+                }}
+                onEndSession={() => {
+                  fetchSeqRef.current += 1;
+                  setFetchBusy(false);
+                  codexVault.handleEndSession();
+                }}
+                onPlaintextConfirmedChange={codexVault.setPlaintextConfirmed}
+                onSaveOnly={() => void codexVault.handleSaveOnly()}
+              />
+            ) : null}
             <div className="fy-control-field">
               <label htmlFor={`${app}-quick-setup-model-id`}>模型 ID</label>
               <div className="fy-models-id-with-icon">
@@ -2455,7 +2701,12 @@ export function ProviderPanel({
                   protocolLabel={API_PROTOCOL_LABELS[protocol]}
                   ownedByById={ownedByById}
                   disabled={
-                    busy || fetchBusy || writesBlocked || restrictedPlan
+                    busy ||
+                    fetchBusy ||
+                    codexVault.saveOnlyBusy ||
+                    codexVault.isSessionActive ||
+                    writesBlocked ||
+                    restrictedPlan
                   }
                   resetVersion={draftCommit.resetVersion}
                   onPrepare={prepareModelProbe}
@@ -2485,6 +2736,7 @@ export function ProviderPanel({
                     busy ||
                     fetchBusy ||
                     probeBusy ||
+                    codexVault.saveOnlyBusy ||
                     writesBlocked ||
                     restrictedPlan
                   }
@@ -2573,6 +2825,7 @@ export function ProviderPanel({
                 busy ||
                 fetchBusy ||
                 probeBusy ||
+                codexVault.saveOnlyBusy ||
                 writesBlocked ||
                 codexHeaderApplyBusy ||
                 Boolean(codexSaveRequest || codexSavePlan)
@@ -2591,11 +2844,12 @@ export function ProviderPanel({
                       busy ||
                       fetchBusy ||
                       probeBusy ||
+                      codexVault.saveOnlyBusy ||
                       writesBlocked ||
                       restrictedPlan ||
                       Boolean(codexSaveRequest || codexSavePlan)
                     }
-                    resetVersion={draftCommit.resetVersion}
+                    resetVersion={`${draftCommit.resetVersion}:${codexVault.sessionEpoch}`}
                     onPrepare={() => {
                       if (restrictedPlan) return false;
                       if (!isHttpUrl(baseUrl.trim())) {
@@ -2607,6 +2861,7 @@ export function ProviderPanel({
                         return false;
                       }
                       if (
+                        !codexVault.isSessionActive &&
                         !apiKeyRef.current.trim() &&
                         !canRetainCodexCredential
                       ) {
@@ -2617,17 +2872,19 @@ export function ProviderPanel({
                         apiKeyInputRef.current?.focus();
                         return false;
                       }
-                      const credError = providerApiCredentialError(
-                        baseUrl,
-                        apiKeyRef.current,
-                        protocol,
-                      );
-                      if (credError) {
-                        setErrors((current) => ({
-                          ...current,
-                          apiKey: credError,
-                        }));
-                        return false;
+                      if (!codexVault.isSessionActive) {
+                        const credError = providerApiCredentialError(
+                          baseUrl,
+                          apiKeyRef.current,
+                          protocol,
+                        );
+                        if (credError) {
+                          setErrors((current) => ({
+                            ...current,
+                            apiKey: credError,
+                          }));
+                          return false;
+                        }
                       }
                       if (!modelId.trim()) {
                         setErrors((current) => ({
@@ -2644,13 +2901,44 @@ export function ProviderPanel({
                       if (!draft) {
                         throw new Error("Provider header draft is invalid");
                       }
-                      return ports.providers.probeCodexDraft({
-                        baseUrl: baseUrl.trim(),
-                        apiKey: apiKeyRef.current.trim(),
-                        modelId: modelId.trim(),
-                        protocol: protocol === "chat" ? "chat" : "responses",
-                        requestHeaderDraft: draft,
-                      });
+                      const useSession = codexVault.isSessionActive;
+                      const capturedEpoch = codexVault.sessionEpochRef.current;
+                      try {
+                        const result = await ports.providers.probeCodexDraft(
+                          useSession
+                            ? {
+                                baseUrl: baseUrl.trim(),
+                                apiKey: "",
+                                modelId: modelId.trim(),
+                                protocol:
+                                  protocol === "chat" ? "chat" : "responses",
+                                requestHeaderDraft: draft,
+                                useSession: true,
+                              }
+                            : {
+                                baseUrl: baseUrl.trim(),
+                                apiKey: apiKeyRef.current.trim(),
+                                modelId: modelId.trim(),
+                                protocol:
+                                  protocol === "chat" ? "chat" : "responses",
+                                requestHeaderDraft: draft,
+                              },
+                        );
+                        if (
+                          codexVault.sessionEpochRef.current !== capturedEpoch
+                        ) {
+                          throw new Error("Session changed");
+                        }
+                        return result;
+                      } catch (cause) {
+                        if (
+                          useSession &&
+                          codexVault.sessionEpochRef.current === capturedEpoch
+                        ) {
+                          void codexVault.handleSessionFetchFailure();
+                        }
+                        throw cause;
+                      }
                     }}
                     onHeaderError={(error) =>
                       applyBackendHeaderError(error, headerRows)
@@ -2703,6 +2991,7 @@ export function ProviderPanel({
                   return copy;
                 });
                 setHeaderSummaryError(null);
+                codexVault.onSensitiveDraftChange("headers");
                 clearPendingDirectWrite();
                 draftCommit.markDirty();
               }}
@@ -2730,6 +3019,8 @@ export function ProviderPanel({
               fetchBusy ||
               probeBusy ||
               subscriptionBusy ||
+              codexVault.saveOnlyBusy ||
+              codexVault.isSessionActive ||
               writesBlocked ||
               Boolean(codexSaveRequest || codexSavePlan)
             }
@@ -2739,6 +3030,8 @@ export function ProviderPanel({
               fetchBusy ||
               probeBusy ||
               subscriptionBusy ||
+              codexVault.saveOnlyBusy ||
+              codexVault.isSessionActive ||
               Boolean(codexSaveRequest || codexSavePlan)
             }
             onBeginRecovery={() => {
@@ -2747,6 +3040,8 @@ export function ProviderPanel({
                 busy ||
                 fetchBusy ||
                 probeBusy ||
+                codexVault.saveOnlyBusy ||
+                codexVault.isSessionActive ||
                 codexSaveRequest ||
                 codexSavePlan
               )
@@ -2757,7 +3052,13 @@ export function ProviderPanel({
             }}
             onRecoveryConfirmed={() => onRecoverWrites(app)}
             onBeginWrite={() => {
-              if (writeLock.current || writesBlocked) return false;
+              if (
+                writeLock.current ||
+                writesBlocked ||
+                codexVault.saveOnlyBusy ||
+                codexVault.isSessionActive
+              )
+                return false;
               writeLock.current = true;
               setSubscriptionBusy(true);
               return true;

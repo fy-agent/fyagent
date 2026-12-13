@@ -4,6 +4,7 @@ import {
   CREDENTIAL_VAULT_ERROR_CODES,
   CredentialVaultPortError,
   assertCredentialVaultAction,
+  assertUpsertRequest,
   classifyCredentialVaultError,
   createCredentialVaultOperationId,
   credentialVaultErrorNotice,
@@ -268,6 +269,24 @@ describe("credential-vault contract parsing and validation", () => {
         revision: 3,
         providerId: "prov-claude-1",
       },
+      {
+        kind: "sessionOnly",
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "session-key-1",
+      },
+      {
+        kind: "saveOnly",
+        operationId: VALID_UUID,
+        revision: 4,
+        request: {
+          name: "FyAgent Codex",
+          baseUrl: "https://gateway.example.test/v1",
+          apiKey: "save-only-key-1",
+          modelId: "gpt-5",
+          protocol: "responses",
+          codexFeatures: { imageExtension: false, websockets: false },
+        },
+      },
     ];
 
     for (const action of validActions) {
@@ -360,6 +379,82 @@ describe("credential-vault contract parsing and validation", () => {
         revision: 1,
         providerId: "   ",
       },
+      {
+        kind: "sessionOnly",
+        baseUrl: "ftp://invalid.example/v1",
+        apiKey: "session-key-1",
+      },
+      {
+        kind: "sessionOnly",
+        baseUrl: "https://user:pass@gateway.example.test/v1",
+        apiKey: "session-key-1",
+      },
+      {
+        kind: "sessionOnly",
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "session-key-1",
+        extra: true,
+      },
+      {
+        kind: "saveOnly",
+        operationId: VALID_UUID,
+        revision: 4,
+        request: {
+          name: "FyAgent Codex",
+          baseUrl: "https://gateway.example.test/v1",
+          apiKey: "",
+          modelId: "gpt-5",
+        },
+      },
+      {
+        kind: "saveOnly",
+        operationId: VALID_UUID,
+        revision: 4,
+        request: {
+          name: "FyAgent Codex",
+          baseUrl: "https://gateway.example.test/v1",
+          apiKey: "save-only-key-1",
+          modelId: "gpt-5",
+          extraField: "forbidden",
+        },
+      },
+      {
+        kind: "saveOnly",
+        operationId: VALID_UUID,
+        revision: 4,
+        request: {
+          name: "FyAgent Codex",
+          baseUrl: "https://gateway.example.test/v1",
+          apiKey: "save-only-key-1",
+          modelId: "gpt-5",
+          codexFeatures: { imageExtension: false, extra: true },
+        },
+      },
+      {
+        kind: "saveOnly",
+        operationId: VALID_UUID,
+        revision: 4,
+        request: {
+          name: "FyAgent Codex",
+          baseUrl: "https://gateway.example.test/v1",
+          apiKey: "save-only-key-1",
+          modelId: "gpt-5",
+          protocol: "chat",
+          codexFeatures: { websockets: true },
+        },
+      },
+      {
+        kind: "saveOnly",
+        operationId: VALID_UUID,
+        revision: 4,
+        extra: "forbidden",
+        request: {
+          name: "FyAgent Codex",
+          baseUrl: "https://gateway.example.test/v1",
+          apiKey: "save-only-key-1",
+          modelId: "gpt-5",
+        },
+      },
     ];
 
     for (const invalid of invalidInputs) {
@@ -367,6 +462,29 @@ describe("credential-vault contract parsing and validation", () => {
         CredentialVaultPortError,
       );
     }
+
+    expect(
+      assertUpsertRequest({
+        name: "Gateway",
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "",
+        modelId: "gpt-5",
+      }),
+    ).toEqual({
+      name: "Gateway",
+      baseUrl: "https://gateway.example.test/v1",
+      apiKey: "",
+      modelId: "gpt-5",
+    });
+    expect(() =>
+      assertUpsertRequest({
+        name: "Gateway",
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "k",
+        modelId: "gpt-5",
+        codexFeatures: { unknownFlag: true } as never,
+      }),
+    ).toThrow("Change Plan upsert request is invalid");
   });
 
   it("generates lowercase RFC 4122 UUID v4 operation IDs", () => {

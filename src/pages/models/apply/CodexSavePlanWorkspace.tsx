@@ -1,3 +1,4 @@
+import type { CredentialStorageIntent } from "../../../shared/features/change-plans";
 import type { ProviderQuickSetupRequest } from "../../../shared/features/models";
 import type {
   HeaderApply,
@@ -14,6 +15,7 @@ import {
 export interface CodexSavePlanWorkspaceProps
   extends SavePlanWorkspaceProps<ProviderQuickSetupRequest> {
   readonly requestHeaderDraft?: HeaderDraft | null;
+  readonly credentialStorage?: CredentialStorageIntent | null;
   readonly headerApplyBusy?: boolean;
   readonly headerApplyError?: HeaderError | null;
   readonly onRefreshHeaderPreview?: () => void;
@@ -25,6 +27,7 @@ export interface CodexSavePlanWorkspaceProps
 
 export function CodexSavePlanWorkspace({
   requestHeaderDraft,
+  credentialStorage = null,
   headerApplyBusy = false,
   headerApplyError = null,
   onRefreshHeaderPreview,
@@ -67,12 +70,18 @@ export function CodexSavePlanWorkspace({
     <SavePlanWorkspace
       {...props}
       create={(request) =>
-        requestHeaderDraft
+        credentialStorage
           ? ports.changePlans.createCodexProviderUpsertPlan(
               request,
-              requestHeaderDraft,
+              requestHeaderDraft ?? undefined,
+              credentialStorage,
             )
-          : ports.changePlans.createCodexProviderUpsertPlan(request)
+          : requestHeaderDraft
+            ? ports.changePlans.createCodexProviderUpsertPlan(
+                request,
+                requestHeaderDraft,
+              )
+            : ports.changePlans.createCodexProviderUpsertPlan(request)
       }
       label="保存 Codex Provider"
       title="保存并设为当前配置"
