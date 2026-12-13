@@ -916,3 +916,303 @@ fn crud508_config_interruption_also_fences_assignments_on_that_definition() {
     );
     assert_eq!(fs::read_to_string(path).unwrap(), "# prior\n");
 }
+
+fn prompt_round_trip(state: &AppState) -> [String; 3] {
+    let first = prompt("first", true);
+    let initial = changed(state, upsert(first.clone()));
+    let switched = changed(state, upsert(prompt("second", true)));
+    let returned = changed(
+        state,
+        UserConfigWrite::PromptEnable {
+            app: AppType::Claude,
+            id: first.id.clone(),
+        },
+    );
+    let rows = state.db.get_prompts("claude").unwrap();
+    assert_eq!(json!(rows[&first.id]), json!(first));
+    assert!(!rows["second"].enabled);
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), first.content);
+    [initial, switched, returned]
+}
+
+fn library_mcp_round_trip(state: &AppState) -> [String; 3] {
+    let original = preference_server();
+    let mut renamed = original.clone();
+    renamed.name = "Renamed".into();
+    let save = |server: &McpServer, previous: Option<&McpServer>| {
+        let request = UserConfigWrite::McpUpsert {
+            server: server.clone(),
+            create_only: previous.is_none(),
+            expected: previous.map(|before| {
+                Box::new(McpEditorBaseline {
+                    original: before.clone(),
+                    retain_only: vec![],
+                })
+            }),
+        };
+        assert!(request.plan(state).unwrap().record.paths.is_empty());
+        changed(state, request)
+    };
+    let initial = save(&original, None);
+    let edited = save(&renamed, Some(&original));
+    let returned = save(&original, Some(&renamed));
+    assert_eq!(
+        json!(state.db.get_mcp_server(&original.id).unwrap()),
+        json!(original)
+    );
+    [initial, edited, returned]
+}
+
+fn assert_older_undo_blocked(state: &AppState, id: &str) {
+    let domain = ManagedSnapshotDomain(state);
+    let conflict = undo(id, false, None, &domain).unwrap();
+    assert_eq!(conflict.status, "conflict");
+    let forced = undo(id, true, Some(&conflict.conflict_paths), &domain).unwrap();
+    assert_eq!(forced.status, "conflict");
+    let history = list(None).unwrap();
+    assert!(history
+        .iter()
+        .find(|row| row.snapshot_id == id)
+        .unwrap()
+        .undone_at
+        .is_none());
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_review_old_prompt_undo_cannot_delete_newer_same_value_activation() {
+    let (_home, state) = setup();
+    let [initial, ..] = prompt_round_trip(&state);
+    let before = json!(state.db.get_prompts("claude").unwrap());
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    let live = fs::read(&path).unwrap();
+    assert_older_undo_blocked(&state, &initial);
+    assert_eq!(json!(state.db.get_prompts("claude").unwrap()), before);
+    assert_eq!(fs::read(path).unwrap(), live);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_review_old_mcp_undo_cannot_delete_newer_library_only_definition() {
+    let (_home, state) = setup();
+    let [initial, ..] = library_mcp_round_trip(&state);
+    let before = json!(state.db.mcp_image("managed").unwrap());
+    assert_older_undo_blocked(&state, &initial);
+    assert_eq!(json!(state.db.mcp_image("managed").unwrap()), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_review_reverse_undo_ignores_unrelated_disabled_draft() {
+    let (_home, state) = setup();
+    let [initial, switched, returned] = prompt_round_trip(&state);
+    let [created, edited, renamed_back] = library_mcp_round_trip(&state);
+    let unrelated = prompt("draft", false);
+    let draft = changed(&state, upsert(unrelated.clone()));
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+
+    restore(&state, &returned);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        prompt("second", true).content
+    );
+    restore(&state, &switched);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        prompt("first", true).content
+    );
+    restore(&state, &initial);
+    assert!(!path.exists());
+    restore(&state, &renamed_back);
+    assert_eq!(
+        state.db.get_mcp_server("managed").unwrap().unwrap().name,
+        "Renamed"
+    );
+    restore(&state, &edited);
+    assert_eq!(
+        json!(state.db.get_mcp_server("managed").unwrap()),
+        json!(preference_server())
+    );
+    restore(&state, &created);
+    assert!(state.db.get_mcp_server("managed").unwrap().is_none());
+
+    let rows = state.db.get_prompts("claude").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(json!(rows["draft"]), json!(unrelated));
+    restore(&state, &draft);
+    assert!(state.db.get_prompts("claude").unwrap().is_empty());
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_review_fully_compensated_prompt_has_durable_unwritten_receipt() {
+    use crate::services::batch_toggle::recorded::lookup;
+    let (_home, state) = setup();
+    changed(&state, upsert(prompt("original", true)));
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    let before = fs::read(&path).unwrap();
+    let rows = json!(state.db.get_prompts("claude").unwrap());
+    let history = json!(list(None).unwrap());
+    let request = upsert(prompt("refused", true));
+    let write = preview_user_config_write(&state, request.clone()).unwrap();
+    state.db.reject_prompt_state_for_test("refused", true, true);
+    let reply = request.execute(&state, &write).unwrap();
+    state
+        .db
+        .reject_prompt_state_for_test("refused", true, false);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(json!(state.db.get_prompts("claude").unwrap()), rows);
+    assert_eq!(json!(list(None).unwrap()), history);
+
+    let reopened = AppState::new(state.db.clone());
+    let record = lookup(&reopened, &write.operation_id, false)
+        .unwrap()
+        .unwrap();
+    let stored = lookup_operation(&write.operation_id).unwrap().unwrap();
+    assert_eq!(record, json!(stored));
+    assert_eq!(stored, reply);
+    assert!(matches!(
+        stored.state,
+        ItemState::Failed | ItemState::Conflict
+    ));
+    assert_eq!(stored.items[0].state, stored.state);
+    assert!(!stored.items[0].committed);
+    assert_eq!(stored.confirmed_net_changed_count, 0);
+    assert_eq!(stored.pending_verification_count, 0);
+    assert!(stored.snapshot_id.is_none());
+    assert_eq!(request.execute(&reopened, &write).unwrap(), stored);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(json!(reopened.db.get_prompts("claude").unwrap()), rows);
+    assert_eq!(json!(list(None).unwrap()), history);
+    changed(&reopened, request);
+    assert_eq!(
+        lookup_operation(&write.operation_id).unwrap().unwrap(),
+        stored
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_review_dao_refusal_with_intervening_prompt_write_stays_unverified() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_home, state) = setup();
+    changed(&state, upsert(prompt("original", true)));
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    let before = json!(state.db.get_prompts("claude").unwrap());
+    let next = prompt("refused", true);
+    let request = upsert(next.clone());
+    let write = preview_user_config_write(&state, request.clone()).unwrap();
+    state.db.reject_prompt_state_for_test(&next.id, true, true);
+
+    // Insert is prepared after the intended bytes reached disk. Change them
+    // there, before the same rejecting trigger as the fully compensated case.
+    const EXTERNAL: &[u8] = b"independent third version";
+    let observed = Arc::new(AtomicBool::new(false));
+    let changed_file = observed.clone();
+    let live = path.clone();
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Insert {
+                    table_name: "prompts"
+                }
+            ) && fs::read(&live).is_ok_and(|bytes| bytes == next.content.as_bytes())
+                && fs::write(&live, EXTERNAL).is_ok()
+            {
+                changed_file.store(true, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }));
+    let reply = request.execute(&state, &write).unwrap();
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert!(observed.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&path).unwrap(), EXTERNAL);
+    assert_eq!(json!(state.db.get_prompts("claude").unwrap()), before);
+    assert_eq!(reply.state, ItemState::PendingVerification);
+    assert_eq!(reply.pending_verification_count, 1);
+    assert_eq!(reply.confirmed_net_changed_count, 0);
+    assert_eq!(
+        lookup_operation(&write.operation_id).unwrap().unwrap(),
+        reply
+    );
+    state
+        .db
+        .reject_prompt_state_for_test("refused", true, false);
+    let reopened = AppState::new(state.db.clone());
+    assert_eq!(request.execute(&reopened, &write).unwrap(), reply);
+    assert_eq!(fs::read(path).unwrap(), EXTERNAL);
+    assert_eq!(json!(reopened.db.get_prompts("claude").unwrap()), before);
+}
+
+fn edit_prompt_over_external_file(state: &AppState, external: &str) -> String {
+    let original = prompt("active", true);
+    let first = changed(state, upsert(original.clone()));
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    fs::write(&path, external).unwrap();
+    let mut edit = original.clone();
+    edit.name = "A new title".into();
+    let reply = apply(state, upsert(edit));
+    assert!(matches!(
+        reply.state,
+        ItemState::Conflict | ItemState::Failed
+    ));
+    assert_eq!(reply.confirmed_net_changed_count, 0);
+    assert!(reply.snapshot_id.is_none());
+    assert_eq!(fs::read_to_string(path).unwrap(), external);
+    let rows = state.db.get_prompts("claude").unwrap();
+    assert_eq!(json!(rows[&original.id]), json!(original));
+    first
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_review_external_rotating_prompt_is_never_copied_to_library_or_history() {
+    use super::super::{as_user, private_image, storage};
+    let (_home, state) = setup();
+    const EXTERNAL: &str = "refresh_token=PRIVATE-SENTINEL-EXTERNAL";
+    assert!(private_image::rotating(EXTERNAL.as_bytes()));
+    let first = edit_prompt_over_external_file(&state, EXTERNAL);
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    // Include unpublished rows as well. Only the initial activation may have
+    // a recovery image for this path, whose preimage was an absent file.
+    let copies = as_user(|| {
+        let db = storage::reader(&storage::directory())?.unwrap();
+        Ok(db.query_row(
+            "SELECT COUNT(*) FROM files WHERE path=?1 AND id<>?2",
+            [path.to_str().unwrap(), first.as_str()],
+            |row| row.get::<_, i64>(0),
+        )?)
+    })
+    .unwrap();
+    assert_eq!(copies, 0);
+    assert!(!json!(list(None).unwrap()).to_string().contains(EXTERNAL));
+    let rows = state.db.get_prompts("claude").unwrap();
+    assert!(!rows.values().any(|row| row.content.contains(EXTERNAL)));
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_review_ordinary_external_prompt_keeps_a_single_inactive_backup() {
+    let (_home, state) = setup();
+    let external = "A user edit outside the application";
+    edit_prompt_over_external_file(&state, external);
+    let rows = state.db.get_prompts("claude").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .values()
+        .any(|row| { row.id.starts_with("backup-") && !row.enabled && row.content == external }));
+}
