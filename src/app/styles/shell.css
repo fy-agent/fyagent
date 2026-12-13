@@ -448,6 +448,13 @@
   gap: 12px;
 }
 
+@media (max-height: 320px) {
+  .fy-cmd-palette > .fy-system-safety-section {
+    padding-top: 0;
+    border-top: 0;
+  }
+}
+
 .fy-cmd-input-wrap {
   position: relative;
 }

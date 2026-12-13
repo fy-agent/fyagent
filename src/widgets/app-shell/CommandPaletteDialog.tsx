@@ -243,7 +243,7 @@ function CommandPaletteInner({
       title="全局导航与命令"
       description={
         canImportFromClipboard
-          ? "搜索本机页面，或预览 Codex 配置。输入内容不会发送到网络。"
+          ? "搜索页面或预览 Codex 配置，全程在本机处理。"
           : "搜索本机页面和软件。输入内容不会发送到网络。"
       }
       actions={

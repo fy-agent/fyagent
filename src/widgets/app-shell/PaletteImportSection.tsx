@@ -577,7 +577,8 @@ export function PaletteImportSection({
       onFocusCapture={(event) => {
         if (event.target instanceof HTMLButtonElement) {
           event.target.scrollIntoView?.({
-            block: "nearest",
+            block:
+              event.target === previewButtonRef.current ? "start" : "nearest",
             behavior: "instant",
           });
         }
