@@ -207,7 +207,7 @@
     ],
     [
       "src-tauri/src/lib.rs",
-      "ea14e8845df6ad00546f029ac751fef17b87859417a557128b278dca9dde5ee2"
+      "5ce8fd3f06c16e4370e4fb331b524432ef23b5869253cf9ca2fad3e6a38ebbcc"
     ],
     [
       "src-tauri/src/lightweight.rs",
@@ -515,7 +515,7 @@
     ],
     [
       "src-tauri/src/services/workbench.rs",
-      "4c42d4ce5b410faff7999c2729d0d5b364850864f363034b67a415a5e0349b22"
+      "4f3b1d9779a93da4a0e574ada50709a2b05ad4efee0fc95a7cf177afc7cc1035"
     ],
     [
       "src-tauri/src/services/workbench/memory/rules/tests.rs",
@@ -707,7 +707,7 @@
     ],
     [
       "tests/architecture/rustModuleBoundaries.test.ts",
-      "ea6a184147e42a78d93fa1e0be9020600c321366f80f5981ab70b5bd051bc329"
+      "cb0073f2842a4944c77f618dcca4a99e0c7ab7cdd347f0519c1f326f5be6ba0d"
     ],
     [
       "tests/codexUserHelperContract.test.ts",
