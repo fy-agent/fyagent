@@ -256,6 +256,12 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await models()).providers.previewBatchSetup(...args),
       applyBatchSetup: async (...args) =>
         (await models()).providers.applyBatchSetup(...args),
+      getProviderHeaderSummary: async (...args) =>
+        (await models()).providers.getProviderHeaderSummary(...args),
+      retryProviderHeaders: async () =>
+        (await models()).providers.retryProviderHeaders(),
+      probeCodexDraft: async (...args) =>
+        (await models()).providers.probeCodexDraft(...args),
       probeSavedModel: async (...args) =>
         (await models()).providers.probeSavedModel(...args),
       getModelHealthOverview: async () =>

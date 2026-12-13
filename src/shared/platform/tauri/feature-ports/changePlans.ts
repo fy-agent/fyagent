@@ -13,6 +13,10 @@ import {
   parseRecoverableChangeJobs,
   type ChangePlansPort,
 } from "../../../features/change-plans";
+import {
+  assertHeaderApply,
+  assertHeaderDraft,
+} from "../../../features/provider-headers";
 
 const OPAQUE_ID = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u;
 const DIGEST = /^[0-9a-f]{64}$/u;
@@ -141,12 +145,21 @@ export function createChangePlansPort(): ChangePlansPort {
           ),
         }),
       ),
-    createCodexProviderUpsertPlan: async (request) =>
-      parseChangePlan(
-        await invoke<unknown>("create_codex_provider_upsert_plan", {
-          request: assertUpsertRequest(request),
-        }),
-      ),
+    createCodexProviderUpsertPlan: async (request, requestHeaderDraft) => {
+      const checkedRequest = assertUpsertRequest(request);
+      const checkedDraft =
+        requestHeaderDraft !== undefined
+          ? assertHeaderDraft(requestHeaderDraft)
+          : undefined;
+      return parseChangePlan(
+        await invoke<unknown>(
+          "create_codex_provider_upsert_plan",
+          checkedDraft !== undefined
+            ? { request: checkedRequest, requestHeaderDraft: checkedDraft }
+            : { request: checkedRequest },
+        ),
+      );
+    },
     createWorkBuddySubscriptionPlan: async (request) =>
       parseChangePlan(
         await invoke<unknown>("create_workbuddy_subscription_plan", {
@@ -164,16 +177,37 @@ export function createChangePlansPort(): ChangePlansPort {
         typeof input !== "object" ||
         input === null ||
         Array.isArray(input) ||
-        Object.keys(input).sort().join(",") !== "planDigest,planId" ||
+        !Object.prototype.hasOwnProperty.call(input, "planId") ||
+        !Object.prototype.hasOwnProperty.call(input, "planDigest") ||
+        Object.keys(input).some(
+          (key) =>
+            key !== "planId" &&
+            key !== "planDigest" &&
+            key !== "requestHeaderApproval",
+        ) ||
         !DIGEST.test(input.planDigest)
       ) {
         throw new Error("Change Plan Apply request is invalid");
       }
+      const planId = assertOpaqueId(input.planId, "Change Plan ID");
+      const approval =
+        input.requestHeaderApproval !== undefined
+          ? assertHeaderApply(input.requestHeaderApproval)
+          : undefined;
       return parseApplyChangePlanOutcome(
-        await invoke<unknown>("apply_change_plan", {
-          planId: assertOpaqueId(input.planId, "Change Plan ID"),
-          planDigest: input.planDigest,
-        }),
+        await invoke<unknown>(
+          "apply_change_plan",
+          approval !== undefined
+            ? {
+                planId,
+                planDigest: input.planDigest,
+                requestHeaderApproval: approval,
+              }
+            : {
+                planId,
+                planDigest: input.planDigest,
+              },
+        ),
       );
     },
     cancelChangeJob: async (jobId) =>

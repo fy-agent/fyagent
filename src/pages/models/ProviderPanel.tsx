@@ -51,6 +51,14 @@ import type {
   ProviderAppId,
   ProviderQuickSetupRequest,
 } from "../../shared/features/types";
+import {
+  parseHeaderError,
+  type HeaderApply,
+  type HeaderCredentialStore,
+  type HeaderDraft,
+  type HeaderError,
+  type HeaderSummary,
+} from "../../shared/features/provider-headers";
 import { Button } from "../../shared/ui/Button";
 import {
   Badge,
@@ -74,6 +82,22 @@ import {
 } from "./quickSetup";
 import { GroupedModelChips, ModelVendorIcon } from "./modelChips";
 import { ModelConnectivityTest } from "./ModelConnectivityTest";
+import { CodexDraftProbeDialog } from "./CodexDraftProbeDialog";
+import {
+  CustomHeadersSection,
+  type CustomHeadersLoadState,
+} from "./CustomHeadersSection";
+import {
+  buildHeaderDraft,
+  createEmptyHeaderRow,
+  describeHeaderError,
+  editableRowsFromSummary,
+  getOriginAuthorizationState,
+  isRowSensitive,
+  validateEditableHeaderRows,
+  type EditableHeaderRow,
+  type HeaderRowErrors,
+} from "./customHeadersState";
 import {
   ModelsPanelHeader,
   NoticeView,
@@ -143,6 +167,13 @@ const PROVIDER_DEFAULT_NAMES: Readonly<Record<ProviderAppId, string>> = {
   codex: "FyAgent Codex",
   grokbuild: "FyAgent Grok Build",
 };
+
+function isNativeOnlyUnavailableError(cause: unknown): boolean {
+  return (
+    cause instanceof Error &&
+    cause.message === "此操作仅在 FyAgent 桌面应用中可用"
+  );
+}
 
 export function ProviderPanel({
   app,
@@ -257,6 +288,41 @@ export function ProviderPanel({
     code: ChangePlanErrorCode;
     message?: string;
   } | null>(null);
+  const [headerSummary, setHeaderSummary] = useState<HeaderSummary | null>(
+    null,
+  );
+  const [headerLoadState, setHeaderLoadState] =
+    useState<CustomHeadersLoadState>("idle");
+  const [headerLoadError, setHeaderLoadError] = useState<HeaderError | null>(
+    null,
+  );
+  const [headerRows, setHeaderRows] = useState<EditableHeaderRow[]>([]);
+  const [headersDirty, setHeadersDirty] = useState(false);
+  const headersDirtyRef = useRef(false);
+  const [headerRowErrors, setHeaderRowErrors] = useState<
+    Record<string, HeaderRowErrors>
+  >({});
+  const [headerSummaryError, setHeaderSummaryError] = useState<string | null>(
+    null,
+  );
+  const [authorizedByRowId, setAuthorizedByRowId] = useState<
+    Record<string, string>
+  >({});
+  const [backendOriginRequiredRowIds, setBackendOriginRequiredRowIds] =
+    useState<ReadonlySet<string>>(() => new Set());
+  const [headerCredentialStore, setHeaderCredentialStore] =
+    useState<HeaderCredentialStore>("native");
+  const [retryingHeaderCredentials, setRetryingHeaderCredentials] =
+    useState(false);
+  const [forceExpandHeaders, setForceExpandHeaders] = useState(false);
+  const [codexHeaderDraft, setCodexHeaderDraft] = useState<HeaderDraft | null>(
+    null,
+  );
+  const [codexHeaderApplyBusy, setCodexHeaderApplyBusy] = useState(false);
+  const [codexHeaderApplyError, setCodexHeaderApplyError] =
+    useState<HeaderError | null>(null);
+  const headerLoadSeqRef = useRef(0);
+  const draftProbeOriginRef = useRef<HTMLElement | null>(null);
   const [saveCredentialError, setSaveCredentialError] =
     useState<CredentialChangePlanErrorCode | null>(null);
   const [saveFeedbackFocusTick, setSaveFeedbackFocusTick] = useState(0);
@@ -355,15 +421,191 @@ export function ProviderPanel({
     modelId !== committedSnapshot.modelId ||
     protocol !== committedSnapshot.protocol ||
     imageExtension !== committedSnapshot.imageExtension ||
-    websockets !== committedSnapshot.websockets;
+    websockets !== committedSnapshot.websockets ||
+    (app === "codex" && headersDirty);
+
+  const shouldIncludeHeaderDraft =
+    app === "codex" &&
+    headerLoadState !== "native_only" &&
+    (headersDirty || (headerSummary?.rules.length ?? 0) > 0);
+
+  const syncLoadedHeaderSummary = useCallback(
+    (
+      summary: HeaderSummary,
+      options?: {
+        readonly forceSyncRows?: boolean;
+        readonly shouldSyncRows?: () => boolean;
+      },
+    ) => {
+      setHeaderSummary(summary);
+      setHeaderLoadState("ready");
+      setHeaderLoadError(null);
+      const allowSync =
+        options?.shouldSyncRows !== undefined
+          ? options.shouldSyncRows()
+          : Boolean(options?.forceSyncRows || !headersDirtyRef.current);
+      if (allowSync) {
+        setHeaderRows(editableRowsFromSummary(summary));
+        headersDirtyRef.current = false;
+        setHeadersDirty(false);
+        setHeaderRowErrors({});
+        setHeaderSummaryError(null);
+        setAuthorizedByRowId({});
+        setBackendOriginRequiredRowIds(new Set());
+      }
+    },
+    [],
+  );
+
+  const applyHeaderSummaryLoadError = useCallback((cause: unknown) => {
+    if (isNativeOnlyUnavailableError(cause)) {
+      setHeaderSummary(null);
+      setHeaderLoadState("native_only");
+      setHeaderLoadError(null);
+      return;
+    }
+    setHeaderLoadState("error");
+    setHeaderLoadError(parseHeaderError(cause) ?? { code: "unknown" });
+  }, []);
+
+  const loadCodexHeaderSummary = useCallback(
+    async (options?: {
+      readonly forceSyncRows?: boolean;
+      readonly shouldSyncRows?: () => boolean;
+    }) => {
+      if (app !== "codex") return null;
+      const seq = ++headerLoadSeqRef.current;
+      if (mountedRef.current) {
+        setHeaderLoadState((current) =>
+          current === "ready" ? current : "loading",
+        );
+      }
+      try {
+        const summary =
+          await ports.providers.getProviderHeaderSummary(providerId);
+        if (!mountedRef.current || headerLoadSeqRef.current !== seq) {
+          return summary;
+        }
+        syncLoadedHeaderSummary(summary, options);
+        return summary;
+      } catch (cause) {
+        if (!mountedRef.current || headerLoadSeqRef.current !== seq) {
+          return null;
+        }
+        applyHeaderSummaryLoadError(cause);
+        return null;
+      }
+    },
+    [
+      app,
+      applyHeaderSummaryLoadError,
+      ports.providers,
+      providerId,
+      syncLoadedHeaderSummary,
+    ],
+  );
+
+  useEffect(() => {
+    if (app !== "codex" || !active) return;
+    const seq = ++headerLoadSeqRef.current;
+    let cancelled = false;
+    void ports.providers.getProviderHeaderSummary(providerId).then(
+      (summary) => {
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          headerLoadSeqRef.current !== seq
+        )
+          return;
+        syncLoadedHeaderSummary(summary);
+      },
+      (cause) => {
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          headerLoadSeqRef.current !== seq
+        )
+          return;
+        applyHeaderSummaryLoadError(cause);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    app,
+    active,
+    undoEpoch,
+    ports.providers,
+    providerId,
+    syncLoadedHeaderSummary,
+    applyHeaderSummaryLoadError,
+  ]);
+
+  const handleRetryHeaderCredentials = useCallback(async () => {
+    if (app !== "codex" || retryingHeaderCredentials) return;
+    setRetryingHeaderCredentials(true);
+    try {
+      const summary = await ports.providers.retryProviderHeaders();
+      if (!mountedRef.current) return;
+      setHeaderSummary(summary);
+      setHeaderLoadState("ready");
+      setHeaderLoadError(null);
+      if (!headersDirtyRef.current) {
+        setHeaderRows(editableRowsFromSummary(summary));
+        setHeaderRowErrors({});
+        setHeaderSummaryError(null);
+      } else {
+        const byId = new Map(summary.rules.map((rule) => [rule.id, rule]));
+        setHeaderRows((current) =>
+          current.map((row) => {
+            const refreshed = byId.get(row.id);
+            if (
+              !refreshed ||
+              row.sourceKind !== "credential" ||
+              refreshed.source.kind !== "credential"
+            ) {
+              return row;
+            }
+            return {
+              ...row,
+              refId: refreshed.source.refId,
+              boundRefId: refreshed.source.refId,
+              summaryState: refreshed.state,
+            };
+          }),
+        );
+      }
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      if (isNativeOnlyUnavailableError(cause)) {
+        setHeaderLoadState("native_only");
+        setHeaderLoadError(null);
+      } else {
+        setHeaderLoadState("error");
+        setHeaderLoadError(parseHeaderError(cause) ?? { code: "unknown" });
+      }
+    } finally {
+      if (mountedRef.current) setRetryingHeaderCredentials(false);
+    }
+  }, [app, ports.providers, retryingHeaderCredentials]);
 
   const clearPendingDirectWrite = () => {
     setSaveCredentialError(null);
-    if (!codexAutoJob && (codexSaveRequest || codexSavePlan || codexSavePreviewError)) {
+    if (
+      !codexAutoJob &&
+      (codexSaveRequest ||
+        codexSavePlan ||
+        codexSavePreviewError ||
+        codexHeaderDraft ||
+        codexHeaderApplyError)
+    ) {
       setCodexSaveRequest(null);
       setCodexWriteTargets([]);
       setCodexSavePlan(null);
       setCodexSavePreviewError(null);
+      setCodexHeaderDraft(null);
+      setCodexHeaderApplyError(null);
       writeLock.current = false;
     }
     if (!writesBlocked) {
@@ -371,6 +613,105 @@ export function ProviderPanel({
       setShowDirectDetails(false);
     }
   };
+
+  const applyBackendHeaderError = useCallback(
+    (error: HeaderError, currentRows: readonly EditableHeaderRow[]) => {
+      setForceExpandHeaders(true);
+      if (error.code === "origin_confirmation_required") {
+        setBackendOriginRequiredRowIds((prev) => {
+          const next = new Set(prev);
+          if (error.rowId) {
+            next.add(error.rowId);
+          } else {
+            for (const row of currentRows) {
+              if (isRowSensitive(row)) next.add(row.id);
+            }
+          }
+          return next;
+        });
+      }
+      if (error.rowId) {
+        const matchedRow = currentRows.find((item) => item.id === error.rowId);
+        const view = describeHeaderError(
+          error,
+          matchedRow?.name.trim() || undefined,
+        );
+        setHeaderRowErrors((current) => ({
+          ...current,
+          [error.rowId!]: {
+            ...current[error.rowId!],
+            general: view.description,
+          },
+        }));
+      }
+    },
+    [],
+  );
+
+  const focusHeaderRow = useCallback((rowId?: string) => {
+    if (!rowId || typeof document === "undefined") return;
+    const selector = `[data-header-row-id="${rowId}"]`;
+    const control = document.querySelector<HTMLElement>(selector);
+    if (control) focusControl(control);
+  }, []);
+
+  const markHeadersChanged = (
+    nextRows: readonly EditableHeaderRow[],
+    nextStore = headerCredentialStore,
+  ) => {
+    const nextDirty =
+      nextRows.length > 0 ||
+      (headerSummary?.rules.length ?? 0) > 0 ||
+      nextStore !== "native";
+    headersDirtyRef.current = nextDirty;
+    setHeadersDirty(nextDirty);
+    setHeaderRowErrors({});
+    setHeaderSummaryError(null);
+    clearPendingDirectWrite();
+    draftCommit.markDirty();
+  };
+
+  const validateAndBuildCodexHeaderDraft =
+    useCallback((): HeaderDraft | null => {
+      const validation = validateEditableHeaderRows(headerRows, {
+        savedOrigin: headerSummary?.origin ?? "",
+        currentBaseUrl: baseUrl,
+        authorizedByRowId,
+        backendRequiredRowIds: backendOriginRequiredRowIds,
+      });
+      if (!validation.ok) {
+        setHeaderRowErrors({ ...validation.rowErrors });
+        setHeaderSummaryError(validation.summaryError ?? null);
+        setForceExpandHeaders(true);
+        focusHeaderRow(validation.firstErrorRowId);
+        return null;
+      }
+      setHeaderRowErrors({});
+      setHeaderSummaryError(null);
+      const originState = getOriginAuthorizationState(
+        headerRows,
+        headerSummary?.origin ?? "",
+        baseUrl,
+        authorizedByRowId,
+        backendOriginRequiredRowIds,
+      );
+      return buildHeaderDraft({
+        providerId,
+        expectedVersion: headerSummary?.version ?? 0,
+        rows: headerRows,
+        authorizedForOrigin: originState.authorizedForOrigin,
+        credentialStore: headerCredentialStore,
+      });
+    }, [
+      authorizedByRowId,
+      backendOriginRequiredRowIds,
+      baseUrl,
+      focusHeaderRow,
+      headerCredentialStore,
+      headerRows,
+      headerSummary,
+      providerId,
+    ]);
 
   const setApiKey = (value: string) => {
     apiKeyRef.current = value;
@@ -433,6 +774,12 @@ export function ProviderPanel({
     setCodexSavePlan(null);
     setCodexAutoJob(null);
     setCodexSavePreviewError(null);
+    setCodexHeaderDraft(null);
+    setCodexHeaderApplyError(null);
+    setAuthorizedByRowId({});
+    setBackendOriginRequiredRowIds(new Set());
+    setHeaderRowErrors({});
+    setHeaderSummaryError(null);
     clearPendingDirectWrite();
     draftCommit.markDirty();
   };
@@ -461,6 +808,12 @@ export function ProviderPanel({
       setErrors((current) => ({ ...current, apiKey: credentialError }));
       return;
     }
+    let headerDraft: HeaderDraft | undefined;
+    if (shouldIncludeHeaderDraft) {
+      const built = validateAndBuildCodexHeaderDraft();
+      if (!built) return;
+      headerDraft = built;
+    }
     setFetchBusy(true);
     setErrors((current) => ({
       ...current,
@@ -468,10 +821,16 @@ export function ProviderPanel({
       apiKey: undefined,
     }));
     try {
-      const models = await ports.providers.fetchModels(
-        baseUrl.trim(),
-        apiKeyRef.current.trim(),
-      );
+      const models = headerDraft
+        ? await ports.providers.fetchModels(
+            baseUrl.trim(),
+            apiKeyRef.current.trim(),
+            { requestHeaderDraft: headerDraft },
+          )
+        : await ports.providers.fetchModels(
+            baseUrl.trim(),
+            apiKeyRef.current.trim(),
+          );
       if (!mountedRef.current) return;
       const ids = models.map((model) => model.id);
       const nextOwned: Record<string, string> = {};
@@ -480,13 +839,37 @@ export function ProviderPanel({
       }
       setOwnedByById((current) => ({ ...current, ...nextOwned }));
       setFetchedModelIds((current) => addUniqueModelIds(current, ids));
-    } catch {
-      if (mountedRef.current) {
+      if (headerDraft) {
         setNotice({
-          tone: "error",
-          title: "模型读取失败",
-          description: "请检查地址、凭据和服务状态后重试。",
+          tone: "info",
+          title: "已使用当前草稿请求头拉取模型",
+          description: "模型列表仅用于当前草稿试调，尚未保存配置。",
         });
+      }
+    } catch (cause) {
+      if (mountedRef.current) {
+        const headerError = parseHeaderError(cause);
+        if (headerError) {
+          applyBackendHeaderError(headerError, headerRows);
+          const matchedRow = headerError.rowId
+            ? headerRows.find((item) => item.id === headerError.rowId)
+            : undefined;
+          const view = describeHeaderError(
+            headerError,
+            matchedRow?.name.trim() || undefined,
+          );
+          setNotice({
+            tone: "error",
+            title: view.title,
+            description: view.description,
+          });
+        } else {
+          setNotice({
+            tone: "error",
+            title: "模型读取失败",
+            description: "请检查地址、凭据和服务状态后重试。",
+          });
+        }
       }
     } finally {
       if (mountedRef.current) setFetchBusy(false);
@@ -567,6 +950,12 @@ export function ProviderPanel({
     setSaveCredentialError(null);
     const targets = summaryQuery.data?.writeTargets ?? [];
     if (app !== "claude" && targets.length === 0) return;
+    let headerDraft: HeaderDraft | undefined;
+    if (shouldIncludeHeaderDraft) {
+      const built = validateAndBuildCodexHeaderDraft();
+      if (!built) return;
+      headerDraft = built;
+    }
     const request = buildQuickSetupRequest(
       app,
       validated.value,
@@ -585,7 +974,7 @@ export function ProviderPanel({
     };
     if (app === "codex") {
       setCodexWriteTargets(targets);
-      void submit(request, revision, scopeKey);
+      void submit(request, revision, scopeKey, headerDraft);
     } else if (app === "claude") {
       void saveClaude(request, revision, scopeKey);
     } else {
@@ -813,6 +1202,7 @@ export function ProviderPanel({
     request: ProviderQuickSetupRequest,
     submittedRevision: number,
     submittedScopeKey: string,
+    headerDraft?: HeaderDraft,
   ) => {
     if (writeLock.current || writesBlocked) return;
     writeLock.current = true;
@@ -828,23 +1218,50 @@ export function ProviderPanel({
       submittedRevisionRef.current = submittedRevision;
       submittedScopeKeyRef.current = submittedScopeKey;
       setCodexSavePreviewError(null);
+      setCodexHeaderApplyError(null);
       setCodexAutoJob(null);
       let nextPlan: ChangePlan;
       try {
-        nextPlan =
-          await ports.changePlans.createCodexProviderUpsertPlan(request);
+        nextPlan = headerDraft
+          ? await ports.changePlans.createCodexProviderUpsertPlan(
+              request,
+              headerDraft,
+            )
+          : await ports.changePlans.createCodexProviderUpsertPlan(request);
       } catch (cause) {
-        const code = changePlanErrorCode(cause);
+        const headerError = parseHeaderError(cause);
         writeLock.current = false;
         if (mountedRef.current) {
           setBusy(false);
+          if (headerError) {
+            applyBackendHeaderError(headerError, headerRows);
+            const matchedRow = headerError.rowId
+              ? headerRows.find((item) => item.id === headerError.rowId)
+              : undefined;
+            const view = describeHeaderError(
+              headerError,
+              matchedRow?.name.trim() || undefined,
+            );
+            setCodexSaveRequest(null);
+            setCodexSavePlan(null);
+            setCodexHeaderDraft(null);
+            setNotice({
+              tone: "error",
+              title: view.title,
+              description: view.description,
+            });
+            return;
+          }
+          const code = changePlanErrorCode(cause);
           if (isCredentialChangePlanErrorCode(code)) {
             setCodexSaveRequest(null);
             setCodexSavePlan(null);
+            setCodexHeaderDraft(null);
             setCodexSavePreviewError(null);
             presentCredentialError(code);
           } else {
             setCodexSaveRequest(request);
+            setCodexHeaderDraft(headerDraft ?? null);
             setCodexSavePlan(null);
             setCodexSavePreviewError({ code });
           }
@@ -858,6 +1275,14 @@ export function ProviderPanel({
       setWarningCodes(
         sanitizeWarningCodes(nextPlan.risks.map((risk) => risk.code)),
       );
+      if (headerDraft || nextPlan.requestHeaderPreview) {
+        setCodexSaveRequest(request);
+        setCodexHeaderDraft(headerDraft ?? null);
+        setCodexSavePlan(nextPlan);
+        setCodexHeaderApplyError(null);
+        setBusy(false);
+        return;
+      }
       if (nextPlan.status === "ready" && !hasElevatedPlanRisk(nextPlan)) {
         let outcome: Awaited<
           ReturnType<typeof ports.changePlans.applyChangePlan>
@@ -1101,9 +1526,107 @@ export function ProviderPanel({
     setCodexSavePlan(null);
     setCodexAutoJob(null);
     setCodexSavePreviewError(null);
+    setCodexHeaderDraft(null);
+    setCodexHeaderApplyBusy(false);
+    setCodexHeaderApplyError(null);
     writeLock.current = false;
     if (mountedRef.current) setBusy(false);
   }, []);
+
+  const handleRefreshCodexHeaderPreview = useCallback(async () => {
+    if (
+      app !== "codex" ||
+      !codexSaveRequest ||
+      !codexHeaderDraft ||
+      codexHeaderApplyBusy ||
+      writesBlocked
+    ) {
+      return;
+    }
+    setCodexHeaderApplyBusy(true);
+    setCodexHeaderApplyError(null);
+    try {
+      const refreshedPlan =
+        await ports.changePlans.createCodexProviderUpsertPlan(
+          codexSaveRequest,
+          codexHeaderDraft,
+        );
+      if (!mountedRef.current) return;
+      setCodexSavePlan(refreshedPlan);
+      setWarningCodes(
+        sanitizeWarningCodes(refreshedPlan.risks.map((risk) => risk.code)),
+      );
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      const headerError = parseHeaderError(cause);
+      if (headerError) {
+        applyBackendHeaderError(headerError, headerRows);
+        setCodexHeaderApplyError(headerError);
+      } else {
+        const code = changePlanErrorCode(cause);
+        if (isCredentialChangePlanErrorCode(code)) {
+          handleCodexSaveDismiss();
+          presentCredentialError(code);
+        } else {
+          setCodexHeaderApplyError({ code });
+        }
+      }
+    } finally {
+      if (mountedRef.current) setCodexHeaderApplyBusy(false);
+    }
+  }, [
+    app,
+    applyBackendHeaderError,
+    codexHeaderApplyBusy,
+    codexHeaderDraft,
+    codexSaveRequest,
+    handleCodexSaveDismiss,
+    headerRows,
+    ports.changePlans,
+    presentCredentialError,
+    writesBlocked,
+  ]);
+
+  const handleRecheckUnknownHeaders = useCallback(async () => {
+    if (app !== "codex" || codexHeaderApplyBusy) return;
+    setCodexHeaderApplyBusy(true);
+    try {
+      const [summaryRes, headerRes] = await Promise.all([
+        summaryQuery.refetch().catch(() => null),
+        loadCodexHeaderSummary({ forceSyncRows: false }),
+      ]);
+      if (!mountedRef.current) return;
+      const summaryOk =
+        summaryRes !== null &&
+        !summaryRes.isError &&
+        summaryRes.data !== undefined &&
+        summaryRes.data.live?.state !== "unreadable";
+      if (summaryOk && headerRes !== null) {
+        onRecoverWrites(app);
+        handleCodexSaveDismiss();
+        setNotice({
+          tone: "info",
+          title: "已重新读取当前配置",
+          description: "当前表单草稿已保留，请核对最新配置后再决定是否保存。",
+        });
+      } else {
+        setNotice({
+          tone: "warning",
+          title: "暂时无法确认当前配置",
+          description: "请稍后重试或重新打开页面核对配置。",
+        });
+      }
+    } finally {
+      if (mountedRef.current) setCodexHeaderApplyBusy(false);
+    }
+  }, [
+    app,
+    codexHeaderApplyBusy,
+    handleCodexSaveDismiss,
+    loadCodexHeaderSummary,
+    onRecoverWrites,
+    summaryQuery,
+  ]);
 
   const handleCodexSavePlanChange = useCallback((plan: ChangePlan | null) => {
     setCodexSavePlan(plan);
@@ -1192,6 +1715,22 @@ export function ProviderPanel({
           setErrors({});
           setRequiresFreshKey(false);
           clearApiKey();
+          if (app === "codex" && headerLoadState !== "native_only") {
+            const refreshedHeaders = await loadCodexHeaderSummary({
+              shouldSyncRows: () =>
+                currentScopeKey() === submittedScopeKey &&
+                draftCommit.isCurrentRevision(submittedRevision),
+            });
+            if (!mountedRef.current) return;
+            if (refreshedHeaders === null && headersDirtyRef.current) {
+              setNotice({
+                tone: "warning",
+                title: "模型设置已保存，自定义请求头状态待重新读取",
+                description: "请点击自定义请求头中的「重新读取」确认最新状态。",
+              });
+              return;
+            }
+          }
         }
         setNotice({
           tone: job.status === "warning" ? "warning" : "info",
@@ -1207,6 +1746,8 @@ export function ProviderPanel({
       app,
       currentScopeKey,
       draftCommit,
+      headerLoadState,
+      loadCodexHeaderSummary,
       onBlockWrites,
       ports,
       providerId,
@@ -1214,6 +1755,108 @@ export function ProviderPanel({
       setCommittedSnapshot,
       summaryQuery,
       refreshProviderModes,
+    ],
+  );
+
+  const handleConfirmWithHeaderApproval = useCallback(
+    async (approval: HeaderApply) => {
+      if (
+        app !== "codex" ||
+        !codexSavePlan ||
+        !codexSaveRequest ||
+        codexHeaderApplyBusy ||
+        writesBlocked
+      ) {
+        return;
+      }
+      setCodexHeaderApplyBusy(true);
+      setCodexHeaderApplyError(null);
+      setNotice(null);
+      try {
+        const outcome = await ports.changePlans.applyChangePlan({
+          planId: codexSavePlan.planId,
+          planDigest: codexSavePlan.planDigest,
+          requestHeaderApproval: approval,
+        });
+        if (!mountedRef.current) return;
+        if (outcome.kind === "rejected") {
+          if (isCredentialChangePlanErrorCode(outcome.errorCode)) {
+            handleCodexSaveDismiss();
+            presentCredentialError(outcome.errorCode);
+          } else {
+            const mappedCode =
+              outcome.errorCode === "expired"
+                ? "preview_expired"
+                : outcome.errorCode === "stale" ||
+                    outcome.errorCode === "consumed" ||
+                    outcome.errorCode === "invalid_digest" ||
+                    outcome.errorCode === "plan_not_found"
+                  ? "stale"
+                  : outcome.errorCode;
+            setCodexHeaderApplyError({ code: mappedCode });
+          }
+          return;
+        }
+        let finalJob = outcome.job;
+        try {
+          finalJob = await ports.changePlans.getChangeJob(outcome.job.jobId);
+        } catch {
+          // Retain the admitted job snapshot when status readback fails.
+        }
+        const unconfirmed = hasUnconfirmedAuthority(finalJob);
+        if (unconfirmed) {
+          onBlockWrites(app);
+        }
+        if (!mountedRef.current) return;
+        const consumedPlan: ChangePlan = {
+          ...codexSavePlan,
+          status: "consumed",
+        };
+        if (
+          !isActiveJobStatus(finalJob.status) &&
+          finalJob.status === "succeeded" &&
+          !unconfirmed
+        ) {
+          setCodexSaveRequest(null);
+          setCodexSavePlan(null);
+          setCodexHeaderDraft(null);
+          setCodexHeaderApplyError(null);
+          handleCodexSaveTerminal(finalJob);
+          return;
+        }
+        setCodexSavePlan(consumedPlan);
+        setCodexAutoJob(finalJob);
+      } catch (cause) {
+        if (!mountedRef.current) return;
+        const headerError = parseHeaderError(cause);
+        if (headerError) {
+          if (headerError.code === "unknown") {
+            onBlockWrites(app);
+          } else {
+            applyBackendHeaderError(headerError, headerRows);
+          }
+          setCodexHeaderApplyError(headerError);
+        } else {
+          onBlockWrites(app);
+          setCodexHeaderApplyError({ code: "unknown" });
+        }
+      } finally {
+        if (mountedRef.current) setCodexHeaderApplyBusy(false);
+      }
+    },
+    [
+      app,
+      applyBackendHeaderError,
+      codexHeaderApplyBusy,
+      codexSavePlan,
+      codexSaveRequest,
+      handleCodexSaveDismiss,
+      handleCodexSaveTerminal,
+      headerRows,
+      onBlockWrites,
+      ports.changePlans,
+      presentCredentialError,
+      writesBlocked,
     ],
   );
 
@@ -1361,8 +2004,16 @@ export function ProviderPanel({
             initialJob={codexAutoJob}
             writeTargets={codexWriteTargets}
             request={codexSaveRequest}
+            requestHeaderDraft={codexHeaderDraft}
             plan={codexSavePlan}
             previewError={codexSavePreviewError}
+            headerApplyBusy={codexHeaderApplyBusy}
+            headerApplyError={codexHeaderApplyError}
+            onRefreshHeaderPreview={() =>
+              void handleRefreshCodexHeaderPreview()
+            }
+            onConfirmWithHeaderApproval={handleConfirmWithHeaderApproval}
+            onRecheckUnknownHeaders={() => void handleRecheckUnknownHeaders()}
             onApplyError={(code) => {
               if (isCredentialChangePlanErrorCode(code)) {
                 handleCodexSaveDismiss();
@@ -1906,6 +2557,164 @@ export function ProviderPanel({
                 </div>
               </div>
             )}
+            <CustomHeadersSection
+              app={app}
+              baseUrl={baseUrl}
+              rows={headerRows}
+              summaryOrigin={headerSummary?.origin ?? ""}
+              loadState={headerLoadState}
+              loadError={headerLoadError}
+              rowErrors={headerRowErrors}
+              summaryError={headerSummaryError}
+              authorizedByRowId={authorizedByRowId}
+              backendOriginRequiredRowIds={backendOriginRequiredRowIds}
+              credentialStore={headerCredentialStore}
+              disabled={
+                busy ||
+                fetchBusy ||
+                probeBusy ||
+                writesBlocked ||
+                codexHeaderApplyBusy ||
+                Boolean(codexSaveRequest || codexSavePlan)
+              }
+              retryingCredentials={retryingHeaderCredentials}
+              forceExpanded={forceExpandHeaders}
+              draftTrialSlot={
+                app === "codex" && headerLoadState !== "native_only" ? (
+                  <CodexDraftProbeDialog
+                    originRef={draftProbeOriginRef}
+                    baseUrl={baseUrl}
+                    modelId={modelId}
+                    protocolLabel={API_PROTOCOL_LABELS[protocol]}
+                    rows={headerRows}
+                    disabled={
+                      busy ||
+                      fetchBusy ||
+                      probeBusy ||
+                      writesBlocked ||
+                      restrictedPlan ||
+                      Boolean(codexSaveRequest || codexSavePlan)
+                    }
+                    resetVersion={draftCommit.resetVersion}
+                    onPrepare={() => {
+                      if (restrictedPlan) return false;
+                      if (!isHttpUrl(baseUrl.trim())) {
+                        setErrors((current) => ({
+                          ...current,
+                          baseUrl: invalidBaseUrlMessage(app),
+                        }));
+                        baseUrlInputRef.current?.focus();
+                        return false;
+                      }
+                      if (
+                        !apiKeyRef.current.trim() &&
+                        !canRetainCodexCredential
+                      ) {
+                        setErrors((current) => ({
+                          ...current,
+                          apiKey: "请输入 API Key",
+                        }));
+                        apiKeyInputRef.current?.focus();
+                        return false;
+                      }
+                      const credError = providerApiCredentialError(
+                        baseUrl,
+                        apiKeyRef.current,
+                        protocol,
+                      );
+                      if (credError) {
+                        setErrors((current) => ({
+                          ...current,
+                          apiKey: credError,
+                        }));
+                        return false;
+                      }
+                      if (!modelId.trim()) {
+                        setErrors((current) => ({
+                          ...current,
+                          modelId: "请输入模型 ID",
+                        }));
+                        modelIdInputRef.current?.focus();
+                        return false;
+                      }
+                      return validateAndBuildCodexHeaderDraft() !== null;
+                    }}
+                    onProbe={async () => {
+                      const draft = validateAndBuildCodexHeaderDraft();
+                      if (!draft) {
+                        throw new Error("Provider header draft is invalid");
+                      }
+                      return ports.providers.probeCodexDraft({
+                        baseUrl: baseUrl.trim(),
+                        apiKey: apiKeyRef.current.trim(),
+                        modelId: modelId.trim(),
+                        protocol: protocol === "chat" ? "chat" : "responses",
+                        requestHeaderDraft: draft,
+                      });
+                    }}
+                    onHeaderError={(error) =>
+                      applyBackendHeaderError(error, headerRows)
+                    }
+                  />
+                ) : null
+              }
+              onAddRow={() => {
+                const nextRows = [
+                  ...headerRows,
+                  createEmptyHeaderRow(headerRows.map((item) => item.id)),
+                ];
+                setHeaderRows(nextRows);
+                markHeadersChanged(nextRows);
+              }}
+              onUpdateRow={(updated) => {
+                const nextRows = headerRows.map((item) =>
+                  item.id === updated.id ? updated : item,
+                );
+                setHeaderRows(nextRows);
+                markHeadersChanged(nextRows);
+              }}
+              onRemoveRow={(rowId) => {
+                const nextRows = headerRows.filter((item) => item.id !== rowId);
+                setHeaderRows(nextRows);
+                setAuthorizedByRowId((current) => {
+                  const copy = { ...current };
+                  delete copy[rowId];
+                  return copy;
+                });
+                setBackendOriginRequiredRowIds((current) => {
+                  if (!current.has(rowId)) return current;
+                  const next = new Set(current);
+                  next.delete(rowId);
+                  return next;
+                });
+                markHeadersChanged(nextRows);
+              }}
+              onToggleOriginAuth={(rowId, origin, authorized) => {
+                setAuthorizedByRowId((current) => {
+                  const next = { ...current };
+                  if (authorized) next[rowId] = origin;
+                  else delete next[rowId];
+                  return next;
+                });
+                setHeaderRowErrors((current) => {
+                  if (!current[rowId]) return current;
+                  const copy = { ...current };
+                  delete copy[rowId];
+                  return copy;
+                });
+                setHeaderSummaryError(null);
+                clearPendingDirectWrite();
+                draftCommit.markDirty();
+              }}
+              onCredentialStoreChange={(store) => {
+                setHeaderCredentialStore(store);
+                markHeadersChanged(headerRows, store);
+              }}
+              onReload={() =>
+                void loadCodexHeaderSummary({ forceSyncRows: false })
+              }
+              onRetryCredentials={() => void handleRetryHeaderCredentials()}
+            />
           </div>
         </section>
 
