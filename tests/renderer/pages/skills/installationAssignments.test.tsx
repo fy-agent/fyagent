@@ -148,3 +148,67 @@ it("首目标安装返回后来源版本变化，停止追加并要求重新核�
   expect(assign).not.toHaveBeenCalled();
   expect(ports.skills.toggleApp).not.toHaveBeenCalled();
 });
+
+it("安装回执与原生观察的路径和时间不同，核对独立身份后使用新观测版本", async () => {
+  const { skill, install, assign, start } = setup();
+  install.mockImplementation(async () => {
+    const prior = {
+      ...skill,
+      sourceRevision: undefined,
+      installedAt: 10,
+      updatedAt: 0,
+    };
+    skill.installedAt = 0;
+    skill.updatedAt = 11;
+    skill.path = "/fixture/alpha";
+    return [prior];
+  });
+  assign.mockImplementation(async (_, args) => {
+    skill.apps.claude = true;
+    return {
+      operationId: args.operationId,
+      contractVersion: 2,
+      snapshotId: "77777777-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+      submittedCount: 1,
+      confirmedNetChangedCount: 1,
+      pendingVerificationCount: 0,
+      conflictCount: 0,
+      failedCount: 0,
+      items: [{ id: "alpha", status: "confirmed" }],
+    };
+  });
+  await start();
+  expect(assign).toHaveBeenCalledWith(
+    "skill.bulk",
+    expect.objectContaining({
+      expectedIdentities: {
+        alpha: expect.objectContaining({
+          path: "/fixture/alpha",
+          installedAt: 0,
+          updatedAt: 11,
+          sourceRevision: skill.sourceRevision,
+        }),
+      },
+    }),
+  );
+  expect(
+    await screen.findByText(/已安装到 WorkBuddy、Claude Code/),
+  ).toBeVisible();
+});
+
+it.each(["contentHash", "directory", "name", "path"] as const)(
+  "安装回执 %s 漂移不能使用另一个同 ID 的 Skill",
+  async (field) => {
+    const { ports, skill, install, assign, start } = setup();
+    skill.path = "/fixture/alpha";
+    install.mockImplementation(async () => {
+      const prior = { ...skill, sourceRevision: undefined };
+      skill[field] = "other";
+      return [prior];
+    });
+    await start();
+    expect(await screen.findByText(/未完成：Claude Code/)).toBeVisible();
+    expect(assign).not.toHaveBeenCalled();
+    expect(ports.skills.toggleApp).not.toHaveBeenCalled();
+  },
+);
