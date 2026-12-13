@@ -1035,3 +1035,76 @@ fn missing_gemini_target_does_not_commit_an_implicit_mcp_preference() {
     assert_eq!(snapshot_ids(), before);
     assert!(!crate::gemini_config::get_gemini_dir().exists());
 }
+
+#[test]
+#[serial_test::serial]
+fn assignment_undo_rejects_another_external_edit_on_a_confirmed_path() {
+    use super::bulk_assignment::McpAssignmentDomain;
+    use crate::services::change_snapshot::undo;
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# baseline\n");
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    McpService::toggle_target(&state, "managed", Codex, true).unwrap();
+    let id = snapshot_ids()[0].clone();
+    let domain = McpAssignmentDomain(&state);
+    let written = fs::read_to_string(&path).unwrap();
+    seed(&path, &format!("{written}\n# first change\n"));
+    let conflict = undo(&id, false, None, &domain).unwrap();
+    assert_eq!(conflict.status, "conflict");
+    let second = format!("{written}\n# first change\n# second change\n");
+    seed(&path, &second);
+    assert_eq!(
+        undo(&id, true, Some(&conflict.conflict_paths), &domain)
+            .unwrap()
+            .status,
+        "conflict"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), second);
+    assert!(
+        state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn assignment_undo_never_erases_a_newer_toggle_with_identical_bytes() {
+    use super::bulk_assignment::McpAssignmentDomain;
+    use crate::services::change_snapshot::undo;
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "");
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    McpService::toggle_target(&state, "managed", Codex, true).unwrap();
+    let id = snapshot_ids()[0].clone();
+    let written = fs::read(&path).unwrap();
+    McpService::toggle_target(&state, "managed", Codex, false).unwrap();
+    McpService::toggle_target(&state, "managed", Codex, true).unwrap();
+    assert_eq!(written, fs::read(&path).unwrap());
+    assert_eq!(
+        undo(&id, false, None, &McpAssignmentDomain(&state))
+            .unwrap()
+            .status,
+        "conflict"
+    );
+    assert_eq!(fs::read(path).unwrap(), written);
+    assert!(
+        state
+            .db
+            .get_mcp_server("managed")
+            .unwrap()
+            .unwrap()
+            .apps
+            .codex
+    );
+}
