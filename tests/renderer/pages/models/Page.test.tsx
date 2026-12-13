@@ -603,7 +603,7 @@ describe("Models page", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders the exact selector order, local decorative icons, and Claude Code default", () => {
+  it("renders the exact selector order, local decorative icons, and Claude Code default", async () => {
     const ports = createBrowserFeaturePorts();
     renderPage(ports);
 
@@ -651,8 +651,9 @@ describe("Models page", () => {
       "aria-current",
       "true",
     );
+    await act(() => vi.dynamicImportSettled());
     expect(
-      screen.getByRole("region", { name: "Claude Code 模型配置" }),
+      await screen.findByRole("region", { name: "Claude Code 模型配置" }),
     ).toBeVisible();
 
     fireEvent.click(screen.getByTestId("model-target-qoderwork"));
@@ -660,7 +661,8 @@ describe("Models page", () => {
       "aria-current",
       "true",
     );
-    const qoderRegion = screen.getByRole("region", {
+    await act(() => vi.dynamicImportSettled());
+    const qoderRegion = await screen.findByRole("region", {
       name: "QoderWork CN 模型设置",
     });
     expect(qoderRegion).toBeVisible();
