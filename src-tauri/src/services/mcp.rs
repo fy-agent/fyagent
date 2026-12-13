@@ -1,7 +1,8 @@
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 
-use super::change_snapshot::{config_write::UserConfigWrite, SnapshotDraft};
+use super::batch_toggle::recorded::pending_mcp_entries;
+use super::change_snapshot::{assignment_lease, config_write::UserConfigWrite, SnapshotDraft};
 use crate::app_config::{AppType, McpServer, McpTargetId};
 use crate::error::AppError;
 use crate::mcp;
@@ -293,7 +294,19 @@ impl McpService {
     fn import_source(state: &AppState, target: McpTargetId) -> Result<McpImportCounts, AppError> {
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(target.as_str()));
+        let _lease = assignment_lease()?;
         let (servers, implicit_http) = Self::read_target(target)?;
+        if !pending_mcp_entries(
+            &state.db,
+            target,
+            servers.values().map(|server| server.id.as_str()),
+        )?
+        .is_empty()
+        {
+            return Err(AppError::Conflict(
+                "此来源有待核对的更改，请核对后再导入。".into(),
+            ));
+        }
         let imported = servers.into_values().collect::<Vec<_>>();
         state
             .db
@@ -390,10 +403,8 @@ impl McpService {
             );
             // A read failure after accepted transactions must not erase their
             // counts or prevent other targets from being attempted.
-            let failures = match Self::get_all_servers(state) {
-                Ok(servers) => Self::project_servers_to_target_failures(&servers, &target, true),
-                Err(error) => vec![(None, error)],
-            };
+            let failures = Self::project_servers_to_target_failures(state, &target, true)
+                .unwrap_or_else(|error| vec![(None, error)]);
             for (server_id, error) in failures {
                 let reason = match error {
                     AppError::Io { .. } | AppError::IoContext { .. } => "io_failed",
@@ -444,8 +455,7 @@ impl McpService {
                     state.proxy_service.lock_switch_for_app(target.as_str()),
                 )
             });
-            let result = Self::get_all_servers(state)
-                .and_then(|servers| Self::project_servers_to_target(&servers, &target));
+            let result = Self::project_servers_to_target(state, &target);
             if let Err(err) = result {
                 log::warn!("同步 MCP 到 {target:?} 失败: {err}");
                 failures.push(format!("{}: {err}", target.as_str()));
@@ -475,22 +485,15 @@ impl McpService {
         state: &AppState,
         app: &AppType,
     ) -> Result<(), AppError> {
-        let servers = Self::get_all_servers(state)?;
         match McpTargetId::try_from(app) {
-            Ok(target) => Self::project_servers_to_target(&servers, &target),
+            Ok(target) => Self::project_servers_to_target(state, &target),
             Err(_) => Ok(()),
         }
     }
 
-    fn project_servers_to_target(
-        servers: &IndexMap<String, McpServer>,
-        target: &McpTargetId,
-    ) -> Result<(), AppError> {
-        if *target == McpTargetId::Claude {
-            return crate::claude_mcp::sync_collection(servers);
-        }
+    fn project_servers_to_target(state: &AppState, target: &McpTargetId) -> Result<(), AppError> {
         let mut failures: IndexMap<String, Vec<String>> = IndexMap::new();
-        for (server_id, error) in Self::project_servers_to_target_failures(servers, target, false) {
+        for (server_id, error) in Self::project_servers_to_target_failures(state, target, false)? {
             failures
                 .entry(error.to_string())
                 .or_default()
@@ -513,18 +516,33 @@ impl McpService {
     // Retain individual errors for import reporting; the sync compatibility
     // wrapper above keeps its existing aggregated native error contract.
     fn project_servers_to_target_failures(
-        servers: &IndexMap<String, McpServer>,
+        state: &AppState,
         target: &McpTargetId,
         after_import: bool,
-    ) -> Vec<(Option<String>, AppError)> {
+    ) -> Result<Vec<(Option<String>, AppError)>, AppError> {
+        // Each source transaction and later projection has its own lease.
+        // Reload the catalogue only after reacquiring both locks.
+        let _lease = assignment_lease()?;
+        let servers = Self::get_all_servers(state)?;
+        let blocked = pending_mcp_entries(
+            &state.db,
+            *target,
+            servers.values().map(|server| server.id.as_str()),
+        )?;
+        let unresolved = || AppError::Conflict("有更改尚未核对，请核对后再同步。".into());
         if *target == McpTargetId::Claude {
-            return crate::claude_mcp::sync_collection(servers)
-                .err()
-                .map(|error| vec![(None, error)])
-                .unwrap_or_default();
+            if !blocked.is_empty() {
+                return Err(unresolved());
+            }
+            crate::claude_mcp::sync_collection(&servers)?;
+            return Ok(Vec::new());
         }
         let mut failures = Vec::new();
         for server in servers.values() {
+            if blocked.contains(server.id.as_str()) {
+                failures.push((Some(server.id.clone()), unresolved()));
+                continue;
+            }
             let result = if !server.apps.is_enabled_for_target(target) {
                 Self::remove_server_from_target(&server.id, target)
             } else if after_import && *target == McpTargetId::Hermes {
@@ -536,7 +554,7 @@ impl McpService {
                 failures.push((Some(server.id.clone()), error));
             }
         }
-        failures
+        Ok(failures)
     }
 
     // ========================================================================

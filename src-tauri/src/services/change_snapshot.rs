@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 pub(crate) mod byok;
 mod config_head;
+pub(crate) use config_head::pending_mcp_heads;
 pub(crate) mod config_write;
 mod file_changes;
 mod legacy_cleanup;

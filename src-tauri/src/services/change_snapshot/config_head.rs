@@ -73,27 +73,62 @@ fn save(db: &Connection, cipher: &Cipher, slot: &[u8], head: Head) -> Result<(),
     Ok(())
 }
 
+fn slot(database: &str, domain: &str, key: &str) -> Result<[u8; 32], AppError> {
+    let input =
+        serde_json::to_vec(&("config-slot/v1", database, domain, key)).map_err(|_| invalid())?;
+    Ok(Sha256::digest(input).into())
+}
+
+fn with_heads<T: Default>(
+    run: impl FnOnce(&Connection, &Cipher) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    as_user(|| {
+        let Some(db) = storage::reader(&storage::directory())? else {
+            return Ok(T::default());
+        };
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='config_heads')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(T::default());
+        }
+        run(&db, &Cipher::load(&db)?)
+    })
+}
+
+// Read a complete target with one local history connection. Only an
+// authenticated unresolved head can be skipped individually. Store errors
+// fail the entire projection before any file is opened for writing.
+pub(crate) fn pending_mcp_heads<'a>(
+    db: &crate::database::Database,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<std::collections::HashSet<&'a str>, AppError> {
+    let database = super::business_database_identity(db)?;
+    with_heads(|conn, cipher| {
+        let mut blocked = std::collections::HashSet::new();
+        for id in ids {
+            let key = cipher.operation_binding(&slot(&database, "mcp", id)?);
+            match current(conn, cipher, &key) {
+                Ok(_) => (),
+                Err(AppError::Conflict(_)) => {
+                    blocked.insert(id);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(blocked)
+    })
+}
+
 impl Baseline {
     pub(super) fn load(database: &str, domain: &str, key: &str) -> Result<Self, AppError> {
         // A restore or first generation allocation must not hide an unresolved
         // file mutation. The ticket also binds the current DB incarnation.
-        let input = serde_json::to_vec(&("config-slot/v1", database, domain, key))
-            .map_err(|_| invalid())?;
-        let slot: [u8; 32] = Sha256::digest(input).into();
-        let previous = as_user(|| {
-            let Some(db) = storage::reader(&storage::directory())? else {
-                return Ok(None);
-            };
-            let exists: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='config_heads')",
-                [], |row| row.get(0)
-            )?;
-            if !exists {
-                return Ok(None);
-            }
-            let cipher = Cipher::load(&db)?;
-            current(&db, &cipher, &cipher.operation_binding(&slot))
-        })?;
+        let slot = slot(database, domain, key)?;
+        let previous =
+            with_heads(|db, cipher| current(db, cipher, &cipher.operation_binding(&slot)))?;
         Ok(Self { slot, previous })
     }
 

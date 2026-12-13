@@ -55,6 +55,54 @@ pub(crate) enum AssignmentTarget<'a> {
     },
 }
 
+fn pending_proofs(
+    db: &Database,
+    skill: bool,
+    reserving: Option<&str>,
+) -> Result<Vec<(String, Proof)>, AppError> {
+    let mut proofs = Vec::new();
+    for id in change_snapshot::pending_assignment_ids()? {
+        if reserving == Some(id.as_str()) {
+            continue;
+        }
+        let receipt = receipts::lookup_operation(&id)?.ok_or_else(invalid)?;
+        if receipt.state != ItemState::PendingVerification
+            || (receipt.target_id == "skill.bulk") != skill
+        {
+            continue;
+        }
+        let proof = receipt.assignment.ok_or_else(invalid)?;
+        if proof.database != database_scope(db, &id)? {
+            continue;
+        }
+        proofs.push((id, proof));
+    }
+    Ok(proofs)
+}
+
+pub(crate) fn pending_mcp_entries<'a>(
+    db: &Database,
+    target: McpTargetId,
+    ids: impl Iterator<Item = &'a str> + Clone,
+) -> Result<HashSet<&'a str>, AppError> {
+    let mut blocked = change_snapshot::pending_mcp_heads(db, ids.clone())?;
+    for (id, proof) in pending_proofs(db, false, None)? {
+        let keys = proof
+            .cells
+            .iter()
+            .filter(|(_, app, _)| app == target.as_str())
+            .map(|(key, _, _)| key)
+            .collect::<HashSet<_>>();
+        if !keys.is_empty() {
+            blocked.extend(
+                ids.clone()
+                    .filter(|server| keys.contains(&hash(&id, server))),
+            );
+        }
+    }
+    Ok(blocked)
+}
+
 impl AssignmentTarget<'_> {
     pub(crate) fn check(&self, db: &Database, reserving: Option<&str>) -> Result<(), AppError> {
         if let Self::Cells {
@@ -62,25 +110,16 @@ impl AssignmentTarget<'_> {
             cells,
         } = self
         {
-            for id in cells.iter().map(|cell| &cell.id).collect::<HashSet<_>>() {
-                change_snapshot::config_write::check_mcp_write(db, id)?;
+            if !change_snapshot::pending_mcp_heads(db, cells.iter().map(|c| c.id.as_str()))?
+                .is_empty()
+            {
+                return Err(AppError::Conflict(
+                    "服务更改尚未核对，请先检查变更历史。".into(),
+                ));
             }
         }
         let skill = matches!(self, Self::Cells { skill: true, .. } | Self::Skill { .. });
-        for id in change_snapshot::pending_assignment_ids()? {
-            if reserving == Some(id.as_str()) {
-                continue;
-            }
-            let receipt = receipts::lookup_operation(&id)?.ok_or_else(invalid)?;
-            if receipt.state != ItemState::PendingVerification
-                || (receipt.target_id == "skill.bulk") != skill
-            {
-                continue;
-            }
-            let proof = receipt.assignment.as_ref().ok_or_else(invalid)?;
-            if proof.database != database_scope(db, &id)? {
-                continue;
-            }
+        for (id, proof) in pending_proofs(db, skill, reserving)? {
             let overlaps = match self {
                 Self::Cells { cells, .. } => {
                     let requested = cells
