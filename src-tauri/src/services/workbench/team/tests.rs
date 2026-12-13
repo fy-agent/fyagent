@@ -364,3 +364,95 @@ fn team516_explicit_revoke_during_expiry_cleanup_must_retire_the_organization() 
     assert_eq!(result["generation"], 2);
     assert!(review(&w, &host, &signed(2, org, 3, now() + 120000, false, false)).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn team514_expired_revoked_or_wire_banned_policy_invalidates_outstanding_catalog_ticket() {
+    use crate::app_config::McpServer;
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let server: McpServer = serde_json::from_value(
+        json!({"id":"fixture","name":"fixture","server":{"type":"http","url":url},"apps":{}}),
+    )
+    .unwrap();
+    w.db.save_mcp_server(&server).unwrap();
+    let probe = |ctx: &Workspace, token: &Value| {
+        let req: catalog::Probe = serde_json::from_value(json!({
+            "serverId": "fixture",
+            "token": token,
+            "explicitConsent": true,
+        }))
+        .unwrap();
+        ctx.probe_catalog(&host, main_focus(), req)
+    };
+
+    let org = Uuid::new_v4();
+    let expires = now() + 60_000;
+    apply(&w, &host, &signed(9, org, 1, expires, false, false)).unwrap();
+    let before_expiry = w.catalog(&host, "fixture").unwrap();
+    with_clock(expires, || {
+        assert!(matches!(probe(&w, &before_expiry["token"]), Err(Expired)));
+    });
+    assert!(matches!(w.catalog(&host, "fixture"), Err(Expired)));
+    assert!(matches!(
+        Workspace::open(w.db.clone())
+            .unwrap()
+            .catalog(&host, "fixture"),
+        Err(Expired)
+    ));
+    assert_eq!(w.read_team().unwrap()["state"], "expired");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    apply(
+        &w,
+        &host,
+        &signed(9, org, 2, expires + 60_000, false, false),
+    )
+    .unwrap();
+    let before_revoke = w.catalog(&host, "fixture").unwrap();
+    w.revoke_team(
+        main_focus(),
+        Revoke {
+            organization_id: org,
+            generation: 2,
+            explicit_consent: true,
+        },
+    )
+    .unwrap();
+    assert!(matches!(probe(&w, &before_revoke["token"]), Err(Stale)));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let before_wire_import = w.catalog(&host, "fixture").unwrap();
+    let fixtures: Value = serde_json::from_str(include_str!("tests/interop.json")).unwrap();
+    let path = tmp.path().join("interop-active.json");
+    std::fs::write(&path, serde_json::to_vec(&fixtures["active"]).unwrap()).unwrap();
+    with_clock(1_797_145_760_000, || {
+        let preview = w.preview_team(&host, main_focus(), &path).unwrap();
+        assert_eq!(preview["firstTrust"], true);
+        let token = serde_json::from_value(preview["token"].clone()).unwrap();
+        let fingerprint = preview["proposed"]["fingerprint"].as_str().unwrap().into();
+        let installed = w
+            .accept_team(&host, main_focus(), Accept { token, fingerprint })
+            .unwrap();
+        assert_eq!(installed["state"], "active");
+        assert!(matches!(
+            probe(&w, &before_wire_import["token"]),
+            Err(Stale)
+        ));
+        assert!(matches!(w.catalog(&host, "fixture"), Err(Unavailable)));
+    });
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
