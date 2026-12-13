@@ -996,6 +996,11 @@ fn review_499_skill_copy_force_rejects_a_second_edit_at_the_same_path() {
     let second = undo(&snapshot, true, Some(&first.conflict_paths), &domain).unwrap();
     assert_eq!(second.status, "conflict");
     assert_eq!(fs::read_to_string(&path).unwrap(), "second edit");
+    // The replacement prompt was lost. The original authorization cannot
+    // silently adopt the newer edit when the user retries.
+    let replay = undo(&snapshot, true, Some(&first.conflict_paths), &domain).unwrap();
+    assert_eq!(replay.status, "conflict");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second edit");
     assert!(f.apps(&id).claude);
 }
 
