@@ -10,14 +10,34 @@ import {
 } from "./support";
 
 const navigationContract = [
-  { path: "/agents", label: "Agent目录" },
-  { path: "/auth", label: "账号与认证" },
-  { path: "/models", label: "模型管理" },
-  { path: "/skills", label: "Skills 管理" },
-  { path: "/mcp", label: "MCP 管理" },
-  { path: "/prompts", label: "提示词管理" },
-  { path: "/sessions", label: "会话中心" },
-  { path: "/memory", label: "记忆模块" },
+  { path: "/connections/software", primary: "连接与能力", section: "软件列表" },
+  {
+    path: "/connections/sources/auth",
+    primary: "连接与能力",
+    section: "来源与账号",
+    panel: "账号与认证",
+  },
+  {
+    path: "/connections/sources/models",
+    primary: "连接与能力",
+    section: "来源与账号",
+    panel: "模型配置",
+  },
+  {
+    path: "/connections/capabilities/skills",
+    primary: "连接与能力",
+    section: "能力与权限审计",
+    panel: "Skills",
+  },
+  {
+    path: "/connections/capabilities/mcp",
+    primary: "连接与能力",
+    section: "能力与权限审计",
+    panel: "MCP 服务",
+  },
+  { path: "/knowledge/instructions", primary: "资料与记忆", section: "指令" },
+  { path: "/workbench/sessions", primary: "工作台", section: "会话" },
+  { path: "/knowledge/memory", primary: "资料与记忆", section: "高级资料" },
 ] as const;
 
 const retiredPrototypeCopy = [
@@ -31,8 +51,8 @@ const retiredPrototypeCopy = [
   "已保存到前端预览",
 ] as const;
 
-function primaryNavigation(page: Page): Locator {
-  return page.getByRole("navigation", { name: "主导航" });
+function knowledgeNavigation(page: Page): Locator {
+  return page.getByRole("navigation", { name: "资料与记忆分区" });
 }
 
 function escapedRegularExpression(value: string): string {
@@ -91,9 +111,9 @@ async function expectPromptNativeOnly(page: Page): Promise<void> {
   await expect(promptPage.locator(".fy-control-empty")).toBeVisible();
   await expect(page.getByRole("button", { name: "从文件导入" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "新建提示词" })).toHaveCount(0);
-  await expect(
-    page.getByRole("searchbox", { name: "搜索提示词" }),
-  ).toHaveCount(0);
+  await expect(page.getByRole("searchbox", { name: "搜索提示词" })).toHaveCount(
+    0,
+  );
   await expect(page.locator('section[aria-label="提示词列表"]')).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "提示词内容" })).toHaveCount(
     0,
@@ -141,10 +161,10 @@ test("shows truthful native-only Prompt and Memory states without seeded data", 
   await expectPromptNativeOnly(page);
   await expectNoHorizontalOverflow(page);
 
-  await primaryNavigation(page)
-    .getByRole("link", { name: "记忆模块", exact: true })
+  await knowledgeNavigation(page)
+    .getByRole("link", { name: "高级资料", exact: true })
     .click();
-  await expect(page).toHaveURL(/#\/memory$/);
+  await expect(page).toHaveURL(/#\/knowledge\/memory$/);
   await expectMemoryNativeOnly(page, "长期记忆");
 
   await page.getByRole("tab", { name: "每日记忆" }).click();
@@ -189,21 +209,49 @@ test("switches all eight routes and keeps Prompt and Memory controls reachable",
   const reactWarnings = monitorReactWarnings(page);
   await openRendererPage(page, "/prompts");
 
-  const navigation = primaryNavigation(page);
-  for (const { path: routePath, label } of navigationContract) {
-    const link = navigation.getByRole("link", { name: label, exact: true });
-    await expectReachable(link);
-    await link.click();
-    await expect(page).toHaveURL(
-      new RegExp(`${escapedRegularExpression(`#${routePath}`)}$`),
-    );
-    await expect(link).toHaveAttribute("aria-current", "page");
+  const navigation = page.getByRole("navigation", { name: "主导航" });
+  for (const route of navigationContract) {
+    const primary = navigation.getByRole("link", {
+      name: route.primary,
+      exact: true,
+    });
+    await expectReachable(primary);
+    if ((await primary.getAttribute("aria-current")) !== "page")
+      await primary.click();
+    await expect(primary).toHaveAttribute("aria-current", "page");
     await expect(navigation.locator('a[aria-current="page"]')).toHaveCount(1);
+
+    const subnav = page.getByRole("navigation", {
+      name: route.primary + "分区",
+      exact: true,
+    });
+    const section = subnav.getByRole("link", {
+      name: route.section,
+      exact: true,
+    });
+    await expectReachable(section);
+    await section.click();
+    await expect(section).toHaveAttribute("aria-current", "page");
+    if ("panel" in route) {
+      const panel = subnav.getByRole("link", {
+        name: route.panel,
+        exact: true,
+      });
+      await expectReachable(panel);
+      await panel.click();
+      await expect(panel).toHaveAttribute("aria-current", "page");
+    }
+    await expect(subnav.locator('a[aria-current="page"]')).toHaveCount(
+      "panel" in route ? 2 : 1,
+    );
+    await expect(page).toHaveURL(
+      new RegExp(escapedRegularExpression("#" + route.path) + "$"),
+    );
     await expectNoHorizontalOverflow(page);
   }
 
-  await navigation
-    .getByRole("link", { name: "提示词管理", exact: true })
+  await knowledgeNavigation(page)
+    .getByRole("link", { name: "指令", exact: true })
     .click();
   await expectPromptNativeOnly(page);
   for (const control of [
@@ -215,7 +263,9 @@ test("switches all eight routes and keeps Prompt and Memory controls reachable",
   }
   await expectNoHorizontalOverflow(page);
 
-  await navigation.getByRole("link", { name: "记忆模块", exact: true }).click();
+  await knowledgeNavigation(page)
+    .getByRole("link", { name: "高级资料", exact: true })
+    .click();
   await expectMemoryNativeOnly(page, "长期记忆");
   for (const control of [
     page.getByRole("tab", { name: "长期记忆" }),
@@ -254,21 +304,23 @@ test("serves native-only pages through the normal HTTP entry without external re
   });
 
   await openRendererPage(page, "/prompts");
-  await expect(page).toHaveURL(/^http:\/\/127\.0\.0\.1:\d+\/#\/prompts$/);
+  await expect(page).toHaveURL(
+    /^http:\/\/127\.0\.0\.1:\d+\/#\/knowledge\/instructions$/,
+  );
   await expectPromptNativeOnly(page);
   await expectNoHorizontalOverflow(page);
 
-  await primaryNavigation(page)
-    .getByRole("link", { name: "记忆模块", exact: true })
+  await knowledgeNavigation(page)
+    .getByRole("link", { name: "高级资料", exact: true })
     .click();
-  await expect(page).toHaveURL(/#\/memory$/);
+  await expect(page).toHaveURL(/#\/knowledge\/memory$/);
   await expectMemoryNativeOnly(page, "长期记忆");
   await page.getByRole("tab", { name: "每日记忆" }).click();
   await expectMemoryNativeOnly(page, "每日记忆");
   await expectNoHorizontalOverflow(page);
 
-  await primaryNavigation(page)
-    .getByRole("link", { name: "提示词管理", exact: true })
+  await knowledgeNavigation(page)
+    .getByRole("link", { name: "指令", exact: true })
     .click();
   await expectPromptNativeOnly(page);
   expect(externalRequests).toEqual([]);

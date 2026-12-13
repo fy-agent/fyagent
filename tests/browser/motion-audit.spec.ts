@@ -384,12 +384,18 @@ test("a dirty-page confirmation uses the actual sidebar source without changing 
     };
   });
   const navigation = page.getByRole("navigation", { name: "主导航" });
-  await navigation.getByRole("link", { name: "记忆模块", exact: true }).click();
+  await navigation
+    .getByRole("link", { name: "资料与记忆", exact: true })
+    .click();
+  await page
+    .getByRole("navigation", { name: "资料与记忆分区" })
+    .getByRole("link", { name: "高级资料", exact: true })
+    .click();
   const editor = page.getByRole("textbox", { name: "记忆内容", exact: true });
   await expect(editor).toHaveValue("Saved fixture memory");
   await editor.fill("Unsaved fixture memory");
   const destination = navigation.getByRole("link", {
-    name: "账号与认证",
+    name: "连接与能力",
     exact: true,
   });
   await destination.click();
@@ -397,12 +403,18 @@ test("a dirty-page confirmation uses the actual sidebar source without changing 
   await expect(dialog).toHaveAttribute("data-motion-origin", "trigger");
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page).toHaveURL(/#\/memory$/);
+  await expect(page).toHaveURL(/#\/knowledge\/memory$/);
   await expect(editor).toHaveValue("Unsaved fixture memory");
   await expect(destination).toBeFocused();
   await destination.click();
   await dialog.getByRole("button", { name: "确认", exact: true }).click();
-  await expect(page).toHaveURL(/#\/auth$/);
+  await expect(page).toHaveURL(/#\/connections\/software$/);
+  await page
+    .getByRole("navigation", { name: "连接与能力分区" })
+    .getByRole("link", { name: "来源与账号", exact: true })
+    .click();
+  await expect(page).toHaveURL(/#\/connections\/sources\/auth$/);
+  await expect(page.getByTestId("auth-page")).toBeVisible();
   await expect(
     page.locator(".fy-control-dialog, .fy-control-dialog-overlay"),
   ).toHaveCount(0);

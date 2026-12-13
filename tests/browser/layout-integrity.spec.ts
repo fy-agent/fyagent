@@ -8,6 +8,23 @@ import {
 } from "./support";
 
 async function paintedInk(page: Page, label: Locator) {
+  // Take the reference colour and screenshot in the same state. Immediately
+  // after selection the inherited colour still transitions on the tab.
+  await expect
+    .poll(() =>
+      label.evaluate(
+        (node) =>
+          node
+            .closest('[role="tab"]')!
+            .getAnimations()
+            .filter(
+              (animation) =>
+                animation instanceof CSSTransition &&
+                animation.transitionProperty === "color",
+            ).length,
+      ),
+    )
+    .toBe(0);
   const color = await label.evaluate((node) =>
     getComputedStyle(node)
       .color.match(/[\d.]+/g)!
@@ -80,12 +97,10 @@ for (const theme of ["light", "dark"] as const)
       const tabs = scope.locator(".fy-feature-tab");
       await expect(tabs.first()).toBeVisible();
       for (let index = 0; index < Math.min(2, await tabs.count()); index++) {
-        await tabs.nth(index).click();
-        const selected = scope
-          .locator(
-            '.fy-feature-tab[aria-selected="true"] .fy-feature-tab-label',
-          )
-          .first();
+        const tab = tabs.nth(index);
+        await tab.click();
+        await expect(tab).toHaveAttribute("aria-selected", "true");
+        const selected = tab.locator(".fy-feature-tab-label");
         await expect(selected).toBeVisible();
         expect(await paintedInk(page, selected)).toBeGreaterThan(10);
       }
@@ -191,7 +206,13 @@ test("real separators clamp pointer and keyboard resizing, reset, and preserve t
   await page.mouse.down();
   await page.mouse.move(activeHandle.x + 45, activeHandle.y + 60);
   await page
-    .locator('.fy-side-navigation a[href^="#/auth"]')
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("link", { name: "连接与能力", exact: true })
+    .evaluate((node) => (node as HTMLAnchorElement).click());
+  await expect(page.getByTestId("agents-page")).toBeVisible();
+  await page
+    .getByRole("navigation", { name: "连接与能力分区" })
+    .getByRole("link", { name: "来源与账号", exact: true })
     .evaluate((node) => (node as HTMLAnchorElement).click());
   await expect(page.getByTestId("auth-page")).toBeVisible();
   await page.mouse.up();

@@ -16,7 +16,9 @@ test("keeps saved-source switching in Auth and preserves the Agent return route"
   await expect(
     page.getByRole("region", { name: "切换已保存配置" }),
   ).toHaveCount(0);
-  await page.getByRole("button", { name: "管理 Codex 账号与来源" }).click();
+  await page
+    .getByRole("button", { name: "管理 Codex 账号与认证", exact: true })
+    .click();
   await expect(page).toHaveURL(
     /#\/connections\/sources\/auth\?consumer=codex&view=connections&agentReturn=codex&agentSection=skills/,
   );
