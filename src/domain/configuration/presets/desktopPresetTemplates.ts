@@ -63,13 +63,51 @@ export const BATCH_CONFIGURABLE_TARGETS: readonly {
   id: BatchSetupTargetId;
   label: string;
   defaultChecked: boolean;
+  modelSelection: "primary" | "list";
+  defaultProtocol: ApiProtocol;
 }[] = [
-  { id: "workbuddy", label: "WorkBuddy", defaultChecked: true },
-  { id: "codex", label: "Codex", defaultChecked: true },
-  { id: "claude", label: "Claude Code", defaultChecked: true },
-  { id: "opencode", label: "OpenCode", defaultChecked: true },
-  { id: "omp", label: "Oh My Pi (omp)", defaultChecked: true },
-  { id: "grokbuild", label: "Grok Build", defaultChecked: false },
+  {
+    id: "workbuddy",
+    label: "WorkBuddy",
+    defaultChecked: true,
+    modelSelection: "list",
+    defaultProtocol: "chat",
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    defaultChecked: true,
+    modelSelection: "primary",
+    defaultProtocol: "responses",
+  },
+  {
+    id: "claude",
+    label: "Claude Code",
+    defaultChecked: true,
+    modelSelection: "primary",
+    defaultProtocol: "anthropic",
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    defaultChecked: true,
+    modelSelection: "list",
+    defaultProtocol: "chat",
+  },
+  {
+    id: "omp",
+    label: "Oh My Pi (omp)",
+    defaultChecked: true,
+    modelSelection: "list",
+    defaultProtocol: "chat",
+  },
+  {
+    id: "grokbuild",
+    label: "Grok Build",
+    defaultChecked: false,
+    modelSelection: "primary",
+    defaultProtocol: "responses",
+  },
 ];
 
 export const DESKTOP_PRESET_TEMPLATES: readonly DesktopPresetTemplate[] = [
