@@ -272,6 +272,13 @@ describe("Sessions visibility query ownership", () => {
         );
       });
       view.visibility(false);
+      if (operation === "review-rejection") {
+        // Reproduce a wall-clock adjustment between the cached read and
+        // reconciliation. The persisted receipt must still replace the cache.
+        view.client().setQueryData(["sessions-attempts"], [], {
+          updatedAt: Date.now() + 60_000,
+        });
+      }
       vi.mocked(ports.sessions.listRestoreAttempts).mockResolvedValue([
         receipt,
       ]);
