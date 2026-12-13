@@ -289,6 +289,16 @@ async function loadPermittedRustSnapshot(): Promise<
   return Object.freeze(entries);
 }
 
+function rustBlockPattern(block: string) {
+  return new RegExp(
+    block
+      .split(/\s+/u)
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
+      .join("\\s+"),
+    "u",
+  );
+}
+
 function macosPosixEntries() {
   return [...new Set(checker.MACOS_POSIX_CONTRACT.map(({ file }) => file))].map(
     (relativePath) => ({
@@ -426,6 +436,44 @@ describe("durable supported-platform surface contract", () => {
     );
   });
 
+  it("admits only the exact subsystem declarations in both command registries", () => {
+    const { subsystem, kernel } = checker.SURFACE_MARKERS;
+    for (const file of [
+      "src-tauri/src/services/change_snapshot/registry.rs",
+      "tests/architecture/writeCommandSnapshotRegistry.test.ts",
+    ]) {
+      expect(checker.WINDOWS_SUBSYSTEM_SYNC_ADMISSION_PATHS).not.toContain(
+        file,
+      );
+      const source = fs.readFileSync(path.join(ROOT, file), "utf8");
+      expect(checker.scanText(file, source)).toEqual([]);
+      const occurrences = source
+        .split(/\r?\n/u)
+        .filter((line) => line.toLowerCase().includes(subsystem));
+      expect(occurrences).toHaveLength(4);
+      for (const line of occurrences) {
+        for (const changed of [
+          source.replace(line, ""),
+          source.replace(line, line + " extra"),
+          source + "\n" + line,
+        ]) {
+          expect(checker.scanText(file, changed)).toContainEqual(
+            expect.objectContaining({ path: file, rule: "subsystem-bridge" }),
+          );
+        }
+      }
+      expect(
+        checker.scanText(file, source + "\n" + subsystem + ".exe"),
+      ).toContainEqual(expect.objectContaining({ rule: "subsystem-bridge" }));
+      expect(checker.scanText(file, source + "\n" + kernel)).toContainEqual(
+        expect.objectContaining({ rule: "retired-kernel" }),
+      );
+      expect(checker.scanText("src/other.rs", source)).toContainEqual(
+        expect.objectContaining({ rule: "subsystem-bridge" }),
+      );
+    }
+  });
+
   it("admits only complete closed vendor npm metadata tables in their owner", () => {
     const kernel = checker.SURFACE_MARKERS.kernel;
     for (const { file, snippet } of checker.VENDOR_NPM_METADATA_CONTRACT) {
@@ -519,6 +567,54 @@ describe("durable supported-platform surface contract", () => {
         sample,
       ).not.toEqual([]);
     }
+  });
+
+  it("keeps the config root override in the complete macOS ownership and containment guard", () => {
+    const entries = macosPosixEntries();
+    const { id, snippet, file } = checker.MACOS_POSIX_CONTRACT.find(
+      (item) => item.id === "trusted-alias-macos-boundary",
+    )!;
+    const read = snippet
+      .split("\n")
+      .find((line) => line.includes("std::env::var_os"))!;
+    for (const replacement of [
+      snippet.replace('target_os = "macos"', 'target_os = "windows"'),
+      snippet.replace("lexical.starts_with(root)", "true"),
+      snippet.replace("!target.starts_with(&boundary)", "false"),
+      snippet.replace("link.uid() != uid", "false"),
+      snippet.replace(read, "") + "\nfn moved() {\n" + read + "\n}",
+    ]) {
+      expect(replacement).not.toEqual(snippet);
+      const drift = entries.map((entry) =>
+        entry.path === file
+          ? { ...entry, source: entry.source.replace(snippet, replacement) }
+          : entry,
+      );
+      expect(checker.scanMacosPosixContract(drift)).toContainEqual(
+        expect.objectContaining({
+          path: file,
+          rule: "macos-posix:contract-drift",
+          excerpt: id,
+        }),
+      );
+      expect(checker.scanDirectoryConventionContract(drift)).toContainEqual(
+        expect.objectContaining({
+          path: file,
+          rule: "macos-posix:contract-drift",
+        }),
+      );
+    }
+    const duplicate = entries.map((entry) =>
+      entry.path === file
+        ? { ...entry, source: entry.source + "\n" + read }
+        : entry,
+    );
+    expect(checker.scanDirectoryConventionContract(duplicate)).toContainEqual(
+      expect.objectContaining({
+        path: file,
+        rule: "macos-posix:contract-drift",
+      }),
+    );
   });
 
   it("allows only the exact tested macOS POSIX contracts", () => {
@@ -1065,7 +1161,13 @@ describe("durable supported-platform surface contract", () => {
     expect(entries.every(Object.isFrozen)).toBe(true);
     const guarded = checker.RUST_ALLOWANCE_CONTRACT.filter(
       (item): item is RustAllowance & { block: string } =>
-        Boolean(item.block) && !item.id.startsWith("session-migration-"),
+        Boolean(item.block) &&
+        [
+          "install-target-preflight-unsupported-host",
+          "install-storage-preflight-unsupported-host",
+          "codex-writable-directory-non-macos-rejection",
+          "cli-install-preflight-unsupported-host",
+        ].includes(item.id),
     );
     expect(guarded).toHaveLength(4);
     for (const allowance of guarded) {
@@ -1073,13 +1175,7 @@ describe("durable supported-platform surface contract", () => {
         (entry) => entry.path === allowance.file,
       )?.source;
       expect(originalSource).toBeDefined();
-      const pattern = new RegExp(
-        allowance.block
-          .split(/\s+/u)
-          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
-          .join("\\s+"),
-        "u",
-      );
+      const pattern = rustBlockPattern(allowance.block);
       const drifted = entries.map((entry) =>
         entry.path === allowance.file
           ? {
@@ -1124,13 +1220,7 @@ describe("durable supported-platform surface contract", () => {
       }),
     );
     for (const allowance of guarded) {
-      const pattern = new RegExp(
-        allowance.block
-          .split(/\s+/u)
-          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
-          .join("\\s+"),
-        "u",
-      );
+      const pattern = rustBlockPattern(allowance.block);
       for (const mutate of [
         (source: string) =>
           source.replace(pattern, (block) =>
@@ -1164,9 +1254,73 @@ describe("durable supported-platform surface contract", () => {
     }
   });
 
+  it("rejects moved and widened platform-specific storage, rollback and fixture operations", () => {
+    const operations = checker.RUST_ALLOWANCE_CONTRACT.filter(
+      (item): item is RustAllowance & { block: string } =>
+        Boolean(item.block) && item.id.startsWith("guarded-"),
+    );
+    expect(operations).toHaveLength(10);
+    for (const operation of operations) {
+      const { file, block, id } = operation;
+      const source = fs.readFileSync(path.join(ROOT, file), "utf8");
+      const pattern = rustBlockPattern(block);
+      const original = pattern.exec(source)?.[0];
+      expect(original, id).toBeDefined();
+      const moved = "src-tauri/src/other.rs";
+      const drift = checker.scanRustImplicitPredicates([
+        { path: file, source: source.replace(pattern, "") },
+        { path: moved, source: original! },
+      ]);
+      expect(drift).toContainEqual(
+        expect.objectContaining({
+          path: file,
+          rule: "rust:allowance-drift",
+          excerpt: id,
+        }),
+      );
+      expect(drift).toContainEqual(
+        expect.objectContaining({ path: moved, rule: "rust:implicit-target" }),
+      );
+      // Preserve the condition and the adjacent line for block-shaped guards.
+      const widened = original!.endsWith("}")
+        ? original!.slice(0, -1) + "extra(); }"
+        : original!.replace(";", ".changed();");
+      expect(widened).not.toEqual(original);
+      const altered = checker.scanRustImplicitPredicates([
+        { path: file, source: source.replace(pattern, widened) },
+      ]);
+      expect(altered).toContainEqual(
+        expect.objectContaining({
+          path: file,
+          rule: "rust:allowance-drift",
+          excerpt: id,
+        }),
+      );
+      expect(altered).toContainEqual(
+        expect.objectContaining({ path: file, rule: "rust:implicit-target" }),
+      );
+    }
+  });
+
+  it("keeps both runtime filename selectors inside the executable metadata test", () => {
+    const file = "src-tauri/src/services/tooling/mcp_runtime.rs";
+    const source = fs.readFileSync(path.join(ROOT, file), "utf8");
+    for (const changed of [
+      source.replace("#[cfg(test)]", ""),
+      source.replace('"npx.cmd"', '"other.cmd"'),
+      source + "\nfn extra() -> bool { cfg!(windows) }",
+    ]) {
+      expect(
+        checker.scanRustImplicitPredicates([{ path: file, source: changed }]),
+      ).toContainEqual(
+        expect.objectContaining({ path: file, rule: "rust:cfg-macro-drift" }),
+      );
+    }
+  });
+
   it("freezes every fail-closed Rust allowance by file, condition, and adjacent structure", async () => {
     const entries = await permittedRustEntries();
-    expect(checker.RUST_ALLOWANCE_CONTRACT).toHaveLength(47);
+    expect(checker.RUST_ALLOWANCE_CONTRACT).toHaveLength(57);
     expect(checker.scanRustImplicitPredicates(entries)).toEqual([]);
 
     const first = checker.RUST_ALLOWANCE_CONTRACT[0];
