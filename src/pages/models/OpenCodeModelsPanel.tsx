@@ -519,6 +519,8 @@ export function OpenCodeModelsPanel({
           overwriteWrite,
         );
       }
+      if (currentBlock.current !== session && currentBlock.current.record)
+        return;
       if (
         result.state === "saved" &&
         result.receipt &&
@@ -583,6 +585,8 @@ export function OpenCodeModelsPanel({
           break;
       }
     } catch (error) {
+      if (currentBlock.current !== session && currentBlock.current.record)
+        return;
       const code = nativeErrorCode(error);
       const receipt = extractTargetReceipt(error);
       if (
@@ -620,7 +624,7 @@ export function OpenCodeModelsPanel({
         reread.ok &&
         (!saved ||
           (Boolean(savedRevision) && reread.data?.revision === savedRevision));
-      if (mountedRef.current && saved) {
+      if (mountedRef.current && currentBlock.current === session && saved) {
         if (rereadConfirmed) {
           markFirstUseGuideCompleted(queryClient, ports);
           if (isChangeSnapshotId(savedSnapshotId)) {
@@ -650,7 +654,11 @@ export function OpenCodeModelsPanel({
           });
         }
       }
-      if (mountedRef.current && rereadNotice) {
+      if (
+        mountedRef.current &&
+        currentBlock.current === session &&
+        rereadNotice
+      ) {
         show(
           "save",
           rereadConfirmed ? rereadNotice.confirmed : rereadNotice.unconfirmed,
@@ -710,6 +718,8 @@ export function OpenCodeModelsPanel({
           overwriteWrite,
         );
       }
+      if (currentBlock.current !== session && currentBlock.current.record)
+        return;
       if (
         result.state === "saved" &&
         result.receipt &&
@@ -751,6 +761,8 @@ export function OpenCodeModelsPanel({
           break;
       }
     } catch (error) {
+      if (currentBlock.current !== session && currentBlock.current.record)
+        return;
       const receipt = extractTargetReceipt(error);
       const view = describeReceiptOutcome(receipt, {
         targetLabel: "OpenCode",
@@ -759,7 +771,8 @@ export function OpenCodeModelsPanel({
       if (mountedRef.current) show("existing", view.notice);
     } finally {
       await refreshAuthoritativeState();
-      if (mountedRef.current && notice) show("existing", notice);
+      if (mountedRef.current && currentBlock.current === session && notice)
+        show("existing", notice);
       if (mountedRef.current) setBusy(null);
       writeLock.current = false;
     }

@@ -329,6 +329,9 @@ export function OmpModelsPanel({
     write: WriteRequest,
     revision: number,
   ) => {
+    const session = currentBlock.current;
+    const superseded = () =>
+      currentBlock.current !== session && !!currentBlock.current.record;
     try {
       const result = await ports.ompModels.applySave(
         {
@@ -337,6 +340,7 @@ export function OmpModelsPanel({
         },
         write,
       );
+      if (superseded()) return;
       if (result.receipt && result.receipt.outcome !== "confirmed") {
         const view = describeReceiptOutcome(result.receipt, {
           targetLabel: "omp",
@@ -363,6 +367,7 @@ export function OmpModelsPanel({
 
       // Verify post-write disk state BEFORE emitting undo toast or clearing draft
       const reread = await configQuery.refetch();
+      if (superseded()) return;
       const rereadData = !reread.isError ? reread.data : undefined;
       const rereadConsistent =
         rereadData !== undefined &&
@@ -426,6 +431,7 @@ export function OmpModelsPanel({
           "请退出正在运行的 omp 会话后重新启动，新会话将读取最新模型设置。",
       });
     } catch (err) {
+      if (superseded()) return;
       const receipt = ompErrorReceipt(err);
       const code = ompErrorCode(err);
       const view = describeReceiptOutcome(receipt, {

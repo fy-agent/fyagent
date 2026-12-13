@@ -262,7 +262,16 @@ export function ModelsPage() {
   const blockTargets = useCallback((records: readonly BlockedWriteRecord[]) => {
     if (!pageMountedRef.current || records.length === 0) return;
     const next = { ...currentBlocksRef.current };
-    for (const record of records) next[record.target] = record;
+    for (const record of records) {
+      const existing = next[record.target];
+      // A late indeterminate reply must never downgrade known rollback damage.
+      if (
+        existing?.outcome === "rollback_failed" &&
+        record.outcome === "unknown"
+      )
+        continue;
+      next[record.target] = record;
+    }
     currentBlocksRef.current = next;
     setBlockedWrites(next);
   }, []);

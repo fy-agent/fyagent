@@ -3150,7 +3150,15 @@ describe("production API presets", () => {
         recoveryRevision: version,
         providers: {},
         currentId: "",
-        writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
+        writeTargets: [
+          {
+            ...TEST_PROVIDER_WRITE_TARGETS[0],
+            path:
+              app === "claude"
+                ? "~/.claude/settings.json"
+                : "~/.codex/config.toml",
+          },
+        ],
         live: {
           target: app,
           state: "missing" as const,

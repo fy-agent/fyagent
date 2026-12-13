@@ -346,8 +346,16 @@ export function ProviderPanel({
     result: TargetReconciliationResult;
   } | null>(null);
   useLayoutEffect(() => {
+    const prior = currentBlockRef.current;
     currentBlockRef.current = blockedRecord;
-  }, [blockedRecord]);
+    if (prior && prior !== blockedRecord) {
+      setDirectOutcomeView(null);
+      setShowDirectDetails(false);
+      setNotice((value) =>
+        value === directOutcomeView?.notice ? null : value,
+      );
+    }
+  }, [blockedRecord, directOutcomeView]);
   const recheckFeedback =
     review?.block === blockedRecord ? review?.result : null;
   const [claudeOutcome, setClaudeOutcome] =
@@ -1553,7 +1561,6 @@ export function ProviderPanel({
     }
 
     let authorityRereadAttempted = false;
-    let keepWriteLock = false;
     // Always mint a fresh operationId for each new or retried user submission
     const directWrite = buildProviderQuickSetupWriteRequest(app);
     try {
@@ -1567,7 +1574,6 @@ export function ProviderPanel({
           targetLabel: PROVIDER_LABELS[app],
         });
         if (view.blocksWrites) {
-          keepWriteLock = true;
           onBlockWrites(app, {
             outcome:
               view.outcome === "rollback_failed"
@@ -1657,7 +1663,6 @@ export function ProviderPanel({
           : {}),
       });
       if (view.blocksWrites) {
-        keepWriteLock = true;
         onBlockWrites(app, {
           outcome:
             view.outcome === "rollback_failed" ? "rollback_failed" : "unknown",
@@ -1683,7 +1688,8 @@ export function ProviderPanel({
         }
       }
       if (mountedRef.current) setBusy(false);
-      if (!keepWriteLock) writeLock.current = false;
+      // The request mutex ends here. The page owns recovery until any panel verifies it.
+      writeLock.current = false;
     }
   };
 

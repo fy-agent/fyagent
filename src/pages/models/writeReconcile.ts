@@ -15,6 +15,7 @@ export interface TargetReconciliationResult {
   readonly requiresExplicitConfirm?: boolean;
   readonly currentRevision?: string;
   readonly message: string;
+  readonly currentPaths?: readonly string[];
 }
 
 // A displayed review belongs to a single blocked operation, even when two
@@ -72,7 +73,10 @@ export async function confirmReviewedTarget(
   if (!current.currentRevision || !review.currentRevision) {
     return { target, ok: false, message: "无法确认文件版本，请重新检查。" };
   }
-  if (current.currentRevision !== review.currentRevision) {
+  if (
+    current.currentRevision !== review.currentRevision ||
+    JSON.stringify(current.currentPaths) !== JSON.stringify(review.currentPaths)
+  ) {
     return {
       target,
       ok: false,
@@ -101,6 +105,14 @@ async function inspectTarget(
     ok: false,
     message: "待恢复的内容已改变，请重新检查。",
   };
+  const coversOriginalFiles = (paths: readonly string[]) =>
+    !record?.paths?.length ||
+    record.paths.every((path) => paths.includes(path));
+  const wrongFiles = {
+    target,
+    ok: false,
+    message: "当前读取的配置文件已变更，请恢复原来的文件位置后重新检查。",
+  };
   if (!isCurrent()) return stale;
   if (record && record.target !== target) {
     return { target, ok: false, message: "应用已变更，请重新核对后再试。" };
@@ -121,6 +133,8 @@ async function inspectTarget(
           message: "当前配置文件无法正常读取，仍保持写入限制，请修复后再检查。",
         };
       }
+      const currentPaths = summary.writeTargets.map((item) => item.path);
+      if (!coversOriginalFiles(currentPaths)) return wrongFiles;
       if (record?.outcome === "rollback_failed") {
         if (!summary.recoveryRevision)
           return {
@@ -134,6 +148,7 @@ async function inspectTarget(
           divergent: true,
           requiresExplicitConfirm: true,
           currentRevision: summary.recoveryRevision,
+          currentPaths,
           message:
             "已读取当前配置，但此前恢复未完成。请先通过变更历史恢复，或核对文件后确认解除限制。",
         };
@@ -160,6 +175,8 @@ async function inspectTarget(
       }
       if (!isCurrent()) return stale;
       queryClient.setQueryData(featureKeys.openCodeModelSnapshot, snapshot);
+      const currentPaths = [snapshot.path];
+      if (!coversOriginalFiles(currentPaths)) return wrongFiles;
       const currentRevision = snapshot.revision ?? "missing";
       if (record?.outcome === "rollback_failed") {
         const matchesBaseline =
@@ -171,6 +188,7 @@ async function inspectTarget(
             ok: false,
             divergent: true,
             requiresExplicitConfirm: true,
+            currentPaths,
             currentRevision,
             message:
               "当前 OpenCode 配置文件版本与保存前不一致，此前恢复未完成。请先通过变更历史恢复，或核对文件后确认解除限制。",
@@ -201,6 +219,8 @@ async function inspectTarget(
             "当前 omp 配置文件存在语法错误或未迁移状态，无法解除写入限制。",
         };
       }
+      const currentPaths = [read.modelsPath, read.configPath];
+      if (!coversOriginalFiles(currentPaths)) return wrongFiles;
       const currentRevision = `${read.modelsRevision}|${read.configRevision}`;
       if (record?.outcome === "rollback_failed") {
         const matchesBaseline =
@@ -212,6 +232,7 @@ async function inspectTarget(
             ok: false,
             divergent: true,
             requiresExplicitConfirm: true,
+            currentPaths,
             currentRevision,
             message:
               "当前 omp 配置文件版本与保存前不一致，可能存在部分写入或外部修改。请先点击“进入恢复”撤销快照，或核对文件后手动确认解除限制。",
@@ -241,6 +262,8 @@ async function inspectTarget(
         message: "WorkBuddy 配置状态与模型列表版本不一致，请稍后重新检查。",
       };
     }
+    const currentPaths = [status.path];
+    if (!coversOriginalFiles(currentPaths)) return wrongFiles;
     const currentRevision = status.revision ?? "missing";
     if (record?.outcome === "rollback_failed") {
       const matchesBaseline =
@@ -252,6 +275,7 @@ async function inspectTarget(
           ok: false,
           divergent: true,
           requiresExplicitConfirm: true,
+          currentPaths,
           currentRevision,
           message:
             "当前 WorkBuddy 配置文件版本与保存前不一致，此前恢复未完成。请核对文件后确认解除限制。",
