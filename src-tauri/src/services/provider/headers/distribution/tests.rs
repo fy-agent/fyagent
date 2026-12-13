@@ -14,6 +14,7 @@ fn fixture(f: impl FnOnce(&Database, &Provider)) {
     assert!(dir.starts_with(&path));
     assert!(crate::codex_config::get_codex_config_path().starts_with(&path));
     assert!(crate::opencode_config::get_opencode_dir().starts_with(&path));
+    assert!(crate::config::get_claude_settings_path().starts_with(&path));
     std::fs::create_dir_all(dir).unwrap();
     let db = Database::memory().unwrap();
     db.ensure_route_incarnation().unwrap();
@@ -547,6 +548,57 @@ fn omp_missing_source_or_ambiguous_yaml_does_not_grant_a_headerless_write() {
                     .unwrap()
                     .contains("synthetic-private"));
             }
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn claude_saved_and_active_custom_headers_are_not_silently_dropped_or_retained() {
+    use BatchSetupTargetId::{Claude, Opencode};
+    fixture(|db, _| {
+        let headers = json!({"env":{"ANTHROPIC_CUSTOM_HEADERS":"X-Route: private-canary\nAuthorization: Bearer synthetic-canary"}});
+        let source = Provider::with_id("saved".into(), "fixture".into(), headers.clone(), None);
+        let preview =
+            |provider: &Provider| inspect(db, Some((Claude, provider)), Opencode, "dest", ENDPOINT);
+        let verify = |view: HeaderProjection, side| {
+            assert!(!view.can_write_direct());
+            assert_eq!(view.summary.blocker, Some(HeaderCode::ExternalConflict));
+            assert_eq!(view.summary.rows.len(), 2);
+            assert!(view
+                .summary
+                .rows
+                .iter()
+                .all(|row| row.side == side && row.sensitive));
+            assert!(!serde_json::to_string(&view.summary)
+                .unwrap()
+                .contains("canary"));
+        };
+        verify(preview(&source), HeaderSide::Source);
+        let mut current = source.clone();
+        current.id = "current".into();
+        current.settings_config = json!({"env":{"ANTHROPIC_MODEL":"test"}});
+        db.save_provider_record("claude", &current).unwrap();
+        db.set_current_provider("claude", &current.id).unwrap();
+        let destination = || inspect(db, None, Claude, "new-id", ENDPOINT);
+        assert!(destination().can_write_direct());
+        assert!(preview(&current).can_write_direct());
+        let path = crate::config::get_claude_settings_path();
+        put_live(&path, &headers.to_string());
+        verify(preview(&current), HeaderSide::Source);
+        verify(destination(), HeaderSide::Target);
+        current.id = "unrelated".into();
+        assert!(preview(&current).can_write_direct());
+        for invalid in [json!("private-canary"), json!(["private-canary"])] {
+            put_live(
+                &path,
+                &json!({"env":{"ANTHROPIC_CUSTOM_HEADERS":invalid}}).to_string(),
+            );
+            let blocked = destination();
+            assert!(!blocked.can_write_direct());
+            assert!(!serde_json::to_string(&blocked.summary)
+                .unwrap()
+                .contains("canary"));
         }
     });
 }
