@@ -7,8 +7,10 @@ import type {
 export function assignmentRequest(
   plan: BulkAssignmentPlan,
 ): BatchAssignmentMutationArgs {
-  const expectedIdentities: Record<string, Record<string, unknown>> =
-    Object.create(null);
+  const expectedIdentities: Record<
+    string,
+    Record<string, unknown>
+  > = Object.create(null);
   const expectedVersions: Record<string, string> = Object.create(null);
   for (const item of plan.items) {
     if (item.version !== undefined) expectedVersions[item.id] = item.version;

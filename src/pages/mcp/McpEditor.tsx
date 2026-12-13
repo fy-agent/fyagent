@@ -99,9 +99,7 @@ export function McpEditor({
   initial: McpServer | null;
   existingIds: Set<string>;
   existingNames?: ReadonlySet<string>;
-  onSaveMany?: (
-    servers: readonly McpServer[],
-  ) => Promise<{
+  onSaveMany?: (servers: readonly McpServer[]) => Promise<{
     confirmedIds: string[];
     failed: boolean;
     unavailableTargets?: readonly McpTargetId[];

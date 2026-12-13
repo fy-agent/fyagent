@@ -78,9 +78,7 @@ export function BulkAssignmentPanel<T extends SkillTargetId>({
             }}
           >
             <span className="fy-feature-bulk-label">{target.label}</span>
-            {isReadOnly ? (
-              <Badge tone="warning">只读（不可写）</Badge>
-            ) : null}
+            {isReadOnly ? <Badge tone="warning">只读（不可写）</Badge> : null}
             {isUninstalled ? (
               <Badge tone="neutral">未安装（仅预配置）</Badge>
             ) : null}

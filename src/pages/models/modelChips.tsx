@@ -76,7 +76,14 @@ export function GroupedModelChips({
         selectedIds,
         expanded,
       }),
-    [disableCollapse, expanded, ids, initialVisibleLimit, selectedId, selectedIds],
+    [
+      disableCollapse,
+      expanded,
+      ids,
+      initialVisibleLimit,
+      selectedId,
+      selectedIds,
+    ],
   );
   const groups = useMemo(
     () => groupModelIds(partition.visibleIds),

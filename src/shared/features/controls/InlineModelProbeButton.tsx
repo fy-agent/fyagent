@@ -35,7 +35,9 @@ const CATEGORY_FALLBACK_MESSAGES: Readonly<
   network_unreachable: "网络请求失败，请检查地址与网络状态",
 };
 
-function formatInlineProbeFailureMessage(result: SavedModelProbeResult): string {
+function formatInlineProbeFailureMessage(
+  result: SavedModelProbeResult,
+): string {
   const trimmed = result.message.trim().replace(/\s+/gu, " ");
   const httpPrefixMatch = /^HTTP\s+\d{3}\s*[:：-]?\s*(.*)$/iu.exec(trimmed);
   const detail = (httpPrefixMatch ? (httpPrefixMatch[1] ?? "") : trimmed)
@@ -220,28 +222,32 @@ export function InlineModelProbeButton({
               ? ` · ${current.result.latencyMs}ms`
               : ""}
           </span>
-        ) : (() => {
-          const failureDetail = formatInlineProbeFailureMessage(current.result);
-          return (
-            <span
-              className="fy-inline-probe-pill fy-inline-probe-error"
-              role="status"
-              data-probe-category={current.result.category}
-              data-verification-stage={current.result.verificationStage}
-              title={
-                verifiedAtLabel
-                  ? `${failureDetail} · 上次核验 ${verifiedAtLabel}`
-                  : failureDetail
-              }
-            >
-              {CATEGORY_SHORT_LABELS[current.result.category]}
-              {current.result.httpStatus !== null
-                ? ` (${current.result.httpStatus})`
-                : ""}{" "}
-              · {failureDetail}
-            </span>
-          );
-        })()
+        ) : (
+          (() => {
+            const failureDetail = formatInlineProbeFailureMessage(
+              current.result,
+            );
+            return (
+              <span
+                className="fy-inline-probe-pill fy-inline-probe-error"
+                role="status"
+                data-probe-category={current.result.category}
+                data-verification-stage={current.result.verificationStage}
+                title={
+                  verifiedAtLabel
+                    ? `${failureDetail} · 上次核验 ${verifiedAtLabel}`
+                    : failureDetail
+                }
+              >
+                {CATEGORY_SHORT_LABELS[current.result.category]}
+                {current.result.httpStatus !== null
+                  ? ` (${current.result.httpStatus})`
+                  : ""}{" "}
+                · {failureDetail}
+              </span>
+            );
+          })()
+        )
       ) : null}
       {current.phase === "done" && current.errorText ? (
         <span
