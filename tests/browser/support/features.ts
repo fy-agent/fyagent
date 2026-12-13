@@ -1488,6 +1488,11 @@ export async function installRichTauriFeatureFixture(
             const app = String(payload.appType);
             if (app === "opencode" && payload.enabled === false) {
               openCodeSubscription = null;
+              for (const [id, consent] of experimentalConsents) {
+                if (consent.target === "opencode")
+                  experimentalConsents.delete(id);
+              }
+              experimentalBindings.delete("opencode");
               return null;
             }
             appModes[app] = payload.enabled
@@ -2012,17 +2017,25 @@ export async function installRichTauriFeatureFixture(
               accountId: string;
               riskVersion: string;
             };
-            if (!experimentalSubscriptionsVisible) {
-              throw { code: "experimental_subscription_policy_blocked" };
-            }
             if (request.riskVersion !== experimentalRiskVersion) {
               throw { code: "risk_version_mismatch" };
+            }
+            if (
+              !experimentalSubscriptionsVisible ||
+              !experimentalProviders.includes(request.provider) ||
+              !experimentalTargets.includes(request.target)
+            ) {
+              throw { code: "experimental_subscription_policy_blocked" };
             }
             if (
               experimentalProviderForAccount(request.accountId) !==
               request.provider
             ) {
               throw { code: "account_unavailable" };
+            }
+            for (const [id, consent] of experimentalConsents) {
+              if (consent.target === request.target)
+                experimentalConsents.delete(id);
             }
             const consentId = nextExperimentalConsentId();
             experimentalConsents.set(consentId, {
@@ -2116,7 +2129,7 @@ export async function installRichTauriFeatureFixture(
             const alreadyBound = openCodeSubscription !== null;
             openCodeSubscription = {
               editable: true,
-              id: "fyagent-openai-opencode-fixture",
+              id: `fyagent-${provider}-opencode-fixture`,
               name: "OpenCode subscription",
               modelIds: [String(request.modelId)],
             };
@@ -2179,14 +2192,15 @@ export async function installRichTauriFeatureFixture(
               name: `SuperGrok ${app}`,
               modelId: String(request.modelId),
             };
-            if (app === "claude" || app === "grokbuild")
+            if (app === "claude" || app === "grokbuild") {
               currentProviderIds[app] = providerId;
-            if (provider) {
-              experimentalBindings.set(target, {
-                target,
-                provider,
-                status: "active",
-              });
+              if (provider) {
+                experimentalBindings.set(target, {
+                  target,
+                  provider,
+                  status: "active",
+                });
+              }
             }
             return {
               providerId,
