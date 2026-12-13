@@ -238,13 +238,16 @@ export function PresetBatchDrawer({
   const [recheckResults, setRecheckResults] = useState<
     TargetReconciliationResult[] | null
   >(null);
-  const [busy, setBusy] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [recheckBusy, setRecheckBusy] = useState(false);
   const [applying, setApplying] = useState(false);
+  const busy = previewBusy || recheckBusy || applying;
   const [error, setError] = useState<string | null>(null);
   const [commandError, setCommandError] =
     useState<BatchCommandErrorView | null>(null);
   const writeLockRef = useRef(false);
   const previewRequestGenRef = useRef(0);
+  const activePreviewGenRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -339,6 +342,7 @@ export function PresetBatchDrawer({
     setApiKey("");
     setApiKeyRevision((value) => value + 1);
     setCheckedTargets([]);
+    setPreviewBusy(false);
     setPreviewState(null);
     setOutcomes(unresolvedOnly);
     setError(null);
@@ -352,6 +356,7 @@ export function PresetBatchDrawer({
   useEffect(() => {
     if (selectedPresetMissingOrErrored) {
       previewRequestGenRef.current += 1;
+      activePreviewGenRef.current = null;
     }
   }, [selectedPresetMissingOrErrored]);
 
@@ -446,6 +451,8 @@ export function PresetBatchDrawer({
 
   const invalidateDraftPreview = () => {
     previewRequestGenRef.current += 1;
+    activePreviewGenRef.current = null;
+    setPreviewBusy(false);
     setPreviewState(null);
     setError(null);
     setCommandError(null);
@@ -611,7 +618,8 @@ export function PresetBatchDrawer({
       mountedRef.current &&
       previewRequestGenRef.current === reqGen &&
       currentRevision.current === apiKeyRevision;
-    setBusy(true);
+    activePreviewGenRef.current = reqGen;
+    setPreviewBusy(true);
     setError(null);
     setCommandError(null);
     try {
@@ -643,8 +651,9 @@ export function PresetBatchDrawer({
       setPreviewState(null);
       setError("无法生成批量配置预览，请检查配置文件权限后重试。");
     } finally {
-      if (mountedRef.current && previewRequestGenRef.current === reqGen) {
-        setBusy(false);
+      if (mountedRef.current && activePreviewGenRef.current === reqGen) {
+        activePreviewGenRef.current = null;
+        setPreviewBusy(false);
       }
     }
   };
@@ -684,7 +693,7 @@ export function PresetBatchDrawer({
       await invalidateModelQueries();
       return;
     }
-    setBusy(true);
+    setRecheckBusy(true);
     setError(null);
     setCommandError(null);
     try {
@@ -703,9 +712,11 @@ export function PresetBatchDrawer({
         releaseBlockedTargets(unlocked);
       }
       previewRequestGenRef.current += 1;
+      activePreviewGenRef.current = null;
+      setPreviewBusy(false);
       setPreviewState(null);
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setRecheckBusy(false);
     }
   };
 
@@ -776,10 +787,11 @@ export function PresetBatchDrawer({
     const submittedPreview = activePreview;
     // Consume one-time native previewId immediately so it cannot be reused
     previewRequestGenRef.current += 1;
+    activePreviewGenRef.current = null;
+    setPreviewBusy(false);
     setPreviewState(null);
 
     writeLockRef.current = true;
-    setBusy(true);
     setApplying(true);
     onApplyingChange?.(true);
     setError(null);
@@ -884,7 +896,6 @@ export function PresetBatchDrawer({
       onApplyingChange?.(false);
       if (mountedRef.current) {
         setApplying(false);
-        setBusy(false);
       }
     }
   };
@@ -968,6 +979,8 @@ export function PresetBatchDrawer({
                 disabled={busy || writing}
                 onClick={() => {
                   previewRequestGenRef.current += 1;
+                  activePreviewGenRef.current = null;
+                  setPreviewBusy(false);
                   setPreviewState(null);
                   setCommandError(null);
                 }}

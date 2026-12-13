@@ -1,5 +1,10 @@
 import type { CSSProperties, ReactNode } from "react";
 import {
+  QueryClient,
+  QueryClientProvider,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
   act,
   fireEvent,
   render,
@@ -16,11 +21,14 @@ import { appRoutes } from "@/app/router";
 import { prefetchPrimaryRoutes } from "@/app/primaryPages";
 import { PresetBatchDrawer } from "@/pages/models/PresetBatchDrawer";
 import {
+  SourceSetupDialog,
   clearPendingSourceSetupHandoff,
   enqueueSourceSetupHandoff,
 } from "@/pages/models/SourceSetupDialog";
+import type { ManagedAuthOverview } from "@/shared/features/managed-auth";
 import type { FeaturePorts } from "@/shared/features/ports";
 import { FeatureProvider } from "@/shared/features/provider";
+import { featureKeys } from "@/shared/features/queries";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import * as featureFactory from "@/shared/platform/features";
 import { TooltipProvider } from "@/shared/ui/primitives";
@@ -1278,6 +1286,608 @@ describe("#512 source setup entry and capability filtering", () => {
     expect(ompCreate.textContent).toContain("暂不支持在独立新建表单内直接测通");
     expect(
       within(ompCreate).getByRole("button", { name: "预览改动范围" }),
+    ).toBeEnabled();
+  });
+
+  it("filters official-login options and preselection strictly by live overview provider/consumer capability without hardcoding Grok Build", async () => {
+    const user = userEvent.setup();
+
+    // 1. Real native-like overview: xai only supports opencode + fyagent_proxy (no grokbuild)
+    const ports = createSourceTestPorts();
+    const { router, unmount } = renderAppRoute(
+      ["/connections/sources/models?target=grokbuild"],
+      ports,
+    );
+
+    await screen.findByTestId("models-page");
+    await user.click(screen.getByRole("button", { name: "新增来源" }));
+    const dialog = await screen.findByRole("dialog", { name: "新增来源" });
+
+    const targetGroup = await within(dialog).findByRole("radiogroup", {
+      name: "选择要连接的官方账号目标",
+    });
+    await waitFor(() => {
+      expect(
+        within(targetGroup).getByRole("radio", { name: /^Codex$/ }),
+      ).toBeVisible();
+    });
+    expect(
+      within(targetGroup).getByRole("radio", { name: /^OpenCode$/ }),
+    ).toBeVisible();
+    expect(
+      within(targetGroup).queryByRole("radio", { name: /Grok Build/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(targetGroup).getByRole("radio", {
+        name: "仅保存官方账号（稍后分配）",
+      }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    const filtered = within(dialog).getByRole("region", {
+      name: /已按.*过滤/,
+    });
+    expect(within(filtered).getByText("Grok Build")).toBeVisible();
+    expect(
+      within(filtered).getByRole("button", { name: "前往软件页：Grok Build" }),
+    ).toBeVisible();
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "打开官方登录引导" }),
+    );
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/connections/sources/auth");
+    });
+    expect(router.state.location.search).toBe("?view=accounts");
+    expect(router.state.location.search).not.toContain("consumer=grokbuild");
+    const loginDialog = await screen.findByRole("dialog", {
+      name: "添加官方账号",
+    });
+    expect(loginDialog.textContent).not.toContain(
+      "请在 Grok Build 应用内完成官方登录",
+    );
+    unmount();
+
+    // 2. Dynamic overview where xai DOES support grokbuild and openai is unavailable -> Grok Build appears & preselects, Codex is excluded (proves no static hardcoding)
+    const dynamicPorts = createSourceTestPorts();
+    dynamicPorts.managedAuth.getOverview = vi.fn<
+      FeaturePorts["managedAuth"]["getOverview"]
+    >(async () => ({
+      ...managedAuthOverviewFixture(),
+      providers: [
+        {
+          provider: "openai",
+          available: false,
+          loginMethods: [],
+          consumers: ["codex", "opencode", "fyagent_proxy"],
+          reasonCodes: ["secret_unavailable"],
+        },
+        {
+          provider: "xai",
+          available: true,
+          loginMethods: ["device_code"],
+          consumers: ["grokbuild", "fyagent_proxy"],
+          reasonCodes: [],
+        },
+      ],
+    }));
+
+    const onOpenOfficialLogin = vi.fn();
+    const dynamicQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={dynamicQueryClient}>
+        <FeatureProvider ports={dynamicPorts}>
+          <SourceSetupDialog
+            open
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            currentModelTarget="grokbuild"
+            onOpenOfficialLogin={onOpenOfficialLogin}
+            onOpenApiKeyBatch={vi.fn()}
+            onOpenCustomGatewayTemplate={vi.fn()}
+            onOpenModelTarget={vi.fn()}
+            onOpenSoftwarePage={vi.fn()}
+          />
+        </FeatureProvider>
+      </QueryClientProvider>,
+    );
+
+    const dynamicDialog = await screen.findByRole("dialog", {
+      name: "新增来源",
+    });
+    const dynamicGroup = within(dynamicDialog).getByRole("radiogroup", {
+      name: "选择要连接的官方账号目标",
+    });
+    const grokRadio = await within(dynamicGroup).findByRole("radio", {
+      name: /^Grok Build$/,
+    });
+    expect(grokRadio).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(dynamicGroup).queryByRole("radio", { name: /^Codex$/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dynamicGroup).queryByRole("radio", { name: /^OpenCode$/ }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      within(dynamicDialog).getByRole("button", { name: "打开官方登录引导" }),
+    );
+    expect(onOpenOfficialLogin).toHaveBeenCalledWith({
+      consumer: "grokbuild",
+      provider: null,
+    });
+  });
+
+  it("falls back safely to save-only / accounts page when providers are non-empty without consumer matches, loading, failed, or invalidated asynchronously", async () => {
+    const user = userEvent.setup();
+
+    // Case A: non-empty providers with usable provider that only supports fyagent_proxy (no directory consumer match)
+    const proxyOnlyPorts = createSourceTestPorts();
+    proxyOnlyPorts.managedAuth.getOverview = vi.fn<
+      FeaturePorts["managedAuth"]["getOverview"]
+    >(async () => ({
+      ...managedAuthOverviewFixture(),
+      providers: [
+        {
+          provider: "xai",
+          available: true,
+          loginMethods: ["device_code"],
+          consumers: ["fyagent_proxy"],
+          reasonCodes: [],
+        },
+        {
+          provider: "openai",
+          available: true,
+          loginMethods: [],
+          consumers: ["codex", "opencode"],
+          reasonCodes: [],
+        },
+      ],
+    }));
+    const onOpenProxyOnly = vi.fn();
+    const viewA = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <FeatureProvider ports={proxyOnlyPorts}>
+          <SourceSetupDialog
+            open
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            currentModelTarget="codex"
+            onOpenOfficialLogin={onOpenProxyOnly}
+            onOpenApiKeyBatch={vi.fn()}
+            onOpenCustomGatewayTemplate={vi.fn()}
+            onOpenModelTarget={vi.fn()}
+            onOpenSoftwarePage={vi.fn()}
+          />
+        </FeatureProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialogA = await screen.findByRole("dialog", { name: "新增来源" });
+    await waitFor(() =>
+      expect(proxyOnlyPorts.managedAuth.getOverview).toHaveBeenCalledTimes(1),
+    );
+    const groupA = within(dialogA).getByRole("radiogroup", {
+      name: "选择要连接的官方账号目标",
+    });
+    expect(within(groupA).getAllByRole("radio")).toHaveLength(1);
+    expect(
+      within(groupA).getByRole("radio", { name: "仅保存官方账号（稍后分配）" }),
+    ).toHaveAttribute("aria-checked", "true");
+    await user.click(
+      within(dialogA).getByRole("button", {
+        name: /打开官方登录引导|前往账号页/,
+      }),
+    );
+    expect(onOpenProxyOnly).toHaveBeenCalledWith({
+      consumer: null,
+      provider: null,
+    });
+    viewA.unmount();
+
+    // Case B: overview not arrived yet (pending) -> no software consumer exposed, clicking continues safely with consumer: null
+    let resolvePendingOverview!: (value: ManagedAuthOverview) => void;
+    const pendingPorts = createSourceTestPorts();
+    pendingPorts.managedAuth.getOverview = vi.fn(
+      () =>
+        new Promise<ManagedAuthOverview>((resolve) => {
+          resolvePendingOverview = resolve;
+        }),
+    );
+    const onOpenPending = vi.fn();
+    const viewB = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <FeatureProvider ports={pendingPorts}>
+          <SourceSetupDialog
+            open
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            currentModelTarget="codex"
+            onOpenOfficialLogin={onOpenPending}
+            onOpenApiKeyBatch={vi.fn()}
+            onOpenCustomGatewayTemplate={vi.fn()}
+            onOpenModelTarget={vi.fn()}
+            onOpenSoftwarePage={vi.fn()}
+          />
+        </FeatureProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialogB = await screen.findByRole("dialog", { name: "新增来源" });
+    const groupB = within(dialogB).getByRole("radiogroup", {
+      name: "选择要连接的官方账号目标",
+    });
+    expect(within(groupB).getAllByRole("radio")).toHaveLength(1);
+    expect(
+      within(groupB).queryByRole("radio", { name: /^Codex$/ }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(dialogB).getByRole("button", {
+        name: /前往账号页|打开官方登录引导/,
+      }),
+    );
+    expect(onOpenPending).toHaveBeenCalledWith({
+      consumer: null,
+      provider: null,
+    });
+    await act(async () => {
+      resolvePendingOverview(managedAuthOverviewFixture());
+    });
+    // Once overview arrives, Codex becomes available and preselected automatically
+    expect(
+      await within(groupB).findByRole("radio", { name: /^Codex$/ }),
+    ).toHaveAttribute("aria-checked", "true");
+    viewB.unmount();
+
+    // Case C: overview fetch fails -> safe fallback only, never exposes software consumers; retry recovers live options
+    let failErrorCase = true;
+    const errorPorts = createSourceTestPorts();
+    errorPorts.managedAuth.getOverview = vi.fn(async () => {
+      if (failErrorCase) {
+        throw new Error("overview unavailable");
+      }
+      return managedAuthOverviewFixture();
+    });
+    const onOpenError = vi.fn();
+    const viewC = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <FeatureProvider ports={errorPorts}>
+          <SourceSetupDialog
+            open
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            currentManagedConsumer="codex"
+            onOpenOfficialLogin={onOpenError}
+            onOpenApiKeyBatch={vi.fn()}
+            onOpenCustomGatewayTemplate={vi.fn()}
+            onOpenModelTarget={vi.fn()}
+            onOpenSoftwarePage={vi.fn()}
+          />
+        </FeatureProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialogC = await screen.findByRole("dialog", { name: "新增来源" });
+    await waitFor(() =>
+      expect(errorPorts.managedAuth.getOverview).toHaveBeenCalledTimes(1),
+    );
+    const groupC = within(dialogC).getByRole("radiogroup", {
+      name: "选择要连接的官方账号目标",
+    });
+    expect(within(groupC).getAllByRole("radio")).toHaveLength(1);
+    expect(
+      within(groupC).queryByRole("radio", { name: /^Codex$/ }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(dialogC).getByRole("button", { name: "前往账号页 / 仅保存" }),
+    );
+    expect(onOpenError).toHaveBeenCalledWith({
+      consumer: null,
+      provider: null,
+    });
+    failErrorCase = false;
+    await user.click(within(dialogC).getByRole("button", { name: "重试检查" }));
+    expect(
+      await within(groupC).findByRole("radio", { name: /^Codex$/ }),
+    ).toHaveAttribute("aria-checked", "true");
+    viewC.unmount();
+
+    // Case C2: non-empty providers where ALL providers are unavailable -> safe fallback to accounts page / save-only
+    const unavailablePorts = createSourceTestPorts();
+    unavailablePorts.managedAuth.getOverview = vi.fn<
+      FeaturePorts["managedAuth"]["getOverview"]
+    >(async () => ({
+      ...managedAuthOverviewFixture(),
+      providers: [
+        {
+          provider: "openai",
+          available: false,
+          loginMethods: [],
+          consumers: ["codex", "opencode", "fyagent_proxy"],
+          reasonCodes: ["secret_unavailable"],
+        },
+        {
+          provider: "xai",
+          available: false,
+          loginMethods: [],
+          consumers: ["opencode", "fyagent_proxy"],
+          reasonCodes: ["secret_unavailable"],
+        },
+      ],
+    }));
+    const onOpenUnavailable = vi.fn();
+    const viewC2 = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <FeatureProvider ports={unavailablePorts}>
+          <SourceSetupDialog
+            open
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            currentModelTarget="codex"
+            onOpenOfficialLogin={onOpenUnavailable}
+            onOpenApiKeyBatch={vi.fn()}
+            onOpenCustomGatewayTemplate={vi.fn()}
+            onOpenModelTarget={vi.fn()}
+            onOpenSoftwarePage={vi.fn()}
+          />
+        </FeatureProvider>
+      </QueryClientProvider>,
+    );
+    const dialogC2 = await screen.findByRole("dialog", { name: "新增来源" });
+    await waitFor(() =>
+      expect(unavailablePorts.managedAuth.getOverview).toHaveBeenCalledTimes(1),
+    );
+    const groupC2 = within(dialogC2).getByRole("radiogroup", {
+      name: "选择要连接的官方账号目标",
+    });
+    expect(within(groupC2).getAllByRole("radio")).toHaveLength(1);
+    expect(dialogC2.textContent).toContain("当前没有可用的官方登录服务商");
+    await user.click(
+      within(dialogC2).getByRole("button", { name: "前往账号页 / 仅保存" }),
+    );
+    expect(onOpenUnavailable).toHaveBeenCalledWith({
+      consumer: null,
+      provider: null,
+    });
+    viewC2.unmount();
+
+    // Case D: preselected Codex (and explicit OpenCode selection) become unsupported after async overview refresh -> must NOT submit stale consumer
+    let currentOverview: ManagedAuthOverview | null =
+      managedAuthOverviewFixture();
+    const asyncChangePorts = createSourceTestPorts();
+    asyncChangePorts.managedAuth.getOverview = vi.fn(async () => {
+      if (!currentOverview) throw new Error("refresh failed");
+      return currentOverview;
+    });
+    const onOpenAsync = vi.fn();
+    let capturedClient!: QueryClient;
+    function CaptureClient() {
+      capturedClient = useQueryClient();
+      return null;
+    }
+    const viewD = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <FeatureProvider ports={asyncChangePorts}>
+          <CaptureClient />
+          <SourceSetupDialog
+            open
+            originRef={undefined}
+            onOpenChange={vi.fn()}
+            currentModelTarget="codex"
+            onOpenOfficialLogin={onOpenAsync}
+            onOpenApiKeyBatch={vi.fn()}
+            onOpenCustomGatewayTemplate={vi.fn()}
+            onOpenModelTarget={vi.fn()}
+            onOpenSoftwarePage={vi.fn()}
+          />
+        </FeatureProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialogD = await screen.findByRole("dialog", { name: "新增来源" });
+    const groupD = within(dialogD).getByRole("radiogroup", {
+      name: "选择要连接的官方账号目标",
+    });
+    expect(
+      await within(groupD).findByRole("radio", { name: /^Codex$/ }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    // Async refresh removes codex from openai consumers
+    currentOverview = {
+      ...managedAuthOverviewFixture(),
+      providers: [
+        {
+          provider: "openai",
+          available: true,
+          loginMethods: ["device_code"],
+          consumers: ["opencode", "fyagent_proxy"],
+          reasonCodes: [],
+        },
+        {
+          provider: "xai",
+          available: true,
+          loginMethods: ["device_code"],
+          consumers: ["opencode", "fyagent_proxy"],
+          reasonCodes: [],
+        },
+      ],
+    };
+    await act(async () => {
+      await capturedClient.invalidateQueries({
+        queryKey: featureKeys.managedAuthOverview,
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        within(groupD).queryByRole("radio", { name: /^Codex$/ }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(groupD).getByRole("radio", { name: "仅保存官方账号（稍后分配）" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(dialogD.textContent).toContain(
+      "原预选的官方登录目标当前已无可用服务商支持",
+    );
+
+    await user.click(
+      within(dialogD).getByRole("button", { name: "打开官方登录引导" }),
+    );
+    expect(onOpenAsync).toHaveBeenLastCalledWith({
+      consumer: null,
+      provider: null,
+    });
+
+    // User explicitly picks OpenCode, then async refresh errors -> must fall back safely and never submit stale OpenCode
+    await user.click(within(groupD).getByRole("radio", { name: /^OpenCode$/ }));
+    expect(
+      within(groupD).getByRole("radio", { name: /^OpenCode$/ }),
+    ).toHaveAttribute("aria-checked", "true");
+    currentOverview = null;
+    await act(async () => {
+      await capturedClient.invalidateQueries({
+        queryKey: featureKeys.managedAuthOverview,
+      });
+    });
+    await waitFor(() => {
+      expect(
+        within(groupD).queryByRole("radio", { name: /^OpenCode$/ }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(groupD).getByRole("radio", { name: "仅保存官方账号（稍后分配）" }),
+    ).toHaveAttribute("aria-checked", "true");
+    await user.click(
+      within(dialogD).getByRole("button", { name: "前往账号页 / 仅保存" }),
+    );
+    expect(onOpenAsync).toHaveBeenLastCalledWith({
+      consumer: null,
+      provider: null,
+    });
+    viewD.unmount();
+  });
+
+  it("clears probeBusy and ignores stale probe results when editing inputs in SingleSourceCreateDialog during an in-flight probe", async () => {
+    const user = userEvent.setup();
+    const ports = createSourceTestPorts();
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) => ({
+      configurationEligibility: {
+        state: "eligible" as const,
+        evidence: "cli_runnable" as const,
+      },
+      contractVersion: 5 as const,
+      agentId,
+      reviewedAt: "2026-08-20",
+      installState: "installed" as const,
+      inventoryState: "single" as const,
+      requiresTargetSelection: false,
+      updateState: "up_to_date" as const,
+      releaseId: null,
+      localVersion: "1.0.0",
+      remoteVersion: null,
+      authOwnership: "agent_owned" as const,
+      authState: "unknown" as const,
+      sourceKind: "cli_tooling" as const,
+      allowedActions: [],
+      reasonCodes: [],
+    }));
+    let resolveProbe!: (
+      value: Awaited<ReturnType<FeaturePorts["providers"]["checkModel"]>>,
+    ) => void;
+    ports.providers.checkModel = vi.fn<FeaturePorts["providers"]["checkModel"]>(
+      () =>
+        new Promise((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+
+    renderAppRoute(["/connections/sources/models?target=claude"], ports);
+    await screen.findByTestId("models-page");
+    await user.click(screen.getByRole("button", { name: "新增来源" }));
+    const wizard = await screen.findByRole("dialog", { name: "新增来源" });
+    await user.click(
+      within(wizard).getByRole("radio", { name: /填自己的 API Key/ }),
+    );
+    await user.click(
+      within(wizard).getByRole("radio", { name: /为单款软件单独填写 API Key/ }),
+    );
+    await user.click(
+      within(wizard).getByRole("button", { name: /Claude Code/ }),
+    );
+
+    const createDialog = await screen.findByRole("dialog", {
+      name: "新建来源 · Claude Code",
+    });
+    await user.type(
+      within(createDialog).getByLabelText("配置名称"),
+      "Probe Test",
+    );
+    await user.type(
+      within(createDialog).getByLabelText("服务地址"),
+      "https://probe-test.example",
+    );
+    await user.type(
+      within(createDialog).getByLabelText("API Key"),
+      "sk-probe-explicit-1",
+    );
+    const modelInput = within(createDialog).getByLabelText("模型 ID");
+    await user.type(modelInput, "claude-old");
+
+    await user.click(
+      within(createDialog).getByRole("button", { name: "测试连通" }),
+    );
+    expect(
+      within(createDialog).getByRole("button", { name: "测通中…" }),
+    ).toBeDisabled();
+
+    // Edit model ID while probe is in-flight -> invalidates stale probe and must NOT wedge probeBusy
+    await user.type(modelInput, "-v2");
+    await act(async () => {
+      resolveProbe({
+        requestId: "stale-probe-1",
+        terminal: "completed",
+        requestCount: 1,
+        retryCount: 0,
+        inputMode: "compatibility",
+        success: true,
+        status: "operational",
+        message: "ok",
+        responseTimeMs: 33,
+        httpStatus: 200,
+        modelUsed: "claude-old",
+        errorCategory: null,
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        within(createDialog).getByRole("button", { name: "测试连通" }),
+      ).toBeEnabled();
+    });
+    expect(createDialog.textContent).not.toContain("连通测试成功");
+    expect(
+      within(createDialog).getByRole("button", { name: "预览改动范围" }),
     ).toBeEnabled();
   });
 });

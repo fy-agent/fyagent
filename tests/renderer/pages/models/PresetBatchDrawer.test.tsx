@@ -3,7 +3,13 @@ import {
   QueryClientProvider,
   useQueryClient,
 } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -18,6 +24,7 @@ import type {
   BatchProviderApplyRequest,
   BatchProviderApplyResult,
   BatchProviderPreviewRequest,
+  BatchProviderPreviewResult,
 } from "@/shared/features/types";
 import type {
   TargetReceipt,
@@ -1064,6 +1071,286 @@ describe("PresetBatchDrawer", () => {
         }),
       ]),
     );
+  });
+
+  it("clears busy and discards stale preview when template refresh invalidates an in-flight preview, allowing a fresh preview and submit", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
+
+    let templates: Awaited<
+      ReturnType<typeof ports.providers.listCustomGatewayTemplates>
+    > = [
+      {
+        id: "custom-gw-inflight",
+        name: "易失网关",
+        summary: "测试刷新失效",
+        baseUrl: "https://volatile-gw.example/v1",
+        anthropicBaseUrl: "https://volatile-gw.example/anthropic",
+        defaultModelId: "volatile-model",
+        codexProtocol: "responses",
+        updatedAt: 1763553600000,
+      },
+    ];
+    ports.providers.listCustomGatewayTemplates = vi.fn(async () => templates);
+
+    let resolvePreview1!: (value: BatchProviderPreviewResult) => void;
+    let previewCall = 0;
+    ports.providers.previewBatchSetup = vi.fn(
+      (req: BatchProviderPreviewRequest) => {
+        previewCall += 1;
+        if (previewCall === 1) {
+          return new Promise<BatchProviderPreviewResult>((resolve) => {
+            resolvePreview1 = resolve;
+          });
+        }
+        return Promise.resolve({
+          previewId: `fresh-preview-${previewCall}`,
+          items: req.targets.map((t) => ({
+            target: t.target,
+            paths: [`~/.config/${t.target}/fresh-config`],
+            baseUrl: t.baseUrl,
+            modelId: t.modelId,
+            ready: true,
+          })),
+        });
+      },
+    );
+    ports.providers.applyBatchSetup = vi.fn(
+      async (req: BatchProviderApplyRequest) => ({
+        outcomes: req.targets.map((t) => ({
+          target: t.target,
+          status: "applied" as const,
+          message: "ok",
+          paths: [`~/.config/${t.target}/fresh-config`],
+          receipt: {
+            targetId: t.target,
+            stage: "Readback" as const,
+            reason: "confirmed",
+            outcome: "confirmed" as const,
+            beforeRevision: "unversioned",
+          },
+        })),
+      }),
+    );
+
+    let activeQueryClient!: QueryClient;
+    function CaptureQueryClient() {
+      activeQueryClient = useQueryClient();
+      return null;
+    }
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <FeatureProvider ports={ports}>
+            <CaptureQueryClient />
+            <PresetBatchDrawer open onOpenChange={vi.fn()} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const claudeBox = screen.getByRole("checkbox", { name: "Claude Code" });
+    await waitFor(() => expect(claudeBox).toBeEnabled());
+    await user.click(await screen.findByRole("radio", { name: /易失网关/ }));
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 易失网关/),
+      "sk-volatile-secret-1",
+    );
+    await user.click(claudeBox);
+
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await waitFor(() =>
+      expect(ports.providers.previewBatchSetup).toHaveBeenCalledTimes(1),
+    );
+    // Checkboxes stay disabled while preview is in-flight
+    expect(claudeBox).toBeDisabled();
+
+    // Template list refreshes and drops the selected custom template while preview #1 is still in-flight
+    templates = [];
+    await act(async () => {
+      await activeQueryClient.invalidateQueries({
+        queryKey: featureKeys.customGatewayTemplates,
+      });
+    });
+    expect(
+      await screen.findByText(/此前选中的自定义模板已不存在/),
+    ).toBeVisible();
+
+    // Resolve stale preview #1 after invalidation
+    await act(async () => {
+      resolvePreview1({
+        previewId: "stale-preview-1",
+        items: [
+          {
+            target: "claude",
+            paths: ["~/.claude/stale-settings.json"],
+            baseUrl: "https://volatile-gw.example/anthropic",
+            modelId: "volatile-model",
+            ready: true,
+          },
+        ],
+      });
+    });
+
+    // Stale preview #1 must NEVER display or submit, and busy MUST clear so user can re-select and preview again
+    expect(screen.queryByText("即将改动的配置文件")).toBeNull();
+    expect(screen.queryByText("~/.claude/stale-settings.json")).toBeNull();
+    expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
+
+    const deepseekRadio = screen.getByRole("radio", { name: /DeepSeek/ });
+    await waitFor(() => expect(deepseekRadio).toBeEnabled());
+    await user.click(deepseekRadio);
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 DeepSeek/),
+      "sk-fresh-deepseek-2",
+    );
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
+    expect(screen.getByText(/fresh-config/)).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "确认一键写入" }));
+    await waitFor(() =>
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1),
+    );
+    const writeReq = vi.mocked(ports.providers.applyBatchSetup).mock
+      .calls[0]?.[1] as WriteRequest;
+    expect(writeReq.previewId).toBe("fresh-preview-2");
+    expect(writeReq.previewId).not.toBe("stale-preview-1");
+  });
+
+  it("clears busy without showing stale preview when input changes or drawer closes during an in-flight preview, and keeps busy active for a newer overlapping preview", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
+
+    const deferredPreviews: Array<{
+      resolve: (value: BatchProviderPreviewResult) => void;
+    }> = [];
+    ports.providers.previewBatchSetup = vi.fn(
+      () =>
+        new Promise<BatchProviderPreviewResult>((resolve) => {
+          deferredPreviews.push({ resolve });
+        }),
+    );
+
+    const onOpenChange = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer open onOpenChange={onOpenChange} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const claudeBox = screen.getByRole("checkbox", { name: "Claude Code" });
+    await waitFor(() => expect(claudeBox).toBeEnabled());
+    await user.click(claudeBox);
+
+    const keyInput = screen.getByPlaceholderText(/粘贴 .* API Key/);
+    await user.type(keyInput, "sk-preview-input-1");
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await waitFor(() => expect(deferredPreviews).toHaveLength(1));
+
+    // Simulate input change during in-flight preview -> invalidates gen, must NOT wedge busy
+    fireEvent.change(keyInput, { target: { value: "sk-preview-input-2" } });
+
+    // User can immediately start preview #2 even before stale preview #1 settles
+    const previewBtn = screen.getByRole("button", { name: "预览改动范围" });
+    expect(previewBtn).toBeEnabled();
+    await user.click(previewBtn);
+    await waitFor(() => expect(deferredPreviews).toHaveLength(2));
+
+    // Stale preview #1 resolves while preview #2 is still in-flight -> ignored AND does not clear busy for preview #2
+    await act(async () => {
+      deferredPreviews[0]?.resolve({
+        previewId: "stale-input-preview-1",
+        items: [
+          {
+            target: "claude",
+            paths: ["~/.claude/stale-1.json"],
+            baseUrl: "https://stale-1.example",
+            modelId: "stale-1",
+            ready: true,
+          },
+        ],
+      });
+    });
+    expect(screen.queryByText("即将改动的配置文件")).toBeNull();
+    expect(screen.getByRole("button", { name: "正在检查…" })).toBeDisabled();
+
+    // Fresh preview #2 resolves -> displayed cleanly and busy clears
+    await act(async () => {
+      deferredPreviews[1]?.resolve({
+        previewId: "fresh-input-preview-2",
+        items: [
+          {
+            target: "claude",
+            paths: ["~/.claude/fresh-2.json"],
+            baseUrl: "https://fresh-2.example",
+            modelId: "fresh-2",
+            ready: true,
+          },
+        ],
+      });
+    });
+    expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
+    expect(screen.getByText(/fresh-2\.json/)).toBeVisible();
+    expect(screen.queryByText(/stale-1\.json/)).toBeNull();
+
+    // Close & reopen same mounted drawer while preview #3 is in-flight -> must NOT wedge busy
+    await user.click(screen.getByRole("button", { name: "返回修改" }));
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    await waitFor(() => expect(deferredPreviews).toHaveLength(3));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer open={false} onOpenChange={onOpenChange} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer open onOpenChange={onOpenChange} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      deferredPreviews[2]?.resolve({
+        previewId: "stale-close-preview-3",
+        items: [
+          {
+            target: "claude",
+            paths: ["~/.claude/stale-3.json"],
+            baseUrl: "https://stale-3.example",
+            modelId: "stale-3",
+            ready: true,
+          },
+        ],
+      });
+    });
+    expect(screen.queryByText("即将改动的配置文件")).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Claude Code" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "预览改动范围" })).toBeEnabled();
   });
 });
 

@@ -24,7 +24,9 @@ import {
 } from "../../shared/features/directory";
 import type {
   ManagedAuthConsumer,
+  ManagedAuthOverview,
   ManagedAuthProvider,
+  ManagedAuthProviderSummary,
 } from "../../shared/features/managed-auth";
 import { classifyBatchSetupCommandError } from "../../shared/features/models";
 import { useFeatures } from "../../shared/features/provider";
@@ -364,6 +366,21 @@ const SOURCE_KIND_OPTIONS: ReadonlyArray<{
 type ApiKeyFlowMode = "batch" | "single";
 type GatewayFlowMode = "template" | "single";
 
+function isUsableManagedAuthProvider(
+  summary: ManagedAuthProviderSummary | undefined,
+): summary is ManagedAuthProviderSummary {
+  return Boolean(
+    summary && summary.available && summary.loginMethods.length > 0,
+  );
+}
+
+export type ManagedAuthLoginAvailabilityStatus =
+  | "loading"
+  | "error"
+  | "no_usable_providers"
+  | "no_matching_consumers"
+  | "ready";
+
 interface ManagedLoginOption {
   readonly id: ManagedAuthConsumer | "save_only";
   readonly consumer: ManagedAuthConsumer | null;
@@ -371,26 +388,81 @@ interface ManagedLoginOption {
   readonly hint: string;
 }
 
-const MANAGED_LOGIN_OPTIONS: readonly ManagedLoginOption[] = [
-  {
-    id: "save_only",
-    consumer: null,
-    label: "仅保存官方账号（稍后分配）",
-    hint: "先在登录表单中选择服务商并保存账号，之后再按需分配给软件。",
-  },
-  ...MANAGED_LOGIN_DIRECTORY_TARGETS.flatMap((entry) => {
+const SAVE_ONLY_LOGIN_OPTION: ManagedLoginOption = {
+  id: "save_only",
+  consumer: null,
+  label: "仅保存官方账号（稍后分配）",
+  hint: "先在登录表单中选择服务商并保存账号，之后再按需分配给软件。",
+};
+
+interface ManagedAuthLoginAvailability {
+  readonly status: ManagedAuthLoginAvailabilityStatus;
+  readonly options: readonly ManagedLoginOption[];
+  readonly unsupportedDirectoryEntries: readonly ProductDirectoryEntry[];
+}
+
+export function evaluateManagedAuthLoginAvailability(state: {
+  readonly isPending: boolean;
+  readonly isError: boolean;
+  readonly data?: ManagedAuthOverview;
+}): ManagedAuthLoginAvailability {
+  if (state.isPending && state.data === undefined) {
+    return {
+      status: "loading",
+      options: [SAVE_ONLY_LOGIN_OPTION],
+      unsupportedDirectoryEntries: [],
+    };
+  }
+  if (state.isError || !state.data) {
+    return {
+      status: "error",
+      options: [SAVE_ONLY_LOGIN_OPTION],
+      unsupportedDirectoryEntries: [],
+    };
+  }
+  const usableProviders = state.data.providers.filter(
+    isUsableManagedAuthProvider,
+  );
+  if (usableProviders.length === 0) {
+    return {
+      status: "no_usable_providers",
+      options: [SAVE_ONLY_LOGIN_OPTION],
+      unsupportedDirectoryEntries: MANAGED_LOGIN_DIRECTORY_TARGETS,
+    };
+  }
+  const supportedConsumers = new Set<ManagedAuthConsumer>(
+    usableProviders.flatMap((item) => item.consumers),
+  );
+  const supportedOptions: ManagedLoginOption[] = [];
+  const unsupportedDirectoryEntries: ProductDirectoryEntry[] = [];
+  for (const entry of MANAGED_LOGIN_DIRECTORY_TARGETS) {
     const consumer = toManagedAuthConsumer(entry);
-    if (!consumer) return [];
-    return [
-      {
+    if (consumer && supportedConsumers.has(consumer)) {
+      supportedOptions.push({
         id: consumer,
         consumer,
         label: entry.displayName,
         hint: `打开 ${entry.displayName} 对应的官方登录引导，完成后由你确认是否连接。`,
-      },
-    ];
-  }),
-];
+      });
+    } else {
+      unsupportedDirectoryEntries.push(entry);
+    }
+  }
+  return {
+    status: supportedOptions.length > 0 ? "ready" : "no_matching_consumers",
+    options: [SAVE_ONLY_LOGIN_OPTION, ...supportedOptions],
+    unsupportedDirectoryEntries,
+  };
+}
+
+function unavailableManagedLoginReasonCopy(
+  status: ManagedAuthLoginAvailabilityStatus,
+): string {
+  if (status === "no_usable_providers") {
+    return "当前没有可用的官方登录服务商，暂无法在 FyAgent 中发起官方登录；请前往账号页检查状态，或改用 API Key / 网关。";
+  }
+  return "当前没有可用的官方登录服务商适配该软件，请在该软件内完成官方登录，或改用 API Key / 网关。";
+}
 
 function handleRovingRadioKeyDown<T extends string>(
   event: KeyboardEvent<HTMLElement>,
@@ -449,37 +521,90 @@ export function SourceSetupDialog({
   onOpenModelTarget,
   onOpenSoftwarePage,
 }: SourceSetupDialogProps) {
-  const resolveInitialConsumer = (): ManagedAuthConsumer | "save_only" => {
-    if (
-      currentManagedConsumer &&
-      MANAGED_LOGIN_OPTIONS.some((item) => item.id === currentManagedConsumer)
-    ) {
-      return currentManagedConsumer;
-    }
-    const fromTarget = managedConsumerFromModelTarget(currentModelTarget);
-    return fromTarget ?? "save_only";
-  };
+  const { ports } = useFeatures();
+  const managedAuthOverviewQuery = useQuery({
+    queryKey: featureKeys.managedAuthOverview,
+    queryFn: ports.managedAuth.getOverview,
+    enabled: open,
+    retry: false,
+  });
+  const managedAuthAvailability = evaluateManagedAuthLoginAvailability({
+    isPending: managedAuthOverviewQuery.isPending,
+    isError: managedAuthOverviewQuery.isError,
+    data: managedAuthOverviewQuery.data,
+  });
+  const managedLoginOptions = managedAuthAvailability.options;
+  const preferredConsumer: ManagedAuthConsumer | null =
+    currentManagedConsumer ??
+    managedConsumerFromModelTarget(currentModelTarget);
 
   const [prevOpen, setPrevOpen] = useState(open);
   const [selectedKind, setSelectedKind] =
     useState<SourceSetupKind>("official_account");
-  const [selectedLoginOption, setSelectedLoginOption] = useState<
-    ManagedAuthConsumer | "save_only"
-  >(resolveInitialConsumer);
+  const [explicitLoginOption, setExplicitLoginOption] = useState<
+    ManagedAuthConsumer | "save_only" | null
+  >(null);
+  const [lastActiveConsumer, setLastActiveConsumer] =
+    useState<ManagedAuthConsumer | null>(null);
+  const [invalidatedConsumerNotice, setInvalidatedConsumerNotice] = useState<
+    string | null
+  >(null);
   const [apiKeyMode, setApiKeyMode] = useState<ApiKeyFlowMode>("batch");
   const [gatewayMode, setGatewayMode] = useState<GatewayFlowMode>("template");
   const [selectedTarget, setSelectedTarget] = useState<ModelTarget>(() =>
     initialConfigurableTarget(currentModelTarget),
   );
 
+  const optionIds = managedLoginOptions.map((item) => item.id);
+  const hasLoginOption = (id: ManagedAuthConsumer | "save_only"): boolean =>
+    optionIds.includes(id);
+
+  const effectiveLoginOption: ManagedAuthConsumer | "save_only" =
+    explicitLoginOption !== null
+      ? hasLoginOption(explicitLoginOption)
+        ? explicitLoginOption
+        : "save_only"
+      : preferredConsumer !== null && hasLoginOption(preferredConsumer)
+        ? preferredConsumer
+        : "save_only";
+
+  const activeConsumer: ManagedAuthConsumer | null =
+    effectiveLoginOption === "save_only" ? null : effectiveLoginOption;
+
   if (prevOpen !== open) {
     setPrevOpen(open);
     if (open) {
       setSelectedKind("official_account");
-      setSelectedLoginOption(resolveInitialConsumer());
+      setExplicitLoginOption(null);
+      setLastActiveConsumer(null);
+      setInvalidatedConsumerNotice(null);
       setApiKeyMode("batch");
       setGatewayMode("template");
       setSelectedTarget(initialConfigurableTarget(currentModelTarget));
+    }
+  } else if (open) {
+    if (
+      explicitLoginOption !== null &&
+      explicitLoginOption !== "save_only" &&
+      !hasLoginOption(explicitLoginOption)
+    ) {
+      setExplicitLoginOption("save_only");
+      setLastActiveConsumer(null);
+      setInvalidatedConsumerNotice(
+        "原选中的官方登录目标当前已无可用服务商支持，已切换为仅保存账号。",
+      );
+    } else if (
+      lastActiveConsumer !== null &&
+      activeConsumer === null &&
+      !hasLoginOption(lastActiveConsumer)
+    ) {
+      setExplicitLoginOption("save_only");
+      setLastActiveConsumer(null);
+      setInvalidatedConsumerNotice(
+        "原预选的官方登录目标当前已无可用服务商支持，已切换为仅保存账号。",
+      );
+    } else if (activeConsumer !== lastActiveConsumer) {
+      setLastActiveConsumer(activeConsumer);
     }
   }
 
@@ -500,8 +625,12 @@ export function SourceSetupDialog({
   >({});
 
   const selectedLoginEntry =
-    MANAGED_LOGIN_OPTIONS.find((item) => item.id === selectedLoginOption) ??
-    MANAGED_LOGIN_OPTIONS[0];
+    managedLoginOptions.find((item) => item.id === effectiveLoginOption) ??
+    SAVE_ONLY_LOGIN_OPTION;
+  const filteredOfficialTargets: readonly ProductDirectoryEntry[] = [
+    ...IN_APP_LOGIN_DIRECTORY_TARGETS,
+    ...managedAuthAvailability.unsupportedDirectoryEntries,
+  ].sort((a, b) => a.displayRank - b.displayRank);
   const selectedTargetEntry =
     CONFIGURABLE_DIRECTORY_TARGETS.find(
       (entry) => entry.modelTarget === selectedTarget,
@@ -510,7 +639,10 @@ export function SourceSetupDialog({
   const primaryActionLabel = (() => {
     switch (selectedKind) {
       case "official_account":
-        return "打开官方登录引导";
+        return managedAuthAvailability.status === "ready" ||
+          managedAuthAvailability.status === "no_matching_consumers"
+          ? "打开官方登录引导"
+          : "前往账号页 / 仅保存";
       case "personal_api_key":
         return apiKeyMode === "batch"
           ? "打开主流服务商配置"
@@ -524,8 +656,12 @@ export function SourceSetupDialog({
 
   const handlePrimaryContinue = () => {
     if (selectedKind === "official_account") {
+      const verifiedEntry =
+        managedAuthAvailability.status === "ready"
+          ? managedLoginOptions.find((item) => item.id === effectiveLoginOption)
+          : undefined;
       onOpenOfficialLogin({
-        consumer: selectedLoginEntry?.consumer ?? null,
+        consumer: verifiedEntry?.consumer ?? null,
         provider: null,
       });
       return;
@@ -617,8 +753,8 @@ export function SourceSetupDialog({
                 role="radiogroup"
                 aria-label="选择要连接的官方账号目标"
               >
-                {MANAGED_LOGIN_OPTIONS.map((option) => {
-                  const active = option.id === selectedLoginOption;
+                {managedLoginOptions.map((option) => {
+                  const active = option.id === effectiveLoginOption;
                   return (
                     <button
                       key={option.id}
@@ -631,13 +767,19 @@ export function SourceSetupDialog({
                       tabIndex={active ? 0 : -1}
                       className="fy-source-setup-choice-chip"
                       data-selected={active ? "true" : undefined}
-                      onClick={() => setSelectedLoginOption(option.id)}
+                      onClick={() => {
+                        setExplicitLoginOption(option.id);
+                        setInvalidatedConsumerNotice(null);
+                      }}
                       onKeyDown={(event) =>
                         handleRovingRadioKeyDown(
                           event,
-                          MANAGED_LOGIN_OPTIONS.map((item) => item.id),
-                          selectedLoginOption,
-                          setSelectedLoginOption,
+                          optionIds,
+                          effectiveLoginOption,
+                          (next) => {
+                            setExplicitLoginOption(next);
+                            setInvalidatedConsumerNotice(null);
+                          },
                           (next) => loginOptionRefs.current[next]?.focus(),
                         )
                       }
@@ -647,6 +789,55 @@ export function SourceSetupDialog({
                   );
                 })}
               </div>
+              {managedAuthAvailability.status === "loading" ? (
+                <div className="fy-models-loading" role="status">
+                  <Spinner label="正在检查可用官方登录服务商" />
+                  <span>
+                    正在读取实时官方登录支持能力；确认前暂不预选具体软件，你仍可先前往账号页或仅保存账号。
+                  </span>
+                </div>
+              ) : null}
+              {managedAuthAvailability.status === "error" ? (
+                <InlineNotice tone="warning">
+                  <div>
+                    <span>
+                      暂时无法读取官方登录支持能力，确认前不开放具体软件直连入口；你仍可前往账号页查看或仅保存账号。
+                    </span>{" "}
+                    <Button
+                      disabled={managedAuthOverviewQuery.isFetching}
+                      onClick={() => void managedAuthOverviewQuery.refetch()}
+                    >
+                      重试检查
+                    </Button>
+                  </div>
+                </InlineNotice>
+              ) : null}
+              {managedAuthAvailability.status === "no_usable_providers" ? (
+                <InlineNotice tone="warning">
+                  <div>
+                    <span>
+                      当前没有可用的官方登录服务商，暂无法为指定软件发起官方登录；你可以前往账号页检查状态或改用
+                      API Key / 网关。
+                    </span>{" "}
+                    <Button
+                      disabled={managedAuthOverviewQuery.isFetching}
+                      onClick={() => void managedAuthOverviewQuery.refetch()}
+                    >
+                      重试检查
+                    </Button>
+                  </div>
+                </InlineNotice>
+              ) : null}
+              {managedAuthAvailability.status === "no_matching_consumers" ? (
+                <InlineNotice tone="info">
+                  当前可用官方登录服务商暂未适配列表中的软件；你可以先仅保存官方账号（稍后分配），或在对应软件内完成登录。
+                </InlineNotice>
+              ) : null}
+              {invalidatedConsumerNotice ? (
+                <InlineNotice tone="warning">
+                  {invalidatedConsumerNotice}
+                </InlineNotice>
+              ) : null}
               {selectedLoginEntry ? (
                 <p className="fy-source-setup-hint">
                   {selectedLoginEntry.hint}
@@ -660,15 +851,16 @@ export function SourceSetupDialog({
 
             <section
               className="fy-source-setup-filtered"
-              aria-label="已按目录过滤的软件内官方登录目标"
+              aria-label="已按实时支持能力与目录过滤的软件内官方登录目标"
             >
               <strong className="fy-source-setup-section-title">
                 由软件内官方登录管理（不在 FyAgent 中代发官方登录）
               </strong>
               <ul className="fy-source-setup-filtered-list">
-                {IN_APP_LOGIN_DIRECTORY_TARGETS.map((entry) => {
+                {filteredOfficialTargets.map((entry) => {
                   const officialOnly =
                     entry.modelCapability === "official-only";
+                  const unsupportedManaged = entry.auth === "managed";
                   return (
                     <li
                       key={entry.agentId}
@@ -678,10 +870,20 @@ export function SourceSetupDialog({
                         <div className="fy-source-setup-filtered-title">
                           <strong>{entry.displayName}</strong>
                           <Badge tone="neutral">
-                            {officialOnly ? "仅支持官方模型" : "软件内登录"}
+                            {officialOnly
+                              ? "仅支持官方模型"
+                              : unsupportedManaged
+                                ? "暂不支持代发登录"
+                                : "软件内登录"}
                           </Badge>
                         </div>
-                        <span>{inAppLoginReasonCopy(entry)}</span>
+                        <span>
+                          {unsupportedManaged
+                            ? unavailableManagedLoginReasonCopy(
+                                managedAuthAvailability.status,
+                              )
+                            : inAppLoginReasonCopy(entry)}
+                        </span>
                       </div>
                       <div className="fy-source-setup-filtered-actions">
                         <Button
@@ -776,7 +978,9 @@ export function SourceSetupDialog({
                 >
                   <strong>为单款软件单独填写 API Key</strong>
                   <span>
-                    打开与当前页面未保存草稿完全隔离的独立空白表单，仅凭本次显式填写的参数测通、预览与写入。
+                    {onOpenSingleSourceCreate
+                      ? "打开与当前页面未保存草稿完全隔离的独立空白表单，仅凭本次显式填写的参数测通、预览与写入。"
+                      : "前往对应软件的模型配置页手动填写 API Key，提交前不会改动本地配置。"}
                   </span>
                 </button>
               </div>
@@ -943,7 +1147,9 @@ export function SourceSetupDialog({
                 >
                   <strong>在单款软件中手动接入网关</strong>
                   <span>
-                    打开与当前页面未保存草稿完全隔离的独立空白网关表单，不继承旧密钥或旧请求头，仅按本次显式输入预览与写入。
+                    {onOpenSingleSourceCreate
+                      ? "打开与当前页面未保存草稿完全隔离的独立空白网关表单，不继承旧密钥或旧请求头，仅按本次显式输入预览与写入。"
+                      : "前往对应软件的模型配置页手动接入网关，提交前不会改动本地配置。"}
                   </span>
                 </button>
               </div>
@@ -1201,15 +1407,18 @@ export function SingleSourceCreateDialog({
     null,
   );
   const [outcome, setOutcome] = useState<BatchTargetOutcome | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
   const [applying, setApplying] = useState(false);
+  const busy = previewBusy || applying;
   const [error, setError] = useState<string | null>(null);
   const [commandError, setCommandError] =
     useState<BatchCommandErrorView | null>(null);
 
   const writeLockRef = useRef(false);
   const previewGenRef = useRef(0);
+  const activePreviewGenRef = useRef<number | null>(null);
   const probeGenRef = useRef(0);
+  const activeProbeGenRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -1245,10 +1454,13 @@ export function SingleSourceCreateDialog({
 
   const invalidatePreviewAndProbe = () => {
     previewGenRef.current += 1;
+    activePreviewGenRef.current = null;
     probeGenRef.current += 1;
+    activeProbeGenRef.current = null;
+    setPreviewBusy(false);
+    setProbeBusy(false);
     setPreviewState(null);
     setOutcome(null);
-    setProbeBusy(false);
     setProbeFeedback(null);
     setError(null);
     setCommandError(null);
@@ -1280,6 +1492,7 @@ export function SingleSourceCreateDialog({
   const handleProbe = async () => {
     if (!canProbe) return;
     const reqGen = ++probeGenRef.current;
+    activeProbeGenRef.current = reqGen;
     setProbeBusy(true);
     setProbeFeedback(null);
     setError(null);
@@ -1331,7 +1544,8 @@ export function SingleSourceCreateDialog({
         text: "无法完成连通测试，请检查地址与凭据后重试。",
       });
     } finally {
-      if (mountedRef.current && probeGenRef.current === reqGen) {
+      if (mountedRef.current && activeProbeGenRef.current === reqGen) {
+        activeProbeGenRef.current = null;
         setProbeBusy(false);
       }
     }
@@ -1368,6 +1582,7 @@ export function SingleSourceCreateDialog({
   const handlePreview = async () => {
     if (writeLockRef.current || !canPreview) return;
     const reqGen = ++previewGenRef.current;
+    activePreviewGenRef.current = reqGen;
     const spec: BatchSetupTargetSpec = {
       target,
       providerId: buildIsolatedProviderId(target, trimmedName, sessionKey),
@@ -1377,7 +1592,7 @@ export function SingleSourceCreateDialog({
       extraModelIds: [],
       protocol,
     };
-    setBusy(true);
+    setPreviewBusy(true);
     setError(null);
     setCommandError(null);
     try {
@@ -1411,8 +1626,9 @@ export function SingleSourceCreateDialog({
       setPreviewState(null);
       setError("无法生成写入预览，请检查配置目录权限后重试。");
     } finally {
-      if (mountedRef.current && previewGenRef.current === reqGen) {
-        setBusy(false);
+      if (mountedRef.current && activePreviewGenRef.current === reqGen) {
+        activePreviewGenRef.current = null;
+        setPreviewBusy(false);
       }
     }
   };
@@ -1432,7 +1648,6 @@ export function SingleSourceCreateDialog({
     const submittedPreview = activePreview;
     invalidatePreviewAndProbe();
     writeLockRef.current = true;
-    setBusy(true);
     setApplying(true);
     onApplyingChange?.(true);
 
@@ -1510,7 +1725,6 @@ export function SingleSourceCreateDialog({
       onApplyingChange?.(false);
       if (mountedRef.current) {
         setApplying(false);
-        setBusy(false);
       }
     }
   };
@@ -1553,6 +1767,8 @@ export function SingleSourceCreateDialog({
                 disabled={busy}
                 onClick={() => {
                   previewGenRef.current += 1;
+                  activePreviewGenRef.current = null;
+                  setPreviewBusy(false);
                   setPreviewState(null);
                   setCommandError(null);
                 }}
