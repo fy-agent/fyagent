@@ -2,11 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   extractWorkbenchMethodsErrorCode,
+  parseWorkbenchMethodDraftFromResult,
   parseWorkbenchMethodExportPreview,
   parseWorkbenchMethodExportResult,
   parseWorkbenchMethodPreview,
   parseWorkbenchMethodsSnapshot,
   sanitizeWorkbenchMethodChange,
+  sanitizeWorkbenchMethodDraftFromResultRequest,
   sanitizeWorkbenchMethodExportPreviewRequest,
   sanitizeWorkbenchMethodExportRequest,
   sanitizeWorkbenchMethodPreviewRequest,
@@ -32,7 +34,7 @@ function rejectSafeError(
   return rejectCode(extractWorkbenchMethodsErrorCode(error) ?? fallback);
 }
 
-export function createWorkbenchMethodsPort(): WorkbenchMethodsPort {
+export function createWorkbenchMethodsPort(): Required<WorkbenchMethodsPort> {
   return {
     read: async (scope: string) => {
       const sanitizedScope = sanitizeWorkbenchMethodsScope(scope);
@@ -99,6 +101,33 @@ export function createWorkbenchMethodsPort(): WorkbenchMethodsPort {
         raw,
         sanitizedScope.value,
         sanitizedRequest.value,
+      );
+      return parsed.ok ? parsed.value : rejectCode(parsed.error);
+    },
+
+    draftFromResult: async (scope: string, requestId: string) => {
+      const sanitizedScope = sanitizeWorkbenchMethodsScope(scope);
+      if (!sanitizedScope.ok) {
+        return rejectCode(sanitizedScope.error);
+      }
+      const sanitizedRequest =
+        sanitizeWorkbenchMethodDraftFromResultRequest(requestId);
+      if (!sanitizedRequest.ok) {
+        return rejectCode(sanitizedRequest.error);
+      }
+      let raw: unknown;
+      try {
+        raw = await invoke<unknown>("preview_workbench_method", {
+          scope: sanitizedScope.value,
+          request: sanitizedRequest.value,
+        });
+      } catch (error) {
+        return rejectSafeError(error, "unavailable");
+      }
+      const parsed = parseWorkbenchMethodDraftFromResult(
+        raw,
+        sanitizedScope.value,
+        sanitizedRequest.value.requestId,
       );
       return parsed.ok ? parsed.value : rejectCode(parsed.error);
     },

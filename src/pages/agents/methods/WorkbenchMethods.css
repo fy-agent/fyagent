@@ -500,6 +500,16 @@
 }
 
 @media (max-height: 600px) {
+  .fy-workbench-methods {
+    gap: var(--fy-space-sm);
+    padding: var(--fy-space-md);
+  }
+
+  .fy-methods-editor {
+    gap: var(--fy-space-sm);
+    padding: var(--fy-space-md);
+  }
+
   .fy-methods-bind-body {
     gap: var(--fy-space-sm);
   }

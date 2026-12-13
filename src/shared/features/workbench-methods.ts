@@ -135,6 +135,17 @@ export interface WorkbenchMethodPreview {
   runToken: string | null;
 }
 
+export interface WorkbenchMethodDraftFromResultRequest {
+  readonly op: "draftFromResult";
+  readonly requestId: string;
+}
+
+export interface WorkbenchMethodDraftFromResultResponse {
+  readonly scope: string;
+  readonly requestId: string;
+  readonly content: MethodContent;
+}
+
 export interface WorkbenchMethodExportPreviewRequest {
   id: string;
   revision: number;
@@ -173,6 +184,7 @@ export interface WorkbenchMethodsPort {
     scope: string,
     request: WorkbenchMethodPreviewRequest,
   ): Promise<WorkbenchMethodPreview>;
+  draftFromResult?(scope: string, requestId: string): Promise<MethodContent>;
   previewExport(
     scope: string,
     request: WorkbenchMethodExportPreviewRequest,
@@ -399,6 +411,7 @@ function validateTextField(
   if (
     typeof value !== "string" ||
     hasLoneSurrogate(value) ||
+    value.includes("\uFEFF") ||
     value.trim().length === 0 ||
     hasControlChar(value, options.allowWhitespaceControls)
   ) {
@@ -883,6 +896,21 @@ export function sanitizeWorkbenchMethodExportRequest(
   };
 }
 
+export function sanitizeWorkbenchMethodDraftFromResultRequest(
+  requestId: unknown,
+): MethodsParseOutcome<WorkbenchMethodDraftFromResultRequest, "unsafe_input"> {
+  if (!isNonNilLowercaseUuid(requestId)) {
+    return { ok: false, error: "unsafe_input" };
+  }
+  return {
+    ok: true,
+    value: {
+      op: "draftFromResult",
+      requestId,
+    },
+  };
+}
+
 const SNAPSHOT_KEYS = ["scope", "items", "reuse"] as const;
 const ITEM_KEYS = ["id", "currentRevision", "revisions"] as const;
 const REVISION_KEYS = [
@@ -1301,4 +1329,75 @@ export function parseWorkbenchMethodExportResult(
       status: value.status,
     },
   };
+}
+
+const DRAFT_FROM_RESULT_RESPONSE_KEYS = [
+  "scope",
+  "requestId",
+  "content",
+] as const;
+
+export function parseWorkbenchMethodDraftContent(
+  value: unknown,
+): MethodsParseOutcome<MethodContent, "invalid_result" | "unsafe"> {
+  if (
+    !isPlainRecord(value) ||
+    value.kind !== "method" ||
+    !hasExactOwnKeys(value, METHOD_CONTENT_KEYS) ||
+    !Array.isArray(value.contextRefs) ||
+    value.contextRefs.length !== 0 ||
+    !Array.isArray(value.capabilityLockRefs) ||
+    value.capabilityLockRefs.length !== 0
+  ) {
+    return { ok: false, error: "invalid_result" };
+  }
+
+  const parsed = parseContent(value, { checkSensitive: true });
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      error: parsed.error === "unsafe" ? "unsafe" : "invalid_result",
+    };
+  }
+  if (
+    parsed.value.kind !== "method" ||
+    parsed.value.contextRefs.length !== 0 ||
+    parsed.value.capabilityLockRefs.length !== 0
+  ) {
+    return { ok: false, error: "invalid_result" };
+  }
+
+  return {
+    ok: true,
+    value: {
+      kind: "method",
+      title: parsed.value.title,
+      inputs: [...parsed.value.inputs],
+      steps: [...parsed.value.steps],
+      checklist: [...parsed.value.checklist],
+      contextRefs: [],
+      capabilityLockRefs: [],
+    },
+  };
+}
+
+export function parseWorkbenchMethodDraftFromResult(
+  value: unknown,
+  expectedScope: string,
+  expectedRequestId: string,
+): MethodsParseOutcome<MethodContent, "invalid_result" | "unsafe"> {
+  if (
+    !isNonNilLowercaseUuid(expectedScope) ||
+    !isNonNilLowercaseUuid(expectedRequestId) ||
+    !isPlainRecord(value) ||
+    !hasExactOwnKeys(value, DRAFT_FROM_RESULT_RESPONSE_KEYS) ||
+    !isNonNilLowercaseUuid(value.scope) ||
+    value.scope !== expectedScope ||
+    !isNonNilLowercaseUuid(value.requestId) ||
+    value.requestId !== expectedRequestId
+  ) {
+    return { ok: false, error: "invalid_result" };
+  }
+
+  return parseWorkbenchMethodDraftContent(value.content);
 }

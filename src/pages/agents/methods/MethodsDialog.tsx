@@ -14,6 +14,7 @@ export function MethodsDialog({
   scope,
   port,
   memoryPort,
+  draftSourceRequestId,
   draft,
   disabled,
   onApply,
@@ -22,6 +23,7 @@ export function MethodsDialog({
   scope: string;
   port: WorkbenchMethodsPort;
   memoryPort?: WorkbenchMemoryPort;
+  draftSourceRequestId?: string | null;
   draft: string;
   disabled: boolean;
   onApply: (run: WorkbenchMethodUseRun) => void;
@@ -77,6 +79,7 @@ export function MethodsDialog({
             scope={scope}
             port={port}
             memoryPort={memoryPort}
+            draftSourceRequestId={draftSourceRequestId}
             active={!disabled && !discard}
             onDirtyChange={setDirty}
             onUse={(run) => {

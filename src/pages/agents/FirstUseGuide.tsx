@@ -35,7 +35,10 @@ import {
 import { useFrontendReady } from "../../shared/platform/useFrontendReady";
 import { Button } from "../../shared/ui/Button";
 import { MethodsDialog } from "./methods/MethodsDialog";
-import type { WorkbenchMethodUseRun } from "../../shared/features/workbench-methods";
+import {
+  isNonNilLowercaseUuid,
+  type WorkbenchMethodUseRun,
+} from "../../shared/features/workbench-methods";
 import { ConfirmDialog, Dialog } from "../../shared/ui/Dialog";
 import { Badge, InlineNotice, Spinner } from "../../shared/ui/primitives";
 import { usePersistentVisibility } from "../../shared/ui/PersistentSurface";
@@ -172,6 +175,7 @@ interface RealTaskOutputState {
   readonly interactiveAtMs: number;
   readonly confirmed: boolean;
   readonly fromNativePort: boolean;
+  readonly confirmedScope?: string | null;
 }
 
 const PHASE_BADGE_MAP: Readonly<
@@ -394,6 +398,10 @@ export function FirstUseGuide({
   );
 
   const taskScope = useTaskScope();
+  const taskScopeRef = useRef(taskScope);
+  useEffect(() => {
+    taskScopeRef.current = taskScope;
+  }, [taskScope]);
   const methodRun = useRef<(WorkbenchMethodUseRun & { scope: string }) | null>(
     null,
   );
@@ -652,13 +660,13 @@ export function FirstUseGuide({
 
         updatePendingConfirmation(null);
         if (review.completed === null) {
-          if (
-            realResultRef.current !== null &&
-            realResultRef.current.fromNativePort &&
-            !realResultRef.current.confirmed
-          ) {
-            updateRealResult(null);
-          }
+          updateRealResult((current) => {
+            if (!current) return null;
+            if (current.fromNativePort && !current.confirmed) return null;
+            return current.confirmedScope
+              ? { ...current, confirmedScope: null }
+              : current;
+          });
           const existing = pendingVerificationRef.current;
           updatePendingVerification({
             requestId: review.requestId,
@@ -1870,9 +1878,13 @@ export function FirstUseGuide({
       taskMutationSeqRef.current += 1;
       const code = extractRewriteErrorCode(error);
       if (code === "pending_verification" || code === null) {
-        if (realResultRef.current && !realResultRef.current.confirmed) {
-          updateRealResult(null);
-        }
+        updateRealResult((current) => {
+          if (!current) return null;
+          if (!current.confirmed) return null;
+          return current.confirmedScope
+            ? { ...current, confirmedScope: null }
+            : current;
+        });
         updatePendingVerification({
           requestId,
           modelLabel:
@@ -2119,6 +2131,7 @@ export function FirstUseGuide({
     if (target.fromNativePort) {
       const portEpoch = workbenchPortEpochRef.current;
       const activePort = ports.workbenchTask;
+      const confirmedScope = taskScope;
       taskMutationSeqRef.current += 1;
       reviewReadSeqRef.current += 1;
       confirmingResultRef.current = true;
@@ -2141,10 +2154,14 @@ export function FirstUseGuide({
         if (realResultRef.current?.requestId !== target.requestId) {
           return;
         }
+        const matchedScope =
+          confirmedScope !== null && taskScopeRef.current === confirmedScope
+            ? confirmedScope
+            : null;
         taskMutationSeqRef.current += 1;
         updateRealResult((current) =>
           current && current.requestId === target.requestId
-            ? { ...current, confirmed: true }
+            ? { ...current, confirmed: true, confirmedScope: matchedScope }
             : current,
         );
         emitMetric({
@@ -2285,6 +2302,23 @@ export function FirstUseGuide({
   const canWriteDraft = draftReadState === "loaded";
   const reviewLoading = requiresNativeReview && reviewReadState === "loading";
   const reviewReady = !requiresNativeReview || reviewReadState === "loaded";
+  const draftSourceRequestId =
+    inWorkbench &&
+    !taskDelivery &&
+    visible &&
+    taskScope !== null &&
+    isNonNilLowercaseUuid(taskScope) &&
+    reviewReady &&
+    pendingVerification === null &&
+    !submitting &&
+    !confirmingResult &&
+    realResult !== null &&
+    realResult.fromNativePort &&
+    realResult.confirmed &&
+    realResult.confirmedScope === taskScope &&
+    isNonNilLowercaseUuid(realResult.requestId)
+      ? realResult.requestId
+      : null;
   const canPrepareDispatch =
     !isPending &&
     !submitting &&
@@ -2609,6 +2643,7 @@ export function FirstUseGuide({
                 scope={taskScope}
                 port={ports.workbenchMethods}
                 memoryPort={ports.workbenchMemory}
+                draftSourceRequestId={draftSourceRequestId}
                 draft={draft}
                 disabled={
                   isPending || draftBusy || submitting || !canWriteDraft

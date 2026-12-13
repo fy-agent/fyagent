@@ -63,6 +63,8 @@ import { ExportReviewDialog } from "./ExportReviewDialog";
 import { MethodEditorForm } from "./MethodEditorForm";
 import { MethodHistoryList } from "./MethodHistoryList";
 import { MethodPreviewPanel } from "./MethodPreviewPanel";
+import { RESULT_DRAFT_BUTTON_LABEL } from "./resultDraft";
+import { useResultMethodDraft } from "./useResultMethodDraft";
 import "./WorkbenchMethods.css";
 
 export interface WorkbenchMethodsProps {
@@ -71,6 +73,7 @@ export interface WorkbenchMethodsProps {
   active: boolean;
   port: WorkbenchMethodsPort;
   memoryPort?: WorkbenchMemoryPort;
+  draftSourceRequestId?: string | null;
   onUse: (run: WorkbenchMethodUseRun) => void;
   onDirtyChange?: (dirty: boolean) => void;
 }
@@ -110,6 +113,7 @@ export function WorkbenchMethods({
   active,
   port,
   memoryPort,
+  draftSourceRequestId,
   onUse,
   formalPreviewRef,
   onDirtyChange,
@@ -180,6 +184,9 @@ export function WorkbenchMethods({
     null,
   ) as DialogOriginRef;
   const listRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const resultDraftTriggerRef = useRef<HTMLButtonElement>(null);
+  const newMethodButtonRef = useRef<HTMLButtonElement>(null);
+  const resultDraftPendingRef = useRef<() => boolean>(() => false);
 
   // Reset UI state synchronously when switching project scope or port instance.
   if (trackedSource.scope !== scope || trackedSource.port !== port) {
@@ -317,7 +324,8 @@ export function WorkbenchMethods({
         error: unknown,
       ) => void;
     }) => {
-      if (inFlightRef.current !== null) return;
+      if (inFlightRef.current !== null || resultDraftPendingRef.current())
+        return;
       const opToken = Symbol();
       const epoch = scopeEpochRef.current;
       inFlightRef.current = opToken;
@@ -584,16 +592,75 @@ export function WorkbenchMethods({
 
   const hasExportReviewOpen = matchedExportPreview !== null;
   const hasBindDialogOpen = matchedBindSession !== null;
-  const isBusy = Boolean(busy);
-  const isSaving = busyOperation === "save";
-  const isBindingContext = busyOperation === "bind_context";
-  const actionsBlocked =
+  const baseActionsBlocked =
     !isVisible ||
     !scopeValid ||
     !snapshot ||
     unverified ||
     loadFailed ||
-    isBusy;
+    Boolean(busy);
+  const canStartResultDraft =
+    !baseActionsBlocked && !dirty && !hasExportReviewOpen && !hasBindDialogOpen;
+
+  const applyResultDraft = useCallback(
+    (draft: MethodEditorDraft, baseline: MethodEditorDraft) => {
+      if (
+        inFlightRef.current !== null ||
+        exportPreviewRef.current !== null ||
+        bindSessionRef.current !== null ||
+        isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
+      ) {
+        return;
+      }
+      selectionEpochRef.current += 1;
+      currentDraftRef.current = draft;
+      currentBaselineRef.current = baseline;
+      exportPreviewRef.current = null;
+      currentSelectionRef.current = {
+        itemId: currentSelectionRef.current.itemId,
+        revision: currentSelectionRef.current.revision,
+        editing: true,
+      };
+      setEditorDraft(draft);
+      setEditorBaseline(baseline);
+      setEditorError("");
+      setActivePreview(null);
+      setExportPreview(null);
+      setNotice(null);
+    },
+    [],
+  );
+
+  const resultDraft = useResultMethodDraft({
+    scope,
+    port,
+    visible: isVisible,
+    draftSourceRequestId,
+    isEditing: editorDraft !== null,
+    canStart: canStartResultDraft,
+    canReturnFocus: canStartResultDraft,
+    triggerRef: resultDraftTriggerRef,
+    fallbackFocusRef: newMethodButtonRef,
+    isBlockedNow: () =>
+      inFlightRef.current !== null ||
+      exportPreviewRef.current !== null ||
+      bindSessionRef.current !== null,
+    hasUnsavedDraft: () =>
+      isDraftDirty(currentDraftRef.current, currentBaselineRef.current),
+    onDraftReady: applyResultDraft,
+    onNotice: setNotice,
+    timeoutMs: OPERATION_TIMEOUT_MS,
+  });
+
+  useEffect(() => {
+    resultDraftPendingRef.current = resultDraft.isPending;
+  }, [resultDraft.isPending]);
+
+  const busyText = busy || resultDraft.busyLabel;
+  const isBusy = Boolean(busyText);
+  const isSaving = busyOperation === "save";
+  const isBindingContext = busyOperation === "bind_context";
+  const actionsBlocked = baseActionsBlocked || resultDraft.pending;
   const detailActionsBlocked =
     actionsBlocked || hasExportReviewOpen || hasBindDialogOpen;
   const topbarActionsBlocked =
@@ -608,7 +675,7 @@ export function WorkbenchMethods({
     dirty;
 
   const listLockReason = isBusy
-    ? `${busy}，完成后可切换条目。`
+    ? `${busyText}，完成后可切换条目。`
     : hasExportReviewOpen
       ? "请先完成或取消导出检查后再切换条目。"
       : hasBindDialogOpen
@@ -618,7 +685,7 @@ export function WorkbenchMethods({
           : "";
 
   const topbarLockReason = isBusy
-    ? busy
+    ? busyText
     : hasExportReviewOpen
       ? "请先完成或取消导出检查"
       : hasBindDialogOpen
@@ -635,6 +702,7 @@ export function WorkbenchMethods({
     if (
       listSwitchBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       exportPreviewRef.current !== null ||
       bindSessionRef.current !== null ||
       isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
@@ -665,6 +733,7 @@ export function WorkbenchMethods({
     if (
       detailActionsBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       exportPreviewRef.current !== null ||
       bindSessionRef.current !== null ||
       currentDraftRef.current !== null ||
@@ -688,6 +757,7 @@ export function WorkbenchMethods({
     if (
       topbarActionsBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       exportPreviewRef.current !== null ||
       bindSessionRef.current !== null ||
       isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
@@ -716,6 +786,7 @@ export function WorkbenchMethods({
     if (
       detailActionsBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       exportPreviewRef.current !== null ||
       bindSessionRef.current !== null ||
       isDraftDirty(currentDraftRef.current, currentBaselineRef.current) ||
@@ -742,14 +813,24 @@ export function WorkbenchMethods({
   };
 
   const handleDraftChange = (next: MethodEditorDraft) => {
-    if (actionsBlocked || inFlightRef.current !== null) return;
+    if (
+      actionsBlocked ||
+      inFlightRef.current !== null ||
+      resultDraft.isPending()
+    ) {
+      return;
+    }
     currentDraftRef.current = next;
     setEditorDraft(next);
     setEditorError("");
   };
 
   const handleCancelEdit = () => {
-    if (isBusy || inFlightRef.current !== null) return;
+    if (isBusy || inFlightRef.current !== null || resultDraft.isPending()) {
+      return;
+    }
+    const cancelledResultDraft =
+      currentDraftRef.current?.fromConfirmedResult === true;
     selectionEpochRef.current += 1;
     currentDraftRef.current = null;
     currentBaselineRef.current = null;
@@ -761,10 +842,20 @@ export function WorkbenchMethods({
     setEditorDraft(null);
     setEditorBaseline(null);
     setEditorError("");
+    if (cancelledResultDraft) {
+      resultDraft.scheduleReturnFocus();
+    }
   };
 
   const handleSaveDraft = () => {
-    if (actionsBlocked || inFlightRef.current !== null || !editorDraft) return;
+    if (
+      actionsBlocked ||
+      inFlightRef.current !== null ||
+      resultDraft.isPending() ||
+      !editorDraft
+    ) {
+      return;
+    }
     const built = buildChangeFromDraft(editorDraft);
     if (!built.ok) {
       setEditorError(built.message);
@@ -831,6 +922,7 @@ export function WorkbenchMethods({
     if (
       detailActionsBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       exportPreviewRef.current !== null ||
       bindSessionRef.current !== null ||
       currentDraftRef.current !== null ||
@@ -907,6 +999,7 @@ export function WorkbenchMethods({
     if (
       detailActionsBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       exportPreviewRef.current !== null ||
       bindSessionRef.current !== null ||
       currentDraftRef.current !== null ||
@@ -993,6 +1086,7 @@ export function WorkbenchMethods({
     if (
       detailActionsBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       !matchedActivePreview ||
       matchedActivePreview.sample ||
       matchedActivePreview.requiresRebind ||
@@ -1021,6 +1115,7 @@ export function WorkbenchMethods({
     if (
       detailActionsBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       exportPreviewRef.current !== null ||
       bindSessionRef.current !== null ||
       currentDraftRef.current !== null ||
@@ -1134,6 +1229,7 @@ export function WorkbenchMethods({
     if (
       topbarActionsBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       exportPreviewRef.current !== null ||
       bindSessionRef.current !== null ||
       isDraftDirty(currentDraftRef.current, currentBaselineRef.current)
@@ -1305,6 +1401,7 @@ export function WorkbenchMethods({
       !memoryPort ||
       detailActionsBlocked ||
       inFlightRef.current !== null ||
+      resultDraft.isPending() ||
       exportPreviewRef.current !== null ||
       bindSessionRef.current !== null ||
       currentDraftRef.current !== null ||
@@ -1551,7 +1648,13 @@ export function WorkbenchMethods({
   };
 
   const handleVarValueChange = (key: string, value: string) => {
-    if (detailActionsBlocked || inFlightRef.current !== null) return;
+    if (
+      detailActionsBlocked ||
+      inFlightRef.current !== null ||
+      resultDraft.isPending()
+    ) {
+      return;
+    }
     previewEpochRef.current += 1;
     setVarValues((prev) => ({ ...prev, [key]: value }));
     setVarError("");
@@ -1613,6 +1716,7 @@ export function WorkbenchMethods({
 
         <div className="fy-methods-actions">
           <Button
+            ref={newMethodButtonRef}
             className="fy-control-button-primary"
             disabled={topbarActionsBlocked}
             title={topbarLockReason || undefined}
@@ -1620,6 +1724,16 @@ export function WorkbenchMethods({
           >
             新建工作方法
           </Button>
+          {resultDraft.eligibleRequestId && (
+            <Button
+              ref={resultDraftTriggerRef}
+              disabled={topbarActionsBlocked}
+              title={topbarLockReason || undefined}
+              onClick={resultDraft.startDraftFromResult}
+            >
+              {RESULT_DRAFT_BUTTON_LABEL}
+            </Button>
+          )}
           <Button
             disabled={topbarActionsBlocked}
             title={topbarLockReason || undefined}
@@ -1670,10 +1784,10 @@ export function WorkbenchMethods({
         notice && <InlineNotice tone={notice.tone}>{notice.text}</InlineNotice>
       )}
 
-      {busy && (
+      {busyText && (
         <div className="fy-methods-loading-bar" role="status">
-          <Spinner label={busy} />
-          <span>{busy}</span>
+          <Spinner label={busyText} />
+          <span>{busyText}</span>
         </div>
       )}
 

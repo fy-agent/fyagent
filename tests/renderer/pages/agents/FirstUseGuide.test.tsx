@@ -3044,4 +3044,337 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     });
     expect(await screen.findByText("提交中返回后的真实新回复")).toBeVisible();
   });
+
+  it("exposes draft-from-result ONLY in scoped workbench after native real result is confirmed, never for sample/unconfirmed/mock/switched scopes", async () => {
+    const user = userEvent.setup();
+    const recordMetric = vi
+      .fn<WorkbenchTaskPort["recordMetric"]>()
+      .mockRejectedValueOnce("storage")
+      .mockResolvedValueOnce(null);
+    const submitTask = vi.fn<WorkbenchTaskPort["submitTask"]>(async () => ({
+      status: "completed" as const,
+      outputText: "仅本机可见的真实任务输出正文 SECRET_BODY_DO_NOT_PASS",
+      modelUsed: "file-model",
+      billingDisclosure: verifiedCodexSource.billingDisclosure,
+      deliveredAtMs: 90_000,
+    }));
+
+    const taskPortA = createProjectBoundTaskPort(PROJECT_SCOPE_A, {
+      submitTask,
+      recordMetric,
+    });
+    const taskPortB = createProjectBoundTaskPort(PROJECT_SCOPE_B);
+    ports.workbenchTask.forProject = (scope: string) =>
+      scope === PROJECT_SCOPE_A ? taskPortA : taskPortB;
+    ports.workbenchContext.inspect = vi.fn(async (_scope, request) => ({
+      digest: "a".repeat(64),
+      agentId: "codex" as const,
+      sourceRevision: request.sourceRevision,
+      modelLabel: "file-model",
+      billingDisclosure: verifiedCodexSource.billingDisclosure,
+      estimatedTokens: 32,
+      toolTokens: 0,
+      conflicts: [],
+      sensitive: false,
+      redactedPrompt: null,
+      blocked: false,
+      memories: [],
+    }));
+
+    const emptyMethods = (scope: string) => ({
+      scope,
+      items: [],
+      reuse: {
+        eligibleUsers: 0 as const,
+        reusedUsers: 0 as const,
+        rate: null,
+        pauseTemplateExpansion: true,
+      },
+    });
+    const draftFromResult = vi.fn(async () => ({
+      kind: "method" as const,
+      title: "整理 {{日期}} 周报草稿",
+      inputs: ["日期"],
+      steps: ["汇总 {{日期}} 核心成果"],
+      checklist: ["确认数据口径一致"],
+      contextRefs: [],
+      capabilityLockRefs: [],
+    }));
+    const updateMethods = vi.fn(
+      async (scope: string, change: { id: string; content: unknown }) => ({
+        scope,
+        items: [
+          {
+            id: change.id,
+            currentRevision: 1,
+            revisions: [
+              {
+                revision: 1,
+                parentRevision: null,
+                restoredFrom: null,
+                createdAtMs: 1_760_000_050_000,
+                content: change.content as {
+                  kind: "method";
+                  title: string;
+                  inputs: string[];
+                  steps: string[];
+                  checklist: string[];
+                  contextRefs: string[];
+                  capabilityLockRefs: string[];
+                },
+                requiresRebind: false,
+                verified: false,
+                completedRuns: 0,
+              },
+            ],
+          },
+        ],
+        reuse: {
+          eligibleUsers: 0 as const,
+          reusedUsers: 0 as const,
+          rate: null,
+          pauseTemplateExpansion: true,
+        },
+      }),
+    );
+    ports.workbenchMethods = {
+      ...ports.workbenchMethods,
+      read: vi.fn(async (scope) => emptyMethods(scope)),
+      update: updateMethods as typeof ports.workbenchMethods.update,
+      draftFromResult,
+    };
+
+    const makeWorkbenchView = (scope: string) => (
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={scope}>
+              <FirstUseGuide entries={mockCatalogEntries} inWorkbench />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const rendered = render(makeWorkbenchView(PROJECT_SCOPE_A));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+
+    // 1) Viewing sample demo MUST NOT expose draft-from-result button
+    await user.click(screen.getByRole("button", { name: "查看示例演示" }));
+    expect(screen.getByText("非敏感本地示例体验")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "工作方法与指令" }));
+    await screen.findByText("还没有保存的工作方法或指令");
+    expect(
+      screen.queryByRole("button", { name: "从刚确认的成果起草" }),
+    ).toBeNull();
+    expect(draftFromResult).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    // 2) Submit real native task -> unconfirmed result MUST NOT expose draft button
+    const draftBox = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(draftBox, "整理本周交付清单 USER_RAW_DRAFT");
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    const confirmSendBtn = within(confirmRegion).getByRole("button", {
+      name: "确认发送",
+    });
+    await waitFor(() => expect(confirmSendBtn).toBeEnabled());
+    await user.click(confirmSendBtn);
+    expect(
+      await screen.findByDisplayValue(/SECRET_BODY_DO_NOT_PASS/),
+    ).toBeVisible();
+
+    const submittedRequestId = submitTask.mock.calls[0]![0].requestId;
+    expect(submittedRequestId).toMatch(UUID_REGEX);
+
+    await user.click(screen.getByRole("button", { name: "工作方法与指令" }));
+    await screen.findByText("还没有保存的工作方法或指令");
+    expect(
+      screen.queryByRole("button", { name: "从刚确认的成果起草" }),
+    ).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    // 3) Failed confirmation MUST NOT expose draft button
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    expect(await screen.findByText(/暂时无法记录本次确认结果/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "工作方法与指令" }));
+    await screen.findByText("还没有保存的工作方法或指令");
+    expect(
+      screen.queryByRole("button", { name: "从刚确认的成果起草" }),
+    ).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    // 4) Successful confirmation -> lazy before click, passes ONLY (scope, requestId), saves new method without touching workbench draft
+    const readsBeforeConfirm = vi.mocked(ports.workbenchMethods.read).mock.calls
+      .length;
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    expect(await screen.findByText(/已确认首件真实任务有效完成/)).toBeVisible();
+    expect(ports.workbenchMethods.read).toHaveBeenCalledTimes(
+      readsBeforeConfirm,
+    );
+    expect(draftFromResult).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "工作方法与指令" }));
+    const draftFromResultBtn = await screen.findByRole("button", {
+      name: "从刚确认的成果起草",
+    });
+    expect(draftFromResult).not.toHaveBeenCalled();
+
+    await user.click(draftFromResultBtn);
+    expect(draftFromResult).toHaveBeenCalledTimes(1);
+    expect(draftFromResult).toHaveBeenCalledWith(
+      PROJECT_SCOPE_A,
+      submittedRequestId,
+    );
+    // Ensure only scope & requestId crossed the boundary (never raw draft, output, or account info)
+    expect(draftFromResult.mock.calls[0]).toHaveLength(2);
+    expect(updateMethods).not.toHaveBeenCalled();
+
+    expect(await screen.findByLabelText("标题")).toHaveValue(
+      "整理 {{日期}} 周报草稿",
+    );
+    await user.click(screen.getByRole("button", { name: "保存新版本" }));
+    expect(updateMethods).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByRole("heading", { name: "整理 {{日期}} 周报草稿" }),
+    ).toBeVisible();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(draftBox).toHaveValue("整理本周交付清单 USER_RAW_DRAFT");
+
+    // 5) Switching project scope immediately invalidates previous project's active confirmed result
+    rendered.rerender(makeWorkbenchView(PROJECT_SCOPE_B));
+    const openInB = await screen.findByRole("button", {
+      name: "工作方法与指令",
+    });
+    await waitFor(() => expect(openInB).toBeEnabled());
+    await user.click(openInB);
+    await screen.findByText("还没有保存的工作方法或指令");
+    expect(
+      screen.queryByRole("button", { name: "从刚确认的成果起草" }),
+    ).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    // 6) In Project B, confirming a task exposes the button, then a newer pending_verification invalidates it even after acknowledge
+    const draftBoxB = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(draftBoxB, "项目B任务正文");
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegionB1 = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    const confirmSendBtnB1 = within(confirmRegionB1).getByRole("button", {
+      name: "确认发送",
+    });
+    await waitFor(() => expect(confirmSendBtnB1).toBeEnabled());
+    await user.click(confirmSendBtnB1);
+    expect(await screen.findByDisplayValue("项目绑定发送结果")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    expect(await screen.findByText(/已确认首件真实任务有效完成/)).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "工作方法与指令" }));
+    expect(
+      await screen.findByRole("button", { name: "从刚确认的成果起草" }),
+    ).toBeVisible();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+
+    vi.mocked(taskPortB.submitTask).mockRejectedValueOnce(
+      "pending_verification",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegionB2 = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    const confirmSendBtnB2 = within(confirmRegionB2).getByRole("button", {
+      name: "确认发送",
+    });
+    await waitFor(() => expect(confirmSendBtnB2).toBeEnabled());
+    await user.click(confirmSendBtnB2);
+    await user.click(
+      await screen.findByRole("button", { name: "我已核对本次请求" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "我已核对本次请求" }),
+      ).not.toBeInTheDocument(),
+    );
+    await user.click(screen.getByRole("button", { name: "工作方法与指令" }));
+    await screen.findByText("还没有保存的工作方法或指令");
+    expect(
+      screen.queryByRole("button", { name: "从刚确认的成果起草" }),
+    ).toBeNull();
+  });
+
+  it("never exposes workbench methods or draft-from-result for temporary mock taskDelivery or non-workbench guide", async () => {
+    const user = userEvent.setup();
+    const mockDelivery: FirstUseTaskDeliveryPort = {
+      submitTask: vi.fn(async () => ({
+        status: "completed" as const,
+        outputText: "模拟任务输出",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 90_000,
+      })),
+    };
+    ports.workbenchTask.forProject = () => ports.workbenchTask;
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
+
+    render(
+      <MemoryRouter initialEntries={["/workbench"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <ProjectTaskScope scope={PROJECT_SCOPE_A}>
+              <FirstUseGuide
+                entries={mockCatalogEntries}
+                inWorkbench
+                taskDelivery={mockDelivery}
+              />
+            </ProjectTaskScope>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("已就绪")).toBeVisible();
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "临时模拟任务",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmRegion = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmRegion).getByRole("button", { name: "确认发送" }),
+    );
+    expect(await screen.findByDisplayValue("模拟任务输出")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    expect(await screen.findByText(/已确认首件真实任务有效完成/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "工作方法与指令" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "从刚确认的成果起草" }),
+    ).toBeNull();
+  });
 });

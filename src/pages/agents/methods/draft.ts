@@ -30,6 +30,8 @@ export interface MethodEditorDraft {
   /** Read-only server-owned refs for existing methods; always [] for new plain-text methods. */
   readonly preservedContextRefs: readonly string[];
   readonly preservedCapabilityLockRefs: readonly string[];
+  /** Marks a new draft prefilled from a confirmed native result until saved or cancelled. */
+  readonly fromConfirmedResult?: boolean;
 }
 
 export function createNewDraft(
@@ -90,6 +92,9 @@ export function isDraftDirty(
   baseline: MethodEditorDraft | null,
 ): boolean {
   if (!draft || !baseline) return false;
+  if (draft.fromConfirmedResult && !baseline.fromConfirmedResult) {
+    return true;
+  }
   if (
     draft.kind !== baseline.kind ||
     draft.title !== baseline.title ||

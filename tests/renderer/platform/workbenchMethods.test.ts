@@ -1188,4 +1188,264 @@ describe("createWorkbenchMethodsPort Tauri contract", () => {
       expect(WORKBENCH_METHODS_ERRORS).toContain("unsafe");
     });
   });
+
+  describe("draftFromResult(scope, requestId)", () => {
+    const REQUEST_ID = "a2222222-2222-4222-8222-22222222222f";
+    const OTHER_REQUEST_ID = "b3333333-3333-4333-8333-33333333333e";
+
+    const draftedContent: MethodContent = {
+      kind: "method",
+      title: "整理 {{日期}} 项目周报",
+      inputs: ["日期"],
+      steps: ["汇总 {{日期}} 关键进展", "列出阻塞项与下一步"],
+      checklist: ["确认数据来源与口径", "检查无敏感信息"],
+      contextRefs: [],
+      capabilityLockRefs: [],
+    };
+
+    const validDraftResponse = {
+      scope: SCOPE_A,
+      requestId: REQUEST_ID,
+      content: draftedContent,
+    };
+
+    it("provides draftFromResult on real Tauri port and keeps old mocks without it compatible", () => {
+      expect(typeof port.draftFromResult).toBe("function");
+
+      const legacyMock: WorkbenchMethodsPort = {
+        read: async () => emptySnapshot,
+        update: async () => emptySnapshot,
+        preview: async () => ({
+          scope: SCOPE_A,
+          id: METHOD_ID,
+          revision: 1,
+          text: "ok",
+          sample: true,
+          requiresRebind: false,
+          runToken: null,
+        }),
+        previewExport: async () => ({
+          scope: SCOPE_A,
+          id: METHOD_ID,
+          revision: 1,
+          content: validExportPackageJson,
+          token: EXPORT_TOKEN,
+        }),
+        export: async () => ({
+          scope: SCOPE_A,
+          token: EXPORT_TOKEN,
+          status: "cancelled",
+        }),
+        import: async () => null,
+      };
+      expect(legacyMock.draftFromResult).toBeUndefined();
+    });
+
+    it("calls preview_workbench_method with only {scope, request:{op:'draftFromResult', requestId}} and returns defensive clone", async () => {
+      invoke.mockResolvedValueOnce(validDraftResponse);
+
+      const content = await port.draftFromResult!(SCOPE_A, REQUEST_ID);
+
+      expect(content).toEqual(draftedContent);
+      expect(content).not.toBe(draftedContent);
+      expect(content.steps).not.toBe(draftedContent.steps);
+      expect(content.checklist).not.toBe(draftedContent.checklist);
+      expect(content.contextRefs).toEqual([]);
+      expect(content.capabilityLockRefs).toEqual([]);
+      expect(invoke.mock.calls).toEqual([
+        [
+          "preview_workbench_method",
+          {
+            scope: SCOPE_A,
+            request: {
+              op: "draftFromResult",
+              requestId: REQUEST_ID,
+            },
+          },
+        ],
+      ]);
+    });
+
+    it.each([
+      ["empty scope", "", REQUEST_ID],
+      ["nil scope", NIL_UUID, REQUEST_ID],
+      ["uppercase scope", SCOPE_A.toUpperCase(), REQUEST_ID],
+      ["padded scope", ` ${SCOPE_A}`, REQUEST_ID],
+      ["bad scope", "not-a-uuid", REQUEST_ID],
+      ["empty requestId", SCOPE_A, ""],
+      ["nil requestId", SCOPE_A, NIL_UUID],
+      ["uppercase requestId", SCOPE_A, REQUEST_ID.toUpperCase()],
+      ["padded requestId", SCOPE_A, `${REQUEST_ID} `],
+      ["bad requestId", SCOPE_A, "req-123"],
+    ])(
+      "rejects invalid arguments (%s) locally before invoking",
+      async (_label, badScope, badRequestId) => {
+        await expect(
+          port.draftFromResult!(badScope, badRequestId),
+        ).rejects.toBe("unsafe_input");
+        expect(invoke).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each<[string, unknown]>([
+      ["null payload", null],
+      ["array payload", []],
+      ["primitive payload", "bad"],
+      ["missing requestId", { scope: SCOPE_A, content: draftedContent }],
+      ["missing content", { scope: SCOPE_A, requestId: REQUEST_ID }],
+      [
+        "extra top-level raw text",
+        { ...validDraftResponse, text: "原始正文不可附带" },
+      ],
+      [
+        "extra top-level outputText",
+        { ...validDraftResponse, outputText: "原始输出不可附带" },
+      ],
+      [
+        "extra top-level runToken",
+        { ...validDraftResponse, runToken: RUN_TOKEN },
+      ],
+      [
+        "extra top-level permissions",
+        { ...validDraftResponse, permissions: ["fs:read"] },
+      ],
+      ["mismatched scope", { ...validDraftResponse, scope: SCOPE_B }],
+      [
+        "mismatched requestId",
+        { ...validDraftResponse, requestId: OTHER_REQUEST_ID },
+      ],
+      [
+        "instruction kind instead of method",
+        { ...validDraftResponse, content: instructionContent },
+      ],
+      [
+        "extra field on content",
+        {
+          ...validDraftResponse,
+          content: { ...draftedContent, runToken: RUN_TOKEN },
+        },
+      ],
+      [
+        "non-empty contextRefs",
+        {
+          ...validDraftResponse,
+          content: { ...draftedContent, contextRefs: [REF_ID] },
+        },
+      ],
+      [
+        "non-empty capabilityLockRefs",
+        {
+          ...validDraftResponse,
+          content: { ...draftedContent, capabilityLockRefs: [REF_ID] },
+        },
+      ],
+      [
+        "empty steps",
+        {
+          ...validDraftResponse,
+          content: { ...draftedContent, steps: [] },
+        },
+      ],
+      [
+        "empty checklist",
+        {
+          ...validDraftResponse,
+          content: { ...draftedContent, checklist: [] },
+        },
+      ],
+      [
+        "undeclared placeholder in step",
+        {
+          ...validDraftResponse,
+          content: {
+            ...draftedContent,
+            steps: ["整理 {{日期}} 与 {{未声明变量}}"],
+          },
+        },
+      ],
+      [
+        "unused declared input",
+        {
+          ...validDraftResponse,
+          content: {
+            ...draftedContent,
+            inputs: ["日期", "多余变量"],
+          },
+        },
+      ],
+      [
+        "BOM character in title",
+        {
+          ...validDraftResponse,
+          content: {
+            ...draftedContent,
+            title: "\uFEFF整理 {{日期}} 周报",
+          },
+        },
+      ],
+    ])(
+      "rejects malformed or over-privileged response (%s)",
+      async (_label, badPayload) => {
+        invoke.mockResolvedValueOnce(badPayload);
+        await expect(port.draftFromResult!(SCOPE_A, REQUEST_ID)).rejects.toBe(
+          "invalid_result",
+        );
+      },
+    );
+
+    it.each<[string, MethodContent]>([
+      [
+        "secret token in title",
+        {
+          ...draftedContent,
+          title: "密钥 sk-proj-00000000000000000000 {{日期}}",
+        },
+      ],
+      [
+        "password in step",
+        {
+          ...draftedContent,
+          steps: ["使用 password=FakeTestSecret99 汇总 {{日期}} 进展"],
+        },
+      ],
+      [
+        "private key in checklist",
+        {
+          ...draftedContent,
+          checklist: ["-----BEGIN RSA PRIVATE KEY-----"],
+        },
+      ],
+    ])(
+      "rejects sensitive content in returned draft (%s)",
+      async (_label, unsafeContent) => {
+        invoke.mockResolvedValueOnce({
+          scope: SCOPE_A,
+          requestId: REQUEST_ID,
+          content: unsafeContent,
+        });
+        await expect(port.draftFromResult!(SCOPE_A, REQUEST_ID)).rejects.toBe(
+          "unsafe",
+        );
+      },
+    );
+
+    it("preserves closed backend errors and maps unknown errors to unavailable without leaking raw text", async () => {
+      invoke.mockRejectedValueOnce("not_found");
+      await expect(port.draftFromResult!(SCOPE_A, REQUEST_ID)).rejects.toBe(
+        "not_found",
+      );
+
+      invoke.mockRejectedValueOnce("unsafe");
+      await expect(port.draftFromResult!(SCOPE_A, REQUEST_ID)).rejects.toBe(
+        "unsafe",
+      );
+
+      invoke.mockRejectedValueOnce(
+        new Error("RUST_PANIC /Users/private/secret.db raw task body"),
+      );
+      await expect(port.draftFromResult!(SCOPE_A, REQUEST_ID)).rejects.toBe(
+        "unavailable",
+      );
+    });
+  });
 });

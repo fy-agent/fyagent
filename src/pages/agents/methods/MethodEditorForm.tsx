@@ -1,9 +1,10 @@
-import { useId } from "react";
+import { useEffect, useId, useRef } from "react";
 
 import { WORKBENCH_METHODS_MAX_ITEMS } from "../../../shared/features/workbench-methods";
 import { Button } from "../../../shared/ui/Button";
 import { Badge, InlineNotice, Input } from "../../../shared/ui/primitives";
 import { inspectDraftPlaceholders, type MethodEditorDraft } from "./draft";
+import { RESULT_DRAFT_EDITOR_NOTICE } from "./resultDraft";
 
 export interface MethodEditorFormProps {
   draft: MethodEditorDraft;
@@ -35,7 +36,22 @@ export function MethodEditorForm({
   const titleId = useId();
   const tagId = useId();
   const templateId = useId();
+  const resultDraftNoticeId = useId();
+  const formRef = useRef<HTMLFormElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const focusedDraftIdRef = useRef<string | null>(null);
   const placeholders = inspectDraftPlaceholders(draft);
+
+  useEffect(() => {
+    if (!draft.fromConfirmedResult || disabled) return;
+    if (focusedDraftIdRef.current === draft.id) return;
+    const input = titleInputRef.current;
+    if (input && input.isConnected && !input.disabled) {
+      focusedDraftIdRef.current = draft.id;
+      input.focus({ preventScroll: true });
+      formRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [draft.id, draft.fromConfirmedResult, disabled]);
 
   const updateListField = (
     field: "steps" | "checklist",
@@ -80,8 +96,12 @@ export function MethodEditorForm({
 
   return (
     <form
+      ref={formRef}
       className="fy-methods-editor"
       aria-label={heading}
+      aria-describedby={
+        draft.fromConfirmedResult ? resultDraftNoticeId : undefined
+      }
       onSubmit={(event) => {
         event.preventDefault();
         onSubmit();
@@ -96,6 +116,12 @@ export function MethodEditorForm({
           {draft.kind === "method" ? "工作方法" : "个人指令"}
         </Badge>
       </div>
+
+      {draft.fromConfirmedResult && (
+        <div id={resultDraftNoticeId}>
+          <InlineNotice tone="info">{RESULT_DRAFT_EDITOR_NOTICE}</InlineNotice>
+        </div>
+      )}
 
       <p className="fy-methods-muted">
         仅保存在本机。用 {"{{日期}}"} 表示使用前填入的变量，保存时会追加新版本。
@@ -122,6 +148,7 @@ export function MethodEditorForm({
       <div className="fy-methods-field">
         <label htmlFor={titleId}>标题</label>
         <Input
+          ref={titleInputRef}
           id={titleId}
           value={draft.title}
           disabled={disabled}
