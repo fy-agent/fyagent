@@ -319,15 +319,15 @@
     ],
     [
       "src-tauri/src/services/change_snapshot.rs",
-      "e74b213462af297422aefbe8cb0b5d58937fb6493a89e581b4a5924ea209e25c"
+      "881ecb47283c7936a8d147917d5606b4def0cda6eee1bbdcad48016f683ec9c5"
     ],
     [
       "src-tauri/src/services/change_snapshot/storage.rs",
-      "4eabb1adaeaaa5d7f9b2b6125e9ae803ea5b782f32c2f190bdf690f63d7e2769"
+      "77a9e9e8f5be9503b477670c182b6c14f1781469f33b0b8f5a146cbf26101fbb"
     ],
     [
       "src-tauri/src/services/change_snapshot/tests.rs",
-      "f0041cc997514646c4d33283bdf9c6aeeb070e36853ef53f8dfb79bec3756fb3"
+      "427a8570e3c0a10e9a165238d48dd3fc0a94dc9b281e63ade086dc161b81c5ab"
     ],
     [
       "src-tauri/src/services/change_snapshot/undo.rs",
