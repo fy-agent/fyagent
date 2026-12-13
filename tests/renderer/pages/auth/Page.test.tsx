@@ -2055,6 +2055,42 @@ describe("AuthPage", () => {
     expect(screen.queryByText("账号已保存")).not.toBeInTheDocument();
   });
 
+  it("resumes reauthentication for the original account and rejects a different completed identity", async () => {
+    const user = userEvent.setup();
+    const overview = managedAuthOverviewFixture();
+    const active = deviceLoginSessionFixture({
+      purpose: "reauthenticate",
+      consumer: null,
+      accountId: OPENAI_ACCOUNT_ID,
+    });
+    overview.activeSessions = [active];
+    const startLogin = vi.fn();
+    const applyConnectionAction = vi.fn();
+    renderPage(
+      managedPorts({
+        getOverview: vi.fn(async () => overview),
+        getLoginSession: vi.fn(async () => ({
+          ...active,
+          stage: "completed" as const,
+          accountId: `ma1:${"e".repeat(32)}`,
+          terminal: true,
+          canCancel: false,
+        })),
+        startLogin,
+        applyConnectionAction,
+      }),
+      `/auth?view=accounts&account=${XAI_ACCOUNT_ID}`,
+    );
+    await user.click(await screen.findByRole("button", { name: "继续登录" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "重新登录 person@example.com",
+    });
+    expect(await within(dialog).findByText(/原账号不一致/)).toBeVisible();
+    expect(dialog).not.toHaveTextContent("账号已保存");
+    expect(startLogin).not.toHaveBeenCalled();
+    expect(applyConnectionAction).not.toHaveBeenCalled();
+  });
+
   it("Review-3: does not let cached overview activeSessions regress a live session after stage advance or method switch", async () => {
     const user = userEvent.setup();
     const cachedBrowserSession = deviceLoginSessionFixture({

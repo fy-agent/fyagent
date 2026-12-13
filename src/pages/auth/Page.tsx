@@ -527,13 +527,16 @@ export function AuthPage() {
           active.purpose === "reauthenticate" ? active.accountId : null,
         confirmConnectionOnComplete: false,
       };
-      setLoginAccount(
+      // A recovered session may finish before its dialog is opened. Bind its
+      // original account now, but render the form only on an explicit open.
+      loginAccountRef.current =
         active.purpose === "reauthenticate"
           ? (overviewQuery.data?.accounts.find(
-              (item) => item.accountId === active.accountId,
+              (item) =>
+                item.accountId === active.accountId &&
+                item.provider === active.provider,
             ) ?? null)
-          : null,
-      );
+          : null;
     },
     [overviewQuery.data?.accounts],
   );
@@ -679,6 +682,7 @@ export function AuthPage() {
       if (loginController.snapshot?.sessionId !== activeSession.sessionId) {
         bindResumedIntent(activeSession);
       }
+      setLoginAccount(loginAccountRef.current);
       loginController.resume(activeSession);
       void loginController.refreshSession(activeSession.sessionId);
       setLoginOpen(true);
@@ -700,6 +704,7 @@ export function AuthPage() {
   const reopenActiveLoginDialog = () => {
     loginOpenNonceRef.current += 1;
     loginOpenRef.current = true;
+    setLoginAccount(loginAccountRef.current);
     if (loginController.snapshot && !loginController.snapshot.terminal) {
       void loginController.refreshSession(loginController.snapshot.sessionId);
     }
