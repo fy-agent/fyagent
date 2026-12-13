@@ -113,6 +113,34 @@ export interface FirstUseDraftSnapshot {
   readonly preferredAgentId: AgentCatalogId | null;
 }
 
+export interface WorkbenchDraftRecord {
+  readonly draft: FirstUseDraftSnapshot | null;
+  readonly revision: string | null;
+}
+
+export interface WorkbenchDraftSaveResult extends WorkbenchDraftRecord {
+  readonly draft: FirstUseDraftSnapshot;
+  readonly revision: string;
+}
+
+export interface WorkbenchDraftClearResult extends WorkbenchDraftRecord {
+  readonly draft: null;
+  readonly revision: string;
+}
+
+export interface WorkbenchDraftSaveRequest {
+  readonly expectedRevision: string | null;
+  readonly draft: FirstUseDraftSnapshot;
+}
+
+export interface WorkbenchDraftClearRequest {
+  readonly expectedRevision: string | null;
+}
+
+export interface WorkbenchTaskLookupRequest {
+  readonly requestId: string;
+}
+
 /**
  * Narrow injectable draft storage port for isolated component tests.
  * User draft text is never written to window.localStorage, logs, or analytics.
@@ -289,11 +317,17 @@ export interface WorkbenchTaskPort {
   submitTask(
     request: WorkbenchTaskSubmitRequest,
   ): Promise<WorkbenchTaskCompletedResult>;
-  getDraft(): Promise<FirstUseDraftSnapshot | null>;
-  saveDraft(request: FirstUseDraftSnapshot): Promise<FirstUseDraftSnapshot>;
-  clearDraft(): Promise<null>;
+  lookupResult(requestId: string): Promise<WorkbenchTaskCompletedResult | null>;
+  getDraft(): Promise<WorkbenchDraftRecord>;
+  saveDraft(
+    request: WorkbenchDraftSaveRequest,
+  ): Promise<WorkbenchDraftSaveResult>;
+  clearDraft(
+    request: WorkbenchDraftClearRequest,
+  ): Promise<WorkbenchDraftClearResult>;
   recordMetric(request: WorkbenchRealTaskConfirmedMetricRequest): Promise<null>;
   selectionRewrite: NativeSelectionRewritePort;
+  forProject(scope: string): WorkbenchTaskPort;
 }
 
 export type ParseOutcome<T, E extends RewriteError = RewriteError> =
@@ -493,11 +527,40 @@ export function parseWorkbenchTaskCompletedResult(
   };
 }
 
+export function parseNullableWorkbenchTaskCompletedResult(
+  value: unknown,
+): ParseOutcome<WorkbenchTaskCompletedResult | null, "invalid_result"> {
+  if (value === null) {
+    return { ok: true, value: null };
+  }
+  return parseWorkbenchTaskCompletedResult(value);
+}
+
+export function sanitizeWorkbenchTaskLookupRequest(
+  requestId: string,
+): ParseOutcome<WorkbenchTaskLookupRequest, "unsafe_input"> {
+  if (!isValidUuid(requestId)) {
+    return { ok: false, error: "unsafe_input" };
+  }
+  return { ok: true, value: { requestId } };
+}
+
 const WORKBENCH_DRAFT_KEYS = [
   "content",
   "preferredAgentId",
   "updatedAtMs",
 ] as const;
+
+const WORKBENCH_DRAFT_RECORD_KEYS = ["draft", "revision"] as const;
+const WORKBENCH_DRAFT_SAVE_REQUEST_KEYS = [
+  "expectedRevision",
+  "draft",
+] as const;
+const WORKBENCH_DRAFT_CLEAR_REQUEST_KEYS = ["expectedRevision"] as const;
+
+function isValidExpectedRevision(value: unknown): value is string | null {
+  return value === null || isValidUuid(value);
+}
 
 export function sanitizeWorkbenchDraftSnapshot(
   request: FirstUseDraftSnapshot,
@@ -518,6 +581,49 @@ export function sanitizeWorkbenchDraftSnapshot(
       content: request.content,
       preferredAgentId: request.preferredAgentId,
       updatedAtMs: request.updatedAtMs,
+    },
+  };
+}
+
+export function sanitizeWorkbenchDraftSaveRequest(
+  request: WorkbenchDraftSaveRequest,
+): ParseOutcome<WorkbenchDraftSaveRequest, "unsafe_input"> {
+  if (
+    !isPlainRecord(request) ||
+    !hasExactOwnKeys(request, WORKBENCH_DRAFT_SAVE_REQUEST_KEYS) ||
+    !isValidExpectedRevision(request.expectedRevision)
+  ) {
+    return { ok: false, error: "unsafe_input" };
+  }
+  const parsedDraft = sanitizeWorkbenchDraftSnapshot(
+    request.draft as FirstUseDraftSnapshot,
+  );
+  if (!parsedDraft.ok) {
+    return parsedDraft;
+  }
+  return {
+    ok: true,
+    value: {
+      expectedRevision: request.expectedRevision,
+      draft: parsedDraft.value,
+    },
+  };
+}
+
+export function sanitizeWorkbenchDraftClearRequest(
+  request: WorkbenchDraftClearRequest,
+): ParseOutcome<WorkbenchDraftClearRequest, "unsafe_input"> {
+  if (
+    !isPlainRecord(request) ||
+    !hasExactOwnKeys(request, WORKBENCH_DRAFT_CLEAR_REQUEST_KEYS) ||
+    !isValidExpectedRevision(request.expectedRevision)
+  ) {
+    return { ok: false, error: "unsafe_input" };
+  }
+  return {
+    ok: true,
+    value: {
+      expectedRevision: request.expectedRevision,
     },
   };
 }
@@ -546,13 +652,84 @@ export function parseWorkbenchDraftSnapshotResult(
   };
 }
 
-export function parseNullableWorkbenchDraftSnapshotResult(
+export function parseWorkbenchDraftRecordResult(
   value: unknown,
-): ParseOutcome<FirstUseDraftSnapshot | null, "storage"> {
-  if (value === null) {
-    return { ok: true, value: null };
+): ParseOutcome<WorkbenchDraftRecord, "storage"> {
+  if (
+    !isPlainRecord(value) ||
+    !hasExactOwnKeys(value, WORKBENCH_DRAFT_RECORD_KEYS)
+  ) {
+    return { ok: false, error: "storage" };
   }
-  return parseWorkbenchDraftSnapshotResult(value);
+  if (value.draft === null) {
+    if (value.revision !== null && !isValidUuid(value.revision)) {
+      return { ok: false, error: "storage" };
+    }
+    return {
+      ok: true,
+      value: {
+        draft: null,
+        revision: value.revision,
+      },
+    };
+  }
+  if (!isValidUuid(value.revision)) {
+    return { ok: false, error: "storage" };
+  }
+  const parsedDraft = parseWorkbenchDraftSnapshotResult(value.draft);
+  if (!parsedDraft.ok) {
+    return parsedDraft;
+  }
+  return {
+    ok: true,
+    value: {
+      draft: parsedDraft.value,
+      revision: value.revision,
+    },
+  };
+}
+
+export function parseWorkbenchDraftSaveResult(
+  value: unknown,
+): ParseOutcome<WorkbenchDraftSaveResult, "storage"> {
+  if (
+    !isPlainRecord(value) ||
+    !hasExactOwnKeys(value, WORKBENCH_DRAFT_RECORD_KEYS) ||
+    !isValidUuid(value.revision)
+  ) {
+    return { ok: false, error: "storage" };
+  }
+  const parsedDraft = parseWorkbenchDraftSnapshotResult(value.draft);
+  if (!parsedDraft.ok) {
+    return parsedDraft;
+  }
+  return {
+    ok: true,
+    value: {
+      draft: parsedDraft.value,
+      revision: value.revision,
+    },
+  };
+}
+
+export function parseWorkbenchDraftClearResult(
+  value: unknown,
+): ParseOutcome<WorkbenchDraftClearResult, "storage"> {
+  if (
+    !isPlainRecord(value) ||
+    !hasExactOwnKeys(value, WORKBENCH_DRAFT_RECORD_KEYS) ||
+    value.draft !== null ||
+    !isValidUuid(value.revision)
+  ) {
+    return { ok: false, error: "storage" };
+  }
+  return {
+    ok: true,
+    value: {
+      draft: null,
+      revision: value.revision,
+    },
+  };
 }
 
 const WORKBENCH_METRIC_KEYS = [

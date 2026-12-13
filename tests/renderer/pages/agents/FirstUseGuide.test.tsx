@@ -76,6 +76,9 @@ const verifiedLocalCodexSource: WorkbenchSourceSummary = {
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DRAFT_REV_1 = "aaaa1111-1111-4111-8111-111111111111";
+const DRAFT_REV_2 = "aaaa2222-2222-4222-8222-222222222222";
+const DRAFT_REV_3 = "aaaa3333-3333-4333-8333-333333333333";
 
 function makeReadiness(
   agentId: AgentCatalogEntry["id"],
@@ -494,7 +497,7 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     const drawer = await screen.findByRole("dialog", {
       name: "接通模型或账号",
     });
-    expect(within(drawer).getByText(/计费披露：/)).toBeVisible();
+    expect(within(drawer).getByText(/计费说明：/)).toBeVisible();
 
     // Switch source option inside drawer and cancel via Escape/button
     await user.click(
@@ -1057,7 +1060,10 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     let nowMs = 20_000;
     const clock: FirstUseClock = { now: () => nowMs };
     ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
-    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
     const submitTask = vi.fn<FeaturePorts["workbenchTask"]["submitTask"]>(
       async () => ({
         status: "completed" as const,
@@ -1139,7 +1145,10 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     const user = userEvent.setup();
     let currentSource: WorkbenchSourceSummary = verifiedCodexSource;
     ports.workbenchTask.getSource = vi.fn(async () => currentSource);
-    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
     const submitGate = deferred<{
       status: "completed";
       outputText: string;
@@ -1253,7 +1262,10 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
   it("handles pending_verification without auto-retry, binds requestId for inspection, and blocks new sends until acknowledged", async () => {
     const user = userEvent.setup();
     ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
-    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
     const submitTask = vi
       .fn()
       .mockRejectedValueOnce("pending_verification")
@@ -1300,48 +1312,68 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(secondId).not.toBe(firstId);
   });
 
-  it("verifies authoritative readback for native draft save/clear and requires explicit confirmation before clearing", async () => {
+  it("binds versioned draft save/clear revisions, verifies save/clear responses, and requires explicit confirmation before clearing", async () => {
     const user = userEvent.setup();
-    let persisted: FirstUseDraftSnapshot | null = {
-      content: "上次加密保存的草稿",
-      preferredAgentId: "codex",
-      updatedAtMs: 1_000,
+    let persisted: {
+      draft: FirstUseDraftSnapshot | null;
+      revision: string | null;
+    } = {
+      draft: {
+        content: "上次加密保存的草稿",
+        preferredAgentId: "codex",
+        updatedAtMs: 1_000,
+      },
+      revision: DRAFT_REV_1,
     };
-    let readbackMismatch = false;
+    let returnMismatchedSave = false;
     ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
-    ports.workbenchTask.getDraft = vi.fn(async () =>
-      readbackMismatch
-        ? {
+    ports.workbenchTask.getDraft = vi.fn(async () => persisted);
+    ports.workbenchTask.saveDraft = vi.fn(async (req) => {
+      if (req.expectedRevision !== persisted.revision) {
+        throw "stale";
+      }
+      if (returnMismatchedSave) {
+        return {
+          draft: {
             content: "旧内容",
             preferredAgentId: "codex" as const,
             updatedAtMs: 999,
-          }
-        : persisted,
-    );
-    ports.workbenchTask.saveDraft = vi.fn(async (req) => {
-      persisted = req;
-      return req;
+          },
+          revision: DRAFT_REV_2,
+        };
+      }
+      persisted = { draft: req.draft, revision: DRAFT_REV_2 };
+      return { draft: req.draft, revision: DRAFT_REV_2 };
     });
-    ports.workbenchTask.clearDraft = vi.fn(async () => {
-      persisted = null;
-      return null;
+    ports.workbenchTask.clearDraft = vi.fn(async (req) => {
+      if (req.expectedRevision !== persisted.revision) {
+        throw "stale";
+      }
+      persisted = { draft: null, revision: DRAFT_REV_3 };
+      return { draft: null, revision: DRAFT_REV_3 };
     });
 
     renderGuide();
     const textarea = await screen.findByRole("textbox", { name: /任务内容/ });
     await waitFor(() => expect(textarea).toHaveValue("上次加密保存的草稿"));
 
-    // Readback mismatch keeps edited text and shows safe error
+    // Mismatched save response keeps edited text and shows safe error without advancing revision
     await user.type(textarea, "（新增）");
-    readbackMismatch = true;
+    returnMismatchedSave = true;
     await user.click(screen.getByRole("button", { name: "保存本地草稿" }));
-    expect(await screen.findByText(/未能确认本地草稿已保存/)).toBeVisible();
+    expect(await screen.findByText(/未能确认草稿已保存/)).toBeVisible();
     expect(textarea).toHaveValue("上次加密保存的草稿（新增）");
 
-    // Authoritative readback succeeds
-    readbackMismatch = false;
+    // Versioned save succeeds and binds rev1 -> rev2
+    returnMismatchedSave = false;
     await user.click(screen.getByRole("button", { name: "保存本地草稿" }));
-    expect(await screen.findByText(/已核对回读/)).toBeVisible();
+    expect(await screen.findByText(/草稿已保存到本机/)).toBeVisible();
+    expect(ports.workbenchTask.saveDraft).toHaveBeenLastCalledWith({
+      expectedRevision: DRAFT_REV_1,
+      draft: expect.objectContaining({
+        content: "上次加密保存的草稿（新增）",
+      }),
+    });
 
     // Clear requires explicit confirmation; cancel preserves draft
     await user.click(screen.getByRole("button", { name: "清空草稿" }));
@@ -1354,7 +1386,7 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
     expect(ports.workbenchTask.clearDraft).not.toHaveBeenCalled();
     expect(textarea).toHaveValue("上次加密保存的草稿（新增）");
 
-    // Confirm clear verifies null readback before clearing editor
+    // Confirm clear binds rev2 and clears editor after confirmed null draft
     await user.click(screen.getByRole("button", { name: "清空草稿" }));
     const confirmDialog2 = await screen.findByRole("dialog", {
       name: "确认清空草稿",
@@ -1363,7 +1395,453 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
       within(confirmDialog2).getByRole("button", { name: "确认清空" }),
     );
     await waitFor(() => expect(textarea).toHaveValue(""));
-    expect(ports.workbenchTask.clearDraft).toHaveBeenCalledTimes(1);
+    expect(ports.workbenchTask.clearDraft).toHaveBeenCalledWith({
+      expectedRevision: DRAFT_REV_2,
+    });
+  });
+
+  it("blocks overwrite when initial draft read fails and recovers only via manual reload", async () => {
+    const user = userEvent.setup();
+    const getDraft = vi
+      .fn<FeaturePorts["workbenchTask"]["getDraft"]>()
+      .mockRejectedValueOnce("storage")
+      .mockResolvedValueOnce({
+        draft: {
+          content: "本机已有原始草稿",
+          preferredAgentId: "codex",
+          updatedAtMs: 1_000,
+        },
+        revision: DRAFT_REV_1,
+      });
+    const saveDraft = vi.fn<FeaturePorts["workbenchTask"]["saveDraft"]>(
+      async (req) => ({
+        draft: req.draft,
+        revision: DRAFT_REV_2,
+      }),
+    );
+    const clearDraft = vi.fn<FeaturePorts["workbenchTask"]["clearDraft"]>(
+      async () => ({ draft: null, revision: DRAFT_REV_3 }),
+    );
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
+    ports.workbenchTask.getDraft = getDraft;
+    ports.workbenchTask.saveDraft = saveDraft;
+    ports.workbenchTask.clearDraft = clearDraft;
+
+    renderGuide();
+
+    expect(await screen.findByText(/暂时无法读取本机草稿/)).toBeVisible();
+    const textarea = screen.getByRole("textbox", { name: /任务内容/ });
+    await user.type(textarea, "读取失败后输入的内容");
+
+    // Save and clear MUST remain disabled so unread original draft cannot be overwritten
+    expect(screen.getByRole("button", { name: "保存本地草稿" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "清空草稿" })).toBeDisabled();
+    expect(saveDraft).not.toHaveBeenCalled();
+    expect(clearDraft).not.toHaveBeenCalled();
+
+    // Manual reload recovers original draft and binds its revision
+    await user.click(screen.getByRole("button", { name: "重新读取草稿" }));
+    await waitFor(() => expect(textarea).toHaveValue("本机已有原始草稿"));
+    expect(getDraft).toHaveBeenCalledTimes(2);
+
+    await user.type(textarea, "（已核对补充）");
+    await user.click(screen.getByRole("button", { name: "保存本地草稿" }));
+    await waitFor(() => expect(saveDraft).toHaveBeenCalledTimes(1));
+    expect(saveDraft).toHaveBeenCalledWith({
+      expectedRevision: DRAFT_REV_1,
+      draft: expect.objectContaining({
+        content: "本机已有原始草稿（已核对补充）",
+      }),
+    });
+  });
+
+  it("pins clear confirmation to dialog-open revision, protects same-window newer writes from late clear, and keeps input + result on stale without auto-rewriting", async () => {
+    const user = userEvent.setup();
+    let stored: {
+      draft: FirstUseDraftSnapshot | null;
+      revision: string | null;
+    } = {
+      draft: {
+        content: "初版草稿",
+        preferredAgentId: "codex",
+        updatedAtMs: 1_000,
+      },
+      revision: DRAFT_REV_1,
+    };
+    const getDraft = vi.fn<FeaturePorts["workbenchTask"]["getDraft"]>(
+      async () => stored,
+    );
+    const saveDraft = vi.fn<FeaturePorts["workbenchTask"]["saveDraft"]>(
+      async (req) => {
+        if (req.expectedRevision !== stored.revision) {
+          throw "stale";
+        }
+        stored = { draft: req.draft, revision: DRAFT_REV_2 };
+        return { draft: req.draft, revision: DRAFT_REV_2 };
+      },
+    );
+    const clearDraft = vi.fn<FeaturePorts["workbenchTask"]["clearDraft"]>(
+      async (req) => {
+        if (req.expectedRevision !== stored.revision) {
+          throw "stale";
+        }
+        stored = { draft: null, revision: DRAFT_REV_3 };
+        return { draft: null, revision: DRAFT_REV_3 };
+      },
+    );
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
+    ports.workbenchTask.getDraft = getDraft;
+    ports.workbenchTask.saveDraft = saveDraft;
+    ports.workbenchTask.clearDraft = clearDraft;
+    ports.workbenchTask.submitTask = vi.fn(async () => ({
+      status: "completed" as const,
+      outputText: "已生成的真实结果不可丢失",
+      modelUsed: "file-model",
+      billingDisclosure: verifiedCodexSource.billingDisclosure,
+      deliveredAtMs: 2_000,
+    }));
+
+    renderGuide();
+    const textarea = await screen.findByRole("textbox", { name: /任务内容/ });
+    await waitFor(() => expect(textarea).toHaveValue("初版草稿"));
+    expect(getDraft).toHaveBeenCalledTimes(1);
+
+    // Produce a real result so we verify stale rejections preserve BOTH input and original result
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmSend = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmSend).getByRole("button", { name: "确认发送" }),
+    );
+    expect(await screen.findByText("已生成的真实结果不可丢失")).toBeVisible();
+
+    // Open clear dialog at rev1
+    await user.click(screen.getByRole("button", { name: "清空草稿" }));
+    const clearDialog = await screen.findByRole("dialog", {
+      name: "确认清空草稿",
+    });
+
+    // Simulate a newer write in the same window while the clear dialog is open
+    stored = {
+      draft: {
+        content: "同窗新版写入草稿",
+        preferredAgentId: "codex",
+        updatedAtMs: 3_000,
+      },
+      revision: DRAFT_REV_2,
+    };
+
+    // Confirming the earlier dialog MUST send rev1 (NOT rev2), get stale, and never auto-refetch or retry
+    await user.click(
+      within(clearDialog).getByRole("button", { name: "确认清空" }),
+    );
+    await waitFor(() => expect(clearDraft).toHaveBeenCalledTimes(1));
+    expect(clearDraft).toHaveBeenCalledWith({ expectedRevision: DRAFT_REV_1 });
+    expect(getDraft).toHaveBeenCalledTimes(1);
+    expect(stored.draft?.content).toBe("同窗新版写入草稿");
+    expect(textarea).toHaveValue("初版草稿");
+    expect(screen.getByText("已生成的真实结果不可丢失")).toBeVisible();
+    expect(screen.getByRole("button", { name: "重新读取草稿" })).toBeVisible();
+
+    // Attempting stale save also fails without auto-refetch/auto-retry, keeping input & result
+    await user.type(textarea, "（本地追加）");
+    await user.click(screen.getByRole("button", { name: "保存本地草稿" }));
+    await waitFor(() => expect(saveDraft).toHaveBeenCalledTimes(1));
+    expect(saveDraft).toHaveBeenCalledWith({
+      expectedRevision: DRAFT_REV_1,
+      draft: expect.objectContaining({ content: "初版草稿（本地追加）" }),
+    });
+    expect(getDraft).toHaveBeenCalledTimes(1);
+    expect(textarea).toHaveValue("初版草稿（本地追加）");
+    expect(screen.getByText("已生成的真实结果不可丢失")).toBeVisible();
+
+    // Only manual reload fetches rev2 and displays the newer draft
+    await user.click(screen.getByRole("button", { name: "重新读取草稿" }));
+    await waitFor(() => expect(textarea).toHaveValue("同窗新版写入草稿"));
+    expect(getDraft).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("已生成的真实结果不可丢失")).toBeVisible();
+  });
+
+  it("looks up local result by original requestId even after source change, keeps pending on null/error without re-submitting, and preserves original timing on confirm", async () => {
+    const user = userEvent.setup();
+    let nowMs = 20_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    let currentSource: WorkbenchSourceSummary | null = verifiedCodexSource;
+    ports.workbenchTask.getSource = vi.fn(async () => currentSource);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
+    const submitTask = vi
+      .fn<FeaturePorts["workbenchTask"]["submitTask"]>()
+      .mockRejectedValueOnce("pending_verification");
+    const lookupResult = vi
+      .fn<FeaturePorts["workbenchTask"]["lookupResult"]>()
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce("storage")
+      .mockResolvedValueOnce({
+        status: "completed" as const,
+        outputText: "从本机找回的原请求回复",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 26_000,
+      });
+    const recordMetric = vi.fn<FeaturePorts["workbenchTask"]["recordMetric"]>(
+      async () => null,
+    );
+    ports.workbenchTask.submitTask = submitTask;
+    ports.workbenchTask.lookupResult = lookupResult;
+    ports.workbenchTask.recordMetric = recordMetric;
+
+    renderGuide({ clock });
+    expect(await screen.findByText("已就绪")).toBeVisible();
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "查询原请求结果测试",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmSend = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmSend).getByRole("button", { name: "确认发送" }),
+    );
+
+    const originalRequestId = submitTask.mock.calls[0]![0].requestId;
+    expect(
+      await screen.findByText(new RegExp(originalRequestId)),
+    ).toBeVisible();
+
+    // Change / remove source after pending_verification; lookup must still query ONLY original requestId
+    currentSource = null;
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() =>
+      expect(ports.workbenchTask.getSource).toHaveBeenCalledTimes(3),
+    );
+
+    // 1. lookupResult returns null -> stay pending, NEVER treat as unsent, NEVER re-submit
+    await user.click(screen.getByRole("button", { name: "查询本机结果" }));
+    expect(await screen.findByText(/不代表上次请求未发出/)).toBeVisible();
+    expect(lookupResult).toHaveBeenCalledWith(originalRequestId);
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "我已核对本次请求" }),
+    ).toBeEnabled();
+
+    // 2. lookupResult throws command error -> stay pending, NEVER re-submit
+    await user.click(screen.getByRole("button", { name: "查询本机结果" }));
+    expect(await screen.findByText(/暂时无法查询本机结果/)).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    // 3. lookupResult finds completed result -> displays reply, still no metric until manual confirm
+    await user.click(screen.getByRole("button", { name: "查询本机结果" }));
+    expect(await screen.findByText("从本机找回的原请求回复")).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(recordMetric).not.toHaveBeenCalled();
+
+    // 4. Manual confirmation records metric with ORIGINAL requestId & ORIGINAL interactiveAtMs
+    nowMs = 35_000;
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() => expect(recordMetric).toHaveBeenCalledTimes(1));
+    expect(recordMetric).toHaveBeenCalledWith({
+      type: "real_task_confirmed",
+      requestId: originalRequestId,
+      environment: "ready",
+      interactiveAtMs: 20_000,
+      confirmedAtMs: 35_000,
+    });
+  });
+
+  it("handles background late lookup reply and blocks auto-retry on unknown transport error", async () => {
+    const user = userEvent.setup();
+    let nowMs = 40_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
+    const submitTask = vi
+      .fn<FeaturePorts["workbenchTask"]["submitTask"]>()
+      .mockRejectedValueOnce(new Error("IPC transport channel closed"));
+    const lateLookupGate = deferred<{
+      status: "completed";
+      outputText: string;
+      modelUsed: string;
+      billingDisclosure: string;
+      deliveredAtMs: number;
+    } | null>();
+    const lookupResult = vi.fn<FeaturePorts["workbenchTask"]["lookupResult"]>(
+      () => lateLookupGate.promise,
+    );
+    const recordMetric = vi.fn<FeaturePorts["workbenchTask"]["recordMetric"]>(
+      async () => null,
+    );
+    ports.workbenchTask.submitTask = submitTask;
+    ports.workbenchTask.lookupResult = lookupResult;
+    ports.workbenchTask.recordMetric = recordMetric;
+
+    const view = (active: boolean) => (
+      <MemoryRouter initialEntries={["/agents"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PersistentSurface active={active}>
+              <FirstUseGuide entries={mockCatalogEntries} clock={clock} />
+            </PersistentSurface>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const rendered = render(view(true));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "未知传输错误与退后台迟回包测试",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmSend = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmSend).getByRole("button", { name: "确认发送" }),
+    );
+
+    // Unknown transport error MUST NOT auto-retry, MUST NOT leak raw error, and MUST enter pending verification
+    const originalRequestId = submitTask.mock.calls[0]![0].requestId;
+    expect(
+      await screen.findByText(new RegExp(originalRequestId)),
+    ).toBeVisible();
+    expect(submitTask).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByText(/IPC transport channel closed/),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送任务" })).toBeDisabled();
+
+    // Start lookup, then switch page to background before response arrives
+    await user.click(screen.getByRole("button", { name: "查询本机结果" }));
+    expect(lookupResult).toHaveBeenCalledWith(originalRequestId);
+    rendered.rerender(view(false));
+
+    // Late response arrives while in background -> must be retained without recording metric
+    await act(async () => {
+      lateLookupGate.resolve({
+        status: "completed",
+        outputText: "退后台期间迟到的真实回复",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 48_000,
+      });
+    });
+    expect(recordMetric).not.toHaveBeenCalled();
+
+    // Return to foreground -> late reply is visible and requires explicit confirmation
+    rendered.rerender(view(true));
+    expect(await screen.findByText("退后台期间迟到的真实回复")).toBeVisible();
+    expect(recordMetric).not.toHaveBeenCalled();
+
+    nowMs = 52_000;
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() => expect(recordMetric).toHaveBeenCalledTimes(1));
+    expect(recordMetric).toHaveBeenCalledWith({
+      type: "real_task_confirmed",
+      requestId: originalRequestId,
+      environment: "ready",
+      interactiveAtMs: 40_000,
+      confirmedAtMs: 52_000,
+    });
+  });
+
+  it("retains late submitTask reply received while backgrounded without premature metric recording", async () => {
+    const user = userEvent.setup();
+    let nowMs = 60_000;
+    const clock: FirstUseClock = { now: () => nowMs };
+    ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
+    const submitGate = deferred<{
+      status: "completed";
+      outputText: string;
+      modelUsed: string;
+      billingDisclosure: string;
+      deliveredAtMs: number;
+    }>();
+    const submitTask = vi.fn<FeaturePorts["workbenchTask"]["submitTask"]>(
+      () => submitGate.promise,
+    );
+    const recordMetric = vi.fn<FeaturePorts["workbenchTask"]["recordMetric"]>(
+      async () => null,
+    );
+    ports.workbenchTask.submitTask = submitTask;
+    ports.workbenchTask.recordMetric = recordMetric;
+
+    const view = (active: boolean) => (
+      <MemoryRouter initialEntries={["/agents"]}>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PersistentSurface active={active}>
+              <FirstUseGuide entries={mockCatalogEntries} clock={clock} />
+            </PersistentSurface>
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const rendered = render(view(true));
+    expect(await screen.findByText("已就绪")).toBeVisible();
+
+    await user.type(
+      screen.getByRole("textbox", { name: /任务内容/ }),
+      "退后台提交迟回包测试",
+    );
+    await user.click(screen.getByRole("button", { name: "发送任务" }));
+    const confirmSend = await screen.findByRole("region", {
+      name: "发送前确认",
+    });
+    await user.click(
+      within(confirmSend).getByRole("button", { name: "确认发送" }),
+    );
+    const requestId = submitTask.mock.calls[0]![0].requestId;
+
+    // Move to background while submitTask is still in flight
+    rendered.rerender(view(false));
+
+    // Late response resolves in background
+    await act(async () => {
+      submitGate.resolve({
+        status: "completed",
+        outputText: "退后台提交后迟到的回复",
+        modelUsed: "file-model",
+        billingDisclosure: verifiedCodexSource.billingDisclosure,
+        deliveredAtMs: 68_000,
+      });
+    });
+    expect(recordMetric).not.toHaveBeenCalled();
+
+    // Return to foreground -> reply is preserved and requires explicit confirmation
+    rendered.rerender(view(true));
+    expect(await screen.findByText("退后台提交后迟到的回复")).toBeVisible();
+    expect(recordMetric).not.toHaveBeenCalled();
+
+    nowMs = 71_000;
+    await user.click(screen.getByRole("button", { name: "确认结果有效" }));
+    await waitFor(() => expect(recordMetric).toHaveBeenCalledTimes(1));
+    expect(recordMetric).toHaveBeenCalledWith({
+      type: "real_task_confirmed",
+      requestId,
+      environment: "ready",
+      interactiveAtMs: 60_000,
+      confirmedAtMs: 71_000,
+    });
   });
 
   it("opens independent SelectionRewritePanel manually during first-use without inheriting draft text or reading clipboard", async () => {
@@ -1400,7 +1878,10 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
       },
     };
     ports.workbenchTask.getSource = vi.fn(async () => verifiedCodexSource);
-    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
     ports.workbenchTask.selectionRewrite.read = vi.fn(
       async () => rewriteSnapshot,
     );
@@ -1487,7 +1968,10 @@ describe("FirstUseGuide (#510 task-first adaptive canvas)", () => {
       .mockResolvedValueOnce(secondSource)
       .mockResolvedValueOnce(secondSource)
       .mockResolvedValueOnce(thirdSource);
-    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
     ports.workbenchTask.submitTask = vi
       .fn()
       .mockRejectedValueOnce("source_changed");

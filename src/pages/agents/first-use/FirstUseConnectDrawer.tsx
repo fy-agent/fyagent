@@ -31,7 +31,7 @@ const CONNECT_SOURCE_OPTIONS: readonly SourceOptionMeta[] = [
     label: "官方账号登录",
     summary: "沿用你已有的官方订阅或账号额度，在统一账号中心完成授权。",
     billingDisclosure:
-      "计费披露：使用你自己的官方账号额度结算，FyAgent 不代扣费，也不建立云端代付池。",
+      "计费说明：使用你自己的官方账号额度结算，FyAgent 不代扣费，也不建立云端代付池。",
     routePath: "/connections/sources/auth",
     routeButtonLabel: "前往账号与认证中心",
   },
@@ -40,7 +40,7 @@ const CONNECT_SOURCE_OPTIONS: readonly SourceOptionMeta[] = [
     label: "个人 API Key",
     summary: "填入个人模型 API Key，按你自己的模型服务商账单直连计费。",
     billingDisclosure:
-      "计费披露：请求将按你的个人 API Key 所属服务商资费结算，发送前可随时取消或切换。",
+      "计费说明：请求将按你的个人 API Key 所属服务商资费结算，发送前可随时取消或切换。",
     routePath: "/connections/sources/models",
     routeButtonLabel: "前往统一模型来源配置",
   },
@@ -49,7 +49,7 @@ const CONNECT_SOURCE_OPTIONS: readonly SourceOptionMeta[] = [
     label: "自定义网关 / 本机模型",
     summary: "接入团队兼容网关或本机 Ollama / LM Studio 等离线本地接口。",
     billingDisclosure:
-      "计费披露：指向你指定的自定义或本机地址，本机回环地址可在离线状态下继续使用。",
+      "计费说明：指向你指定的自定义或本机地址，本机回环地址可在离线状态下继续使用。",
     routePath: "/connections/sources/models",
     routeButtonLabel: "前往自定义网关配置",
   },

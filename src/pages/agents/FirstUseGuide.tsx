@@ -18,7 +18,9 @@ import type {
 } from "../../shared/features/types";
 import {
   extractRewriteErrorCode,
+  isValidUuid,
   type RewriteError,
+  type WorkbenchDraftRecord,
   type WorkbenchSourceSummary,
 } from "../../shared/features/workbench-task";
 import { useFrontendReady } from "../../shared/platform/useFrontendReady";
@@ -109,6 +111,12 @@ export interface FirstUseGuideProps {
 }
 
 type DismissalState = "idle" | "pending" | "error";
+type NativeDraftReadState = "loading" | "loaded" | "failed";
+
+interface ClearDraftSnapshot {
+  readonly expectedRevision: string | null;
+  readonly draftText: string;
+}
 
 interface ExistingConfigState {
   entry: AgentCatalogEntry;
@@ -129,6 +137,12 @@ interface PendingVerificationState {
   readonly requestId: string;
   readonly modelLabel: string;
   readonly billingDisclosure: string;
+  readonly agentId: AgentCatalogId;
+  readonly billingSource: FirstUseBillingSource;
+  readonly environment: FirstUseEnvironmentState;
+  readonly interactiveAtMs: number;
+  readonly lookupStatus: "idle" | "checking" | "not_found" | "error";
+  readonly lookupMessage?: string;
 }
 
 interface RealTaskOutputState {
@@ -139,6 +153,7 @@ interface RealTaskOutputState {
   readonly agentId: AgentCatalogId;
   readonly billingSource: FirstUseBillingSource;
   readonly environment: FirstUseEnvironmentState;
+  readonly interactiveAtMs: number;
   readonly confirmed: boolean;
   readonly fromNativePort: boolean;
 }
@@ -158,23 +173,50 @@ const PHASE_BADGE_MAP: Readonly<
 };
 
 const WORKBENCH_ERROR_COPY: Readonly<Record<RewriteError, string>> = {
-  unsafe_input: "当前输入状态不满足安全发送条件，请检查正文内容后再试。",
-  not_focused: "窗口已切换，本次未发送。请回到当前窗口后重新确认发送。",
-  invalid_selection: "未能确认发送范围，请重新核对正文后再试。",
+  unsafe_input: "当前输入不满足安全发送条件，请检查正文后再试。",
+  not_focused: "窗口已切换，本次未发送。请回到当前窗口后重新确认。",
+  invalid_selection: "未能确认发送范围，请重新检查正文后再试。",
   too_long: "当前任务内容过长，请精简后再试。",
-  stale: "本机来源状态已过期，已为你刷新最新信息，请核对后重新确认发送。",
-  expired: "本次发送确认已过期，请重新核对模型与计费信息后再发送。",
+  stale: "本机来源状态已更新，请核对最新信息后重新确认发送。",
+  expired: "本次发送确认已过期，请重新确认后再发送。",
   source_changed: "模型或计费来源已变化，已刷新最新来源，请重新确认后再发送。",
-  unavailable: "当前暂无支持工作台直连发送的 Codex 来源，你的草稿已完整保留。",
+  unavailable: "当前暂无支持工作台直连发送的 Codex 来源，草稿已保留。",
   offline: "当前处于离线状态，请使用已核实的本机模型或先保存本地草稿。",
-  needs_auth: "当前来源需要重新验证凭据或账号，你的草稿已保留，请先检查配置。",
-  failed: "本次任务未能完成，你的原文草稿已完整保留，请检查模型连接后再试。",
+  needs_auth: "当前来源需要重新验证凭据或账号，草稿已保留，请先检查配置。",
+  failed: "本次任务未能完成，草稿已保留，请检查模型连接后再试。",
   pending_verification:
-    "上次请求尚未确认结果，为避免重复计费不会自动重试，请先核对记录。",
+    "上次请求结果暂未确认，为避免重复计费不会自动重发，请先查询或核对记录。",
   storage: "暂时无法确认本机存储状态，当前内容已保留，请稍后重试。",
-  invalid_result:
-    "没有收到有效的模型返回结果，你的原文草稿已保留，请检查模型配置后再试。",
+  invalid_result: "没有收到有效的模型回复，草稿已保留，请检查模型配置后再试。",
 };
+
+function isValidDraftRecord(value: unknown): value is WorkbenchDraftRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as { draft?: unknown; revision?: unknown };
+  if (!("draft" in record) || !("revision" in record)) {
+    return false;
+  }
+  if (record.draft === null) {
+    return record.revision === null || isValidUuid(record.revision);
+  }
+  if (
+    typeof record.draft !== "object" ||
+    record.draft === null ||
+    typeof (record.draft as { content?: unknown }).content !== "string"
+  ) {
+    return false;
+  }
+  return isValidUuid(record.revision);
+}
+
+function isBrowserPreviewRejection(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.message === "此操作仅在 FyAgent 桌面应用中可用"
+  );
+}
 
 function sourcesDiffer(
   a: WorkbenchSourceSummary | null,
@@ -234,6 +276,12 @@ export function FirstUseGuide({
   const submittingRef = useRef(false);
   const preparingSendRef = useRef(false);
   const draftBusyRef = useRef(false);
+  const draftReadStateRef = useRef<NativeDraftReadState>("loading");
+  const draftRevisionRef = useRef<string | null>(null);
+  const draftLoadSeqRef = useRef(0);
+  const clearDraftSnapshotRef = useRef<ClearDraftSnapshot | null>(null);
+  const pendingVerificationRef = useRef<PendingVerificationState | null>(null);
+  const checkingPendingResultRef = useRef(false);
   const confirmingResultRef = useRef(false);
   const probeEpochRef = useRef(0);
   const interactiveAtRef = useRef<number | null>(null);
@@ -265,7 +313,11 @@ export function FirstUseGuide({
   const [draft, setDraft] = useState("");
   const [hasSavedDraft, setHasSavedDraft] = useState(false);
   const [draftBusy, setDraftBusy] = useState(false);
-  const [clearDraftDialogOpen, setClearDraftDialogOpen] = useState(false);
+  const [draftReadState, setDraftReadState] =
+    useState<NativeDraftReadState>("loading");
+  const [draftNeedsReload, setDraftNeedsReload] = useState(false);
+  const [clearDraftSnapshot, setClearDraftSnapshot] =
+    useState<ClearDraftSnapshot | null>(null);
   const [draftNotice, setDraftNotice] = useState<{
     tone: "info" | "warning" | "error";
     text: string;
@@ -285,6 +337,7 @@ export function FirstUseGuide({
     useState<PendingSendConfirmation | null>(null);
   const [pendingVerification, setPendingVerification] =
     useState<PendingVerificationState | null>(null);
+  const [checkingPendingResult, setCheckingPendingResult] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [confirmingResult, setConfirmingResult] = useState(false);
   const [deliveryNotice, setDeliveryNotice] = useState<{
@@ -308,6 +361,33 @@ export function FirstUseGuide({
     [],
   );
 
+  const updateDraftReadState = useCallback((next: NativeDraftReadState) => {
+    draftReadStateRef.current = next;
+    if (mountedRef.current) {
+      setDraftReadState(next);
+    }
+  }, []);
+
+  const updateClearDraftSnapshot = useCallback(
+    (next: ClearDraftSnapshot | null) => {
+      clearDraftSnapshotRef.current = next;
+      if (mountedRef.current) {
+        setClearDraftSnapshot(next);
+      }
+    },
+    [],
+  );
+
+  const updatePendingVerification = useCallback(
+    (next: PendingVerificationState | null) => {
+      pendingVerificationRef.current = next;
+      if (mountedRef.current) {
+        setPendingVerification(next);
+      }
+    },
+    [],
+  );
+
   const updateNativeSource = useCallback(
     (next: WorkbenchSourceSummary | null) => {
       const changed = sourcesDiffer(nativeSourceRef.current, next);
@@ -320,7 +400,7 @@ export function FirstUseGuide({
         if (mountedRef.current) {
           setDeliveryNotice({
             tone: "warning",
-            text: "模型或计费来源已变更，请重新核对披露信息并确认后再发送。",
+            text: "模型或计费来源已变更，请重新确认后再发送。",
           });
         }
       }
@@ -385,32 +465,6 @@ export function FirstUseGuide({
     [metricsSink],
   );
 
-  const loadPersistedDraft =
-    useCallback((): Promise<FirstUseDraftSnapshot | null> => {
-      return draftStorage
-        ? draftStorage.loadDraft()
-        : ports.workbenchTask.getDraft();
-    }, [draftStorage, ports.workbenchTask]);
-
-  const savePersistedDraft = useCallback(
-    async (snapshot: FirstUseDraftSnapshot): Promise<void> => {
-      if (draftStorage) {
-        await draftStorage.saveDraft(snapshot);
-        return;
-      }
-      await ports.workbenchTask.saveDraft(snapshot);
-    },
-    [draftStorage, ports.workbenchTask],
-  );
-
-  const clearPersistedDraft = useCallback(async (): Promise<void> => {
-    if (draftStorage) {
-      await draftStorage.clearDraft();
-      return;
-    }
-    await ports.workbenchTask.clearDraft();
-  }, [draftStorage, ports.workbenchTask]);
-
   const runReadOnlyProbe = useCallback(
     async (onlineOverride?: boolean) => {
       if (!mountedRef.current) return;
@@ -471,9 +525,9 @@ export function FirstUseGuide({
     } else {
       updatePendingConfirmation(null);
       setRewriteOpen(false);
-      setClearDraftDialogOpen(false);
+      updateClearDraftSnapshot(null);
     }
-  }, [updatePendingConfirmation, visible]);
+  }, [updateClearDraftSnapshot, updatePendingConfirmation, visible]);
 
   // Initiate read-only environment probe synchronously on first visible mount (< 300ms budget)
   useEffect(() => {
@@ -508,34 +562,97 @@ export function FirstUseGuide({
   // Hydrate lossless native draft on mount (never localStorage)
   useEffect(() => {
     let active = true;
-    void loadPersistedDraft()
-      .then((snapshot) => {
-        if (!active || !mountedRef.current || !snapshot) return;
-        setHasSavedDraft(snapshot.content.length > 0);
-        if (!draftDirtyRef.current && snapshot.content.length > 0) {
-          draftRef.current = snapshot.content;
-          setDraft(snapshot.content);
+    const seq = ++draftLoadSeqRef.current;
+    updateDraftReadState("loading");
+
+    const load = async () => {
+      try {
+        if (draftStorage) {
+          const snapshot = await draftStorage.loadDraft();
+          if (
+            !active ||
+            !mountedRef.current ||
+            seq !== draftLoadSeqRef.current
+          ) {
+            return;
+          }
+          draftRevisionRef.current = null;
+          updateDraftReadState("loaded");
+          setDraftNeedsReload(false);
+          setHasSavedDraft(snapshot !== null && snapshot.content.length > 0);
+          if (
+            snapshot &&
+            !draftDirtyRef.current &&
+            snapshot.content.length > 0
+          ) {
+            draftRef.current = snapshot.content;
+            setDraft(snapshot.content);
+          }
+          if (snapshot?.preferredAgentId) {
+            setPreferredAgentId(
+              (current) => current ?? snapshot.preferredAgentId,
+            );
+          }
+          return;
         }
-        if (snapshot.preferredAgentId) {
+
+        const record = await ports.workbenchTask.getDraft();
+        if (!active || !mountedRef.current || seq !== draftLoadSeqRef.current) {
+          return;
+        }
+        if (!isValidDraftRecord(record)) {
+          throw "storage";
+        }
+        const snapshot = record.draft;
+        setHasSavedDraft(snapshot !== null && snapshot.content.length > 0);
+        if (snapshot?.preferredAgentId) {
           setPreferredAgentId(
             (current) => current ?? snapshot.preferredAgentId,
           );
         }
-      })
-      .catch((error: unknown) => {
-        if (!active || !mountedRef.current) return;
-        // Surface storage read failures honestly while staying quiet for browser native-only previews.
-        if (draftStorage || extractRewriteErrorCode(error) !== null) {
+        if (
+          snapshot !== null &&
+          snapshot.content.length > 0 &&
+          draftDirtyRef.current &&
+          draftRef.current !== snapshot.content
+        ) {
+          draftRevisionRef.current = null;
+          updateDraftReadState("failed");
+          setDraftNeedsReload(true);
           setDraftNotice({
             tone: "warning",
-            text: "暂时无法读取上次保存的本地草稿，你可以直接开始输入。",
+            text: "检测到本机已有之前保存的草稿。为避免覆盖原内容，请先重新读取草稿。",
+          });
+          return;
+        }
+        draftRevisionRef.current = record.revision;
+        updateDraftReadState("loaded");
+        setDraftNeedsReload(false);
+        if (snapshot && !draftDirtyRef.current && snapshot.content.length > 0) {
+          draftRef.current = snapshot.content;
+          setDraft(snapshot.content);
+        }
+      } catch (error: unknown) {
+        if (!active || !mountedRef.current || seq !== draftLoadSeqRef.current) {
+          return;
+        }
+        draftRevisionRef.current = null;
+        updateDraftReadState("failed");
+        if (draftStorage || !isBrowserPreviewRejection(error)) {
+          setDraftNeedsReload(true);
+          setDraftNotice({
+            tone: "warning",
+            text: "暂时无法读取本机草稿。为避免覆盖原内容，请先重新读取草稿。",
           });
         }
-      });
+      }
+    };
+
+    void load();
     return () => {
       active = false;
     };
-  }, [draftStorage, loadPersistedDraft]);
+  }, [draftStorage, ports.workbenchTask, updateDraftReadState]);
 
   // Subscribe to online/offline transitions
   useEffect(() => {
@@ -622,7 +739,7 @@ export function FirstUseGuide({
     setExistingConfigState(null);
     setConnectDrawerOpen(false);
     setRewriteOpen(false);
-    setClearDraftDialogOpen(false);
+    updateClearDraftSnapshot(null);
     updatePendingConfirmation(null);
     publishDismissal("pending");
     try {
@@ -735,8 +852,78 @@ export function FirstUseGuide({
     }
   };
 
+  const handleReloadLocalDraft = async () => {
+    if (draftBusyRef.current || !mountedRef.current || !visibleRef.current) {
+      return;
+    }
+    draftBusyRef.current = true;
+    setDraftBusy(true);
+    updateClearDraftSnapshot(null);
+    const seq = ++draftLoadSeqRef.current;
+
+    try {
+      let snapshot: FirstUseDraftSnapshot | null;
+      let nextRevision: string | null = null;
+      if (draftStorage) {
+        snapshot = await draftStorage.loadDraft();
+      } else {
+        const record = await ports.workbenchTask.getDraft();
+        if (!isValidDraftRecord(record)) {
+          throw "storage";
+        }
+        snapshot = record.draft;
+        nextRevision = record.revision;
+      }
+      if (!mountedRef.current || seq !== draftLoadSeqRef.current) return;
+      draftRevisionRef.current = nextRevision;
+      updateDraftReadState("loaded");
+      setDraftNeedsReload(false);
+      setHasSavedDraft(snapshot !== null && snapshot.content.length > 0);
+      if (snapshot !== null) {
+        draftDirtyRef.current = false;
+        draftRef.current = snapshot.content;
+        setDraft(snapshot.content);
+        setSelection(null);
+        updatePendingConfirmation(null);
+        if (snapshot.preferredAgentId) {
+          setPreferredAgentId(snapshot.preferredAgentId);
+        }
+        setDraftNotice({
+          tone: "info",
+          text: "已重新读取本机最新草稿。",
+        });
+      } else {
+        setDraftNotice({
+          tone: "info",
+          text:
+            draftRef.current.length > 0
+              ? "本机暂无已保存草稿，当前输入已保留，现在可以保存。"
+              : "本机暂无已保存草稿。",
+        });
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      setDraftNeedsReload(true);
+      setDraftNotice({
+        tone: "warning",
+        text: "暂时无法读取本机草稿，当前内容已保留，请稍后重试。",
+      });
+    } finally {
+      draftBusyRef.current = false;
+      if (mountedRef.current) setDraftBusy(false);
+    }
+  };
+
   const handleSaveLocalDraft = async () => {
     if (draftBusyRef.current || !mountedRef.current || !visibleRef.current) {
+      return;
+    }
+    if (draftReadStateRef.current !== "loaded") {
+      setDraftNeedsReload(true);
+      setDraftNotice({
+        tone: "warning",
+        text: "尚未成功读取本机草稿，为避免覆盖原内容，请先重新读取草稿。",
+      });
       return;
     }
     if (!draft.trim()) {
@@ -748,36 +935,75 @@ export function FirstUseGuide({
     }
     draftBusyRef.current = true;
     setDraftBusy(true);
+    const expectedRevision = draftRevisionRef.current;
     const payload: FirstUseDraftSnapshot = {
       content: draft,
       updatedAtMs: clock.now(),
       preferredAgentId: directDispatchSource?.agentId ?? preferredAgentId,
     };
     try {
-      await savePersistedDraft(payload);
-      const readback = await loadPersistedDraft();
-      if (!mountedRef.current) return;
-      if (
-        !readback ||
-        readback.content !== payload.content ||
-        readback.preferredAgentId !== payload.preferredAgentId
-      ) {
+      if (draftStorage) {
+        await draftStorage.saveDraft(payload);
+        const readback = await draftStorage.loadDraft();
+        if (!mountedRef.current) return;
+        if (
+          !readback ||
+          readback.content !== payload.content ||
+          readback.preferredAgentId !== payload.preferredAgentId
+        ) {
+          setDraftNotice({
+            tone: "error",
+            text: "未能确认草稿已保存，当前输入已保留，请重试。",
+          });
+          return;
+        }
+        setHasSavedDraft(true);
+        setDraftNeedsReload(false);
         setDraftNotice({
-          tone: "error",
-          text: "未能确认本地草稿已保存，原文仍保留在当前画布中，请重试。",
+          tone: "info",
+          text: "草稿已保存到本机，不写入浏览器缓存或云端。",
         });
         return;
       }
+
+      const saved = await ports.workbenchTask.saveDraft({
+        expectedRevision,
+        draft: payload,
+      });
+      if (!mountedRef.current) return;
+      if (
+        !isValidDraftRecord(saved) ||
+        saved.draft === null ||
+        !isValidUuid(saved.revision) ||
+        saved.draft.content !== payload.content ||
+        saved.draft.preferredAgentId !== payload.preferredAgentId
+      ) {
+        setDraftNotice({
+          tone: "error",
+          text: "未能确认草稿已保存，当前输入已保留，请重试。",
+        });
+        return;
+      }
+      draftRevisionRef.current = saved.revision;
       setHasSavedDraft(true);
+      setDraftNeedsReload(false);
       setDraftNotice({
         tone: "info",
-        text: "草稿已保存到桌面本地存储（已核对回读，不写入浏览器缓存或云端）。",
+        text: "草稿已保存到本机，不写入浏览器缓存或云端。",
       });
-    } catch {
+    } catch (error: unknown) {
       if (!mountedRef.current) return;
+      if (extractRewriteErrorCode(error) === "stale") {
+        setDraftNeedsReload(true);
+        setDraftNotice({
+          tone: "warning",
+          text: "本机草稿已有更新，本次未覆盖。当前输入已保留，可重新读取最新草稿。",
+        });
+        return;
+      }
       setDraftNotice({
         tone: "error",
-        text: "未能确认本地草稿已保存，原文仍保留在当前画布中，请重试。",
+        text: "未能确认草稿已保存，当前输入已保留，请重试。",
       });
     } finally {
       draftBusyRef.current = false;
@@ -785,38 +1011,127 @@ export function FirstUseGuide({
     }
   };
 
-  const handleConfirmClearDraft = async () => {
+  const handleOpenClearDraftDialog = (trigger: HTMLElement | null) => {
     if (draftBusyRef.current || !mountedRef.current || !visibleRef.current) {
+      return;
+    }
+    if (draftReadStateRef.current !== "loaded") {
+      setDraftNeedsReload(true);
+      setDraftNotice({
+        tone: "warning",
+        text: "尚未成功读取本机草稿，为避免误删原内容，请先重新读取草稿。",
+      });
+      return;
+    }
+    clearDraftOriginRef.current = trigger;
+    updateClearDraftSnapshot({
+      expectedRevision: draftRevisionRef.current,
+      draftText: draftRef.current,
+    });
+  };
+
+  const handleConfirmClearDraft = async () => {
+    const target = clearDraftSnapshotRef.current;
+    if (
+      !target ||
+      draftBusyRef.current ||
+      !mountedRef.current ||
+      !visibleRef.current
+    ) {
+      return;
+    }
+    if (draftReadStateRef.current !== "loaded") {
+      updateClearDraftSnapshot(null);
+      setDraftNeedsReload(true);
+      setDraftNotice({
+        tone: "warning",
+        text: "尚未成功读取本机草稿，本次未清空，请先重新读取草稿。",
+      });
+      return;
+    }
+    if (!draftStorage && draftRevisionRef.current !== target.expectedRevision) {
+      updateClearDraftSnapshot(null);
+      setDraftNeedsReload(true);
+      setDraftNotice({
+        tone: "warning",
+        text: "本机草稿已有新版本，本次未清空。当前内容已保留，可重新读取最新草稿。",
+      });
       return;
     }
     draftBusyRef.current = true;
     setDraftBusy(true);
     try {
-      await clearPersistedDraft();
-      const readback = await loadPersistedDraft();
+      if (draftStorage) {
+        await draftStorage.clearDraft();
+        const readback = await draftStorage.loadDraft();
+        if (!mountedRef.current) return;
+        if (readback !== null) {
+          updateClearDraftSnapshot(null);
+          setDraftNotice({
+            tone: "error",
+            text: "未能确认清空本地草稿，当前编辑内容已保留，请重试。",
+          });
+          return;
+        }
+        setHasSavedDraft(false);
+        setDraftNeedsReload(false);
+        updateClearDraftSnapshot(null);
+        if (draftRef.current === target.draftText) {
+          draftDirtyRef.current = false;
+          draftRef.current = "";
+          setDraft("");
+          setSelection(null);
+          updatePendingConfirmation(null);
+        }
+        setDraftNotice({
+          tone: "info",
+          text: "已清空本机草稿。",
+        });
+        return;
+      }
+
+      const cleared = await ports.workbenchTask.clearDraft({
+        expectedRevision: target.expectedRevision,
+      });
       if (!mountedRef.current) return;
-      if (readback !== null) {
-        setClearDraftDialogOpen(false);
+      if (
+        !isValidDraftRecord(cleared) ||
+        cleared.draft !== null ||
+        !isValidUuid(cleared.revision)
+      ) {
+        updateClearDraftSnapshot(null);
         setDraftNotice({
           tone: "error",
           text: "未能确认清空本地草稿，当前编辑内容已保留，请重试。",
         });
         return;
       }
-      draftDirtyRef.current = false;
-      draftRef.current = "";
-      setDraft("");
+      draftRevisionRef.current = cleared.revision;
       setHasSavedDraft(false);
-      setSelection(null);
-      updatePendingConfirmation(null);
-      setClearDraftDialogOpen(false);
+      setDraftNeedsReload(false);
+      updateClearDraftSnapshot(null);
+      if (draftRef.current === target.draftText) {
+        draftDirtyRef.current = false;
+        draftRef.current = "";
+        setDraft("");
+        setSelection(null);
+        updatePendingConfirmation(null);
+      }
       setDraftNotice({
         tone: "info",
-        text: "已清空草稿并核对本机记录已移除。",
+        text: "已清空本机草稿。",
       });
-    } catch {
+    } catch (error: unknown) {
       if (!mountedRef.current) return;
-      setClearDraftDialogOpen(false);
+      updateClearDraftSnapshot(null);
+      if (extractRewriteErrorCode(error) === "stale") {
+        setDraftNeedsReload(true);
+        setDraftNotice({
+          tone: "warning",
+          text: "本机草稿已有新版本，本次未清空。当前内容已保留，可重新读取最新草稿。",
+        });
+        return;
+      }
       setDraftNotice({
         tone: "error",
         text: "未能确认清空本地草稿，当前编辑内容已保留，请重试。",
@@ -929,7 +1244,7 @@ export function FirstUseGuide({
       if (changed) {
         setDeliveryNotice({
           tone: "warning",
-          text: "检测到模型或计费来源已变更，请核对下方最新披露信息后再确认发送。",
+          text: "模型或计费来源已变更，请确认下方最新信息后再发送。",
         });
       }
     } finally {
@@ -999,7 +1314,7 @@ export function FirstUseGuide({
       updatePendingConfirmation(null);
       setDeliveryNotice({
         tone: "warning",
-        text: "模型或计费来源已变更，请重新核对披露信息并确认后再发送。",
+        text: "模型或计费来源已变更，请重新确认后再发送。",
       });
       return;
     }
@@ -1009,10 +1324,11 @@ export function FirstUseGuide({
     setSubmitting(true);
     setDeliveryNotice({
       tone: "info",
-      text: "正在等待本机服务返回结果；请求一旦发出，页面无法承诺撤回或取消。",
+      text: "正在等待本机服务返回结果；请求发出后无法承诺撤回或取消。",
     });
 
     const requestId = crypto.randomUUID();
+    const interactiveAtMs = interactiveAtRef.current ?? clock.now();
     const dispatchEnvironment: FirstUseEnvironmentState = !confirmation.online
       ? "offline"
       : "ready";
@@ -1036,6 +1352,7 @@ export function FirstUseGuide({
             agentId: confirmation.source.agentId,
             billingSource: confirmation.source.billingSource,
             environment: dispatchEnvironment,
+            interactiveAtMs,
             confirmed: false,
             fromNativePort: false,
           });
@@ -1064,6 +1381,7 @@ export function FirstUseGuide({
         agentId: confirmation.source.agentId,
         billingSource: confirmation.source.billingSource,
         environment: dispatchEnvironment,
+        interactiveAtMs,
         confirmed: false,
         fromNativePort: true,
       });
@@ -1071,12 +1389,17 @@ export function FirstUseGuide({
     } catch (error: unknown) {
       if (!mountedRef.current) return;
       const code = extractRewriteErrorCode(error);
-      if (code === "pending_verification") {
-        setPendingVerification({
+      if (code === "pending_verification" || code === null) {
+        updatePendingVerification({
           requestId,
           modelLabel:
             confirmation.source.modelId ?? confirmation.source.displayName,
           billingDisclosure: confirmation.source.billingDisclosure,
+          agentId: confirmation.source.agentId,
+          billingSource: confirmation.source.billingSource,
+          environment: dispatchEnvironment,
+          interactiveAtMs,
+          lookupStatus: "idle",
         });
         setDeliveryNotice(null);
         return;
@@ -1097,14 +1420,76 @@ export function FirstUseGuide({
         "needs_auth",
       ]);
       setDeliveryNotice({
-        tone: code && warningCodes.has(code) ? "warning" : "error",
-        text: code
-          ? WORKBENCH_ERROR_COPY[code]
-          : "本次任务未能送达，你的原文草稿已完整保留，请稍后重试。",
+        tone: warningCodes.has(code) ? "warning" : "error",
+        text: WORKBENCH_ERROR_COPY[code],
       });
     } finally {
       submittingRef.current = false;
       if (mountedRef.current) setSubmitting(false);
+    }
+  };
+
+  const handleLookupPendingResult = async () => {
+    const target = pendingVerificationRef.current;
+    if (
+      !target ||
+      checkingPendingResultRef.current ||
+      submittingRef.current ||
+      !mountedRef.current ||
+      !visibleRef.current
+    ) {
+      return;
+    }
+    checkingPendingResultRef.current = true;
+    setCheckingPendingResult(true);
+    updatePendingVerification({
+      ...target,
+      lookupStatus: "checking",
+      lookupMessage: undefined,
+    });
+    try {
+      const found = await ports.workbenchTask.lookupResult(target.requestId);
+      if (!mountedRef.current) return;
+      if (pendingVerificationRef.current?.requestId !== target.requestId) {
+        return;
+      }
+      if (found === null) {
+        updatePendingVerification({
+          ...target,
+          lookupStatus: "not_found",
+          lookupMessage:
+            "暂未查到已保存的回复。这不代表上次请求未发出，请稍后再查或核对服务记录。",
+        });
+        return;
+      }
+      updatePendingVerification(null);
+      setRealResult({
+        requestId: target.requestId,
+        outputText: found.outputText,
+        modelUsed: found.modelUsed,
+        billingDisclosure: found.billingDisclosure,
+        agentId: target.agentId,
+        billingSource: target.billingSource,
+        environment: target.environment,
+        interactiveAtMs: target.interactiveAtMs,
+        confirmed: false,
+        fromNativePort: true,
+      });
+      setDeliveryNotice(null);
+    } catch {
+      if (!mountedRef.current) return;
+      if (pendingVerificationRef.current?.requestId !== target.requestId) {
+        return;
+      }
+      updatePendingVerification({
+        ...target,
+        lookupStatus: "error",
+        lookupMessage:
+          "暂时无法查询本机结果，请稍后重试，或核对服务记录后再解锁。",
+      });
+    } finally {
+      checkingPendingResultRef.current = false;
+      if (mountedRef.current) setCheckingPendingResult(false);
     }
   };
 
@@ -1113,10 +1498,7 @@ export function FirstUseGuide({
       return;
     }
     const confirmedAtMs = clock.now();
-    const interactiveAtMs = Math.min(
-      interactiveAtRef.current ?? confirmedAtMs,
-      confirmedAtMs,
-    );
+    const interactiveAtMs = Math.min(realResult.interactiveAtMs, confirmedAtMs);
 
     if (realResult.fromNativePort) {
       confirmingResultRef.current = true;
@@ -1238,6 +1620,7 @@ export function FirstUseGuide({
   };
 
   const badgeMeta = PHASE_BADGE_MAP[phase];
+  const canWriteDraft = draftReadState === "loaded";
   const canPrepareDispatch =
     !isPending &&
     !submitting &&
@@ -1261,7 +1644,13 @@ export function FirstUseGuide({
       className="fy-first-use-guide"
       data-phase={phase}
       aria-label="首次使用引导"
-      aria-busy={isPending || submitting || preparingSend || draftBusy}
+      aria-busy={
+        isPending ||
+        submitting ||
+        preparingSend ||
+        draftBusy ||
+        checkingPendingResult
+      }
     >
       <header className="fy-first-use-header">
         <div className="fy-first-use-title-group">
@@ -1327,7 +1716,7 @@ export function FirstUseGuide({
               <p className="fy-first-use-env-hint">
                 {otherReadyEndpoints.length > 0
                   ? `同时检测到其他已就绪软件（${otherReadyEndpoints.map((item) => item.displayName).join("、")}）；第一期工作台内直接发送仅支持已核实的 Codex 自有密钥、自定义网关或本机模型端点，如需配置其他软件可点击右侧入口。`
-                  : "发送前会再次展示模型与计费披露供你确认；未经确认不会外发任何原文。"}
+                  : "发送前会再次展示模型与计费说明；未经确认不会发送。"}
               </p>
             </div>
             <div className="fy-first-use-env-controls">
@@ -1424,7 +1813,7 @@ export function FirstUseGuide({
             </div>
             <div className="fy-first-use-env-controls">
               <Button
-                disabled={isPending || draftBusy || !visible}
+                disabled={isPending || draftBusy || !canWriteDraft || !visible}
                 onClick={() => void handleSaveLocalDraft()}
               >
                 保存本地草稿
@@ -1494,7 +1883,7 @@ export function FirstUseGuide({
             if (pendingConfirmationRef.current !== null) {
               updatePendingConfirmation(null);
             }
-            if (draftNotice) setDraftNotice(null);
+            if (draftNotice && !draftNeedsReload) setDraftNotice(null);
           }}
           onSelect={handleSurfaceSelect("draft_editor")}
         />
@@ -1529,7 +1918,7 @@ export function FirstUseGuide({
           <div className="fy-first-use-canvas-actions">
             {phase !== "offline" ? (
               <Button
-                disabled={isPending || draftBusy || !visible}
+                disabled={isPending || draftBusy || !canWriteDraft || !visible}
                 onClick={() => void handleSaveLocalDraft()}
               >
                 保存本地草稿
@@ -1537,11 +1926,16 @@ export function FirstUseGuide({
             ) : null}
             {draft.length > 0 || hasSavedDraft ? (
               <Button
-                disabled={isPending || submitting || draftBusy || !visible}
-                onClick={(event) => {
-                  clearDraftOriginRef.current = event.currentTarget;
-                  setClearDraftDialogOpen(true);
-                }}
+                disabled={
+                  isPending ||
+                  submitting ||
+                  draftBusy ||
+                  !canWriteDraft ||
+                  !visible
+                }
+                onClick={(event) =>
+                  handleOpenClearDraftDialog(event.currentTarget)
+                }
               >
                 清空草稿
               </Button>
@@ -1571,21 +1965,47 @@ export function FirstUseGuide({
         {pendingVerification ? (
           <InlineNotice tone="warning">
             <span>
-              上次请求尚未确认结果，为避免重复计费不会自动重试。请先核对服务记录（待核查请求编号：
+              上次请求结果暂未确认，为避免重复计费不会自动重发。请求编号：
               <code>{pendingVerification.requestId}</code>
-              ），核对后再继续新的发送。
+              {pendingVerification.lookupMessage
+                ? `。${pendingVerification.lookupMessage}`
+                : "。请先查询本机结果，或核对服务记录后再继续。"}
             </span>{" "}
             <Button
-              disabled={isPending || submitting || !visible}
-              onClick={() => setPendingVerification(null)}
+              disabled={
+                isPending || submitting || checkingPendingResult || !visible
+              }
+              onClick={() => void handleLookupPendingResult()}
+            >
+              {checkingPendingResult ? "正在查询…" : "查询本机结果"}
+            </Button>{" "}
+            <Button
+              disabled={
+                isPending || submitting || checkingPendingResult || !visible
+              }
+              onClick={() => updatePendingVerification(null)}
             >
               我已核对本次请求
             </Button>
           </InlineNotice>
         ) : null}
-        {draftNotice ? (
-          <InlineNotice tone={draftNotice.tone}>
-            {draftNotice.text}
+        {draftNotice || draftNeedsReload ? (
+          <InlineNotice tone={draftNotice?.tone ?? "warning"}>
+            <span>
+              {draftNotice?.text ??
+                "本机草稿状态需要重新确认，当前输入已保留。"}
+            </span>
+            {draftNeedsReload ? (
+              <>
+                {" "}
+                <Button
+                  disabled={isPending || draftBusy || !visible}
+                  onClick={() => void handleReloadLocalDraft()}
+                >
+                  {draftBusy ? "正在读取…" : "重新读取草稿"}
+                </Button>
+              </>
+            ) : null}
           </InlineNotice>
         ) : null}
         {deliveryNotice ? (
@@ -1782,13 +2202,13 @@ export function FirstUseGuide({
       />
 
       <ConfirmDialog
-        open={clearDraftDialogOpen}
+        open={clearDraftSnapshot !== null}
         title="确认清空草稿"
         description="清空后将移除当前画布正文与本机已保存的草稿，此操作不可撤销。"
         confirmLabel="确认清空"
         pending={draftBusy}
         originRef={clearDraftOriginRef}
-        onCancel={() => setClearDraftDialogOpen(false)}
+        onCancel={() => updateClearDraftSnapshot(null)}
         onConfirm={() => void handleConfirmClearDraft()}
       />
 

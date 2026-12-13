@@ -2,10 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   extractRewriteErrorCode,
-  parseNullableWorkbenchDraftSnapshotResult,
+  isValidUuid,
+  parseNullableWorkbenchTaskCompletedResult,
   parseSelectionRewriteReviewResult,
   parseSelectionRewriteSnapshotResult,
-  parseWorkbenchDraftSnapshotResult,
+  parseWorkbenchDraftClearResult,
+  parseWorkbenchDraftRecordResult,
+  parseWorkbenchDraftSaveResult,
   parseWorkbenchSourceResult,
   parseWorkbenchTaskCompletedResult,
   sanitizeSelectionConfirmRequest,
@@ -13,16 +16,19 @@ import {
   sanitizeSelectionReplaceRequest,
   sanitizeSelectionSaveRequest,
   sanitizeSelectionUndoRequest,
-  sanitizeWorkbenchDraftSnapshot,
+  sanitizeWorkbenchDraftClearRequest,
+  sanitizeWorkbenchDraftSaveRequest,
   sanitizeWorkbenchMetricRequest,
+  sanitizeWorkbenchTaskLookupRequest,
   sanitizeWorkbenchTaskSubmitRequest,
   type ConfirmRequest,
-  type FirstUseDraftSnapshot,
   type ReplaceRequest,
   type RewriteError,
   type SaveRequest,
   type SelectionRequest,
   type UndoRequest,
+  type WorkbenchDraftClearRequest,
+  type WorkbenchDraftSaveRequest,
   type WorkbenchRealTaskConfirmedMetricRequest,
   type WorkbenchTaskPort,
   type WorkbenchTaskSubmitRequest,
@@ -39,12 +45,24 @@ function rejectCode(code: RewriteError): Promise<never> {
   return Promise.reject(code);
 }
 
-export function createWorkbenchTaskPort(): WorkbenchTaskPort {
+function normalizeProjectScope(scope: string): string {
+  if (!isValidUuid(scope)) {
+    throw new Error("unsafe_input");
+  }
+  return scope;
+}
+
+export function createWorkbenchTaskPort(scope?: string): WorkbenchTaskPort {
+  const boundScope =
+    scope === undefined ? undefined : normalizeProjectScope(scope);
+
   return {
     getSource: async () => {
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("get_workbench_source");
+        raw = boundScope
+          ? await invoke<unknown>("get_workbench_source", { scope: boundScope })
+          : await invoke<unknown>("get_workbench_source");
       } catch (error) {
         return rejectSafeError(error, "unavailable");
       }
@@ -59,52 +77,90 @@ export function createWorkbenchTaskPort(): WorkbenchTaskPort {
       }
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("submit_workbench_task", {
-          request: sanitized.value,
-        });
+        raw = await invoke<unknown>(
+          "submit_workbench_task",
+          boundScope
+            ? { scope: boundScope, request: sanitized.value }
+            : { request: sanitized.value },
+        );
+      } catch (error) {
+        return rejectSafeError(error, "pending_verification");
+      }
+      const parsed = parseWorkbenchTaskCompletedResult(raw);
+      return parsed.ok ? parsed.value : rejectCode(parsed.error);
+    },
+
+    lookupResult: async (requestId: string) => {
+      const sanitized = sanitizeWorkbenchTaskLookupRequest(requestId);
+      if (!sanitized.ok) {
+        return rejectCode(sanitized.error);
+      }
+      let raw: unknown;
+      try {
+        raw = await invoke<unknown>(
+          "get_workbench_result",
+          boundScope
+            ? { scope: boundScope, request: sanitized.value }
+            : { request: sanitized.value },
+        );
       } catch (error) {
         return rejectSafeError(error, "failed");
       }
-      const parsed = parseWorkbenchTaskCompletedResult(raw);
+      const parsed = parseNullableWorkbenchTaskCompletedResult(raw);
       return parsed.ok ? parsed.value : rejectCode(parsed.error);
     },
 
     getDraft: async () => {
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("get_workbench_draft");
+        raw = boundScope
+          ? await invoke<unknown>("get_workbench_draft", { scope: boundScope })
+          : await invoke<unknown>("get_workbench_draft");
       } catch (error) {
         return rejectSafeError(error, "storage");
       }
-      const parsed = parseNullableWorkbenchDraftSnapshotResult(raw);
+      const parsed = parseWorkbenchDraftRecordResult(raw);
       return parsed.ok ? parsed.value : rejectCode(parsed.error);
     },
 
-    saveDraft: async (request: FirstUseDraftSnapshot) => {
-      const sanitized = sanitizeWorkbenchDraftSnapshot(request);
+    saveDraft: async (request: WorkbenchDraftSaveRequest) => {
+      const sanitized = sanitizeWorkbenchDraftSaveRequest(request);
       if (!sanitized.ok) {
         return rejectCode(sanitized.error);
       }
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("save_workbench_draft", {
-          request: sanitized.value,
-        });
+        raw = await invoke<unknown>(
+          "save_workbench_draft",
+          boundScope
+            ? { scope: boundScope, request: sanitized.value }
+            : { request: sanitized.value },
+        );
       } catch (error) {
         return rejectSafeError(error, "storage");
       }
-      const parsed = parseWorkbenchDraftSnapshotResult(raw);
+      const parsed = parseWorkbenchDraftSaveResult(raw);
       return parsed.ok ? parsed.value : rejectCode(parsed.error);
     },
 
-    clearDraft: async () => {
+    clearDraft: async (request: WorkbenchDraftClearRequest) => {
+      const sanitized = sanitizeWorkbenchDraftClearRequest(request);
+      if (!sanitized.ok) {
+        return rejectCode(sanitized.error);
+      }
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("clear_workbench_draft");
+        raw = await invoke<unknown>(
+          "clear_workbench_draft",
+          boundScope
+            ? { scope: boundScope, request: sanitized.value }
+            : { request: sanitized.value },
+        );
       } catch (error) {
         return rejectSafeError(error, "storage");
       }
-      return raw === null ? null : rejectCode("storage");
+      const parsed = parseWorkbenchDraftClearResult(raw);
+      return parsed.ok ? parsed.value : rejectCode(parsed.error);
     },
 
     recordMetric: async (request: WorkbenchRealTaskConfirmedMetricRequest) => {
@@ -114,9 +170,12 @@ export function createWorkbenchTaskPort(): WorkbenchTaskPort {
       }
       let raw: unknown;
       try {
-        raw = await invoke<unknown>("record_workbench_metric", {
-          request: sanitized.value,
-        });
+        raw = await invoke<unknown>(
+          "record_workbench_metric",
+          boundScope
+            ? { scope: boundScope, request: sanitized.value }
+            : { request: sanitized.value },
+        );
       } catch (error) {
         return rejectSafeError(error, "failed");
       }
@@ -127,7 +186,11 @@ export function createWorkbenchTaskPort(): WorkbenchTaskPort {
       read: async () => {
         let raw: unknown;
         try {
-          raw = await invoke<unknown>("get_selection_rewrite");
+          raw = boundScope
+            ? await invoke<unknown>("get_selection_rewrite", {
+                scope: boundScope,
+              })
+            : await invoke<unknown>("get_selection_rewrite");
         } catch (error) {
           return rejectSafeError(error, "storage");
         }
@@ -142,9 +205,12 @@ export function createWorkbenchTaskPort(): WorkbenchTaskPort {
         }
         let raw: unknown;
         try {
-          raw = await invoke<unknown>("save_selection_rewrite", {
-            request: sanitized.value,
-          });
+          raw = await invoke<unknown>(
+            "save_selection_rewrite",
+            boundScope
+              ? { scope: boundScope, request: sanitized.value }
+              : { request: sanitized.value },
+          );
         } catch (error) {
           return rejectSafeError(error, "storage");
         }
@@ -159,9 +225,12 @@ export function createWorkbenchTaskPort(): WorkbenchTaskPort {
         }
         let raw: unknown;
         try {
-          raw = await invoke<unknown>("prepare_selection_rewrite", {
-            request: sanitized.value,
-          });
+          raw = await invoke<unknown>(
+            "prepare_selection_rewrite",
+            boundScope
+              ? { scope: boundScope, request: sanitized.value }
+              : { request: sanitized.value },
+          );
         } catch (error) {
           return rejectSafeError(error, "failed");
         }
@@ -176,9 +245,12 @@ export function createWorkbenchTaskPort(): WorkbenchTaskPort {
         }
         let raw: unknown;
         try {
-          raw = await invoke<unknown>("generate_selection_rewrite", {
-            request: sanitized.value,
-          });
+          raw = await invoke<unknown>(
+            "generate_selection_rewrite",
+            boundScope
+              ? { scope: boundScope, request: sanitized.value }
+              : { request: sanitized.value },
+          );
         } catch (error) {
           return rejectSafeError(error, "failed");
         }
@@ -196,9 +268,12 @@ export function createWorkbenchTaskPort(): WorkbenchTaskPort {
         }
         let raw: unknown;
         try {
-          raw = await invoke<unknown>("replace_selection_rewrite", {
-            request: sanitized.value,
-          });
+          raw = await invoke<unknown>(
+            "replace_selection_rewrite",
+            boundScope
+              ? { scope: boundScope, request: sanitized.value }
+              : { request: sanitized.value },
+          );
         } catch (error) {
           return rejectSafeError(error, "storage");
         }
@@ -213,9 +288,12 @@ export function createWorkbenchTaskPort(): WorkbenchTaskPort {
         }
         let raw: unknown;
         try {
-          raw = await invoke<unknown>("undo_selection_rewrite", {
-            request: sanitized.value,
-          });
+          raw = await invoke<unknown>(
+            "undo_selection_rewrite",
+            boundScope
+              ? { scope: boundScope, request: sanitized.value }
+              : { request: sanitized.value },
+          );
         } catch (error) {
           return rejectSafeError(error, "storage");
         }
@@ -223,5 +301,8 @@ export function createWorkbenchTaskPort(): WorkbenchTaskPort {
         return parsed.ok ? parsed.value : rejectCode(parsed.error);
       },
     },
+
+    forProject: (projectScope: string) =>
+      createWorkbenchTaskPort(normalizeProjectScope(projectScope)),
   };
 }

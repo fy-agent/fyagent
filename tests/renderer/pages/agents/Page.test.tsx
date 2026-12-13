@@ -2846,7 +2846,10 @@ describe("V3 Agent directory and configuration shell", () => {
       isLocalModel: false,
       revision: "page-rev-1",
     }));
-    ports.workbenchTask.getDraft = vi.fn(async () => null);
+    ports.workbenchTask.getDraft = vi.fn(async () => ({
+      draft: null,
+      revision: null,
+    }));
     const submitTask = vi.fn<FeaturePorts["workbenchTask"]["submitTask"]>(
       async () => ({
         status: "completed" as const,

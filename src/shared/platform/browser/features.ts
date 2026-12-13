@@ -7,6 +7,10 @@ import {
 } from "../../features/change-snapshots";
 import type { FeaturePorts } from "../../features/ports";
 import type { UsageQuotaPort } from "../../features/usage-quota";
+import {
+  isValidUuid,
+  type WorkbenchTaskPort,
+} from "../../features/workbench-task";
 
 export const NATIVE_ONLY_ERROR = "此操作仅在 FyAgent 桌面应用中可用";
 
@@ -242,6 +246,32 @@ function createBrowserChangeSnapshotsPort(): ChangeSnapshotsPort {
         });
       }
       return { snapshotId };
+    },
+  };
+}
+
+function createBrowserWorkbenchTaskPort(): WorkbenchTaskPort {
+  return {
+    getSource: rejectNativeOnly,
+    submitTask: rejectNativeOnly,
+    lookupResult: rejectNativeOnly,
+    getDraft: rejectNativeOnly,
+    saveDraft: rejectNativeOnly,
+    clearDraft: rejectNativeOnly,
+    recordMetric: rejectNativeOnly,
+    selectionRewrite: {
+      read: rejectNativeOnly,
+      save: rejectNativeOnly,
+      prepare: rejectNativeOnly,
+      generate: rejectNativeOnly,
+      replace: rejectNativeOnly,
+      undo: rejectNativeOnly,
+    },
+    forProject: (scope: string) => {
+      if (!isValidUuid(scope)) {
+        throw new Error("unsafe_input");
+      }
+      return createBrowserWorkbenchTaskPort();
     },
   };
 }
@@ -556,25 +586,11 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       create: rejectNativeOnly,
       select: rejectNativeOnly,
       removeIndex: rejectNativeOnly,
+      saveNextStep: rejectNativeOnly,
       openItem: rejectNativeOnly,
       exportHistory: rejectNativeOnly,
     },
-    workbenchTask: {
-      getSource: rejectNativeOnly,
-      submitTask: rejectNativeOnly,
-      getDraft: rejectNativeOnly,
-      saveDraft: rejectNativeOnly,
-      clearDraft: rejectNativeOnly,
-      recordMetric: rejectNativeOnly,
-      selectionRewrite: {
-        read: rejectNativeOnly,
-        save: rejectNativeOnly,
-        prepare: rejectNativeOnly,
-        generate: rejectNativeOnly,
-        replace: rejectNativeOnly,
-        undo: rejectNativeOnly,
-      },
-    },
+    workbenchTask: createBrowserWorkbenchTaskPort(),
     sessions: {
       listSessions: rejectNativeOnly,
       getSessionMessages: rejectNativeOnly,

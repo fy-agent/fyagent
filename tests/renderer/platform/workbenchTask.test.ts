@@ -26,6 +26,10 @@ const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 const validRequestId = "11111111-1111-4111-8111-111111111111";
+const validDraftRev1 = "66666666-6666-4666-8666-666666666661";
+const validDraftRev2 = "66666666-6666-4666-8666-666666666662";
+const validProjectScope = "77777777-7777-4777-8777-777777777771";
+const validProjectScopeB = "77777777-7777-4777-8777-777777777772";
 
 const validSource: WorkbenchSourceSummary = {
   agentId: "codex",
@@ -80,76 +84,90 @@ const validReview: Review = {
 };
 
 describe("workbenchTask browser native-only rejection", () => {
-  it("rejects every workbenchTask and selectionRewrite method in browser fallback", async () => {
+  it("rejects every workbenchTask, selectionRewrite, and forProject-bound method in browser fallback", async () => {
     const { workbenchTask } = createBrowserFeaturePorts();
 
-    await expect(workbenchTask.getSource()).rejects.toThrow(NATIVE_ONLY_ERROR);
-    await expect(
-      workbenchTask.submitTask({
-        requestId: validRequestId,
-        promptText: "你好",
-        sourceRevision: "rev-1",
-        explicitUserDispatch: true,
-      }),
-    ).rejects.toThrow(NATIVE_ONLY_ERROR);
-    await expect(workbenchTask.getDraft()).rejects.toThrow(NATIVE_ONLY_ERROR);
-    await expect(workbenchTask.saveDraft(validDraft)).rejects.toThrow(
-      NATIVE_ONLY_ERROR,
-    );
-    await expect(workbenchTask.clearDraft()).rejects.toThrow(NATIVE_ONLY_ERROR);
-    await expect(
-      workbenchTask.recordMetric({
-        type: "real_task_confirmed",
-        requestId: validRequestId,
-        environment: "ready",
-        interactiveAtMs: 100,
-        confirmedAtMs: 250,
-      }),
-    ).rejects.toThrow(NATIVE_ONLY_ERROR);
+    const assertAllRejected = async (port: typeof workbenchTask) => {
+      await expect(port.getSource()).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(
+        port.submitTask({
+          requestId: validRequestId,
+          promptText: "你好",
+          sourceRevision: "rev-1",
+          explicitUserDispatch: true,
+        }),
+      ).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(port.lookupResult(validRequestId)).rejects.toThrow(
+        NATIVE_ONLY_ERROR,
+      );
+      await expect(port.getDraft()).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(
+        port.saveDraft({ expectedRevision: null, draft: validDraft }),
+      ).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(port.clearDraft({ expectedRevision: null })).rejects.toThrow(
+        NATIVE_ONLY_ERROR,
+      );
+      await expect(
+        port.recordMetric({
+          type: "real_task_confirmed",
+          requestId: validRequestId,
+          environment: "ready",
+          interactiveAtMs: 100,
+          confirmedAtMs: 250,
+        }),
+      ).rejects.toThrow(NATIVE_ONLY_ERROR);
 
-    await expect(workbenchTask.selectionRewrite.read()).rejects.toThrow(
-      NATIVE_ONLY_ERROR,
+      await expect(port.selectionRewrite.read()).rejects.toThrow(
+        NATIVE_ONLY_ERROR,
+      );
+      await expect(
+        port.selectionRewrite.save({
+          text: "正文",
+          documentRevision: 0,
+        }),
+      ).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(
+        port.selectionRewrite.prepare({
+          text: "正文",
+          documentRevision: 0,
+          start: 0,
+          end: 2,
+        }),
+      ).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(
+        port.selectionRewrite.generate({
+          draftId: "draft-1",
+          draftVersion: 1,
+          documentRevision: 0,
+          start: 0,
+          end: 2,
+        }),
+      ).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(
+        port.selectionRewrite.replace({
+          draftId: "draft-1",
+          draftVersion: 1,
+          documentRevision: 0,
+          start: 0,
+          end: 2,
+          actionId: validRequestId,
+        }),
+      ).rejects.toThrow(NATIVE_ONLY_ERROR);
+      await expect(
+        port.selectionRewrite.undo({
+          documentRevision: 1,
+          actionId: validRequestId,
+          replaceActionId: "33333333-3333-4333-8333-333333333333",
+        }),
+      ).rejects.toThrow(NATIVE_ONLY_ERROR);
+    };
+
+    await assertAllRejected(workbenchTask);
+    await assertAllRejected(workbenchTask.forProject(validProjectScope));
+    expect(() => workbenchTask.forProject("")).toThrow("unsafe_input");
+    expect(() => workbenchTask.forProject("not-a-uuid")).toThrow(
+      "unsafe_input",
     );
-    await expect(
-      workbenchTask.selectionRewrite.save({
-        text: "正文",
-        documentRevision: 0,
-      }),
-    ).rejects.toThrow(NATIVE_ONLY_ERROR);
-    await expect(
-      workbenchTask.selectionRewrite.prepare({
-        text: "正文",
-        documentRevision: 0,
-        start: 0,
-        end: 2,
-      }),
-    ).rejects.toThrow(NATIVE_ONLY_ERROR);
-    await expect(
-      workbenchTask.selectionRewrite.generate({
-        draftId: "draft-1",
-        draftVersion: 1,
-        documentRevision: 0,
-        start: 0,
-        end: 2,
-      }),
-    ).rejects.toThrow(NATIVE_ONLY_ERROR);
-    await expect(
-      workbenchTask.selectionRewrite.replace({
-        draftId: "draft-1",
-        draftVersion: 1,
-        documentRevision: 0,
-        start: 0,
-        end: 2,
-        actionId: validRequestId,
-      }),
-    ).rejects.toThrow(NATIVE_ONLY_ERROR);
-    await expect(
-      workbenchTask.selectionRewrite.undo({
-        documentRevision: 1,
-        actionId: validRequestId,
-        replaceActionId: "33333333-3333-4333-8333-333333333333",
-      }),
-    ).rejects.toThrow(NATIVE_ONLY_ERROR);
   });
 });
 
@@ -158,11 +176,17 @@ describe("workbenchTask native Tauri port contract", () => {
     invoke.mockReset();
   });
 
-  it("wires workbenchTask into createTauriFeaturePorts()", async () => {
-    invoke.mockResolvedValueOnce(null);
+  it("wires workbenchTask into createTauriFeaturePorts() including forProject scoping", async () => {
+    invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
     const ports = createTauriFeaturePorts();
     await expect(ports.workbenchTask.getSource()).resolves.toBeNull();
-    expect(invoke.mock.calls).toEqual([["get_workbench_source"]]);
+    await expect(
+      ports.workbenchTask.forProject(validProjectScope).getSource(),
+    ).resolves.toBeNull();
+    expect(invoke.mock.calls).toEqual([
+      ["get_workbench_source"],
+      ["get_workbench_source", { scope: validProjectScope }],
+    ]);
   });
 
   describe("get_workbench_source", () => {
@@ -313,7 +337,14 @@ describe("workbenchTask native Tauri port contract", () => {
       };
 
       invoke.mockRejectedValueOnce("failed: /Users/alice/secret/key");
-      await expect(port.submitTask(request)).rejects.toBe("failed");
+      await expect(port.submitTask(request)).rejects.toBe(
+        "pending_verification",
+      );
+
+      invoke.mockRejectedValueOnce(new Error("IPC channel disconnected"));
+      await expect(port.submitTask(request)).rejects.toBe(
+        "pending_verification",
+      );
 
       invoke.mockResolvedValueOnce({ ...validCompleted, status: "pending" });
       await expect(port.submitTask(request)).rejects.toBe("invalid_result");
@@ -323,52 +354,190 @@ describe("workbenchTask native Tauri port contract", () => {
     });
   });
 
-  describe("draft commands", () => {
-    it("invokes get/save/clear with exact static names and parses DTOs", async () => {
+  describe("get_workbench_result", () => {
+    it("invokes get_workbench_result with { request: { requestId } } and returns result or null", async () => {
       const port = createWorkbenchTaskPort();
-      invoke
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce(validDraft)
-        .mockResolvedValueOnce(validDraft)
-        .mockResolvedValueOnce(null);
+      invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(validCompleted);
 
-      await expect(port.getDraft()).resolves.toBeNull();
-      await expect(port.saveDraft(validDraft)).resolves.toEqual(validDraft);
-      await expect(port.getDraft()).resolves.toEqual(validDraft);
-      await expect(port.clearDraft()).resolves.toBeNull();
+      await expect(port.lookupResult(validRequestId)).resolves.toBeNull();
+      const found = await port.lookupResult(validRequestId);
+      expect(found).toEqual(validCompleted);
+      expect(found).not.toBe(validCompleted);
 
       expect(invoke.mock.calls).toEqual([
-        ["get_workbench_draft"],
-        ["save_workbench_draft", { request: validDraft }],
-        ["get_workbench_draft"],
-        ["clear_workbench_draft"],
+        ["get_workbench_result", { request: { requestId: validRequestId } }],
+        ["get_workbench_result", { request: { requestId: validRequestId } }],
       ]);
     });
 
-    it("rejects malformed draft wire payloads and invalid saveDraft inputs", async () => {
+    it("rejects non-UUID requestId before invoke, sanitizes command errors, and rejects malformed results", async () => {
+      const port = createWorkbenchTaskPort();
+      await expect(port.lookupResult("")).rejects.toBe("unsafe_input");
+      await expect(port.lookupResult("not-a-uuid")).rejects.toBe(
+        "unsafe_input",
+      );
+      expect(invoke).not.toHaveBeenCalled();
+
+      invoke.mockRejectedValueOnce("storage");
+      await expect(port.lookupResult(validRequestId)).rejects.toBe("storage");
+
+      invoke.mockRejectedValueOnce(
+        new Error("SQLITE_BUSY /Users/alice/private.db"),
+      );
+      await expect(port.lookupResult(validRequestId)).rejects.toBe("failed");
+
+      invoke.mockResolvedValueOnce(undefined);
+      await expect(port.lookupResult(validRequestId)).rejects.toBe(
+        "invalid_result",
+      );
+
+      invoke.mockResolvedValueOnce({ ...validCompleted, status: "pending" });
+      await expect(port.lookupResult(validRequestId)).rejects.toBe(
+        "invalid_result",
+      );
+
+      invoke.mockResolvedValueOnce({
+        ...validCompleted,
+        extraField: "untrusted",
+      });
+      await expect(port.lookupResult(validRequestId)).rejects.toBe(
+        "invalid_result",
+      );
+    });
+  });
+
+  describe("versioned draft commands", () => {
+    it("invokes get/save/clear with versioned envelopes and parses strict revision contracts", async () => {
+      const port = createWorkbenchTaskPort();
+      const emptyInitial = { draft: null, revision: null };
+      const savedV1 = { draft: validDraft, revision: validDraftRev1 };
+      const clearedV2 = { draft: null, revision: validDraftRev2 };
+
+      invoke
+        .mockResolvedValueOnce(emptyInitial)
+        .mockResolvedValueOnce(savedV1)
+        .mockResolvedValueOnce(savedV1)
+        .mockResolvedValueOnce(savedV1)
+        .mockResolvedValueOnce(clearedV2)
+        .mockResolvedValueOnce(clearedV2);
+
+      await expect(port.getDraft()).resolves.toEqual(emptyInitial);
+      await expect(
+        port.saveDraft({ expectedRevision: null, draft: validDraft }),
+      ).resolves.toEqual(savedV1);
+      // Same-value save may retain the same UUID revision
+      await expect(
+        port.saveDraft({ expectedRevision: validDraftRev1, draft: validDraft }),
+      ).resolves.toEqual(savedV1);
+      await expect(port.getDraft()).resolves.toEqual(savedV1);
+      await expect(
+        port.clearDraft({ expectedRevision: validDraftRev1 }),
+      ).resolves.toEqual(clearedV2);
+      await expect(port.getDraft()).resolves.toEqual(clearedV2);
+
+      expect(invoke.mock.calls).toEqual([
+        ["get_workbench_draft"],
+        [
+          "save_workbench_draft",
+          { request: { expectedRevision: null, draft: validDraft } },
+        ],
+        [
+          "save_workbench_draft",
+          { request: { expectedRevision: validDraftRev1, draft: validDraft } },
+        ],
+        ["get_workbench_draft"],
+        [
+          "clear_workbench_draft",
+          { request: { expectedRevision: validDraftRev1 } },
+        ],
+        ["get_workbench_draft"],
+      ]);
+    });
+
+    it("rejects invalid expectedRevision inputs, malformed versioned draft wire payloads, and passes through stale", async () => {
       const port = createWorkbenchTaskPort();
       await expect(
         port.saveDraft({
-          content: "ok",
-          preferredAgentId:
-            "unknown-agent" as FirstUseDraftSnapshot["preferredAgentId"],
-          updatedAtMs: 100,
+          expectedRevision: "not-a-uuid",
+          draft: validDraft,
         }),
+      ).rejects.toBe("unsafe_input");
+      await expect(
+        port.saveDraft({
+          expectedRevision: null,
+          draft: {
+            content: "ok",
+            preferredAgentId:
+              "unknown-agent" as FirstUseDraftSnapshot["preferredAgentId"],
+            updatedAtMs: 100,
+          },
+        }),
+      ).rejects.toBe("unsafe_input");
+      await expect(
+        port.clearDraft({ expectedRevision: "not-a-uuid" }),
       ).rejects.toBe("unsafe_input");
       expect(invoke).not.toHaveBeenCalled();
 
-      invoke.mockResolvedValueOnce({
-        content: "x",
-        preferredAgentId: "fake",
-        updatedAtMs: 1,
-      });
+      // getDraft rejects non-envelope or non-null draft without UUID revision
+      invoke.mockResolvedValueOnce(null);
       await expect(port.getDraft()).rejects.toBe("storage");
 
-      invoke.mockResolvedValueOnce({ unexpected: true });
-      await expect(port.clearDraft()).rejects.toBe("storage");
+      invoke.mockResolvedValueOnce({ draft: validDraft, revision: null });
+      await expect(port.getDraft()).rejects.toBe("storage");
+
+      invoke.mockResolvedValueOnce({ draft: null, revision: "not-a-uuid" });
+      await expect(port.getDraft()).rejects.toBe("storage");
+
+      // saveDraft rejects null revision, null draft, or non-UUID revision
+      invoke.mockResolvedValueOnce({ draft: validDraft, revision: null });
+      await expect(
+        port.saveDraft({ expectedRevision: null, draft: validDraft }),
+      ).rejects.toBe("storage");
+
+      invoke.mockResolvedValueOnce({ draft: null, revision: validDraftRev1 });
+      await expect(
+        port.saveDraft({ expectedRevision: null, draft: validDraft }),
+      ).rejects.toBe("storage");
+
+      invoke.mockResolvedValueOnce({ draft: validDraft, revision: "bad-rev" });
+      await expect(
+        port.saveDraft({ expectedRevision: null, draft: validDraft }),
+      ).rejects.toBe("storage");
+
+      // clearDraft rejects non-null draft, null revision, or non-UUID revision
+      invoke.mockResolvedValueOnce({
+        draft: validDraft,
+        revision: validDraftRev2,
+      });
+      await expect(
+        port.clearDraft({ expectedRevision: validDraftRev1 }),
+      ).rejects.toBe("storage");
+
+      invoke.mockResolvedValueOnce({ draft: null, revision: null });
+      await expect(port.clearDraft({ expectedRevision: null })).rejects.toBe(
+        "storage",
+      );
+
+      invoke.mockResolvedValueOnce({ draft: null, revision: "bad-rev" });
+      await expect(
+        port.clearDraft({ expectedRevision: validDraftRev1 }),
+      ).rejects.toBe("storage");
+
+      // stale error code passes through; raw errors map to storage
+      invoke.mockRejectedValueOnce("stale");
+      await expect(
+        port.saveDraft({ expectedRevision: validDraftRev1, draft: validDraft }),
+      ).rejects.toBe("stale");
+
+      invoke.mockRejectedValueOnce("stale");
+      await expect(
+        port.clearDraft({ expectedRevision: validDraftRev1 }),
+      ).rejects.toBe("stale");
 
       invoke.mockRejectedValueOnce(new Error("SQLITE_FULL /private/path"));
-      await expect(port.saveDraft(validDraft)).rejects.toBe("storage");
+      await expect(
+        port.saveDraft({ expectedRevision: null, draft: validDraft }),
+      ).rejects.toBe("storage");
     });
   });
 
@@ -550,6 +719,180 @@ describe("workbenchTask native Tauri port contract", () => {
         }),
       ).rejects.toBe("invalid_selection");
       expect(invoke).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("project-scoped port binding (#511)", () => {
+    it("binds top-level scope across all 13 invokes via createWorkbenchTaskPort(scope) and forProject(scope) while keeping unscoped calls untouched", async () => {
+      const unscoped = createWorkbenchTaskPort();
+      const scoped = unscoped.forProject(validProjectScope);
+      const scopedDirect = createWorkbenchTaskPort(validProjectScopeB);
+
+      const submitReq: WorkbenchTaskSubmitRequest = {
+        requestId: validRequestId,
+        promptText: "项目任务",
+        sourceRevision: "src-rev-1",
+        explicitUserDispatch: true,
+      };
+      const saveDraftReq = {
+        expectedRevision: null,
+        draft: validDraft,
+      };
+      const clearDraftReq = { expectedRevision: validDraftRev1 };
+      const metricReq: WorkbenchRealTaskConfirmedMetricRequest = {
+        type: "real_task_confirmed",
+        requestId: validRequestId,
+        environment: "ready",
+        interactiveAtMs: 1_000,
+        confirmedAtMs: 2_000,
+      };
+      const saveRewriteReq: SaveRequest = {
+        text: "前🙂原文后",
+        documentRevision: 1,
+      };
+      const prepareReq: SelectionRequest = {
+        text: "前🙂原文后",
+        documentRevision: 2,
+        start: 1,
+        end: 5,
+      };
+      const generateReq: ConfirmRequest = {
+        draftId: "draft-1",
+        draftVersion: 1,
+        documentRevision: 2,
+        start: 1,
+        end: 5,
+      };
+      const replaceReq: ReplaceRequest = {
+        ...generateReq,
+        actionId: validRequestId,
+      };
+      const undoReq: UndoRequest = {
+        documentRevision: 3,
+        actionId: "44444444-4444-4444-8444-444444444444",
+        replaceActionId: validRequestId,
+      };
+
+      invoke
+        .mockResolvedValueOnce(validSource)
+        .mockResolvedValueOnce(validCompleted)
+        .mockResolvedValueOnce(validCompleted)
+        .mockResolvedValueOnce({ draft: validDraft, revision: validDraftRev1 })
+        .mockResolvedValueOnce({ draft: validDraft, revision: validDraftRev1 })
+        .mockResolvedValueOnce({ draft: null, revision: validDraftRev2 })
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(validSnapshot)
+        .mockResolvedValueOnce(validSnapshot)
+        .mockResolvedValueOnce(validReview)
+        .mockResolvedValueOnce(validSnapshot)
+        .mockResolvedValueOnce(validSnapshot)
+        .mockResolvedValueOnce(validSnapshot);
+
+      await scoped.getSource();
+      await scoped.submitTask(submitReq);
+      await scoped.lookupResult(validRequestId);
+      await scoped.getDraft();
+      await scoped.saveDraft(saveDraftReq);
+      await scoped.clearDraft(clearDraftReq);
+      await scoped.recordMetric(metricReq);
+      await scoped.selectionRewrite.read();
+      await scoped.selectionRewrite.save(saveRewriteReq);
+      await scoped.selectionRewrite.prepare(prepareReq);
+      await scoped.selectionRewrite.generate(generateReq);
+      await scoped.selectionRewrite.replace(replaceReq);
+      await scoped.selectionRewrite.undo(undoReq);
+
+      expect(invoke.mock.calls).toEqual([
+        ["get_workbench_source", { scope: validProjectScope }],
+        [
+          "submit_workbench_task",
+          { scope: validProjectScope, request: submitReq },
+        ],
+        [
+          "get_workbench_result",
+          {
+            scope: validProjectScope,
+            request: { requestId: validRequestId },
+          },
+        ],
+        ["get_workbench_draft", { scope: validProjectScope }],
+        [
+          "save_workbench_draft",
+          { scope: validProjectScope, request: saveDraftReq },
+        ],
+        [
+          "clear_workbench_draft",
+          { scope: validProjectScope, request: clearDraftReq },
+        ],
+        [
+          "record_workbench_metric",
+          { scope: validProjectScope, request: metricReq },
+        ],
+        ["get_selection_rewrite", { scope: validProjectScope }],
+        [
+          "save_selection_rewrite",
+          { scope: validProjectScope, request: saveRewriteReq },
+        ],
+        [
+          "prepare_selection_rewrite",
+          { scope: validProjectScope, request: prepareReq },
+        ],
+        [
+          "generate_selection_rewrite",
+          { scope: validProjectScope, request: generateReq },
+        ],
+        [
+          "replace_selection_rewrite",
+          { scope: validProjectScope, request: replaceReq },
+        ],
+        [
+          "undo_selection_rewrite",
+          { scope: validProjectScope, request: undoReq },
+        ],
+      ]);
+
+      // Unscoped port remains completely unaffected (no scope or undefined arg)
+      invoke.mockClear();
+      invoke
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(validSource);
+      await unscoped.getSource();
+      await unscoped.lookupResult(validRequestId);
+      await scopedDirect.getSource();
+
+      expect(invoke.mock.calls).toEqual([
+        ["get_workbench_source"],
+        ["get_workbench_result", { request: { requestId: validRequestId } }],
+        ["get_workbench_source", { scope: validProjectScopeB }],
+      ]);
+      expect(invoke.mock.calls[0]).toHaveLength(1);
+      expect("scope" in (invoke.mock.calls[1]?.[1] as object)).toBe(false);
+    });
+
+    it("rejects empty or non-UUID project scopes without calling invoke and allows rebinding via forProject", async () => {
+      const unscoped = createWorkbenchTaskPort();
+      expect(() => createWorkbenchTaskPort("")).toThrow("unsafe_input");
+      expect(() => createWorkbenchTaskPort("   ")).toThrow("unsafe_input");
+      expect(() => createWorkbenchTaskPort("project-1")).toThrow(
+        "unsafe_input",
+      );
+      expect(() => unscoped.forProject("")).toThrow("unsafe_input");
+      expect(() => unscoped.forProject("project-1")).toThrow("unsafe_input");
+      expect(() => unscoped.forProject(undefined as unknown as string)).toThrow(
+        "unsafe_input",
+      );
+      expect(invoke).not.toHaveBeenCalled();
+
+      const scopedA = unscoped.forProject(validProjectScope);
+      const scopedB = scopedA.forProject(validProjectScopeB);
+      invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      await scopedA.getSource();
+      await scopedB.getSource();
+      expect(invoke.mock.calls).toEqual([
+        ["get_workbench_source", { scope: validProjectScope }],
+        ["get_workbench_source", { scope: validProjectScopeB }],
+      ]);
     });
   });
 });

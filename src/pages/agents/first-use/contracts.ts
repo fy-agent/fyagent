@@ -28,10 +28,16 @@ export {
   type FirstUseTaskDeliveryRequest,
   type FirstUseTaskDeliveryResult,
   type SelectionRewriteHostProps,
+  type WorkbenchDraftClearRequest,
+  type WorkbenchDraftClearResult,
+  type WorkbenchDraftRecord,
+  type WorkbenchDraftSaveRequest,
+  type WorkbenchDraftSaveResult,
   type WorkbenchRealTaskConfirmedMetricRequest,
   type WorkbenchSourceBillingSource,
   type WorkbenchSourceSummary,
   type WorkbenchTaskCompletedResult,
+  type WorkbenchTaskLookupRequest,
   type WorkbenchTaskSubmitRequest,
 } from "../../../shared/features/workbench-task";
 
