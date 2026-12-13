@@ -186,8 +186,9 @@ export function createAssignmentWrites(): Pick<
 export async function submitMatrix(
   targetId: AssignmentKind,
   operations: BatchToggleOperation[],
+  operationId?: string,
 ) {
-  const result = await submit(targetId, operations);
+  const result = await submit(targetId, operations, operationId);
   if (result.state === "unchanged") return { snapshotId: null };
   if (result.state === "confirmed" && result.snapshotId)
     return { snapshotId: result.snapshotId };

@@ -1,3 +1,4 @@
+import { assignmentRequest } from "./assignment-request";
 import { SKILL_TARGET_IDS, type SkillTargetId } from "./directory";
 import {
   countHiddenSelectedItems,
@@ -2193,38 +2194,13 @@ export async function executeBatchAssignmentWithSnapshot(
       );
     }
 
-    const expectedIdentities: Record<string, Record<string, unknown>> = {};
-    const expectedVersions: Record<string, string> = {};
-    for (const item of toMutate) {
-      const current = currentById.get(item.id);
-      if (current?.version !== undefined) {
-        expectedVersions[item.id] = current.version;
-      }
-      if (!current?.identity) continue;
-      try {
-        const parsed = JSON.parse(current.identity);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          expectedIdentities[item.id] = parsed as Record<string, unknown>;
-        }
-      } catch {
-        // Non-JSON identity strings remain validated on client readback.
-      }
-    }
-
     try {
-      const response = await mutateBatch({
-        ids: toMutate.map((item) => item.id),
-        target: plan.target,
-        enabled: plan.enabled,
-        ...(Object.keys(expectedIdentities).length > 0
-          ? { expectedIdentities }
-          : {}),
-        ...(Object.keys(expectedVersions).length > 0
-          ? { expectedVersions }
-          : {}),
-        ...(plan.operationId ? { operationId: plan.operationId } : {}),
-        ...(plan.preconfigureOnly ? { preconfigureOnly: true } : {}),
-      });
+      const response = await mutateBatch(
+        assignmentRequest({
+          ...plan,
+          items: toMutate.map((item) => currentById.get(item.id) ?? item),
+        }),
+      );
       responseContractVersion = response?.contractVersion;
       const requestedOperationId =
         typeof plan.operationId === "string" && plan.operationId.length > 0

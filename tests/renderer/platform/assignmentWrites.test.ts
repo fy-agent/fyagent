@@ -226,3 +226,84 @@ it("checks a no-op selection without applying or journaling any rows", async () 
     ),
   ).toBe(true);
 });
+
+const pending = {
+  operationId,
+  targetId: "mcp.bulk",
+  preconfigureOnly: false,
+  state: "confirmed",
+  snapshotId,
+  operations: [
+    { id: "a", target: "claude", enabled: false },
+    { id: "a", target: "codex", enabled: true },
+  ],
+};
+it("discovers the same resource under two matrix targets after a restart and acknowledges only the bound operation", async () => {
+  const port = createChangeSnapshotsPort();
+  invoke
+    .mockResolvedValueOnce([pending])
+    .mockResolvedValueOnce({ operationId, acknowledged: true });
+  await expect(port.pendingAssignments("mcp")).resolves.toEqual([pending]);
+  await port.acknowledgeAssignment(operationId);
+  expect(invoke.mock.calls).toEqual([
+    ["list_pending_assignments", { kind: "mcp" }],
+    ["acknowledge_assignment", { operationId }],
+  ]);
+});
+it("preserves the caller operation ID when both matrix replies are lost", async () => {
+  invoke.mockImplementation(async (command, payload) => {
+    if (command === "preview_assignment_write")
+      return { ...preview, operationId: payload.request.operationId };
+    throw new Error("lost");
+  });
+  await expect(
+    createChangeSnapshotsPort().batchToggleMcpApp({
+      operationId,
+      operations: [{ id: "a", target: "codex", enabled: true }],
+    }),
+  ).rejects.toThrow();
+  expect(invoke.mock.calls[0][1].request.operationId).toBe(operationId);
+  expect(invoke.mock.calls[2]).toEqual([
+    "get_write_operation_receipt",
+    { operationId },
+  ]);
+});
+it.each(
+  [
+    [pending, pending],
+    [
+      {
+        ...pending,
+        operations: [pending.operations[0], pending.operations[0]],
+      },
+    ],
+    [
+      {
+        ...pending,
+        operations: [{ ...pending.operations[0], target: "future" }],
+      },
+    ],
+    [
+      {
+        ...pending,
+        operations: [{ ...pending.operations[0], expectedIdentity: {} }],
+      },
+    ],
+    [{ ...pending, targetId: "skill.bulk" }],
+    [{ ...pending, snapshotId: null }],
+    [{ ...pending, state: "conflict" }],
+    [{ ...pending, operationId: "bad" }],
+  ].map((rows) => ({ rows })),
+)("rejects a contradictory pending list %#", async ({ rows }) => {
+  invoke.mockResolvedValueOnce(rows);
+  await expect(
+    createChangeSnapshotsPort().pendingAssignments("mcp"),
+  ).rejects.toThrow();
+});
+it("rejects acknowledgements for another operation and invalid keys", async () => {
+  invoke.mockResolvedValueOnce({ operationId: snapshotId, acknowledged: true });
+  const port = createChangeSnapshotsPort();
+  await expect(port.acknowledgeAssignment(operationId)).rejects.toThrow();
+  await expect(port.acknowledgeAssignment("bad")).rejects.toThrow();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
