@@ -58,6 +58,24 @@ impl PendingMigration {
 }
 
 impl LocalEncryptedVaultBackend {
+    /// The business database can be restored independently. Only advertise
+    /// migrations for exact entries in this unlocked, authenticated revision.
+    /// Reading the index neither decrypts individual values nor extends idle time.
+    pub(crate) fn migration_inventory(
+        &self,
+        expected_revision: u64,
+    ) -> Result<(Option<PendingMigration>, Vec<VaultBinding>), VaultError> {
+        let mut s = self.state();
+        let txn = self.transaction(&mut s)?;
+        s.key()?;
+        if txn.revision() != expected_revision {
+            return Err(VaultError::Stale);
+        }
+        let doc = txn.document.ok_or(VaultError::Missing)?;
+        let bindings = doc.bindings();
+        Ok((doc.migration, bindings))
+    }
+
     pub(crate) fn pending_migration(&self) -> Result<Option<PendingMigration>, VaultError> {
         let mut s = self.state();
         let txn = self.transaction(&mut s)?;

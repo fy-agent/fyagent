@@ -176,7 +176,8 @@ fn overview(db: &Database, reset: Option<Reset>) -> Result<VaultOverview, E> {
     let mut rows = connections(db)?;
     let mut pending_migration = None;
     if vault.state == VaultState::Unlocked {
-        if let Some(pending) = stores.local.pending_migration()? {
+        let (pending, bindings) = stores.local.migration_inventory(vault.revision)?;
+        if let Some(pending) = pending {
             let (c,_)=rows.iter().find(|(_,r)|{
                 r.handle==pending.target && r.storage.is_none() ||
                 matches!(&r.storage,Some(CredentialStorage::Local(b)) if b==&pending.binding)
@@ -190,8 +191,9 @@ fn overview(db: &Database, reset: Option<Reset>) -> Result<VaultOverview, E> {
         for (c, r) in &mut rows {
             c.can_migrate = pending_migration.is_none()
                 && r.status == "ready"
-                && c.storage == "localVault"
-                && native == NativeState::Ready;
+                && native == NativeState::Ready
+                && matches!(&r.storage,Some(CredentialStorage::Local(binding))
+                    if binding.purpose()==SecretPurpose::CodexApiKey && bindings.contains(binding));
         }
     }
     #[cfg(any(test, target_os = "macos"))]
