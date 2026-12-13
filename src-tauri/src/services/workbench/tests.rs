@@ -5,7 +5,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 
-fn workspace(url: &str) -> Workspace {
+pub(super) fn workspace(url: &str) -> Workspace {
     let path = get_app_config_dir();
     assert!(path.starts_with(std::env::var_os("FYAGENT_TEST_HOME").unwrap()));
     std::fs::create_dir_all(path).unwrap();
@@ -580,4 +580,35 @@ fn project511_route_rotation_preserves_local_drafts_but_rejects_old_scope() {
     assert!(b.verify_scope(None).is_err());
     assert!(b.verify_scope(a.scope).is_err());
     assert_eq!(host.draft(&b).unwrap().draft.unwrap().content, "local");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn task510_restart_must_not_send_a_new_request_while_review_is_pending() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let ctx = workspace(&url);
+    let source = ctx.source().unwrap().unwrap().selection().revision;
+    let id = Uuid::new_v4();
+    let submit = |ctx: &Workspace, id| {
+        ctx.submit(
+            main_focus(),
+            Submission {
+                request_id: id,
+                prompt_text: "incomplete".into(),
+                source_revision: source.clone(),
+                explicit_user_dispatch: true,
+            },
+        )
+    };
+    assert!(matches!(submit(&ctx, id), Err(PendingVerification)));
+    assert!(seen.try_recv().is_ok());
+    let reopened = Workspace::open(ctx.db.clone()).unwrap();
+    let retry = submit(&reopened, Uuid::new_v4());
+    assert!(
+        seen.try_recv().is_err(),
+        "unresolved send was dispatched again on restart"
+    );
+    assert!(matches!(retry, Err(Stale)));
 }

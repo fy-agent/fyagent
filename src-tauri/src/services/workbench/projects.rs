@@ -352,3 +352,58 @@ impl Workspace {
         serde_json::to_vec_pretty(&state.view(self, true)?).map_err(|_| Storage)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[serial_test::serial]
+    fn project511_keep_history_exportable_when_recent_items_overflow() {
+        let root = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(root.path());
+        let ctx = super::super::tests::workspace("https://primary.invalid");
+        let mut state = ctx.read_state().unwrap();
+        for i in 0..2002 {
+            state.outcomes.push(Outcome {
+                id: Uuid::new_v4(),
+                stamp: Uuid::new_v4(),
+                rewrite: false,
+                completed: i >= 501,
+                failed: false,
+                at: now() - i,
+            });
+        }
+        let v = state.view(&ctx, false).unwrap();
+        assert_eq!(v["current"]["items"].as_array().unwrap().len(), 2000);
+        assert_eq!(v["current"]["pendingItems"].as_array().unwrap().len(), 500);
+        assert_eq!(v["historyTruncated"], true);
+        let export = state.view(&ctx, true).unwrap();
+        assert_eq!(export["items"].as_array().unwrap().len(), 2002);
+        assert_eq!(export["pendingItems"].as_array().unwrap().len(), 501);
+    }
+    #[test]
+    #[serial_test::serial]
+    fn project511_full_catalog_never_commits_an_unreadable_project() {
+        let root = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(root.path());
+        let ctx = super::super::tests::workspace("https://primary.invalid");
+        let mut state = ctx.read_state().unwrap();
+        for i in 1..500 {
+            state.book.value.projects.push(Row {
+                id: Uuid::new_v4(),
+                name: format!("项目{i}"),
+                ..Default::default()
+            });
+        }
+        ctx.commit(state).unwrap();
+        let before = ctx.read_state().unwrap();
+        let res = ctx.create(Create {
+            name: "501".into(),
+            request_id: Uuid::new_v4(),
+            scope: ctx.scope,
+            revision: before.revision,
+        });
+        assert!(res.is_err());
+        assert_eq!(ctx.read_state().unwrap().book.stamp, before.book.stamp);
+    }
+}
