@@ -647,7 +647,7 @@
   word-break: break-word;
 }
 .fy-control-dialog-description {
-  margin: 8px 0 0;
+  margin: var(--fy-space-sm) 0 0;
   color: var(--fy-text-secondary);
   font-size: var(--fy-font-control);
   line-height: var(--fy-line-body);
@@ -708,7 +708,13 @@
     padding: 10px 14px 8px 16px;
   }
   .fy-control-dialog-heading {
-    max-height: calc(var(--fy-font-dialog-title) * var(--fy-line-heading) * 3);
+    --fy-short-heading-limit: calc(
+      var(--fy-font-dialog-title) * var(--fy-line-heading) * 3
+    );
+    max-height: var(--fy-short-heading-limit);
+  }
+  .fy-control-dialog-heading:has(> .fy-control-dialog-description) {
+    max-height: calc(var(--fy-short-heading-limit) + var(--fy-space-sm));
   }
   .fy-control-dialog-content {
     padding-bottom: 10px;

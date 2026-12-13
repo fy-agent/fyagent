@@ -155,3 +155,26 @@ it("defines read-only, disabled, invalid, focus-visible, high-contrast, and redu
   expect(globalsCss).toContain("caret-color");
   expect(tokensCss).toContain("prefers-contrast: more");
 });
+
+it("reserves the title-to-description gap in short dialogs without expanding title-only headers", () => {
+  const controls = postcss.parse(
+    fs.readFileSync("src/app/styles/controls.css", "utf8"),
+  );
+  const limits = new Map<string, string>();
+  controls.walkAtRules("media", (rule) => {
+    if (rule.params !== "(max-height: 420px)") return;
+    rule.walkRules((heading) => {
+      heading.walkDecls("max-height", (decl) => {
+        limits.set(heading.selector, decl.value);
+      });
+    });
+  });
+  const heading = ".fy-control-dialog-heading";
+  const titleOnly = limits.get(heading);
+  const described = limits.get(
+    heading + ":has(> .fy-control-dialog-description)",
+  );
+  expect(titleOnly).toBeDefined();
+  expect(described).toContain("var(--fy-space-sm)");
+  expect(described).toContain(titleOnly);
+});
