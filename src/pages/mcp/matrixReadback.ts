@@ -163,7 +163,16 @@ export async function verifyExtendedMatrixValue(
     reason,
     verifyOnly: true,
   });
-  if (item.id !== itemId || Boolean(item.apps[target]) !== enabled) {
+  if (item.id !== itemId) {
+    return failure("分配状态已变化。请移除这项草稿，核对后重新选择。");
+  }
+  const observedFlag = Object.prototype.hasOwnProperty.call(item.apps, target)
+    ? item.apps[target]
+    : undefined;
+  if (typeof observedFlag !== "boolean") {
+    return failure("缺少目标分配状态，未能确认结果。请刷新后再核对。");
+  }
+  if (observedFlag !== enabled) {
     return failure("分配状态已变化。请移除这项草稿，核对后重新选择。");
   }
   const args = assignmentRequest({

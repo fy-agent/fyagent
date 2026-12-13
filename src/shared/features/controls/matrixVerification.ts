@@ -39,8 +39,19 @@ export async function verifyMatrixValue(
   );
   if (!installed.length)
     return { ...installationFailures[0], verifyOnly: true };
-  if (item.id !== itemId || Boolean(item.apps[target]) !== enabled)
+  if (item.id !== itemId)
     return failure("分配状态已变化。请移除这项草稿，核对后重新选择。");
+  if (kind === "mcp.bulk") {
+    const observedFlag = Object.prototype.hasOwnProperty.call(item.apps, target)
+      ? item.apps[target]
+      : undefined;
+    if (typeof observedFlag !== "boolean")
+      return failure("缺少目标分配状态，未能确认结果。请刷新后再核对。");
+    if (observedFlag !== enabled)
+      return failure("分配状态已变化。请移除这项草稿，核对后重新选择。");
+  } else if (Boolean(item.apps[target]) !== enabled) {
+    return failure("分配状态已变化。请移除这项草稿，核对后重新选择。");
+  }
   const args = assignmentRequest({ target, enabled, items: [item] });
   if (args.expectedIdentities?.[itemId]?.id !== itemId)
     return failure("无法核对资源身份。请刷新后再核对。");
