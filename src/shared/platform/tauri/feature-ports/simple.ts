@@ -1,3 +1,4 @@
+import { writeConfig } from "./configWrites";
 import { invoke } from "@tauri-apps/api/core";
 
 import type { FeaturePorts } from "../../../features/ports";
@@ -250,8 +251,15 @@ export function createSimpleFeaturePorts(): Pick<
     mcp: {
       getAll: async () =>
         parseMcpSourceMetadata(await invoke<McpServersMap>("get_mcp_servers")),
-      upsert: (server) => invoke("upsert_mcp_server", { server }),
-      delete: (id) => invoke("delete_mcp_server", { id }),
+      upsert: async (server) => {
+        await writeConfig("mcp.upsert", { server }, (write) =>
+          invoke<unknown>("upsert_mcp_server", { server, write }),
+        );
+      },
+      delete: (id) =>
+        writeConfig("mcp.delete", { id }, (write) =>
+          invoke<unknown>("delete_mcp_server", { id, write }),
+        ),
       toggleApp: (serverId, app, enabled) =>
         invoke("toggle_mcp_app", { serverId, app, enabled }),
       importFromApps: async (selection) => {

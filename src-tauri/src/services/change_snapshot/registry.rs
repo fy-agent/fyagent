@@ -198,6 +198,8 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     write("cancel_change_job", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
     write("get_change_job", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
     write("list_recoverable_change_jobs", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
+    read_only("preview_user_config_write"),
+    read_only("get_write_operation_receipt"),
     read_only("list_change_snapshots"),
     read_only("preview_legacy_snapshot_cleanup"),
     write("confirm_legacy_snapshot_cleanup", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),

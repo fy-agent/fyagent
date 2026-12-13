@@ -7,6 +7,32 @@ use crate::store::AppState;
 use tauri::{AppHandle, Manager};
 
 #[tauri::command]
+pub(crate) async fn preview_user_config_write(
+    app_handle: AppHandle,
+    request: change_snapshot::config_write::UserConfigWrite,
+) -> Result<change_snapshot::receipts::WriteRequest, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.try_state::<AppState>().ok_or("应用状态不可用")?;
+        change_snapshot::config_write::preview_user_config_write(&state, request)
+            .map_err(|_| "无法核对当前配置，请刷新后重试".to_owned())
+    })
+    .await
+    .map_err(|_| "未能完成检查，尚未更改配置".to_owned())?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub(crate) async fn get_write_operation_receipt(
+    operation_id: String,
+) -> Result<Option<change_snapshot::receipts::OperationReceipt>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        change_snapshot::receipts::lookup_operation(&operation_id)
+    })
+    .await
+    .map_err(|_| "暂时无法核对结果，请勿重复提交".to_owned())?
+    .map_err(|_| "未能读取操作记录，请先核对当前配置".to_owned())
+}
+
+#[tauri::command]
 pub(crate) async fn preview_legacy_snapshot_cleanup(
 ) -> Result<change_snapshot::LegacyCleanupPreview, String> {
     tauri::async_runtime::spawn_blocking(change_snapshot::preview_legacy_cleanup)

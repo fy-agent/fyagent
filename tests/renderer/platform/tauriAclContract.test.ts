@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(221);
+    expect(renderer.commands.size).toBe(223);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -261,6 +261,8 @@ describe("Native ACL contract", () => {
     );
     expect(permissions.get("allow-change-snapshots")).toEqual(
       new Set([
+        "preview_user_config_write",
+        "get_write_operation_receipt",
         "list_change_snapshots",
         "undo_change_snapshot",
         "preview_legacy_snapshot_cleanup",

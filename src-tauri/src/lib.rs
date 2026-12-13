@@ -2101,6 +2101,8 @@ pub fn run() {
             commands::cancel_change_job,
             commands::get_change_job,
             commands::list_recoverable_change_jobs,
+            commands::preview_user_config_write,
+            commands::get_write_operation_receipt,
             commands::list_change_snapshots,
             commands::preview_legacy_snapshot_cleanup,
             commands::confirm_legacy_snapshot_cleanup,

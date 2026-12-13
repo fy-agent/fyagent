@@ -1,3 +1,4 @@
+import { writeConfig } from "./configWrites";
 import { invoke } from "@tauri-apps/api/core";
 
 import type { FeaturePorts } from "../../../features/ports";
@@ -298,23 +299,32 @@ export function createContentFeaturePorts(): Pick<
       upsert: async (app, prompt) => {
         const safeApp = assertPromptAppId(app);
         const safePrompt = assertManagedPrompt(prompt);
-        await invoke("upsert_prompt", {
+        const fields = {
           app: safeApp,
           id: safePrompt.id,
           prompt: safePrompt,
-        });
+        };
+        await writeConfig("prompt.upsert", fields, (write) =>
+          invoke<unknown>("upsert_prompt", { ...fields, write }),
+        );
       },
       delete: async (app, id) => {
-        await invoke("delete_prompt", {
+        const fields = {
           app: assertPromptAppId(app),
           id: assertPromptId(id),
-        });
+        };
+        await writeConfig("prompt.delete", fields, (write) =>
+          invoke<unknown>("delete_prompt", { ...fields, write }),
+        );
       },
       enable: async (app, id) => {
-        await invoke("enable_prompt", {
+        const fields = {
           app: assertPromptAppId(app),
           id: assertPromptId(id),
-        });
+        };
+        await writeConfig("prompt.enable", fields, (write) =>
+          invoke<unknown>("enable_prompt", { ...fields, write }),
+        );
       },
       importFromFile: async (app) =>
         parseImportedPromptId(
