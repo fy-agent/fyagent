@@ -175,13 +175,29 @@ pub(crate) fn inspect(
     target_provider_id: &str,
     target_base_url: &str,
 ) -> HeaderProjection {
+    inspect_origin(
+        db,
+        source.map(|(app, p)| (app, p.id.as_str(), Some(p))),
+        target,
+        target_provider_id,
+        target_base_url,
+    )
+}
+
+pub(crate) fn inspect_origin(
+    db: &Database,
+    source: Option<(BatchSetupTargetId, &str, Option<&Provider>)>,
+    target: BatchSetupTargetId,
+    target_provider_id: &str,
+    target_base_url: &str,
+) -> HeaderProjection {
     let mut from = match source {
-        Some((app, p)) => Facts::new(HeaderSide::Source, app.as_str(), &p.id),
+        Some((app, id, _)) => Facts::new(HeaderSide::Source, app.as_str(), id),
         None => Facts::new(HeaderSide::Source, "", ""),
     };
     let mut to = Facts::new(HeaderSide::Target, target.as_str(), target_provider_id);
     to.tags.push(store::fingerprint(&[target_base_url]));
-    let source_codex = matches!(source, Some((Codex, _)));
+    let source_codex = matches!(source, Some((Codex, _, _)));
     let store = if source_codex || target == Codex {
         match Store::observe() {
             Ok(store) => store,
@@ -200,12 +216,15 @@ pub(crate) fn inspect(
     };
     let ledger = store.as_ref().map(|s| &s.ledger);
     let mut same = false;
-    if let Some((app, provider)) = source {
-        if let Err(error) = read_provider(&mut from, db, ledger, app, &provider.id, Some(provider))
-        {
+    if let Some((app, id, provider)) = source {
+        if let Err(error) = read_provider(&mut from, db, ledger, app, id, provider) {
             from.fail(error.code);
         }
         if app == Codex && !from.rows.is_empty() {
+            let Some(provider) = provider else {
+                from.fail(HeaderCode::Stale);
+                return project(from, to, target, false);
+            };
             if let Ok((_, url)) = store::text(provider).and_then(codex::endpoint) {
                 if let Err(error) = require_origin(&url, target_base_url) {
                     from.fail(error.code);

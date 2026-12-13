@@ -838,7 +838,7 @@ pub async fn get_model_health_overview(
 pub async fn preview_clone_model_config(
     app_handle: tauri::AppHandle,
     request: crate::services::provider::CloneModelConfigRequest,
-) -> Result<crate::services::provider::BatchProviderPreviewResult, String> {
+) -> Result<crate::services::provider::BatchPreview, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle
             .try_state::<AppState>()
@@ -853,12 +853,13 @@ pub async fn preview_clone_model_config(
 pub async fn apply_clone_model_config(
     app_handle: tauri::AppHandle,
     request: crate::services::provider::CloneModelConfigRequest,
+    preview_id: String,
 ) -> Result<crate::services::provider::BatchProviderApplyResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle
             .try_state::<AppState>()
             .ok_or_else(|| "应用状态尚未就绪".to_string())?;
-        crate::services::provider::apply_clone_model_config(state.inner(), request)
+        crate::services::provider::apply_clone_model_config(state.inner(), request, &preview_id)
     })
     .await
     .map_err(|e| e.to_string())?

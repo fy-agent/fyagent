@@ -405,3 +405,34 @@ fn equal_public_rows_do_not_reuse_a_previous_registration_version() {
         assert_eq!(before.target_fingerprint, after.target_fingerprint);
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn only_the_validated_image_extension_is_codex_local() {
+    use crate::codex_config::{
+        CODEX_IMAGE_EXTENSION_HEADER as IMAGE, CODEX_IMAGE_EXTENSION_VALUE as MARKER,
+    };
+    fixture(|db, _| {
+        let path = crate::codex_config::get_codex_config_path();
+        for (headers, expected) in [
+            (format!("http_headers={{ '{IMAGE}'='{MARKER}' }}"), None),
+            (
+                format!("http_headers={{ '{IMAGE}'='other' }}"),
+                Some(HeaderCode::ExtensionConflict),
+            ),
+            (
+                format!("env_http_headers={{ '{IMAGE}'='{MARKER}' }}"),
+                Some(HeaderCode::ExtensionConflict),
+            ),
+            (
+                format!("http_headers={{ '{IMAGE}'='{MARKER}', 'X-Route'='other' }}"),
+                Some(HeaderCode::ExternalConflict),
+            ),
+        ] {
+            put_live(&path, &format!("model_provider='custom'\n[model_providers.custom]\nbase_url='{ENDPOINT}'\n{headers}"));
+            let result = inspect(db, None, Codex, ID, ENDPOINT);
+            assert_eq!(result.summary.blocker, expected);
+            assert_eq!(result.can_write_direct(), expected.is_none());
+        }
+    });
+}

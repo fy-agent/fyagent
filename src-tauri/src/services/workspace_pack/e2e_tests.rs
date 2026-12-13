@@ -223,13 +223,50 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
     };
     let clone_preview =
         preview_clone_model_config(&state, clone_req.clone()).expect("preview clone");
-    assert_eq!(clone_preview.items.len(), 2);
+    assert_eq!(clone_preview.preview.items.len(), 2);
+    for item in &clone_preview.preview.items {
+        assert!(
+            item.ready,
+            "preview {:?}: {:?}, {:?}",
+            item.target,
+            item.warning,
+            item.headers.as_ref()
+        );
+    }
 
-    let clone_apply = apply_clone_model_config(&state, clone_req).expect("apply clone");
-    assert!(clone_apply
+    // A manual edit on one client invalidates that destination alone.
+    let opencode = home.path().join(".config/opencode/opencode.json");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::write(&opencode, r#"{"theme":"some-user-theme"}"#).unwrap();
+    let partial =
+        apply_clone_model_config(&state, clone_req.clone(), &clone_preview.preview_id).unwrap();
+    assert_eq!(partial.outcomes[0].status, BatchTargetStatus::Failed);
+    assert_eq!(
+        fs::read_to_string(&opencode).unwrap(),
+        r#"{"theme":"some-user-theme"}"#
+    );
+    assert_eq!(partial.outcomes[1].status, BatchTargetStatus::Applied);
+    let mut retry = clone_req.clone();
+    retry.destination_targets.truncate(1);
+    let clone_preview = preview_clone_model_config(&state, retry.clone()).unwrap();
+    let clone_apply = apply_clone_model_config(&state, retry.clone(), &clone_preview.preview_id)
+        .expect("apply clone");
+    for item in &clone_apply.outcomes {
+        assert_eq!(
+            item.status,
+            BatchTargetStatus::Applied,
+            "apply {:?}: {:?}, {:?}",
+            item.target,
+            item.receipt.stage,
+            item.receipt.outcome
+        );
+    }
+    let replay =
+        apply_clone_model_config(&state, retry.clone(), &clone_preview.preview_id).unwrap();
+    assert!(replay
         .outcomes
         .iter()
-        .all(|o| o.status == BatchTargetStatus::Applied));
+        .all(|o| o.status == BatchTargetStatus::Failed));
     assert!(home.path().join(".config/opencode/opencode.json").is_file());
     assert!(home.path().join(".omp/agent/models.yml").is_file());
 
@@ -294,6 +331,8 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
     );
     assert_eq!(stale_probe.http_status, Some(401));
 
+    let old_source = preview_clone_model_config(&state, retry.clone()).unwrap();
+    assert!(old_source.preview.items[0].ready);
     // 6. One-click key rotation across Codex, OpenCode, omp restores 200 OK everywhere
     // without wiping Codex custom settings or duplicating `fyagent-fyagent-` in omp.
     let rot_targets = vec![
@@ -324,6 +363,14 @@ async fn wave1_e2e_health_probe_clone_and_key_rotation_against_live_loopback_gat
         .iter()
         .all(|o| o.status == BatchTargetStatus::Applied));
 
+    let previous = apply_clone_model_config(&state, retry.clone(), &old_source.preview_id).unwrap();
+    assert_eq!(previous.outcomes[0].status, BatchTargetStatus::Failed);
+    let mut foreign = retry;
+    foreign.base_url_overrides.insert(
+        BatchSetupTargetId::Opencode,
+        "https://unrelated.example.invalid/v1".into(),
+    );
+    assert!(preview_clone_model_config(&state, foreign).is_err());
     // Verify Codex kept original provider ID + custom `supports_websockets = true`.
     let rotated_codex_id = state
         .db

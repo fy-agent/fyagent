@@ -13,10 +13,11 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::batch_setup::{
-    apply_batch_provider_setup, normalize_batch_api_key, preview_batch_provider_setup,
-    BatchProviderApplyRequest, BatchProviderApplyResult, BatchProviderPreviewItem,
-    BatchProviderPreviewRequest, BatchProviderPreviewResult, BatchSetupTargetId,
-    BatchSetupTargetSpec, BatchTargetOutcome, BatchTargetStatus,
+    apply_batch_provider_setup, apply_bound_preview, issue_bound_preview, normalize_batch_api_key,
+    preview_batch_provider_setup, BatchPreview, BatchProviderApplyRequest,
+    BatchProviderApplyResult, BatchProviderPreviewItem, BatchProviderPreviewRequest,
+    BatchProviderPreviewResult, BatchSetupTargetId, BatchSetupTargetSpec, BatchTargetOutcome,
+    BatchTargetStatus, CloneOrigin,
 };
 use super::{ProviderCredentials, ProviderService};
 use crate::{
@@ -856,6 +857,9 @@ fn build_clone_specs(
         } else {
             adapt_base_url_for_target(request.source_target, source_base_url, dest)
         };
+        super::headers::require_origin(source_base_url, &base_url).map_err(|_| {
+            "复制已保存的密钥时，只能修改同一服务的路径。要更换服务，请单独配置密钥。"
+        })?;
         let spec = BatchSetupTargetSpec {
             target: dest,
             provider_id: provider_id.clone(),
@@ -874,7 +878,7 @@ fn build_clone_specs(
 pub fn preview_clone_model_config(
     state: &AppState,
     request: CloneModelConfigRequest,
-) -> Result<BatchProviderPreviewResult, String> {
+) -> Result<BatchPreview, String> {
     let (source, planned) = build_clone_specs(state, &request)?;
     if source.api_key.is_none() {
         return Err(
@@ -886,9 +890,12 @@ pub fn preview_clone_model_config(
         .filter_map(|item| item.warning.clone().map(|w| (item.spec.target, w)))
         .collect();
     let specs: Vec<BatchSetupTargetSpec> = planned.into_iter().map(|item| item.spec).collect();
-    let mut preview =
-        preview_batch_provider_setup(state, BatchProviderPreviewRequest { targets: specs })?;
-    for item in &mut preview.items {
+    let mut preview = issue_bound_preview(
+        state,
+        BatchProviderPreviewRequest { targets: specs },
+        Some(CloneOrigin::bind(&source)?),
+    )?;
+    for item in &mut preview.preview.items {
         if item.warning.is_none() {
             if let Some(extra_warn) = warnings.get(&item.target) {
                 item.warning = Some(extra_warn.clone());
@@ -901,18 +908,22 @@ pub fn preview_clone_model_config(
 pub fn apply_clone_model_config(
     state: &AppState,
     request: CloneModelConfigRequest,
+    preview_id: &str,
 ) -> Result<BatchProviderApplyResult, String> {
     let (source, planned) = build_clone_specs(state, &request)?;
+    let origin = CloneOrigin::bind(&source)?;
     let api_key = source.api_key.ok_or_else(|| {
         "来源应用未保存可直接克隆的 API Key（官方登录或命令密钥不支持克隆）".to_string()
     })?;
     let specs: Vec<BatchSetupTargetSpec> = planned.into_iter().map(|item| item.spec).collect();
-    apply_batch_provider_setup(
+    apply_bound_preview(
         state,
         BatchProviderApplyRequest {
             api_key: api_key.as_str().to_string(),
             targets: specs,
         },
+        preview_id,
+        Some(origin),
     )
 }
 
@@ -975,6 +986,7 @@ pub fn preview_api_key_rotation(
         match build_rotation_spec(&details) {
             Ok(spec) => ready_specs.push(spec),
             Err(reason) => blocked_items.push(BatchProviderPreviewItem {
+                headers: None,
                 target,
                 paths: Vec::new(),
                 base_url: details.snapshot.base_url.unwrap_or_default(),

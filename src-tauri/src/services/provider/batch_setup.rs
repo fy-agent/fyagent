@@ -6,7 +6,11 @@
 //! with pre-write backup, readback verification, and independent per-target
 //! rollback. A failed batch compensates already published targets in reverse order.
 
+use super::headers::distribution as header_plan;
+use super::model_overview::{inspect_target, NativeTargetDetails};
 use crate::services::change_snapshot::receipts::{Outcome, Stage, TargetReceipt};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -98,6 +102,8 @@ pub struct BatchProviderPreviewRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchProviderPreviewItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) headers: Option<header_plan::HeaderProjectionSummary>,
     pub target: BatchSetupTargetId,
     pub paths: Vec<String>,
     pub base_url: String,
@@ -162,6 +168,8 @@ pub struct BatchPreview {
 
 #[derive(PartialEq, Eq)]
 struct Baseline {
+    header_evidence: (String, String),
+    destination: String,
     revision: String,
     overwrite: bool,
     paths: Vec<String>,
@@ -171,6 +179,7 @@ struct PreviewTicket {
     id: String,
     issued: std::time::Instant,
     request: [u8; 32],
+    source: Option<CloneOrigin>,
     targets: Vec<Baseline>,
 }
 
@@ -183,10 +192,54 @@ fn spec_digest(targets: &[BatchSetupTargetSpec]) -> Result<[u8; 32], String> {
     Ok(Sha256::digest(json).into())
 }
 
-fn baseline(spec: &BatchSetupTargetSpec) -> Option<Baseline> {
+// The raw saved source and secret stay native. A ticket can only compare
+// the evidence for this process, never serve as portable credential material.
+#[derive(PartialEq, Eq)]
+pub(super) struct CloneOrigin {
+    target: BatchSetupTargetId,
+    provider_id: String,
+    fingerprint: [u8; 32],
+}
+impl CloneOrigin {
+    pub(super) fn bind(details: &NativeTargetDetails) -> Result<Self, String> {
+        let key = details
+            .api_key
+            .as_deref()
+            .ok_or("来源当前不可用，请重新选择")?;
+        static SALT: std::sync::LazyLock<uuid::Uuid> = std::sync::LazyLock::new(uuid::Uuid::new_v4);
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(SALT.as_bytes()).map_err(|_| "无法核对来源")?;
+        let evidence = serde_json::to_vec(&(&details.snapshot, &details.extra_model_ids))
+            .map_err(|_| "无法核对来源")?;
+        mac.update(&(evidence.len() as u64).to_be_bytes());
+        mac.update(&evidence);
+        mac.update(key.as_bytes());
+        Ok(Self {
+            target: details.snapshot.target,
+            provider_id: details.snapshot.provider_id.clone().unwrap_or_default(),
+            fingerprint: mac.finalize().into_bytes().into(),
+        })
+    }
+    fn current(&self, state: &AppState) -> bool {
+        Self::bind(&inspect_target(state, self.target)).is_ok_and(|value| value == *self)
+    }
+}
+
+fn baseline(
+    state: &AppState,
+    spec: &BatchSetupTargetSpec,
+    source: Option<&CloneOrigin>,
+) -> Option<(Baseline, header_plan::HeaderProjection)> {
     let ids = collect_model_ids(spec);
     let raw = spec.provider_id.trim();
     let prefixed = format!("fyagent-{raw}");
+    let mut destination = match spec.target {
+        BatchSetupTargetId::Codex => super::QUICK_SETUP_CODEX_PROVIDER_ID,
+        BatchSetupTargetId::Claude => super::QUICK_SETUP_CLAUDE_PROVIDER_ID,
+        BatchSetupTargetId::Grokbuild => super::QUICK_SETUP_GROKBUILD_PROVIDER_ID,
+        _ => raw,
+    }
+    .to_owned();
     let (revision, overwrite, paths) = match spec.target {
         BatchSetupTargetId::Workbuddy => {
             let status = futures::executor::block_on(get_workbuddy_status()).ok()?;
@@ -202,6 +255,18 @@ fn baseline(spec: &BatchSetupTargetSpec) -> Option<Baseline> {
         }
         BatchSetupTargetId::Opencode => {
             let snapshot = get_opencode_model_snapshot().ok()?;
+            destination = snapshot
+                .providers
+                .iter()
+                .find(|p| p.editable && (p.id == raw || p.id == prefixed))
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| {
+                    if snapshot.providers.iter().any(|p| p.id == raw) {
+                        prefixed.clone()
+                    } else {
+                        raw.to_owned()
+                    }
+                });
             let collision = snapshot.providers.iter().any(|p| {
                 p.id == raw || p.id == prefixed || p.model_ids.iter().any(|id| ids.contains(id))
             });
@@ -213,6 +278,9 @@ fn baseline(spec: &BatchSetupTargetSpec) -> Option<Baseline> {
         }
         BatchSetupTargetId::Omp => {
             let config = omp_config::read_omp_config().ok()?;
+            if !raw.starts_with("fyagent-") && !config.providers.iter().any(|p| p.id == raw) {
+                destination = prefixed.clone();
+            }
             let collision = config
                 .providers
                 .iter()
@@ -249,16 +317,56 @@ fn baseline(spec: &BatchSetupTargetSpec) -> Option<Baseline> {
             (format!("{:x}", digest.finalize()), overwrite, paths)
         }
     };
-    Some(Baseline {
-        revision,
-        overwrite,
-        paths,
-    })
+    let headers = if let Some(from) = source {
+        let provider = state
+            .db
+            .get_provider_by_id(&from.provider_id, from.target.as_str())
+            .ok()?;
+        if provider.is_none()
+            && matches!(
+                from.target,
+                BatchSetupTargetId::Codex
+                    | BatchSetupTargetId::Claude
+                    | BatchSetupTargetId::Grokbuild
+            )
+        {
+            return None;
+        }
+        header_plan::inspect_origin(
+            &state.db,
+            Some((from.target, &from.provider_id, provider.as_ref())),
+            spec.target,
+            &destination,
+            &spec.base_url,
+        )
+    } else {
+        header_plan::inspect(&state.db, None, spec.target, &destination, &spec.base_url)
+    };
+    Some((
+        Baseline {
+            header_evidence: (
+                headers.source_fingerprint.clone(),
+                headers.target_fingerprint.clone(),
+            ),
+            destination,
+            revision,
+            overwrite,
+            paths,
+        },
+        headers,
+    ))
 }
 
 pub(crate) fn issue_preview(
     state: &AppState,
     request: BatchProviderPreviewRequest,
+) -> Result<BatchPreview, String> {
+    issue_bound_preview(state, request, None)
+}
+pub(super) fn issue_bound_preview(
+    state: &AppState,
+    request: BatchProviderPreviewRequest,
+    source: Option<CloneOrigin>,
 ) -> Result<BatchPreview, String> {
     let mut preview = preview_batch_provider_setup(state, request.clone())?;
     let mut targets = Vec::with_capacity(request.targets.len());
@@ -272,7 +380,16 @@ pub(crate) fn issue_preview(
             item.warning = Some(INSTALL_WARNING.into());
             continue;
         }
-        if let Some(current) = baseline(spec).filter(|b| b.paths == item.paths) {
+        if let Some((current, headers)) =
+            baseline(state, spec, source.as_ref()).filter(|(b, _)| b.paths == item.paths)
+        {
+            if !headers.can_write_direct() {
+                item.ready = false;
+                item.warning =
+                    Some("请求头需要单独核对。请先检查来源和目标的设置，再重新预览。".into());
+                item.headers = Some(headers.summary);
+                continue;
+            }
             if current.overwrite {
                 item.warning = Some("已有同名模型或配置，确认后会更新服务地址和密钥".into());
             }
@@ -286,6 +403,7 @@ pub(crate) fn issue_preview(
     let preview_id = uuid::Uuid::new_v4().to_string();
     if targets.len() == request.targets.len() {
         let ticket = PreviewTicket {
+            source,
             id: preview_id.clone(),
             issued: std::time::Instant::now(),
             request: spec_digest(&request.targets)?,
@@ -323,6 +441,14 @@ pub(crate) fn apply_preview(
     request: BatchProviderApplyRequest,
     id: &str,
 ) -> Result<BatchProviderApplyResult, String> {
+    apply_bound_preview(state, request, id, None)
+}
+pub(super) fn apply_bound_preview(
+    state: &AppState,
+    request: BatchProviderApplyRequest,
+    id: &str,
+    source: Option<CloneOrigin>,
+) -> Result<BatchProviderApplyResult, String> {
     if request.targets.is_empty() || request.targets.len() > 8 {
         return Err("invalid_request".into());
     }
@@ -337,20 +463,31 @@ pub(crate) fn apply_preview(
     let Some(ticket) = ticket.filter(|ticket| {
         ticket.issued.elapsed().as_secs() < 300
             && ticket.request == digest
+            && ticket.source == source
             && ticket.targets.len() == request.targets.len()
-            && request
+            // Clones are independent. Each destination is revalidated
+            // just before its write. A preset stays all-or-nothing.
+            && (source.is_some() || request
                 .targets
                 .iter()
                 .zip(&ticket.targets)
                 .all(|(spec, expected)| {
-                    spec.target.installed(state) && baseline(spec).as_ref() == Some(expected)
-                })
+                    spec.target.installed(state)
+                        && baseline(state, spec, source.as_ref()).is_some_and(|(observed, h)| {
+                            observed == *expected && h.can_write_direct()
+                        })
+                }))
     }) else {
         return Ok(BatchProviderApplyResult {
             outcomes: request.targets.iter().map(stale_target).collect(),
         });
     };
-    apply_checked(state, request, Some(&ticket.targets))
+    apply_checked(
+        state,
+        request,
+        Some(&ticket.targets),
+        ticket.source.as_ref(),
+    )
 }
 
 pub fn preview_batch_provider_setup(
@@ -415,6 +552,7 @@ fn preview_single_target(
     };
     if let Some(warning) = warning {
         return BatchProviderPreviewItem {
+            headers: None,
             target: spec.target,
             paths: Vec::new(),
             base_url,
@@ -427,6 +565,7 @@ fn preview_single_target(
         BatchSetupTargetId::Workbuddy => {
             match futures::executor::block_on(get_workbuddy_status()) {
                 Ok(status) => BatchProviderPreviewItem {
+                    headers: None,
                     target: spec.target,
                     paths: vec![status.path],
                     base_url,
@@ -435,6 +574,7 @@ fn preview_single_target(
                     warning: None,
                 },
                 Err(_) => BatchProviderPreviewItem {
+                    headers: None,
                     target: spec.target,
                     paths: Vec::new(),
                     base_url,
@@ -453,6 +593,7 @@ fn preview_single_target(
             };
             match ProviderService::quick_setup_write_targets(&app_type) {
                 Ok(targets) => BatchProviderPreviewItem {
+                    headers: None,
                     target: spec.target,
                     paths: targets.into_iter().map(|t| t.path).collect(),
                     base_url,
@@ -461,6 +602,7 @@ fn preview_single_target(
                     warning: None,
                 },
                 Err(_) => BatchProviderPreviewItem {
+                    headers: None,
                     target: spec.target,
                     paths: Vec::new(),
                     base_url,
@@ -472,6 +614,7 @@ fn preview_single_target(
         }
         BatchSetupTargetId::Opencode => match get_opencode_model_snapshot() {
             Ok(snapshot) => BatchProviderPreviewItem {
+                headers: None,
                 target: spec.target,
                 paths: vec![snapshot.path],
                 base_url,
@@ -480,6 +623,7 @@ fn preview_single_target(
                 warning: None,
             },
             Err(_) => BatchProviderPreviewItem {
+                headers: None,
                 target: spec.target,
                 paths: Vec::new(),
                 base_url,
@@ -500,6 +644,7 @@ fn preview_single_target(
                     None
                 };
                 BatchProviderPreviewItem {
+                    headers: None,
                     target: spec.target,
                     paths: vec![read.models_path, read.config_path],
                     base_url,
@@ -509,6 +654,7 @@ fn preview_single_target(
                 }
             }
             Err(_) => BatchProviderPreviewItem {
+                headers: None,
                 target: spec.target,
                 paths: Vec::new(),
                 base_url,
@@ -535,13 +681,14 @@ pub fn apply_batch_provider_setup(
     state: &AppState,
     request: BatchProviderApplyRequest,
 ) -> Result<BatchProviderApplyResult, String> {
-    apply_checked(state, request, None)
+    apply_checked(state, request, None, None)
 }
 
 fn apply_checked(
     state: &AppState,
     request: BatchProviderApplyRequest,
     targets: Option<&[Baseline]>,
+    source: Option<&CloneOrigin>,
 ) -> Result<BatchProviderApplyResult, String> {
     if request.targets.is_empty() || request.targets.len() > 8 {
         return Err("请选择至少 1 个目标应用".to_string());
@@ -565,10 +712,15 @@ fn apply_checked(
             });
             continue;
         }
-        let mut outcome =
-            apply_single_target(state, spec, api_key.as_str(), targets.map(|t| &t[index]));
+        let mut outcome = apply_single_target(
+            state,
+            spec,
+            api_key.as_str(),
+            source,
+            targets.map(|t| &t[index]),
+        );
         if outcome.status == BatchTargetStatus::Failed {
-            failed = true;
+            failed = source.is_none();
             if matches!(
                 spec.target,
                 BatchSetupTargetId::Workbuddy | BatchSetupTargetId::Opencode
@@ -579,8 +731,12 @@ fn apply_checked(
             }
             // The undo service takes the domain lock and checks every current
             // postimage. Never authorize a forced overwrite during compensation.
-            for previous in outcomes.iter_mut().rev() {
-                compensate_target(state, previous);
+            // A clone has an independent result and undo handle per target.
+            // Keep successful destinations if another client fails later.
+            if source.is_none() {
+                for previous in outcomes.iter_mut().rev() {
+                    compensate_target(state, previous);
+                }
             }
         }
         outcomes.push(outcome);
@@ -719,6 +875,7 @@ fn apply_single_target(
     state: &AppState,
     spec: &BatchSetupTargetSpec,
     api_key: &str,
+    source: Option<&CloneOrigin>,
     expected: Option<&Baseline>,
 ) -> BatchTargetOutcome {
     if !spec.target.installed(state) {
@@ -741,7 +898,12 @@ fn apply_single_target(
             paths: Vec::new(),
         };
     }
-    if expected.is_some() && baseline(spec).as_ref() != expected {
+    if expected.is_some() && !spec.target.installed(state)
+        || source.is_some_and(|s| !s.current(state))
+        || !baseline(state, spec, source).is_some_and(|(current, headers)| {
+            headers.can_write_direct() && expected.is_none_or(|v| *v == current)
+        })
+    {
         return stale_target(spec);
     }
     match spec.target {
@@ -1306,6 +1468,50 @@ mod tests {
             extra_model_ids: Vec::new(),
             protocol: Some(ApiProtocol::Chat),
         }
+    }
+    #[test]
+    #[serial_test::serial]
+    fn source512_batch_rejects_foreign_live_headers_and_never_returns_values() {
+        let _installed = crate::agent_install::mock_configuration_targets(|_| {
+            crate::agent_install::InstallationInventoryState::Single
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(temp.path());
+        let state = AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let mut spec = review_spec();
+        spec.target = BatchSetupTargetId::Codex;
+        spec.protocol = Some(ApiProtocol::Responses);
+        let path = crate::codex_config::get_codex_config_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let live="model_provider='other'\n[model_providers.custom]\nhttp_headers={ 'X-Route'='private-value' }";
+        std::fs::write(&path, live).unwrap();
+        let preview = issue_preview(
+            &state,
+            BatchProviderPreviewRequest {
+                targets: vec![spec.clone()],
+            },
+        )
+        .unwrap();
+        let wire = serde_json::to_value(&preview).unwrap();
+        assert!(
+            !preview.preview.items[0].ready,
+            "must not approve foreign headers"
+        );
+        assert!(!wire.to_string().contains("private-value"));
+        assert!(wire["items"][0]["headers"]["rows"].is_array());
+        let out = apply_preview(
+            &state,
+            BatchProviderApplyRequest {
+                targets: vec![spec],
+                api_key: "synthetic-example-key".into(),
+            },
+            &preview.preview_id,
+        )
+        .unwrap();
+        assert_eq!(out.outcomes[0].receipt.outcome, Outcome::NotWritten);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), live);
     }
     #[test]
     #[serial_test::serial]

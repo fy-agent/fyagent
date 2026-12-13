@@ -259,6 +259,16 @@ fn read_table(
             }
         }
     }
+    // codex::values already rejects duplicates, env bindings and non-marker
+    // values. This built-in switch is local to Codex and is never distributed.
+    if values
+        .remove(crate::codex_config::CODEX_IMAGE_EXTENSION_HEADER)
+        .is_some()
+    {
+        facts
+            .tags
+            .push(store::fingerprint(&["image-extension", "present"]));
+    }
     for external in values.into_values() {
         facts.external(&external.name);
     }
