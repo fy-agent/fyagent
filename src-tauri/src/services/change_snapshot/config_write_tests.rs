@@ -1344,3 +1344,140 @@ fn crud508_interrupted_protected_mcp_uses_only_its_own_current_review() {
     );
     assert!(preview_user_config_write(&state, request).is_ok());
 }
+
+fn stop_config_write(state: &AppState, request: UserConfigWrite) -> String {
+    let ticket = preview_user_config_write(state, request.clone()).unwrap();
+    STOP_AFTER_CONFIG_STAGE.set(true);
+    assert!(request.execute(state, &ticket).is_err());
+    list(Some(1)).unwrap().remove(0).snapshot_id
+}
+
+fn accept_stopped(state: &AppState, id: &str) {
+    let review = preview_interrupted_config(state, id).unwrap();
+    keep_interrupted_config(state, id, review["reviewId"].as_str().unwrap()).unwrap();
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_capture_without_checkpoint_cannot_offer_undo() {
+    let (_home, _state) = setup();
+    let path = prompt_file_path(&AppType::Claude).unwrap();
+    config::write_text_file(&path, "before").unwrap();
+    let mut draft = SnapshotDraft::capture(
+        "prompt.upsert",
+        "prompt",
+        vec!["claude".into()],
+        vec![path.clone()],
+    )
+    .unwrap();
+    draft.preserve_staged();
+    drop(draft);
+    config::write_text_file(&path, "external").unwrap();
+    assert!(list(None).unwrap().is_empty());
+    assert_eq!(fs::read_to_string(path).unwrap(), "external");
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_kept_unrelated_draft_does_not_block_undo() {
+    let (_home, state) = setup();
+    let earlier = changed(&state, upsert(prompt("earlier", false)));
+    let later = stop_config_write(&state, upsert(prompt("other", false)));
+    accept_stopped(&state, &later);
+    restore(&state, &earlier);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_kept_same_draft_still_blocks_undo() {
+    let (_home, state) = setup();
+    let earlier = changed(&state, upsert(prompt("earlier", false)));
+    let mut edited = prompt("earlier", false);
+    edited.content = "next".into();
+    let later = stop_config_write(&state, upsert(edited));
+    accept_stopped(&state, &later);
+    assert_eq!(
+        undo(&earlier, true, None, &ManagedSnapshotDomain(&state))
+            .unwrap()
+            .status,
+        "conflict"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_exclusion_word_in_public_identifier_cannot_strand_review() {
+    let (_home, state) = setup();
+    let id = stop_config_write(&state, upsert(prompt("refresh-token-helper", false)));
+    accept_stopped(&state, &id);
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_assignment_issued_before_keep_must_be_previewed_again() {
+    use crate::services::batch_toggle::{recorded::Request, BatchToggleOperation};
+    for preconfigure_only in [false, true] {
+        let (_home, state) = setup();
+        let path = mcp::live_config_path(McpTargetId::Codex).unwrap();
+        config::write_text_file(&path, "# prior\n").unwrap();
+        state.db.save_mcp_server(&preference_server()).unwrap();
+        let assignment = Request {
+            operation_id: Uuid::new_v4().to_string(),
+            target_id: "mcp.bulk".into(),
+            operations: vec![BatchToggleOperation {
+                id: "managed".into(),
+                target: "codex".into(),
+                enabled: true,
+                expected_identity: None,
+            }],
+            preconfigure_only,
+        };
+        let prior = assignment.preview(&state).unwrap();
+        let id = stop_config_write(
+            &state,
+            UserConfigWrite::McpDelete {
+                id: "managed".into(),
+            },
+        );
+        accept_stopped(&state, &id);
+        let result = assignment.execute(&state, &prior);
+        assert!(result.is_err() || result.unwrap().confirmed_net_changed_count == 0);
+        assert_eq!(fs::read_to_string(path).unwrap(), "# prior\n");
+        let fresh = Request {
+            operation_id: Uuid::new_v4().to_string(),
+            ..assignment
+        };
+        let ticket = fresh.preview(&state).unwrap();
+        assert_eq!(
+            fresh
+                .execute(&state, &ticket)
+                .unwrap()
+                .confirmed_net_changed_count,
+            1
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn crud508_boundary_missing_review_index_never_downgrades_staged_config() {
+    use super::super::{as_user, storage};
+    for sql in ["DELETE FROM config_reviews", "DROP TABLE config_reviews"] {
+        let (_home, state) = setup();
+        let request = upsert(prompt("interrupted", true));
+        let id = stop_config_write(&state, request.clone());
+        as_user(|| {
+            let lease = storage::lease(&storage::directory())?;
+            let db = storage::writer(&lease)?;
+            db.execute_batch(sql)?;
+            db.execute_batch("COMMIT")?;
+            Ok(())
+        })
+        .unwrap();
+        let entry = list(Some(1)).unwrap().remove(0);
+        assert_eq!(entry.interrupted, Some(true));
+        assert!(!entry.can_undo);
+        assert!(undo(&id, true, None, &ManagedSnapshotDomain(&state)).is_err());
+        assert!(preview_user_config_write(&state, request).is_err());
+    }
+}
