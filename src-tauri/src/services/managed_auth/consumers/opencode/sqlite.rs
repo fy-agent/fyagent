@@ -246,7 +246,7 @@ fn schema(conn: &Connection) -> Result<usize, Error> {
 struct Entry {
     id: String,
     kind: Kind,
-    value_hash: String,
+    proof: super::SlotProof,
 }
 
 struct Snapshot {
@@ -315,8 +315,10 @@ fn snapshot(conn: &Connection, db: &Path, version: usize) -> Result<Snapshot, Er
             return Err(Error::Corrupt);
         }
         digest.update(active.unwrap_or(-1).to_be_bytes());
-        digest.update(row.get::<_, i64>(7)?.to_be_bytes());
-        digest.update(row.get::<_, i64>(8)?.to_be_bytes());
+        let created = row.get::<_, i64>(7)?;
+        let updated = row.get::<_, i64>(8)?;
+        digest.update(created.to_be_bytes());
+        digest.update(updated.to_be_bytes());
         let kind = entry_kind(value)?;
         entries
             .entry(key.to_owned())
@@ -324,20 +326,25 @@ fn snapshot(conn: &Connection, db: &Path, version: usize) -> Result<Snapshot, Er
             .or_insert_with(|| Entry {
                 id: id.to_owned(),
                 kind,
-                value_hash: super::sha256_hex(value.as_bytes()),
+                proof: super::SlotProof::new(
+                    row_anchor(db, key, id, label, active, created),
+                    &super::sha256_hex(value.as_bytes()),
+                    &updated.to_string(),
+                ),
             });
     }
     let mut providers = Vec::new();
     let mut unknown_entry_count = 0;
     for (key, entry) in &entries {
-        if let Some(provider) = super::observed_provider(key, entry.kind) {
+        if let Some(mut provider) = super::observed_provider(key, entry.kind) {
+            provider.proof = Some(entry.proof.clone());
             providers.push(provider);
         }
         if entry.kind == Kind::Unknown || !super::is_safe_provider_key(key) {
             unknown_entry_count += 1;
         }
     }
-    let revision = stable_revision(&[
+    let revision = super::live_revision(&[
         "opencode-sqlite-v2",
         &super::sha256_hex(db.as_os_str().as_encoded_bytes()),
         JOURNAL[version - 1],
@@ -407,56 +414,106 @@ fn new_id(now: i64) -> String {
     format!("cred_{clock:012x}{}", &random[..14])
 }
 
+// The value alone cannot establish that a newly created credential
+// row with an identical payload belongs to the previous transfer.
+fn row_anchor(
+    db: &Path,
+    key: &str,
+    id: &str,
+    label: &str,
+    active: Option<i64>,
+    created: i64,
+) -> String {
+    stable_revision(&[
+        "opencode-v2-slot-v1",
+        &super::sha256_hex(db.as_os_str().as_encoded_bytes()),
+        key,
+        id,
+        label,
+        &active.unwrap_or(-1).to_string(),
+        &created.to_string(),
+    ])
+}
+
+pub(super) struct WritePlan {
+    id: String,
+    at: i64,
+    label: &'static str,
+    value: Zeroizing<String>,
+    pub(super) proof: super::SlotProof,
+}
+
+pub(super) fn plan(
+    db: &Path,
+    key: &str,
+    entry: &ProjectionEntry,
+    current: Option<&super::SlotProof>,
+) -> Result<WritePlan, Error> {
+    let at = chrono::Utc::now().timestamp_millis();
+    let id = new_id(at);
+    let label = match entry {
+        ProjectionEntry::Api { .. } => "API key",
+        ProjectionEntry::Oauth { .. } => "OAuth",
+    };
+    let anchor = current.map_or_else(
+        || row_anchor(db, key, &id, label, Some(1), at),
+        |row| row.anchor.clone(),
+    );
+    let encoded = encode(key, entry)?;
+    let proof = super::SlotProof::new(
+        anchor,
+        &super::sha256_hex(encoded.as_bytes()),
+        &at.to_string(),
+    );
+    Ok(WritePlan {
+        id,
+        at,
+        label,
+        value: encoded,
+        proof,
+    })
+}
+
 fn mutate(
     conn: &Connection,
     key: &str,
-    entry: Option<&ProjectionEntry>,
+    update: Option<&WritePlan>,
     current: Option<&Entry>,
-) -> Result<Option<String>, Error> {
+) -> Result<(), Error> {
     if current.is_some_and(|row| row.kind == Kind::Unknown) {
         return Err(Error::Ambiguous);
     }
-    let now = chrono::Utc::now().timestamp_millis();
-    let (affected, expected_hash) = match (entry, current) {
+    let affected = match (update, current) {
         (None, None) => return Err(Error::NotFound),
-        (None, Some(row)) => (
-            conn.execute(
-                "DELETE FROM credential WHERE id=?1 AND integration_id=?2",
-                [&row.id, key],
-            )?,
-            None,
-        ),
-        (Some(entry), target) => {
-            let value = encode(key, entry)?;
-            let changed = if let Some(row) = target {
+        (None, Some(row)) => conn.execute(
+            "DELETE FROM credential WHERE id=?1 AND integration_id=?2",
+            [&row.id, key],
+        )?,
+        (Some(plan), target) => {
+            if let Some(row) = target {
                 conn.execute(
                     "UPDATE credential SET value=?1, time_updated=?2 WHERE id=?3 AND integration_id=?4",
-                    rusqlite::params![value.as_str(), now, row.id, key],
+                    rusqlite::params![plan.value.as_str(), plan.at, row.id, key],
                 )?
             } else {
-                let label = match entry {
-                    ProjectionEntry::Api { .. } => "API key",
-                    ProjectionEntry::Oauth { .. } => "OAuth",
-                };
                 conn.execute(
                     "INSERT INTO credential(id, integration_id, label, value, active, time_created, time_updated)
                      VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
-                    rusqlite::params![new_id(now), key, label, value.as_str(), now],
+                    rusqlite::params![plan.id, key, plan.label, plan.value.as_str(), plan.at],
                 )?
-            };
-            (changed, Some(super::sha256_hex(value.as_bytes())))
+            }
         }
     };
     if affected != 1 {
         return Err(Error::Stale);
     }
-    Ok(expected_hash)
+    Ok(())
 }
 
 pub(super) fn write(
     db: &Path,
     key: &str,
-    entry: Option<&ProjectionEntry>,
+    update: Option<&WritePlan>,
     expected_revision: Option<&str>,
 ) -> Result<AuthJsonWriteReceipt, Error> {
     let expected = expected_revision.ok_or(Error::Stale)?;
@@ -489,9 +546,10 @@ pub(super) fn write(
         if before.observation.revision != expected {
             return Err(Error::Stale);
         }
-        let hash = mutate(&tx, key, entry, before.entries.get(key))?;
+        let prior = before.entries.get(key);
+        mutate(&tx, key, update, prior)?;
         let after = snapshot(&tx, db, version)?;
-        if after.entries.get(key).map(|row| &row.value_hash) != hash.as_ref() {
+        if after.entries.get(key).map(|row| &row.proof) != update.map(|plan| &plan.proof) {
             return Err(Error::Stale);
         }
         tx.commit()?;
