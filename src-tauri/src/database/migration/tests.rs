@@ -143,7 +143,10 @@ fn migration504_aborted_import_leaves_no_live_database_that_blocks_retry() {
     assert!(Database::import_on_first_open(dir).unwrap());
     assert!(!path.exists());
     assert!(std::fs::read(path.with_extension("json.migrated")).unwrap() == original);
-    let db = Database::init_with_memory_secrets_for_test().unwrap();
+    let db = Database::init_with_provider_secrets(Box::new(
+        crate::services::secret::MemorySecretBackend::new(),
+    ))
+    .unwrap();
     assert!(db.get_all_providers("codex").unwrap()["q"].in_failover_queue);
     assert!(db.get_all_mcp_servers().unwrap()["tools"].apps.opencode);
     drop(db);
