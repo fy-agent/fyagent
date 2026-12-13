@@ -513,6 +513,9 @@ describe("WorkbenchMethods 本机资料重绑 (AC-P1)", () => {
     // formal preview stays disabled, sample preview works, and notice warns about ungranted capabilities
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getAllByText(/可能仍有未授权能力/).length).toBeGreaterThan(0);
+    const warning = await screen.findByText(/已保存为新版本 v2/);
+    await waitFor(() => expect(warning.closest("[tabindex]")).toHaveFocus());
+    expect(warning).toHaveTextContent(/核对.*资料/);
     expect(screen.getByRole("button", { name: "正式预览" })).toBeDisabled();
     // Historical v1 remains preserved in history list
     expect(screen.getByRole("button", { name: "查看 v1" })).toBeVisible();
@@ -588,7 +591,9 @@ describe("WorkbenchMethods 本机资料重绑 (AC-P1)", () => {
 
     // Must reject mismatched receipt, keep v1, and require recheck
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(await screen.findByText(/返回的数据不完整/)).toBeVisible();
+    const pending = await screen.findByText(/返回的数据不完整/);
+    expect(pending).toBeVisible();
+    await waitFor(() => expect(pending.closest("[tabindex]")).toHaveFocus());
     expect(
       screen.getByRole("button", { name: "重新核对本机内容" }),
     ).toBeVisible();
