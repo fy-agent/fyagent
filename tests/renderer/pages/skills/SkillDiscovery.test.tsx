@@ -100,6 +100,54 @@ describe("parseSafeMarkdownBlocks Unicode safety", () => {
 });
 
 describe("Skills discovery scenes, multi-source search, and pre-install preview", () => {
+  it("puts an initial market failure above curated scenes and retries without installing", async () => {
+    const ports = createBrowserFeaturePorts();
+    const user = userEvent.setup();
+    ports.skills.getCuratedScenes = vi.fn(async () => curatedScenesFixture);
+    let offline = true;
+    const search = vi.fn(async () => {
+      if (offline) throw new Error("private-host.invalid");
+      return { query: "", categories: [], skills: [], totalCount: 0 };
+    });
+    ports.skills.searchSkillHub = search;
+    const install = vi.fn();
+    render(
+      <FeatureProvider ports={ports}>
+        <SkillDiscovery
+          busy={false}
+          defaultTarget="codex"
+          onInstall={install}
+        />
+      </FeatureProvider>,
+    );
+    const curated = await screen.findByRole("region", { name: "任务场景精选" });
+    const warning = await screen.findByRole("alert", {}, { timeout: 3000 });
+    expect(warning).toHaveTextContent("Skill 市场");
+    expect(
+      warning.compareDocumentPosition(curated) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.queryByText(/private-host/)).not.toBeInTheDocument();
+    expect(screen.queryByText("没有发现结果")).not.toBeInTheDocument();
+    const attempts = search.mock.calls.length;
+    offline = false;
+    const retry = within(warning).getByRole("button", { name: "重试" });
+    retry.focus();
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      await user.keyboard("{Enter}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(await screen.findByText("没有发现结果")).toBeVisible();
+    expect(
+      screen.getByRole("searchbox", { name: "搜索 Skill 市场" }),
+    ).toHaveFocus();
+    expect(search.mock.calls.length).toBe(attempts + 1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(install).not.toHaveBeenCalled();
+  });
+
   it("filters curated scenes by scene, agent, and keyword, previews full SKILL.md safely with honest file count, and hands off to install", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
