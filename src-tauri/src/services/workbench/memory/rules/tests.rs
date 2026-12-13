@@ -749,3 +749,56 @@ fn memory513_restored_superseded_copy_triggers_import_conflict_and_blocks_blind_
     assert!(cleaned.get("cleanupTargets").is_none());
     assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbf# hand\r\n");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial]
+fn memory513_readonly_file_in_writable_dir_rejects_sync_without_overwrite() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path().join("writable");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = dir.join("AGENTS.md");
+    fs::write(&path, b"# readonly hand\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let original_ino = fs::metadata(&path).unwrap().ino();
+
+    let first = add(&w, "project", "规则甲")["items"][0].clone();
+    let second = add(&w, "project", "规则乙")["items"][1].clone();
+
+    let (p, v) = w
+        .preview_rules(&dir, request(&w, &first["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(v["status"], "bind");
+    assert!(matches!(confirm(&w, p, Decision::Bind), Err(Stale)));
+    let meta = fs::metadata(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"# readonly hand\n");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+    assert_eq!(meta.ino(), original_ino);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(w.memory().unwrap()["cleanupPending"], 0);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    bind(&w, &dir, &first["id"], "AGENTS.md");
+    let bound = fs::read(&path).unwrap();
+    assert!(bound.starts_with(b"# readonly hand\n"));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let bound_ino = fs::metadata(&path).unwrap().ino();
+
+    let (p, v) = w
+        .preview_rules(&dir, request(&w, &second["id"], "AGENTS.md"))
+        .unwrap();
+    assert_eq!(v["status"], "update");
+    assert!(matches!(confirm(&w, p, Decision::Sync), Err(Stale)));
+    let meta = fs::metadata(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bound);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+    assert_eq!(meta.ino(), bound_ino);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(w.memory().unwrap()["cleanupPending"], 0);
+}
