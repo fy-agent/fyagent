@@ -11,8 +11,12 @@ Primary owners:
 
 - `src-tauri/src/services/managed_auth/consumers/codex/mod.rs`
 - `src-tauri/src/services/managed_auth/consumers/codex/{auth_document,delta,observation,project,swap}.rs`
+- `src-tauri/src/services/managed_auth/{codex_handoff,codex_handoff_target,codex_drift}.rs`
+- `src-tauri/src/services/managed_auth/{opencode_handoff,removal}.rs`
+- `src-tauri/src/services/auth_fence.rs` and `src-tauri/src/database/dao/managed_auth.rs`
 - `src-tauri/src/services/managed_auth/consumers/grok.rs`
 - `src-tauri/src/services/managed_auth/consumers/opencode.rs`
+- `src-tauri/src/services/managed_auth/consumers/opencode/{ownership,sqlite,storage}.rs`
 - consumer orchestration in
   `src-tauri/src/services/managed_auth/{login,service,providers/xai}.rs`
 - the connection action in `src-tauri/src/commands/managed_auth.rs`
@@ -36,34 +40,46 @@ request = {
   connectionId: mc1:<32-lowercase-hex>,
   expectedRevision: mr1:<64-lowercase-hex>,
   action: connect_account | switch_account | disconnect | refresh |
-          restart | open_consumer | switch_to_official,
-  accountId?: ma1:<32-lowercase-hex>
+          restart | open_consumer | switch_to_official |
+          adopt_external | reapply_account,
+  accountId: ma1:<32-lowercase-hex> | null
 }
 async managed_auth_preview_connection_action({ request })
   -> ManagedAuthConnectionActionPreview | ManagedAuthErrorDto
 async managed_auth_apply_connection_action({ request, previewId? })
   -> ManagedAuthMutationResult | ManagedAuthErrorDto
+managed_auth_preview_account_removal({ request: { accountId, expectedRevision } })
+  -> ManagedAuthAccountRemovalPreview | ManagedAuthErrorDto
+managed_auth_remove_account({ request: { previewId, accountId, expectedRevision } })
+  -> ManagedAuthMutationResult | ManagedAuthErrorDto
 ```
 
-`accountId` is required only for `connect_account` and `switch_account`.
+The renderer sends an account ID for `connect_account`, `switch_account`
+and `reapply_account`, and null for all other connection actions.
+`adopt_external` and `reapply_account` are specific to the Codex OpenAI slot.
+Account removal has a separate preview and request shape.
 `switch_to_official` remains a wire compatibility value but is not advertised
 or executed as an Auth file mutation. Request-source changes use the existing
 Provider Change Plan. Every positive result contains a freshly
 reread overview; the renderer does not patch a connection optimistically.
-The command validates the closed request before offloading the synchronous
-service call through `tauri::async_runtime::spawn_blocking`. The Tauri command
-thread must not directly run the blocking credential locks, filesystem work,
-or nested runtime bridge used by the consumer coordinator. A blocking-task
+Connection preview and apply validate the request before offloading the
+synchronous service call through `tauri::async_runtime::spawn_blocking`.
+Keep credential locks, filesystem work and the consumer coordinator’s
+nested runtime bridge off the command thread. A blocking-task
 join failure maps to source-free `invalid_response`.
 
 Consumer boundaries:
 
 ```text
 codex::observe_codex_home(path) -> CodexManagedAuthObservation
-codex::plan_codex_managed_auth_delta(live, target)
+codex::plan_codex_managed_auth_delta(live, target_subject, target_member)
   -> Result<Noop|AuthOnly, CodexDeltaError> // auth-file delta only
 ManagedAuthService::apply_codex_handoff(selected, expected_rev, needs_restart)
-  -> CodexProjectionOutcome
+  -> Result<CodexProjectionOutcome, ManagedAuthReasonCode>
+ManagedAuthService::codex_resolution_preview(request) -> Result<(String, bool), Reason>
+ManagedAuthService::resolve_external_codex(request, proof, needs_restart)
+  -> Result<Option<CodexProjectionOutcome>, Reason>
+codex::restore_unofficial_codex_selector(home, expected_revision) -> Result<bool, Reason>
 codex::file_projection_enabled() -> true when capability is generally available;
   unsupported effective stores still fail closed at plan time
 
@@ -72,10 +88,11 @@ grok::auth_provider_command_enabled() -> false until matching-host HIL
 grok::file_projection_enabled() -> false until matching-host HIL
 
 opencode::observe_auth_store(path) -> OpencodeAuthObservation
-opencode::upsert_projection(path, provider, entry, expectedRevision?)
-  -> AuthJsonWriteReceipt | OpencodeAuthError
-opencode::remove_file_key(path, officialKey, expectedRevision?)
-  -> AuthJsonWriteReceipt | OpencodeAuthError
+opencode::prepare_projection(path, provider, entry, expected_revision, owned_fingerprint?)
+  -> Result<PreparedProjection, OpencodeAuthError>
+PreparedProjection::publish() -> Result<AuthJsonWriteReceipt, OpencodeAuthError>
+opencode::remove_projection(path, provider, expected_revision, owned_fingerprint)
+  -> Result<AuthJsonWriteReceipt, OpencodeAuthError>
 opencode::remove_capability(path, capabilityId, expectedRevision?)
   -> AuthJsonWriteReceipt | OpencodeAuthError
 opencode::connection_summaries(
@@ -113,13 +130,12 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
   thread.
 - Every connection request carries a syntactically valid `expectedRevision`,
   but enforcement is consumer-specific. OpenCode connect/switch/disconnect
-  compares the current `auth.json` revision under its process-wide writer lock,
-  and restart acknowledgement compares the latest observation before updating
-  metadata. Codex official projection compares live auth revision under the
-  Codex auth writer lock and serializes with the existing Provider mutation
-  guard. Its displayed revision binds both live config and auth observations;
-  OpenCode always publishes the current file revision, not a stale persisted
-  connection revision.
+  checks the resolved JSON or SQLite store and its current revision under
+  the writer lock. Restart acknowledgement compares the latest observation
+  before updating metadata. Codex compares the live auth revision under
+  the auth writer lock and serializes with the Provider mutation guard.
+  Its displayed revision binds both live config and auth observations.
+  OpenCode always publishes the current store revision.
 - Consumer adapters receive secret material only inside native code. Tokens,
   SecretRef, raw auth-file bytes, helper output and provider sidecar details
   never cross IPC. Only the explicit impact/recovery DTOs disclose display
@@ -127,20 +143,28 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
 - Credential purpose and refresh owner are explicit. Never copy one refresh
   lineage among Proxy, Codex, Grok, OpenCode, or Copilot to simulate a
   connection.
+- Store OAuth grants and the independent `AuthorizationFence` in the OS
+  credential store. A database row or a restored backup cannot authorize
+  refresh. Check the current owner, binding and generation against the
+  native record. Missing, stale or inaccessible evidence blocks use.
+  Recheck the same grant after each exchange before applying any result.
+  A sent refresh with unknown outcome stays reserved. Surface
+  `refresh_outcome_unknown` and do not automatically retry.
+  Local backoff and a provider-imposed cooldown are separate states.
 - A successful file API call is not enough. Readback, owner transfer, external
   pickup evidence and recovery state jointly determine connection status and
   mutation outcome. After write/readback, restart evidence is consumer-specific.
-  Codex apply/disconnect inspect
-  `CodexDesktopRuntimeStatus` via `live_codex_requires_restart_for_app`:
-  `NotRunning` and `NotInstalled` clear the flag;
-  Running / Ambiguous / Unsupported / UntrustedTarget / inspect error keep
-  `pending_restart`. File-layer `project_under_guard` still marks the write
-  pending so tests without AppState stay fail-closed. Clearing the flag does
-  not itself mean connected: connect/switch still needs identity readback,
-  while disconnect clears the managed binding. OpenCode has no desktop
-  runtime inspect yet, so a successful write remains pending. The returned
-  overview is authoritative about which connection is pending; a partial
-  mutation is not a connected state.
+  Codex checks Desktop and the local app-server via
+  `live_codex_requires_restart_for_app`. Only `NotRunning` or `NotInstalled`
+  **and** no possible app-server clear the runtime check. Inconclusive
+  process discovery, inspection failure and untrusted targets keep it set.
+  OpenCode has no equivalent runtime proof. Use the returned overview to
+  locate pending connections, even when `pendingRestartConsumers` is empty.
+- Mutation results carry a generated `operationId`, `outcome`, `overview`,
+  `pendingRestartConsumers` and `reasonCode`. A `completed` result permits
+  null or `pending_restart`. The renderer requires a non-null closed reason
+  for `partial` and `failed`. Preserve the distinction between a refused
+  operation and an uncertain write. A lost response grants no replay.
 - Codex, Grok, and OpenCode summaries currently emit `target_id: None`. That is
   not lifecycle install discovery and is not evidence the software is missing.
   `requestMode` is observation of the consumer's current model source (for
@@ -152,23 +176,22 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
 - Codex file-store projection is capability-gated by machine-checkable facts:
   effective store is unset/default-file or explicit file; complete identity-
   matched ChatGPT auth material, revision CAS, a journaled private atomic
-  write and exact auth readback. Matching-host HIL is optional smoke
-  evidence and does not control a production boolean gate.
+  write and exact auth readback. These checks govern individual operations.
+  Real OAuth acceptance remains a separate release requirement below.
 - Effective defaults follow the pinned OpenAI Codex contract: unset
   `cli_auth_credentials_store` → file; missing `model_provider` → openai.
-  Explicit `auto` / `keyring` / `ephemeral` / unknown values fail closed with
-  zero auth writes and are not silently rewritten to file.
-- Connected status requires live ChatGPT identity to match the connection-
-  bound credential. A ready SecretRef alone is saved-not-projected /
-  disconnected, never connected.
-- With no persisted Codex connection, recognizable complete ChatGPT OAuth
-  material remains disconnected even on an official file route. Native auth
-  presence, the current provider route and file-projection capability are
-  separate facts from a managed identity binding. Retain their existing auth
-  observation and request-mode/credential-manager projections; the retired
-  Health-only `unmanaged_native_session` summary bit is removed. This removal
-  does not delete auth material, change official/custom routing, authorize a
-  projection, create an account or add an IPC field.
+  Explicit `auto`, `keyring`, `ephemeral`, unknown modes and unreadable
+  config stop observation before reading or fingerprinting `auth.json`.
+  Return `authStatus=unavailable`, `credentialManager=unavailable`,
+  `accountId=null`, `officialSessionPreserved=null`, `pendingRestart=false`,
+  reason `native_projection_unavailable` and only `refresh`. Keep request
+  source observation independent. Never change the store to file.
+- Expose `accountId` only for a matching live binding outside a frozen
+  handoff. Saved credentials can offer a connection action without naming a
+  current account. An unbound login or logout must not borrow that identity.
+  A new binding is `checking` or `pending_restart`. A stored account, a file
+  match or a cleared restart flag cannot prove first-request billing.
+  Keep the retired Health-only `unmanaged_native_session` field absent.
 - Auth delta and selector delta are independent: a matching account leaves
   auth bytes unchanged but can still require a selector write. Official
   connect/switch and disconnect use the bounded edits in
@@ -201,16 +224,79 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
   edits keep owners unavailable. Only refresh can request reconciliation.
   Commit both final owners and the new binding together before retiring the
   intent. Runtime pickup and the first request still need separate evidence.
-- Run `cargo test --manifest-path src-tauri/Cargo.toml --lib -- codex_handoff
-  rotating_auth` with synthetic credentials. Cover both CAS directions, stale
-  receipts, interrupted writes, conflicting processes and destination drift.
-- Apply the shared runtime/restart rule above after an auth or selector write.
-  Do not emit `native_projection_unavailable` for a successful write, or turn
-  positive `completed + pending_restart` into a generic retry failure.
-- Codex disconnect clears FyAgent connection metadata, not the user's auth
-  file. If the top-level selector is commented, the preview lists `config.toml`
-  as a write target and `auth.json` as unchanged. A successful uncomment uses
-  the same live-runtime gate: pending only when Desktop may still be running.
+- Before switching away from an active native grant or reapplying an
+  account, require an unambiguous stopped runtime. `codex_exit_required`
+  is a pre-write refusal. Check again after publication. If an outgoing
+  handoff or reapplication now needs restart, preserve the outstanding
+  intent and return `pending_restart`. A successful local projection
+  remains partial while adoption is unverified.
+- `restart` acknowledges a pending transition. It does not launch or kill a
+  client. If still running, retain `pending_restart`. Once stopped, reobserve
+  the requested revision and move a bound slot to `checking`, or an unbound
+  slot to `disconnected`. `refresh` can reconcile an outstanding handoff.
+- Disconnect clears the managed binding and preserves `auth.json`. When a
+  commented top-level selector is restored, preview `config.toml` as the
+  write target. Under the Codex guard recheck storage and combined revision,
+  then bind the verified config digest through `file_restore_scope` before
+  `atomic_write`. A changed config stops the disconnect before unbinding.
+
+#### External Codex login or logout
+
+1. Reject a changed combined revision with `external_change_detected`.
+   Discard the old connection preview. For a replaced binding report
+   `disconnected`, null account ID and no pending restart. Restrict choices
+   to native-advertised actions. Cancel is local and issues no command.
+2. Each choice gets its own preview. Keep the proof native, bound to the
+   physical home, observation, old binding, selected and previous credential
+   versions, and eligibility. Recompute it under the handoff and authority
+   locks. Accept only verified absence or a complete, matching ChatGPT
+   document. Reject mixed API, agent, personal-token or Bedrock material,
+   changed files and unavailable transfers before detaching anything.
+3. `adopt_external` requires the previous binding. Preview zero writes and
+   preserve both vendor files. Suspend the previous grant in the native
+   store, then compare and detach its exact connection in SQLite, marking
+   the credential `requires_reauth`. Retain the accepted revision. If SQL
+   failed after suspension, startup can finish that detach without restoring
+   the grant. A fresh confirmed login is required to replace it.
+4. Adoption completes **local detachment only**. Never import, refresh or
+   log out the external session. An accepted external login at the same
+   revision reports `native_only`, `officialSessionPreserved=true` and
+   `refresh`, optionally `reapply_account`. An accepted logout has no
+   retained-login marker. A new external change needs fresh observation.
+5. `reapply_account` requires the selected ready FyAgent-owned Codex grant.
+   If the live login matches a managed identity, return `canApply=false`
+   with `external_change_detected`. Wait for explicit external logout and
+   reread. Otherwise disclose auth replacement and any selector change,
+   detach the old binding if present and use the ordinary guarded projection.
+   Never acquire control of the external grant from its presence on disk.
+
+#### Uncertain first connection or reapplication
+
+For a handoff without a managed outgoing grant, finding the same prior
+login or absence after interruption cannot establish that publication never
+happened. Check the original destination and native reservation. An unchanged
+active grant with no reservation and the exact prior state can discard the
+unused intent. A matching transfer that reached the native store must be
+suspended even if the first SQLite freeze failed. Restore only a provably
+owned selector change, reread the pair and retire the exact unbound incoming
+credential as `requires_reauth` before clearing the intent. Keep unresolved
+evidence if checks fail. Recovery never recreates an old login file.
+
+#### Removing a managed account
+
+The account preview ID (`mp1:` plus 32 lowercase hex digits) binds the
+account revision, all reviewed credentials and their dependent connections.
+Recompute it under the authority lock. A pending Codex handoff blocks
+removal. Verify each slot before marking it deleted in the native store and
+revoked locally. Then remove matching bindings and verify local grant and row
+removal. Preserve tombstones across interrupted cleanup and old DB restore.
+
+The optional `removal` receipt reports `refresh`, `connections` and `local`
+in order. Each starts unknown when attempted and advances to `completed` on
+verification. Later unattempted steps remain `not_started`. A partial receipt
+requires fresh review before retry. `nativeSignOut=not_requested` and
+`serverRevocation=unsupported` are fixed. Local removal cannot certify that
+the vendor application signed out or the provider revoked authorization.
 
 ### Grok fail-closed consumer
 
@@ -256,19 +342,26 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
   A stale revision invalidates the preview. Never overwrite a later writer.
 - `consumer=opencode` creates an independent
   `purpose=opencode_provider` credential. Proxy/Codex/Grok/Copilot purposes are
-  rejected rather than copied. After successful file readback, the service
-  attempts to transfer refresh ownership to `opencode`.
+  rejected. A fresh preview proves a current store revision only. Connect
+  requires an empty slot or a verified native ownership record. A replacement
+  OAuth or API entry cannot be overwritten or removed by renewing the preview.
+  The legacy proof binds the path, provider and canonical entry. The SQLite
+  proof also checks row identity. Keep all ownership evidence native.
 - An unavailable OpenCode store exposes refresh only, even if an independent
   ready credential exists. Provider-purpose choices exclude this target until a
   fresh read confirms manual repair; observation itself writes zero bytes.
 - External-write hot reload is not proven. A successful FyAgent write remains
   `pending_restart`; do not also emit `native_projection_unavailable`, which
   means the write itself was unavailable.
-- Owner transfer occurs after file readback. A CAS miss (`Ok(false)`) records
-  the connection with `pending_restart` evidence and returns `partial` /
-  `partial_completion`. A hard repository error currently returns before that
-  connection metadata upsert even though the official file may already have
-  changed. This is a known recovery residual, not an atomic rollback.
+- Stage an operation in the native provider slot before publishing. Connect
+  reserves the independent grant and transfers ownership to `opencode` only
+  after matching readback. A transfer CAS miss or repository error can
+  follow publication. Do not report rollback or repeat the write. Reconcile
+  at startup or before the next slot change. An unreadable store cannot
+  prove absence. A different entry cannot reactivate the old local grant.
+- Disconnect verifies the owned slot, removes only that entry and confirms
+  absence. Acknowledge a pending empty slot only with its matching receipt.
+  A disconnected external grant needs fresh authorization to reconnect.
 - Copilot login is not provided by Managed Auth. A legacy Copilot row without
   stable identity remains blocked and must not be projected.
 
@@ -285,16 +378,21 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
 | Codex effective store is explicit auto/keyring/ephemeral/unknown                                      | store unsupported; zero auth write                                                                                       |
 | Codex/Grok/OpenCode summary has `target_id: None`                                                     | slot is unbound to a lifecycle install; not missing-install evidence                                                     |
 | ready CodexNative credential while live identity differs                                              | disconnected / saved-not-projected; not connected                                                                        |
-| live Codex identity matches bound credential and no restart is pending                                | connected; may still be third-party route with session preserved                                                         |
+| Codex identity matches the binding                                                                    | honor pending restart and checking before reporting connected                                                            |
+| Codex preview no longer matches the external login                                                    | `external_change_detected`, reread and preview an allowed choice again                                                   |
+| Connection preview expired, consumed, superseded or redirected                                        | `target_changed`, no replay                                                                                              |
+| Codex switch or reapplication needs client exit before writing                                        | `codex_exit_required`, no publication, exit and review again                                                             |
+| Codex transfer frozen and outcome uncertain                                                           | unavailable, refresh for reconciliation, no automatic replay                                                             |
 | Grok has a ready `grok_native` credential while projection is unavailable                             | current summary is `unavailable` + `native_projection_unavailable`; not native pickup                                    |
 | Grok helper/file gate is false                                                                        | `Unsupported` / `partial`; no vendor file write                                                                          |
 | Proxy tries to resolve `purpose=grok_native`                                                          | conflict; no refresh                                                                                                     |
-| OpenCode data dir exists but PATH CLI does not                                                        | observe `auth.json`; not `AuthObserverUnavailable`                                                                       |
-| OpenCode legacy JSON and default DB are both absent                                                                       | empty provider set; not observer failure                                                                                 |
-| OpenCode readback differs                                                                             | report stale/uncertain; preserve backup and never blindly overwrite external bytes                                       |
+| OpenCode data dir exists but PATH CLI does not                                                        | observe the resolved store without invoking a CLI                                                                        |
+| OpenCode legacy JSON and default DB are both absent                                                   | empty provider set if no conflicting storage evidence exists                                                             |
+| OpenCode readback differs                                                                             | report uncertainty and preserve the external entry                                                                       |
 | OpenCode write and readback succeed while hot reload is unproven                                      | `completed` + `pending_restart`; returned overview marks the connection pending; not `native_projection_unavailable`     |
-| Codex write succeeds while Desktop is `NotRunning` or `NotInstalled`                                  | `completed` with no `pending_restart`; connect/switch status follows identity readback, disconnect clears the binding    |
-| Codex write succeeds while Desktop is Running / Ambiguous / Untrusted / Unsupported / inspect error   | `completed` + `pending_restart`; fail closed                                                                             |
+| Codex binding written and both runtime checks clear                                                   | partial until confirmed, binding remains checking                                                                        |
+| Codex client may still be using the previous login after writing                                      | `pending_restart`, preserve any outstanding handoff and reread after exit                                                |
+| Local removal interrupted after stopping refresh                                                      | preserve tombstones and report the remaining stages independently                                                        |
 | token, SecretRef, auth bytes, or raw helper output reaches DTO/log/DOM                                | security regression                                                                                                      |
 | Display paths arrive outside explicit impact/recovery metadata                                        | security regression                                                                                                      |
 | Connection mutation lacks a matching fresh single-use preview                                         | reject before vendor write                                                                                               |
@@ -304,18 +402,21 @@ CODEX_EXTERNAL_WRITE_HOT_RELOAD_PROVEN = false
 
 ## 5. Good / Base / Bad Cases
 
-- **Good:** OpenCode replaces only the `openai` entry, preserves unknown keys,
-  writes atomically with `0600`, rereads equal bytes, transfers ownership, and
-  reports `pending_restart` until Desktop pickup is HIL-proven.
+- **Good** OpenCode updates only its owned `openai` entry, preserves unrelated
+  keys, verifies readback and ownership, then reports `pending_restart`.
+- **Good** Adopting an external Codex login leaves both files unchanged,
+  suspends the previous grant and reports the retained native session.
+- **Bad** A fresh preview of someone else's OpenCode entry is treated as
+  authority to delete it, or a lost response triggers a second projection.
 - **Good:** Codex A→B replaces the auth file; if the live top-level
   `model_provider` is active, official connect comments that one line and
   leaves `[model_providers.*]` intact. Disconnect or a disconnected slot with
   that line still commented uncomments the same selector. An explicit unofficial
-  source change also uncomments it instead of duplicating it. When Codex
-  Desktop is not running or not installed, no Restart action is needed.
+  source change also uncomments it instead of duplicating it. A stopped
+  Desktop and no possible app-server clear the runtime check.
   Connect/switch and disconnect still produce different binding states.
-- **Base:** OpenCode has no `auth.json`; observation returns an empty provider
-  set without requiring a CLI.
+- **Base** A clean OpenCode home without a database or JSON file has no
+  observed providers. No CLI is needed.
 - **Base:** Codex unset store and missing `model_provider` are effective file
   and openai; explicit keyring remains unavailable with zero write.
 - **Bad:** infer Codex connected from credential presence alone, copy a Proxy
@@ -329,6 +430,7 @@ mise run rust:fmt:check
 mise run rust:check
 mise run rust:clippy
 mise run rust:test -- managed_auth
+mise run rust:test -- rotating_auth
 mise run rust:test -- model_provider_line
 mise run rust:test -- source_switch
 mise run rust:test -- opencode
@@ -350,22 +452,39 @@ Required assertions:
   once; absent confirmation or changed overrides authorize zero vendor writes;
 - Grok production gates remain false and write zero vendor bytes;
 - Codex/Grok/OpenCode `target_id` is currently `None`;
-- OpenCode missing-file and no-PATH observation; closed-key read/modify/write
-  preserves unrelated, undecodable, `wellknown`, and extra official fields;
-- OpenCode current observation revisions, readback mismatch refusal, exact-preimage recovery, Unix
-  `0600`, purpose isolation, and owner transfer only after file readback;
-- OpenCode owner-transfer CAS miss returns partial with pending evidence, while
-  a hard repository error keeps its documented recovery residual explicit;
-- Codex and OpenCode positive writes use `completed + pending_restart` when a
-  live process may still hold previous credentials; Codex
-  `live_restart_is_only_required_when_desktop_may_be_running` covers
-  NotRunning/NotInstalled vs fail-closed statuses; `project_under_guard` still
-  asserts pending on writes so file-layer tests stay conservative;
-  strict renderer parsing rejects every other non-null reason on a completed result;
+- `codex_handoff_tests.rs` covers login and logout during preview, preservation
+  of mixed documents, interrupted detach, freeze errors and zero-row updates,
+  unknown first publication followed by logout, guarded selector recovery and
+  a retained native login. Check file bytes, both ownership records, connection
+  identity, restart evidence and a second recovery. Exercise the last config
+  comparison at disconnect as well as the earlier storage-mode recheck.
+  Retain coverage for failed and zero-row owner changes in both directions,
+  destination drift, competing processes and an outstanding intent.
+- `removal_tests.rs` covers changes after preview, a failed cleanup followed
+  by fresh review, and a receipt that never claims native or upstream logout.
+  Also exercise late exchange results after deletion and old database
+  restore against the surviving OS record. Neither may revive the grant.
+- `consumers/opencode/tests.rs` exercises both stores, missing files and no
+  CLI, migration uncertainty, busy or stale writes, unrelated changes and
+  replaced entries. Verify Unix `0600`, preservation of unrelated providers,
+  `wellknown` and unknown entries, and no replayable credential backup.
+- `service.rs` covers OpenCode publication followed by owner CAS failure or
+  connection persistence failure. On restart require matching readback before
+  settling, unchanged vendor bytes during reconciliation and a new grant
+  after disconnect.
+- Round-trip native mutation DTOs through the renderer parser, including a
+  stopped Codex projection, restart acknowledgement, pre-write exit refusal
+  and OpenCode `completed` with `pending_restart`. A missing reason on a
+  partial result is a contract failure. Test the app-server separately from
+  Desktop detection and keep the low-level file receipt conservative.
 - native sidecar/password discovery stays absent, and DTO/log/DOM leak tests
   cover tokens, SecretRef, raw auth bytes and helper output; only the explicit
   impact/recovery DTO permits native-owned display paths;
-- Codex HIL remains optional smoke evidence, not a runtime production gate.
+- Use synthetic grants and isolated roots for automated tests. The #503
+  acceptance gate remains open until redacted real-account OAuth evidence
+  exists on **both macOS and Windows**, including client pickup and first
+  request attribution. Mock IPC, native fixture tests and file readback
+  alone cannot close it. Do not store credentials or callback URLs in evidence.
 
 ## 7. Wrong vs Correct
 
@@ -387,8 +506,9 @@ Correct:
 OpenCode selects a purpose-compatible credential under auth.json revision
 consumer-specific write -> readback -> refresh-owner transfer
 Codex runtime may hold old credentials, or OpenCode runtime unobserved -> pending_restart
-Codex Desktop NotRunning/NotInstalled after write -> no Restart; reread binding state
-Codex live identity match -> connected; otherwise saved-not-projected
+Codex Desktop stopped + no possible app-server -> reread binding and pending state
+Codex new binding -> checking until independent confirmation
+external login changed -> discard preview -> reread -> new explicit choice
 official connect -> comment first top-level model_provider; keep [model_providers.*]
 disconnect / disconnected+commented -> uncomment the same selector; keep [model_providers.*]
 unofficial source -> uncomment the same selector; never a second model_provider line

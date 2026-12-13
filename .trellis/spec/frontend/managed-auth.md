@@ -41,6 +41,10 @@ interface ManagedAuthPort {
   getLoginSession(sessionId: string): Promise<ManagedAuthLoginSessionSnapshot>;
   cancelLogin(sessionId: string): Promise<ManagedAuthLoginSessionSnapshot>;
   reopenLogin(sessionId: string): Promise<ManagedAuthLoginSessionSnapshot>;
+  confirmLogin(
+    sessionId: string,
+    confirmationId: string,
+  ): Promise<ManagedAuthLoginSessionSnapshot>;
   switchLoginMethod(
     sessionId: string,
     method: ManagedAuthLoginMethod,
@@ -60,7 +64,7 @@ interface ManagedAuthPort {
   ): Promise<ManagedAuthMutationResult>;
   applyConnectionAction(
     request: ManagedAuthConnectionActionRequest,
-    previewId?: string,
+    previewId?: string | null,
   ): Promise<ManagedAuthMutationResult>;
   previewConnectionAction(
     request: ManagedAuthConnectionActionRequest,
@@ -70,7 +74,31 @@ interface ManagedAuthPort {
 
 There is no `getActiveLoginSession`, `mutateAccount`, or `mutateConnection`
 method. Active login sessions arrive on `overview.activeSessions`. Mutation
-`operationId` is a hyphenated UUID v4.
+`operationId` is a hyphenated UUID v4 from the result. It cannot be used
+as permission to submit the mutation again.
+
+```ts
+interface ManagedAuthConnectionActionRequest {
+  connectionId: string;
+  expectedRevision: string;
+  action: ManagedAuthConnectionAction;
+  accountId: string | null;
+}
+
+interface ManagedAuthRemovalReceipt {
+  refresh: "completed" | "unknown";
+  connections: "completed" | "unknown" | "not_started";
+  nativeSignOut: "not_requested";
+  local: "completed" | "unknown" | "not_started";
+  serverRevocation: "unsupported";
+}
+```
+
+Only `connect_account`, `switch_account` and `reapply_account` take a
+non-null account ID. `adopt_external` uses null. Both external-login actions
+require a fresh connection preview ID (UUID v4) at apply time. Keep this
+separate from account-removal preview IDs (`mp1:` plus 32 lowercase hex
+digits) and the login review's `confirmationId`.
 
 The closed provider set is:
 
@@ -122,12 +150,14 @@ request mode is a third-party API.
   the existing account and connection rows.
 - Account detail lists already-linked software and matching unlinked software
   for the same provider. Linked means live-connected (`accountId` matches and
-  `authStatus` is not `disconnected`). A saved-not-projected Codex slot that
-  already names this account still belongs in the connectable list and still
-  exposes `connect_account` / `switch_account` when the backend advertises
-  them. If that slot also advertises `disconnect` while still disconnected, the
-  account page labels it 「恢复第三方模型来源」: it restores the unofficial
-  top-level selector without connecting official login. Linked cards expose the
+  `authStatus` is not `disconnected`). Current Codex summaries leave
+  `accountId` null for a saved account without a matching live binding.
+  Never fill that gap from the first account, the default or a login hint.
+  An older disconnected summary can still name a saved account. Keep it
+  in the connectable list and offer `connect_account` or `switch_account`
+  only when advertised. If that slot offers `disconnect`, label it
+  「恢复第三方模型来源」. It restores the unofficial top-level selector
+  without connecting official login. Linked cards expose the
   closed connection actions that change the bound account (`switch_account`).
   `switch_to_official` is a retained wire value, not a currently advertised
   account mutation. A ready account may also start a `connect_consumer` login
@@ -209,21 +239,70 @@ also applies when recovering active sessions from the account overview.
 - Request payloads contain opaque IDs, expected revisions and closed actions.
   The renderer does not send credentials, filesystem locations, commands,
   arguments, environment variables or arbitrary URLs.
+- A login in `awaiting_confirmation` carries `review`. Show the reviewed
+  identity and workspace. Send only the current session and confirmation
+  IDs to `confirmLogin` after explicit acceptance. A mismatch, cancellation,
+  timeout or old review cannot approve a replacement. A new authorization
+  must stay scoped to its selected consumer.
+- Validate connection preview ID, action, account, connection and revision
+  against the request. Require disjoint unique `writeTargets` and
+  `preservedPaths`. Reject any advertised write for `adopt_external`.
+  Treat `canApply=false` as a refusal even if a preview ID was returned.
 - A completed login stage or completed mutation outcome accepts only
   `reasonCode=null` or `reasonCode=pending_restart`. `pending_restart` is a
   successful save/readback that still awaits consumer pickup, not a failed
   operation. Any other non-null completed reason rejects the whole response.
   The freshly parsed overview, not `pendingRestartConsumers` alone, decides
-  which connection is pending.
+  which connection is pending. A `partial` or `failed` mutation requires
+  a non-null closed reason. Invalid or missing responses leave the outcome
+  unknown. Reread the overview before any new choice.
+
+### Codex external login or logout
+
+- Only act on the Codex OpenAI connection. Unsupported or unreadable
+  storage has `authStatus=unavailable`, `credentialManager=unavailable`,
+  null `accountId` and `officialSessionPreserved`, no pending restart,
+  `native_projection_unavailable` and only `refresh`. A model source or a
+  saved account cannot restore a file action.
+- A changed login uses `external_change_detected`, a disconnected slot
+  managed by Codex and no account ID. A stale preview or apply must stop.
+  Reread the overview, keeping the original selection by account ID.
+  While reading or after failure, offer cancellation and safe reread only.
+  A late response cannot reopen a closed dialog or replace a newer choice.
+  Closing discards that review. When status is unavailable or the action
+  was withdrawn, close and refresh before opening another preview.
+- Offer 「采用外部登录」, 「重新应用所选账号」 and 「取消并保持现状」 when both
+  mutations are advertised. Omit unavailable actions. Focus cancel when
+  entering review. Cancel sends no mutation. Adopting leaves both Codex
+  files untouched, preserves the current login or logout and detaches the
+  prior local account, which needs fresh authorization.
+- Reapplying replaces the external login with the explicitly selected
+  saved account. Show the new file impact including any selector change.
+  If the selected account disappeared, ask the user to choose again.
+  A direct reapply starts without a selection. A fresh preview and a new
+  confirmation are required after every change, including a second drift.
+- A refused reapply preview with `external_change_detected` asks the user
+  to sign out in Codex first. 「重新读取连接」 only reads. After logout,
+  follow the newly advertised action. If only `connect_account` remains,
+  close the obsolete choice and start a new connection preview.
+- A retained login has the same unbound Codex slot with the sole reason
+  `native_only`, `officialSessionPreserved=true` and `refresh`, optionally
+  `reapply_account`. Show 「当前登录仅保留在 Codex 中」 even with no replacement
+  account. Do not offer another adoption or imply import. An accepted
+  logout loses this marker and never names a spare account as current.
+- `codex_exit_required` means the client must fully exit **before** writing.
+  Reopen a fresh preview after exit. `pending_restart` can follow publication.
+  Show what is pending and reread after exit. A restart acknowledgement,
+  a matching file or a `checking` binding does not verify request billing.
 
 ### State and mutations
 
-- Connecting, switching or disconnecting an account first requests a native
-  impact preview. The dialog shows changed/created files, backup locations and
-  unchanged paths through shared `FileWriteDisclosure`. It cannot confirm
-  while the preview is absent, stale, failed or disallowed. The one-shot
-  confirmation submits the same request plus its opaque `previewId`; neither
-  selection nor opening/cancelling the dialog performs a file write.
+- Request a native impact preview before connecting, switching, resolving
+  external changes or disconnecting. The dialog shows changed or created
+  files, backup locations and unchanged paths through the shared
+  `FileWriteDisclosure`. Disable confirmation while the preview is absent,
+  stale, failed or disallowed. Confirm once with the same request and its
+  opaque `previewId`. Selection, opening and cancellation never write files.
 - A changed account selection gets a new Query-owned preview. Previews stop
   fetching when hidden and are not reused after confirmation. The native
   owner independently enforces expiry, request/path binding and single use.
@@ -235,15 +314,16 @@ also applies when recovering active sessions from the account overview.
 - TanStack Query owns the overview and active-session snapshots. URL state owns
   the selected view/account/consumer. Secret or OAuth material never enters
   Query state, route state or localStorage.
-- Account quota is a separate Query keyed by `accountId` and the current
-  account revision. It is enabled only for a visible selected OpenAI/xAI
-  account on the accounts view. There is no polling, timer, extra cache store,
-  retry, refetch-on-focus or refetch-on-reconnect. One read runs when that
-  account is selected; later reads are explicit refresh. Switching accounts
-  discards the previous account's windows. A Query error hides the old result.
+- Account quota is a separate Query keyed by `accountId` and
+  `quotaRevision ?? revision` from the selected account. Enable it only
+  for the visible selected OpenAI/xAI account on the accounts view.
+  Disable polling, retries and refetch on focus or reconnect. Do not add
+  a timer or a second cache. Read once per selection and refresh only on
+  explicit request. Switching accounts discards the previous account's
+  windows. A Query error hides the old result.
   Only a native `stale` response may show older values. Show its age and
   unavailable refresh status together. Use `planSummary` only when supplied
-  and validated. An account revision change or removal discards old readings.
+  and validated. A quota revision change or removal discards old readings.
   Keep subscription windows separate from usage estimates and invoices.
   For `native_refresh_required` show 「请重新登录以读取额度」. For expired
   FyAgent-managed login show 「登录已失效，请重新登录。」.
@@ -252,15 +332,26 @@ also applies when recovering active sessions from the account overview.
   persistent route is hidden and on terminal/unmount.
 - Account default/removal and connection actions are revision-checked by
   their native owners. Codex uses the combined observed config/auth revision;
-  OpenCode uses the current auth-file observation rather than an old persisted
-  revision. Positive UI state still comes only from the freshly parsed
-  overview/readback; a preview is not proof the external process picked up a
-  file, and the UI does not manufacture connected state.
+  OpenCode uses the live JSON or SQLite store revision. A new preview
+  cannot grant control over an externally replaced entry. Derive status
+  from the freshly parsed overview. A preview cannot prove that another
+  process has adopted the file.
 - `reopenLogin` asks the backend to open the official page for the current
   non-terminal session. The renderer never receives an authorization URL.
-- Account removal requires a backend impact preview. Failure to disconnect all
-  dependents keeps the account visible and recoverable; the page never hides a
-  still-referenced account.
+- Account removal requires an impact preview for the exact account and
+  revision. A changed set of grants or dependent connections requires a new
+  preview. Do not hide still-referenced accounts. If removal is interrupted,
+  reread before retrying. Never reconstruct an old grant from a backup.
+- When `removal` is supplied, validate all five fields and show the four
+  user-facing outcomes separately. Report refresh stopped or unknown.
+  Report local connection detachment alongside `nativeSignOut=not_requested`
+  because other software may remain logged in. Report local credential
+  cleanup separately. With `serverRevocation=unsupported`, direct the user
+  to the provider's account settings to revoke access.
+- `refresh` is `completed` or `unknown`. Both `connections` and `local`
+  additionally allow `not_started`. A step starts only after its predecessor
+  completes. Local completion and a completed removal outcome must agree.
+  Never infer any of these steps from a disappeared row or missing receipt.
 - Removal-preview completion is scoped to its requesting generation. Cancel,
   replacement and unmount invalidate the old generation so late success/error
   cannot overwrite the next dialog. This does not change native revision,
@@ -268,9 +359,15 @@ also applies when recovering active sessions from the account overview.
   cancelling shared source entrance; no minimum loading timer is permitted.
 - Connection mutation results are retained by connection ID. A failure or partial
   result on target B never clears target A's completion. Failed writes reread the
-  overview; retry selects the latest connection revision and opens a fresh,
-  single-use preview rather than resubmitting the consumed one. These are
+  overview before a new attempt. A lost response may follow a real write.
+  Never replay a consumed preview or label a missing receipt as no change.
+  If the slot only permits refresh, wait for native reconciliation. Retry
+  uses the latest connection revision and a fresh one-shot preview. These are
   per-target actions, not an atomic batch operation.
+- For `refresh_outcome_unknown`, explain that automatic retry is paused.
+  Offer a status check and fresh login if needed. Only `refresh_paused`
+  allows release of a local pause when the slot advertises that action.
+  Keep `refresh_rate_limited` separate and respect the server wait.
 - `pendingRestart`, partial completion, external change, unavailable authority
   and recovery-required remain explicit states. Starting a browser, writing a
   credential or launching software is not sufficient to paint success.
@@ -309,11 +406,13 @@ also applies when recovering active sessions from the account overview.
   actions use semantic roles, visible focus, keyboard operation and translated
   or stable Chinese accessible names according to the current Renderer language
   policy.
-- Dialog focus is restored to the invoking control. Copy feedback does not move
-  focus. Reduced-motion mode disables non-essential animation. Keep controlled
-  Dialog wrappers mounted, or use the reviewed `AnimatePresence` boundary with
-  a fresh conditional session key. Close immediately removes actions and clears
-  session/device-code content. The non-credential provider/purpose chooser may
+- Restore focus to the invoking control. If the connection action
+  disappears on reread, restore focus to the selected tab. Copy feedback
+  does not move focus. Reduced-motion mode disables non-essential animation.
+  Keep controlled Dialog wrappers mounted, or use the reviewed
+  `AnimatePresence` boundary with a fresh conditional session key. Closing
+  immediately removes actions and clears session and device-code content.
+  The non-credential provider/purpose chooser may
   use `exitContent="fade"` for at most 80ms of original inert/aria-hidden content,
   never a DOM copy or delayed session cancellation. Radix releases modality and
   focus after the backing exits. Do not abruptly `return null` from an
@@ -346,6 +445,11 @@ also applies when recovering active sessions from the account overview.
 | Account/default/removal or OpenCode file mutation has a stale revision                                                | Preserve stale error, reread, and require an explicit retry.                                                                                            |
 | Displayed connection revision or native preview no longer matches                                                     | Reject/reread and require a fresh explicit confirmation; no optimistic success                                                                          |
 | Codex is `disconnected` with a saved account but live identity is absent or different                                 | Present “账号已保存”, not “已连接”; never count it as proven native pickup.                                                                             |
+| A Codex preview or apply reports an external change                                                                   | Invalidate the old choice, reread and request fresh approval for an advertised action.                                                                  |
+| A retained Codex login only advertises refresh                                                                        | Keep the retained-login explanation and offer refresh only.                                                                                             |
+| Codex must exit before write                                                                                          | Explain that no switch occurred. Require a new preview after exit.                                                                                      |
+| A partial mutation has no reason or a receipt is missing                                                              | Do not claim success or automatically resubmit. Reread and require a new decision.                                                                      |
+| A removal claims provider revocation or reports out-of-order steps                                                    | Reject the invalid receipt.                                                                                                                             |
 | Completed login/mutation has `reasonCode=pending_restart`                                                             | Accept the response, render the returned overview, and offer restart-specific guidance; do not show a generic retry.                                    |
 | Completed login/mutation has another non-null reason                                                                  | Reject the response as invalid managed-auth data.                                                                                                       |
 | Account removal preview fails                                                                                         | Do not expose the destructive confirmation.                                                                                                             |
@@ -355,6 +459,13 @@ also applies when recovering active sessions from the account overview.
 | Access/refresh token, OAuth authorization code, PKCE verifier, raw state/command or unapproved path escapes its owner | Security regression; allowlisted device `userCode`/verification URI and parsed file-impact display metadata are intentional, not credentials to replay. |
 
 ## 5. Good / Base / Bad Cases
+
+- **Good** An external login invalidates a switch preview. Rereading still
+  offers the requested account. Choosing reapply opens a new preview.
+- **Base** With no saved replacement, an adopted Codex login only offers
+  refresh. Removing the local account still leaves provider access separate.
+- **Bad** Reuse an old preview after closing Codex, substitute the first
+  available account or describe local cleanup as provider revocation.
 
 - **Good:** Codex displays selected OpenAI account metadata, `DeepSeek API` as
   the current request source and `官方登录已保留` as separate facts; it does not
@@ -445,9 +556,19 @@ Required assertions include:
 - login-session polling stops while the persistent `/auth` route is hidden
   and resumes without starting a second session.
 
-Browser and mock tests prove renderer behavior only. Real OAuth, OS keyring,
-consumer projection, token renewal and restart evidence require the native/HIL
-matrix in the backend owner.
+Focused regressions live in `tests/renderer/features/managed-auth.test.ts`
+and `tests/renderer/pages/auth/{CodexDrift,Page}.test.tsx`. Cover changed
+logins during preview and apply, repeated drift, missing accounts, explicit
+reread after logout, failed and late responses, focus after cancellation,
+retention with and without an alternative, and refusal of non-file writes.
+Check no second apply on reread. Exercise interrupted removal, all receipt
+stages and closed error mapping. Include real native DTO shapes for a
+stopped client and a pending restart in parser tests.
+
+Browser and mock tests prove renderer behavior only. #503 still requires
+redacted, real-account OAuth acceptance on macOS and Windows, including
+native credential storage, renewal, client pickup and request attribution.
+That evidence is outstanding.
 
 ## 7. Wrong vs Correct
 
