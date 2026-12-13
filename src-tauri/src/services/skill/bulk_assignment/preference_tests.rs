@@ -100,6 +100,9 @@ fn recovery499_mixed_observation_and_activation_is_read_only_and_checks_postimag
     assert_eq!(recovered["receipt"], json!(receipt));
     assert_eq!(read(false).unwrap().unwrap(), json!(receipt));
     assert!(!recovered.to_string().contains("assignmentProof"));
+    let records = crate::services::batch_toggle::recorded::pending(&fresh, "skill").unwrap();
+    assert_eq!(records[0]["changedIndices"], json!([1]));
+    assert_eq!(records[0]["missingCount"], 0);
 
     let installed = Resource::resolve("managed", Some(Codex))
         .unwrap()
@@ -119,4 +122,69 @@ fn recovery499_mixed_observation_and_activation_is_read_only_and_checks_postimag
     assert!(f.db.get_installed_skill(ids[0]).unwrap().is_none());
     assert!(!Resource::resolve("observed", None).unwrap().exists());
     assert_eq!(fs::read(existing.join("SKILL.md")).unwrap(), original);
+}
+
+#[test]
+#[serial_test::serial]
+fn recovery499_missing_observation_releases_only_the_conflicted_batch() {
+    use crate::services::{
+        batch_toggle::recorded::{acknowledge, pending},
+        change_snapshot::receipts::lose_next_assignment_result,
+    };
+    use SkillTargetId::Codex;
+    let f = Fixture::new();
+    review_copy_mode();
+    let state = crate::store::AppState::new(f.db.clone());
+    let existing = Resource::resolve("observed", Some(Codex)).unwrap();
+    write_skill(&existing, "Existing");
+    let managed = f.install("managed");
+    let ids = ["local:observed", managed.as_str()];
+    let catalogue = SkillService::get_all_installed(&f.db).unwrap();
+    let operations = ids
+        .iter()
+        .map(|&id| {
+            let skill = catalogue.iter().find(|entry| entry.id == id).unwrap();
+            let mut cell = operation(id, Codex, true);
+            let mut expected = json!(skill);
+            expected["sourceRevision"] =
+                json!(SkillService::assignment_source_revision(skill).unwrap());
+            cell.expected_identity = Some(expected);
+            cell
+        })
+        .collect();
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "skill.bulk".into(),
+        operations,
+        preconfigure_only: false,
+    };
+    let ticket = request.preview(&state).unwrap();
+    lose_next_assignment_result();
+    assert!(request.execute(&state, &ticket).is_err());
+    let reopened = crate::store::AppState::new(f.db.clone());
+    assert_eq!(
+        pending(&reopened, "skill").unwrap()[0]["state"],
+        "confirmed"
+    );
+    fs::rename(
+        &existing,
+        existing.parent().unwrap().parent().unwrap().join("outside"),
+    )
+    .unwrap();
+    let rows = pending(&reopened, "skill").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["state"], "conflict");
+    assert_eq!(rows[0]["missingCount"], 1);
+    assert_eq!(rows[0]["changedIndices"], json!([]));
+    assert_eq!(
+        rows[0]["operations"],
+        json!([{"id": managed,"target":"codex","enabled":true}])
+    );
+    assert_eq!(
+        serde_json::json!(acknowledge(&reopened, &request.operation_id).unwrap()),
+        rows[0]
+    );
+    assert!(pending(&reopened, "skill").unwrap().is_empty());
+    assert!(f.apps(&managed).codex);
+    assert!(!existing.exists());
 }

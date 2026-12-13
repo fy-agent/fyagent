@@ -1141,7 +1141,7 @@ fn assignment_undo_never_erases_a_newer_toggle_with_identical_bytes() {
 #[serial_test::serial]
 fn review_499_same_value_inspection_does_not_create_a_receipt_or_overlook_drift() {
     use crate::services::{
-        batch_toggle::recorded::{lookup, Request},
+        batch_toggle::recorded::{acknowledge, lookup, pending, Request},
         change_snapshot::receipts::lookup_operation,
     };
     let home = tempfile::tempdir().unwrap();
@@ -1165,7 +1165,14 @@ fn review_499_same_value_inspection_does_not_create_a_receipt_or_overlook_drift(
     assert!(lookup(&state, &receipt.operation_id, false)
         .unwrap()
         .is_some());
+    let row = pending(&state, "mcp").unwrap().remove(0);
+    assert_eq!(row["state"], "confirmed");
     seed(&path, "# edited\n");
+    let ack = serde_json::json!(acknowledge(&state, &receipt.operation_id).unwrap());
+    assert_eq!(ack["state"], "conflict");
+    assert_eq!(ack["changedIndices"], serde_json::json!([]));
+    assert!(ack["snapshotId"].is_null());
+    assert!(pending(&state, "mcp").unwrap().is_empty());
     assert!(!request.verify(&state).unwrap_or(false));
     let conflict = lookup(&state, &receipt.operation_id, false)
         .unwrap()
