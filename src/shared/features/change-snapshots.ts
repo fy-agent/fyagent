@@ -170,7 +170,13 @@ const PENDING_ASSIGNMENT_STATES = new Set<string>([
   "failed",
   "unchanged",
 ]);
-const MCP_TARGETS_SET = new Set<string>(MCP_TARGET_IDS);
+// Temporary isolated 7+2 MCP audit targets; switch to MCP_AUDIT_TARGET_IDS from ./directory on merge.
+const MCP_EXTENDED_TARGET_IDS = ["gemini", "hermes"] as const;
+const MCP_AUDIT_TARGET_IDS = [
+  ...MCP_TARGET_IDS,
+  ...MCP_EXTENDED_TARGET_IDS,
+] as const;
+const MCP_AUDIT_TARGETS_SET = new Set<string>(MCP_AUDIT_TARGET_IDS);
 const SKILL_TARGETS_SET = new Set<string>(SKILL_TARGET_IDS);
 
 export function isValidPendingAssignment(
@@ -217,7 +223,7 @@ export function isValidPendingAssignment(
   if (total < 1 || total > MAX_PENDING_ASSIGNMENT_OPERATIONS) return false;
   if (row.targetId === "mcp.toggle" && total !== 1) return false;
 
-  const allowedTargets = isSkill ? SKILL_TARGETS_SET : MCP_TARGETS_SET;
+  const allowedTargets = isSkill ? SKILL_TARGETS_SET : MCP_AUDIT_TARGETS_SET;
   const cells = new Set<string>();
   for (const op of row.operations) {
     if (!op || typeof op !== "object" || Array.isArray(op)) return false;
@@ -264,6 +270,34 @@ function samePendingCell(
   return a.id === b.id && a.target === b.target && a.enabled === b.enabled;
 }
 
+function sameConfirmedChangeSet(
+  before: PendingAssignment,
+  next: PendingAssignment,
+): boolean {
+  if (
+    before.snapshotId !== next.snapshotId ||
+    before.changedIndices.length !== next.changedIndices.length
+  ) {
+    return false;
+  }
+  const changedKey = (record: PendingAssignment, index: number) => {
+    const cell = record.operations[index];
+    return cell ? JSON.stringify([cell.id, cell.target, cell.enabled]) : null;
+  };
+  const beforeChanged = new Set<string>();
+  for (const index of before.changedIndices) {
+    const key = changedKey(before, index);
+    if (!key) return false;
+    beforeChanged.add(key);
+  }
+  if (beforeChanged.size !== before.changedIndices.length) return false;
+  for (const index of next.changedIndices) {
+    const key = changedKey(next, index);
+    if (!key || !beforeChanged.has(key)) return false;
+  }
+  return true;
+}
+
 export function isConsistentPendingAssignment(
   before: PendingAssignment | undefined,
   next: PendingAssignment,
@@ -273,6 +307,13 @@ export function isConsistentPendingAssignment(
     before.operationId !== next.operationId ||
     before.targetId !== next.targetId ||
     before.preconfigureOnly !== next.preconfigureOnly
+  ) {
+    return false;
+  }
+  if (
+    before.state === "confirmed" &&
+    next.state === "confirmed" &&
+    !sameConfirmedChangeSet(before, next)
   ) {
     return false;
   }

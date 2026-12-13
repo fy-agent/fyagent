@@ -39,7 +39,13 @@ export function sameAssignmentApps(
   const keysB = Object.keys(b).filter((key) => b[key] !== undefined);
   if (keysA.length !== keysB.length) return false;
   for (const key of keysA) {
-    if (a[key] !== b[key]) return false;
+    if (
+      !Object.prototype.hasOwnProperty.call(b, key) ||
+      typeof a[key] !== "boolean" ||
+      a[key] !== b[key]
+    ) {
+      return false;
+    }
   }
   return true;
 }

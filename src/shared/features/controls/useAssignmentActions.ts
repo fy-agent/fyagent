@@ -43,6 +43,7 @@ import {
   type BulkAssignmentPendingLock,
   type BulkAssignmentPlan,
   type BulkAssignmentResult,
+  type McpAuditTargetId,
   type PendingVerificationReason,
 } from "../bulk-assignment";
 import {
@@ -52,8 +53,10 @@ import {
 } from "../change-snapshots";
 import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
 import {
+  MCP_TARGET_IDS,
+  MCP_TARGETS,
   PRODUCT_DIRECTORY,
-  SKILL_TARGETS,
+  SKILL_TARGET_IDS,
   type McpTargetId,
   type SkillTargetId,
 } from "../directory";
@@ -132,8 +135,35 @@ export type ResolvedTargetInstallState =
   | "uninstalled"
   | "unknown";
 
-export function assignmentTargetLabel(target: SkillTargetId): string {
-  return SKILL_TARGETS.find((entry) => entry.id === target)?.label ?? target;
+// Temporary isolated 7+2 MCP audit targets; switch to MCP_AUDIT_TARGETS /
+// MCP_AUDIT_TARGET_IDS / MCP_EXTENDED_TARGETS from ../directory on merge.
+const MCP_EXTENDED_TARGETS = [
+  { id: "gemini", label: "Gemini" },
+  { id: "hermes", label: "Hermes" },
+] as const;
+const MCP_AUDIT_TARGETS = [...MCP_TARGETS, ...MCP_EXTENDED_TARGETS] as const;
+const MCP_AUDIT_TARGET_IDS = [...MCP_TARGET_IDS, "gemini", "hermes"] as const;
+const MCP_AUDIT_TARGET_ID_SET: ReadonlySet<string> = new Set(
+  MCP_AUDIT_TARGET_IDS,
+);
+const SKILL_TARGET_ID_SET: ReadonlySet<string> = new Set(SKILL_TARGET_IDS);
+const MCP_EXTENDED_TARGET_ID_SET: ReadonlySet<string> = new Set(
+  MCP_EXTENDED_TARGETS.map((entry) => entry.id),
+);
+
+function isAllowedAssignmentTarget(
+  kind: BulkAssignmentKind,
+  target: string,
+): target is McpAuditTargetId {
+  return kind === "MCP"
+    ? MCP_AUDIT_TARGET_ID_SET.has(target)
+    : SKILL_TARGET_ID_SET.has(target);
+}
+
+export function assignmentTargetLabel(target: McpAuditTargetId): string {
+  return (
+    MCP_AUDIT_TARGETS.find((entry) => entry.id === target)?.label ?? target
+  );
 }
 
 function createPendingWriteError(): Error {
@@ -145,9 +175,9 @@ function createPendingWriteError(): Error {
 
 function formatNamedUndoSummary(
   kind: BulkAssignmentKind,
-  target: SkillTargetId,
+  target: McpAuditTargetId,
   enabled: boolean,
-  confirmedItems: readonly BulkAssignmentResult[],
+  confirmedItems: readonly BulkAssignmentResult<McpAuditTargetId>[],
 ): string {
   const targetLabel = assignmentTargetLabel(target);
   const actionLabel = enabled ? "启用" : "停用";
@@ -157,19 +187,40 @@ function formatNamedUndoSummary(
   return `已为 ${targetLabel} ${actionLabel} ${confirmedItems.length} 个 ${kind === "MCP" ? "MCP" : "Skill"}`;
 }
 
-function reconcileWithAcknowledgedRecord(
-  plan: BulkAssignmentPlan,
-  results: readonly BulkAssignmentResult[],
+function reconcileWithAcknowledgedRecord<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  plan: BulkAssignmentPlan<TTarget>,
+  results: readonly BulkAssignmentResult<TTarget>[],
   record: PendingAssignment,
+  expectedSnapshotId?: string | null,
 ): {
   readonly ok: boolean;
-  readonly results: BulkAssignmentResult[];
+  readonly results: BulkAssignmentResult<TTarget>[];
   readonly snapshotId: string | null;
 } {
   if (
     record.operationId !== plan.operationId ||
     record.preconfigureOnly !== Boolean(plan.preconfigureOnly) ||
     record.state === "pending_verification"
+  ) {
+    return { ok: false, results: [...results], snapshotId: null };
+  }
+  if (
+    record.state === "confirmed" &&
+    (!isChangeSnapshotId(record.snapshotId) ||
+      record.changedIndices.length === 0 ||
+      (expectedSnapshotId != null && record.snapshotId !== expectedSnapshotId))
+  ) {
+    return { ok: false, results: [...results], snapshotId: null };
+  }
+  if (
+    record.state === "confirmed" &&
+    results.some(
+      (entry) =>
+        toAuthoritativeAssignmentStatus(entry.status) ===
+        "pending_verification",
+    )
   ) {
     return { ok: false, results: [...results], snapshotId: null };
   }
@@ -190,7 +241,8 @@ function reconcileWithAcknowledgedRecord(
   if (missingCountInResults > 0 && !canResolveMissingAsConflict) {
     return { ok: false, results: [...results], snapshotId: null };
   }
-  const next = results.map((entry): BulkAssignmentResult => {
+  let promotedUnconfirmed = false;
+  const next = results.map((entry): BulkAssignmentResult<TTarget> => {
     const opIndex = record.operations.findIndex(
       (op) =>
         op.id === entry.id &&
@@ -219,6 +271,13 @@ function reconcileWithAcknowledgedRecord(
     }
     if (record.state === "confirmed") {
       const changed = changedSet.has(opIndex);
+      if (
+        changed &&
+        existingAuth !== "confirmed" &&
+        expectedSnapshotId === null
+      ) {
+        promotedUnconfirmed = true;
+      }
       return {
         id: entry.id,
         name: entry.name,
@@ -236,6 +295,9 @@ function reconcileWithAcknowledgedRecord(
       status: "unchanged",
     };
   });
+  if (promotedUnconfirmed) {
+    return { ok: false, results: [...results], snapshotId: null };
+  }
   return {
     ok: true,
     results: next,
@@ -245,17 +307,21 @@ function reconcileWithAcknowledgedRecord(
 
 // A single native transaction has one final receipt. Do not publish provisional
 // callbacks (or release individual locks) before that receipt is reconciled.
-async function executeWithReceipt(
-  plan: BulkAssignmentPlan,
+async function executeWithReceipt<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  plan: BulkAssignmentPlan<TTarget>,
   targetId: AssignmentKind,
   readItems: () => Promise<BulkAssignmentItem[]>,
   assign: (
-    args: BatchAssignmentMutationArgs,
+    args: BatchAssignmentMutationArgs<TTarget>,
   ) => Promise<BatchAssignmentMutationResponse>,
-  onResult: (result: BulkAssignmentResult) => void,
+  onResult: (result: BulkAssignmentResult<TTarget>) => void,
   recovery: AssignmentRecovery | undefined,
   deferDelivery = false,
-): Promise<BatchAssignmentOutcome & { present?: AssignmentPresentation }> {
+): Promise<
+  BatchAssignmentOutcome<TTarget> & { present?: AssignmentPresentation }
+> {
   const submission: { record?: PendingAssignment; received?: boolean } = {};
   const outcome = await executeBatchAssignmentWithSnapshot(
     plan,
@@ -287,7 +353,7 @@ async function executeWithReceipt(
   let present: AssignmentPresentation | undefined;
   if (record && recovery) {
     const acked = await recovery.afterBatch(
-      outcome,
+      outcome as unknown as BatchAssignmentOutcome,
       Boolean(received),
       record,
       deferDelivery,
@@ -298,7 +364,12 @@ async function executeWithReceipt(
     );
     const reconciled =
       acked?.ok && acked.record
-        ? reconcileWithAcknowledgedRecord(plan, submittedResults, acked.record)
+        ? reconcileWithAcknowledgedRecord(
+            plan,
+            submittedResults,
+            acked.record,
+            outcome.committedSnapshotId,
+          )
         : null;
     const pending =
       outcome.pendingVerificationCount > 0 ||
@@ -309,21 +380,23 @@ async function executeWithReceipt(
       const verified = new Map(
         reconciled?.results.map((result) => [result.id, result]),
       );
-      const results = outcome.results.map((row): BulkAssignmentResult => {
-        if (!submitted.has(row.id)) return row;
-        if (!pending) return verified.get(row.id) ?? row;
-        return {
-          id: row.id,
-          name: row.name,
-          target: plan.target,
-          status: "pending_verification",
-          verificationReason:
-            outcome.submittedReadbackFailedCount ||
-            (received && outcome.committedSnapshotId)
-              ? "submitted_readback_failed"
-              : "response_lost",
-        };
-      });
+      const results = outcome.results.map(
+        (row): BulkAssignmentResult<TTarget> => {
+          if (!submitted.has(row.id)) return row;
+          if (!pending) return verified.get(row.id) ?? row;
+          return {
+            id: row.id,
+            name: row.name,
+            target: plan.target,
+            status: "pending_verification",
+            verificationReason:
+              outcome.submittedReadbackFailedCount ||
+              (received && outcome.committedSnapshotId)
+                ? "submitted_readback_failed"
+                : "response_lost",
+          };
+        },
+      );
       const counts = summarizeBulkAssignmentResults(results);
       const snapshotId = reconciled?.snapshotId ?? null;
       const canNotifyUndo =
@@ -349,7 +422,7 @@ async function executeWithReceipt(
 
 export async function resolveFreshTargetInstallState(
   ports: FeaturePorts,
-  target: SkillTargetId,
+  target: McpAuditTargetId,
   onRead?: (state: AgentInstallReadiness) => void,
 ): Promise<ResolvedTargetInstallState> {
   const entry = PRODUCT_DIRECTORY.find((item) => item.assignmentId === target);
@@ -373,10 +446,12 @@ export async function resolveFreshTargetInstallState(
   }
 }
 
-export function publishAssignmentUndo(
+export function publishAssignmentUndo<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
   kind: BulkAssignmentKind,
-  plan: BulkAssignmentPlan,
-  outcome: BatchAssignmentOutcome,
+  plan: BulkAssignmentPlan<TTarget>,
+  outcome: BatchAssignmentOutcome<TTarget>,
 ) {
   const toast = resolveUndoToastForBulkAssignment(
     plan,
@@ -407,6 +482,7 @@ export function useBulkAssignmentActions({
   const queryClient = useQueryClient();
   const onVerifyUnchanged = useCallback(
     async (plan: BulkAssignmentPlan) => {
+      if (!isAllowedAssignmentTarget(kind, plan.target)) return false;
       const args = assignmentRequest(plan);
       if (
         !args.ids.length ||
@@ -418,7 +494,7 @@ export function useBulkAssignmentActions({
         return false;
       return ports.changeSnapshots.verifyAssignment(assignTargetId, args);
     },
-    [assignTargetId, ports],
+    [assignTargetId, kind, ports],
   );
 
   const onExecute = useCallback(
@@ -426,6 +502,17 @@ export function useBulkAssignmentActions({
       plan: BulkAssignmentPlan,
       onResult: (result: BulkAssignmentResult) => void,
     ) => {
+      if (!isAllowedAssignmentTarget(kind, plan.target)) {
+        for (const item of plan.items) {
+          onResult({
+            id: item.id,
+            name: item.name,
+            target: plan.target,
+            status: "conflict",
+          });
+        }
+        return;
+      }
       if (writeLockRef.current || recovery?.blocked) {
         throw createPendingWriteError();
       }
@@ -512,6 +599,14 @@ export function useBulkAssignmentActions({
       pendingIds: readonly string[],
       matrix?: MatrixVerification,
     ): Promise<readonly BulkAssignmentResult[]> => {
+      if (!isAllowedAssignmentTarget(kind, plan.target)) {
+        return pendingIds.map((itemId) => ({
+          id: itemId,
+          name: plan.items.find((item) => item.id === itemId)?.name ?? itemId,
+          target: plan.target,
+          status: "conflict",
+        }));
+      }
       if (
         plan.operationId &&
         recovery &&
@@ -587,6 +682,7 @@ export function useBulkAssignmentActions({
             plan,
             verified,
             acked.record,
+            receiptBox.current?.snapshotId,
           );
           if (!reconciled.ok) {
             return verified.map((entry) => ({
@@ -649,14 +745,17 @@ export function useBulkAssignmentActions({
 }
 
 /** The caller holds its page write lock. One operation covers all items at a target. */
-export async function executeTrackedAssignment(
+export async function executeTrackedAssignment<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
   kind: BulkAssignmentKind,
-  plan: BulkAssignmentPlan,
+  plan: BulkAssignmentPlan<TTarget>,
   ports: FeaturePorts,
   readItems: () => Promise<BulkAssignmentItem[]>,
   recovery?: AssignmentRecovery,
 ) {
   if (
+    !isAllowedAssignmentTarget(kind, plan.target) ||
     recovery?.blocked ||
     plan.items.some(({ id }) => {
       const key = bulkAssignmentPendingLockKey(kind, plan.target, id);
@@ -668,7 +767,7 @@ export async function executeTrackedAssignment(
   )
     return null;
   const outcomeBox: {
-    current: Awaited<ReturnType<typeof executeWithReceipt>> | null;
+    current: Awaited<ReturnType<typeof executeWithReceipt<TTarget>>> | null;
   } = {
     current: null,
   };
@@ -681,7 +780,11 @@ export async function executeTrackedAssignment(
         trackedPlan,
         targetId,
         readItems,
-        (args) => ports.changeSnapshots.assign(targetId, args),
+        (args) =>
+          ports.changeSnapshots.assign(
+            targetId,
+            args as unknown as BatchAssignmentMutationArgs,
+          ),
         onResult,
         recovery,
         true,
@@ -760,13 +863,21 @@ export function useSingleAssignmentAction<T extends SingleResource>({
     (serverId: string): McpTargetId[] => {
       const targets = new Set<McpTargetId>();
       for (const lock of Object.values(allPendingLocks)) {
-        if (lock.kind === kind && lock.itemId === serverId) {
-          targets.add(lock.target);
+        if (
+          lock.kind === kind &&
+          lock.itemId === serverId &&
+          isAllowedAssignmentTarget(kind, lock.target)
+        ) {
+          targets.add(lock.target as McpTargetId);
         }
       }
       for (const lock of Object.values(allInFlightLocks)) {
-        if (lock.kind === kind && lock.itemId === serverId) {
-          targets.add(lock.target);
+        if (
+          lock.kind === kind &&
+          lock.itemId === serverId &&
+          isAllowedAssignmentTarget(kind, lock.target)
+        ) {
+          targets.add(lock.target as McpTargetId);
         }
       }
       return [...targets];
@@ -781,7 +892,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
       enabled: boolean,
       preconfigureOnly: boolean,
     ) => {
-      const plan: BulkAssignmentPlan = {
+      const plan: BulkAssignmentPlan<McpAuditTargetId> = {
         target: app,
         enabled,
         operationId: createBulkAssignmentOperationId(),
@@ -888,6 +999,13 @@ export function useSingleAssignmentAction<T extends SingleResource>({
       enabled: boolean,
       intent: AssignmentIntent = "toggle",
     ) => {
+      if (!isAllowedAssignmentTarget(kind, app)) {
+        setServerFeedback(server.id, {
+          tone: "warning",
+          text: "目标软件不受支持，未写入任何配置。",
+        });
+        return;
+      }
       const lockKey = bulkAssignmentPendingLockKey(kind, app, server.id);
       if (
         Object.prototype.hasOwnProperty.call(
@@ -974,6 +1092,11 @@ export function useSingleAssignmentAction<T extends SingleResource>({
       return;
     if (writeLockRef.current || recovery?.blocked) return;
     const { server, app, enabled } = preconfigurePrompt;
+    if (!isAllowedAssignmentTarget(kind, app)) {
+      setPreconfigureConsent(false);
+      setPreconfigurePrompt(null);
+      return;
+    }
     const lockKey = bulkAssignmentPendingLockKey(kind, app, server.id);
     if (
       Object.prototype.hasOwnProperty.call(
@@ -1187,6 +1310,7 @@ export function useSingleAssignmentAction<T extends SingleResource>({
                 lockPlan,
                 settledEntries,
                 acked.record,
+                receiptBox.current?.snapshotId,
               );
               if (!reconciled.ok) {
                 ackFailedForBatch = true;
@@ -1350,8 +1474,13 @@ export const useSingleMcpAssignmentAction =
 /** Matrix changes can only affect an installed target, never a stored preference. */
 export async function rejectUninstalledMatrixTargets<
   T extends {
-    target: SkillTargetId;
-    change: { itemId: string; itemName: string; targetLabel: string };
+    target: McpAuditTargetId;
+    change: {
+      itemId: string;
+      itemName: string;
+      targetLabel: string;
+      enabled?: boolean;
+    };
   },
 >(
   ports: FeaturePorts,
@@ -1364,9 +1493,21 @@ export async function rejectUninstalledMatrixTargets<
     reason?: string;
   }[],
 ) {
+  const targetsToCheck = [
+    ...new Set(
+      pending
+        .filter(
+          ({ target, change }) =>
+            !(
+              MCP_EXTENDED_TARGET_ID_SET.has(target) && change.enabled === false
+            ),
+        )
+        .map((row) => row.target),
+    ),
+  ];
   const states = new Map(
     await Promise.all(
-      [...new Set(pending.map((row) => row.target))].map(
+      targetsToCheck.map(
         async (target) =>
           [
             target,
@@ -1376,6 +1517,9 @@ export async function rejectUninstalledMatrixTargets<
     ),
   );
   return pending.filter(({ target, change }) => {
+    if (MCP_EXTENDED_TARGET_ID_SET.has(target) && change.enabled === false) {
+      return true;
+    }
     const state = states.get(target);
     if (state === "installed") return true;
     failed.push({

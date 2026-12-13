@@ -16,8 +16,10 @@ import {
   type BatchAssignmentOutcome,
   type BulkAssignmentItem,
   type BulkAssignmentKind,
+  type BulkAssignmentPendingLock,
   type BulkAssignmentPlan,
   type BulkAssignmentResult,
+  type McpAuditTargetId,
 } from "../bulk-assignment";
 import {
   hasReappearedPendingCells,
@@ -28,13 +30,36 @@ import {
   type PendingAssignment,
 } from "../change-snapshots";
 import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
-import { SKILL_TARGET_IDS, SKILL_TARGETS } from "../directory";
+import {
+  MCP_TARGET_IDS,
+  MCP_TARGETS,
+  SKILL_TARGET_IDS,
+  SKILL_TARGETS,
+} from "../directory";
 import { Button } from "../../ui/Button";
 import { usePersistentVisibility } from "../../ui/PersistentSurface";
 import { InlineNotice } from "../../ui/primitives";
 
 type ReadPage = () => Promise<BulkAssignmentItem[]>;
 const pending = "pending_verification" as const;
+
+// Temporary isolated 7+2 MCP audit targets; switch to MCP_AUDIT_TARGETS /
+// MCP_AUDIT_TARGET_IDS / MCP_EXTENDED_TARGETS from ../directory on merge.
+const MCP_EXTENDED_TARGETS = [
+  { id: "gemini", label: "Gemini" },
+  { id: "hermes", label: "Hermes" },
+] as const;
+const MCP_AUDIT_TARGETS = [...MCP_TARGETS, ...MCP_EXTENDED_TARGETS] as const;
+const MCP_AUDIT_TARGET_IDS = [...MCP_TARGET_IDS, "gemini", "hermes"] as const;
+const MCP_AUDIT_TARGET_ID_SET: ReadonlySet<string> = new Set(
+  MCP_AUDIT_TARGET_IDS,
+);
+
+function allowedTargetsForKind(
+  kind: BulkAssignmentKind,
+): readonly McpAuditTargetId[] {
+  return kind === "MCP" ? MCP_AUDIT_TARGET_IDS : SKILL_TARGET_IDS;
+}
 
 // Retain submitted identities when a directory disappears or the renderer is
 // remounted. Native recovery still works after a full process restart.
@@ -73,9 +98,12 @@ export type AssignmentAckOutcome =
 // The native check covers identities and projections. Confirm the same cells in
 // the newly read page, including repeated resource IDs on different targets.
 function matches(
+  kind: BulkAssignmentKind,
   record: PendingAssignment,
   items: readonly BulkAssignmentItem[],
 ) {
+  const expectedKind = kind === "MCP" ? "mcp" : "skill";
+  if (!isValidPendingAssignment(record, expectedKind)) return false;
   const byId = new Map(items.map((item) => [item.id, item]));
   if (
     byId.size !== items.length ||
@@ -93,7 +121,7 @@ function matches(
     (record.snapshotId !== null || record.changedIndices.length !== 0)
   )
     return false;
-  return record.operations.every(({ id, target, enabled }) => {
+  const cellsMatch = record.operations.every(({ id, target, enabled }) => {
     const item = byId.get(id);
     return (
       item &&
@@ -102,11 +130,55 @@ function matches(
         : item.apps[target]) === enabled
     );
   });
+  if (!cellsMatch) return false;
+
+  const touchedById = new Map<string, Set<string>>();
+  for (const op of record.operations) {
+    let set = touchedById.get(op.id);
+    if (!set) {
+      set = new Set();
+      touchedById.set(op.id, set);
+    }
+    set.add(op.target);
+  }
+  const baselineTargets = allowedTargetsForKind(kind);
+  for (const lock of Object.values(getBulkAssignmentPendingLocksSnapshot())) {
+    if (lock.kind !== kind || lock.operationId !== record.operationId) continue;
+    if (Object.keys(lock.baselineApps).length === 0) continue;
+    const item = byId.get(lock.itemId);
+    if (!item) return false;
+    const touched = touchedById.get(lock.itemId);
+    for (const targetId of baselineTargets) {
+      if (touched?.has(targetId)) continue;
+      if (Object.prototype.hasOwnProperty.call(lock.baselineApps, targetId)) {
+        const expected = lock.baselineApps[targetId];
+        if (typeof expected === "boolean" && item.apps[targetId] !== expected) {
+          return false;
+        }
+      } else if (kind === "MCP" && item.apps[targetId] !== undefined) {
+        return false;
+      }
+    }
+    if (
+      kind === "MCP" &&
+      Object.keys(item.apps).some(
+        (key) =>
+          item.apps[key] !== undefined && !MCP_AUDIT_TARGET_ID_SET.has(key),
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
-function lockCells(kind: BulkAssignmentKind, record: PendingAssignment) {
+function lockCells(
+  kind: BulkAssignmentKind,
+  record: PendingAssignment,
+): BulkAssignmentPendingLock<McpAuditTargetId>[] {
+  const allowedTargets = allowedTargetsForKind(kind);
   return record.operations.flatMap(({ id, target, enabled }) => {
-    const visible = SKILL_TARGET_IDS.find((t) => t === target);
+    const visible = allowedTargets.find((t) => t === target);
     if (!visible) return [];
     return [
       {
@@ -159,9 +231,11 @@ function releaseOperationLocks(
 }
 
 function targetLabel(
+  kind: BulkAssignmentKind,
   target: PendingAssignment["operations"][number]["target"],
 ) {
-  return SKILL_TARGETS.find((entry) => entry.id === target)?.label ?? target;
+  const targets = kind === "MCP" ? MCP_AUDIT_TARGETS : SKILL_TARGETS;
+  return targets.find((entry) => entry.id === target)?.label ?? target;
 }
 
 function formatRecoveredUndoSummary(
@@ -175,13 +249,13 @@ function formatRecoveredUndoSummary(
   if (changedOps.length === 1) {
     const actionLabel = first.enabled ? "启用" : "停用";
     const name = byId.get(first.id)?.name ?? first.id;
-    return `已为 ${targetLabel(first.target)} ${actionLabel} ${name}`;
+    return `已为 ${targetLabel(kind, first.target)} ${actionLabel} ${name}`;
   }
   const sameTarget = changedOps.every((op) => op.target === first.target);
   const sameEnabled = changedOps.every((op) => op.enabled === first.enabled);
   if (sameTarget && sameEnabled) {
     const actionLabel = first.enabled ? "启用" : "停用";
-    return `已为 ${targetLabel(first.target)} ${actionLabel} ${changedOps.length} 个 ${kindLabel}`;
+    return `已为 ${targetLabel(kind, first.target)} ${actionLabel} ${changedOps.length} 个 ${kindLabel}`;
   }
   return `批量更新 ${changedOps.length} 项 ${kindLabel} 分配`;
 }
@@ -374,7 +448,9 @@ export function useAssignmentRecovery(
       if (!current()) return settled;
       setChecking(true);
       setReport(null);
-      if (local) tracked.current.set(local.operationId, local);
+      if (local && isValidPendingAssignment(local, expectedKind)) {
+        tracked.current.set(local.operationId, local);
+      }
       try {
         const records = await port.pendingAssignments(expectedKind);
         if (!current()) return settled;
@@ -460,7 +536,7 @@ export function useAssignmentRecovery(
             (state === pending ||
               (!reappeared &&
                 (state === "confirmed" || state === "unchanged") &&
-                !matches(record, fresh)))
+                !matches(kind, record, fresh)))
           )
             continue;
           // Register before IPC: the page can unmount after native commit.
@@ -470,6 +546,13 @@ export function useAssignmentRecovery(
           });
           if (!current()) return settled;
           if (!ackResult.ok || !ackResult.record) continue;
+          if (
+            !isConsistentPendingAssignment(record, ackResult.record) &&
+            !hasReappearedPendingCells(record, ackResult.record)
+          ) {
+            setAckFailed(true);
+            continue;
+          }
           let acked = ackResult.record;
           if (reappeared || hasReappearedPendingCells(reference, acked)) {
             // Without a complete original identity set, a larger reply cannot
@@ -483,7 +566,7 @@ export function useAssignmentRecovery(
           }
           if (
             (acked.state === "confirmed" || acked.state === "unchanged") &&
-            !matches(acked, fresh)
+            !matches(kind, acked, fresh)
           ) {
             setAckFailed(true);
             continue;
@@ -573,11 +656,19 @@ export function useAssignmentRecovery(
     [],
   );
   const verify = useCallback(
-    async (
-      plan: BulkAssignmentPlan,
+    async <TTarget extends McpAuditTargetId = McpAuditTargetId>(
+      plan: BulkAssignmentPlan<TTarget>,
       ids: readonly string[],
       enabledById?: ReadonlyMap<string, boolean>,
-    ): Promise<BulkAssignmentResult[]> => {
+    ): Promise<BulkAssignmentResult<TTarget>[]> => {
+      if (!allowedTargetsForKind(kind).includes(plan.target)) {
+        return ids.map((itemId) => ({
+          id: itemId,
+          name: plan.items.find((item) => item.id === itemId)?.name ?? itemId,
+          target: plan.target,
+          status: "conflict",
+        }));
+      }
       const requested = (itemId: string) =>
         enabledById?.get(itemId) ?? plan.enabled;
       const id = plan.operationId ?? "";

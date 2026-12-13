@@ -1,5 +1,9 @@
 import { assignmentRequest } from "./assignment-request";
-import { SKILL_TARGET_IDS, type SkillTargetId } from "./directory";
+import {
+  MCP_TARGET_IDS,
+  SKILL_TARGET_IDS,
+  type SkillTargetId,
+} from "./directory";
 import {
   countHiddenSelectedItems,
   createBulkAssignmentSelectionSignature,
@@ -91,8 +95,10 @@ export interface BulkAssignmentItem {
   version?: string;
 }
 
-export interface BulkAssignmentPlan {
-  target: SkillTargetId;
+export interface BulkAssignmentPlan<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
+  target: TTarget;
   enabled: boolean;
   items: BulkAssignmentItem[];
   /** Optional idempotency key for backend read-only operation reconciliation. */
@@ -107,12 +113,14 @@ export interface BulkAssignmentPlan {
   batchItemIds?: readonly string[];
 }
 
-export interface BulkAssignmentResult {
+export interface BulkAssignmentResult<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
   id: string;
   name: string;
   status: BulkAssignmentResultStatus;
   /** Optional target scope for `(resourceId, target)` deduplication. */
-  target?: SkillTargetId;
+  target?: TTarget;
   /** Distinguishes commit-evidence readback failure vs lost-response unknown commit. */
   verificationReason?: PendingVerificationReason;
   /** Identifies failures proven not to have mutated backend state (safe to retry). */
@@ -121,19 +129,21 @@ export interface BulkAssignmentResult {
   preconfiguredOnly?: boolean;
 }
 
-export interface BulkAssignmentInFlightLock {
+export interface BulkAssignmentInFlightLock<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
   readonly key: string;
   readonly kind: BulkAssignmentKind;
-  readonly target: SkillTargetId;
+  readonly target: TTarget;
   readonly itemId: string;
   readonly operationId: string;
   readonly enabled: boolean;
   readonly preconfigureOnly?: boolean;
   /** Non-secret baseline target booleans only (never secrets, config bodies, or names). */
-  readonly baselineApps: Readonly<Partial<Record<SkillTargetId, boolean>>>;
-  readonly baselinePreferences?: readonly SkillTargetId[];
+  readonly baselineApps: Readonly<Partial<Record<McpAuditTargetId, boolean>>>;
+  readonly baselinePreferences?: readonly McpAuditTargetId[];
   readonly baselineReadOnly?: boolean;
-  readonly baselineReadOnlyTargets?: readonly SkillTargetId[];
+  readonly baselineReadOnlyTargets?: readonly McpAuditTargetId[];
   readonly allowAdoption?: boolean;
   /** Opaque non-reversible digests for drift detection across dialog remount. */
   readonly identityDigest?: string;
@@ -143,20 +153,22 @@ export interface BulkAssignmentInFlightLock {
   readonly batchItemIds?: readonly string[];
 }
 
-export interface BulkAssignmentPendingLock {
+export interface BulkAssignmentPendingLock<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
   readonly key: string;
   readonly kind: BulkAssignmentKind;
-  readonly target: SkillTargetId;
+  readonly target: TTarget;
   readonly itemId: string;
   readonly operationId: string;
   readonly enabled: boolean;
   readonly preconfigureOnly?: boolean;
   readonly reason: PendingVerificationReason;
   /** Non-secret baseline target booleans only (never secrets, config bodies, or names). */
-  readonly baselineApps: Readonly<Partial<Record<SkillTargetId, boolean>>>;
-  readonly baselinePreferences?: readonly SkillTargetId[];
+  readonly baselineApps: Readonly<Partial<Record<McpAuditTargetId, boolean>>>;
+  readonly baselinePreferences?: readonly McpAuditTargetId[];
   readonly baselineReadOnly?: boolean;
-  readonly baselineReadOnlyTargets?: readonly SkillTargetId[];
+  readonly baselineReadOnlyTargets?: readonly McpAuditTargetId[];
   readonly allowAdoption?: boolean;
   /** Opaque non-reversible digest of item identity for drift detection across dialog reopen. */
   readonly identityDigest?: string;
@@ -166,31 +178,41 @@ export interface BulkAssignmentPendingLock {
   readonly batchItemIds?: readonly string[];
 }
 
-export interface TrackedBulkAssignmentExecutionOptions {
+export interface TrackedBulkAssignmentExecutionOptions<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
   readonly kind: BulkAssignmentKind;
-  readonly plan: BulkAssignmentPlan;
+  readonly plan: BulkAssignmentPlan<TTarget>;
   readonly execute: (
-    plan: BulkAssignmentPlan,
-    onResult: (result: BulkAssignmentResult) => void,
+    plan: BulkAssignmentPlan<TTarget>,
+    onResult: (result: BulkAssignmentResult<TTarget>) => void,
   ) => Promise<void>;
-  readonly onTrackerUpdate?: (tracker: BulkAssignmentResultTracker) => void;
+  readonly onTrackerUpdate?: (
+    tracker: BulkAssignmentResultTracker<TTarget>,
+  ) => void;
 }
 
-export interface TrackedBulkAssignmentExecutionOutcome {
-  readonly plan: BulkAssignmentPlan;
-  readonly tracker: BulkAssignmentResultTracker;
+export interface TrackedBulkAssignmentExecutionOutcome<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
+  readonly plan: BulkAssignmentPlan<TTarget>;
+  readonly tracker: BulkAssignmentResultTracker<TTarget>;
   readonly executionThrew: boolean;
   readonly summary: BulkAssignmentExecutionSummary;
 }
 
-export interface MergedVerificationResults {
-  readonly byKey: Readonly<Record<string, BulkAssignmentResult>>;
-  readonly ordered: readonly BulkAssignmentResult[];
+export interface MergedVerificationResults<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
+  readonly byKey: Readonly<Record<string, BulkAssignmentResult<TTarget>>>;
+  readonly ordered: readonly BulkAssignmentResult<TTarget>[];
   readonly contradictedKeys: ReadonlySet<string>;
 }
 
-export interface ReconstructedVerificationBatch {
-  readonly plan: BulkAssignmentPlan;
+export interface ReconstructedVerificationBatch<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
+  readonly plan: BulkAssignmentPlan<TTarget>;
   readonly pendingIds: readonly string[];
 }
 
@@ -219,7 +241,7 @@ export interface BulkAssignmentPreviewSummary {
 }
 
 export interface BulkAssignmentTargetPartition<
-  T extends { readonly id: SkillTargetId; readonly label: string },
+  T extends { readonly id: McpAuditTargetId; readonly label: string },
 > {
   readonly installed: readonly T[];
   readonly unknown: readonly T[];
@@ -228,10 +250,12 @@ export interface BulkAssignmentTargetPartition<
   readonly hasInstallStateData: boolean;
 }
 
-export interface BulkAssignmentResultTracker {
-  readonly target: SkillTargetId;
+export interface BulkAssignmentResultTracker<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
+  readonly target: TTarget;
   readonly plannedKeys: ReadonlySet<string>;
-  readonly byKey: Readonly<Record<string, BulkAssignmentResult>>;
+  readonly byKey: Readonly<Record<string, BulkAssignmentResult<TTarget>>>;
   readonly totalCallbacks: number;
   readonly duplicateCallbackCount: number;
   readonly unexpectedCallbackCount: number;
@@ -263,9 +287,11 @@ export interface BatchAssignmentReceiptItem {
   verifiedProjection?: boolean;
 }
 
-export interface BatchAssignmentMutationArgs {
+export interface BatchAssignmentMutationArgs<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
   ids: string[];
-  target: SkillTargetId;
+  target: TTarget;
   enabled: boolean;
   expectedIdentities?: Record<string, Record<string, unknown>>;
   expectedVersions?: Record<string, string>;
@@ -296,9 +322,11 @@ export interface BackendOperationReconciliationReceipt {
   failedCount?: number;
 }
 
-export interface BulkAssignmentRetainedResult {
+export interface BulkAssignmentRetainedResult<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
   readonly id: string;
-  readonly target: SkillTargetId;
+  readonly target: TTarget;
   readonly status: BulkAssignmentResultStatus;
   readonly verificationReason?: PendingVerificationReason;
   readonly failureReason?: BulkAssignmentFailureReason;
@@ -315,8 +343,10 @@ export interface BulkAssignmentCountsSummary {
   readonly failedCount: number;
 }
 
-export interface BatchAssignmentOutcome {
-  results: BulkAssignmentResult[];
+export interface BatchAssignmentOutcome<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
+  results: BulkAssignmentResult<TTarget>[];
   /**
    * Undoable snapshot ID exposed to callers.
    * Non-null only when `committedSnapshotId != null && confirmedNetChangedCount > 0`,
@@ -342,14 +372,25 @@ export interface BatchAssignmentOutcome {
   canNotifyUndo: boolean;
 }
 
-export interface BulkAssignmentUndoToastPayload {
+export interface BulkAssignmentUndoToastPayload<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+> {
   readonly snapshotId: string;
   readonly summary: string;
-  readonly apps: readonly SkillTargetId[];
+  readonly apps: readonly TTarget[];
   readonly confirmedCount: number;
 }
 
-const TARGET_LABEL_FALLBACK: Readonly<Record<SkillTargetId, string>> = {
+// Temporary isolated 7+2 MCP audit targets; switch to MCP_AUDIT_TARGETS /
+// MCP_AUDIT_TARGET_IDS / MCP_EXTENDED_TARGETS from ./directory on merge.
+const MCP_EXTENDED_TARGET_IDS = ["gemini", "hermes"] as const;
+const MCP_AUDIT_TARGET_IDS = [
+  ...MCP_TARGET_IDS,
+  ...MCP_EXTENDED_TARGET_IDS,
+] as const;
+export type McpAuditTargetId = (typeof MCP_AUDIT_TARGET_IDS)[number];
+
+const TARGET_LABEL_FALLBACK: Readonly<Record<McpAuditTargetId, string>> = {
   qoderwork: "QoderWork CN",
   "trae-work": "TRAE Work CN",
   workbuddy: "WorkBuddy",
@@ -357,11 +398,28 @@ const TARGET_LABEL_FALLBACK: Readonly<Record<SkillTargetId, string>> = {
   codex: "Codex",
   claude: "Claude Code",
   opencode: "OpenCode",
+  gemini: "Gemini",
+  hermes: "Hermes",
 };
 
 const SKILL_TARGET_ID_SET: ReadonlySet<string> = new Set<string>(
   SKILL_TARGET_IDS,
 );
+const MCP_AUDIT_TARGET_ID_SET: ReadonlySet<string> = new Set<string>(
+  MCP_AUDIT_TARGET_IDS,
+);
+
+function allowedTargetsForKind(
+  kind: BulkAssignmentKind,
+): readonly McpAuditTargetId[] {
+  return kind === "MCP" ? MCP_AUDIT_TARGET_IDS : SKILL_TARGET_IDS;
+}
+
+function allowedTargetSetForKind(
+  kind: BulkAssignmentKind,
+): ReadonlySet<string> {
+  return kind === "MCP" ? MCP_AUDIT_TARGET_ID_SET : SKILL_TARGET_ID_SET;
+}
 
 const UNCOMMITTED_ERROR_CODES = new Set([
   "uncommitted",
@@ -391,7 +449,7 @@ const operationBatchItemIds = new Map<string, readonly string[]>();
 
 function bulkAssignmentOperationScopeKey(
   operationId: string,
-  target: SkillTargetId,
+  target: McpAuditTargetId,
   enabled: boolean,
   preconfigureOnly?: boolean,
 ): string {
@@ -426,7 +484,7 @@ function sameOrderedStrings(
 
 function recordOperationBatchItemIds(
   operationId: string | undefined,
-  target: SkillTargetId,
+  target: McpAuditTargetId,
   enabled: boolean,
   preconfigureOnly: boolean | undefined,
   ids: readonly string[] | undefined,
@@ -455,7 +513,7 @@ function recordOperationBatchItemIds(
 
 function getRecordedOperationBatchItemIds(
   operationId: string | undefined,
-  target: SkillTargetId,
+  target: McpAuditTargetId,
   enabled: boolean,
   preconfigureOnly: boolean | undefined,
 ): readonly string[] | undefined {
@@ -517,7 +575,7 @@ function emitVerifiedResults(): void {
 
 export function bulkAssignmentScopeKey(
   kind: BulkAssignmentKind,
-  target: SkillTargetId,
+  target: McpAuditTargetId,
 ): string {
   return `${kind}\u0000${target}`;
 }
@@ -539,8 +597,8 @@ export function subscribeBulkAssignmentVerifiedResults(
 
 export function setBulkAssignmentVerifiedResults(
   kind: BulkAssignmentKind,
-  target: SkillTargetId,
-  results: readonly BulkAssignmentResult[],
+  target: McpAuditTargetId,
+  results: readonly BulkAssignmentResult<McpAuditTargetId>[],
 ): void {
   const scopeKey = bulkAssignmentScopeKey(kind, target);
   if (results.length === 0) {
@@ -555,19 +613,20 @@ export function setBulkAssignmentVerifiedResults(
     emitVerifiedResults();
     return;
   }
-  const sanitized: BulkAssignmentRetainedResult[] = results.map((entry) => ({
-    id: entry.id,
-    target: entry.target ?? target,
-    status: entry.status,
-    ...(entry.verificationReason
-      ? { verificationReason: entry.verificationReason }
-      : {}),
-    ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
-    ...(entry.preconfiguredOnly ? { preconfiguredOnly: true } : {}),
-  }));
+  const sanitized: BulkAssignmentRetainedResult<McpAuditTargetId>[] =
+    results.map((entry) => ({
+      id: entry.id,
+      target: entry.target ?? target,
+      status: entry.status,
+      ...(entry.verificationReason
+        ? { verificationReason: entry.verificationReason }
+        : {}),
+      ...(entry.failureReason ? { failureReason: entry.failureReason } : {}),
+      ...(entry.preconfiguredOnly ? { preconfiguredOnly: true } : {}),
+    }));
   verifiedResultsSnapshot = Object.freeze({
     ...verifiedResultsSnapshot,
-    [scopeKey]: Object.freeze(sanitized),
+    [scopeKey]: Object.freeze(sanitized as BulkAssignmentRetainedResult[]),
   });
   emitVerifiedResults();
 }
@@ -607,33 +666,35 @@ export function createBulkAssignmentOperationId(): string {
 
 export function bulkAssignmentPendingLockKey(
   kind: BulkAssignmentKind,
-  target: SkillTargetId,
+  target: McpAuditTargetId,
   itemId: string,
 ): string {
   return `${kind}\u0000${target}\u0000${itemId}`;
 }
 
-function createLockBaseFields(
+function createLockBaseFields<TTarget extends McpAuditTargetId>(
   kind: BulkAssignmentKind,
-  plan: BulkAssignmentPlan,
+  plan: BulkAssignmentPlan<TTarget>,
   item: BulkAssignmentItem,
-): Omit<BulkAssignmentInFlightLock, "operationId"> & {
+): Omit<BulkAssignmentInFlightLock<TTarget>, "operationId"> & {
   readonly operationId: string;
 } {
   const operationId =
     plan.operationId && plan.operationId.length > 0
       ? plan.operationId
       : createBulkAssignmentOperationId();
-  const baselineApps: Partial<Record<SkillTargetId, boolean>> = {};
-  for (const targetId of SKILL_TARGET_IDS) {
+  const targetIds = allowedTargetsForKind(kind);
+  const targetIdSet = allowedTargetSetForKind(kind);
+  const baselineApps: Partial<Record<McpAuditTargetId, boolean>> = {};
+  for (const targetId of targetIds) {
     const value = item.apps[targetId];
     if (typeof value === "boolean") {
       baselineApps[targetId] = value;
     }
   }
   const baselineReadOnlyTargets = item.readOnlyTargets
-    ? item.readOnlyTargets.filter((entry): entry is SkillTargetId =>
-        SKILL_TARGET_ID_SET.has(entry),
+    ? item.readOnlyTargets.filter((entry): entry is McpAuditTargetId =>
+        targetIdSet.has(entry),
       )
     : undefined;
   const identityDigest =
@@ -676,7 +737,7 @@ function createLockBaseFields(
     baselineApps,
     ...(plan.preconfigureOnly
       ? {
-          baselinePreferences: SKILL_TARGET_IDS.filter((t) =>
+          baselinePreferences: targetIds.filter((t) =>
             item.preconfiguredTargets?.includes(t),
           ),
         }
@@ -693,20 +754,24 @@ function createLockBaseFields(
   };
 }
 
-export function createBulkAssignmentInFlightLock(
+export function createBulkAssignmentInFlightLock<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
   kind: BulkAssignmentKind,
-  plan: BulkAssignmentPlan,
+  plan: BulkAssignmentPlan<TTarget>,
   item: BulkAssignmentItem,
-): BulkAssignmentInFlightLock {
+): BulkAssignmentInFlightLock<TTarget> {
   return createLockBaseFields(kind, plan, item);
 }
 
-export function createBulkAssignmentPendingLock(
+export function createBulkAssignmentPendingLock<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
   kind: BulkAssignmentKind,
-  plan: BulkAssignmentPlan,
+  plan: BulkAssignmentPlan<TTarget>,
   item: BulkAssignmentItem,
   reason: PendingVerificationReason,
-): BulkAssignmentPendingLock {
+): BulkAssignmentPendingLock<TTarget> {
   return {
     ...createLockBaseFields(kind, plan, item),
     reason,
@@ -714,8 +779,8 @@ export function createBulkAssignmentPendingLock(
 }
 
 function sameLockBase(
-  a: BulkAssignmentInFlightLock | undefined,
-  b: BulkAssignmentInFlightLock,
+  a: BulkAssignmentInFlightLock<McpAuditTargetId> | undefined,
+  b: BulkAssignmentInFlightLock<McpAuditTargetId>,
 ): boolean {
   if (!a) return false;
   return (
@@ -742,8 +807,8 @@ function sameLockBase(
 }
 
 function samePendingLock(
-  a: BulkAssignmentPendingLock | undefined,
-  b: BulkAssignmentPendingLock,
+  a: BulkAssignmentPendingLock<McpAuditTargetId> | undefined,
+  b: BulkAssignmentPendingLock<McpAuditTargetId>,
 ): boolean {
   return sameLockBase(a, b) && a?.reason === b.reason;
 }
@@ -771,7 +836,7 @@ export function isBulkAssignmentOperationInFlight(
 
 function upsertBulkAssignmentInFlightLocks(
   operationId: string,
-  locks: readonly BulkAssignmentInFlightLock[],
+  locks: readonly BulkAssignmentInFlightLock<McpAuditTargetId>[],
 ): void {
   activeInFlightOperations.add(operationId);
   if (locks.length === 0) return;
@@ -780,8 +845,9 @@ function upsertBulkAssignmentInFlightLocks(
     ...inFlightLocksSnapshot,
   };
   for (const lock of locks) {
+    if (!allowedTargetSetForKind(lock.kind).has(lock.target)) continue;
     if (!sameLockBase(next[lock.key], lock)) {
-      next[lock.key] = lock;
+      next[lock.key] = lock as BulkAssignmentInFlightLock;
       changed = true;
     }
   }
@@ -829,7 +895,7 @@ export function subscribeBulkAssignmentPendingLocks(
 }
 
 export function upsertBulkAssignmentPendingLocks(
-  locks: readonly BulkAssignmentPendingLock[],
+  locks: readonly BulkAssignmentPendingLock<McpAuditTargetId>[],
 ): void {
   if (locks.length === 0) return;
   let changed = false;
@@ -837,8 +903,9 @@ export function upsertBulkAssignmentPendingLocks(
     ...pendingLocksSnapshot,
   };
   for (const lock of locks) {
+    if (!allowedTargetSetForKind(lock.kind).has(lock.target)) continue;
     if (!samePendingLock(next[lock.key], lock)) {
-      next[lock.key] = lock;
+      next[lock.key] = lock as BulkAssignmentPendingLock;
       changed = true;
     }
   }
@@ -848,7 +915,7 @@ export function upsertBulkAssignmentPendingLocks(
       string,
       {
         operationId: string;
-        target: SkillTargetId;
+        target: McpAuditTargetId;
         enabled: boolean;
         preconfigureOnly?: boolean;
         batchItemIds: readonly string[] | null;
@@ -949,18 +1016,44 @@ export function resetBulkAssignmentPendingLocks(): void {
  *   recorded and settled into exact locks/releases in `finally`.
  * - Once `execute` settles, late leaked callbacks are ignored.
  */
-export async function runTrackedBulkAssignmentExecution(
-  options: TrackedBulkAssignmentExecutionOptions,
-): Promise<TrackedBulkAssignmentExecutionOutcome> {
+export async function runTrackedBulkAssignmentExecution<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  options: TrackedBulkAssignmentExecutionOptions<TTarget>,
+): Promise<TrackedBulkAssignmentExecutionOutcome<TTarget>> {
   const { kind, execute, onTrackerUpdate } = options;
   const operationId =
     options.plan.operationId && options.plan.operationId.length > 0
       ? options.plan.operationId
       : createBulkAssignmentOperationId();
-  const planToExecute: BulkAssignmentPlan =
+  const planToExecute: BulkAssignmentPlan<TTarget> =
     options.plan.operationId === operationId
       ? options.plan
       : { ...options.plan, operationId };
+
+  const resolvedPlan = resolveBulkAssignmentItems(planToExecute.items);
+  if (!allowedTargetSetForKind(kind).has(planToExecute.target)) {
+    let invalidTracker = createBulkAssignmentResultTracker(planToExecute);
+    for (const item of resolvedPlan.items) {
+      invalidTracker = recordBulkAssignmentResult(invalidTracker, {
+        id: item.id,
+        name: item.name,
+        status: "conflict",
+        target: planToExecute.target,
+      });
+    }
+    onTrackerUpdate?.(invalidTracker);
+    return {
+      plan: planToExecute,
+      tracker: invalidTracker,
+      executionThrew: false,
+      summary: summarizeBulkAssignmentExecution(
+        planToExecute,
+        invalidTracker,
+        false,
+      ),
+    };
+  }
 
   const preview = analyzeBulkAssignmentPlan(
     planToExecute.items,
@@ -972,7 +1065,6 @@ export async function runTrackedBulkAssignmentExecution(
     .filter((entry) => entry.state === "net_change")
     .map((entry) => entry.item);
   const netChangeIdSet = new Set(netChangeItems.map((item) => item.id));
-  const resolvedPlan = resolveBulkAssignmentItems(planToExecute.items);
   const inFlightLocks = netChangeItems.map((item) =>
     createBulkAssignmentInFlightLock(kind, planToExecute, item),
   );
@@ -1018,7 +1110,7 @@ export async function runTrackedBulkAssignmentExecution(
     releaseBulkAssignmentInFlightLocks(operationId, inFlightKeys);
 
     const keysToRelease: string[] = [];
-    const locksToUpsert: BulkAssignmentPendingLock[] = [];
+    const locksToUpsert: BulkAssignmentPendingLock<TTarget>[] = [];
     for (const item of resolvedPlan.items) {
       const resultKey = bulkAssignmentResultKey(item.id, planToExecute.target);
       const entry = currentTracker.byKey[resultKey];
@@ -1072,32 +1164,43 @@ export async function runTrackedBulkAssignmentExecution(
   };
 }
 
-export function reconstructBulkAssignmentVerificationPlans(
-  locks: readonly (BulkAssignmentPendingLock | BulkAssignmentInFlightLock)[],
+export function reconstructBulkAssignmentVerificationPlans<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  locks: readonly (
+    | BulkAssignmentPendingLock<TTarget>
+    | BulkAssignmentInFlightLock<TTarget>
+  )[],
   currentItems: readonly BulkAssignmentItem[],
-): ReconstructedVerificationBatch[] {
+): ReconstructedVerificationBatch<TTarget>[] {
   const currentResolved = resolveBulkAssignmentItems(currentItems);
   const groups = new Map<
     string,
     {
+      kind: BulkAssignmentKind;
       operationId: string;
-      target: SkillTargetId;
+      target: TTarget;
       enabled: boolean;
       preconfigureOnly: boolean;
-      locks: (BulkAssignmentPendingLock | BulkAssignmentInFlightLock)[];
+      locks: (
+        | BulkAssignmentPendingLock<TTarget>
+        | BulkAssignmentInFlightLock<TTarget>
+      )[];
     }
   >();
 
   for (const lock of locks) {
-    const groupKey = bulkAssignmentOperationScopeKey(
+    if (!allowedTargetSetForKind(lock.kind).has(lock.target)) continue;
+    const groupKey = `${lock.kind}\u0000${bulkAssignmentOperationScopeKey(
       lock.operationId,
       lock.target,
       lock.enabled,
       lock.preconfigureOnly,
-    );
+    )}`;
     let group = groups.get(groupKey);
     if (!group) {
       group = {
+        kind: lock.kind,
         operationId: lock.operationId,
         target: lock.target,
         enabled: lock.enabled,
@@ -1109,18 +1212,22 @@ export function reconstructBulkAssignmentVerificationPlans(
     group.locks.push(lock);
   }
 
-  const batches: ReconstructedVerificationBatch[] = [];
+  const batches: ReconstructedVerificationBatch<TTarget>[] = [];
   for (const group of groups.values()) {
     const items: BulkAssignmentItem[] = [];
     const pendingIds: string[] = [];
     for (const lock of group.locks) {
       const liveItem = currentResolved.unambiguousById.get(lock.itemId);
-      const reconstructedApps: Record<string, boolean | undefined> = liveItem
-        ? { ...liveItem.apps }
-        : {};
-      for (const targetId of SKILL_TARGET_IDS) {
+      const reconstructedApps: Record<string, boolean | undefined> =
+        lock.kind === "MCP" ? {} : liveItem ? { ...liveItem.apps } : {};
+      for (const targetId of allowedTargetsForKind(lock.kind)) {
         if (Object.prototype.hasOwnProperty.call(lock.baselineApps, targetId)) {
-          reconstructedApps[targetId] = lock.baselineApps[targetId];
+          const value = lock.baselineApps[targetId];
+          if (typeof value === "boolean") {
+            reconstructedApps[targetId] = value;
+          } else {
+            delete reconstructedApps[targetId];
+          }
         } else {
           delete reconstructedApps[targetId];
         }
@@ -1246,12 +1353,14 @@ export function reconstructBulkAssignmentVerificationPlans(
   return batches;
 }
 
-export function mergeVerificationResultsByKey(
-  results: readonly BulkAssignmentResult[],
-  target: SkillTargetId,
+export function mergeVerificationResultsByKey<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  results: readonly BulkAssignmentResult<TTarget>[],
+  target: TTarget,
   allowedItemIds: ReadonlySet<string>,
-): MergedVerificationResults {
-  const byKey: Record<string, BulkAssignmentResult> = {};
+): MergedVerificationResults<TTarget> {
+  const byKey: Record<string, BulkAssignmentResult<TTarget>> = {};
   const keyOrder: string[] = [];
   const contradictedKeys = new Set<string>();
 
@@ -1260,7 +1369,7 @@ export function mergeVerificationResultsByKey(
     if ((entry.target ?? target) !== target) continue;
 
     const key = bulkAssignmentResultKey(entry.id, target);
-    const normalized: BulkAssignmentResult = { ...entry, target };
+    const normalized: BulkAssignmentResult<TTarget> = { ...entry, target };
     const existing = byKey[key];
 
     if (!existing) {
@@ -1318,14 +1427,16 @@ export function toAuthoritativeAssignmentStatus(
 
 export function bulkAssignmentResultKey(
   resourceId: string,
-  target: SkillTargetId,
+  target: McpAuditTargetId,
 ): string {
   return `${resourceId}\u0000${target}`;
 }
 
 export function resolveBulkAssignmentTargetInstallState(
-  installStates: Readonly<Partial<Record<SkillTargetId, boolean>>> | undefined,
-  target: SkillTargetId,
+  installStates:
+    | Readonly<Partial<Record<McpAuditTargetId, boolean>>>
+    | undefined,
+  target: McpAuditTargetId,
 ): BulkAssignmentTargetInstallState {
   if (installStates === undefined) return "compat_unprovided";
   const state = installStates[target];
@@ -1341,12 +1452,12 @@ export function dedupeBulkAssignmentItems(
 }
 
 export function partitionBulkAssignmentTargets<
-  T extends { readonly id: SkillTargetId; readonly label: string },
+  T extends { readonly id: McpAuditTargetId; readonly label: string },
 >(
   targets: readonly T[],
-  installStates?: Readonly<Partial<Record<SkillTargetId, boolean>>>,
+  installStates?: Readonly<Partial<Record<McpAuditTargetId, boolean>>>,
 ): BulkAssignmentTargetPartition<T> {
-  const seen = new Set<SkillTargetId>();
+  const seen = new Set<McpAuditTargetId>();
   const uniqueTargets: T[] = [];
   for (const target of targets) {
     if (seen.has(target.id)) continue;
@@ -1382,7 +1493,7 @@ export function partitionBulkAssignmentTargets<
 
 function assignmentView(
   items: readonly BulkAssignmentItem[],
-  target: SkillTargetId,
+  target: McpAuditTargetId,
   preconfigureOnly: boolean | undefined,
   enabled: boolean,
 ) {
@@ -1403,7 +1514,7 @@ function assignmentView(
 
 export function analyzeBulkAssignmentPlan(
   items: readonly BulkAssignmentItem[],
-  target: SkillTargetId,
+  target: McpAuditTargetId,
   enabled: boolean,
   preconfigureOnly = false,
 ): BulkAssignmentPreviewSummary {
@@ -1449,9 +1560,9 @@ export function analyzeBulkAssignmentPlan(
   };
 }
 
-export function createBulkAssignmentResultTracker(
-  plan: BulkAssignmentPlan,
-): BulkAssignmentResultTracker {
+export function createBulkAssignmentResultTracker<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(plan: BulkAssignmentPlan<TTarget>): BulkAssignmentResultTracker<TTarget> {
   const plannedKeys = new Set<string>();
   for (const item of dedupeBulkAssignmentItems(plan.items)) {
     plannedKeys.add(bulkAssignmentResultKey(item.id, plan.target));
@@ -1467,10 +1578,12 @@ export function createBulkAssignmentResultTracker(
   };
 }
 
-export function recordBulkAssignmentResult(
-  tracker: BulkAssignmentResultTracker,
-  result: BulkAssignmentResult,
-): BulkAssignmentResultTracker {
+export function recordBulkAssignmentResult<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  tracker: BulkAssignmentResultTracker<TTarget>,
+  result: BulkAssignmentResult<TTarget>,
+): BulkAssignmentResultTracker<TTarget> {
   const target = result.target ?? tracker.target;
   const key = bulkAssignmentResultKey(result.id, target);
   if (!tracker.plannedKeys.has(key)) {
@@ -1500,9 +1613,11 @@ export function recordBulkAssignmentResult(
   };
 }
 
-export function summarizeBulkAssignmentExecution(
-  plan: BulkAssignmentPlan,
-  tracker: BulkAssignmentResultTracker,
+export function summarizeBulkAssignmentExecution<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  plan: BulkAssignmentPlan<TTarget>,
+  tracker: BulkAssignmentResultTracker<TTarget>,
   executionThrew: boolean,
 ): BulkAssignmentExecutionSummary {
   const uniqueItems = dedupeBulkAssignmentItems(plan.items);
@@ -1579,9 +1694,11 @@ export function summarizeBulkAssignmentExecution(
   };
 }
 
-export function selectRetryableBulkAssignmentIds(
-  plan: BulkAssignmentPlan,
-  tracker: BulkAssignmentResultTracker | null,
+export function selectRetryableBulkAssignmentIds<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  plan: BulkAssignmentPlan<TTarget>,
+  tracker: BulkAssignmentResultTracker<TTarget> | null,
   mode: "unfinished" | "failed_only" = "unfinished",
 ): string[] {
   const uniqueItems = dedupeBulkAssignmentItems(plan.items);
@@ -1610,12 +1727,14 @@ export function selectRetryableBulkAssignmentIds(
   return retryIds;
 }
 
-export function resolveUndoToastForBulkAssignment(
-  plan: BulkAssignmentPlan,
-  outcome: BatchAssignmentOutcome,
+export function resolveUndoToastForBulkAssignment<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  plan: BulkAssignmentPlan<TTarget>,
+  outcome: BatchAssignmentOutcome<TTarget>,
   kind: BulkAssignmentKind,
   targetLabel?: string,
-): BulkAssignmentUndoToastPayload | null {
+): BulkAssignmentUndoToastPayload<TTarget> | null {
   if (
     plan.preconfigureOnly ||
     !outcome.canNotifyUndo ||
@@ -1942,24 +2061,39 @@ export function summarizeBulkAssignmentResults(
 }
 
 function countAuthoritativeResults(
-  results: readonly BulkAssignmentResult[],
+  results: readonly BulkAssignmentResult<McpAuditTargetId>[],
 ): BulkAssignmentCountsSummary {
   return summarizeBulkAssignmentResults(results);
 }
 
 /** Uses existing domain ports; a command acknowledgement is not readback. */
-export async function executeBulkAssignment(
-  plan: BulkAssignmentPlan,
+export async function executeBulkAssignment<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  plan: BulkAssignmentPlan<TTarget>,
   read: () => Promise<BulkAssignmentItem[]>,
   mutate: (
     id: string,
-    target: SkillTargetId,
+    target: TTarget,
     enabled: boolean,
   ) => Promise<boolean | void>,
-  onResult?: (result: BulkAssignmentResult) => void,
-): Promise<BulkAssignmentResult[]> {
+  onResult?: (result: BulkAssignmentResult<TTarget>) => void,
+): Promise<BulkAssignmentResult<TTarget>[]> {
   const planResolved = resolveBulkAssignmentItems(plan.items);
-  const results: BulkAssignmentResult[] = [];
+  const results: BulkAssignmentResult<TTarget>[] = [];
+
+  if (!MCP_AUDIT_TARGET_ID_SET.has(plan.target)) {
+    for (const item of planResolved.items) {
+      const result: BulkAssignmentResult<TTarget> = {
+        id: item.id,
+        name: item.name,
+        status: "conflict",
+      };
+      results.push(result);
+      onResult?.(result);
+    }
+    return results;
+  }
 
   let fresh: BulkAssignmentItem[];
   try {
@@ -1967,7 +2101,7 @@ export async function executeBulkAssignment(
   } catch {
     for (const item of planResolved.items) {
       const isConflicted = planResolved.conflictedIds.has(item.id);
-      const result: BulkAssignmentResult = {
+      const result: BulkAssignmentResult<TTarget> = {
         id: item.id,
         name: item.name,
         status: isConflicted ? "conflict" : "failed",
@@ -2045,14 +2179,16 @@ export async function executeBulkAssignment(
  * and emits mutually exclusive authoritative five-state results without contradictory
  * snapshot/failure claims or blind retries.
  */
-export async function executeBatchAssignmentWithSnapshot(
-  plan: BulkAssignmentPlan,
+export async function executeBatchAssignmentWithSnapshot<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  plan: BulkAssignmentPlan<TTarget>,
   read: () => Promise<BulkAssignmentItem[]>,
   mutateBatch: (
-    args: BatchAssignmentMutationArgs,
+    args: BatchAssignmentMutationArgs<TTarget>,
   ) => Promise<BatchAssignmentMutationResponse>,
-  onResult?: (result: BulkAssignmentResult) => void,
-): Promise<BatchAssignmentOutcome> {
+  onResult?: (result: BulkAssignmentResult<TTarget>) => void,
+): Promise<BatchAssignmentOutcome<TTarget>> {
   const planResolved = resolveBulkAssignmentItems(
     assignmentView(
       plan.items,
@@ -2063,21 +2199,48 @@ export async function executeBatchAssignmentWithSnapshot(
   );
   const plannedItems = planResolved.items;
 
+  if (!MCP_AUDIT_TARGET_ID_SET.has(plan.target)) {
+    const results: BulkAssignmentResult<TTarget>[] = plannedItems.map(
+      (item) => ({
+        id: item.id,
+        name: item.name,
+        status: "conflict",
+        target: plan.target,
+      }),
+    );
+    for (const result of results) onResult?.(result);
+    const counts = countAuthoritativeResults(results);
+    return {
+      results,
+      snapshotId: null,
+      committedSnapshotId: null,
+      changedCount: 0,
+      operationId: plan.operationId ?? null,
+      submittedCount: 0,
+      ...counts,
+      canNotifyUndo: false,
+    };
+  }
+
   let fresh: BulkAssignmentItem[];
   try {
     fresh = await read();
   } catch {
     // Initial pre-read failed before any mutation started: proven uncommitted, safe to retry.
-    const results: BulkAssignmentResult[] = plannedItems.map((item) => {
-      const isConflicted = planResolved.conflictedIds.has(item.id);
-      return {
-        id: item.id,
-        name: item.name,
-        status: isConflicted ? "conflict" : "failed",
-        target: plan.target,
-        ...(!isConflicted ? { failureReason: "pre_read_failed" as const } : {}),
-      };
-    });
+    const results: BulkAssignmentResult<TTarget>[] = plannedItems.map(
+      (item) => {
+        const isConflicted = planResolved.conflictedIds.has(item.id);
+        return {
+          id: item.id,
+          name: item.name,
+          status: isConflicted ? "conflict" : "failed",
+          target: plan.target,
+          ...(!isConflicted
+            ? { failureReason: "pre_read_failed" as const }
+            : {}),
+        };
+      },
+    );
     for (const result of results) onResult?.(result);
     const counts = countAuthoritativeResults(results);
     return {
@@ -2106,12 +2269,14 @@ export async function executeBatchAssignmentWithSnapshot(
   });
 
   if (drifted) {
-    const results: BulkAssignmentResult[] = plannedItems.map((item) => ({
-      id: item.id,
-      name: item.name,
-      status: preConflictedIds.has(item.id) ? "conflict" : "drift",
-      target: plan.target,
-    }));
+    const results: BulkAssignmentResult<TTarget>[] = plannedItems.map(
+      (item) => ({
+        id: item.id,
+        name: item.name,
+        status: preConflictedIds.has(item.id) ? "conflict" : "drift",
+        target: plan.target,
+      }),
+    );
     for (const result of results) onResult?.(result);
     return {
       results,
@@ -2195,12 +2360,14 @@ export async function executeBatchAssignmentWithSnapshot(
     }
 
     try {
-      const response = await mutateBatch(
-        assignmentRequest({
-          ...plan,
-          items: toMutate.map((item) => currentById.get(item.id) ?? item),
-        }),
-      );
+      const request = assignmentRequest({
+        ...(plan as unknown as BulkAssignmentPlan),
+        items: toMutate.map((item) => currentById.get(item.id) ?? item),
+      });
+      const response = await mutateBatch({
+        ...request,
+        target: plan.target,
+      });
       responseContractVersion = response?.contractVersion;
       const requestedOperationId =
         typeof plan.operationId === "string" && plan.operationId.length > 0
@@ -2261,7 +2428,7 @@ export async function executeBatchAssignmentWithSnapshot(
     (receiptItemsById !== null || (responseContractVersion ?? 0) >= 2);
 
   let evidencedSubmittedCount = 0;
-  const results: BulkAssignmentResult[] = [];
+  const results: BulkAssignmentResult<TTarget>[] = [];
   for (const item of plannedItems) {
     const preStatus = preStatuses.get(item.id);
     let status: BulkAssignmentResultStatus;
@@ -2414,7 +2581,7 @@ export async function executeBatchAssignmentWithSnapshot(
       evidencedSubmittedCount += 1;
     }
 
-    const result: BulkAssignmentResult = {
+    const result: BulkAssignmentResult<TTarget> = {
       id: item.id,
       name: item.name,
       status,
@@ -2471,14 +2638,16 @@ export async function executeBatchAssignmentWithSnapshot(
  * backend `operationId` receipt lookup plus authoritative readback.
  * Never performs any write or automatic retry.
  */
-export async function reconcilePendingAssignment(
-  plan: BulkAssignmentPlan,
+export async function reconcilePendingAssignment<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(
+  plan: BulkAssignmentPlan<TTarget>,
   pendingIds: readonly string[],
   read: () => Promise<BulkAssignmentItem[]>,
   queryOperation?: (
     operationId: string,
   ) => Promise<BackendOperationReconciliationReceipt | null>,
-): Promise<BulkAssignmentResult[]> {
+): Promise<BulkAssignmentResult<TTarget>[]> {
   const uniquePendingIds = [...new Set(pendingIds)];
   const planResolved = resolveBulkAssignmentItems(
     assignmentView(
@@ -2491,6 +2660,20 @@ export async function reconcilePendingAssignment(
   const plannedById = new Map(
     planResolved.items.map((item) => [item.id, item]),
   );
+  if (!MCP_AUDIT_TARGET_ID_SET.has(plan.target)) {
+    const rejected: BulkAssignmentResult<TTarget>[] = [];
+    for (const id of uniquePendingIds) {
+      const baseline = plannedById.get(id);
+      if (!baseline) continue;
+      rejected.push({
+        id: baseline.id,
+        name: baseline.name,
+        status: "conflict",
+        target: plan.target,
+      });
+    }
+    return rejected;
+  }
   const operationInFlight = Boolean(
     plan.operationId && isBulkAssignmentOperationInFlight(plan.operationId),
   );
@@ -2547,7 +2730,7 @@ export async function reconcilePendingAssignment(
     ),
   );
 
-  const verified: BulkAssignmentResult[] = [];
+  const verified: BulkAssignmentResult<TTarget>[] = [];
   for (const id of uniquePendingIds) {
     const baseline = plannedById.get(id);
     if (!baseline) continue;
