@@ -989,7 +989,7 @@ test("Models health overview probes configured clients and saves a reusable cust
   await expect(
     batchDialog.getByRole("radio", { name: /团队内部中转站/ }),
   ).toBeVisible();
-  await batchDialog.getByRole("button", { name: "关闭" }).click();
+  await batchDialog.getByRole("button", { name: "关闭", exact: true }).click();
 
   await expectNoHorizontalOverflow(page);
   await expectHealthyPage(page, health);
@@ -1031,7 +1031,7 @@ test("System settings migration and SSH push dialog previews <=100 MiB projectio
   await expect(wslPreview.getByText("WSL:DevEnv-24")).toBeVisible();
   await expect(wslPreview.getByText("~/.codex/auth.json")).toBeVisible();
 
-  await dialog.getByRole("button", { name: "关闭" }).click();
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
   await expectNoHorizontalOverflow(page);
   await expectHealthyPage(page, health);
 });
