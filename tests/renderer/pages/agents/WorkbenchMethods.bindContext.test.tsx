@@ -524,6 +524,16 @@ describe("WorkbenchMethods 本机资料重绑 (AC-P1)", () => {
     expect(
       screen.queryByRole("button", { name: /绑定能力|编辑权限/ }),
     ).toBeNull();
+
+    const reopen = screen.getByRole("button", { name: "绑定本机资料" });
+    await user.click(reopen);
+    const again = await screen.findByRole("dialog", { name: "绑定本机资料" });
+    await waitFor(() =>
+      expect(within(again).getByRole("button", { name: "取消" })).toHaveFocus(),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(reopen).toHaveFocus());
+    expect(methodsPort.update).toHaveBeenCalledTimes(1);
   });
 
   it("拦截与所选不一致或跨项目的绑定返回结果，不产生临时成功并锁定写入直到核对", async () => {

@@ -1316,6 +1316,10 @@ export function WorkbenchMethods({
     ) {
       return;
     }
+    // A result is the return target only for the save that produced it.
+    // A later cancellation belongs to the new trigger.
+    setNotice((old) => (old?.bindingResult ? null : old));
+    bindContextOriginRef.returnTarget = null;
     bindContextOriginRef.revealOnReturn = true;
     setActivePreview(null);
     loadBindContextMemory({
