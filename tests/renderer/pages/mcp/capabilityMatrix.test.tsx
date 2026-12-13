@@ -1627,4 +1627,183 @@ describe("FyAgent #514 AC-C4: 禁止未验证显示成功", () => {
       expect(getUndoToastsSnapshot()).toHaveLength(0);
     },
   );
+
+  function bulkReceipt(
+    operationId: string,
+    overrides: Partial<PendingAssignment> = {},
+  ): PendingAssignment {
+    return {
+      operationId,
+      targetId: "mcp.bulk",
+      preconfigureOnly: false,
+      state: "confirmed",
+      snapshotId: SNAPSHOT_A,
+      changedIndices: [0],
+      missingCount: 0,
+      operations: [{ id: "alpha", target: "codex", enabled: false }],
+      ...overrides,
+    };
+  }
+
+  function createAlphaMatrixEnv() {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { codex: "installed", "claude-code": "installed" });
+    const servers: Record<string, McpServer> = {
+      alpha: mcpFixture("alpha", "Alpha", ["codex", "claude"], {
+        gemini: true,
+      }),
+    };
+    const rows: PendingAssignment[] = [];
+    const list = vi.fn(async () => [...rows]);
+    const ack = vi.fn(async (id: string) => {
+      const idx = rows.findIndex((r) => r.operationId === id);
+      return idx >= 0 ? (rows.splice(idx, 1)[0] ?? null) : null;
+    });
+    ports.mcp.getAll = vi.fn(async () => cloneServers(servers));
+    ports.changeSnapshots.pendingAssignments = list;
+    ports.changeSnapshots.acknowledgeAssignment = ack;
+    const mount = () =>
+      render(
+        <FeatureProvider ports={ports}>
+          <McpPage />
+        </FeatureProvider>,
+      );
+    const stageCodexRevoke = async () => {
+      mount();
+      await screen.findByRole("heading", { name: "Alpha" });
+      await waitFor(() => expect(list).toHaveBeenCalledOnce());
+      const matrix = await openMatrix(user);
+      const codexBox = matrix.getByRole("checkbox", { name: "Alpha · Codex" });
+      await user.click(codexBox);
+      await user.click(matrix.getByRole("button", { name: "应用更改 (1)" }));
+      return {
+        matrix,
+        codexBox,
+        confirm: () =>
+          user.click(matrix.getByRole("button", { name: "确认应用 (1)" })),
+      };
+    };
+    return { user, ports, servers, rows, list, ack, mount, stageCodexRevoke };
+  }
+
+  async function expectMatrixUnconfirmed(
+    matrix: Awaited<ReturnType<typeof openMatrix>>,
+  ) {
+    expect(
+      await matrix.findByRole("list", { name: "变更执行明细" }),
+    ).toBeVisible();
+    expect(matrix.queryByText(/已完成/)).toBeNull();
+    expect(matrix.queryByText(/无需更改/)).toBeNull();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+  }
+
+  it.each(["untouched", "identity", "target"] as const)(
+    "实际响应且有匹配 confirmed 账本时若读回异常（%s），不得绕过核账、报成功或补弹撤销",
+    async (fault) => {
+      const env = createAlphaMatrixEnv();
+      env.ports.changeSnapshots.batchToggleMcpApp = vi.fn(async (args) => {
+        if (fault !== "target") env.servers.alpha.apps.codex = false;
+        if (fault === "untouched") env.servers.alpha.apps.gemini = false;
+        if (fault === "identity") env.servers.alpha.description = "drifted";
+        env.rows.splice(0, env.rows.length, bulkReceipt(args.operationId!));
+        return { snapshotId: SNAPSHOT_A, changedIndices: [0] };
+      });
+
+      const { matrix, confirm } = await env.stageCodexRevoke();
+      const ledgerBefore =
+        env.list.mock.calls.length + env.ack.mock.calls.length;
+      await confirm();
+
+      await expectMatrixUnconfirmed(matrix);
+      expect(
+        env.list.mock.calls.length + env.ack.mock.calls.length,
+      ).toBeGreaterThan(ledgerBefore);
+
+      const listBeforeRemount = env.list.mock.calls.length;
+      cleanup();
+      env.mount();
+      const claudeSwitch = await screen.findByRole("switch", {
+        name: "Claude Code MCP 分配",
+      });
+      await waitFor(() =>
+        expect(env.list.mock.calls.length).toBeGreaterThan(listBeforeRemount),
+      );
+      await waitFor(() => expect(claudeSwitch).toBeEnabled());
+      expect(screen.queryByText(/已核对上次分配/)).toBeNull();
+      expect(getUndoToastsSnapshot()).toHaveLength(0);
+    },
+  );
+
+  it("矩阵撤回未确认且伴随非目标绑定读回漂移时不得绕过待核对锁，收敛后可恢复", async () => {
+    const env = createAlphaMatrixEnv();
+    let capturedOpId = "";
+    env.ports.changeSnapshots.batchToggleMcpApp = vi.fn(async (args) => {
+      capturedOpId = args.operationId!;
+      env.servers.alpha.apps.codex = false;
+      env.servers.alpha.apps.gemini = false;
+      const pending = {
+        state: "pending_verification" as const,
+        snapshotId: null,
+        changedIndices: [],
+      };
+      env.rows.splice(0, env.rows.length, bulkReceipt(capturedOpId, pending));
+      throw new Error("response lost");
+    });
+
+    const { codexBox, confirm } = await env.stageCodexRevoke();
+    await confirm();
+
+    await waitFor(() => expect(codexBox).toBeDisabled());
+    expect(env.ack).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    const retryBtn = await screen.findByRole("button", {
+      name: "重新读取分配结果",
+    });
+
+    env.rows.splice(0, env.rows.length, bulkReceipt(capturedOpId));
+    await env.user.click(retryBtn);
+    await waitFor(() => expect(retryBtn).toBeEnabled());
+    expect(env.ack).not.toHaveBeenCalled();
+    expect(codexBox).toBeDisabled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+
+    env.servers.alpha.apps.gemini = true;
+    await env.user.click(retryBtn);
+    await waitFor(() =>
+      expect(env.ack).toHaveBeenCalledExactlyOnceWith(capturedOpId),
+    );
+    await waitFor(() => expect(codexBox).toBeEnabled());
+    expect(codexBox).not.toBeChecked();
+    expect(getUndoToastsSnapshot()).toEqual([
+      expect.objectContaining({ snapshotId: SNAPSHOT_A, apps: ["codex"] }),
+    ]);
+  });
+
+  it.each(["no-receipt", "bad-snap", "unchanged", "confirmed"] as const)(
+    "矩阵响应缺省 changedIndices 时若回执异常（%s），禁止宣称已确认或弹出撤销",
+    async (scenario) => {
+      const env = createAlphaMatrixEnv();
+      env.ports.changeSnapshots.batchToggleMcpApp = vi.fn(async () => {
+        env.servers.alpha.apps.codex = false;
+        return { snapshotId: scenario === "confirmed" ? null : SNAPSHOT_A };
+      });
+      env.ports.changeSnapshots.acknowledgeAssignment = vi.fn(async (opId) => {
+        if (scenario === "no-receipt") return null;
+        if (scenario === "unchanged") {
+          return bulkReceipt(opId, {
+            state: "unchanged",
+            snapshotId: null,
+            changedIndices: [],
+          });
+        }
+        const snapshotId = scenario === "bad-snap" ? SNAPSHOT_B : SNAPSHOT_A;
+        return bulkReceipt(opId, { snapshotId });
+      });
+
+      const { matrix, confirm } = await env.stageCodexRevoke();
+      await confirm();
+      await expectMatrixUnconfirmed(matrix);
+    },
+  );
 });
