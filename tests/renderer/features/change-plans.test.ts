@@ -6,6 +6,7 @@ import {
   parseChangeJobSnapshot,
   parseChangePlan,
 } from "@/shared/features/change-plans";
+import { changePlanErrorCode } from "@/shared/features/change-plans-ui/changePlanErrors";
 import {
   buildChangePlanThreeLineSummary,
   createApplyViewModel,
@@ -476,5 +477,87 @@ describe("Change Plan strict wire parsers", () => {
     expect(confirmableView.mode).toBe("preview");
     expect(confirmableView.canConfirm).toBe(true);
     expect(confirmableView.preview).not.toBeNull();
+  });
+});
+
+describe("Codex route-only changes", () => {
+  const code = "proxy_route_required";
+  const rejected = { kind: "rejected", errorCode: code };
+  const options = { busy: false, error: { code } };
+
+  it("decodes only the closed preview error and exact apply rejection", () => {
+    for (const error of [code, { code }, new Error(code), { message: code }]) {
+      expect(changePlanErrorCode(error)).toBe(code);
+    }
+    expect(parseApplyChangePlanOutcome(rejected)).toEqual(rejected);
+    expect(changePlanErrorCode(code + " details")).toBe("internal");
+    expect(() =>
+      parseApplyChangePlanOutcome({ ...rejected, message: code }),
+    ).toThrow();
+    expect(() =>
+      parseApplyChangePlanOutcome({ ...rejected, errorCode: code + " " }),
+    ).toThrow();
+  });
+
+  it("shows both existing choices on a preview error without a plan", () => {
+    const view = createApplyViewModel(null, null, {
+      busy: false,
+      error: { code: changePlanErrorCode({ code, message: "private text" }) },
+    });
+    expect(view.mode).toBe("blocked");
+    expect(view.title).toBe("请先检查 Codex 连接模式");
+    expect(view.description).toMatch(/模型.*Codex.*连接模式/);
+    expect(view.description).toMatch(/路由到此供应商.*设为默认供应商/);
+    expect(view.description).toContain("回到直连");
+    expect(view.description).not.toMatch(/private text|proxy_route_required/);
+    expect(view.canConfirm || view.canRegenerate).toBe(false);
+  });
+
+  it.each([changePlanUpsertWire, changePlanWire])(
+    "retires the old $operation preview and only describes the applicable action",
+    (plan) => {
+      for (const nowMs of [0, plan.expiresAt * 1000]) {
+        const view = createApplyViewModel(plan, null, { ...options, nowMs });
+        expect(view.mode).toBe("blocked");
+        expect(view.title).toBe("请先检查 Codex 连接模式");
+        expect(view.canConfirm || view.canRegenerate).toBe(false);
+        expect(view.preview).toBeNull();
+        expect(view.description).toMatch(/模型.*Codex.*连接模式/);
+        if (plan.operation === "codex_provider_switch") {
+          expect(view.description).toMatch(/路由到此供应商.*设为默认供应商/);
+          expect(view.description).not.toContain("回到直连");
+        } else {
+          expect(view.description).toMatch(/回到直连.*预览/);
+          expect(view.description).not.toContain("设为默认供应商");
+        }
+      }
+    },
+  );
+
+  it("leaves unacknowledged, already admitted, and WorkBuddy outcomes independent", () => {
+    for (const plan of [changePlanWire, changePlanUpsertWire]) {
+      const unknown = createApplyViewModel(plan, null, {
+        ...options,
+        admissionUnknown: true,
+      });
+      expect(unknown.mode).toBe("unknown");
+      expect(unknown.description).toContain("查看本次结果");
+      expect(unknown.description).not.toMatch(/未更改|直连|连接模式/);
+      expect(unknown.canConfirm || unknown.canRegenerate).toBe(false);
+    }
+    const job = {
+      ...changeJobWire,
+      status: "failed" as const,
+      resultCode: "interrupted_before_write" as const,
+    };
+    expect(createApplyViewModel(changePlanWire, job, options).title).toBe(
+      "本次未写入配置",
+    );
+    expect(
+      createApplyViewModel(changePlanWorkBuddyWire, null, {
+        ...options,
+        nowMs: 0,
+      }).description,
+    ).not.toMatch(/Codex|直连/);
   });
 });

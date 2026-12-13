@@ -32,6 +32,7 @@ export const CHANGE_PLAN_ERROR_CODES = new Set<ChangePlanErrorCode>([
   "invalid_target",
   "target_not_found",
   "target_already_current",
+  "proxy_route_required",
   "credential_read_failed",
   "managed_binding_unavailable",
   "invalid_configuration",

@@ -1020,6 +1020,28 @@ function codexPreviewDrift(plan: ChangePlan | null, code?: string) {
   return null;
 }
 
+function codexRouteRequired(plan: ChangePlan | null) {
+  const select =
+    "切换已保存的配置，请在“路由”中选“路由到此供应商”，或在“聚合”中选“设为默认供应商”。";
+  const save = "保存快速配置前，请在“直连”中选“回到直连”，再重新预览。";
+  // A refused preview has no plan yet, so show both available paths.
+  const guidance = !plan
+    ? select + save
+    : plan.operation === "codex_provider_switch"
+      ? select
+      : plan.operation === "codex_provider_upsert_and_switch"
+        ? save
+        : null;
+  if (!guidance) return null;
+  return {
+    mode: "blocked" as const,
+    tone: "warning" as const,
+    title: "请先检查 Codex 连接模式",
+    description: "请关闭提示，在“模型”中打开 Codex 的“连接模式”。" + guidance,
+    statusLabel: "未更改",
+  };
+}
+
 export function createApplyViewModel(
   plan: ChangePlan | null,
   job: ChangeJobSnapshot | null,
@@ -1033,10 +1055,15 @@ export function createApplyViewModel(
 ): ApplyPresentation {
   const authoritativeNoChange =
     !admissionUnknown && !job && isAuthoritativeNoChangeError(error);
+  const routeRequired =
+    !job && !admissionUnknown && error?.code === "proxy_route_required"
+      ? codexRouteRequired(plan)
+      : null;
   const expired = plan ? plan.expiresAt * 1000 <= nowMs : false;
   const drift = codexPreviewDrift(plan, error?.code);
   const mustRegenerate =
     !authoritativeNoChange &&
+    !routeRequired &&
     (drift !== null ||
       expired ||
       plan?.status === "consumed" ||
@@ -1134,7 +1161,7 @@ export function createApplyViewModel(
     statusLabel: "待确认",
   };
   return {
-    ...(admissionUnknown ? unknown : base),
+    ...(admissionUnknown ? unknown : (routeRequired ?? base)),
     usageEvidenceCopy:
       job &&
       (job.status === "succeeded" || job.status === "warning") &&
@@ -1142,7 +1169,10 @@ export function createApplyViewModel(
         ? "配置已保存，但尚未在目标应用中测试。请新建会话检查。"
         : null,
     plan,
-    preview: plan && !authoritativeNoChange ? createPreviewModel(plan) : null,
+    preview:
+      plan && !authoritativeNoChange && !routeRequired
+        ? createPreviewModel(plan)
+        : null,
     partialTruth: projectPartialTruth(job),
     steps,
     resources,
