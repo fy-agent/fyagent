@@ -398,9 +398,24 @@ for (const route of [
       await root
         .getByRole("button", { name: /当前已有的第三方模型 ID/ })
         .click();
+      const existing = root.getByRole("region", {
+        name: "当前已有的第三方模型 ID",
+      });
+      const expand = existing.getByRole("button", {
+        name: "展开全部 (80)",
+        exact: true,
+      });
+      await expect(expand).toHaveAttribute("aria-expanded", "false");
+      const last = existing.getByText("fixture-model-79", { exact: true });
+      await expect(last).not.toBeAttached();
+      await expand.click();
       await expect(
-        root.getByText("fixture-model-79", { exact: true }),
-      ).toBeAttached();
+        existing.getByRole("button", { name: "收起部分模型" }),
+      ).toHaveAttribute("aria-expanded", "true");
+      await expect(last).toBeAttached();
+      await expect(existing.locator(".fy-models-chip code")).toHaveText(
+        Array.from({ length: 80 }, (_, index) => "fixture-model-" + index),
+      );
       await expect
         .poll(() =>
           root

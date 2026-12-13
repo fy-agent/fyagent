@@ -143,7 +143,17 @@ test("summarizes mixed connection states at compact desktop width", async ({
   await page.setViewportSize({ width: 900, height: 600 });
   const health = monitorPageHealth(page);
   await openRendererPage(page, "/auth?view=connections");
-  await expect(page.getByRole("tab", { name: "软件连接 1/6" })).toBeVisible();
+  // The tab counts software, while the Codex card counts its three connection slots.
+  await expect(
+    page.getByRole("tab", { name: "软件连接 1/4", selected: true }),
+  ).toBeVisible();
+  const list = page.getByRole("region", { name: "软件连接列表" });
+  await expect(
+    list.getByText("4 个软件 · 1 个已连接", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    list.locator('[data-testid^="managed-auth-consumer-"]'),
+  ).toHaveCount(4);
   const summary = page.getByTestId("managed-auth-overview-summary");
   await expect(summary).toHaveText("需要重新登录");
 

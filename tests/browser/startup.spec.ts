@@ -134,7 +134,16 @@ test("prefetched Sessions stays unmounted until visited and preserves its search
     ),
   ).toEqual([]);
 
-  await page.locator('.fy-side-navigation a[href="#/sessions"]').click();
+  const navigation = page.getByRole("navigation", { name: "主导航" });
+  const visitSessions = async () => {
+    await navigation.getByRole("link", { name: "工作台", exact: true }).click();
+    await page
+      .getByRole("navigation", { name: "工作台分区" })
+      .getByRole("link", { name: "会话", exact: true })
+      .click();
+    await expect(page).toHaveURL(/#\/workbench\/sessions$/);
+  };
+  await visitSessions();
   const sessions = page.getByTestId("sessions-page");
   await expect(sessions).toBeVisible();
   await expect(sessions.getByRole("listitem")).toHaveCount(2);
@@ -147,7 +156,10 @@ test("prefetched Sessions stays unmounted until visited and preserves its search
   const originalSearch = await search.elementHandle();
   if (!originalSearch) throw new Error("Sessions search did not mount");
 
-  await page.locator('.fy-side-navigation a[href="#/agents"]').click();
+  await navigation
+    .getByRole("link", { name: "连接与能力", exact: true })
+    .click();
+  await expect(page).toHaveURL(/#\/connections\/software$/);
   await expect(page.getByTestId("agents-page")).toBeVisible();
   await expect(sessions).toHaveCount(1);
   await expect(sessions).toBeHidden();
@@ -173,7 +185,7 @@ test("prefetched Sessions stays unmounted until visited and preserves its search
     observer.observe(document.body, { childList: true, subtree: true });
     Object.assign(window, { __sessionsReturn: { state, observer } });
   });
-  await page.locator('.fy-side-navigation a[href="#/sessions"]').click();
+  await visitSessions();
   await expect(sessions).toBeVisible();
   await expect(search).toHaveValue("Alpha");
   await expect(sessions.getByRole("listitem")).toHaveCount(1);

@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import {
   expectHealthyPage,
@@ -8,68 +8,92 @@ import {
   requiredBox,
   tabToTestId,
 } from "./support";
+import { sampleTextContrast } from "./support/visual";
 
-interface SurfaceTreatment {
-  backdropFilter: string;
-  backgroundAlpha: number;
-  backgroundColor: string;
-  backgroundImage: string;
-  borderColor: string;
-  boxShadow: string;
-}
-
-async function readSurfaceTreatment(
+async function expectSolidSurface(
   locator: Locator,
-): Promise<SurfaceTreatment> {
+  backgroundToken: string,
+  borderToken: string,
+) {
   await expect(locator).toBeVisible();
-
-  return locator.evaluate((element) => {
-    const style = getComputedStyle(element);
-    const backgroundColor = style.backgroundColor;
-    const channels = backgroundColor.match(/[\d.]+/g)?.map(Number) ?? [];
-    const backgroundAlpha =
-      backgroundColor === "transparent"
-        ? 0
-        : channels.length >= 4
-          ? channels[3]
-          : 1;
-
-    return {
-      backdropFilter:
-        style.backdropFilter ||
-        style.getPropertyValue("-webkit-backdrop-filter"),
-      backgroundAlpha,
-      backgroundColor,
-      backgroundImage: style.backgroundImage,
-      borderColor: style.borderColor,
-      boxShadow: style.boxShadow,
-    };
-  });
+  const treatment = await locator.evaluate(
+    (element, [surface, border]) => {
+      const style = getComputedStyle(element);
+      // Resolve CSS tokens and the computed colours into the same representation.
+      const context = document.createElement("canvas").getContext("2d")!;
+      function color(value: string) {
+        if (!CSS.supports("color", value))
+          throw new Error("Missing surface color");
+        context.fillStyle = value;
+        return context.fillStyle;
+      }
+      return {
+        background: color(style.backgroundColor),
+        expectedBackground: color(style.getPropertyValue(surface).trim()),
+        border: color(style.borderTopColor),
+        expectedBorder: color(style.getPropertyValue(border).trim()),
+        borderWidth: parseFloat(style.borderTopWidth),
+        borderStyle: style.borderTopStyle,
+        backdrop:
+          style.backdropFilter ||
+          style.getPropertyValue("-webkit-backdrop-filter"),
+        image: style.backgroundImage,
+        shadow: style.boxShadow,
+      };
+    },
+    [backgroundToken, borderToken],
+  );
+  // An opaque sRGB canvas fill serializes as #rrggbb. Reject translucent backing
+  // even if a theme accidentally makes the reference token translucent too.
+  expect(treatment.background).toMatch(/^#[0-9a-f]{6}$/);
+  expect(treatment.background).toBe(treatment.expectedBackground);
+  expect(treatment.border).toMatch(/^#[0-9a-f]{6}$/);
+  expect(treatment.border).toBe(treatment.expectedBorder);
+  expect(treatment.borderWidth).toBeGreaterThanOrEqual(1);
+  expect(treatment.borderStyle).toBe("solid");
+  expect(treatment.backdrop).toBe("none");
+  expect(treatment.image).toBe("none");
+  expect(treatment.shadow).not.toBe("none");
 }
 
-function expectGlassSurface(treatment: SurfaceTreatment, label: string): void {
-  expect(
-    treatment.backgroundAlpha,
-    `${label} must retain a visible CSS tint fallback`,
-  ).toBeGreaterThan(0);
-  expect(
-    treatment.backgroundAlpha,
-    `${label} must remain translucent rather than opaque`,
-  ).toBeLessThan(0.99);
-  expect(
-    treatment.backdropFilter !== "none" ||
-      treatment.backgroundAlpha > 0 ||
-      treatment.backgroundImage !== "none",
-    `${label} must use backdrop treatment or a real CSS surface fallback`,
-  ).toBe(true);
-  expect(
-    treatment.borderColor,
-    `${label} must expose a visible glass edge`,
-  ).not.toBe("rgba(0, 0, 0, 0)");
-  expect(
-    treatment.boxShadow,
-    `${label} must expose highlight/depth through box shadow`,
-  ).not.toBe("none");
+async function expectLabSelection(page: Page) {
+  // The legacy optics demo wraps a label. The live selected tab owns the frame.
+  const sample = page.getByTestId("liquid-glass-lens");
+  await expect(sample).toHaveCount(1);
+  await expect(sample).toBeVisible();
+  const scope = page.locator('[data-selection-lens-group="ui-lab-tabs"]');
+  const active = scope.getByRole("tab", { name: "已启用", selected: true });
+  await expect(active).toHaveAttribute("data-state", "active");
+  const lens = scope.getByTestId("selection-lens");
+  await expect(lens).toHaveCount(1);
+  await expectSolidSurface(lens, "--fy-selected-bg", "--fy-selected-border");
+  await expect
+    .poll(() =>
+      lens.evaluate((node) => {
+        const current = node
+          .parentElement!.querySelector('[role="tab"][aria-selected="true"]')!
+          .getBoundingClientRect();
+        const frame = node.getBoundingClientRect();
+        return Math.max(
+          Math.abs(frame.left - current.left),
+          Math.abs(frame.top - current.top),
+          Math.abs(frame.width - current.width),
+          Math.abs(frame.height - current.height),
+        );
+      }),
+    )
+    .toBeLessThan(1.5);
+  for (const [selector, text] of [
+    ['[data-testid="liquid-glass-lens"]', "推荐功能"],
+    [
+      '[data-selection-lens-group="ui-lab-tabs"] [aria-selected="true"]',
+      "已启用",
+    ],
+  ]) {
+    const samples = await sampleTextContrast(page, selector);
+    expect(samples.map((sample) => sample.text)).toEqual([text]);
+    expect(samples[0].ratio).toBeGreaterThanOrEqual(4.5);
+  }
 }
 
 function maximumTransitionSeconds(value: string): number {
@@ -82,7 +106,7 @@ function maximumTransitionSeconds(value: string): number {
   );
 }
 
-test("exercises UI Lab overlays, focus treatment, long labels, and glass fallback", async ({
+test("exercises UI Lab overlays, focus treatment, long labels, and solid surfaces", async ({
   page,
 }) => {
   const health = monitorPageHealth(page);
@@ -91,21 +115,21 @@ test("exercises UI Lab overlays, focus treatment, long labels, and glass fallbac
   const navigation = page.getByRole("navigation", { name: "主导航" });
   await expect(navigation.locator('a[aria-current="page"]')).toHaveCount(0);
 
-  const lenses = page.getByTestId("liquid-glass-lens");
-  await expect(lenses).toHaveCount(1);
-  expectGlassSurface(
-    await readSurfaceTreatment(lenses),
-    "UI Lab selected-lens specimen",
-  );
-  expectGlassSurface(
-    await readSurfaceTreatment(navigation),
-    "Primary navigation track",
+  await expectLabSelection(page);
+  await expectSolidSurface(
+    navigation,
+    "--fy-surface-subtle",
+    "--fy-border-subtle",
   );
 
   const glassButton = page.getByTestId("ui-lab-glass-button");
   await expect(glassButton).toBeVisible();
   await expect(glassButton).toHaveAccessibleName("开始管理");
-  expectGlassSurface(await readSurfaceTreatment(glassButton), "Glass control");
+  await expectSolidSurface(
+    glassButton,
+    "--fy-surface-primary",
+    "--fy-border-control",
+  );
 
   const tooltipTrigger = page.getByTestId("ui-lab-tooltip-trigger");
   await tooltipTrigger.hover();
@@ -117,9 +141,10 @@ test("exercises UI Lab overlays, focus treatment, long labels, and glass fallbac
   const popoverTrigger = page.getByTestId("ui-lab-popover-trigger");
   await popoverTrigger.click();
   const popoverContent = page.getByTestId("ui-lab-popover-content");
-  expectGlassSurface(
-    await readSurfaceTreatment(popoverContent),
-    "Portaled popover",
+  await expectSolidSurface(
+    popoverContent,
+    "--fy-surface-dialog",
+    "--fy-border-control",
   );
   const popoverBox = await requiredBox(popoverContent, "UI Lab popover");
   const viewportSize = page.viewportSize();
@@ -173,16 +198,7 @@ test("exercises UI Lab overlays, focus treatment, long labels, and glass fallbac
   expect(longLabelText).toMatch(/[\u4e00-\u9fff]/);
 
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await expect(lenses).toHaveCount(1);
-  await expect(lenses).toBeVisible();
-  expectGlassSurface(
-    await readSurfaceTreatment(lenses),
-    "Reduced-motion selected-lens specimen",
-  );
-  await expect(page.getByRole("tab", { name: "已启用" })).toHaveAttribute(
-    "data-state",
-    "active",
-  );
+  await expectLabSelection(page);
   const reducedTransitionDuration = await focusTarget.evaluate(
     (element) => getComputedStyle(element).transitionDuration,
   );

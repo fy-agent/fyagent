@@ -6,8 +6,6 @@ import {
   sampleControlBoundaryContrast,
 } from "./support/visual";
 import { openRendererPage, expectNoHorizontalOverflow } from "./support";
-import { mkdir } from "node:fs/promises";
-import path from "node:path";
 
 test("keeps actual text readable on blended surfaces and dialogs", async ({
   page,
@@ -83,7 +81,7 @@ test("keeps actual text readable on blended surfaces and dialogs", async ({
       expect
         .soft(navigation.filter((sample) => sample.ratio < 4.5))
         .toEqual([]);
-      await page.getByRole("button", { name: "管理 Codex 账号与来源" }).hover();
+      await page.getByRole("button", { name: "管理 Codex 账号与认证" }).hover();
       const hovered = await sampleTextContrast(page, ".fy-models-source-entry");
       expect.soft(hovered.filter((sample) => sample.ratio < 4.5)).toEqual([]);
     }
@@ -100,10 +98,8 @@ test("keeps actual text readable on blended surfaces and dialogs", async ({
     body: await page.screenshot(),
     contentType: "image/png",
   });
-  const directory = path.resolve("node_modules/.cache/fyagent-ux-round4");
-  await mkdir(directory, { recursive: true });
   await page.screenshot({
-    path: path.join(directory, `${info.project.name}-dialog.png`),
+    path: info.outputPath(`${info.project.name}-dialog.png`),
   });
   await expectNoHorizontalOverflow(page);
 });
