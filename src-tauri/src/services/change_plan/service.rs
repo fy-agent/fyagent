@@ -3242,6 +3242,80 @@ mod tests {
 
     #[test]
     #[serial]
+    fn codex515_owned_field_drift_invalidates_an_unconsumed_approval_even_if_model_and_route_match()
+    {
+        let (_home, _guard, db, state, _, target) = setup_switch_state();
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let changed = format!(
+            "model_reasoning_effort = 'high'\n{}",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        std::fs::write(&path, &changed).unwrap();
+        let calls = AtomicUsize::new(0);
+        let result = ChangePlanService::apply_codex_switch_at_with_writer(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            101,
+            |id| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                switch_test_target(&state, id)
+            },
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(&path).unwrap() == changed,
+            "unreviewed edit lost"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.error_code, Some(ChangePlanErrorCode::Stale));
+        assert!(db
+            .get_change_job_by_plan_id(&plan.plan_id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn codex515_second_edit_after_admission_does_not_reach_the_direct_writer() {
+        let (_home, _guard, _db, state, _, target) = setup_switch_state();
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let changed = format!(
+            "model_reasoning_effort = 'high'\n{}",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        let edited = std::cell::Cell::new(false);
+        let calls = AtomicUsize::new(0);
+        let result = ChangePlanService::apply_codex_switch_at_with_writer_observer_and_fault(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            101,
+            |id| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                switch_test_target(&state, id)
+            },
+            |_| {
+                if !edited.replace(true) {
+                    std::fs::write(&path, &changed).unwrap();
+                }
+            },
+            None,
+        )
+        .unwrap();
+        assert!(edited.get());
+        assert!(
+            std::fs::read_to_string(&path).unwrap() == changed,
+            "edit after admission lost"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_ne!(result.job.unwrap().status, ChangeJobStatus::Succeeded);
+    }
+
+    #[test]
+    #[serial]
     fn receipt515_completed_gui_write_remains_discoverable_after_lost_admission_reply() {
         for quick in [false, true] {
             let (_home, _guard, db, state, _, target) = setup_switch_state();
