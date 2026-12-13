@@ -9,6 +9,7 @@ import {
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { McpEditor } from "@/pages/mcp/McpEditor";
 import { McpPage } from "@/pages/mcp/Page";
 import { SkillsPage } from "@/pages/skills/Page";
 import {
@@ -457,6 +458,15 @@ describe("MCP management", () => {
         "已确认保存 1 个服务，其余结果请在管理列表核对。",
       ),
     ).toBeVisible();
+    const partialAlert = fields.getByRole("alert");
+    expect(partialAlert.closest("footer")).not.toBeNull();
+    expect(partialAlert.closest(".fy-mcp-editor-error")).toHaveFocus();
+    expect(
+      fields.queryByLabelText("ID", { exact: true }),
+    ).not.toBeInTheDocument();
+    expect(
+      fields.queryByLabelText("名称", { exact: true }),
+    ).not.toBeInTheDocument();
     expect(screen.getByRole("dialog", { name: "添加 MCP" })).toBeVisible();
     expect(create.mock.calls.map(([server]) => server.id)).toEqual([
       "first",
@@ -501,6 +511,256 @@ describe("MCP management", () => {
     }
     expect(await screen.findByRole("heading", { name: "first" })).toBeVisible();
     expect(screen.getByRole("button", { name: /second/ })).toBeVisible();
+  });
+
+  it("focuses the name field when editing into a duplicate name with id disabled and keeps edit save failures safe", async () => {
+    const store: Record<string, McpServer> = {
+      alpha: {
+        id: "alpha",
+        name: "Alpha MCP",
+        apps: createMcpAssignments(["claude"]),
+        server: { type: "stdio", command: "npx" },
+      },
+      beta: {
+        id: "beta",
+        name: "Beta MCP",
+        apps: createMcpAssignments(),
+        server: { type: "stdio", command: "uvx" },
+      },
+    };
+    const upsert = vi.fn(async () => {
+      throw new Error("IO 错误: /private/edit-path: edit-secret-token");
+    });
+    const ports = createBrowserFeaturePorts();
+    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+    ports.mcp.upsert = upsert;
+    const user = userEvent.setup();
+    renderFeature(<McpPage />, ports);
+
+    await screen.findByRole("heading", { name: "Alpha MCP" });
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const dialog = screen.getByRole("dialog", { name: "编辑 Alpha MCP" });
+    const fields = within(dialog);
+    const idInput = fields.getByLabelText("ID", { exact: true });
+    const nameInput = fields.getByLabelText("名称", { exact: true });
+    expect(idInput).toBeDisabled();
+
+    await user.clear(nameInput);
+    await user.type(nameInput, " beta mcp ");
+    await user.click(fields.getByRole("button", { name: "保存" }));
+    expect(upsert).not.toHaveBeenCalled();
+    const duplicateAlert = fields.getByRole("alert");
+    expect(duplicateAlert).toHaveTextContent("服务名称已存在，请更换后重试。");
+    expect(duplicateAlert.closest("footer")).not.toBeNull();
+    expect(nameInput).toHaveFocus();
+
+    await user.clear(nameInput);
+    await user.type(nameInput, "Alpha MCP Revised");
+    await user.click(fields.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(upsert).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(fields.getByRole("alert")).toHaveTextContent(
+        "未能确认保存结果，请核对管理列表和目标配置后再重试。",
+      ),
+    );
+    expect(fields.getByRole("alert").closest("footer")).not.toBeNull();
+    expect(nameInput).toHaveValue("Alpha MCP Revised");
+    expect(nameInput).toHaveFocus();
+    expect(fields.getByRole("button", { name: "保存" })).toBeEnabled();
+    expect(document.body).not.toHaveTextContent("/private/edit-path");
+    expect(document.body).not.toHaveTextContent("edit-secret-token");
+  });
+
+  it("focuses the existing error row for multi-service duplicate selections when no text inputs exist", async () => {
+    const store: Record<string, McpServer> = {
+      first: {
+        id: "first",
+        name: "First MCP",
+        apps: createMcpAssignments(),
+        server: { type: "stdio", command: "npx" },
+      },
+    };
+    const create = vi.fn(async () => undefined);
+    const ports = createBrowserFeaturePorts();
+    ports.mcp.getAll = vi.fn(async () => structuredClone(store));
+    ports.mcp.create = create;
+    const user = userEvent.setup();
+    renderFeature(<McpPage />, ports);
+
+    await screen.findByRole("heading", { name: "First MCP" });
+    await user.click(screen.getByRole("button", { name: "添加 MCP" }));
+    const dialog = screen.getByRole("dialog", { name: "添加 MCP" });
+    const fields = within(dialog);
+
+    await user.click(fields.getByRole("button", { name: "保存" }));
+    expect(fields.getByLabelText("ID", { exact: true })).toHaveFocus();
+
+    fireEvent.change(fields.getByLabelText("粘贴 MCP JSON 配置"), {
+      target: {
+        value: JSON.stringify({
+          mcpServers: {
+            first: { command: "npx" },
+            second: { url: "https://mcp.example.test/second" },
+          },
+        }),
+      },
+    });
+    await user.click(fields.getByRole("button", { name: "解析并预览" }));
+    expect(
+      fields.queryByLabelText("ID", { exact: true }),
+    ).not.toBeInTheDocument();
+    expect(
+      fields.queryByLabelText("名称", { exact: true }),
+    ).not.toBeInTheDocument();
+
+    await user.click(fields.getByRole("checkbox", { name: "选择服务 1" }));
+    await user.click(fields.getByRole("checkbox", { name: "选择服务 2" }));
+    await user.click(fields.getByRole("button", { name: "保存" }));
+
+    expect(create).not.toHaveBeenCalled();
+    const alert = fields.getByRole("alert");
+    expect(alert).toHaveTextContent(
+      "所选服务的 ID 或名称已存在，请取消勾选重名项或更名后重新粘贴。",
+    );
+    expect(alert.closest("footer")).not.toBeNull();
+    expect(alert.closest(".fy-mcp-editor-error")).toHaveFocus();
+  });
+
+  it("focuses a valid field or existing error row on async rejections and partial confirmations without leaking private details", async () => {
+    const user = userEvent.setup();
+    const existing: McpServer = {
+      id: "alpha",
+      name: "Alpha MCP",
+      apps: createMcpAssignments(["claude"]),
+      server: { type: "stdio", command: "npx" },
+    };
+    const onCloseEdit = vi.fn();
+    const onSave = vi.fn(async () => {
+      throw new Error("backend rejected: /secret/edit-file bearer-edit-secret");
+    });
+
+    const editView = render(
+      <McpEditor
+        initial={existing}
+        existingIds={new Set([existing.id])}
+        existingNames={new Set([existing.name])}
+        busy={false}
+        onClose={onCloseEdit}
+        onSave={onSave}
+      />,
+    );
+    const editFields = within(
+      screen.getByRole("dialog", { name: "编辑 Alpha MCP" }),
+    );
+    const commandInput = editFields.getByLabelText("命令", { exact: true });
+    await user.clear(commandInput);
+    await user.click(editFields.getByRole("button", { name: "保存" }));
+    expect(commandInput).toHaveFocus();
+
+    await user.type(commandInput, "node");
+    await user.click(editFields.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(editFields.getByRole("alert")).toHaveTextContent(
+        "未能确认保存结果，请核对管理列表和目标配置后再重试。",
+      ),
+    );
+    expect(editFields.getByRole("alert").closest("footer")).not.toBeNull();
+    expect(editFields.getByLabelText("名称", { exact: true })).toHaveFocus();
+    expect(commandInput).toHaveValue("node");
+    expect(editFields.getByRole("button", { name: "保存" })).toBeEnabled();
+    expect(onCloseEdit).not.toHaveBeenCalled();
+    expect(document.body).not.toHaveTextContent("backend rejected");
+    expect(document.body).not.toHaveTextContent("/secret/edit-file");
+    expect(document.body).not.toHaveTextContent("bearer-edit-secret");
+    editView.unmount();
+
+    const onCloseMany = vi.fn();
+    const onSaveMany = vi
+      .fn<
+        (
+          servers: readonly McpServer[],
+        ) => Promise<{ confirmedIds: string[]; failed: boolean }>
+      >()
+      .mockRejectedValueOnce(
+        new Error("rpc failure: /secret/batch-file api_key=batch-secret-token"),
+      )
+      .mockResolvedValueOnce({ confirmedIds: ["first"], failed: false });
+
+    render(
+      <McpEditor
+        initial={null}
+        existingIds={new Set()}
+        existingNames={new Set()}
+        busy={false}
+        onClose={onCloseMany}
+        onSave={vi.fn(async () => null)}
+        onSaveMany={onSaveMany}
+      />,
+    );
+    const createFields = within(
+      screen.getByRole("dialog", { name: "添加 MCP" }),
+    );
+    await user.click(createFields.getByRole("button", { name: "保存" }));
+    expect(createFields.getByLabelText("ID", { exact: true })).toHaveFocus();
+
+    fireEvent.change(createFields.getByLabelText("粘贴 MCP JSON 配置"), {
+      target: {
+        value: JSON.stringify({
+          mcpServers: {
+            first: { command: "npx" },
+            second: { url: "https://mcp.example.test/second" },
+          },
+        }),
+      },
+    });
+    await user.click(createFields.getByRole("button", { name: "解析并预览" }));
+    expect(
+      createFields.queryByLabelText("ID", { exact: true }),
+    ).not.toBeInTheDocument();
+    expect(
+      createFields.queryByLabelText("名称", { exact: true }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      createFields.getByRole("checkbox", { name: "选择服务 1" }),
+    );
+    await user.click(
+      createFields.getByRole("checkbox", { name: "选择服务 2" }),
+    );
+    await user.click(createFields.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(onSaveMany).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(createFields.getByRole("alert")).toHaveTextContent(
+        "未能确认保存结果，请核对管理列表和目标配置后再重试。",
+      ),
+    );
+    expect(createFields.getByRole("alert").closest("footer")).not.toBeNull();
+    expect(
+      createFields.getByRole("alert").closest(".fy-mcp-editor-error"),
+    ).toHaveFocus();
+    expect(createFields.getByText("共 2 个服务，已选 2 个")).toBeVisible();
+    expect(createFields.getByRole("button", { name: "保存" })).toBeEnabled();
+    expect(onCloseMany).not.toHaveBeenCalled();
+    expect(document.body).not.toHaveTextContent("rpc failure");
+    expect(document.body).not.toHaveTextContent("/secret/batch-file");
+    expect(document.body).not.toHaveTextContent("batch-secret-token");
+
+    await user.click(createFields.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSaveMany).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(createFields.getByRole("alert")).toHaveTextContent(
+        "已确认保存 1 个服务，其余结果请在管理列表核对。",
+      ),
+    );
+    expect(createFields.getByRole("alert").closest("footer")).not.toBeNull();
+    expect(
+      createFields.getByRole("alert").closest(".fy-mcp-editor-error"),
+    ).toHaveFocus();
+    expect(createFields.getByText("共 1 个服务，已选 1 个")).toBeVisible();
+    expect(createFields.getByRole("button", { name: "保存" })).toBeEnabled();
+    expect(onCloseMany).not.toHaveBeenCalled();
   });
 
   it("keeps import actions on the same header row as Installed/Discover", async () => {

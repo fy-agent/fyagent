@@ -28,6 +28,30 @@ import {
 } from "./parseMcpJsonSnippet";
 
 type Mode = "quick" | "advanced";
+type ErrorFocusTarget =
+  | "id"
+  | "name"
+  | "command"
+  | "url"
+  | "advanced"
+  | "error";
+
+function normalizeMcpKey(value: string): string {
+  return value.trim().normalize("NFKC").toLowerCase();
+}
+
+function isFocusableField(field: HTMLElement | null): field is HTMLElement {
+  if (!field || !field.isConnected) return false;
+  if (
+    field.hasAttribute("disabled") ||
+    ("disabled" in field && Boolean((field as HTMLInputElement).disabled)) ||
+    field.getAttribute("aria-disabled") === "true" ||
+    field.closest("[inert], [hidden]")
+  ) {
+    return false;
+  }
+  return true;
+}
 
 function hasUnsafeKeyOrValue(
   key: string,
@@ -134,15 +158,39 @@ export function McpEditor({
   const unnamed = importing && imports.length === 1 && !imports[0].id;
   const [errors, setErrors] = useState<string[]>([]);
   const formRef = useRef<HTMLDivElement>(null);
-  const errorField = useRef("name");
+  const errorRef = useRef<HTMLDivElement>(null);
+  const errorField = useRef<ErrorFocusTarget>("name");
+  const showError = (message: string, target: ErrorFocusTarget) => {
+    errorField.current = target;
+    setErrors([message]);
+  };
   useEffect(() => {
-    if (!errors.length) return;
-    const field = formRef.current?.querySelector<HTMLElement>(
-      `[data-mcp-field="${errorField.current}"]`,
-    );
-    field?.focus();
-    field?.scrollIntoView?.({ block: "nearest" });
-  }, [errors]);
+    if (!errors.length || saving) return;
+    const findField = (target: ErrorFocusTarget): HTMLElement | null => {
+      if (target === "error") return null;
+      const field =
+        formRef.current?.querySelector<HTMLElement>(
+          `[data-mcp-field="${target}"]`,
+        ) ?? null;
+      return isFocusableField(field) ? field : null;
+    };
+    const target =
+      findField(errorField.current) ??
+      (errorField.current !== "error" ? findField("name") : null) ??
+      errorRef.current;
+    target?.focus();
+    if (
+      target &&
+      target !== errorRef.current &&
+      document.activeElement !== target &&
+      errorRef.current
+    ) {
+      errorRef.current.focus();
+      errorRef.current.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    target?.scrollIntoView?.({ block: "nearest" });
+  }, [errors, saving]);
   const [preset, setPreset] = useState("custom");
   const manualIdRef = useRef(false);
   const manualNameRef = useRef(false);
@@ -274,13 +322,14 @@ export function McpEditor({
       setMode(next);
       setErrors([]);
     } catch (error) {
-      errorField.current =
+      showError(
+        errorMessage(error),
         mode === "advanced"
           ? "advanced"
           : transport === "stdio"
             ? "command"
-            : "url";
-      setErrors([errorMessage(error)]);
+            : "url",
+      );
     }
   };
   const save = async (
@@ -293,17 +342,22 @@ export function McpEditor({
     setSaving(true);
     setErrors([]);
     const unconfirmed = "未能确认保存结果，请核对管理列表和目标配置后再重试。";
+    const saveErrorTarget: ErrorFocusTarget =
+      importing && !unnamed ? "error" : "name";
     try {
       if (initial) {
         const failure = await onSave(servers[0], event);
         if (request.current !== token) return;
         if (failure !== null) {
-          setErrors([unconfirmed]);
+          showError(unconfirmed, "name");
           return;
         }
       } else {
         if (!onSaveMany) {
-          setErrors(["当前无法添加服务，请重新打开页面后再试。"]);
+          showError(
+            "当前无法添加服务，请重新打开页面后再试。",
+            saveErrorTarget,
+          );
           return;
         }
         const { confirmedIds, failed } = await onSaveMany(servers);
@@ -323,17 +377,18 @@ export function McpEditor({
               ),
             );
           }
-          setErrors([
+          showError(
             saved.length
               ? `已确认保存 ${saved.length} 个服务，其余结果请在管理列表核对。`
               : unconfirmed,
-          ]);
+            saveErrorTarget,
+          );
           return;
         }
       }
       close();
     } catch {
-      if (request.current === token) setErrors([unconfirmed]);
+      if (request.current === token) showError(unconfirmed, saveErrorTarget);
     } finally {
       if (request.current === token) {
         request.current = null;
@@ -345,25 +400,39 @@ export function McpEditor({
     if (busy || request.current || pendingPaste) return;
     const trimmedId = id.trim();
     const trimmedName = name.trim();
-    const occupied = (list: ReadonlySet<string> | undefined, value: string) =>
-      !!list &&
-      [...list].some(
-        (item) => item.trim().toLowerCase() === value.toLowerCase(),
+    const occupied = (list: ReadonlySet<string> | undefined, value: string) => {
+      const normalized = normalizeMcpKey(value);
+      return (
+        !!list && [...list].some((item) => normalizeMcpKey(item) === normalized)
       );
+    };
+    const isDuplicateId = (candidateId: string) =>
+      !initial && occupied(existingIds, candidateId);
+    const isDuplicateName = (candidateName: string) =>
+      normalizeMcpKey(initial?.name ?? "") !== normalizeMcpKey(candidateName) &&
+      occupied(existingNames, candidateName);
     const duplicate = (candidateId: string, candidateName: string) =>
-      (!initial && occupied(existingIds, candidateId)) ||
-      (initial?.name.trim().toLowerCase() !== candidateName.toLowerCase() &&
-        occupied(existingNames, candidateName));
+      isDuplicateId(candidateId) || isDuplicateName(candidateName);
     if (!importing || unnamed) {
-      if (!trimmedId || !trimmedName || duplicate(trimmedId, trimmedName)) {
-        errorField.current = trimmedId && !trimmedName ? "name" : "id";
-        setErrors([
-          !trimmedId
-            ? "ID 为必填项"
-            : !trimmedName
-              ? "名称为必填项"
-              : "服务 ID 或名称已存在，请更换后重试。",
-        ]);
+      if (!trimmedId) {
+        showError("ID 为必填项", initial ? "name" : "id");
+        return;
+      }
+      if (!trimmedName) {
+        showError("名称为必填项", "name");
+        return;
+      }
+      const idDuplicate = isDuplicateId(trimmedId);
+      const nameDuplicate = isDuplicateName(trimmedName);
+      if (idDuplicate || nameDuplicate) {
+        showError(
+          idDuplicate && nameDuplicate
+            ? "服务 ID 和名称均已存在，请更换后重试。"
+            : idDuplicate
+              ? "服务 ID 已存在，请更换后重试。"
+              : "服务名称已存在，请更换后重试。",
+          idDuplicate ? "id" : "name",
+        );
         return;
       }
     }
@@ -376,10 +445,27 @@ export function McpEditor({
           server: item.spec,
           apps: { ...apps },
         }));
-      if (selected.some((item) => duplicate(item.id, item.name))) {
-        setErrors([
+      const seenIds = new Set<string>();
+      const seenNames = new Set<string>();
+      const hasConflict = selected.some((item) => {
+        const itemId = normalizeMcpKey(item.id);
+        const itemName = normalizeMcpKey(item.name);
+        if (
+          duplicate(item.id, item.name) ||
+          seenIds.has(itemId) ||
+          seenNames.has(itemName)
+        ) {
+          return true;
+        }
+        seenIds.add(itemId);
+        seenNames.add(itemName);
+        return false;
+      });
+      if (hasConflict) {
+        showError(
           "所选服务的 ID 或名称已存在，请取消勾选重名项或更名后重新粘贴。",
-        ]);
+          "error",
+        );
         return;
       }
       void save(selected, event);
@@ -410,13 +496,14 @@ export function McpEditor({
         event,
       );
     } catch (error) {
-      errorField.current =
+      showError(
+        errorMessage(error),
         mode === "advanced"
           ? "advanced"
           : transport === "stdio"
             ? "command"
-            : "url";
-      setErrors([errorMessage(error)]);
+            : "url",
+      );
     }
   };
   if (closed) return null;
@@ -430,7 +517,7 @@ export function McpEditor({
       actions={
         <div className="fy-mcp-editor-actions">
           {errors.length > 0 && (
-            <div className="fy-mcp-editor-error" tabIndex={0}>
+            <div ref={errorRef} className="fy-mcp-editor-error" tabIndex={0}>
               <InlineNotice tone="error">{errors.join("；")}</InlineNotice>
             </div>
           )}
