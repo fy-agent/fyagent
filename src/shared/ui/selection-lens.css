@@ -60,13 +60,17 @@
   -webkit-backdrop-filter: none;
 }
 
+.fy-lab-tabs .fy-selection-lens {
+  /* The measured origin includes the scope's 1px border. */
+  margin: -1px;
+}
+
 .fy-catalog-list-item,
 .fy-feature-list-item,
 .fy-feature-tab,
-.fy-lab-tabs [role="tab"] {
+.fy-lab-tabs [role="tab"] > span {
   position: relative;
-  /* display:contents does not give the semantic tablist a stacking box.
-     The actual controls must paint above the decorative backdrop. */
+  /* In the lab, raise only the label so the native tab face stays below the frame. */
   z-index: 1;
 }
 

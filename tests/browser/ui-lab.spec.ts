@@ -56,13 +56,13 @@ async function expectSolidSurface(
   expect(treatment.shadow).not.toBe("none");
 }
 
-async function expectLabSelection(page: Page) {
+async function expectLabSelection(page: Page, label = "已启用") {
   // The legacy optics demo wraps a label. The live selected tab owns the frame.
   const sample = page.getByTestId("liquid-glass-lens");
   await expect(sample).toHaveCount(1);
   await expect(sample).toBeVisible();
   const scope = page.locator('[data-selection-lens-group="ui-lab-tabs"]');
-  const active = scope.getByRole("tab", { name: "已启用", selected: true });
+  const active = scope.getByRole("tab", { name: label, selected: true });
   await expect(active).toHaveAttribute("data-state", "active");
   const lens = scope.getByTestId("selection-lens");
   await expect(lens).toHaveCount(1);
@@ -83,17 +83,51 @@ async function expectLabSelection(page: Page) {
       }),
     )
     .toBeLessThan(1.5);
-  for (const [selector, text] of [
-    ['[data-testid="liquid-glass-lens"]', "推荐功能"],
-    [
-      '[data-selection-lens-group="ui-lab-tabs"] [aria-selected="true"]',
-      "已启用",
-    ],
-  ]) {
-    const samples = await sampleTextContrast(page, selector);
-    expect(samples.map((sample) => sample.text)).toEqual([text]);
-    expect(samples[0].ratio).toBeGreaterThanOrEqual(4.5);
-  }
+  const specimen = await sampleTextContrast(
+    page,
+    '[data-testid="liquid-glass-lens"]',
+  );
+  expect(specimen.map((sample) => sample.text)).toEqual(["推荐功能"]);
+  expect(specimen[0].ratio).toBeGreaterThanOrEqual(4.5);
+
+  // A native button face can cover an otherwise correctly styled frame.
+  const fill = await lens.evaluate((node) =>
+    getComputedStyle(node).backgroundColor.match(/\d+/g)!.map(Number),
+  );
+  const selected = await sampleTextContrast(
+    page,
+    '[data-selection-lens-group="ui-lab-tabs"] [aria-selected="true"]',
+  );
+  expect(selected.map((sample) => sample.text)).toEqual([label]);
+  expect(selected[0].samples.map((point) => point.background)).toEqual([
+    fill,
+    fill,
+    fill,
+  ]);
+  expect(selected[0].ratio).toBeGreaterThanOrEqual(4.5);
+}
+
+for (const theme of ["light", "dark"]) {
+  test(`UI Lab paints the selected tab after keyboard navigation in ${theme} mode`, async ({
+    page,
+  }) => {
+    await page.addInitScript(
+      (value) => localStorage.setItem("fyagent-theme", value),
+      theme,
+    );
+    await openRendererPage(page, "/__dev/ui-lab");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    const tabs = page.getByRole("tablist", { name: "功能状态" });
+    const enabled = tabs.getByRole("tab", { name: "已启用" });
+    const settings = tabs.getByRole("tab", { name: "待设置" });
+    await enabled.focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(settings).toBeFocused();
+    await expectLabSelection(page, "待设置");
+    await page.keyboard.press("ArrowLeft");
+    await expect(enabled).toBeFocused();
+    await expectLabSelection(page);
+  });
 }
 
 function maximumTransitionSeconds(value: string): number {
