@@ -30,11 +30,12 @@ import {
   appendAgentReturnToPath,
   agentReturnDescriptorFromManagementSearch,
 } from "../../shared/features/agent-navigation";
-import type {
-  ChangeJobSnapshot,
-  ChangePlan,
-  ChangePlanErrorCode,
-  CredentialStorageIntent,
+import {
+  matchesChangeJob,
+  type ChangeJobSnapshot,
+  type ChangePlan,
+  type ChangePlanErrorCode,
+  type CredentialStorageIntent,
 } from "../../shared/features/change-plans";
 import { isChangeSnapshotId } from "../../shared/features/change-snapshots";
 import { formatSnapshotAppLabel } from "../../shared/features/change-snapshots-ui/formatters";
@@ -57,6 +58,7 @@ import type {
   ProviderSummaryQueryData,
 } from "../../shared/features/types";
 import {
+  isClosedHeaderErrorCode,
   parseHeaderError,
   type HeaderApply,
   type HeaderCredentialStore,
@@ -205,6 +207,7 @@ export function ProviderPanel({
   active,
   writesBlocked,
   blockedRecord,
+  onPlanWriting,
   onBlockWrites,
   onRecoverWrites,
   initialForm,
@@ -213,6 +216,7 @@ export function ProviderPanel({
   active: boolean;
   writesBlocked: boolean;
   blockedRecord?: BlockedWriteRecord;
+  onPlanWriting?: (pending: boolean) => void;
   onBlockWrites: (
     app: ProviderAppId,
     record?: Omit<BlockedWriteRecord, "target">,
@@ -393,6 +397,17 @@ export function ProviderPanel({
     websockets: boolean;
   } | null>(null);
   const mountedRef = useRef(true);
+  const [planWriting, setPlanWriting] = useState(false);
+  const planWritingRef = useRef(false);
+  const reportPlanWriting = useCallback(
+    (pending: boolean) => {
+      planWritingRef.current = pending;
+      onPlanWriting?.(pending);
+      if (mountedRef.current) setPlanWriting(pending);
+    },
+    [onPlanWriting],
+  );
+  const editingBlocked = writesBlocked || planWriting || codexHeaderApplyBusy;
   const undoEpoch = useSyncExternalStore(
     subscribeUndoEpoch,
     getUndoEpochSnapshot,
@@ -657,6 +672,7 @@ export function ProviderPanel({
   }, [app, ports.providers, retryingHeaderCredentials]);
 
   const clearPendingDirectWrite = () => {
+    if (planWritingRef.current || codexHeaderApplyBusy) return;
     setSaveCredentialError(null);
     if (
       !codexAutoJob &&
@@ -1918,23 +1934,28 @@ export function ProviderPanel({
       if (
         app !== "codex" ||
         !codexSavePlan ||
+        codexSavePlan.status !== "ready" ||
         !codexSaveRequest ||
+        planWritingRef.current ||
         codexHeaderApplyBusy ||
         writesBlocked
       ) {
         return;
       }
       setCodexHeaderApplyBusy(true);
+      reportPlanWriting(true);
       setCodexHeaderApplyError(null);
       setNotice(null);
+      let admitted = false;
+      let observing = false;
       try {
         const outcome = await ports.changePlans.applyChangePlan({
           planId: codexSavePlan.planId,
           planDigest: codexSavePlan.planDigest,
           requestHeaderApproval: approval,
         });
-        if (!mountedRef.current) return;
         if (outcome.kind === "rejected") {
+          if (!mountedRef.current) return;
           handlePlanCredentialFailure(outcome.errorCode);
           if (isCredentialChangePlanErrorCode(outcome.errorCode)) {
             handleCodexSaveDismiss();
@@ -1953,14 +1974,21 @@ export function ProviderPanel({
           }
           return;
         }
-        let finalJob = outcome.job;
-        try {
-          finalJob = await ports.changePlans.getChangeJob(outcome.job.jobId);
-        } catch {
-          // Retain the admitted job snapshot when status readback fails.
-        }
+        admitted = true;
+        if (!matchesChangeJob(outcome.job, codexSavePlan))
+          throw new Error("Change Job is unavailable");
+        const refreshed = await ports.changePlans.getChangeJob(
+          outcome.job.jobId,
+        );
+        if (!matchesChangeJob(refreshed, outcome.job))
+          throw new Error("Change Job is unavailable");
+        const finalJob =
+          refreshed.revision < outcome.job.revision ? outcome.job : refreshed;
         const unconfirmed = hasUnconfirmedAuthority(finalJob);
-        if (unconfirmed) {
+        if (
+          unconfirmed ||
+          (!mountedRef.current && isActiveJobStatus(finalJob.status))
+        ) {
           onBlockWrites(app);
         }
         if (!mountedRef.current) return;
@@ -1981,23 +2009,25 @@ export function ProviderPanel({
           handleCodexSaveTerminal(finalJob);
           return;
         }
+        observing = isActiveJobStatus(finalJob.status);
         setCodexSavePlan(consumedPlan);
         setCodexAutoJob(finalJob);
       } catch (cause) {
+        const headerError = admitted ? null : parseHeaderError(cause);
+        const unknown =
+          !headerError ||
+          headerError.code === "unknown" ||
+          !isClosedHeaderErrorCode(headerError.code);
+        if (unknown) onBlockWrites(app);
         if (!mountedRef.current) return;
-        const headerError = parseHeaderError(cause);
-        if (headerError) {
-          if (headerError.code === "unknown") {
-            onBlockWrites(app);
-          } else {
-            applyBackendHeaderError(headerError, headerRows);
-          }
+        if (headerError && !unknown) {
+          applyBackendHeaderError(headerError, headerRows);
           setCodexHeaderApplyError(headerError);
         } else {
-          onBlockWrites(app);
           setCodexHeaderApplyError({ code: "unknown" });
         }
       } finally {
+        if (!observing) reportPlanWriting(false);
         if (mountedRef.current) setCodexHeaderApplyBusy(false);
       }
     },
@@ -2014,6 +2044,7 @@ export function ProviderPanel({
       onBlockWrites,
       ports.changePlans,
       presentCredentialError,
+      reportPlanWriting,
       writesBlocked,
     ],
   );
@@ -2168,6 +2199,7 @@ export function ProviderPanel({
         {app === "codex" && summaryQuery.data ? (
           <CodexSavePlanWorkspace
             saveButtonRef={saveButtonRef}
+            onPlanWriting={reportPlanWriting}
             key={codexSavePlan?.planId ?? "codex-save-preview"}
             active={active}
             initialJob={codexAutoJob}
@@ -2485,7 +2517,7 @@ export function ProviderPanel({
               <label htmlFor={`${app}-quick-setup-name`}>配置名称</label>
               <Input
                 ref={nameInputRef}
-                disabled={writesBlocked}
+                disabled={editingBlocked}
                 id={`${app}-quick-setup-name`}
                 name={`${app}-quick-setup-name`}
                 value={name}
@@ -2516,7 +2548,7 @@ export function ProviderPanel({
               <label htmlFor={`${app}-quick-setup-base-url`}>服务地址</label>
               <Input
                 ref={baseUrlInputRef}
-                disabled={writesBlocked}
+                disabled={editingBlocked}
                 id={`${app}-quick-setup-base-url`}
                 name={`${app}-quick-setup-base-url`}
                 type="url"
@@ -2583,7 +2615,7 @@ export function ProviderPanel({
               )}
               <SecretInput
                 ref={apiKeyInputRef}
-                disabled={writesBlocked}
+                disabled={editingBlocked}
                 id={`${app}-quick-setup-api-key`}
                 name={`${app}-quick-setup-api-key`}
                 value={apiKey}
@@ -2668,7 +2700,7 @@ export function ProviderPanel({
                 <ModelVendorIcon modelId={modelId} />
                 <Input
                   ref={modelIdInputRef}
-                  disabled={writesBlocked}
+                  disabled={editingBlocked}
                   id={`${app}-quick-setup-model-id`}
                   name={`${app}-quick-setup-model-id`}
                   value={modelId}
@@ -2768,13 +2800,19 @@ export function ProviderPanel({
               <GroupedModelChips
                 ids={selectableModelIds}
                 selectedId={modelId}
-                onSelect={(id) => {
-                  setModelId(id);
-                  clearPendingDirectWrite();
-                  draftCommit.markDirty();
-                }}
+                onSelect={
+                  editingBlocked
+                    ? undefined
+                    : (id) => {
+                        setModelId(id);
+                        clearPendingDirectWrite();
+                        draftCommit.markDirty();
+                      }
+                }
                 removable
-                removeDisabled={busy || fetchBusy || probeBusy}
+                removeDisabled={
+                  editingBlocked || busy || fetchBusy || probeBusy
+                }
                 ownedByById={ownedByById}
                 onRemove={(id) => {
                   setFetchedModelIds((current) =>
@@ -2796,9 +2834,10 @@ export function ProviderPanel({
               >
                 <div className="fy-models-checkbox-row">
                   <Checkbox
-                    disabled={protocol !== "responses"}
+                    disabled={editingBlocked || protocol !== "responses"}
                     checked={imageExtension}
                     onCheckedChange={(checked) => {
+                      clearPendingDirectWrite();
                       setImageExtension(checked);
                       draftCommit.markDirty();
                     }}
@@ -2808,9 +2847,10 @@ export function ProviderPanel({
                 </div>
                 <div className="fy-models-checkbox-row">
                   <Checkbox
-                    disabled={protocol !== "responses"}
+                    disabled={editingBlocked || protocol !== "responses"}
                     checked={websockets}
                     onCheckedChange={(checked) => {
+                      clearPendingDirectWrite();
                       setWebsockets(checked);
                       draftCommit.markDirty();
                     }}

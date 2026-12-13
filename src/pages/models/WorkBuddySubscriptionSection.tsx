@@ -61,6 +61,7 @@ type Props = {
   disabled: boolean;
   writeTargets: readonly ModelWriteTarget[];
   onBeginWrite: () => boolean;
+  onPlanWriting?: (pending: boolean) => void;
   onEndWrite: () => void;
   onUnconfirmed: () => void;
   onSaved: () => void;
@@ -120,6 +121,7 @@ export function WorkBuddySubscriptionSection(props: Props) {
   const localLock = useRef(false);
   const consentLock = useRef(false);
   const attempted = useRef(false);
+  const checkingSource = useRef(false);
   const uncertain = useRef(false);
   const mounted = useRef(true);
   const latestScopeKey = useRef("");
@@ -283,9 +285,10 @@ export function WorkBuddySubscriptionSection(props: Props) {
 
   const markUnconfirmed = () => {
     uncertain.current = true;
+    props.onUnconfirmed();
+    if (!mounted.current) return;
     setReconciliation({ status: "unconfirmed" });
     setBlocked(true);
-    props.onUnconfirmed();
     setNoticeState({
       scopeKey: panelScopeKey,
       notice: {
@@ -831,6 +834,11 @@ export function WorkBuddySubscriptionSection(props: Props) {
               attempted.current = true;
               setHasAttemptedApply(true);
             }}
+            onPlanWriting={(writing) => {
+              if (writing || !checkingSource.current)
+                props.onPlanWriting?.(writing);
+            }}
+            onUnobservedApply={markUnconfirmed}
             onApplyError={markUnconfirmed}
             onPlanChange={(plan) => {
               if (plan)
@@ -840,7 +848,15 @@ export function WorkBuddySubscriptionSection(props: Props) {
                     : null,
                 );
             }}
-            onTerminal={(job) => void terminal(job, pending)}
+            onTerminal={(job) => {
+              checkingSource.current = true;
+              void terminal(job, pending).finally(() => {
+                checkingSource.current = false;
+                if (!mounted.current && attempted.current && !uncertain.current)
+                  markUnconfirmed();
+                props.onPlanWriting?.(false);
+              });
+            }}
             onDismiss={dismiss}
           />
         </>

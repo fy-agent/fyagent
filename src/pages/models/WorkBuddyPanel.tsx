@@ -18,6 +18,7 @@ import { notifyUndoableChange } from "../../shared/features/change-snapshots-ui/
 import type { FeaturePorts } from "../../shared/features/ports";
 import { useFeatures } from "../../shared/features/provider";
 import {
+  featureKeys,
   markFirstUseGuideCompleted,
   useWorkBuddyModelIds,
   useWorkBuddyStatus,
@@ -85,9 +86,13 @@ type WorkBuddyNoticeField =
 export function WorkBuddyPanel({
   active,
   writesBlocked = false,
+  onBlockWrites,
+  onPlanWriting,
 }: {
   active: boolean;
   writesBlocked?: boolean;
+  onBlockWrites?: () => void;
+  onPlanWriting?: (pending: boolean) => void;
 }) {
   const { ports } = useFeatures();
   const navigate = useNavigate();
@@ -117,6 +122,7 @@ export function WorkBuddyPanel({
   const submittedSourceModeRef = useRef<"api" | "subscription">("api");
   const [subscriptionWriting, setSubscriptionWriting] = useState(false);
   const [localWritesBlocked, setLocalWritesBlocked] = useState(false);
+  const [planWriting, setPlanWriting] = useState(false);
   const writesPaused = writesBlocked || localWritesBlocked;
   // A later recheck must not revive a plan started before the block.
   const writeGeneration = useRef(0);
@@ -162,6 +168,18 @@ export function WorkBuddyPanel({
   const apiKeyInputRef = useRef<HTMLInputElement>(null);
   const manualModelsInputRef = useRef<HTMLInputElement>(null);
   const draftCommit = useModelsDraftCommit();
+
+  const reportPlanWriting = (pending: boolean) => {
+    onPlanWriting?.(pending);
+    if (mountedRef.current) setPlanWriting(pending);
+  };
+
+  const blockUnconfirmed = () => {
+    onBlockWrites?.();
+    if (!mountedRef.current) return;
+    writeLock.current = true;
+    if (!onBlockWrites) setLocalWritesBlocked(true);
+  };
 
   const markDraftChanged = () => {
     draftCommit.markDirty();
@@ -517,20 +535,23 @@ export function WorkBuddyPanel({
   };
 
   const handleUnobservedWorkBuddyApply = (job: ChangeJobSnapshot | null) => {
-    if (!job) {
+    if (job) {
+      void queryClient.invalidateQueries({
+        queryKey: featureKeys.workbuddyStatus,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: featureKeys.workbuddyModelIds,
+      });
+    }
+    if (!job || isActiveJobStatus(job.status) || hasUnconfirmedAuthority(job)) {
+      blockUnconfirmed();
       if (!mountedRef.current) return;
-      writeLock.current = true;
-      setLocalWritesBlocked(true);
       show("save", {
         tone: "warning",
         title: "无法确认当前配置",
         description: "请重新打开页面并检查当前设置后再保存。",
       });
-    } else if (
-      !isActiveJobStatus(job.status) &&
-      !hasUnconfirmedAuthority(job) &&
-      (job.status === "succeeded" || job.status === "warning")
-    ) {
+    } else if (job.status === "succeeded" || job.status === "warning") {
       markFirstUseGuideCompleted(queryClient, ports);
       if (isChangeSnapshotId(job.snapshotId)) {
         notifyUndoableChange({
@@ -546,13 +567,13 @@ export function WorkBuddyPanel({
     const submittedRevision = submittedRevisionRef.current;
     const submittedSourceMode = submittedSourceModeRef.current;
     const unconfirmed = hasUnconfirmedAuthority(job);
+    if (unconfirmed) blockUnconfirmed();
     const applied =
       !unconfirmed && (job.status === "succeeded" || job.status === "warning");
     void (async () => {
       const rereadConfirmed = await refreshAuthoritativeState();
       if (!mountedRef.current) return;
       if (unconfirmed) {
-        writeLock.current = true;
         show("save", {
           tone: "warning",
           title: "无法确认当前配置",
@@ -749,6 +770,7 @@ export function WorkBuddyPanel({
           <Button
             aria-pressed={sourceMode === "subscription"}
             disabled={
+              writesPaused ||
               subscriptionWriting ||
               busy !== null ||
               Boolean(workBuddySaveRequest)
@@ -772,7 +794,8 @@ export function WorkBuddyPanel({
       </div>
       <div hidden={sourceMode !== "subscription"}>
         <WorkBuddySubscriptionSection
-          active={active && sourceMode === "subscription" && !writesBlocked}
+          active={active && sourceMode === "subscription"}
+          onPlanWriting={onPlanWriting}
           disabled={
             loading ||
             readFailed ||
@@ -803,9 +826,12 @@ export function WorkBuddyPanel({
             setSubscriptionWriting(false);
           }}
           onUnconfirmed={() => {
-            writeLock.current = true;
-            setLocalWritesBlocked(true);
-            setSubscriptionWriting(false);
+            blockUnconfirmed();
+            if (mountedRef.current) {
+              // The page now guards further writes until the target is reviewed.
+              writeLock.current = false;
+              setSubscriptionWriting(false);
+            }
           }}
           onSaved={() => {
             void refreshAuthoritativeState();
@@ -861,6 +887,7 @@ export function WorkBuddyPanel({
           saveButtonRef={saveButtonRef}
           key={workBuddySavePlan?.planId ?? "workbuddy-save-preview"}
           active={active}
+          onPlanWriting={reportPlanWriting}
           canApply={!writesPaused && busy === null}
           onApplyStart={() => {
             writeLock.current = true;
@@ -913,11 +940,21 @@ export function WorkBuddyPanel({
             disableCollapse={Boolean(existingSearch.trim())}
             removable
             removeDisabled={
-              writesPaused || busy !== null || loading || readFailed
+              writesPaused ||
+              !!workBuddySaveRequest ||
+              busy !== null ||
+              loading ||
+              readFailed
             }
             removeOriginRef={deleteOriginRef}
             onRemove={(modelId) => {
-              if (writesPaused || busy !== null || writeLock.current) return;
+              if (
+                writesPaused ||
+                workBuddySaveRequest ||
+                busy !== null ||
+                writeLock.current
+              )
+                return;
               setPendingDeleteId(modelId);
             }}
             renderTrailing={(modelId) => (
@@ -952,6 +989,7 @@ export function WorkBuddyPanel({
               服务地址
               <Input
                 ref={baseUrlInputRef}
+                disabled={planWriting}
                 id="workbuddy-base-url"
                 name="workbuddy-base-url"
                 type="url"
@@ -978,6 +1016,7 @@ export function WorkBuddyPanel({
               <label htmlFor="workbuddy-api-key">API Key</label>
               <SecretInput
                 ref={apiKeyInputRef}
+                disabled={planWriting}
                 id="workbuddy-api-key"
                 name="workbuddy-api-key"
                 value={apiKey}
@@ -1006,7 +1045,7 @@ export function WorkBuddyPanel({
                 markDraftChanged();
                 if (checked) dismiss("apiKey");
               }}
-              disabled={busy !== null}
+              disabled={busy !== null || planWriting}
             />
           </div>
         </ModelsSection>
@@ -1033,7 +1072,7 @@ export function WorkBuddyPanel({
             ids={filteredDraftIds}
             disableCollapse={Boolean(draftSearch.trim())}
             removable
-            removeDisabled={busy !== null}
+            removeDisabled={busy !== null || planWriting}
             onRemove={(modelId) => {
               setDraftModelIds((current) =>
                 current.filter((id) => id !== modelId),
@@ -1076,14 +1115,16 @@ export function WorkBuddyPanel({
                 }
               />
               <Button
-                disabled={busy !== null}
+                disabled={busy !== null || planWriting}
                 onClick={() => void fetchModels()}
               >
                 {busy === "fetch" ? "读取中…" : "拉取模型"}
               </Button>
               <Button
                 className="fy-control-button-danger"
-                disabled={busy !== null || draftModelIds.length === 0}
+                disabled={
+                  busy !== null || planWriting || draftModelIds.length === 0
+                }
                 onClick={clearDraftModels}
               >
                 清除所有模型
@@ -1096,6 +1137,7 @@ export function WorkBuddyPanel({
               自定义模型 ID
               <Input
                 ref={manualModelsInputRef}
+                disabled={planWriting}
                 id="workbuddy-manual-model-ids"
                 name="workbuddy-manual-model-ids"
                 value={manualDraft}
@@ -1119,7 +1161,10 @@ export function WorkBuddyPanel({
                 }
               />
             </label>
-            <Button disabled={busy !== null} onClick={fillManualModels}>
+            <Button
+              disabled={busy !== null || planWriting}
+              onClick={fillManualModels}
+            >
               填入
             </Button>
           </div>

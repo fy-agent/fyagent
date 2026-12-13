@@ -1148,6 +1148,487 @@ describe("Models page", () => {
     expect(ports.providers.fetchXaiManagedModels).not.toHaveBeenCalled();
   });
 
+  describe("change plan write ownership", () => {
+    function setupPlan(target: "workbuddy" | "codex") {
+      const ports = workBuddyPorts();
+      if (target === "codex") {
+        ports.providers.getSummary = vi.fn(async () => ({
+          providers: {},
+          currentId: "",
+          writeTargets: [...TEST_PROVIDER_WRITE_TARGETS],
+        }));
+        stubCodexSavePlan(ports);
+      } else {
+        enableExperimentalSubscriptions(ports);
+        stubWorkBuddySavePlan(ports);
+      }
+      return ports;
+    }
+
+    async function preview(ports: FeaturePorts, target: "workbuddy" | "codex") {
+      renderPage(ports, target);
+      if (target === "codex") await screen.findByTestId("provider-status");
+      else await screen.findByText("已有第三方模型数量");
+      fireEvent.change(screen.getByLabelText("服务地址"), {
+        target: { value: "https://gateway.example/v1" },
+      });
+      fireEvent.change(screen.getByLabelText("API Key"), {
+        target: { value: "synthetic-key" },
+      });
+      fireEvent.change(
+        screen.getByLabelText(target === "codex" ? "模型 ID" : "自定义模型 ID"),
+        { target: { value: "model-a" } },
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: target === "codex" ? "保存并设为当前配置" : "保存并应用",
+        }),
+      );
+      return await screen.findByRole("button", { name: "应用更改" });
+    }
+
+    async function switchBack(target: "workbuddy" | "codex") {
+      fireEvent.click(screen.getByTestId("model-target-claude"));
+      await screen.findByRole("heading", { name: "Claude Code" });
+      fireEvent.click(screen.getByTestId(`model-target-${target}`));
+      if (target === "codex") await screen.findByTestId("provider-status");
+      else await screen.findByText("已有第三方模型数量");
+    }
+
+    function expectBlocked(target: "workbuddy" | "codex") {
+      if (target === "codex") {
+        expect(
+          screen.getByRole("button", { name: "暂时无法确认当前设置" }),
+        ).toBeDisabled();
+      } else {
+        expect(
+          screen.getByRole("button", { name: "保存并应用" }),
+        ).toBeDisabled();
+        expect(screen.getByRole("button", { name: "账号订阅" })).toBeDisabled();
+        fireEvent.click(
+          screen.getByRole("heading", { name: "当前已有的第三方模型 ID" }),
+        );
+        expect(
+          screen.getByRole("button", { name: "移除模型 existing-model" }),
+        ).toBeDisabled();
+      }
+    }
+
+    it.each([
+      ["启用内置生图扩展", "imageExtension"],
+      ["启用 WebSocket 传输", "websockets"],
+    ])("invalidates the preview after editing %s", async (label, feature) => {
+      const ports = setupPlan("codex");
+      const old = await preview(ports, "codex");
+      fireEvent.click(screen.getByRole("checkbox", { name: label }));
+      expect(old).not.toBeInTheDocument();
+      expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+      fireEvent.click(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      );
+      await screen.findByRole("button", { name: "应用更改" });
+      expect(
+        ports.changePlans.createCodexProviderUpsertPlan,
+      ).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          codexFeatures: expect.objectContaining({ [feature]: true }),
+        }),
+      );
+    });
+
+    it.each(["apply", "read", "running"])(
+      "prevents Codex draft edits from unlocking a pending %s",
+      async (stage) => {
+        const ports = setupPlan("codex");
+        const running = {
+          ...succeededCodexJob(),
+          status: "running" as const,
+          resultCode: "running" as const,
+        };
+        stubCodexSavePlan(ports, running);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        if (stage === "apply")
+          vi.mocked(ports.changePlans.applyChangePlan).mockImplementationOnce(
+            async () => {
+              await gate;
+              return { kind: "admitted", job: running };
+            },
+          );
+        if (stage === "read")
+          vi.mocked(ports.changePlans.getChangeJob).mockImplementationOnce(
+            async () => {
+              await gate;
+              return running;
+            },
+          );
+        const confirm = await preview(ports, "codex");
+        await act(async () => {
+          fireEvent.click(confirm);
+        });
+        try {
+          for (const label of [
+            "配置名称",
+            "服务地址",
+            "API Key",
+            "模型 ID",
+            "启用内置生图扩展",
+            "启用 WebSocket 传输",
+          ]) {
+            expect(screen.getByLabelText(label)).toBeDisabled();
+          }
+          expect(
+            screen.getByRole("button", { name: "保存并设为当前配置" }),
+          ).toBeDisabled();
+          expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+        } finally {
+          await act(async () => release());
+        }
+      },
+    );
+
+    it("never submits a second Codex plan after an edit while the first reply is missing", async () => {
+      const user = userEvent.setup();
+      const ports = setupPlan("codex");
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      vi.mocked(ports.changePlans.applyChangePlan).mockImplementationOnce(
+        async () => {
+          await gate;
+          throw new Error("disconnected");
+        },
+      );
+      const confirm = await preview(ports, "codex");
+      vi.mocked(
+        ports.changePlans.createCodexProviderUpsertPlan,
+      ).mockResolvedValueOnce({
+        ...changePlanUpsertWire,
+        planId: "different-plan",
+      });
+      await user.click(confirm);
+      await user.type(screen.getByLabelText("模型 ID"), "x");
+      await user.click(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      );
+      const next = screen.queryByRole("button", { name: "应用更改" });
+      if (next) await user.click(next);
+      await act(async () => release());
+      expect(
+        vi
+          .mocked(ports.changePlans.applyChangePlan)
+          .mock.calls.map(([input]) => input.planId),
+      ).toEqual([changePlanUpsertWire.planId]);
+      expect(
+        ports.changePlans.createCodexProviderUpsertPlan,
+      ).toHaveBeenCalledOnce();
+    });
+
+    it.each(["workbuddy", "codex"] as const)(
+      "holds %s through target remount before the reply and after disconnect",
+      async (target) => {
+        const ports = setupPlan(target);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        vi.mocked(ports.changePlans.applyChangePlan).mockImplementationOnce(
+          async () => {
+            await gate;
+            throw new Error("disconnected");
+          },
+        );
+        const confirm = await preview(ports, target);
+        fireEvent.click(confirm);
+        await switchBack(target);
+        try {
+          expect(
+            screen.getByRole("button", {
+              name: target === "codex" ? "暂时无法确认当前设置" : "保存并应用",
+            }),
+          ).toBeDisabled();
+        } finally {
+          await act(async () => release());
+        }
+        expectBlocked(target);
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each(["workbuddy", "codex"] as const)(
+      "allows other targets and releases %s after an explicit rejection",
+      async (target) => {
+        const ports = setupPlan(target);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        vi.mocked(ports.changePlans.applyChangePlan).mockImplementationOnce(
+          async () => {
+            await gate;
+            return { kind: "rejected", errorCode: "stale" };
+          },
+        );
+        const confirm = await preview(ports, target);
+        fireEvent.click(confirm);
+        fireEvent.click(screen.getByTestId("model-target-claude"));
+        await screen.findByRole("heading", { name: "Claude Code" });
+        expect(screen.getByLabelText("API Key")).toBeEnabled();
+        fireEvent.click(screen.getByTestId(`model-target-${target}`));
+        const button = await screen.findByRole("button", {
+          name: target === "codex" ? "暂时无法确认当前设置" : "保存并应用",
+        });
+        expect(button).toBeDisabled();
+        await act(async () => release());
+        await waitFor(() =>
+          expect(screen.getByLabelText("API Key")).toBeEnabled(),
+        );
+        expect(
+          screen.queryByRole("button", { name: "暂时无法确认当前设置" }),
+        ).toBeNull();
+        if (target === "workbuddy")
+          expect(
+            screen.getByRole("button", { name: "保存并应用" }),
+          ).toBeEnabled();
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each(["workbuddy", "codex"] as const)(
+      "keeps %s protected during polling across Escape, close and remount",
+      async (target) => {
+        const ports = setupPlan(target);
+        const job = {
+          ...(target === "codex"
+            ? succeededCodexJob()
+            : succeededWorkBuddyJob()),
+          status: "running" as const,
+          resultCode: "running" as const,
+        };
+        if (target === "codex") stubCodexSavePlan(ports, job);
+        else stubWorkBuddySavePlan(ports, job);
+        const confirm = await preview(ports, target);
+        await act(async () => {
+          fireEvent.click(confirm);
+        });
+        const close = screen.getByRole("button", { name: "关闭" });
+        fireEvent.keyDown(close, { key: "Escape" });
+        expect(close).toBeInTheDocument();
+        expect(close).toBeDisabled();
+        await switchBack(target);
+        expectBlocked(target);
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each(["workbuddy", "codex"] as const)(
+      "releases %s on the matching terminal poll",
+      async (target) => {
+        const ports = setupPlan(target);
+        const saved =
+          target === "codex" ? succeededCodexJob() : succeededWorkBuddyJob();
+        const pending = {
+          ...saved,
+          status: "running" as const,
+          resultCode: "running" as const,
+          revision: saved.revision - 1,
+        };
+        vi.mocked(ports.changePlans.applyChangePlan).mockResolvedValueOnce({
+          kind: "admitted",
+          job: pending,
+        });
+        vi.mocked(ports.changePlans.getChangeJob)
+          .mockResolvedValueOnce(pending)
+          .mockResolvedValue(saved);
+        const confirm = await preview(ports, target);
+        await act(async () => {
+          fireEvent.click(confirm);
+        });
+        expect(screen.getByRole("button", { name: "关闭" })).toBeDisabled();
+        await waitFor(
+          () =>
+            expect(screen.getByRole("button", { name: "关闭" })).toBeEnabled(),
+          { timeout: 3000 },
+        );
+        expect(ports.changePlans.getChangeJob).toHaveBeenCalledTimes(2);
+        fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+        await switchBack(target);
+        expect(screen.getByLabelText("API Key")).toBeEnabled();
+        if (target === "workbuddy")
+          expect(
+            screen.getByRole("button", { name: "保存并应用" }),
+          ).toBeEnabled();
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each(["running", "recovery_required", "succeeded"])(
+      "refreshes a remounted WorkBuddy panel for a late %s read without retrying",
+      async (result) => {
+        const ports = setupPlan("workbuddy");
+        const job = succeededWorkBuddyJob();
+        vi.mocked(ports.changePlans.applyChangePlan).mockResolvedValueOnce({
+          kind: "admitted",
+          job: {
+            ...job,
+            status: "running",
+            resultCode: "running",
+            revision: job.revision - 1,
+          },
+        });
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        vi.mocked(ports.changePlans.getChangeJob).mockImplementationOnce(
+          async () => {
+            await gate;
+            if (result === "succeeded") return job;
+            if (result === "running")
+              return { ...job, status: "running", resultCode: "running" };
+            return {
+              ...job,
+              status: "failed",
+              resultCode: "recovery_required",
+              recoveryState: "recovery_required",
+            };
+          },
+        );
+        const confirm = await preview(ports, "workbuddy");
+        await act(async () => {
+          fireEvent.click(confirm);
+        });
+        expect(ports.changePlans.getChangeJob).toHaveBeenCalledOnce();
+        await switchBack("workbuddy");
+        const before = vi.mocked(ports.workbuddy.getModelIds).mock.calls.length;
+        await act(async () => release());
+        if (result === "succeeded")
+          expect(
+            screen.getByRole("button", { name: "保存并应用" }),
+          ).toBeEnabled();
+        else expectBlocked("workbuddy");
+        expect(ports.workbuddy.getModelIds).toHaveBeenCalledTimes(before + 1);
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each(["apply-error", "read-error", "terminal"])(
+      "retains an unconfirmed WorkBuddy %s after dismissal and remount",
+      async (stage) => {
+        const ports = setupPlan("workbuddy");
+        const job = {
+          ...succeededWorkBuddyJob(),
+          status: "failed" as const,
+          resultCode: "recovery_required" as const,
+          recoveryState: "recovery_required" as const,
+        };
+        stubWorkBuddySavePlan(ports, job);
+        if (stage === "apply-error")
+          vi.mocked(ports.changePlans.applyChangePlan).mockRejectedValueOnce(
+            new Error("lost"),
+          );
+        if (stage === "read-error")
+          vi.mocked(ports.changePlans.getChangeJob).mockRejectedValueOnce(
+            new Error("lost"),
+          );
+        const confirm = await preview(ports, "workbuddy");
+        await act(async () => {
+          fireEvent.click(confirm);
+        });
+        await screen.findByText("无法确认当前配置");
+        fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+        expect(
+          screen.getByRole("button", { name: "保存并应用" }),
+        ).toBeDisabled();
+        await switchBack("workbuddy");
+        expectBlocked("workbuddy");
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each(["apply", "read", "source"])(
+      "keeps a detached WorkBuddy subscription %s from reopening API writes",
+      async (stage) => {
+        const ports = setupPlan("workbuddy");
+        ports.managedAuth.getOverview = vi.fn(async () =>
+          eligibleManagedAuthOverview(),
+        );
+        ports.changePlans.createWorkBuddySubscriptionPlan = vi.fn(
+          async () => changePlanWorkBuddySubscriptionWire,
+        );
+        const plan = changePlanWorkBuddySubscriptionWire;
+        const job = {
+          ...succeededWorkBuddyJob(),
+          planId: plan.planId,
+          idempotencyKey: plan.planId,
+          targetProviderId: plan.targetProviderId,
+          resources: plan.adapter.readSet.map((kind) => ({
+            kind,
+            status: "matched" as const,
+            code: "target_matched",
+          })),
+        };
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let sourceReads = 0;
+        ports.workbuddy.getSubscriptionSource = vi.fn(async () => {
+          if (++sourceReads > 1 && stage === "source") await gate;
+          return { revision: "before", bindingVersion: null, source: null };
+        });
+        ports.changePlans.applyChangePlan = vi.fn(async () => {
+          if (stage === "apply") {
+            await gate;
+            throw new Error("disconnected");
+          }
+          return { kind: "admitted" as const, job };
+        });
+        ports.changePlans.getChangeJob = vi.fn(async () => {
+          if (stage === "source") return job;
+          await gate;
+          return {
+            ...job,
+            status: "failed" as const,
+            resultCode: "recovery_required" as const,
+            recoveryState: "recovery_required" as const,
+          };
+        });
+        renderPage(ports, "workbuddy");
+        await screen.findByText("已有第三方模型数量");
+        fireEvent.click(
+          await screen.findByRole("button", { name: "账号订阅" }),
+        );
+        fireEvent.click(await screen.findByRole("radio", { name: /ChatGPT/ }));
+        await confirmExperimentalRiskGate();
+        fireEvent.change(screen.getByLabelText("订阅模型 ID"), {
+          target: { value: "gpt-test" },
+        });
+        fireEvent.click(
+          screen.getByRole("button", { name: "保存 WorkBuddy 订阅设置" }),
+        );
+        const confirm = await screen.findByRole("button", { name: "应用更改" });
+        await act(async () => {
+          fireEvent.click(confirm);
+        });
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+        if (stage === "read")
+          expect(ports.changePlans.getChangeJob).toHaveBeenCalledOnce();
+        if (stage === "source") expect(sourceReads).toBe(2);
+        fireEvent.click(screen.getByTestId("model-target-claude"));
+        await screen.findByRole("heading", { name: "Claude Code" });
+        await act(async () => release());
+        fireEvent.click(screen.getByTestId("model-target-workbuddy"));
+        await screen.findByText("已有第三方模型数量");
+        expectBlocked("workbuddy");
+        expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      },
+    );
+  });
+
   it("preserves separate WorkBuddy drafts and locks API writes during subscription preview", async () => {
     const ports = workBuddyPorts();
     enableExperimentalSubscriptions(ports);

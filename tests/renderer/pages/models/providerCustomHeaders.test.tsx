@@ -1,5 +1,12 @@
 import { QueryClient, useQueryClient } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -150,6 +157,110 @@ function makeBaseCodexPorts(summary: HeaderSummary) {
 }
 
 describe("#502 ProviderPanel custom HTTP headers end-to-end integration", () => {
+  it.each(["transport", "running", "mismatch", "read-error"])(
+    "protects Codex from a detached header approval (%s)",
+    async (stage) => {
+      const ports = makeBaseCodexPorts({
+        version: 2,
+        origin: "https://gateway.example.com",
+        rules: [
+          {
+            id: "hdr_old",
+            name: "X-Old",
+            sensitive: false,
+            source: { kind: "literal", value: "test" },
+            state: "ready",
+          },
+        ],
+      });
+      const requestHeaderPreview: HeaderPreview = {
+        previewId: "hpv_delete",
+        expectedVersion: 2,
+        origin: "https://gateway.example.com",
+        client: "codex",
+        file: "config.toml",
+        added: [],
+        changed: [],
+        removed: ["X-Old"],
+        preserved: [],
+        plaintext: [],
+        externalRedirectRisk: false,
+      };
+      ports.changePlans.createCodexProviderUpsertPlan = vi.fn(async () => ({
+        ...changePlanUpsertWire,
+        requestHeaderPreview,
+      }));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const job = succeededCodexJob();
+      ports.changePlans.applyChangePlan = vi.fn(async () => {
+        if (stage !== "read-error") await gate;
+        if (stage === "transport") throw new Error("disconnected");
+        return {
+          kind: "admitted" as const,
+          job:
+            stage === "running"
+              ? {
+                  ...job,
+                  status: "running" as const,
+                  resultCode: "running" as const,
+                }
+              : stage === "mismatch"
+                ? { ...job, targetProviderId: "other" }
+                : job,
+        };
+      });
+      ports.changePlans.getChangeJob = vi.fn(async () => {
+        await gate;
+        if (stage === "running")
+          return {
+            ...job,
+            status: "running" as const,
+            resultCode: "running" as const,
+          };
+        if (stage === "mismatch") return job;
+        throw new Error("read lost");
+      });
+      renderModels(ports);
+      await screen.findByTestId("provider-status");
+      for (const [label, value] of [
+        ["服务地址", "https://gateway.example.com/v1"],
+        ["API Key", "synthetic"],
+        ["模型 ID", "model-a"],
+      ] as const)
+        fireEvent.change(screen.getByLabelText(label), { target: { value } });
+      fireEvent.click(
+        screen.getByRole("button", { name: /高级选项 · 自定义请求头/ }),
+      );
+      fireEvent.click(
+        await screen.findByRole("button", { name: "删除请求头 X-Old" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "保存并设为当前配置" }),
+      );
+      const confirm = await screen.findByRole("button", { name: "确认并保存" });
+      await act(async () => {
+        fireEvent.click(confirm);
+      });
+      expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+      if (stage === "read-error")
+        expect(ports.changePlans.getChangeJob).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByTestId("model-target-claude"));
+      await screen.findByRole("heading", { name: "Claude Code" });
+      await act(async () => release());
+      if (stage === "mismatch")
+        expect(ports.changePlans.getChangeJob).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId("model-target-codex"));
+      await screen.findByTestId("provider-status");
+      expect(
+        screen.getByRole("button", { name: "暂时无法确认当前设置" }),
+      ).toBeDisabled();
+      expect(ports.changePlans.applyChangePlan).toHaveBeenCalledOnce();
+    },
+  );
+
   beforeEach(() => {
     resetUndoToastStore();
     localStorage.clear();

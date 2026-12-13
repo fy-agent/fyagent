@@ -127,6 +127,7 @@ function ModelsTargetPanel({
   target,
   active,
   blockedWrites,
+  onPendingPlan,
   onBlockTarget,
   onRecoverTarget,
   importedForm,
@@ -134,6 +135,7 @@ function ModelsTargetPanel({
   target: ModelTarget;
   active: boolean;
   blockedWrites: BlockedWriteMap;
+  onPendingPlan: (owner: BlockedWriteRecord, pending: boolean) => void;
   onBlockTarget: (
     app: BlockedModelTargetId,
     record?: Omit<BlockedWriteRecord, "target">,
@@ -145,12 +147,29 @@ function ModelsTargetPanel({
     form: ProviderApiFormFill;
   } | null;
 }) {
+  // The panel owning a submitted plan can still observe it. A replacement
+  // panel and the other configuration entry points must wait for its result.
+  const [owner] = useState<BlockedWriteRecord | null>(() =>
+    target === "codex" || target === "workbuddy"
+      ? { target, outcome: "unknown" }
+      : null,
+  );
+  const onPlanWriting = useCallback(
+    (pending: boolean) => {
+      if (owner) onPendingPlan(owner, pending);
+    },
+    [onPendingPlan, owner],
+  );
   switch (target) {
     case "workbuddy":
       return (
         <WorkBuddyPanel
           active={active}
-          writesBlocked={Boolean(blockedWrites.workbuddy)}
+          writesBlocked={Boolean(
+            blockedWrites.workbuddy && blockedWrites.workbuddy !== owner,
+          )}
+          onPlanWriting={onPlanWriting}
+          onBlockWrites={() => onBlockTarget("workbuddy")}
         />
       );
     case "codex":
@@ -161,8 +180,13 @@ function ModelsTargetPanel({
           key={`${target}:${importedForm?.app === target ? importedForm.sequence : 0}`}
           app={target}
           active={active}
-          writesBlocked={Boolean(blockedWrites[target])}
-          blockedRecord={blockedWrites[target]}
+          writesBlocked={Boolean(
+            blockedWrites[target] && blockedWrites[target] !== owner,
+          )}
+          blockedRecord={
+            blockedWrites[target] === owner ? undefined : blockedWrites[target]
+          }
+          onPlanWriting={onPlanWriting}
           onBlockWrites={(app, record) => onBlockTarget(app, record)}
           onRecoverWrites={(app) => onRecoverTarget(app)}
           initialForm={
@@ -210,7 +234,25 @@ export function ModelsPage() {
   const navigate = useNavigate();
   const { visible, searchParams, setSearchParams } =
     usePersistentSearchParams();
-  const [blockedWrites, setBlockedWrites] = useState<BlockedWriteMap>({});
+  const [unconfirmedWrites, setBlockedWrites] = useState<BlockedWriteMap>({});
+  const [pendingPlans, setPendingPlans] = useState<BlockedWriteMap>({});
+  const blockedWrites = useMemo(
+    () => ({ ...pendingPlans, ...unconfirmedWrites }),
+    [pendingPlans, unconfirmedWrites],
+  );
+  const onPendingPlan = useCallback(
+    (owner: BlockedWriteRecord, pending: boolean) => {
+      if (!pageMountedRef.current) return;
+      setPendingPlans((current) => {
+        if (pending) return { ...current, [owner.target]: owner };
+        if (current[owner.target] !== owner) return current;
+        const next = { ...current };
+        delete next[owner.target];
+        return next;
+      });
+    },
+    [],
+  );
   const currentBlocksRef = useRef<BlockedWriteMap>({});
   const [unresolvedBatchOutcomes, setUnresolvedBatchOutcomes] = useState<
     BatchTargetOutcome[]
@@ -856,9 +898,11 @@ export function ModelsPage() {
         <div className="fy-models-target-stack">
           <Suspense key={target} fallback={null}>
             <ModelsTargetPanel
+              key={importedForm?.app === target ? importedForm.sequence : 0}
               target={target}
               active={visible}
               blockedWrites={blockedWrites}
+              onPendingPlan={onPendingPlan}
               onBlockTarget={blockTarget}
               onRecoverTarget={recoverTarget}
               importedForm={importedForm}
