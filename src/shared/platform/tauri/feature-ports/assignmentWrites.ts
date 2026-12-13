@@ -93,7 +93,7 @@ async function submit(
 }
 function assignmentOperations(
   targetId: AssignmentKind,
-  args: Parameters<ChangeSnapshotsPort["assign"]>[1],
+  args: Parameters<ChangeSnapshotsPort["verifyAssignment"]>[1],
 ) {
   return args.ids.map((id) => {
     const identity = args.expectedIdentities?.[id];

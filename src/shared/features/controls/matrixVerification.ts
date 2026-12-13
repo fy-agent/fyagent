@@ -5,7 +5,10 @@ import {
 } from "../change-snapshots";
 import type { AssignmentRecovery } from "./useAssignmentRecovery";
 import { assignmentRequest } from "../assignment-request";
-import type { BulkAssignmentItem } from "../bulk-assignment";
+import type {
+  BulkAssignmentItem,
+  BulkAssignmentTargetForKind,
+} from "../bulk-assignment";
 import type { McpAuditTargetId, SkillTargetId } from "../directory";
 import type { FeaturePorts } from "../ports";
 import type {
@@ -64,18 +67,26 @@ export async function verifyMatrixValue(
   }
 }
 
-type MatrixCell = {
-  target: McpAuditTargetId;
-  change: Pick<ResourceMatrixChange, "itemId" | "enabled">;
+type MatrixKindFor<TTargetId extends "mcp.bulk" | "skill.bulk"> = [
+  TTargetId,
+] extends ["mcp.bulk"]
+  ? "MCP"
+  : "Skills";
+
+type MatrixCell<TTarget extends McpAuditTargetId = SkillTargetId> = {
+  readonly target: TTarget;
+  readonly change: Pick<ResourceMatrixChange, "itemId" | "enabled">;
 };
 
 /** Only the final acknowledgement can settle a recorded write. Recovery
  * already owns its undo notification. A receipt can use a different order. */
-export async function settleMatrix(
-  recovery: AssignmentRecovery,
-  targetId: "mcp.bulk" | "skill.bulk",
+export async function settleMatrix<TTargetId extends "mcp.bulk" | "skill.bulk">(
+  recovery: AssignmentRecovery<MatrixKindFor<TTargetId>>,
+  targetId: TTargetId,
   operationId: string,
-  cells: readonly MatrixCell[],
+  cells: readonly MatrixCell<
+    BulkAssignmentTargetForKind<MatrixKindFor<TTargetId>>
+  >[],
   response: BatchToggleAssignmentResult | undefined,
   received: boolean,
   mismatch: boolean,

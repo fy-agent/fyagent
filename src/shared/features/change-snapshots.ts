@@ -104,8 +104,12 @@ export interface ChangeSnapshotsPort {
   /** Only durable ports have an inbox that survives a renderer restart. */
   confirmAssignmentDelivery?(record: PendingAssignment): Promise<void>;
   verifyAssignment(
-    targetId: AssignmentKind,
-    args: BatchAssignmentMutationArgs,
+    ...request:
+      | [targetId: AssignmentKind, args: BatchAssignmentMutationArgs]
+      | [
+          targetId: "mcp.bulk",
+          args: BatchAssignmentMutationArgs<ChangeSnapshotBatchTarget>,
+        ]
   ): Promise<boolean>;
   assign(
     targetId: AssignmentKind,

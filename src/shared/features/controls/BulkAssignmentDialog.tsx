@@ -42,6 +42,7 @@ import {
   type BulkAssignmentCountsSummary,
   type BulkAssignmentItem,
   type BulkAssignmentKind,
+  type BulkAssignmentInFlightLock,
   type BulkAssignmentPendingLock,
   type BulkAssignmentPlan,
   type BulkAssignmentResult,
@@ -538,14 +539,16 @@ export function BulkAssignmentDialog({
   const activeTargetPendingLocks = useMemo(
     () =>
       Object.values(allPendingLocks).filter(
-        (lock) => lock.kind === kind && lock.target === activeTarget,
+        (lock): lock is BulkAssignmentPendingLock =>
+          lock.kind === kind && lock.target === activeTarget,
       ),
     [allPendingLocks, kind, activeTarget],
   );
   const activeTargetInFlightLocks = useMemo(
     () =>
       Object.values(allInFlightLocks).filter(
-        (lock) => lock.kind === kind && lock.target === activeTarget,
+        (lock): lock is BulkAssignmentInFlightLock =>
+          lock.kind === kind && lock.target === activeTarget,
       ),
     [allInFlightLocks, kind, activeTarget],
   );

@@ -5,7 +5,7 @@ import { Dialog } from "../../ui/Dialog";
 import type { DialogOriginRef } from "../../ui/dialogOrigin";
 import { Badge, Checkbox, InlineNotice } from "../../ui/primitives";
 import type { BulkAssignmentItem } from "../bulk-assignment";
-import type { SkillTargetId } from "../directory";
+import type { McpAuditTargetId, SkillTargetId } from "../directory";
 import {
   assignmentTargetLabel,
   type AssignmentIntent,
@@ -37,7 +37,7 @@ export function AssignmentTargets({
   item: BulkAssignmentItem;
   installed: Readonly<Partial<Record<SkillTargetId, boolean>>>;
   targets: readonly Target[];
-  locked: readonly SkillTargetId[];
+  locked: readonly McpAuditTargetId[];
   onToggle: (
     id: SkillTargetId,
     enabled: boolean,

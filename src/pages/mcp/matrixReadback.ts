@@ -13,7 +13,6 @@ import {
   MCP_EXTENDED_TARGET_IDS,
   type McpAuditTargetId,
   type McpExtendedTargetId,
-  type SkillTargetId,
 } from "../../shared/features/directory";
 import type { FeaturePorts } from "../../shared/features/ports";
 import type { McpServer } from "../../shared/features/types";
@@ -140,7 +139,7 @@ export async function verifyExtendedMatrixValue(
     return failure("分配状态已变化。请移除这项草稿，核对后重新选择。");
   }
   const args = assignmentRequest({
-    target: target as unknown as SkillTargetId,
+    target,
     enabled,
     items: [item],
   });

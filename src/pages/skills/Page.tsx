@@ -692,7 +692,9 @@ export function SkillsPage() {
           ...Object.values(getBulkAssignmentPendingLocksSnapshot()),
           ...Object.values(getBulkAssignmentInFlightLocksSnapshot()),
         ].some(
-          (lock) => lock.kind === "Skills" && targets.includes(lock.target),
+          (lock) =>
+            lock.kind === "Skills" &&
+            targets.some((target) => target === lock.target),
         )
       )
         throw new UserFacingError("请先核对上次的分配结果，再安装到这些软件。");

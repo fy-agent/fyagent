@@ -1,12 +1,14 @@
 import type {
   BatchAssignmentMutationArgs,
   BulkAssignmentPlan,
+  McpAuditTargetId,
 } from "./bulk-assignment";
+import type { SkillTargetId } from "./directory";
 
 /** One projection for native read-only verification and writes of rechecked rows. */
-export function assignmentRequest(
-  plan: BulkAssignmentPlan,
-): BatchAssignmentMutationArgs {
+export function assignmentRequest<
+  TTarget extends McpAuditTargetId = SkillTargetId,
+>(plan: BulkAssignmentPlan<TTarget>): BatchAssignmentMutationArgs<TTarget> {
   const expectedIdentities: Record<
     string,
     Record<string, unknown>

@@ -321,8 +321,8 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await changeSnapshots()).confirmAssignmentDelivery!(row),
       acknowledgeAssignment: async (id) =>
         (await changeSnapshots()).acknowledgeAssignment(id),
-      verifyAssignment: async (targetId, args) =>
-        (await changeSnapshots()).verifyAssignment(targetId, args),
+      verifyAssignment: async (...request) =>
+        (await changeSnapshots()).verifyAssignment(...request),
       assign: async (targetId, args) =>
         (await changeSnapshots()).assign(targetId, args),
       lookupAssignment: async (id) =>

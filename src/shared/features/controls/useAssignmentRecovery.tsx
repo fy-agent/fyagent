@@ -8,9 +8,12 @@ import {
 } from "react";
 
 import {
+  allowedBulkAssignmentTargets,
   bulkAssignmentPendingLockKey,
+  bulkAssignmentTargetLabel,
   fingerprintOpaqueText,
   getBulkAssignmentPendingLocksSnapshot,
+  isAllowedBulkAssignmentTarget,
   isBulkAssignmentOperationInFlight,
   releaseBulkAssignmentPendingLocks,
   upsertBulkAssignmentPendingLocks,
@@ -20,6 +23,7 @@ import {
   type BulkAssignmentPendingLock,
   type BulkAssignmentPlan,
   type BulkAssignmentResult,
+  type BulkAssignmentTargetForKind,
   type McpAuditTargetId,
 } from "../bulk-assignment";
 import {
@@ -31,25 +35,13 @@ import {
   type PendingAssignment,
 } from "../change-snapshots";
 import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
-import {
-  MCP_AUDIT_TARGET_ID_SET,
-  MCP_AUDIT_TARGET_IDS,
-  MCP_AUDIT_TARGETS,
-  SKILL_TARGET_IDS,
-  SKILL_TARGETS,
-} from "../directory";
+import type { SkillTargetId } from "../directory";
 import { Button } from "../../ui/Button";
 import { usePersistentVisibility } from "../../ui/PersistentSurface";
 import { InlineNotice } from "../../ui/primitives";
 
 type ReadPage = () => Promise<BulkAssignmentItem[]>;
 const pending = "pending_verification" as const;
-
-function allowedTargetsForKind(
-  kind: BulkAssignmentKind,
-): readonly McpAuditTargetId[] {
-  return kind === "MCP" ? MCP_AUDIT_TARGET_IDS : SKILL_TARGET_IDS;
-}
 
 // Retain submitted identities when a directory disappears or the renderer is
 // remounted. Native recovery still works after a full process restart.
@@ -131,7 +123,7 @@ function matches(
     }
     set.add(op.target);
   }
-  const baselineTargets = allowedTargetsForKind(kind);
+  const baselineTargets = allowedBulkAssignmentTargets(kind);
   for (const lock of Object.values(getBulkAssignmentPendingLocksSnapshot())) {
     if (lock.kind !== kind || lock.operationId !== record.operationId) continue;
     if (Object.keys(lock.baselineApps).length === 0) continue;
@@ -159,7 +151,8 @@ function matches(
       kind === "MCP" &&
       Object.keys(item.apps).some(
         (key) =>
-          item.apps[key] !== undefined && !MCP_AUDIT_TARGET_ID_SET.has(key),
+          item.apps[key] !== undefined &&
+          !isAllowedBulkAssignmentTarget("MCP", key),
       )
     ) {
       return false;
@@ -172,7 +165,7 @@ function lockCells(
   kind: BulkAssignmentKind,
   record: PendingAssignment,
 ): BulkAssignmentPendingLock<McpAuditTargetId>[] {
-  const allowedTargets = allowedTargetsForKind(kind);
+  const allowedTargets = allowedBulkAssignmentTargets(kind);
   return record.operations.flatMap(({ id, target, enabled }) => {
     const visible = allowedTargets.find((t) => t === target);
     if (!visible) return [];
@@ -226,14 +219,6 @@ function releaseOperationLocks(
   }
 }
 
-function targetLabel(
-  kind: BulkAssignmentKind,
-  target: PendingAssignment["operations"][number]["target"],
-) {
-  const targets = kind === "MCP" ? MCP_AUDIT_TARGETS : SKILL_TARGETS;
-  return targets.find((entry) => entry.id === target)?.label ?? target;
-}
-
 function formatRecoveredUndoSummary(
   kind: BulkAssignmentKind,
   changedOps: readonly PendingAssignment["operations"][number][],
@@ -245,13 +230,13 @@ function formatRecoveredUndoSummary(
   if (changedOps.length === 1) {
     const actionLabel = first.enabled ? "启用" : "停用";
     const name = byId.get(first.id)?.name ?? first.id;
-    return `已为 ${targetLabel(kind, first.target)} ${actionLabel} ${name}`;
+    return `已为 ${bulkAssignmentTargetLabel(first.target, kind)} ${actionLabel} ${name}`;
   }
   const sameTarget = changedOps.every((op) => op.target === first.target);
   const sameEnabled = changedOps.every((op) => op.enabled === first.enabled);
   if (sameTarget && sameEnabled) {
     const actionLabel = first.enabled ? "启用" : "停用";
-    return `已为 ${targetLabel(kind, first.target)} ${actionLabel} ${changedOps.length} 个 ${kindLabel}`;
+    return `已为 ${bulkAssignmentTargetLabel(first.target, kind)} ${actionLabel} ${changedOps.length} 个 ${kindLabel}`;
   }
   return `批量更新 ${changedOps.length} 项 ${kindLabel} 分配`;
 }
@@ -300,8 +285,10 @@ function notifyRecoveredChanges(
   }
 }
 
-export function useAssignmentRecovery(
-  kind: BulkAssignmentKind,
+export function useAssignmentRecovery<
+  TKind extends BulkAssignmentKind = BulkAssignmentKind,
+>(
+  kind: TKind,
   port: ChangeSnapshotsPort,
   readPage: ReadPage,
   onRecoveredChanges?: OnRecoveredChanges,
@@ -627,8 +614,8 @@ export function useAssignmentRecovery(
   }, [visible, scan, cancelScan]);
 
   const afterBatch = useCallback(
-    async (
-      outcome: BatchAssignmentOutcome,
+    async <TTarget extends BulkAssignmentTargetForKind<TKind> = SkillTargetId>(
+      outcome: BatchAssignmentOutcome<TTarget>,
       received: boolean,
       submitted: PendingAssignment,
       deferDelivery = false,
@@ -652,12 +639,12 @@ export function useAssignmentRecovery(
     [],
   );
   const verify = useCallback(
-    async <TTarget extends McpAuditTargetId = McpAuditTargetId>(
+    async <TTarget extends BulkAssignmentTargetForKind<TKind> = SkillTargetId>(
       plan: BulkAssignmentPlan<TTarget>,
       ids: readonly string[],
       enabledById?: ReadonlyMap<string, boolean>,
     ): Promise<BulkAssignmentResult<TTarget>[]> => {
-      if (!allowedTargetsForKind(kind).includes(plan.target)) {
+      if (!isAllowedBulkAssignmentTarget(kind, plan.target)) {
         return ids.map((itemId) => ({
           id: itemId,
           name: plan.items.find((item) => item.id === itemId)?.name ?? itemId,
@@ -756,8 +743,8 @@ export function useAssignmentRecovery(
     operationId: string,
     _snapshotId: string | null,
     cells: readonly {
-      target: PendingAssignment["operations"][number]["target"];
-      change: { itemId: string; enabled: boolean };
+      readonly target: BulkAssignmentTargetForKind<TKind>;
+      readonly change: { itemId: string; enabled: boolean };
     }[],
     received: boolean,
   ): Promise<PendingAssignment | "pending_verification" | null> => {
@@ -831,4 +818,6 @@ export function useAssignmentRecovery(
   };
 }
 
-export type AssignmentRecovery = ReturnType<typeof useAssignmentRecovery>;
+export type AssignmentRecovery<
+  TKind extends BulkAssignmentKind = BulkAssignmentKind,
+> = ReturnType<typeof useAssignmentRecovery<TKind>>;
