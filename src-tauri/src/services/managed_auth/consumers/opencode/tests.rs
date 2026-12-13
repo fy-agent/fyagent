@@ -391,3 +391,309 @@ fn storage_change_invalidates_preview_without_creating_an_auth_file() {
     assert!(!auth.exists());
     assert!(!db.exists());
 }
+
+fn managed_a() -> CredentialWithIdentity {
+    use crate::services::managed_auth::{CredentialRecord, IdentityRecord, RefreshOwner};
+    use crate::services::secret::{SecretHandle, SecretRef, SecretVersion};
+    let provider = ManagedAuthProvider::Openai;
+    let identity = IdentityRecord {
+        identity_id: "identity-a".into(),
+        provider,
+        provider_subject: "member-a".into(),
+        provider_tenant: String::new(),
+        login: "a@example.invalid".into(),
+        display_name: None,
+        avatar_url: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    let credential = CredentialRecord {
+        credential_id: "credential-a".into(),
+        identity_id: identity.identity_id.clone(),
+        provider,
+        purpose: CredentialPurpose::OpencodeProvider,
+        consumer: Some(ManagedAuthConsumer::Opencode),
+        legacy_account_id: "legacy-a".into(),
+        secret_handle: SecretHandle::new(SecretRef::generate(), SecretVersion::generate()),
+        refresh_owner: RefreshOwner::Opencode,
+        generation: 1,
+        access_expires_at: None,
+        status: CredentialStatus::Ready,
+        authenticated_at: 1,
+        refreshed_at: None,
+        migration_id: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    CredentialWithIdentity {
+        credential,
+        identity,
+        is_default: false,
+    }
+}
+
+fn bound_a(fingerprint: &str) -> ConnectionRecord {
+    use crate::services::managed_auth::ConnectionStatus;
+    ConnectionRecord {
+        connection_id: slot_connection_id(ManagedAuthProvider::Openai),
+        consumer: ManagedAuthConsumer::Opencode,
+        target_id: String::new(),
+        provider_slot: "openai".into(),
+        credential_id: Some("credential-a".into()),
+        desired_revision: fingerprint.into(),
+        observed_revision: Some(fingerprint.into()),
+        status: ConnectionStatus::PendingRestart,
+        request_mode: ManagedAuthRequestMode::ProviderConnections,
+        request_provider_label: None,
+        official_session_preserved: Some(true),
+        pending_restart: true,
+        created_at: 1,
+        updated_at: 1,
+    }
+}
+
+fn oauth_for(member: &str) -> ProjectionEntry {
+    ProjectionEntry::Oauth {
+        refresh: Zeroizing::new(format!("synthetic-refresh-{member}")),
+        access: Zeroizing::new(format!("synthetic-access-{member}")),
+        expires: 100,
+        account_id: Some("same-workspace".into()),
+    }
+}
+
+fn slot(auth: &Path, connections: &[ConnectionRecord]) -> ManagedAuthConnectionSummary {
+    slot_summary(
+        ManagedAuthProvider::Openai,
+        &observe_auth_store(auth),
+        &[managed_a()],
+        connections,
+        String::new(),
+    )
+}
+
+#[test]
+fn external_login_without_a_connection_does_not_borrow_the_first_account() {
+    let root = tempdir().unwrap();
+    let auth = root.path().join(AUTH_JSON_NAME);
+    upsert_projection(&auth, ManagedAuthProvider::Openai, &oauth_for("b"), None).unwrap();
+    let summary = slot(&auth, &[]);
+    assert!(summary.account_id.is_none());
+    assert_eq!(
+        summary.allowed_actions,
+        [ManagedAuthConnectionAction::Refresh]
+    );
+}
+
+const OPENAI: ManagedAuthProvider = ManagedAuthProvider::Openai;
+
+fn publish_a(auth: &Path) -> String {
+    let initial = observe_auth_store(auth);
+    assert!(initial.slot_empty(OPENAI));
+    let a = oauth_for("a");
+    let plan = prepare_projection(auth, OPENAI, &a, &initial.revision, None).unwrap();
+    let fingerprint = plan.fingerprint.clone();
+    plan.publish().unwrap();
+    let observed = observe_auth_store(auth);
+    let binding = bound_a(&fingerprint);
+    let summary = slot(auth, &[binding]);
+    assert_eq!(summary.account_id.as_deref(), Some("identity-a"));
+    assert!(summary.pending_restart);
+    assert!(summary
+        .allowed_actions
+        .contains(&ManagedAuthConnectionAction::Disconnect));
+    assert_eq!(
+        observed.slot_fingerprint(OPENAI),
+        Some(fingerprint.as_str())
+    );
+    assert!(!format!("{observed:?}").contains(&fingerprint));
+    assert!(!serde_json::to_string(&summary)
+        .unwrap()
+        .contains(&fingerprint));
+    fingerprint
+}
+
+fn changed_slot(migrations: usize, replacement: ProjectionEntry) {
+    let (_root, auth, _db) = database(migrations);
+    let fingerprint = publish_a(&auth);
+    let before = observe_auth_store(&auth);
+    upsert_projection(&auth, OPENAI, &replacement, Some(&before.revision)).unwrap();
+    let current = slot(&auth, &[bound_a(&fingerprint)]);
+    assert_eq!(
+        remove_projection(&auth, OPENAI, &current.revision, &fingerprint).unwrap_err(),
+        OpencodeAuthError::Stale
+    );
+    assert!(matches!(
+        prepare_projection(
+            &auth,
+            OPENAI,
+            &oauth_for("c"),
+            &current.revision,
+            Some(&fingerprint)
+        ),
+        Err(OpencodeAuthError::Stale)
+    ));
+    assert!(matches!(
+        prepare_projection(&auth, OPENAI, &oauth_for("c"), &current.revision, None),
+        Err(OpencodeAuthError::Stale)
+    ));
+    assert_eq!(observe_auth_store(&auth).revision, current.revision);
+    assert!(current.account_id.is_none());
+    assert!(!current.pending_restart);
+    assert_eq!(
+        current.allowed_actions,
+        [ManagedAuthConnectionAction::Refresh]
+    );
+    assert!(current
+        .reason_codes
+        .contains(&ManagedAuthReasonCode::ExternalChangeDetected));
+}
+
+#[test]
+fn fresh_legacy_preview_cannot_delete_a_replacement_oauth() {
+    changed_slot(38, oauth_for("b"));
+}
+
+#[test]
+fn fresh_legacy_preview_cannot_delete_a_replacement_api_key() {
+    changed_slot(38, api_fixture());
+}
+
+#[test]
+fn fresh_sqlite_preview_cannot_delete_a_replacement_oauth() {
+    changed_slot(59, oauth_for("b"));
+}
+
+#[test]
+fn fresh_sqlite_preview_cannot_delete_a_replacement_api_key() {
+    changed_slot(75, api_fixture());
+}
+
+#[test]
+fn prior_store_revision_never_claims_a_live_external_credential() {
+    for version in [38, 59, 75] {
+        let (_root, auth, _db) = database(version);
+        publish_a(&auth);
+        let current = observe_auth_store(&auth);
+        let summary = slot(&auth, &[bound_a(&current.revision)]);
+        assert!(summary.account_id.is_none());
+        assert_eq!(
+            summary.allowed_actions,
+            [ManagedAuthConnectionAction::Refresh]
+        );
+        assert!(remove_projection(&auth, OPENAI, &current.revision, &current.revision).is_err());
+        assert_eq!(observe_auth_store(&auth).revision, current.revision);
+    }
+}
+
+#[test]
+fn unrelated_changes_keep_verified_binding_and_survive_switch_and_removal() {
+    for version in [38, 59, 75] {
+        let (_root, auth, _db) = database(version);
+        let owned = publish_a(&auth);
+        let unrelated = ManagedAuthProvider::Xai;
+        upsert_projection(&auth, unrelated, &api_fixture(), None).unwrap();
+        let current = observe_auth_store(&auth);
+        let other = current.slot_fingerprint(unrelated).unwrap();
+        assert_eq!(
+            slot(&auth, &[bound_a(&owned)]).account_id.as_deref(),
+            Some("identity-a")
+        );
+        let b = oauth_for("b");
+        let switch =
+            prepare_projection(&auth, OPENAI, &b, &current.revision, Some(&owned)).unwrap();
+        let successor = switch.fingerprint.clone();
+        assert_ne!(owned, successor);
+        let receipt = switch.publish().unwrap();
+        assert!(remove_projection(&auth, OPENAI, &receipt.revision, &owned).is_err());
+        remove_projection(&auth, OPENAI, &receipt.revision, &successor).unwrap();
+        let current = observe_auth_store(&auth);
+        assert!(current.slot_empty(OPENAI));
+        assert_eq!(current.slot_fingerprint(unrelated), Some(other));
+        assert!(slot(&auth, &[bound_a(&owned)]).account_id.is_none());
+        assert!(!crate::config::rolling_backup_path(&auth).exists());
+    }
+}
+
+#[test]
+fn replacing_a_sqlite_row_with_identical_value_is_not_ownership() {
+    let (_root, auth, db) = database(75);
+    let prior = publish_a(&auth);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE credential SET id='other-row' WHERE integration_id='openai'",
+        [],
+    )
+    .unwrap();
+    let current = observe_auth_store(&auth);
+    assert!(remove_projection(&auth, OPENAI, &current.revision, &prior).is_err());
+    assert!(slot(&auth, &[bound_a(&prior)]).account_id.is_none());
+    assert_eq!(stored(&db, "openai").0, "other-row");
+}
+
+#[test]
+fn a_writer_between_freeze_and_publication_wins_in_both_stores() {
+    for version in [38, 59, 75] {
+        let (_root, auth, _db) = database(version);
+        let a = oauth_for("a");
+        let before = observe_auth_store(&auth);
+        let plan = prepare_projection(&auth, OPENAI, &a, &before.revision, None).unwrap();
+        let external =
+            upsert_projection(&auth, OPENAI, &oauth_for("b"), Some(&before.revision)).unwrap();
+        assert_eq!(plan.publish().unwrap_err(), OpencodeAuthError::Stale);
+        assert_eq!(observe_auth_store(&auth).revision, external.revision);
+    }
+}
+
+#[test]
+fn a_busy_publication_leaves_a_verifiable_empty_slot_after_unlock() {
+    let (_root, auth, db) = database(75);
+    let a = oauth_for("a");
+    let before = observe_auth_store(&auth);
+    let plan = prepare_projection(&auth, OPENAI, &a, &before.revision, None).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(plan.publish().unwrap_err(), OpencodeAuthError::Busy);
+    conn.execute_batch("ROLLBACK").unwrap();
+    assert!(observe_auth_store(&auth).slot_empty(OPENAI));
+    assert!(!auth.exists());
+}
+
+#[test]
+fn unreadable_or_ambiguous_is_never_an_empty_slot() {
+    let (_root, auth, db) = database(75);
+    insert_fixture(&db, "a", "openai");
+    insert_fixture(&db, "b", "openai");
+    let ambiguous = observe_auth_store(&auth);
+    assert!(!ambiguous.slot_empty(OPENAI));
+    assert!(ambiguous.slot_fingerprint(OPENAI).is_none());
+    fs::write(db, b"corrupt").unwrap();
+    let corrupt = observe_auth_store(&auth);
+    assert!(!corrupt.slot_empty(OPENAI));
+    assert!(corrupt.slot_fingerprint(OPENAI).is_none());
+}
+
+#[test]
+fn planning_never_creates_or_mutates_credentials_and_slot_proofs_are_path_bound() {
+    for version in [38, 59, 75] {
+        let (_root, auth, db) = database(version);
+        let before = observe_auth_store(&auth);
+        let a = oauth_for("a");
+        let db_before = fs::read(&db).unwrap();
+        let plan = prepare_projection(&auth, OPENAI, &a, &before.revision, None).unwrap();
+        assert!(fs::read(&db).unwrap() == db_before);
+        assert!(!auth.exists());
+        assert_eq!(fs::read_dir(auth.parent().unwrap()).unwrap().count(), 1);
+        let proof = plan.fingerprint.clone();
+        plan.publish().unwrap();
+        let copy = tempdir().unwrap();
+        let copied = copy.path().join(AUTH_JSON_NAME);
+        fs::copy(&db, copied.with_file_name("opencode.db")).unwrap();
+        if auth.exists() {
+            fs::copy(&auth, &copied).unwrap();
+        }
+        let after = observe_auth_store(&copied);
+        assert!(!after.slot_empty(OPENAI));
+        assert_ne!(after.slot_fingerprint(OPENAI), Some(proof.as_str()));
+        assert!(remove_projection(&copied, OPENAI, &after.revision, &proof).is_err());
+    }
+}

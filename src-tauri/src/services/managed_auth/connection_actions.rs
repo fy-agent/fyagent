@@ -208,6 +208,33 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
                 ManagedAuthReasonCode::ExternalChangeDetected,
             ));
         }
+        if connection.consumer == ManagedAuthConsumer::Opencode
+            && request.action != ManagedAuthConnectionAction::Refresh
+        {
+            if let Some(&reason) = connection.reason_codes.iter().find(|reason| {
+                matches!(
+                    reason,
+                    ManagedAuthReasonCode::ExternalChangeDetected
+                        | ManagedAuthReasonCode::OpencodeStoreBusy
+                        | ManagedAuthReasonCode::OpencodeStoreCorrupt
+                        | ManagedAuthReasonCode::OpencodeStoreReadOnly
+                        | ManagedAuthReasonCode::OpencodeStoreUnsupported
+                        | ManagedAuthReasonCode::OpencodeStoreAmbiguous
+                )
+            }) {
+                return Err(ManagedAuthErrorDto::with_reason(reason));
+            }
+            if matches!(
+                request.action,
+                ManagedAuthConnectionAction::Disconnect
+                    | ManagedAuthConnectionAction::SwitchAccount
+            ) && connection.account_id.is_none()
+            {
+                return Err(ManagedAuthErrorDto::with_reason(
+                    ManagedAuthReasonCode::ExternalChangeDetected,
+                ));
+            }
+        }
         let target = if let Some(account_id) = request.account_id.as_deref() {
             let account = overview
                 .accounts
@@ -239,7 +266,8 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
                     && row.credential.status == CredentialStatus::Ready
                     && Some(row.credential.provider) == connection.provider
                     && (connection.consumer != ManagedAuthConsumer::Opencode
-                        || row.credential.refresh_owner == RefreshOwner::Fyagent)
+                        || (row.credential.consumer == Some(ManagedAuthConsumer::Opencode)
+                            && row.credential.refresh_owner == RefreshOwner::Fyagent))
             });
             let selected = matches.next().ok_or_else(|| {
                 ManagedAuthErrorDto::with_reason(ManagedAuthReasonCode::ProviderNotSupported)
