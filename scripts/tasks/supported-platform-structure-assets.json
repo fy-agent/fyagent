@@ -166,6 +166,10 @@
       "acd3dd4e7d9a671c3216631455046e68eb252e1f012b956decea20cf95cda48b"
     ],
     [
+      "src-tauri/src/commands/provider/live_summary/tests.rs",
+      "b4e054152aac4780a138058707a6e09ba5bf9d524ec3b2d51cb1892999a2c5e7"
+    ],
+    [
       "src-tauri/src/config.rs",
       "13446843f1667b49420033f3206cdb54223d1e05588386a5c55b5d3398c4ca42"
     ],
@@ -411,7 +415,7 @@
     ],
     [
       "src-tauri/src/services/qoderwork.rs",
-      "6c587d547b7fae6adac402781a50776886572faa65ad17ab4c16cc153309b882"
+      "5ee7e7b8338f3906aae0d7ee996a80039fce201838c6ad96ef27fa3daf413185"
     ],
     [
       "src-tauri/src/services/remote_push/subsystem.rs",
