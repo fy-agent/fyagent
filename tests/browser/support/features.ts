@@ -58,6 +58,10 @@ declare global {
         servers: McpServersMap;
         failNextCommit?: boolean;
       };
+      assignmentState: () => {
+        pendingOperationIds: string[];
+        previewOperationIds: string[];
+      };
       releaseProviderWrite: () => void;
       releaseAgentAuth: () => void;
     };
@@ -1402,6 +1406,10 @@ export async function installRichTauriFeatureFixture(
     window.__FYAGENT_FEATURE_FIXTURE__ = {
       calls,
       assignments: { skills, servers: mcpServers },
+      assignmentState: () => ({
+        pendingOperationIds: Array.from(inbox.keys()),
+        previewOperationIds: Array.from(previews.keys()),
+      }),
       releaseProviderWrite,
       releaseAgentAuth: () => {
         agentAuthHeld = false;
@@ -2817,19 +2825,11 @@ export async function installRichTauriFeatureFixture(
           }
           case "get_mcp_servers":
             return structuredClone(mcpServers);
-          case "toggle_skill_app": {
-            const skill = skills.find((item) => item.id === payload.id);
-            const app = String(payload.app);
-            if (skill) skill.apps[app] = Boolean(payload.enabled);
-            return Boolean(skill);
-          }
-          case "toggle_mcp_app": {
-            const server =
-              mcpServers[String(payload.serverId) as keyof typeof mcpServers];
-            const app = String(payload.app);
-            if (server) server.apps[app] = Boolean(payload.enabled);
-            return undefined;
-          }
+          case "toggle_skill_app":
+          case "toggle_mcp_app":
+          case "batch_toggle_skill_app":
+          case "batch_toggle_mcp_app":
+            throw new Error(`Unexpected legacy assignment write: ${command}`);
           case "probe_remote_mcp_server": {
             const id = String(payload.id ?? "");
             const server = mcpServers[id as keyof typeof mcpServers];
@@ -3670,30 +3670,50 @@ export async function featureFixtureCalls(
   return page.evaluate(() => window.__FYAGENT_FEATURE_FIXTURE__.calls);
 }
 
+const LEGACY_ASSIGNMENT_COMMANDS = [
+  "toggle_skill_app",
+  "toggle_mcp_app",
+  "batch_toggle_skill_app",
+  "batch_toggle_mcp_app",
+] as const;
+
 /** Prove the actual projected cell, the post-write read and both receipt phases. */
 export async function expectSingleAssignment(
   page: Page,
   targetId: "skill.bulk" | "mcp.toggle",
   operation: BatchToggleOperation,
-) {
+  fromIndex = 0,
+): Promise<number> {
   await expect
     .poll(() =>
-      page.evaluate(
-        () =>
-          window.__FYAGENT_FEATURE_FIXTURE__.calls.filter(
-            (c) => c.command === "acknowledge_assignment",
-          ).length,
-      ),
+      page.evaluate((start) => {
+        const fixture = window.__FYAGENT_FEATURE_FIXTURE__;
+        const acks = fixture.calls
+          .slice(start)
+          .filter((c) => c.command === "acknowledge_assignment");
+        const operationId =
+          acks.length === 2 && typeof acks[1].payload.operationId === "string"
+            ? acks[1].payload.operationId
+            : null;
+        const state = fixture.assignmentState();
+        return {
+          ackCount: acks.length,
+          delivered:
+            operationId !== null &&
+            !state.pendingOperationIds.includes(operationId) &&
+            !state.previewOperationIds.includes(operationId),
+        };
+      }, fromIndex),
     )
-    .toBe(2);
-  const calls = await featureFixtureCalls(page);
+    .toEqual({ ackCount: 2, delivered: true });
+  const allCalls = await featureFixtureCalls(page);
+  const calls = allCalls.slice(fromIndex);
   const events = calls.filter((c) =>
     [
       "preview_assignment_write",
       "apply_assignment_write",
       "acknowledge_assignment",
-      "toggle_skill_app",
-      "toggle_mcp_app",
+      ...LEGACY_ASSIGNMENT_COMMANDS,
     ].includes(c.command),
   );
   expect(events.map((e) => e.command)).toEqual([
@@ -3705,16 +3725,34 @@ export async function expectSingleAssignment(
   const [preview, apply, ack, delivery] = events;
   const operationId = ack.payload.operationId;
   expect(operationId).toEqual(expect.any(String));
+  expect(preview.payload.verifyOnly).toBeUndefined();
   expect(preview.payload.request).toMatchObject({
     operationId,
     targetId,
-    operations: [{ ...operation, expectedIdentity: { id: operation.id } }],
+    operations: [
+      {
+        ...operation,
+        expectedIdentity: {
+          id: operation.id,
+          ...operation.expectedIdentity,
+        },
+      },
+    ],
     preconfigureOnly: false,
   });
   expect(apply.payload.request).toEqual(preview.payload.request);
-  expect(apply.payload.write).toMatchObject({ operationId, targetId });
+  expect(apply.payload.write).toMatchObject({
+    operationId,
+    targetId,
+    previewId: expect.any(String),
+    requestDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
+    expectedRevision: expect.stringMatching(/^[0-9a-f]{64}$/u),
+  });
   const read =
     targetId === "skill.bulk" ? "get_installed_skills" : "get_mcp_servers";
+  expect(
+    calls.slice(0, calls.indexOf(preview)).some((c) => c.command === read),
+  ).toBe(true);
   expect(
     calls
       .slice(calls.indexOf(apply) + 1, calls.indexOf(ack))
@@ -3725,4 +3763,18 @@ export async function expectSingleAssignment(
     operationId,
     deliveryId: expect.stringMatching(/^[0-9a-f]{64}$/u),
   });
+  const projected = await page.evaluate(
+    ({ kind, id, target }) => {
+      const { skills, servers } =
+        window.__FYAGENT_FEATURE_FIXTURE__.assignments;
+      const row =
+        kind === "skill.bulk"
+          ? skills.find((skill) => skill.id === id)
+          : servers[id];
+      return row?.apps[target];
+    },
+    { kind: targetId, id: operation.id, target: operation.target },
+  );
+  expect(projected).toBe(operation.enabled);
+  return allCalls.length;
 }

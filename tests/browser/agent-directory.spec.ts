@@ -7,6 +7,7 @@ import {
   openRendererPage,
 } from "./support";
 import {
+  expectSingleAssignment,
   featureFixtureCalls,
   installRichTauriFeatureFixture,
 } from "./support/features";
@@ -289,6 +290,16 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
   ]);
   await configuration.getByText("官方资料与许可", { exact: true }).click();
 
+  const assignmentCommands = new Set([
+    "preview_assignment_write",
+    "apply_assignment_write",
+    "acknowledge_assignment",
+    "toggle_skill_app",
+    "toggle_mcp_app",
+    "batch_toggle_skill_app",
+    "batch_toggle_mcp_app",
+  ]);
+
   await configuration.getByRole("tab", { name: "Skills" }).click();
   await expect(page).toHaveURL(
     /#\/connections\/software\?target=workbuddy&section=skills$/,
@@ -298,12 +309,67 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
       name: /^在 WorkBuddy 中使用 /,
     })
     .first();
+  await expect(skillSwitch).toBeEnabled();
   await expect(skillSwitch).not.toBeChecked();
+  const callsBeforeSkill = await featureFixtureCalls(page);
+  expect(
+    callsBeforeSkill.filter(
+      (call) =>
+        call.command === "list_pending_assignments" &&
+        call.payload.kind === "skill",
+    ).length,
+  ).toBeGreaterThanOrEqual(1);
+  expect(
+    callsBeforeSkill.filter((call) => assignmentCommands.has(call.command)),
+  ).toEqual([]);
+  expect(
+    await page.evaluate(
+      () =>
+        window.__FYAGENT_FEATURE_FIXTURE__.assignments.skills.find(
+          (skill) => skill.id === "fixture-review",
+        )?.apps.workbuddy,
+    ),
+  ).toBe(false);
+
   await skillSwitch.click();
   await expect(skillSwitch).toBeChecked();
   await expect(
     configuration.getByText("已在 WorkBuddy 中启用此 Skill。"),
   ).toBeVisible();
+  const afterSkill = await expectSingleAssignment(
+    page,
+    "skill.bulk",
+    {
+      id: "fixture-review",
+      target: "workbuddy",
+      enabled: true,
+      expectedIdentity: {
+        id: "fixture-review",
+        sourceRevision: "1".repeat(64),
+        directory: "review-companion",
+        contentHash: "fixture-local-hash",
+      },
+    },
+    callsBeforeSkill.length,
+  );
+  const skillCalls = (await featureFixtureCalls(page)).slice(
+    callsBeforeSkill.length,
+    afterSkill,
+  );
+  expect(
+    skillCalls
+      .slice(
+        0,
+        skillCalls.findIndex(
+          (call) => call.command === "preview_assignment_write",
+        ),
+      )
+      .some(
+        (call) =>
+          call.command === "get_agent_install_readiness" &&
+          call.payload.agentId === "workbuddy",
+      ),
+  ).toBe(true);
 
   await configuration.getByRole("tab", { name: "MCP" }).click();
   await expect(page).toHaveURL(
@@ -314,7 +380,32 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
       name: /^在 WorkBuddy 中使用 /,
     })
     .first();
+  await expect(mcpSwitch).toBeEnabled();
   await expect(mcpSwitch).not.toBeChecked();
+  const callsBeforeMcp = await featureFixtureCalls(page);
+  expect(
+    callsBeforeMcp
+      .slice(afterSkill)
+      .filter(
+        (call) =>
+          call.command === "list_pending_assignments" &&
+          call.payload.kind === "mcp",
+      ).length,
+  ).toBeGreaterThanOrEqual(1);
+  expect(
+    callsBeforeMcp
+      .slice(afterSkill)
+      .filter((call) => assignmentCommands.has(call.command)),
+  ).toEqual([]);
+  expect(
+    await page.evaluate(
+      () =>
+        window.__FYAGENT_FEATURE_FIXTURE__.assignments.servers[
+          "fixture-context"
+        ]?.apps.workbuddy,
+    ),
+  ).toBe(false);
+
   await mcpSwitch.click();
   const trustDialog = page.getByRole("dialog", {
     name: "需要在 WorkBuddy 中信任 MCP",
@@ -327,24 +418,39 @@ test("Agent directory shows the full catalog, auto-scans, and reuses existing Sk
   await expect(
     configuration.getByText("已在 WorkBuddy 中启用此 MCP。"),
   ).toBeVisible();
-
-  const calls = await featureFixtureCalls(page);
-  expect(calls.filter((call) => call.command === "toggle_skill_app")).toEqual([
+  const afterMcp = await expectSingleAssignment(
+    page,
+    "mcp.toggle",
     {
-      command: "toggle_skill_app",
-      payload: { id: "fixture-review", app: "workbuddy", enabled: true },
-    },
-  ]);
-  expect(calls.filter((call) => call.command === "toggle_mcp_app")).toEqual([
-    {
-      command: "toggle_mcp_app",
-      payload: {
-        serverId: "fixture-context",
-        app: "workbuddy",
-        enabled: true,
+      id: "fixture-context",
+      target: "workbuddy",
+      enabled: true,
+      expectedIdentity: {
+        id: "fixture-context",
+        name: "Fixture Context Server",
+        source: "acceptance",
       },
     },
-  ]);
+    callsBeforeMcp.length,
+  );
+  const mcpCalls = (await featureFixtureCalls(page)).slice(
+    callsBeforeMcp.length,
+    afterMcp,
+  );
+  expect(
+    mcpCalls
+      .slice(
+        0,
+        mcpCalls.findIndex(
+          (call) => call.command === "preview_assignment_write",
+        ),
+      )
+      .some(
+        (call) =>
+          call.command === "get_agent_install_readiness" &&
+          call.payload.agentId === "workbuddy",
+      ),
+  ).toBe(true);
 
   await configuration.getByRole("button", { name: "管理 MCP" }).click();
   await expect(page).toHaveURL(
