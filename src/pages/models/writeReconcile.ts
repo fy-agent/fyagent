@@ -17,9 +17,70 @@ export interface TargetReconciliationResult {
   readonly message: string;
 }
 
+// A displayed review belongs to a single blocked operation, even when two
+// consecutive writes to the same target have the same pre-write revision.
+const reviewedBlocks = new WeakMap<
+  TargetReconciliationResult,
+  BlockedWriteRecord
+>();
+
+export async function reconcileTargetAuthority(
+  ports: FeaturePorts,
+  queryClient: QueryClient,
+  target: BlockedModelTargetId,
+  record?: BlockedWriteRecord,
+): Promise<TargetReconciliationResult> {
+  const result = await inspectTarget(ports, queryClient, target, record);
+  if (record && result.requiresExplicitConfirm)
+    reviewedBlocks.set(result, record);
+  return result;
+}
+
+export async function confirmReviewedTarget(
+  ports: FeaturePorts,
+  queryClient: QueryClient,
+  target: BlockedModelTargetId,
+  record: BlockedWriteRecord,
+  review: TargetReconciliationResult,
+): Promise<TargetReconciliationResult> {
+  if (
+    record.target !== target ||
+    record.outcome !== "rollback_failed" ||
+    review.target !== target ||
+    !review.requiresExplicitConfirm ||
+    reviewedBlocks.get(review) !== record
+  ) {
+    return { target, ok: false, message: "待恢复的内容已改变，请重新检查。" };
+  }
+  reviewedBlocks.delete(review);
+  const current = await reconcileTargetAuthority(
+    ports,
+    queryClient,
+    target,
+    record,
+  );
+  if (current.ok || !current.requiresExplicitConfirm) return current;
+  if (!current.currentRevision || !review.currentRevision) {
+    return { target, ok: false, message: "无法确认文件版本，请重新检查。" };
+  }
+  if (current.currentRevision !== review.currentRevision) {
+    return {
+      target,
+      ok: false,
+      message: "核对后配置又有改动，请重新检查当前内容。",
+    };
+  }
+  return {
+    target,
+    ok: true,
+    currentRevision: current.currentRevision,
+    message: "已核对当前版本，已解除写入限制。",
+  };
+}
+
 // Undo invalidations refresh cached data, but cannot prove that this target
 // was restored. A failed rollback needs its own pre-write revision or review.
-export async function reconcileTargetAuthority(
+async function inspectTarget(
   ports: FeaturePorts,
   queryClient: QueryClient,
   target: BlockedModelTargetId,
