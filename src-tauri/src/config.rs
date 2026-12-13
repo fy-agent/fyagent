@@ -854,6 +854,12 @@ pub(crate) struct RuleStage {
     patch: Option<StagePatch>,
 }
 
+impl RuleStage {
+    pub(crate) fn temporary_identity(&self) -> Identity {
+        self.identity
+    }
+}
+
 // The encrypted journal holds only the changed managed span, never the
 // surrounding user-authored file. Reconstruction is verified by the full hash.
 #[derive(Clone, Serialize, Deserialize)]

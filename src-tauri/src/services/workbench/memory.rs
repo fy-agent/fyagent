@@ -430,7 +430,10 @@ impl Workspace {
                         && !library
                             .links
                             .iter()
-                            .find_map(|l| l.still_absent(self.id, id, &job.item_id))
+                            .enumerate()
+                            .find_map(|(i, l)| {
+                                l.still_absent(self.id, id, &job.item_id, &library.links[i + 1..])
+                            })
                             .unwrap_or(false)
                     {
                         restored = true;

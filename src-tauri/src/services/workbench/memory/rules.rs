@@ -103,10 +103,38 @@ fn observed(t: Target, bytes: Option<&[u8]>) -> Result<Option<String>> {
     .map_err(|_| UnsafeInput)?;
     managed_text(&probe)
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Publication {
+    item: Uuid,
+    body_hash: [u8; 32],
+    file_hash: [u8; 32],
+    identity: Identity,
+}
 impl Link {
+    fn publication_key(&self, w: &Workspace) -> String {
+        w.key(&format!("rule-publication/{}", self.id))
+    }
+    fn later_owner(&self, later: &[Link], text: &str) -> bool {
+        later.iter().any(|other| {
+            other.parent == self.parent
+                && other.path.file_name() == self.path.file_name()
+                && other
+                    .base
+                    .iter()
+                    .chain(&other.pending)
+                    .any(|b| b.text == text)
+        })
+    }
     // A file can be restored independently of the business database. Only
     // a verified absence, or a live separately approved body, can reuse a receipt.
-    pub(super) fn still_absent(&self, project: Uuid, id: &str, item: &str) -> Option<bool> {
+    pub(super) fn still_absent(
+        &self,
+        project: Uuid,
+        id: &str,
+        item: &str,
+        later: &[Link],
+    ) -> Option<bool> {
         if self.project != project || self.id.to_string() != id {
             return None;
         }
@@ -119,11 +147,14 @@ impl Link {
         let result = target(&self.path).and_then(|t| observed(t, bytes.as_deref()));
         Some(match result {
             Ok(None) => true,
-            Ok(Some(text)) => self.base.iter().chain(&self.pending).any(|b| {
-                b.text == text
-                    && (b.item.to_string() != item
-                        || !self.retired.contains(&(b.item, hash(&text))))
-            }),
+            Ok(Some(text)) => {
+                self.later_owner(later, &text)
+                    || self.base.iter().chain(&self.pending).any(|b| {
+                        b.text == text
+                            && (b.item.to_string() != item
+                                || !self.retired.contains(&(b.item, hash(&text))))
+                    })
+            }
             Err(_) => false,
         })
     }
@@ -170,9 +201,28 @@ impl Link {
     fn publish(&self, w: &Workspace, dest: ExportDestination, data: &[u8]) -> Result<()> {
         let key = self.stage_key(w);
         let stamp = self.clear_stage(w, &dest)?;
+        let proof_key = self.publication_key(w);
+        let prior = store::read::<Option<Publication>>(&proof_key).map_err(storage)?;
         let result = user(|| {
             Ok(dest.publish_rules(data, |stage| {
-                store::write(&key, stamp, &Some(stage), || w.active()).map(|_| ())
+                // The journal and identity must be durable before the rename.
+                // Retain only a digest and physical file id across a crash.
+                if let Some(candidate) = &self.pending {
+                    let proof = Publication {
+                        item: candidate.item,
+                        body_hash: hash(&candidate.text),
+                        file_hash: Sha256::digest(data).into(),
+                        identity: stage.temporary_identity(),
+                    };
+                    store::write_pair(
+                        (&key, stamp, &Some(stage)),
+                        (&proof_key, prior.stamp, &Some(proof)),
+                        || w.active(),
+                    )
+                    .map(|_| ())
+                } else {
+                    store::write(&key, stamp, &Some(stage), || w.active()).map(|_| ())
+                }
             }))
         })?;
         let (check, parent, _) = read(&self.path).map_err(|_| PendingVerification)?;
@@ -237,18 +287,11 @@ impl Link {
             // A later, independently approved binding takes precedence over
             // a stale cleanup retry, even if the requested text was identical.
             if !owns
-                && (later.iter().any(|other| {
-                    other.parent == parent
-                        && other.path.file_name() == self.path.file_name()
-                        && other
-                            .base
-                            .iter()
-                            .chain(&other.pending)
-                            .any(|b| b.text == text)
-                }) || self
-                    .base
-                    .as_ref()
-                    .is_some_and(|b| b.item != item && b.text == text))
+                && (self.later_owner(later, text)
+                    || self
+                        .base
+                        .as_ref()
+                        .is_some_and(|b| b.item != item && b.text == text))
             {
                 return Ok(());
             }
@@ -258,7 +301,18 @@ impl Link {
                 .is_some_and(|b| b.item == item && b.text == text)
                 || self.retired.contains(&(item, hash(text)));
             if !known {
-                return Err(Stale);
+                let proof = store::read::<Option<Publication>>(&self.publication_key(w))
+                    .map_err(storage)?
+                    .value
+                    .ok_or(Stale)?;
+                if proof.item != item
+                    || Some(proof.identity) != dest.file_identity()
+                    || proof.body_hash != hash(text)
+                    || proof.file_hash
+                        != <[u8; 32]>::from(Sha256::digest(live.as_deref().ok_or(Stale)?))
+                {
+                    return Err(Stale);
+                }
             }
             let plan = block::preview(
                 t,

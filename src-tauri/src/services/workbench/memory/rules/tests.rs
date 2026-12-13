@@ -195,12 +195,14 @@ fn memory513_pause_removes_the_managed_block_and_resume_needs_new_consent() {
     assert!(fs::read(&path).unwrap().is_empty());
     bind(&w, dir, &id, "AGENTS.md");
     let original = fs::read(&path).unwrap();
+    assert_eq!(w.memory().unwrap()["cleanupPending"], 0);
     let restored = workspace("https://primary.invalid");
     assert_eq!(
         change(&restored, json!({"kind":"retryCleanup"}))["cleanupPending"],
         0
     );
     assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(restored.memory().unwrap()["cleanupPending"], 0);
 }
 #[test]
 #[serial_test::serial]
@@ -317,4 +319,50 @@ fn simulate_crash(truncate: Option<u64>) {
     assert!(!temp.exists());
     assert_eq!(fs::read(&path).unwrap(), b"hand\n");
     assert_eq!(fs::read(&other).unwrap(), b"handmade");
+}
+
+#[test]
+#[serial_test::serial]
+fn memory513_published_pending_file_moved_before_withdrawal_is_still_identifiable() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let w = workspace("https://primary.invalid");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("AGENTS.md");
+    let moved = dir.path().join("moved");
+    fs::write(&path, b"notes\n").unwrap();
+    let item = add(&w, "project", "一条临时规则")["items"][0].clone();
+    let (p, _) = w
+        .preview_rules(dir.path(), request(&w, &item["id"], "AGENTS.md"))
+        .unwrap();
+    let applied = p
+        .plan
+        .apply(Target::Agents, p.original.as_deref(), Consent::Bind)
+        .unwrap();
+    let mut link = p.link;
+    link.pending = Some(Body {
+        item: p.select.item_id,
+        text: String::from_utf8(applied.base.unwrap()).unwrap(),
+    });
+    let mut doc = w.load_memory().unwrap();
+    doc.library.links.push(link.clone());
+    w.write_memory(&mut doc).unwrap();
+    let (dest, _, _) = read(&path).unwrap();
+    let next = applied.next.unwrap();
+    link.publish(&w, dest, &next).unwrap();
+    fs::rename(&path, &moved).unwrap();
+    change(
+        &w,
+        json!({"kind":"withdraw","id":item["id"],"version":item["version"]}),
+    );
+    // A copy at the same location is not proof it was our publication.
+    fs::write(&path, &next).unwrap();
+    w.resume_cleanup().unwrap();
+    assert!(fs::read(&path).unwrap() == next);
+    assert_eq!(w.memory().unwrap()["cleanupPending"], 1);
+    fs::remove_file(&path).unwrap();
+    fs::rename(&moved, &path).unwrap();
+    w.resume_cleanup().unwrap();
+    assert!(fs::read(&path).unwrap() == b"notes\n");
+    assert_eq!(w.memory().unwrap()["cleanupPending"], 0);
 }
