@@ -886,7 +886,10 @@ describe("#506 temporary trials and local-only copies", () => {
     sessionStorage.clear();
   });
 
-  async function trial() {
+  const TRIAL_REVISION = "6eaa7c4e-b7d4-4897-87f5-d2c60d7a1111";
+  const AFTER_LOCK = "8eaa7c4e-b7d4-4897-87f5-d2c60d7a2222";
+
+  async function trial(legacy = false) {
     const user = userEvent.setup();
     const ports = makeBaseCodexPorts({ version: 0, origin: "", rules: [] });
     ports.providers.getSummary = vi.fn(async () => ({
@@ -906,6 +909,7 @@ describe("#506 temporary trials and local-only copies", () => {
           idleSeconds: 900,
         },
         wrappingRevision: null,
+        ...(legacy ? {} : { trialRevision: TRIAL_REVISION }),
         hasSession: false,
         connections: [],
         reset: null,
@@ -947,6 +951,60 @@ describe("#506 temporary trials and local-only copies", () => {
     await user.type(screen.getByLabelText("模型 ID"), "gpt-5");
     return { user, ports, view, status };
   }
+
+  it("reads a missing trial revision without submitting a key until another explicit click", async () => {
+    const { user, ports, status } = await trial(true);
+    status.trialRevision = TRIAL_REVISION;
+    const tryOnce = () =>
+      user.click(screen.getByRole("button", { name: "仅本次运行试用" }));
+    await tryOnce();
+    expect(ports.credentialVault.perform).not.toHaveBeenCalled();
+    expect(ports.credentialVault.status).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(/试用状态已变化/)).toBeVisible();
+    expect(screen.getByLabelText("API Key")).toHaveValue("trial-fixture-529");
+    await tryOnce();
+    expect(ports.credentialVault.perform).toHaveBeenCalledTimes(1);
+    expect(ports.credentialVault.perform).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "sessionOnly",
+        expectedTrialRevision: TRIAL_REVISION,
+      }),
+    );
+    expect(screen.getByLabelText("API Key")).toHaveValue("");
+  });
+
+  it.each(["rejected", "replaced"] as const)(
+    "does not silently retry or adopt a trial across a system lock (%s)",
+    async (outcome) => {
+      const { user, ports, status } = await trial();
+      ports.credentialVault.perform = vi.fn(async (action) => {
+        if (action.kind === "sessionOnly") {
+          status.trialRevision = AFTER_LOCK;
+          if (outcome === "rejected") throw new Error("stale");
+          status.hasSession = true;
+        }
+        return { ...status };
+      });
+      await user.click(screen.getByRole("button", { name: "仅本次运行试用" }));
+      const calls = vi
+        .mocked(ports.credentialVault.perform)
+        .mock.calls.map(([action]) => action);
+      const start = calls[0]!;
+      expect(start).toMatchObject({
+        kind: "sessionOnly",
+        expectedTrialRevision: TRIAL_REVISION,
+      });
+      if (start.kind !== "sessionOnly") throw new Error("Expected a trial");
+      expect(calls).toEqual([
+        start,
+        { kind: "clearSession", expectedOperationId: start.operationId },
+      ]);
+      expect(screen.getByLabelText("API Key")).toHaveValue("trial-fixture-529");
+      expect(screen.queryByTestId("codex-session-only-card")).toBeNull();
+      expect(ports.credentialVault.status).toHaveBeenCalledTimes(1);
+      expect(ports.providers.fetchModels).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     "clears a trial after a lost reply without touching another session (replaced=%s)",
@@ -1513,6 +1571,7 @@ describe("#506 temporary trials and local-only copies", () => {
           idleSeconds: 900,
         },
         wrappingRevision: null,
+        trialRevision: TRIAL_REVISION,
         hasSession: false,
         connections: [],
         reset: null,
@@ -1791,6 +1850,7 @@ describe("#506 temporary trials and local-only copies", () => {
           idleSeconds: 900,
         },
         wrappingRevision: null,
+        trialRevision: TRIAL_REVISION,
         hasSession: false,
         connections: [],
         reset: null,

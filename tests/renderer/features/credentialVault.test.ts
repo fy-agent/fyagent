@@ -114,6 +114,27 @@ describe("credential-vault contract parsing and validation", () => {
     }
   });
 
+  it("allows a legacy overview but only accepts a canonical trial revision when present", () => {
+    const status = makeStatus();
+    expect(parseCredentialVaultStatus(status)).not.toHaveProperty(
+      "trialRevision",
+    );
+    expect(
+      parseCredentialVaultStatus({ ...status, trialRevision: VALID_UUID }),
+    ).toMatchObject({ trialRevision: VALID_UUID });
+    for (const trialRevision of [
+      null,
+      undefined,
+      0,
+      "",
+      VALID_UUID.toUpperCase(),
+    ]) {
+      expect(() =>
+        parseCredentialVaultStatus({ ...status, trialRevision }),
+      ).toThrow(CredentialVaultPortError);
+    }
+  });
+
   it("strictly rejects unknown fields, unknown enum states, and malformed values in status", () => {
     const base = makeStatus();
 
@@ -272,6 +293,7 @@ describe("credential-vault contract parsing and validation", () => {
       },
       {
         kind: "sessionOnly",
+        expectedTrialRevision: VALID_UUID,
         operationId: VALID_UUID,
         baseUrl: "https://gateway.example.test/v1",
         apiKey: "session-key-1",
@@ -383,12 +405,27 @@ describe("credential-vault contract parsing and validation", () => {
       },
       {
         kind: "sessionOnly",
+        expectedTrialRevision: VALID_UUID,
         baseUrl: "https://gateway.example.test/v1",
         apiKey: "session-key-1",
       },
       {
         kind: "sessionOnly",
+        expectedTrialRevision: VALID_UUID,
         operationId: VALID_UUID.toUpperCase(),
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "session-key-1",
+      },
+      {
+        kind: "sessionOnly",
+        operationId: VALID_UUID,
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "session-key-1",
+      },
+      {
+        kind: "sessionOnly",
+        operationId: VALID_UUID,
+        expectedTrialRevision: VALID_UUID.toUpperCase(),
         baseUrl: "https://gateway.example.test/v1",
         apiKey: "session-key-1",
       },
@@ -396,18 +433,21 @@ describe("credential-vault contract parsing and validation", () => {
       { kind: "clearSession", operationId: VALID_UUID },
       {
         kind: "sessionOnly",
+        expectedTrialRevision: VALID_UUID,
         operationId: VALID_UUID,
         baseUrl: "ftp://invalid.example/v1",
         apiKey: "session-key-1",
       },
       {
         kind: "sessionOnly",
+        expectedTrialRevision: VALID_UUID,
         operationId: VALID_UUID,
         baseUrl: "https://user:pass@gateway.example.test/v1",
         apiKey: "session-key-1",
       },
       {
         kind: "sessionOnly",
+        expectedTrialRevision: VALID_UUID,
         operationId: VALID_UUID,
         baseUrl: "https://gateway.example.test/v1",
         apiKey: "session-key-1",

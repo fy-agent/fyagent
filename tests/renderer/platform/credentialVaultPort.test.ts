@@ -52,15 +52,24 @@ describe("CredentialVault native and browser ports", () => {
     const vault = createTauriFeaturePorts().credentialVault;
     const request = {
       kind: "sessionOnly" as const,
+      expectedTrialRevision: "2123f456-e89b-42d3-a456-426614174000",
       operationId: VALID_UUID,
       baseUrl: "https://gateway.example.test/v1",
       apiKey: "key-fixture",
     };
-    invoke.mockResolvedValueOnce({ ...validStatus(), hasSession: true });
+    invoke.mockResolvedValueOnce({
+      ...validStatus(),
+      hasSession: true,
+      trialRevision: request.expectedTrialRevision,
+    });
     await expect(vault.perform(request)).resolves.toMatchObject({
       hasSession: true,
+      trialRevision: request.expectedTrialRevision,
     });
     expect(invoke).toHaveBeenCalledWith("manage_credential_vault", { request });
+    await expect(
+      vault.perform({ ...request, expectedTrialRevision: "" }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
     await expect(vault.perform({ ...request, apiKey: " " })).rejects.toThrow();
     await expect(
       vault.perform({ ...request, refreshToken: "illegal" } as never),

@@ -6,6 +6,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
 } from "react";
+import { CredentialVaultPortError } from "../credential-vault";
 import { Button } from "../../ui/Button";
 import { Badge, Checkbox, InlineNotice } from "../../ui/primitives";
 
@@ -209,9 +210,16 @@ export function VaultRecovery({
     });
     try {
       await onAction(action);
-    } catch {
-      if (mountedRef.current)
-        setDraft((prev) => ({ ...prev, actionError: ERROR_COPY[action.kind] }));
+    } catch (cause) {
+      if (mountedRef.current) {
+        const actionError =
+          action.kind === "sessionOnly" &&
+          cause instanceof CredentialVaultPortError &&
+          cause.code === "stale"
+            ? "试用状态已变化。已保留当前草稿，请核对后重新选择「仅本次运行试用」。"
+            : ERROR_COPY[action.kind];
+        setDraft((prev) => ({ ...prev, actionError }));
+      }
     } finally {
       pendingRef.current = false;
       if (mountedRef.current) setSubmitting(null);

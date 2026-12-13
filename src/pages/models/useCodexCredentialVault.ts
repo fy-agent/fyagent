@@ -40,6 +40,7 @@ import {
 
 type TrialOwner = {
   readonly operationId: string;
+  readonly trialRevision: string;
   readonly port: CredentialVaultPort;
 };
 
@@ -219,7 +220,11 @@ export function useCodexCredentialVault({
         return;
       }
 
-      if (!next.hasSession && sessionActiveRef.current) {
+      if (
+        sessionActiveRef.current &&
+        (!next.hasSession ||
+          next.trialRevision !== sessionOwnerRef.current?.trialRevision)
+      ) {
         sessionActiveRef.current = false;
         sessionEpochRef.current += 1;
         setSessionEpoch(sessionEpochRef.current);
@@ -628,6 +633,15 @@ export function useCodexCredentialVault({
         throw new CredentialVaultPortError("stale");
       }
 
+      // A missing revision can be refreshed for the next explicit click only.
+      // Never substitute a revision obtained after this user action.
+      if (!current.trialRevision) {
+        const refreshed = await refreshStatusIfObserved();
+        if (!mountedRef.current || !activeRef.current) return;
+        throw new CredentialVaultPortError(
+          refreshed?.trialRevision ? "stale" : "unknown",
+        );
+      }
       const trimmedUrl = baseUrlRef.current.trim();
       const trimmedKey = apiKeyRef.current.trim();
       if (!isHttpUrl(trimmedUrl)) {
@@ -702,6 +716,7 @@ export function useCodexCredentialVault({
       const capturedScope = getScopeKey();
       const owner = {
         operationId: createCredentialVaultOperationId(),
+        trialRevision: current.trialRevision,
         port: portRef.current,
       };
       sessionOwnerRef.current = owner;
@@ -709,6 +724,7 @@ export function useCodexCredentialVault({
         const next = await owner.port.perform({
           kind: "sessionOnly",
           operationId: owner.operationId,
+          expectedTrialRevision: owner.trialRevision,
           baseUrl: trimmedUrl,
           apiKey: trimmedKey,
         });
@@ -724,6 +740,8 @@ export function useCodexCredentialVault({
           void releaseTrial(owner).catch(() => {});
           return;
         }
+        if (next.trialRevision !== owner.trialRevision)
+          throw new CredentialVaultPortError("stale");
         applyVaultStatus(next);
         if (!next.hasSession) {
           throw new CredentialVaultPortError("unknown");

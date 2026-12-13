@@ -59,6 +59,7 @@ export type CredentialVaultStatus = {
   };
   wrappingRevision: number | null;
   hasSession: boolean;
+  trialRevision?: string;
   connections: Array<CredentialVaultConnection>;
   reset: CredentialVaultResetPreview | null;
   pendingMigration: CredentialVaultPendingMigration | null;
@@ -75,6 +76,7 @@ export type CredentialVaultAction =
   | {
       kind: "sessionOnly";
       operationId: string;
+      expectedTrialRevision: string;
       baseUrl: string;
       apiKey: string;
     }
@@ -409,6 +411,7 @@ export function parseCredentialVaultStatus(
       "vault",
       "wrappingRevision",
       "hasSession",
+      ...("trialRevision" in value ? ["trialRevision"] : []),
       "connections",
       "reset",
       "pendingMigration",
@@ -432,6 +435,7 @@ export function parseCredentialVaultStatus(
     (value.wrappingRevision !== null &&
       !isSafeNonNegativeInt(value.wrappingRevision)) ||
     typeof value.hasSession !== "boolean" ||
+    ("trialRevision" in value && !isLowercaseUuidV4(value.trialRevision)) ||
     !Array.isArray(value.connections)
   ) {
     throw new CredentialVaultPortError("unknown");
@@ -457,6 +461,9 @@ export function parseCredentialVaultStatus(
     },
     wrappingRevision: value.wrappingRevision,
     hasSession: value.hasSession,
+    ...(typeof value.trialRevision === "string"
+      ? { trialRevision: value.trialRevision }
+      : {}),
     connections,
     reset: parseResetPreview(value.reset),
     pendingMigration: parsePendingMigration(value.pendingMigration),
@@ -511,7 +518,14 @@ export function assertCredentialVaultAction(
     }
     case "sessionOnly": {
       if (
-        !hasExactOwnKeys(value, ["kind", "operationId", "baseUrl", "apiKey"]) ||
+        !hasExactOwnKeys(value, [
+          "kind",
+          "operationId",
+          "expectedTrialRevision",
+          "baseUrl",
+          "apiKey",
+        ]) ||
+        !isLowercaseUuidV4(value.expectedTrialRevision) ||
         !isLowercaseUuidV4(value.operationId) ||
         typeof value.apiKey !== "string" ||
         !value.apiKey.trim() ||
@@ -525,6 +539,7 @@ export function assertCredentialVaultAction(
       return {
         kind: value.kind,
         operationId: value.operationId,
+        expectedTrialRevision: value.expectedTrialRevision,
         baseUrl: value.baseUrl,
         apiKey: value.apiKey,
       };
