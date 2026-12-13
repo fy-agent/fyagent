@@ -41,6 +41,39 @@ function Save({ onTerminal }: { onTerminal: () => void }) {
   );
 }
 
+function showWorkspace(
+  switching: boolean,
+  ports: ReturnType<typeof createBrowserFeaturePorts>,
+  onTerminal: () => Promise<void>,
+) {
+  render(
+    <FeatureProvider ports={ports}>
+      {switching ? (
+        <ChangePlanWorkspace
+          active
+          currentId="current"
+          providers={{
+            [changePlanWire.targetProviderId]: {
+              id: changePlanWire.targetProviderId,
+              name: "Gateway",
+            },
+          }}
+          writeTargets={[
+            {
+              path: "~/.codex/config.toml",
+              backupPath: "~/.codex/config.bak",
+              exists: true,
+            },
+          ]}
+          onTerminal={onTerminal}
+        />
+      ) : (
+        <Save onTerminal={onTerminal} />
+      )}
+    </FeatureProvider>,
+  );
+}
+
 describe.each(["switch", "save"])("Codex %s repreview", (action) => {
   it.each(["repreview_required", "stale"])(
     "requires a fresh preview and a second explicit confirmation after %s",
@@ -66,32 +99,7 @@ describe.each(["switch", "save"])("Codex %s repreview", (action) => {
         listRecoverableChangeJobs: vi.fn(async () => []),
         applyChangePlan: apply,
       });
-      render(
-        <FeatureProvider ports={ports}>
-          {switching ? (
-            <ChangePlanWorkspace
-              active
-              currentId="current"
-              providers={{
-                [first.targetProviderId]: {
-                  id: first.targetProviderId,
-                  name: "Gateway",
-                },
-              }}
-              writeTargets={[
-                {
-                  path: "~/.codex/config.toml",
-                  backupPath: "~/.codex/config.bak",
-                  exists: true,
-                },
-              ]}
-              onTerminal={onTerminal}
-            />
-          ) : (
-            <Save onTerminal={onTerminal} />
-          )}
-        </FeatureProvider>,
-      );
+      showWorkspace(switching, ports, onTerminal);
       if (switching)
         fireEvent.click(screen.getByRole("button", { name: "预览更改" }));
       fireEvent.click(await screen.findByRole("button", { name: "应用更改" }));
@@ -195,4 +203,81 @@ it("never promises preservation for malformed results, lost replies or other ope
     expect(view.canConfirm).toBe(false);
     expect(view.description).not.toContain("可保留外部改动");
   }
+});
+
+describe("Codex connection and receipt feedback", () => {
+  const code = "proxy_route_required";
+  const blocked = "请先检查 Codex 连接模式";
+
+  it.each(["preview", "apply", "lost"])(
+    "keeps the %s response in keyboard reach without a second request",
+    async (phase) => {
+      const ports = createBrowserFeaturePorts();
+      const create = vi.fn().mockResolvedValue(changePlanWire);
+      const apply = vi
+        .fn()
+        .mockResolvedValue({ kind: "rejected", errorCode: code });
+      if (phase === "preview") create.mockRejectedValue(code);
+      if (phase === "lost") apply.mockRejectedValue(code);
+      const read = vi.fn();
+      Object.assign(ports.changePlans, {
+        createCodexProviderSwitchPlan: create,
+        applyChangePlan: apply,
+        listRecoverableChangeJobs: vi.fn(async () => []),
+        readChangePlanReceipts: read,
+      });
+      const terminal = vi.fn();
+      showWorkspace(true, ports, terminal);
+      const user = userEvent.setup();
+      const preview = screen.getByRole("button", { name: "预览更改" });
+      preview.focus();
+      fireEvent.click(preview);
+      if (phase !== "preview") {
+        const confirm = await screen.findByRole("button", { name: "应用更改" });
+        confirm.focus();
+        fireEvent.click(confirm);
+      }
+      const unknown = phase === "lost";
+      const heading = await screen.findByRole("heading", {
+        name: unknown ? "无法确认本次切换是否已开始" : blocked,
+      });
+      expect.soft(heading).toHaveFocus();
+      expect(heading.closest("section")).toHaveAttribute("aria-busy", "false");
+      expect
+        .soft(heading)
+        .toHaveAccessibleDescription(
+          unknown ? /查看本次结果/ : /模型.*Codex.*连接模式/,
+        );
+      expect(screen.queryByText("还没有可确认的配置预览。")).toBeNull();
+      expect(screen.queryByRole("button", { name: "重新生成预览" })).toBeNull();
+      await user.tab();
+      expect(
+        screen.getByRole("button", { name: unknown ? "查看本次结果" : "关闭" }),
+      ).toHaveFocus();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(apply).toHaveBeenCalledTimes(phase === "preview" ? 0 : 1);
+      expect(terminal).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not recapture focus if the user left before the preview was refused", async () => {
+    let reject!: (code: string) => void;
+    const ports = createBrowserFeaturePorts();
+    Object.assign(ports.changePlans, {
+      createCodexProviderSwitchPlan: () =>
+        new Promise((_, fail) => {
+          reject = fail;
+        }),
+      listRecoverableChangeJobs: vi.fn(async () => []),
+    });
+    render(<input aria-label="其他配置" />);
+    showWorkspace(true, ports, vi.fn());
+    fireEvent.click(screen.getByRole("button", { name: "预览更改" }));
+    const other = screen.getByLabelText("其他配置");
+    other.focus();
+    reject(code);
+    expect(await screen.findByRole("heading", { name: blocked })).toBeVisible();
+    expect(other).toHaveFocus();
+  });
 });

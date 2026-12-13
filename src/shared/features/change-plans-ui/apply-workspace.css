@@ -401,6 +401,24 @@
   }
 }
 
+@media (max-height: 320px) {
+  .fy-apply-workspace[data-compact-result] {
+    row-gap: 4px;
+  }
+  /* Account for the 3px entrance translation while moving to a new result. */
+  .fy-apply-workspace[data-compact-result] > .fy-apply-header {
+    scroll-margin-top: 4px;
+  }
+  .fy-apply-workspace[data-compact-result] .fy-apply-header h2 {
+    font-size: 16px;
+  }
+  .fy-apply-workspace[data-compact-result] .fy-apply-header p {
+    font-size: var(--fy-font-control);
+    line-height: 1.35;
+    margin-top: 4px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .fy-apply-step[data-status="running"] .fy-apply-step-mark {
     animation: none;

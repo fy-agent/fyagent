@@ -31,6 +31,7 @@ export type ConfirmChangePlanInput = {
 };
 
 export type ApplyWorkspaceProps = {
+  readonly previewButtonRef?: RefObject<HTMLButtonElement | null>;
   readonly saveButtonRef?: RefObject<HTMLButtonElement | null>;
   readonly reconciliation?: SaveReconciliation;
   readonly writeTargets?: readonly FileWriteTarget[];
@@ -63,6 +64,7 @@ function ApplyStep({ step }: { readonly step: ApplyStepPresentation }) {
 }
 
 export function ApplyWorkspace({
+  previewButtonRef,
   saveButtonRef,
   reconciliation,
   writeTargets,
@@ -94,13 +96,23 @@ export function ApplyWorkspace({
   const codexPlan =
     plan?.operation === "codex_provider_switch" ||
     plan?.operation === "codex_provider_upsert_and_switch";
-  const rejected =
+  const outdated =
     !job &&
     !admissionUnknown &&
     codexPlan &&
     !plan.requestHeaderPreview &&
     view.mode === "regenerate" &&
     (error?.code === "stale" || error?.code === "repreview_required");
+  const routeRequired =
+    !job &&
+    !admissionUnknown &&
+    (!plan || codexPlan) &&
+    view.mode === "blocked" &&
+    error?.code === "proxy_route_required";
+  const rejected = outdated || routeRequired;
+  // An unresolved switch keeps the writer locked. Its read-only receipt stays reachable.
+  const pendingReceipt = admissionUnknown && codexPlan && confirmLocked;
+  const compactResult = rejected || pendingReceipt;
   const target =
     rejected && plan ? sanitizeDisplayLabel(plan.targetProviderName) : null;
   const showPreview = view.preview && !job && !rejected;
@@ -117,11 +129,11 @@ export function ApplyWorkspace({
     job.resultCode === "interrupted_before_write" &&
     view.mode === "failed" &&
     !error;
-  const showResult = rejected || (interruptedSave && confirmLocked);
+  const showResult = compactResult || (interruptedSave && confirmLocked);
   const focusId =
-    busy || (!showResult && (!saveButtonRef || job))
+    (busy && !pendingReceipt) || (!showResult && (!saveButtonRef || job))
       ? null
-      : error || !threeLineSummary
+      : showResult || error || !threeLineSummary
         ? id + "-title"
         : id + "-summary";
   // The Codex save button follows the preview in DOM order. Its forwarded
@@ -134,6 +146,7 @@ export function ApplyWorkspace({
     if (
       active !== document.body &&
       active !== saveButtonRef?.current &&
+      active !== previewButtonRef?.current &&
       !workspace.current?.contains(active)
     )
       return;
@@ -142,7 +155,7 @@ export function ApplyWorkspace({
     const anchor = showResult ? heading?.closest("header") : heading;
     const reveal = () =>
       anchor?.scrollIntoView?.({ block: "start", inline: "nearest" });
-    if (!rejected) return reveal();
+    if (!compactResult) return reveal();
     // Releasing the switch lock also changes the controls above this result.
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => {
@@ -151,7 +164,15 @@ export function ApplyWorkspace({
       });
     });
     return () => cancelAnimationFrame(frame);
-  }, [focusId, interruptedSave, planKey, rejected, saveButtonRef, showResult]);
+  }, [
+    compactResult,
+    focusId,
+    interruptedSave,
+    planKey,
+    previewButtonRef,
+    saveButtonRef,
+    showResult,
+  ]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (
@@ -190,14 +211,15 @@ export function ApplyWorkspace({
       ref={workspace}
       className="fy-apply-workspace"
       data-mode={view.mode}
+      data-compact-result={routeRequired || pendingReceipt || undefined}
       data-tone={view.tone}
       aria-labelledby={`${id}-title`}
-      aria-busy={busy}
+      aria-busy={busy && !pendingReceipt}
       onKeyDown={handleKeyDown}
     >
       <header className="fy-apply-header">
         <div>
-          {!rejected ? <p className="fy-apply-eyebrow">配置确认</p> : null}
+          {!compactResult ? <p className="fy-apply-eyebrow">配置确认</p> : null}
           <h2
             id={`${id}-title`}
             tabIndex={saveButtonRef || showResult ? -1 : undefined}
@@ -217,7 +239,7 @@ export function ApplyWorkspace({
             {view.description}
           </p>
         </div>
-        {!rejected ? (
+        {!compactResult ? (
           <span className="fy-apply-status" data-tone={view.tone}>
             {view.statusLabel}
           </span>

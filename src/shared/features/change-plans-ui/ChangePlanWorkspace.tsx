@@ -50,6 +50,7 @@ export function ChangePlanWorkspace({
     message?: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const previewButtonRef = useRef<HTMLButtonElement>(null);
   const busyRef = useRef(false);
   const requestRevision = useRef(0);
   const [writePending, setWritePending] = useState(false);
@@ -284,6 +285,7 @@ export function ChangePlanWorkspace({
             </select>
           </label>
           <Button
+            ref={previewButtonRef}
             disabled={!effectiveTargetId || locked}
             onClick={() => void createPlan()}
           >
@@ -332,6 +334,7 @@ export function ChangePlanWorkspace({
 
       {visiblePlan || visibleJob || displayError ? (
         <ApplyWorkspace
+          previewButtonRef={visiblePlan ? undefined : previewButtonRef}
           offerReceiptLookup={
             active &&
             (admissionUnknown ||
