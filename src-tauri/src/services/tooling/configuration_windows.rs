@@ -175,8 +175,24 @@ fn open_component(path: &Path, directory: bool) -> io::Result<File> {
 pub(super) fn installed(agent: AgentCatalogId) -> bool {
     with_shell_user(|context| {
         let prefix = context.user_roaming_app_data().join("npm");
-        npm_installation(agent, &prefix, context.canonical_sid()).is_some()
+        installed_for(
+            agent,
+            context.user_profile(),
+            context.user_local_app_data(),
+            &prefix,
+            context.canonical_sid(),
+        )
     })
+}
+
+fn installed_for(
+    agent: AgentCatalogId,
+    _profile: &Path,
+    _local: &Path,
+    prefix: &Path,
+    sid: &str,
+) -> bool {
+    npm_installation(agent, prefix, sid).is_some()
 }
 
 // This is evidence for configuration only. Never pass the observed files to
@@ -320,6 +336,113 @@ fn executable_image(bytes: &[u8], len: u64) -> Option<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn native_grok_fixture(profile: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = profile.join(".grok");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("downloads")).unwrap();
+        let (machine, asset) = match std::env::consts::ARCH {
+            "x86_64" => (0x8664_u16, "grok-windows-x64"),
+            "aarch64" => (0xaa64_u16, "grok-windows-arm64"),
+            _ => unreachable!(),
+        };
+        // Synthetic section headers for the static reader, with no machine code.
+        let mut image = vec![0u8; 1024];
+        image[..2].copy_from_slice(b"MZ");
+        image[0x3c] = 0x80;
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        image[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        image[0x86] = 1;
+        image[0x94] = 240;
+        image[0x96] = 2;
+        image[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
+        image[0xa8..0xac].copy_from_slice(&4096_u32.to_le_bytes());
+        let section = 0x80 + 24 + 240;
+        image[section + 12..section + 16].copy_from_slice(&4096_u32.to_le_bytes());
+        image[section + 16..section + 20].copy_from_slice(&512_u32.to_le_bytes());
+        image[section + 20..section + 24].copy_from_slice(&512_u32.to_le_bytes());
+        image[section + 39] = 0x20;
+        let launcher = root.join("bin/grok.exe");
+        let original = root.join("downloads").join(asset);
+        fs::write(&launcher, &image).unwrap();
+        fs::write(&original, image).unwrap();
+        fs::write(root.join("config.toml"), "[cli]\ninstaller = 'internal'\n").unwrap();
+        (launcher, original)
+    }
+
+    #[test]
+    fn configuration_windows_grok_native_needs_the_same_user_and_matching_download() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let (_, owner) = windows_runtime::test_snapshot_sids().unwrap();
+        let probe = |sid: &str| {
+            installed_for(
+                AgentCatalogId::GrokBuild,
+                profile,
+                &profile.join("AppData/Local"),
+                &profile.join("AppData/Roaming/npm"),
+                sid,
+            )
+        };
+        let (launcher, original) = native_grok_fixture(profile);
+        assert!(probe(&owner), "confirmed native install ignored");
+        assert!(!probe("S-1-0-0"));
+        let config = profile.join(".grok/config.toml");
+        fs::remove_file(&config).unwrap();
+        assert!(!probe(&owner));
+        for value in ["npm", "unknown"] {
+            fs::write(&config, format!("[cli]\ninstaller = '{value}'\n")).unwrap();
+            assert!(!probe(&owner));
+        }
+        fs::write(&config, "[cli]\ninstaller = 'gh-release'\n").unwrap();
+        assert!(probe(&owner));
+        let mut changed = fs::read(&launcher).unwrap();
+        *changed.last_mut().unwrap() = 1;
+        fs::write(&launcher, changed).unwrap();
+        assert!(!probe(&owner));
+        fs::write(&launcher, "MZ").unwrap();
+        fs::write(&original, "MZ").unwrap();
+        assert!(!probe(&owner));
+        fs::remove_file(&original).unwrap();
+        assert!(!probe(&owner));
+    }
+
+    #[test]
+    fn configuration_windows_grok_cannot_choose_between_native_and_npm() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let (_, owner) = windows_runtime::test_snapshot_sids().unwrap();
+        let prefix = profile.join("AppData/Roaming/npm");
+        let dir = prefix.join("node_modules/@xai-official/grok");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"@xai-official/grok","version":"1.2.3","bin":{"grok":"cli.js"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("cli.js"),
+            "#!/usr/bin/env node\nimport { main } from './main.js';\nmain();",
+        )
+        .unwrap();
+        fs::write(
+            prefix.join("grok.cmd"),
+            r#""%_prog%" "%dp0%\node_modules\@xai-official\grok\cli.js" %*"#,
+        )
+        .unwrap();
+        let probe = || {
+            installed_for(
+                AgentCatalogId::GrokBuild,
+                profile,
+                &profile.join("AppData/Local"),
+                &prefix,
+                &owner,
+            )
+        };
+        assert!(probe());
+        native_grok_fixture(profile);
+        assert!(!probe(), "mixed-owner installations must be rechecked");
+    }
 
     #[test]
     fn configuration_windows_requires_a_coherent_user_npm_package_for_each_cli() {
