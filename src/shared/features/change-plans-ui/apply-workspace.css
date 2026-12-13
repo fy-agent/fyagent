@@ -412,3 +412,14 @@
     transform: rotate(1turn);
   }
 }
+
+.fy-plan-receipt {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  gap: 4px;
+}
+
+.fy-plan-receipt + button {
+  flex: none;
+}

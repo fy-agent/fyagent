@@ -11,6 +11,7 @@ import type { ChangeJobSnapshot, ChangePlan } from "../change-plans";
 import type { FileWriteTarget } from "../file-writes";
 import { FileWriteDisclosure } from "../controls/FileWriteDisclosure";
 import { Button } from "../../ui/Button";
+import { ChangePlanReceipts } from "./ChangePlanReceipts";
 import { ChangePlanThreeLineSummary } from "./ChangePlanThreeLineSummary";
 import {
   buildChangePlanThreeLineSummary,
@@ -36,6 +37,7 @@ export type ApplyWorkspaceProps = {
   readonly job: ChangeJobSnapshot | null;
   readonly busy: boolean;
   readonly actionsDisabled?: boolean;
+  readonly offerReceiptLookup?: boolean;
   readonly error: ApplyWorkspaceError | null;
   readonly onConfirm: (input: ConfirmChangePlanInput) => void | Promise<void>;
   readonly onRegenerate: () => void;
@@ -67,6 +69,7 @@ export function ApplyWorkspace({
   job,
   busy,
   actionsDisabled = false,
+  offerReceiptLookup = false,
   error,
   onConfirm,
   onRegenerate,
@@ -78,8 +81,15 @@ export function ApplyWorkspace({
   const confirmLockRef = useRef<string | null>(null);
   const [lockedPlanKey, setLockedPlanKey] = useState<string | null>(null);
   const confirmLocked = planKey !== null && lockedPlanKey === planKey;
-  const view = createApplyViewModel(plan, job, { busy, error, reconciliation });
-  const authoritativeNoChange = !job && isAuthoritativeNoChangeError(error);
+  const admissionUnknown = offerReceiptLookup && !!plan && !job;
+  const view = createApplyViewModel(plan, job, {
+    busy,
+    error,
+    reconciliation,
+    admissionUnknown,
+  });
+  const authoritativeNoChange =
+    !admissionUnknown && !job && isAuthoritativeNoChangeError(error);
   const threeLineSummary =
     plan && view.preview && !job && !authoritativeNoChange
       ? buildChangePlanThreeLineSummary(plan)
@@ -112,6 +122,7 @@ export function ApplyWorkspace({
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (
       event.key !== "Escape" ||
+      !event.currentTarget.contains(event.target as Node) ||
       event.defaultPrevented ||
       event.nativeEvent.isComposing ||
       busy
@@ -170,6 +181,15 @@ export function ApplyWorkspace({
           {view.statusLabel}
         </span>
       </header>
+      {offerReceiptLookup && plan ? (
+        <div className="fy-source-switch-notice-actions">
+          <ChangePlanReceipts
+            active
+            operation={plan.operation}
+            current={job ?? plan}
+          />
+        </div>
+      ) : null}
 
       {threeLineSummary ? (
         <ChangePlanThreeLineSummary

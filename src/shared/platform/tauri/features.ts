@@ -311,6 +311,8 @@ export function createTauriFeaturePorts(): FeaturePorts {
         (await changePlans()).getChangeJob(...args),
       listRecoverableChangeJobs: async () =>
         (await changePlans()).listRecoverableChangeJobs(),
+      readChangePlanReceipts: async (input) =>
+        (await changePlans()).readChangePlanReceipts(input),
     },
     changeSnapshots: {
       pendingAssignments: async (kind) =>

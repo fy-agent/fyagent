@@ -1,6 +1,7 @@
 import { useId, useRef, useState } from "react";
 
 import type { ChangePlan } from "../../shared/features/change-plans";
+import { ChangePlanReceipts } from "../../shared/features/change-plans-ui/ChangePlanReceipts";
 import { FileWriteDisclosure } from "../../shared/features/controls/FileWriteDisclosure";
 import type { FileWriteTarget } from "../../shared/features/file-writes";
 import type {
@@ -301,6 +302,13 @@ export function CodexHeaderSavePreview({
         <Button disabled={busy} onClick={onDismiss}>
           返回修改草稿
         </Button>
+        {error?.code === "unknown" ? (
+          <ChangePlanReceipts
+            active
+            operation="codex_provider_upsert_and_switch"
+            current={plan}
+          />
+        ) : null}
         {isUnknownOutcome ? (
           <Button
             className="fy-control-button-primary"

@@ -1081,6 +1081,52 @@ describe("Models page", () => {
     expect(document.body.innerHTML).not.toContain(secret);
   });
 
+  it.each([
+    ["codex", "codex_provider_upsert_and_switch"],
+    ["workbuddy", "workbuddy_models_save"],
+  ])(
+    "opens only %s save history and preserves an unsaved local draft",
+    async (target, operation) => {
+      const user = userEvent.setup();
+      const ports =
+        target === "workbuddy" ? workBuddyPorts() : createBrowserFeaturePorts();
+      ports.experimentalSubscriptions.get = vi.fn(async () => ({
+        visible: false,
+        riskVersion: "v1",
+        capabilities: [],
+      }));
+      ports.workbuddy.getSubscriptionSource = vi.fn();
+      ports.managedAuth.getOverview = vi.fn();
+      ports.changePlans.readChangePlanReceipts = vi.fn(async () => ({
+        items: [],
+        nextBeforePlanId: null,
+      }));
+      ports.changePlans.applyChangePlan = vi.fn();
+      renderPage(ports, target);
+      const field = await screen.findByLabelText("API Key");
+      await user.type(field, "local-draft");
+      expect(ports.changePlans.readChangePlanReceipts).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "查看保存记录" }));
+      expect(await screen.findByText(/暂无受理记录/)).toBeVisible();
+      expect(
+        ports.changePlans.readChangePlanReceipts,
+      ).toHaveBeenCalledExactlyOnceWith({ operation });
+      if (target === "workbuddy") {
+        await user.click(screen.getByRole("button", { name: "查看订阅记录" }));
+        expect(
+          ports.changePlans.readChangePlanReceipts,
+        ).toHaveBeenLastCalledWith({
+          operation: "workbuddy_subscription_save",
+        });
+        expect(ports.workbuddy.getSubscriptionSource).not.toHaveBeenCalled();
+        expect(ports.managedAuth.getOverview).not.toHaveBeenCalled();
+      }
+      await user.keyboard("{Escape}");
+      expect(field).toHaveValue("local-draft");
+      expect(ports.changePlans.applyChangePlan).not.toHaveBeenCalled();
+    },
+  );
+
   it("关闭实验功能不显示 WorkBuddy 订阅入口，也不读取任何订阅账号或绑定", async () => {
     const ports = workBuddyPorts();
     ports.experimentalSubscriptions.get = vi.fn(async () => ({

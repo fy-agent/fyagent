@@ -82,6 +82,7 @@ export function SavePlanWorkspace<Request>({
     null,
   );
   const [busy, setBusy] = useState(false);
+  const [lostPlanId, setLostPlanId] = useState<string | null>(null);
   const busyRef = useRef(false);
   const requestRevision = useRef(0);
   const terminalNotified = useRef<string | null>(null);
@@ -224,6 +225,7 @@ export function SavePlanWorkspace<Request>({
     } catch (cause) {
       const code = changePlanErrorCode(cause);
       if (requestRevision.current === revision) {
+        setLostPlanId(input.planId);
         setError({ code });
         if (!onUnobservedApply) onApplyError?.(code);
       }
@@ -251,6 +253,12 @@ export function SavePlanWorkspace<Request>({
       {plan || effectiveJob || displayError ? (
         <ApplyWorkspace
           saveButtonRef={visible ? saveButtonRef : undefined}
+          offerReceiptLookup={
+            !!plan &&
+            (lostPlanId === plan.planId ||
+              receiptMismatch ||
+              !!(effectiveJob && readError))
+          }
           reconciliation={
             error || readError
               ? { status: "unconfirmed" }

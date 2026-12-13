@@ -1,4 +1,8 @@
-import type { ChangeJobSnapshot, ChangePlan } from "../change-plans";
+import type {
+  ChangeJobSnapshot,
+  ChangePlan,
+  ChangePlanReceipt,
+} from "../change-plans";
 import type { CredentialChangePlanErrorCode } from "./changePlanErrors";
 
 export type CredentialErrorActionKind =
@@ -198,6 +202,7 @@ export type SaveReconciliation =
     };
 
 type ViewOptions = {
+  readonly admissionUnknown?: boolean;
   readonly reconciliation?: SaveReconciliation;
   readonly busy: boolean;
   readonly error: ApplyWorkspaceError | null;
@@ -391,6 +396,73 @@ function sanitizePublicServiceHost(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Historical evidence is local to this operation and cannot prove current client adoption. */
+export function presentPlanReceipt({
+  operation,
+  targetProviderName,
+  job,
+}: ChangePlanReceipt) {
+  const name =
+    operation === "workbuddy_subscription_save"
+      ? "WorkBuddy 账号订阅"
+      : operation === "workbuddy_models_save"
+        ? (sanitizePublicServiceHost(targetProviderName) ??
+          "WorkBuddy 模型设置")
+        : (sanitizeDisplayLabel(targetProviderName) ?? "Codex 配置");
+  const partial = projectPartialTruth(job);
+  const status = () => {
+    if (job.recoveryState === "recovery_required") return "结果待核对";
+    if (job.status === "planned" || job.status === "running") return "处理中";
+    if (
+      job.status === "cancelled" &&
+      job.resultCode === "cancelled_before_write"
+    )
+      return "保存前已取消";
+    if (job.status === "failed" && job.recoveryState === "succeeded") {
+      if (job.resultCode === "writer_failed_baseline_restored")
+        return "保存失败，已恢复原配置";
+      if (job.resultCode === "interrupted_before_write") return "保存前中断";
+    }
+    if (
+      partial?.unconfirmed ||
+      partial?.remainingEffects.length ||
+      !job.resources.length ||
+      job.resources.some((item) => item.status !== "matched")
+    )
+      return "结果待核对";
+    if (
+      job.status === "succeeded" &&
+      (job.resultCode === "applied" ||
+        job.resultCode === "applied_restart_recommended")
+    )
+      return "已保存到本机";
+    if (job.status === "warning" && job.resultCode === "applied_with_warning")
+      return "已保存，请检查当前设置";
+    if (
+      job.status === "warning" &&
+      (job.resultCode === "recovered_target_reached" ||
+        job.resultCode === "writer_error_target_reached")
+    )
+      return "已核对本地配置";
+    return "结果待核对";
+  };
+  return {
+    planId: job.planId,
+    jobId: job.jobId,
+    targetProviderId: job.targetProviderId,
+    revision: job.revision,
+    eventSeq: job.eventSeq,
+    time: new Date(job.createdAt * 1000).toLocaleString("zh-CN", {
+      hour12: false,
+    }),
+    name,
+    status: status(),
+    resources: job.resources.map(resourcePresentation),
+    partial,
+    restart: job.restartRequirement === "recommended",
+  };
 }
 
 function restartGuidanceSuffix(
@@ -794,7 +866,7 @@ function terminalPresentation(
         return {
           mode: "warning",
           tone: "warning",
-          title: "配置已生效",
+          title: "已核对本地配置",
           description: "操作中断后已确认目标设置。请重新打开目标应用检查。",
           statusLabel: "已确认",
         };
@@ -908,9 +980,16 @@ function fallbackErrorPresentation(
 export function createApplyViewModel(
   plan: ChangePlan | null,
   job: ChangeJobSnapshot | null,
-  { busy, error, reconciliation, nowMs = Date.now() }: ViewOptions,
+  {
+    busy,
+    error,
+    reconciliation,
+    admissionUnknown = false,
+    nowMs = Date.now(),
+  }: ViewOptions,
 ): ApplyPresentation {
-  const authoritativeNoChange = !job && isAuthoritativeNoChangeError(error);
+  const authoritativeNoChange =
+    !admissionUnknown && !job && isAuthoritativeNoChangeError(error);
   const expired = plan ? plan.expiresAt * 1000 <= nowMs : false;
   const mustRegenerate =
     !authoritativeNoChange &&
@@ -989,6 +1068,7 @@ export function createApplyViewModel(
 
   const resources = (job?.resources ?? []).map(resourcePresentation);
   const canConfirm =
+    !admissionUnknown &&
     !authoritativeNoChange &&
     !!plan &&
     !job &&
@@ -998,8 +1078,18 @@ export function createApplyViewModel(
     plan.status === "ready" &&
     plan.secretCapability === "no_new_credential_material";
 
+  const switching = plan?.operation === "codex_provider_switch";
+  const unknown = {
+    mode: "unknown" as const,
+    tone: "unknown" as const,
+    title: switching ? "无法确认本次切换是否已开始" : "还没确认保存结果",
+    description: switching
+      ? "已暂停后续更改。请先查看本次结果，再重新打开 FyAgent 检查配置。"
+      : "请先查看本次结果，避免重复保存。",
+    statusLabel: "待确认",
+  };
   return {
-    ...base,
+    ...(admissionUnknown ? unknown : base),
     usageEvidenceCopy:
       job &&
       (job.status === "succeeded" || job.status === "warning") &&
@@ -1013,12 +1103,15 @@ export function createApplyViewModel(
     resources,
     canConfirm,
     canRegenerate:
-      !job && !authoritativeNoChange && (mustRegenerate || secretBlocked),
+      !admissionUnknown &&
+      !job &&
+      !authoritativeNoChange &&
+      (mustRegenerate || secretBlocked),
     regenerateLabel: mustRegenerate
       ? "重新生成预览"
       : (credentialError?.retryLabel ?? "重新生成预览"),
     credentialAction:
-      !job && !authoritativeNoChange && credentialError
+      !admissionUnknown && !job && !authoritativeNoChange && credentialError
         ? credentialError.action
         : null,
     confirmLabel: busy ? "正在应用…" : "应用更改",

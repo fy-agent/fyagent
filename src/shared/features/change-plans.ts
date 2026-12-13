@@ -227,6 +227,9 @@ export interface ChangePlansPort {
   cancelChangeJob(jobId: string): Promise<CancelChangeJobOutcome>;
   getChangeJob(jobId: string): Promise<ChangeJobSnapshot>;
   listRecoverableChangeJobs(): Promise<ChangeJobSnapshot[]>;
+  readChangePlanReceipts(
+    input: ChangePlanReceiptQuery,
+  ): Promise<ChangePlanReceiptPage>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -806,4 +809,112 @@ export function parseRecoverableChangeJobs(
   if (!Array.isArray(value))
     throw new Error("Recoverable Change Jobs are unavailable");
   return value.map(parseChangeJobSnapshot);
+}
+
+export type ChangePlanReceiptQuery = {
+  readonly operation: ChangePlanOperation;
+} & (
+  | { readonly planId: string; readonly beforePlanId?: never }
+  | { readonly beforePlanId?: string; readonly planId?: never }
+);
+
+export interface ChangePlanReceipt {
+  readonly operation: ChangePlanOperation;
+  readonly targetProviderName: string;
+  readonly job: ChangeJobSnapshot;
+}
+
+export interface ChangePlanReceiptPage {
+  readonly items: readonly ChangePlanReceipt[];
+  readonly nextBeforePlanId: string | null;
+}
+
+export function isChangePlanOpaqueId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u.test(value)
+  );
+}
+
+export function parseChangePlanReceiptQuery(
+  value: unknown,
+): ChangePlanReceiptQuery {
+  if (isRecord(value) && isOneOf(value.operation, CHANGE_PLAN_OPERATIONS)) {
+    const { operation } = value;
+    if (hasExactKeys(value, ["operation"])) return { operation };
+    if (
+      hasExactKeys(value, ["operation", "planId"]) &&
+      isChangePlanOpaqueId(value.planId)
+    )
+      return { operation, planId: value.planId };
+    if (
+      hasExactKeys(value, ["operation", "beforePlanId"]) &&
+      isChangePlanOpaqueId(value.beforePlanId)
+    )
+      return { operation, beforePlanId: value.beforePlanId };
+  }
+  throw new Error("Invalid change receipt request");
+}
+
+export function parseChangePlanReceiptPage(
+  value: unknown,
+  input: ChangePlanReceiptQuery,
+): ChangePlanReceiptPage {
+  const invalid = () => new Error("Change receipts are unavailable");
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, ["items", "nextBeforePlanId"]) ||
+    !Array.isArray(value.items) ||
+    value.items.length > (input.planId ? 1 : 10)
+  )
+    throw invalid();
+  const { readSet } = resourcesForOperation(input.operation);
+  const plans = new Set<string>();
+  const jobs = new Set<string>();
+  const items = value.items.map((item: unknown) => {
+    if (
+      !isRecord(item) ||
+      !hasExactKeys(item, ["operation", "targetProviderName", "job"]) ||
+      item.operation !== input.operation ||
+      typeof item.targetProviderName !== "string"
+    )
+      throw invalid();
+    const job = parseChangeJobSnapshot(item.job);
+    if (
+      !isChangePlanOpaqueId(job.planId) ||
+      !isChangePlanOpaqueId(job.jobId) ||
+      !isChangePlanOpaqueId(job.targetProviderId) ||
+      job.revision < 0 ||
+      job.createdAt < 0 ||
+      job.createdAt > 8_640_000_000_000 ||
+      !isExactSequence(
+        job.resources.map((resource) => resource.kind),
+        readSet,
+      ) ||
+      job.partialResult?.remainingEffects.some(
+        (kind) => !readSet.includes(kind),
+      ) ||
+      (input.planId && job.planId !== input.planId) ||
+      job.planId === input.beforePlanId ||
+      plans.has(job.planId) ||
+      jobs.has(job.jobId)
+    )
+      throw invalid();
+    plans.add(job.planId);
+    jobs.add(job.jobId);
+    return {
+      operation: input.operation,
+      targetProviderName: item.targetProviderName,
+      job,
+    };
+  });
+  const { nextBeforePlanId } = value;
+  if (
+    nextBeforePlanId !== null &&
+    (!isChangePlanOpaqueId(nextBeforePlanId) ||
+      items.length !== 10 ||
+      nextBeforePlanId !== items[items.length - 1].job.planId)
+  )
+    throw invalid();
+  return { items, nextBeforePlanId };
 }

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChangePlanReceipts } from "../../shared/features/change-plans-ui/ChangePlanReceipts";
 import {
   appendAgentReturnToPath,
   agentReturnDescriptorFromManagementSearch,
@@ -760,6 +761,14 @@ export function WorkBuddyPanel({
             账号订阅
           </Button>
         )}
+        <ChangePlanReceipts
+          active={active}
+          operation={
+            sourceMode === "subscription"
+              ? "workbuddy_subscription_save"
+              : "workbuddy_models_save"
+          }
+        />
       </div>
       <div hidden={sourceMode !== "subscription"}>
         <WorkBuddySubscriptionSection

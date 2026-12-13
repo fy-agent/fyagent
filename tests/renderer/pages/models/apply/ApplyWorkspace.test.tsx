@@ -281,7 +281,7 @@ describe("Apply view model", () => {
       { busy: false, error: null },
     );
     expect(recovered.mode).toBe("warning");
-    expect(recovered.title).toBe("配置已生效");
+    expect(recovered.title).toBe("已核对本地配置");
 
     const compensated = createApplyViewModel(
       plan,

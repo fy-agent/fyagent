@@ -1,3 +1,4 @@
+import { ChangePlanReceipts } from "../../shared/features/change-plans-ui/ChangePlanReceipts";
 import { ByokBackupPanel } from "./ByokBackupPanel";
 import type { AppMode } from "../../domain/configuration/types/proxy";
 import type { ClaudeQuickSetupOutcome } from "../../shared/features/claude-quick-setup";
@@ -2212,6 +2213,12 @@ export function ProviderPanel({
             </div>
             <div className="fy-models-commit" data-testid="models-commit">
               {hasUnsavedDraft ? <Badge tone="warning">待保存</Badge> : null}
+              {app === "codex" ? (
+                <ChangePlanReceipts
+                  active={active && modeView === "direct"}
+                  operation="codex_provider_upsert_and_switch"
+                />
+              ) : null}
               <Button
                 ref={saveButtonRef}
                 className="fy-control-button-primary fy-models-commit-button"

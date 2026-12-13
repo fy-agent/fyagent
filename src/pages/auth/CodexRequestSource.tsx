@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
+import { ChangePlanReceipts } from "../../shared/features/change-plans-ui/ChangePlanReceipts";
 import { ChangePlanWorkspace } from "../../shared/features/change-plans-ui/ChangePlanWorkspace";
 import { useProviderSummary } from "../../shared/features/queries";
 import {
@@ -44,6 +45,12 @@ export function CodexRequestSource({
         <InlineNotice tone="warning">
           无法读取 Codex 已保存配置。
           <Button onClick={() => void summary.refetch()}>重试读取配置</Button>
+          {!summary.data ? (
+            <ChangePlanReceipts
+              active={active}
+              operation="codex_provider_switch"
+            />
+          ) : null}
         </InlineNotice>
       ) : null}
       {summary.data ? (

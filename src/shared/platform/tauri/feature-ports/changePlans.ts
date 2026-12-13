@@ -8,6 +8,9 @@ import {
   parseChangeJobSnapshot,
   parseChangePlan,
   parseRecoverableChangeJobs,
+  parseChangePlanReceiptQuery,
+  parseChangePlanReceiptPage,
+  isChangePlanOpaqueId,
   type ChangePlan,
   type ChangePlanOperation,
   type ChangePlansPort,
@@ -17,12 +20,10 @@ import {
   assertHeaderDraft,
 } from "../../../features/provider-headers";
 
-const OPAQUE_ID = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u;
 const DIGEST = /^[0-9a-f]{64}$/u;
 
 function assertOpaqueId(value: string, label: string): string {
-  if (typeof value !== "string" || !OPAQUE_ID.test(value))
-    throw new Error(`${label} is invalid`);
+  if (!isChangePlanOpaqueId(value)) throw new Error(`${label} is invalid`);
   return value;
 }
 
@@ -223,5 +224,12 @@ export function createChangePlansPort(): ChangePlansPort {
       parseRecoverableChangeJobs(
         await invoke<unknown>("list_recoverable_change_jobs"),
       ),
+    readChangePlanReceipts: async (query) => {
+      const input = parseChangePlanReceiptQuery(query);
+      return parseChangePlanReceiptPage(
+        await invoke<unknown>("read_change_plan_receipts", { input }),
+        input,
+      );
+    },
   };
 }

@@ -390,6 +390,7 @@ export function createBrowserFeaturePorts(): FeaturePorts {
       cancelChangeJob: rejectNativeOnly,
       getChangeJob: rejectNativeOnly,
       listRecoverableChangeJobs: rejectNativeOnly,
+      readChangePlanReceipts: rejectNativeOnly,
     },
     changeSnapshots: createBrowserChangeSnapshotsPort(),
     externalAgents: {

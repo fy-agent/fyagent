@@ -13,6 +13,7 @@ import { useRecoverableChangeJobs } from "../queries";
 import type { ModelWriteTarget, ProviderSummaryMap } from "../models";
 import { Button } from "../../ui/Button";
 import { InlineNotice } from "../../ui/primitives";
+import { ChangePlanReceipts } from "./ChangePlanReceipts";
 import { ApplyWorkspace } from "./ApplyWorkspace";
 import { changePlanErrorCode, isActiveJobStatus } from "./changePlanErrors";
 import { useChangeJob } from "./useChangeJob";
@@ -121,7 +122,6 @@ export function ChangePlanWorkspace({
     [],
   );
   const recoverableJobs = useRecoverableChangeJobs(active);
-  const latestRecoverableJob = recoverableJobs.data?.[0] ?? null;
   const effectiveTargetId = targets.some((target) => target.id === targetId)
     ? targetId
     : (targets[0]?.id ?? "");
@@ -236,7 +236,10 @@ export function ChangePlanWorkspace({
 
   return (
     <section className="fy-source-switch" aria-label="切换已保存配置">
-      <h3>切换已保存配置</h3>
+      <div className="fy-source-switch-fields">
+        <h3>切换已保存配置</h3>
+        <ChangePlanReceipts active={active} operation="codex_provider_switch" />
+      </div>
       <p>选择 Codex 已保存的配置，检查后再切换。官方账号登录单独保留。</p>
       {(recoverableJobs.data?.length ?? 0) > 0 ? (
         <InlineNotice tone="warning">
@@ -245,25 +248,6 @@ export function ChangePlanWorkspace({
             已检查当前设置，不会自动重复修改。
           </p>
           <div className="fy-source-switch-notice-actions">
-            {latestRecoverableJob && !visibleJob ? (
-              <Button
-                disabled={busy || !active}
-                onClick={() => {
-                  if (busyRef.current || !active) return;
-                  requestRevision.current += 1;
-                  setPlan(null);
-                  setError(null);
-                  terminalSeen.current = isActiveJobStatus(
-                    latestRecoverableJob.status,
-                  )
-                    ? null
-                    : `${latestRecoverableJob.jobId}:${latestRecoverableJob.revision}`;
-                  setJob(latestRecoverableJob);
-                }}
-              >
-                查看上次进度
-              </Button>
-            ) : null}
             <Button
               disabled={busy || !active || recoverableJobs.isFetching}
               onClick={() => void recoverableJobs.refetch()}
@@ -312,12 +296,6 @@ export function ChangePlanWorkspace({
         </InlineNotice>
       )}
 
-      {admissionUnknown ? (
-        <InlineNotice tone="warning">
-          无法确认本次切换是否已开始，暂时停止后续更改。请重新打开 FyAgent
-          检查配置。
-        </InlineNotice>
-      ) : null}
       {(readError || settlementError || (error && job)) && !admissionUnknown ? (
         <InlineNotice tone="warning">
           <p>暂时无法确认当前配置。重新检查前不能继续切换。</p>
@@ -354,6 +332,11 @@ export function ChangePlanWorkspace({
 
       {visiblePlan || visibleJob || displayError ? (
         <ApplyWorkspace
+          offerReceiptLookup={
+            active &&
+            (admissionUnknown ||
+              !!(visibleJob && (readError || settlementError || error)))
+          }
           reconciliation={
             displayError || settlementError
               ? { status: "unconfirmed" }

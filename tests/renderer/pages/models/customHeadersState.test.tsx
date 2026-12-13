@@ -460,6 +460,16 @@ describe("#502 CodexHeaderSavePreview & CodexSavePlanWorkspace", () => {
     );
 
     expect(screen.getByText(/无法确认本次保存结果/)).toBeVisible();
+    const history = vi.fn(async () => ({ items: [], nextBeforePlanId: null }));
+    ports.changePlans.readChangePlanReceipts = history;
+    await user.click(screen.getByRole("button", { name: "查看本次结果" }));
+    expect(await screen.findByText(/暂未找到这次记录/)).toBeVisible();
+    expect(history).toHaveBeenCalledWith({
+      operation: "codex_provider_upsert_and_switch",
+      planId: changePlanUpsertWire.planId,
+    });
+    expect(onRecheck).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: "重新读取当前状态" }));
     expect(onRecheck).toHaveBeenCalledTimes(1);
   });

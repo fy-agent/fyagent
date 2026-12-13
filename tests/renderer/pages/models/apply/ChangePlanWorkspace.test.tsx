@@ -47,6 +47,7 @@ describe("Models Change Plan connection", () => {
         applyChangePlan: apply,
         cancelChangeJob: cancel,
         getChangeJob: get,
+        readChangePlanReceipts: vi.fn(),
         listRecoverableChangeJobs: list,
       },
     };
@@ -141,6 +142,7 @@ describe("Models Change Plan connection", () => {
         })),
         cancelChangeJob: vi.fn(),
         getChangeJob: get,
+        readChangePlanReceipts: vi.fn(),
         listRecoverableChangeJobs: vi.fn(async () => []),
       },
     };
@@ -207,6 +209,7 @@ describe("Models Change Plan connection", () => {
         applyChangePlan: vi.fn(),
         cancelChangeJob: vi.fn(),
         getChangeJob: vi.fn(),
+        readChangePlanReceipts: vi.fn(),
         listRecoverableChangeJobs: vi.fn(async () => []),
       },
     };
@@ -289,6 +292,16 @@ describe("Models Change Plan connection", () => {
         applyChangePlan: apply,
         cancelChangeJob: vi.fn(),
         getChangeJob: get,
+        readChangePlanReceipts: vi.fn(async () => ({
+          items: [
+            {
+              operation: "codex_provider_switch" as const,
+              targetProviderName: "Target A",
+              job: recoveredTerminal,
+            },
+          ],
+          nextBeforePlanId: null,
+        })),
         listRecoverableChangeJobs: list,
       },
     };
@@ -314,20 +327,23 @@ describe("Models Change Plan connection", () => {
     );
 
     const inspectButton = await screen.findByRole("button", {
-      name: "查看上次进度",
+      name: "查看切换记录",
     });
-    fireEvent.click(inspectButton);
-    expect(
-      await screen.findByRole("heading", { name: "配置已生效" }),
-    ).toBeVisible();
+    await act(async () => {
+      fireEvent.click(inspectButton);
+    });
+    expect(await screen.findByText("已核对本地配置")).toBeVisible();
     expect(apply).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(get).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "预览更改" }));
     fireEvent.click(await screen.findByRole("button", { name: "应用更改" }));
     await waitFor(() => expect(get).toHaveBeenCalledWith("job-recovered"));
     expect(apply).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("heading", { name: "配置已生效" })).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "已核对本地配置" }),
+    ).toBeVisible();
   });
 
   it("explains why preview is disabled when writeTargets is empty", () => {
