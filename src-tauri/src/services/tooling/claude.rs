@@ -49,6 +49,19 @@ impl ClaudeLifecycleError {
     }
 }
 
+pub(super) async fn locally_installed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(observe(), Ok(Some(_)))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_operation(fyagent_user_helper::GrokToolAction::Observe, None)
+            .await
+            .is_ok_and(|observed| observed.detected)
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) async fn version() -> ToolVersion {
     let observed = tokio::task::spawn_blocking(observe).await;
