@@ -3,10 +3,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ManagedAuthLoginMethod,
   ManagedAuthLoginSessionSnapshot,
+  ManagedAuthOverview,
   ManagedAuthPort,
   StartManagedAuthLoginRequest,
 } from "../../shared/features/managed-auth";
-import { managedAuthCommandErrorCopy } from "./presentation";
+import {
+  managedAuthCommandErrorCopy,
+  managedAuthReasonCopy,
+} from "./presentation";
 
 const POLL_INTERVAL_MS = 1_000;
 
@@ -25,6 +29,45 @@ function requestFromSnapshot(
     accountId:
       snapshot.purpose === "reauthenticate" ? snapshot.accountId : null,
   };
+}
+
+function sameLoginRequest(
+  left: StartManagedAuthLoginRequest,
+  right: StartManagedAuthLoginRequest,
+) {
+  return (
+    left.provider === right.provider &&
+    left.purpose === right.purpose &&
+    left.consumer === right.consumer &&
+    left.method === right.method &&
+    left.accountId === right.accountId
+  );
+}
+
+function matchesPendingStart(
+  session: ManagedAuthLoginSessionSnapshot,
+  request: StartManagedAuthLoginRequest,
+  overview: ManagedAuthOverview,
+) {
+  if (!sameLoginRequest(requestFromSnapshot(session), request)) return false;
+  if (
+    session.accountId !== null &&
+    !overview.accounts.some(
+      (account) =>
+        account.accountId === session.accountId &&
+        account.provider === request.provider,
+    )
+  ) {
+    return false;
+  }
+  if (session.connectionId === null) return true;
+  return overview.connections.some(
+    (slot) =>
+      slot.connectionId === session.connectionId &&
+      slot.consumer === request.consumer &&
+      slot.provider === request.provider &&
+      (request.accountId === null || slot.accountId === request.accountId),
+  );
 }
 
 function sameSessionSnapshot(
@@ -57,11 +100,15 @@ export function useManagedAuthLoginSession({
     useState<ManagedAuthLoginSessionSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [needsStartCheck, setNeedsStartCheck] = useState(false);
   const [pollGeneration, setPollGeneration] = useState(0);
   const snapshotRef = useRef<ManagedAuthLoginSessionSnapshot | null>(null);
   const terminalHandled = useRef<string | null>(null);
   const terminalSessionIds = useRef<Set<string>>(new Set());
   const lastRequest = useRef<StartManagedAuthLoginRequest | null>(null);
+  // A lost start reply may still have created a native session. Unlike the
+  // editable draft, this request survives closing the dialog until checked.
+  const uncheckedStart = useRef<StartManagedAuthLoginRequest | null>(null);
   const operationSeqRef = useRef(0);
   const readSeqRef = useRef(0);
   const inFlightReadRef = useRef<{
@@ -216,11 +263,22 @@ export function useManagedAuthLoginSession({
     [fetchSessionOnce],
   );
 
-  const start = useCallback(
+  // An empty read can authorize another start, but only while the dialog
+  // and its owning page are still current.
+  useEffect(() => {
+    return () => {
+      if (uncheckedStart.current) operationSeqRef.current += 1;
+    };
+  }, [active, port]);
+
+  const runStart = useCallback(
     async (
-      request: StartManagedAuthLoginRequest,
+      request: StartManagedAuthLoginRequest | null,
       options?: StartLoginOptions,
     ) => {
+      if (pendingOpsRef.current > 0) return null;
+      const pending = uncheckedStart.current;
+      if (!request && !pending) return null;
       const existing = snapshotRef.current;
       if (existing && !existing.terminal) {
         return refreshSession(existing.sessionId);
@@ -233,36 +291,58 @@ export function useManagedAuthLoginSession({
       }
       const capturedDraftGen = options?.draftGeneration;
       const opSeq = ++operationSeqRef.current;
+      const isCurrent = () =>
+        opSeq === operationSeqRef.current &&
+        (capturedDraftGen === undefined ||
+          capturedDraftGen === draftGenerationRef.current);
       pendingOpsRef.current += 1;
       setSubmitting(true);
       setError(null);
-      lastRequest.current = request;
+      if (request) lastRequest.current = request;
       terminalHandled.current = null;
       try {
+        if (pending) {
+          const overview = await port.getOverview();
+          if (!isCurrent()) return null;
+          const sessions = overview.activeSessions.filter(
+            (session) => !session.terminal,
+          );
+          if (sessions.length > 0) {
+            const matches = sessions.filter((session) =>
+              matchesPendingStart(session, pending, overview),
+            );
+            if (
+              matches.length !== 1 ||
+              (request && !sameLoginRequest(request, pending)) ||
+              !acceptSnapshot(matches[0], opSeq)
+            ) {
+              setError(managedAuthReasonCopy("operation_conflict"));
+              return null;
+            }
+            uncheckedStart.current = null;
+            return matches[0];
+          }
+          uncheckedStart.current = null;
+        }
+        // Opening the dialog only reconciles the old request. A fresh login
+        // still needs a user action, even after an authoritative empty read.
+        if (!request) return null;
         const next = await port.startLogin(request);
-        if (
-          capturedDraftGen !== undefined &&
-          capturedDraftGen !== draftGenerationRef.current &&
-          next.terminal
-        ) {
-          return null;
-        }
-        if (opSeq !== operationSeqRef.current && next.terminal) {
-          return null;
-        }
+        if (next.terminal && !isCurrent()) return null;
         // If backend created a real active session, adopt it even if dialog collapsed
         // so reopening recovers the same sessionId rather than starting a duplicate.
         acceptSnapshot(next, next.terminal ? opSeq : undefined);
         return next;
       } catch (cause) {
-        const staleDraft =
-          capturedDraftGen !== undefined &&
-          capturedDraftGen !== draftGenerationRef.current;
-        if (opSeq === operationSeqRef.current && !staleDraft) {
+        // A failed read must retain the original request even if the user
+        // has already selected a different provider in the new draft.
+        uncheckedStart.current ??= request;
+        if (isCurrent()) {
           setError(managedAuthCommandErrorCopy(cause));
         }
         return null;
       } finally {
+        setNeedsStartCheck(uncheckedStart.current !== null);
         pendingOpsRef.current = Math.max(0, pendingOpsRef.current - 1);
         if (pendingOpsRef.current === 0) {
           setSubmitting(false);
@@ -271,6 +351,13 @@ export function useManagedAuthLoginSession({
     },
     [acceptSnapshot, port, refreshSession],
   );
+
+  const start = useCallback(
+    (request: StartManagedAuthLoginRequest, options?: StartLoginOptions) =>
+      runStart(request, options),
+    [runStart],
+  );
+  const recoverPendingStart = useCallback(() => runStart(null), [runStart]);
 
   const resume = useCallback(
     (next: ManagedAuthLoginSessionSnapshot) => {
@@ -439,6 +526,8 @@ export function useManagedAuthLoginSession({
       error,
       submitting,
       busy: submitting || (snapshot !== null && !snapshot.terminal),
+      needsStartCheck,
+      recoverPendingStart,
       start,
       resume,
       refreshSession,
@@ -454,6 +543,8 @@ export function useManagedAuthLoginSession({
       cancel,
       error,
       invalidateDraft,
+      needsStartCheck,
+      recoverPendingStart,
       refreshSession,
       reopen,
       reset,

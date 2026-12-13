@@ -103,12 +103,14 @@ function ConnectionCard({
         provider.available &&
         provider.consumers.includes(connection.consumer),
     );
-  const visibleReasonCodes =
-    connection.accountId === null
-      ? connection.reasonCodes.filter(
-          (reason) => reason !== "native_projection_unavailable",
-        )
-      : connection.reasonCodes;
+  const visibleReasonCodes = connection.reasonCodes.filter(
+    (reason) =>
+      reason !== phase.explainedReason &&
+      !(
+        connection.accountId === null &&
+        reason === "native_projection_unavailable"
+      ),
+  );
 
   return (
     <article className="fy-auth-consumer-connection">
@@ -169,7 +171,7 @@ function ConnectionCard({
             )}
           </span>
         </DefinitionRow>
-        <DefinitionRow label="上次核验">
+        <DefinitionRow label="核验时间">
           {formatVerifiedAt(connection.checkedAt || lastVerifiedAt)}
         </DefinitionRow>
         {connection.officialSessionPreserved !== null ? (

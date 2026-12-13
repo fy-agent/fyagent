@@ -470,6 +470,7 @@ export function connectionPhaseCopy(
 ): {
   title: string;
   next: string;
+  explainedReason?: ManagedAuthReasonCode;
 } {
   const storeIssue = connection.reasonCodes.find((reason) =>
     reason.startsWith("opencode_store_"),
@@ -568,6 +569,7 @@ export function connectionPhaseCopy(
     }
     return {
       title: "已保存账号，暂不支持自动同步",
+      explainedReason: "native_projection_unavailable",
       next: `请在 ${name} 应用内完成官方登录；当前账号仅保存在 FyAgent 中。`,
     };
   }

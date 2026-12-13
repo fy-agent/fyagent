@@ -512,8 +512,11 @@ export function AuthPage() {
     resetLoginSessionRef.current = loginController.reset;
   }, [loginController.reset]);
   const resumableSession =
-    overviewQuery.data?.activeSessions.find((session) => !session.terminal) ??
-    null;
+    loginController.needsStartCheck || loginController.submitting
+      ? null
+      : (overviewQuery.data?.activeSessions.find(
+          (session) => !session.terminal,
+        ) ?? null);
   const resumeLoginSession = loginController.resume;
   const hasTrackedSession = loginController.snapshot !== null;
 
@@ -673,9 +676,7 @@ export function AuthPage() {
     const activeSession =
       (loginController.snapshot && !loginController.snapshot.terminal
         ? loginController.snapshot
-        : null) ??
-      overviewQuery.data?.activeSessions.find((session) => !session.terminal) ??
-      null;
+        : null) ?? resumableSession;
     if (activeSession) {
       loginOpenNonceRef.current += 1;
       loginOpenRef.current = true;
@@ -699,6 +700,19 @@ export function AuthPage() {
     setLoginConsumer(consumer);
     setLoginProvider(provider);
     setLoginOpen(true);
+    if (loginController.needsStartCheck) {
+      const nonce = loginOpenNonceRef.current;
+      void loginController.recoverPendingStart().then((session) => {
+        if (
+          !session ||
+          !mountedRef.current ||
+          nonce !== loginOpenNonceRef.current
+        )
+          return;
+        bindResumedIntent(session);
+        setLoginAccount(loginAccountRef.current);
+      });
+    }
   };
 
   const reopenActiveLoginDialog = () => {
@@ -978,7 +992,7 @@ export function AuthPage() {
             className="fy-auth-verified-at"
             data-testid="managed-auth-last-verified"
           >
-            上次核验：{formatVerifiedAt(lastVerifiedAt)}
+            核验时间：{formatVerifiedAt(lastVerifiedAt)}
           </span>
         </div>
       </div>
