@@ -31,6 +31,46 @@ thread_local! {
     static RESTORE_EXPECTED: RefCell<Option<HashMap<PathBuf, Option<String>>>> = const { RefCell::new(None) };
 }
 
+// An approval can narrow an existing writer to one reviewed input. Other
+// files still use their own verification and recovery rules. Unlike restore,
+// this scope also binds the live transaction engine's initial plan and replan.
+thread_local! {
+    static REVIEWED:RefCell<Option<(PathBuf,Option<String>)>>=const{RefCell::new(None)};
+}
+pub(crate) struct ReviewedFileScope(PhantomData<Rc<()>>);
+impl Drop for ReviewedFileScope {
+    fn drop(&mut self) {
+        REVIEWED.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+pub(crate) fn pin_reviewed_file(
+    path: &Path,
+    expected: Option<String>,
+) -> Result<ReviewedFileScope, AppError> {
+    let bytes = Zeroizing::new(read_user_file(path)?);
+    if digest(bytes.as_deref()) != expected {
+        return Err(failure("config_external_change"));
+    }
+    REVIEWED.with(|slot| {
+        let mut pinned = slot.borrow_mut();
+        if pinned.is_some() {
+            return Err(failure("config_review_already_active"));
+        }
+        *pinned = Some((path.to_owned(), expected));
+        Ok(ReviewedFileScope(PhantomData))
+    })
+}
+pub(crate) fn verify_reviewed_input(path: &Path, actual: Option<&str>) -> Result<(), AppError> {
+    REVIEWED.with(|slot| {
+        if let Some((file, expected)) = slot.borrow().as_ref() {
+            if file == path && expected.as_deref() != actual {
+                return Err(failure("config_external_change"));
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Restrict existing synchronous format writers to a domain-verified set of
 /// files/postimages. This adds no write authority: every actual write checks
 /// under WRITER, including later internal writes. Never cross an await.
@@ -356,6 +396,7 @@ pub(super) fn write_with(
     };
     let original = parent.identity(path)?;
     let before = Zeroizing::new(read_file(path, MAX_FILE_BYTES)?);
+    verify_reviewed_input(path, digest(before.as_deref()).as_deref())?;
     RESTORE_EXPECTED.with(|state| {
         if let Some(expected) = state.borrow().as_ref() {
             if expected.get(path) != Some(&digest(before.as_deref())) {
@@ -427,6 +468,13 @@ pub(super) fn write_with(
     parent.verify(directory)?;
     let after = read_file(path, MAX_FILE_BYTES).map(Zeroizing::new);
     if result.is_ok() && after.as_ref().is_ok_and(|after| after.as_deref() == bytes) {
+        REVIEWED.with(|slot| {
+            if let Some((file, expected)) = slot.borrow_mut().as_mut() {
+                if file == path {
+                    *expected = digest(bytes);
+                }
+            }
+        });
         RESTORE_EXPECTED.with(|state| {
             if let Some(expected) = state.borrow_mut().as_mut() {
                 expected.insert(path.to_path_buf(), digest(bytes));

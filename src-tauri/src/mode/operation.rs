@@ -79,6 +79,7 @@ pub fn run(
     let mut plans = Vec::with_capacity(changes.len());
     for change in changes {
         let planned = plan(&change.file, change.patch)?;
+        crate::config::verify_reviewed_input(&change.file.path, planned.pre.as_deref())?;
         if !planned.is_noop() {
             plans.push((planned, change.patch));
         }
@@ -156,7 +157,13 @@ pub fn run(
             }
 
             replans += 1;
-            if replans > MAX_REPLANS {
+            if replans > MAX_REPLANS
+                || crate::config::verify_reviewed_input(
+                    &current_planned.file.path,
+                    digest(current.as_deref()).as_deref(),
+                )
+                .is_err()
+            {
                 return Err(give_up_on_conflict(
                     store,
                     guard,
@@ -1126,6 +1133,28 @@ mod tests {
         assert_eq!(*pointer.borrow(), None);
         assert_eq!(state::pending(&fx.store, &fx.app).unwrap(), None);
         assert!(fx.temp_files().is_empty());
+    }
+
+    #[test]
+    fn codex515_reviewed_input_stops_at_the_last_publish_check_without_overwriting_an_edit() {
+        let fx = Fixture::new();
+        let pointer = RefCell::new(None);
+        let original = fs::read(&fx.a).unwrap();
+        let _scope = crate::config::pin_reviewed_file(&fx.a, digest(Some(&original))).unwrap();
+        let a = fx.a.clone();
+        let external = br#"{"key":"manual","note":true}"#;
+        failpoint::on_before_publish(Some(Box::new(move |index, _| {
+            if index == 0 {
+                fs::write(&a, external).unwrap();
+            }
+        })));
+        let result = switch(&fx, &pointer);
+        failpoint::on_before_publish(None);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&fx.a).unwrap(), external);
+        assert!(pointer.borrow().is_none());
+        assert!(fx.temp_files().is_empty());
+        assert!(state::pending(&fx.store, &fx.app).unwrap().is_none());
     }
 
     #[test]

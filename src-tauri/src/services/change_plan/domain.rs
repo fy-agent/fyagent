@@ -166,6 +166,7 @@ string_enum!(ChangePlanErrorCode {
     Expired,
     Consumed,
     Stale,
+    RepreviewRequired,
     PlanNotFound,
     JobNotFound,
     Internal

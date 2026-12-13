@@ -423,7 +423,12 @@ pub(crate) fn apply(
             {
                 return Err(Invalid);
             }
-            let (plan, draft) = ChangePlanService::codex_upsert_locked(state, provider, now)?;
+            let (plan, draft) = ChangePlanService::codex_upsert_locked(
+                state,
+                provider,
+                now,
+                CodexSwitchIntent::ReviewedRoute,
+            )?;
             (plan, Some(draft))
         }
     };

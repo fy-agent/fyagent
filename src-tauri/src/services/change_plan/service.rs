@@ -57,6 +57,7 @@ struct BaselineDigestInput<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CodexSwitchInspection {
+    review: Arc<super::codex_review::Review>,
     pub db_current_provider_id: Option<String>,
     pub device_current_provider_id: Option<String>,
     pub target: Provider,
@@ -358,6 +359,9 @@ impl ChangePlanService {
             target_projection_digest: inspection.target_projection_digest,
             contract_digest: CHANGE_PLAN_CONTRACT_VERSION.to_string(),
         };
+        if intent == CodexSwitchIntent::Provider {
+            inspection.review.register(&plan.public.plan_id)?;
+        }
         Ok(plan)
     }
 
@@ -451,7 +455,8 @@ impl ChangePlanService {
         }
 
         let _provider_guard = ProviderService::lock_provider_mutation(state, &AppType::Codex);
-        let (plan, provider) = Self::codex_upsert_locked(state, provider, now)?;
+        let (plan, provider) =
+            Self::codex_upsert_locked(state, provider, now, CodexSwitchIntent::Provider)?;
         state
             .db
             .insert_change_plan(&plan)
@@ -464,6 +469,7 @@ impl ChangePlanService {
         state: &AppState,
         provider: Provider,
         now: i64,
+        intent: CodexSwitchIntent,
     ) -> Result<(StoredChangePlan, Provider), ChangePlanErrorCode> {
         let existing_reserved_row = state
             .db
@@ -539,6 +545,9 @@ impl ChangePlanService {
                 CHANGE_PLAN_CONTRACT_VERSION.to_owned()
             },
         };
+        if intent == CodexSwitchIntent::Provider {
+            inspection.review.register(&plan.public.plan_id)?;
+        }
         Ok((plan, provider))
     }
 
@@ -947,6 +956,16 @@ impl ChangePlanService {
             Ok(observed) => observed,
             Err(error) => return Ok(ApplyChangePlanOutcome::rejected(error)),
         };
+        if approved.is_none() {
+            if let Err(code) = observed.review.check(plan_id) {
+                let code = if header_order && code == ChangePlanErrorCode::RepreviewRequired {
+                    ChangePlanErrorCode::Stale
+                } else {
+                    code
+                };
+                return Ok(ApplyChangePlanOutcome::rejected(code));
+            }
+        }
         let captured = adapter.snapshot(&observed);
         let expected = CodexSwitchSnapshot {
             baseline_digest: stored.public.baseline_digest.clone(),
@@ -1077,6 +1096,47 @@ impl ChangePlanService {
             &observer,
         )?;
 
+        // Admission and event delivery do not authorize a second file image.
+        // The palette has its own reviewed scope and separate exact-input check.
+        let pinned = if approved.is_none() {
+            match observed.review.pin() {
+                Ok(pin) => Some(pin),
+                Err(_) => {
+                    let reason = "interrupted_before_write";
+                    for kind in [ChangeStepKind::ManagedWrite, ChangeStepKind::Readback] {
+                        set_step(&mut job, kind, ChangeStepStatus::Skipped, reason);
+                    }
+                    set_step(
+                        &mut job,
+                        ChangeStepKind::Finalize,
+                        ChangeStepStatus::Succeeded,
+                        reason,
+                    );
+                    job.status = ChangeJobStatus::Failed;
+                    job.result_code = ChangeResultCode::InterruptedBeforeWrite;
+                    job.restart_requirement = RestartRequirement::NotRequired;
+                    job.recovery_state = RecoveryState::NotNeeded;
+                    job.diagnostic_code = Some(reason.to_owned());
+                    persist_transition(
+                        state,
+                        &mut job,
+                        ChangeStepKind::Finalize,
+                        reason,
+                        now,
+                        &observer,
+                    )?;
+                    execution.gate.mark_terminal();
+                    return Ok(ApplyChangePlanOutcome {
+                        kind: ChangeApplyOutcomeKind::Admitted,
+                        job: Some(job),
+                        error_code: None,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
         let _file_scope = crate::config::file_mutation_scope();
         let mut snapshot = crate::services::provider::snapshot::Capture::start(
             state,
@@ -1105,6 +1165,7 @@ impl ChangePlanService {
                 .map_err(|_| ChangePlanErrorCode::Internal)?;
         }
         let writer_result = adapter.managed_write();
+        drop(pinned);
         if writer_result.is_ok() {
             job.snapshot_id = snapshot
                 .finish(state)
@@ -2205,6 +2266,10 @@ pub(crate) fn inspect_codex_intended_provider(
         baseline_digest
     };
     Ok(CodexSwitchInspection {
+        review: super::codex_review::Review::capture(
+            &environment.live_settings,
+            &target_live_projection,
+        )?,
         db_current_provider_id,
         device_current_provider_id,
         target,
@@ -3312,6 +3377,78 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_ne!(result.job.unwrap().status, ChangeJobStatus::Succeeded);
+    }
+
+    #[test]
+    #[serial]
+    fn codex515_lost_private_review_cannot_admit_a_saved_switch() {
+        let (_home, _guard, db, state, _, target) = setup_switch_state();
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+        super::super::codex_review::forget(&plan.plan_id);
+        let result = ChangePlanService::apply_codex_switch_at_with_writer(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            101,
+            |_| -> Result<WriterReceipt, ()> { panic!("process evidence is gone") },
+        )
+        .unwrap();
+        assert_eq!(result.error_code, Some(ChangePlanErrorCode::Stale));
+        assert!(db
+            .get_change_job_by_plan_id(&plan.plan_id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn codex515_unrelated_edit_is_preserved_only_on_explicit_new_review() {
+        let (_home, _guard, db, state, _, target) = setup_switch_state();
+        let plan = ChangePlanService::plan_codex_switch_at(&state, &target.id, 100).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let extra = "\n# owned by the user\n[tui]\nspinner = 'dots'\n";
+        let changed = format!("{before}{extra}");
+        std::fs::write(&path, &changed).unwrap();
+        let reject = || {
+            ChangePlanService::apply_codex_switch_at_with_writer(
+                &state,
+                &plan.plan_id,
+                &plan.plan_digest,
+                101,
+                |_| -> Result<WriterReceipt, ()> { panic!("old approval was reused") },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            reject().error_code,
+            Some(ChangePlanErrorCode::RepreviewRequired)
+        );
+        assert!(std::fs::read_to_string(&path).unwrap() == changed);
+        assert!(db
+            .get_change_job_by_plan_id(&plan.plan_id)
+            .unwrap()
+            .is_none());
+        std::fs::write(&path, &before).unwrap();
+        assert_eq!(reject().error_code, Some(ChangePlanErrorCode::Stale));
+        std::fs::write(&path, changed).unwrap();
+        let fresh = ChangePlanService::plan_codex_switch_at(&state, &target.id, 102).unwrap();
+        assert_ne!(fresh.plan_id, plan.plan_id);
+        let applied = ChangePlanService::apply_codex_switch_at_with_writer(
+            &state,
+            &fresh.plan_id,
+            &fresh.plan_digest,
+            103,
+            |id| switch_test_target(&state, id),
+        )
+        .unwrap();
+        assert_eq!(applied.job.unwrap().status, ChangeJobStatus::Succeeded);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# owned by the user"));
+        assert_eq!(
+            written.parse::<toml::Value>().unwrap()["tui"]["spinner"].as_str(),
+            Some("dots")
+        );
     }
 
     #[test]
