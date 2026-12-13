@@ -290,7 +290,7 @@ describe("Codex external login changes", () => {
       ...connectionPreviewFixture(request),
       canApply: false,
       writeTargets: [],
-      reasonCodes: ["external_change_detected"],
+      reasonCodes: ["external_change_detected", "identity_mismatch"],
     }));
     await user.click(await findButton("采用外部登录"));
     expect(await screen.findByText(/在 Codex .*退出.*外部登录/)).toBeVisible();

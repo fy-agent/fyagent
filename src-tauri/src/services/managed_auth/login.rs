@@ -349,7 +349,10 @@ where
                     } else {
                         ManagedAuthMutationOutcome::Completed
                     },
-                    None,
+                    connection
+                        .credential_id
+                        .as_ref()
+                        .map(|_| ManagedAuthReasonCode::PartialCompletion),
                 ))
             }
             _ => Err(ManagedAuthErrorDto::from_reason(

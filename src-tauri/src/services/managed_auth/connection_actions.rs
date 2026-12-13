@@ -169,6 +169,11 @@ impl<B: SecretBackend + 'static> ManagedAuthService<B> {
             can_apply,
             reason_codes: if can_apply {
                 Vec::new()
+            } else if request.action == ManagedAuthConnectionAction::AdoptExternal {
+                vec![
+                    ManagedAuthReasonCode::ExternalChangeDetected,
+                    ManagedAuthReasonCode::IdentityMismatch,
+                ]
             } else {
                 vec![ManagedAuthReasonCode::ExternalChangeDetected]
             },

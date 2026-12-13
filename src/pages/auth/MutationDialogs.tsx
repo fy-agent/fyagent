@@ -313,8 +313,9 @@ function ConnectionActionDialogContent({
     failure === "codex_exit_required" ||
     reasons.includes("codex_exit_required");
   const externalLogin =
-    action === "reapply_account" &&
-    !preview.data?.canApply &&
+    (action === "reapply_account" ||
+      (action === "adopt_external" && reasons.includes("identity_mismatch"))) &&
+    preview.data?.canApply === false &&
     reasons.includes("external_change_detected");
   const drifted =
     !reviewing &&

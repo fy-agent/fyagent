@@ -87,7 +87,9 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 Reason::RefreshPaused
             }),
             Ok(GrantState::Exchanging(_)) => Some(Reason::RefreshOutcomeUnknown),
-            Ok(GrantState::Transferring(_)) => Some(Reason::OperationConflict),
+            Ok(GrantState::Transferring(_) | GrantState::CodexReserved(_)) => {
+                Some(Reason::OperationConflict)
+            }
             Err(ManagedAuthCoreError::SecretUnavailable) => Some(Reason::SecretUnavailable),
             _ => Some(Reason::RequiresReauth),
         }

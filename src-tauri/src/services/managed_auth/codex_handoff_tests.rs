@@ -1144,6 +1144,10 @@ fn codex_drift_reapply_requires_stopped_client_and_rechecks_both_sides() {
         .unwrap();
     assert_eq!(receipt.outcome, ManagedAuthMutationOutcome::Partial);
     assert!(receipt.wrote_auth);
+    let wire =
+        serde_json::to_value(f.service.mutation_result(receipt.outcome, receipt.reason)).unwrap();
+    assert_eq!(wire["outcome"], "partial");
+    assert_eq!(wire["reasonCode"], "partial_completion");
     assert_eq!(
         f.codex_connection().account_id.as_deref(),
         Some(f.outgoing.identity_id.as_str())
@@ -1507,6 +1511,11 @@ fn codex_drift_ambiguous_external_member_gives_blocked_preview_without_mutation(
         assert!(preview
             .reason_codes
             .contains(&ManagedAuthReasonCode::ExternalChangeDetected));
+        if !reapply {
+            assert!(preview
+                .reason_codes
+                .contains(&ManagedAuthReasonCode::IdentityMismatch));
+        }
         assert!(f
             .service
             .apply_connection_action(&request, Some(&preview.preview_id))
@@ -1521,4 +1530,35 @@ fn codex_drift_ambiguous_external_member_gives_blocked_preview_without_mutation(
             RefreshOwner::Fyagent
         );
     }
+}
+
+#[test]
+fn codex_handoff_lost_receipt_then_original_file_retries_retirement_without_reactivating_b() {
+    let f = Switch::new();
+    let path = auth_path_in(&f.service.codex_home());
+    let old = std::fs::read(&path).unwrap();
+    crate::services::managed_auth::consumers::codex::FAIL_AFTER_REPLACE.set(true);
+    assert!(f.switch().is_err());
+    assert!(std::fs::read(&path).unwrap() != old);
+    std::fs::write(&path, &old).unwrap();
+    f.inject(
+        "status ON managed_auth_credentials WHEN NEW.status='requires_reauth'",
+        "IGNORE",
+    );
+    assert!(f.service.recover_codex_handoff().is_err());
+    assert!(fence::require(&f.service.secrets, &f.target.credential, GrantState::Active).is_err());
+    f.db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER handoff_fault")
+        .unwrap();
+    f.service.recover_codex_handoff().unwrap();
+    f.service.recover_codex_handoff().unwrap();
+    assert!(std::fs::read(&path).unwrap() == old);
+    let a = f.credential(&f.outgoing);
+    assert_eq!(a.refresh_owner, RefreshOwner::CodexNative);
+    assert!(fence::require(&f.service.secrets, &a, GrantState::Active).is_ok());
+    let b = f.credential(&f.target.credential);
+    assert_eq!(b.status, CredentialStatus::RequiresReauth);
+    assert!(fence::require(&f.service.secrets, &b, GrantState::Suspended).is_ok());
 }

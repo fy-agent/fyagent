@@ -29,6 +29,8 @@ pub(crate) enum State {
     },
     Suspended,
     Deleted,
+    // Only the OS-owned reservation proves that Codex projection has not begun.
+    CodexReserved(Uuid),
     Transferring(Uuid),
     Replacing(Uuid),
 }
@@ -285,7 +287,7 @@ pub(crate) fn advance<B: SecretBackend>(
             if state == State::Deleted
                 && a.fingerprint == binding(subject)
                 && a.replacement.is_none()
-                && !matches!(a.state, State::Transferring(_)) => {}
+                && !matches!(a.state, State::Transferring(_) | State::CodexReserved(_)) => {}
         (None, Some(a))
             if allow_fresh_login
                 && state == State::Suspended
@@ -364,9 +366,8 @@ pub(crate) fn retire_orphaned_grant<B: SecretBackend>(
             }
             handles
         }
-        (State::Transferring(_) | State::Replacing(_), _, _) | (_, Some(_), _) => {
-            return Err(Error::Stale)
-        }
+        (State::Transferring(_) | State::CodexReserved(_) | State::Replacing(_), _, _)
+        | (_, Some(_), _) => return Err(Error::Stale),
         (_, None, Some(handle)) => vec![handle],
         (State::Deleted, None, None) => return Ok(()),
         (_, None, None) => return Err(Error::Conflict),
@@ -423,7 +424,7 @@ fn stage_successor<B: SecretBackend>(
         || old.replacement.is_some()
         || matches!(
             old.state,
-            State::Deleted | State::Transferring(_) | State::Replacing(_)
+            State::Deleted | State::Transferring(_) | State::CodexReserved(_) | State::Replacing(_)
         )
         || before.credential_id != next.credential_id
         || (before.secret_handle.secret_ref() == next.secret_handle.secret_ref()) != in_place

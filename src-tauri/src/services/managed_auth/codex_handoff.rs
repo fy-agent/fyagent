@@ -336,7 +336,11 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             let mut outcome = codex::project_under_guard(&home, subject, &document, expected)?;
             outcome.pending_restart = needs_restart();
             outcome.outcome = ManagedAuthMutationOutcome::Partial;
-            outcome.reason = outcome.pending_restart.then_some(Reason::PendingRestart);
+            outcome.reason = Some(if outcome.pending_restart {
+                Reason::PendingRestart
+            } else {
+                Reason::PartialCompletion
+            });
             self.repository
                 .upsert_connection(&Self::codex_binding(target, outcome.pending_restart))
                 .map_err(|_| UNKNOWN)?;
@@ -398,13 +402,21 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         }
         // Persist the exact pre-handoff lineage, independent of the journal
         // and SQLite. A restored intent cannot thaw a newer grant.
-        for c in std::iter::once(&target.credential).chain(outgoing) {
-            self.publish_grant_state(
-                c,
-                GrantState::Active,
-                GrantState::Transferring(intent.operation),
-            )
-            .map_err(|e| e.reason_code())?;
+        let pending = GrantState::Transferring(intent.operation);
+        let reserved = GrantState::CodexReserved(intent.operation);
+        self.publish_grant_state(
+            &target.credential,
+            GrantState::Active,
+            if outgoing.is_some() {
+                reserved
+            } else {
+                pending
+            },
+        )
+        .map_err(|e| e.reason_code())?;
+        if let Some(old) = outgoing {
+            self.publish_grant_state(old, GrantState::Active, pending)
+                .map_err(|e| e.reason_code())?;
         }
         let mut freeze = vec![(&target.credential, RefreshOwner::Unavailable)];
         if let Some(old) = outgoing {
@@ -446,6 +458,12 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         if self.codex_home() != home || target::identity(&home)? != intent.home {
             return Err(STALE);
         }
+        if outgoing.is_some() {
+            // Advance before the first native write. A lost acknowledgement
+            // can leave either preimage on disk even after B was consumed.
+            self.publish_grant_state(&target.credential, reserved, pending)
+                .map_err(|e| e.reason_code())?;
+        }
         let mut outcome = codex::project_under_guard(&home, subject, &document, expected)?;
         if !outcome.wrote_auth {
             return Err(STALE);
@@ -454,7 +472,11 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         // the first real request. Keep the operation partial until corroborated.
         outcome.outcome = ManagedAuthMutationOutcome::Partial;
         outcome.pending_restart = needs_restart();
-        outcome.reason = outcome.pending_restart.then_some(Reason::PendingRestart);
+        outcome.reason = Some(if outcome.pending_restart {
+            Reason::PendingRestart
+        } else {
+            Reason::PartialCompletion
+        });
         if (outgoing.is_some() || resolution.is_some()) && outcome.pending_restart {
             return Err(Reason::PendingRestart);
         }
@@ -548,7 +570,11 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         // login was never published: the client could already have used it
         // and restored the prior file (including the logged-out state).
         if recovery
-            && intent.outgoing.is_none()
+            && (intent.outgoing.is_none()
+                || rows.iter().any(|row| {
+                    row.credential.credential_id == intent.incoming.id
+                        && row.credential.status == CredentialStatus::RequiresReauth
+                }))
             && live.auth_revision == intent.before_auth
             && (live.config_revision == intent.before_config
                 || live.config_revision == intent.after_config)
@@ -618,6 +644,8 @@ impl<B: SecretBackend> ManagedAuthService<B> {
         let done = incoming.credential.refresh_owner == to
             && outgoing.is_none_or(|row| row.credential.refresh_owner == from);
         let pending = GrantState::Transferring(intent.operation);
+        let reserved = GrantState::CodexReserved(intent.operation);
+        let mut retire_incoming = false;
         let mut transitions = Vec::new();
         for (row, old, prior, final_owner) in
             std::iter::once((incoming, &intent.incoming, RefreshOwner::Fyagent, to)).chain(
@@ -638,8 +666,19 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             if done && fence::require(&self.secrets, &resolved, GrantState::Active).is_ok() {
                 continue;
             }
-            fence::require(&self.secrets, &previous, pending).map_err(|_| STALE)?;
-            transitions.push((previous, resolved));
+            let state = fence::read_state(&self.secrets, &previous).map_err(|_| STALE)?;
+            if unchanged && prior == RefreshOwner::Fyagent {
+                if state == pending || (done && state == GrantState::Suspended) {
+                    retire_incoming = true;
+                    continue;
+                }
+                if state != reserved {
+                    return Err(STALE);
+                }
+            } else if state != pending {
+                return Err(STALE);
+            }
+            transitions.push((previous, resolved, state));
         }
         if !done {
             if incoming.credential.refresh_owner != RefreshOwner::Unavailable
@@ -658,15 +697,24 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                 .transition_codex_owners(&changes, binding.as_ref())
                 .map_err(|e| e.reason_code())?;
         }
-        for (prior, resolved) in transitions {
+        for (prior, resolved, state) in transitions {
             fence::advance(
                 &self.secrets,
                 &resolved,
-                Some((&prior, pending)),
+                Some((&prior, state)),
                 GrantState::Active,
                 false,
             )
             .map_err(|e| e.reason_code())?;
+        }
+        if retire_incoming {
+            // Restore A first. B remains fenced throughout SQL publication,
+            // including a crash before its final requires_reauth write.
+            let current = self
+                .repository
+                .list_all_credentials()
+                .map_err(|_| UNKNOWN)?;
+            return self.retire_uncertain_projection(intent, &current, home, &live);
         }
         fs::remove_file(self.codex_intent_path()).map_err(|_| UNKNOWN)
     }

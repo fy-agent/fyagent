@@ -202,18 +202,19 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                     && r.credential.consumer == Some(ManagedAuthConsumer::Codex)
             })
         };
-        if let codex::CodexNativeAuthState::ChatGptKnown {
-            account_id, member, ..
-        } = &live.auth_state
-        {
-            if candidates().any(|row| {
-                row.identity.provider_subject == *account_id
-                    && (member.is_none()
-                        || codex::verified_member(&row.identity.provider_tenant).is_none())
-            }) {
-                return Err(STALE);
-            }
-        }
+        let ambiguous_member =
+            if let codex::CodexNativeAuthState::ChatGptKnown {
+                account_id, member, ..
+            } = &live.auth_state
+            {
+                candidates().any(|row| {
+                    row.identity.provider_subject == *account_id
+                        && (member.is_none()
+                            || codex::verified_member(&row.identity.provider_tenant).is_none())
+                })
+            } else {
+                false
+            };
         let previous = binding
             .as_ref()
             .and_then(|b| b.credential_id.as_ref())
@@ -264,7 +265,7 @@ impl<B: SecretBackend> ManagedAuthService<B> {
             .transpose()?;
         // Never overwrite another managed identity or guess who owns a second
         // copy. Ask the user to sign out in the external client first.
-        let blocked = selected.is_some() && candidates().any(is_live);
+        let blocked = ambiguous_member || (selected.is_some() && candidates().any(is_live));
         let proof = stable_revision(&[
             "codex-drift-v1",
             &physical,
