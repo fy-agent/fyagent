@@ -30,7 +30,7 @@ afterEach(() => {
   resetBulkAssignmentPendingLocks();
 });
 
-function setup(unavailable = false) {
+function setup(inbox: "unavailable" | "pending" | "empty" = "empty") {
   const ports = createBrowserFeaturePorts();
   mockReadiness(ports, { workbuddy: "installed", "claude-code": "installed" });
   const skill: InstalledSkill = {
@@ -49,7 +49,21 @@ function setup(unavailable = false) {
   const list = vi.fn<typeof ports.changeSnapshots.pendingAssignments>(
     async () => [],
   );
-  if (unavailable) list.mockRejectedValue(new Error("PRIVATE-SENTINEL"));
+  if (inbox === "unavailable")
+    list.mockRejectedValue(new Error("PRIVATE-SENTINEL"));
+  if (inbox === "pending")
+    list.mockResolvedValue([
+      {
+        operationId: "77777777-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+        targetId: "skill.bulk",
+        operations: [{ id: "beta", target: "codex", enabled: true }],
+        state: "pending_verification",
+        preconfigureOnly: false,
+        changedIndices: [],
+        missingCount: 0,
+        snapshotId: null,
+      },
+    ]);
   ports.skills.pickZip = vi.fn(async () => "/fixture/skill.zip");
   ports.skills.installFromZip = install;
   ports.skills.scanUnmanaged = vi.fn(async () => []);
@@ -121,8 +135,34 @@ it.each(["claude", "codex"] as const)(
   },
 );
 
+it("扫描期间再次读取分配结果失败，安装前暂停", async () => {
+  const { user, ports, list, install, start } = setup("pending");
+  const retry = await screen.findByRole("button", { name: "重新读取分配结果" });
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  ports.skills.scanUnmanaged = vi.fn(async () => {
+    await waiting;
+    return [];
+  });
+  await start();
+  expect(ports.skills.scanUnmanaged).toHaveBeenCalledTimes(1);
+  list.mockRejectedValueOnce(new Error("PRIVATE-SENTINEL"));
+  await user.click(retry);
+  await screen.findByText(/暂时无法读取上次的分配结果/);
+  release();
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "导入本地 Skill" }),
+    ).toBeEnabled(),
+  );
+  expect(install).not.toHaveBeenCalled();
+  expect(await screen.findByText(/请先核对.*分配结果/)).toBeVisible();
+});
+
 it("上次分配暂时无法核对时暂停 ZIP 安装", async () => {
-  const { user, ports, install } = setup(true);
+  const { user, ports, install } = setup("unavailable");
   await screen.findByText(/暂时无法读取上次的分配结果/);
   const zip = screen.getByRole("button", { name: "从 ZIP 安装" });
   expect(zip).toBeDisabled();

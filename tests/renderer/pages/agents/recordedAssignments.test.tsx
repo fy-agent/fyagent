@@ -27,6 +27,7 @@ import {
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
 import { mockReadiness } from "../mcp/assignmentReadiness";
+import { assignmentReceipt } from "./assignmentReceipt";
 
 afterEach(() => {
   cleanup();
@@ -80,14 +81,21 @@ function setup(kind: "mcp" | "skill") {
     assign,
   });
   const user = userEvent.setup();
-  const mount = async (agent: "codex" | "workbuddy" = "codex") => {
+  const renderSection = (agent: "codex" | "workbuddy") => {
     const Section = kind === "mcp" ? AgentMcpSection : AgentSkillsSection;
-    const entry = PRODUCT_DIRECTORY.find((item) => item.agentId === agent)!;
+    const entry =
+      agent === "workbuddy"
+        ? PRODUCT_DIRECTORY.find((item) => item.agentId === "workbuddy")!
+        : PRODUCT_DIRECTORY.find((item) => item.agentId === "codex")!;
     render(
       <FeatureProvider ports={ports}>
         <Section entry={entry} onOpenManagement={vi.fn()} />
       </FeatureProvider>,
     );
+    return entry;
+  };
+  const mount = async (agent: "codex" | "workbuddy" = "codex") => {
+    const entry = renderSection(agent);
     return screen.findByRole("switch", {
       name: "在 " + entry.displayName + " 中使用 样例",
     });
@@ -95,6 +103,7 @@ function setup(kind: "mcp" | "skill") {
   return {
     user,
     mount,
+    renderSection,
     ports,
     skill,
     server,
@@ -219,36 +228,48 @@ function setupWorkBuddy() {
   return { ...fixture, confirm, record };
 }
 
-it("WorkBuddy 启用 MCP 丢回执，原单确认后提示信任，重复读取不重复提示", async () => {
-  const { mount, user, pending, assign, record, confirm, deliver } =
-    setupWorkBuddy();
-  assign.mockImplementation(async (_, args) => {
-    pending.operationId = args.operationId!;
-    record();
-    throw new Error("PRIVATE-SENTINEL");
-  });
-  deliver.mockRejectedValueOnce(new Error("PRIVATE-DELIVERY"));
-  const toggle = await mount("workbuddy");
-  await user.click(toggle);
-  const read = () => screen.findByRole("button", { name: "重新读取分配结果" });
-  const retry = await read();
-  expect(toggle).toBeDisabled();
-  expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument();
-  confirm();
-  await user.click(retry);
-  await waitFor(() => expect(deliver).toHaveBeenCalledExactlyOnceWith(pending));
-  expect(toggle).toBeChecked();
-  expect(await screen.findByRole("dialog", trustDialog)).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "知道了" }));
-  await waitFor(() =>
-    expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument(),
-  );
-  await user.click(await read());
-  await waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
-  expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument();
-  expect(assign).toHaveBeenCalledTimes(1);
-  expect(document.body).not.toHaveTextContent("PRIVATE-");
-});
+it.each(["丢回执", "直接确认"])(
+  "WorkBuddy 启用 MCP %s，原单确认后提示信任，重复读取不重复提示",
+  async (reply) => {
+    const { mount, user, pending, assign, record, confirm, deliver } =
+      setupWorkBuddy();
+    assign.mockImplementation(async (_, args) => {
+      pending.operationId = args.operationId!;
+      record();
+      if (reply === "直接确认") {
+        confirm();
+        return assignmentReceipt(args);
+      }
+      throw new Error("PRIVATE-SENTINEL");
+    });
+    deliver.mockRejectedValueOnce(new Error("PRIVATE-DELIVERY"));
+    const toggle = await mount("workbuddy");
+    await user.click(toggle);
+    const read = () =>
+      screen.findByRole("button", { name: "重新读取分配结果" });
+    if (reply === "丢回执") {
+      const retry = await read();
+      expect(toggle).toBeDisabled();
+      expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument();
+      confirm();
+      await user.click(retry);
+    }
+    await waitFor(() =>
+      expect(deliver).toHaveBeenCalledExactlyOnceWith(pending),
+    );
+    expect(toggle).toBeChecked();
+    expect(await screen.findByRole("dialog", trustDialog)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "知道了" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument(),
+    );
+    await user.click(await read());
+    await waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument();
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(document.body).not.toHaveTextContent("PRIVATE-");
+  },
+);
 
 it.each([
   "启用",
@@ -260,8 +281,17 @@ it.each([
   "其他软件",
   "只改变了另一软件",
 ])("重开 WorkBuddy 只为实际已启用的 MCP 提示信任，%s", async (state) => {
-  const { mount, pending, server, ack, assign, confirm, record, deliver } =
-    setupWorkBuddy();
+  const {
+    renderSection,
+    user,
+    pending,
+    server,
+    ack,
+    assign,
+    confirm,
+    record,
+    deliver,
+  } = setupWorkBuddy();
   confirm();
   if (state === "停用") {
     pending.operations = [{ id: "alpha", target: "workbuddy", enabled: false }];
@@ -299,7 +329,7 @@ it.each([
     server.apps.codex = true;
   }
   record();
-  await mount("workbuddy");
+  renderSection("workbuddy");
   if (state === "未核实") {
     await screen.findByRole("button", { name: "重新读取分配结果" });
     expect(ack).not.toHaveBeenCalled();
@@ -307,10 +337,15 @@ it.each([
   } else {
     await waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
   }
-  if (state === "启用")
+  if (state === "启用") {
     expect(await screen.findByRole("dialog", trustDialog)).toBeVisible();
-  else
+    await user.click(screen.getByRole("button", { name: "知道了" }));
+    expect(
+      await screen.findByRole("switch", { name: "在 WorkBuddy 中使用 样例" }),
+    ).toBeChecked();
+  } else {
     expect(screen.queryByRole("dialog", trustDialog)).not.toBeInTheDocument();
+  }
   expect(assign).not.toHaveBeenCalled();
 });
 
