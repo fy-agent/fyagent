@@ -61,6 +61,13 @@ impl Proof {
         }
         let ids: Vec<_> = match receipt.target_id.as_str() {
             "mcp.bulk" | "mcp.toggle" => state.db.get_all_mcp_servers()?.into_keys().collect(),
+            // An unchanged target-directory Skill has no database row. Resolve
+            // only the recorded IDs from the same read-only list as the editor.
+            "skill.bulk" if !self.preferences => skill::SkillService::get_all_installed(&state.db)
+                .map_err(|_| invalid())?
+                .into_iter()
+                .map(|item| item.id)
+                .collect(),
             "skill.bulk" => state.db.get_all_installed_skills()?.into_keys().collect(),
             _ => return Err(invalid()),
         };
