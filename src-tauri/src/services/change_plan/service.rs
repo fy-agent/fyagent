@@ -5532,6 +5532,61 @@ args = ["also local"]
 
     #[test]
     #[serial]
+    fn truth515_header_approval_cannot_revive_after_external_edit() {
+        let (_home, _guard, _db, state, _current, _target) = setup_switch_state();
+        std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+        let mut intended = provider(QUICK_SETUP_CODEX_PROVIDER_ID, "Gateway", "gpt-upsert");
+        intended.category = Some("custom".to_owned());
+        let context = || {
+            HeaderContext::new("isolated-v1".into(), None)
+                .with_verifier(|_| Ok("isolated-v1".into()))
+        };
+        let draft = |secret: &str| {
+            json!({
+                "target":"codex","providerId":QUICK_SETUP_CODEX_PROVIDER_ID,"expectedVersion":0,
+                "rules":[
+                    {"id":"team","name":"X-Team-Id","source":{"kind":"literal","value":"team-a"}},
+                    {"id":"gateway","name":"X-Gateway-Auth","source":{"kind":"literal","value":secret},"userMarkedSensitive":false}
+                ]
+            })
+        };
+        let canary = "synthetic-header-fixture";
+        let plan = ChangePlanService::plan_codex_upsert_with_headers(
+            &state,
+            intended.clone(),
+            serde_json::from_value(draft(canary)).unwrap(),
+            context(),
+        )
+        .unwrap();
+        let preview = plan.request_header_preview.as_ref().unwrap();
+        assert_eq!(preview.plaintext.len(), 1);
+        assert_eq!(preview.plaintext[0].id, "gateway");
+        assert!(!serde_json::to_string(&plan).unwrap().contains(canary));
+        let op = uuid::Uuid::new_v4().to_string();
+        let apply = |secret: &str, confirmed: bool| {
+            let approval=serde_json::from_value(json!({"operationId":op,"previewId":preview.preview_id,
+                "draft":draft(secret),"plaintextConfirmedIds":if confirmed{vec!["gateway"]}else{vec![]},
+                "externalRedirectRiskConfirmed":confirmed})).unwrap();
+            ChangePlanService::with_header_approval(
+                &state,
+                &plan.plan_id,
+                &plan.plan_digest,
+                approval,
+                context(),
+                || panic!("a retired header approval reached the writer"),
+            )
+        };
+        let path = crate::codex_config::get_codex_config_path();
+        let before = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{before}\n# external edit\n")).unwrap();
+        assert_eq!(apply(canary, true).unwrap_err().code, HeaderCode::Stale);
+        std::fs::write(&path, &before).unwrap();
+        assert!(apply(canary, true).is_err());
+        assert!(Review::clone_draft(&plan.plan_id).unwrap().is_none());
+    }
+
+    #[test]
+    #[serial]
     fn headers_502_change_plan_admits_only_approved_rows_and_rejects_changed_values() {
         use crate::services::provider::headers;
         let (home, _guard, db, state, _current, _target) = setup_switch_state();
@@ -5953,6 +6008,95 @@ args = ["also local"]
         ] {
             assert!(!public.contains(secret), "{secret} leaked in public plan");
             assert!(!persisted.contains(secret), "{secret} leaked in sqlite");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn truth515_workbuddy_replacement_between_write_and_readback_cannot_report_applied() {
+        let (home, _guard, db, state, _, _) = setup_switch_state();
+        let plan =
+            ChangePlanService::plan_workbuddy_save(&state, workbuddy_save_request(None, None))
+                .unwrap();
+        let external = r#"{"models":[{"id":"external"}]}"#;
+        let changed = std::cell::Cell::new(false);
+        let outcome = ChangePlanService::apply_with_writers(
+            &state,
+            &plan.plan_id,
+            &plan.plan_digest,
+            |_| Err::<WriterReceipt, ()>(()),
+            |_| Err::<WriterReceipt, ()>(()),
+            write_workbuddy_save_locked,
+            |hint| {
+                let current = db.get_change_job(&hint.job_id).unwrap().unwrap();
+                if current.events.last().unwrap().phase == ChangeStepKind::Readback
+                    && !changed.replace(true)
+                {
+                    write_workbuddy_models(home.path(), external);
+                }
+            },
+        )
+        .unwrap();
+        assert!(changed.get());
+        let job = outcome.job.unwrap();
+        assert_eq!(job.status, ChangeJobStatus::Failed);
+        assert_eq!(job.recovery_state, RecoveryState::RecoveryRequired);
+        let later = ChangePlanService::get_job(&state, &job.job_id).unwrap();
+        assert_eq!(later.status, ChangeJobStatus::Failed);
+        assert_eq!(later.recovery_state, RecoveryState::RecoveryRequired);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".workbuddy/models.json")).unwrap(),
+            external
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn truth515_workbuddy_never_claims_external_writes_after_interruption() {
+        for fault in [
+            ChangeFaultPoint::BeforeManagedWrite,
+            ChangeFaultPoint::AfterManagedWriteBeforeRecord,
+        ] {
+            let (home, _guard, db, state, _, _) = setup_switch_state();
+            let plan =
+                ChangePlanService::plan_workbuddy_save(&state, workbuddy_save_request(None, None))
+                    .unwrap();
+            let calls = std::cell::Cell::new(0);
+            let result = ChangePlanService::apply_workbuddy_inner(
+                &state,
+                CodexApplyIdentity {
+                    plan_id: &plan.plan_id,
+                    plan_digest: &plan.plan_digest,
+                    now: chrono::Utc::now().timestamp(),
+                },
+                |request| {
+                    calls.set(calls.get() + 1);
+                    write_workbuddy_save_locked(request)
+                },
+                |_| {},
+                Some(fault),
+            );
+            assert!(result.is_err());
+            let started = fault == ChangeFaultPoint::AfterManagedWriteBeforeRecord;
+            assert_eq!(calls.get(), if started { 1 } else { 0 });
+            let external = r#"{"models":[{"id":"external"}]}"#;
+            write_workbuddy_models(home.path(), external);
+            let id = db
+                .get_change_job_by_plan_id(&plan.plan_id)
+                .unwrap()
+                .unwrap()
+                .job_id;
+            let job = ChangePlanService::get_job(&state, &id).unwrap();
+            assert_eq!(job.status, ChangeJobStatus::Failed);
+            if started {
+                assert_eq!(job.recovery_state, RecoveryState::RecoveryRequired);
+            } else {
+                assert_eq!(job.result_code, ChangeResultCode::InterruptedBeforeWrite);
+            }
+            assert_eq!(
+                std::fs::read_to_string(home.path().join(".workbuddy/models.json")).unwrap(),
+                external
+            );
         }
     }
 
