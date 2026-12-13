@@ -112,6 +112,19 @@ function verifiedReceipt(
   return r;
 }
 
+export async function lookupRecorded(
+  write: WriteRequest,
+  count: number,
+): Promise<Receipt> {
+  const raw = await invoke<unknown>("get_write_operation_receipt", {
+    operationId: write.operationId,
+  });
+  const result = verifiedReceipt(raw, write, count);
+  if (!result)
+    throw new Error("暂时无法核对更改结果，请先检查当前配置，避免重复提交");
+  return result;
+}
+
 // Only a read may follow an uncertain command. Never issue a new operation
 // or replay the mutation to discover whether the first one committed.
 export async function submitRecorded(
@@ -127,10 +140,7 @@ export async function submitRecorded(
   }
   if (!result || result.state === "pending_verification") {
     try {
-      const raw = await invoke<unknown>("get_write_operation_receipt", {
-        operationId: write.operationId,
-      });
-      result = verifiedReceipt(raw, write, count) ?? result;
+      result = await lookupRecorded(write, count);
     } catch {
       /* keep only the verified partial outcome */
     }
