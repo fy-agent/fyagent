@@ -127,6 +127,14 @@ fn headers_502_publication_failure_restores_the_ledger_and_file() {
     assert!(!crate::services::change_snapshot::FAIL_HEADER_PUBLICATION.replace(false));
     assert!(std::fs::read(path).unwrap() == before);
     assert!(summary(&state) == original);
+    let pending = db.list_recoverable_change_jobs().unwrap();
+    assert_eq!(pending.len(), 1);
+    let recovered = ChangePlanService::get_job(&state, &pending[0].job_id).unwrap();
+    assert_eq!(
+        recovered.recovery_state,
+        RecoveryState::RecoveryRequired,
+        "{recovered:?}"
+    );
 }
 
 #[test]
@@ -183,4 +191,38 @@ fn headers_502_user_confirmation_cannot_overwrite_external_or_reactivate_secrets
         }
         assert_eq!(summary(&state)["rules"][0]["source"]["value"], "team-b");
     }
+}
+
+#[test]
+#[serial]
+fn headers_502_legacy_snapshot_cannot_force_away_a_later_header() {
+    let (_home, _guard, db, state, current, _) = setup_switch_state();
+    db.ensure_route_incarnation().unwrap();
+    std::fs::create_dir_all(crate::config::get_app_config_dir()).unwrap();
+    let path = crate::codex_config::get_codex_config_path();
+    let old_id = {
+        let _scope = crate::config::file_mutation_scope();
+        let snapshot = crate::services::provider::snapshot::Capture::start(
+            &state,
+            "codex",
+            "model_save",
+            false,
+            None,
+            &[&current.id],
+            false,
+        )
+        .unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        crate::config::atomic_write(&path, format!("{original}\n# earlier change\n").as_bytes())
+            .unwrap();
+        snapshot.finish(&state).unwrap().unwrap()
+    };
+    save_team_header(&state, 0, "team-a");
+    let owner = crate::services::provider::snapshot::ProviderDomain(&state);
+    let before = std::fs::read(&path).unwrap();
+    let refused = crate::services::change_snapshot::undo(&old_id, false, None, &owner).unwrap();
+    assert_eq!(refused.status, "conflict");
+    let forced = crate::services::change_snapshot::undo(&old_id, true, None, &owner).unwrap();
+    assert_eq!(forced.status, "conflict");
+    assert!(std::fs::read(&path).unwrap() == before);
 }
