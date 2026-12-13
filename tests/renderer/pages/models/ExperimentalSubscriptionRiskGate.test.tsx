@@ -292,6 +292,7 @@ describe("Experimental subscription billing identity helpers and fail-closed ris
       name: "实验性订阅 · 风险确认",
     });
     expect(dialog).toHaveTextContent("工作区与成员标识未识别");
+    expect(dialog).toHaveTextContent(/换用其他账号.*立即暂停.*取消后续配置.*不会自动恢复/);
     expect(dialog).toHaveTextContent(/账号与认证/);
     expect(dialog).not.toHaveTextContent("person@example.com");
     expect(within(dialog).getByRole("checkbox")).toBeDisabled();

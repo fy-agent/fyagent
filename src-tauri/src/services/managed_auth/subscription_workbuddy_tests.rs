@@ -1933,3 +1933,39 @@ fn gate507_legacy_opencode_exit_keeps_the_workbuddy_listener_running() {
         "a different application lost the shared listener"
     );
 }
+
+#[test]
+#[serial]
+fn gate507_mode_exit_keeps_workbuddy_listening() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    let (_home, _guard, state, auth) = open_fixture();
+    state.db.create_change_plan_tables_for_tests().unwrap();
+    let _auth = AuthGuard::arm(auth.clone());
+    let selected = seed_provider(&auth, "selected", ManagedAuthProvider::Xai);
+    rt.block_on(listen_loopback(&state, 0));
+    rt.block_on(publish_probe(&state, &auth, &selected.identity_id));
+    let app = AppType::Claude;
+    let provider = crate::provider::Provider::with_id(
+        "ordinary".into(),
+        "Ordinary".into(),
+        json!({"env":{"ANTHROPIC_BASE_URL":"https://fixture.invalid",
+            "ANTHROPIC_AUTH_TOKEN":"fixture","ANTHROPIC_MODEL":"claude-sonnet-4-6"}}),
+        None,
+    );
+    state.db.save_provider(app.as_str(), &provider).unwrap();
+    state
+        .db
+        .set_current_provider(app.as_str(), &provider.id)
+        .unwrap();
+    crate::settings::set_current_provider(&app, Some(&provider.id)).unwrap();
+    rt.block_on(crate::mode::controller::enter(&state, &app, false))
+        .unwrap();
+    rt.block_on(crate::mode::controller::exit(&state, &app))
+        .unwrap();
+    let running = rt.block_on(state.proxy_service.is_running());
+    if running {
+        rt.block_on(state.proxy_service.stop()).unwrap();
+    }
+    assert!(running, "a mode change stopped WorkBuddy");
+}

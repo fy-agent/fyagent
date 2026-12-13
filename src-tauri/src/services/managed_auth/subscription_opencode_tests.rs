@@ -91,6 +91,13 @@ fn subscription_opencode_snapshot_undo_restores_native_selection_and_listener() 
     let bound = bind();
     assert!(runtime.block_on(state.proxy_service.is_running()));
     assert!(bind().snapshot_id.is_none());
+    runtime
+        .block_on(crate::mode::controller::exit(&state, &AppType::Claude))
+        .unwrap();
+    assert!(
+        runtime.block_on(state.proxy_service.is_running()),
+        "a mode change stopped OpenCode"
+    );
     let undo = crate::services::change_snapshot::undo(
         bound.snapshot_id.as_deref().unwrap(),
         false,

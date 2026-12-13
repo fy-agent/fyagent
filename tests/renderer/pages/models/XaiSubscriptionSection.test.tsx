@@ -927,7 +927,7 @@ describe("Managed subscription selection and experimental gate (#507)", () => {
     await user.click(
       screen.getByRole("button", { name: "保存 Codex 订阅配置" }),
     );
-    expect(await screen.findByText(/当前请求来源尚未切换/)).toBeVisible();
+    expect(await screen.findByText(/尚未启用新配置.*原订阅转发可能已暂停/)).toBeVisible();
     expect(ports.providers.bindManagedProxy).toHaveBeenCalledWith({
       app: "codex",
       accountId: XAI_ACCOUNT_ID,
