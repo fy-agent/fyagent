@@ -373,3 +373,27 @@ fn wrong_route_field_types_make_actual_files_unreadable() {
         assert_eq!(fs::read_to_string(&path).unwrap(), content);
     }
 }
+
+#[test]
+#[serial]
+fn recovery500_requires_the_reviewed_settings_even_when_the_projected_model_is_unchanged() {
+    let (_home, _guard, path, db) = setup();
+    let missing = read_summary(&db);
+    write(&path, "model = 'example'\nexample_option = 1\n");
+    let first = read_summary(&db);
+    let revision = first["recoveryRevision"]
+        .as_str()
+        .expect("readable revision");
+    assert!(revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(read_summary(&db)["recoveryRevision"], revision);
+    assert_ne!(missing["recoveryRevision"], revision);
+    write(&path, "model = 'example'\nexample_option = 2\n");
+    let changed = read_summary(&db);
+    assert_eq!(changed["live"], first["live"]);
+    assert_ne!(changed["recoveryRevision"], revision);
+    assert!(!changed.to_string().contains("example_option"));
+    write(&path, "model = [");
+    let unreadable = read_summary(&db);
+    assert_eq!(unreadable["live"]["state"], "unreadable");
+    assert!(unreadable.get("recoveryRevision").is_none());
+}

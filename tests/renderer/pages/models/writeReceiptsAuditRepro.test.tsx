@@ -980,6 +980,59 @@ describe("#500 independent review audit reproductions", () => {
     },
   );
 
+  it.each(["invalid", "diverged", "unchanged"] as const)(
+    "rereads a reviewed OMP revision before batch recovery when the file is %s",
+    async (state) => {
+      const user = userEvent.setup();
+      const ports = createBrowserFeaturePorts();
+      const modelRead = vi.fn(async () => makeOmpRead());
+      ports.ompModels.readConfig = modelRead;
+      const release = vi.fn();
+      const blocked = {
+        omp: {
+          target: "omp",
+          outcome: "rollback_failed",
+          beforeRevision: "not-the-actual-file",
+        },
+      } as const;
+      render(
+        <MemoryRouter>
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer
+              open
+              onOpenChange={vi.fn()}
+              blockedTargets={blocked}
+              onRecoverTargets={release}
+            />
+          </FeatureProvider>
+        </MemoryRouter>,
+      );
+      await user.click(await screen.findByRole("button", { name: "重新检查" }));
+      const approve = await screen.findByRole("button", {
+        name: /已核对.*解除限制/,
+      });
+      const reads = modelRead.mock.calls.length;
+      if (state === "invalid")
+        modelRead.mockResolvedValue(
+          makeOmpRead({ modelsFileStatus: "invalidYaml" }),
+        );
+      if (state === "diverged")
+        modelRead.mockResolvedValue(
+          makeOmpRead({ modelsRevision: "external-edit" }),
+        );
+      await user.click(approve);
+      expect(modelRead.mock.calls.length).toBeGreaterThan(reads);
+      if (state === "unchanged") {
+        await waitFor(() => expect(release).toHaveBeenCalledWith(["omp"]));
+      } else {
+        expect(release).not.toHaveBeenCalled();
+        expect(
+          screen.queryByRole("button", { name: /已核对.*解除限制/ }),
+        ).toBeNull();
+      }
+    },
+  );
+
   it("[Issue #8] OmpModelsPanel exposes recovery entry on rollback_failed and does NOT clear block when recheck reads a divergent partial file", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
