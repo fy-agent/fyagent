@@ -21,6 +21,26 @@ import type {
   SavedModelProbeResult,
 } from "@/shared/features/types";
 import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+import { readinessFixture } from "../mcp/assignmentReadiness";
+
+function stubAllInstalledReadiness(
+  ports: ReturnType<typeof createBrowserFeaturePorts>,
+) {
+  ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+    readinessFixture(agentId, "installed"),
+  );
+}
+
+async function selectCloneTargets(
+  user: ReturnType<typeof userEvent.setup>,
+  labels: readonly string[],
+) {
+  for (const label of labels) {
+    const checkbox = screen.getByRole("checkbox", { name: label });
+    await waitFor(() => expect(checkbox).toBeEnabled());
+    await user.click(checkbox);
+  }
+}
 
 function createSampleOverview(): ModelHealthOverview {
   return {
@@ -236,6 +256,7 @@ describe("ModelHealthDialog", () => {
   it("previews cross-app clone, requires re-preview and fresh confirmation for failed targets only, shows preview changes, and never claims readback as adopted", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
     ports.providers.getModelHealthOverview = vi.fn(async () =>
       createSampleOverview(),
     );
@@ -300,8 +321,8 @@ describe("ModelHealthDialog", () => {
       within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
     );
 
-    // Unconfigured non-opt-in target (workbuddy) is pre-selected by default; grokbuild is opt-in.
-    await user.click(screen.getByRole("checkbox", { name: "Grok Build" }));
+    // Clone destinations are never pre-checked; user explicitly selects installed targets.
+    await selectCloneTargets(user, ["WorkBuddy", "Grok Build"]);
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
     expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
     expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledWith(
@@ -777,6 +798,7 @@ describe("ModelHealthDialog", () => {
   it("never offers retry when all failed outcomes have unknown or missing receipts", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
     ports.providers.getModelHealthOverview = vi.fn(async () =>
       createSampleOverview(),
     );
@@ -821,7 +843,7 @@ describe("ModelHealthDialog", () => {
     await user.click(
       within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
     );
-    await user.click(screen.getByRole("checkbox", { name: "Grok Build" }));
+    await selectCloneTargets(user, ["WorkBuddy", "Grok Build"]);
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
     await screen.findByText("即将改动的配置文件");
     await user.click(
@@ -841,6 +863,7 @@ describe("ModelHealthDialog", () => {
   it("invalidates stale confirmations across target, source, and overview/preview changes, and discards late preview responses", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
     let overviewTick = 0;
     ports.providers.getModelHealthOverview = vi.fn(async () => {
       overviewTick += 1;
@@ -901,7 +924,7 @@ describe("ModelHealthDialog", () => {
     await user.click(
       within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
     );
-    await user.click(screen.getByRole("checkbox", { name: "Grok Build" }));
+    await selectCloneTargets(user, ["WorkBuddy", "Grok Build"]);
 
     // Preview #1 stays pending (slow response for ["workbuddy", "grokbuild"])
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
@@ -1000,6 +1023,7 @@ describe("ModelHealthDialog", () => {
   it("rejects unexpected extra targets in retry preview, discards in-flight preview on overview drift, and blocks retry on contradictory receipts", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
     let overviewRev = 1;
     ports.providers.getModelHealthOverview = vi.fn(async () => {
       const base = createSampleOverview();
@@ -1095,7 +1119,7 @@ describe("ModelHealthDialog", () => {
     await user.click(
       within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
     );
-    await user.click(screen.getByRole("checkbox", { name: "Grok Build" }));
+    await selectCloneTargets(user, ["WorkBuddy", "Grok Build"]);
 
     // 1. Overview refetches while Preview #1 is in flight -> Preview #1 MUST be discarded on arrival
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
@@ -1161,6 +1185,7 @@ describe("ModelHealthDialog", () => {
   it("never exposes raw exception text or secret tokens in probe failures or preview warnings", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
     ports.providers.getModelHealthOverview = vi.fn(async () =>
       createSampleOverview(),
     );
@@ -1191,6 +1216,7 @@ describe("ModelHealthDialog", () => {
     await user.click(
       within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
     );
+    await selectCloneTargets(user, ["WorkBuddy"]);
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
     expect(await screen.findByText("即将改动的配置文件")).toBeVisible();
     expect(document.body.textContent).not.toContain(
@@ -1201,6 +1227,7 @@ describe("ModelHealthDialog", () => {
   it("blocks clone write when preview has custom header blockers or rows, shows source/target review without raw enums or secrets, and keeps empty headers unchanged", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
     ports.providers.getModelHealthOverview = vi.fn(async () =>
       createSampleOverview(),
     );
@@ -1284,6 +1311,7 @@ describe("ModelHealthDialog", () => {
     await user.click(
       within(codexRow).getByRole("button", { name: "克隆到其他端" }),
     );
+    await selectCloneTargets(user, ["WorkBuddy"]);
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
 
     const headerSection = await screen.findByRole("region", {
@@ -1341,6 +1369,7 @@ describe("ModelHealthDialog", () => {
   it("enforces clone previewId across missing id, expired preview, duplicate submit, and late response without reusing or auto-resending", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
     ports.providers.getModelHealthOverview = vi.fn(async () =>
       createSampleOverview(),
     );
@@ -1412,6 +1441,7 @@ describe("ModelHealthDialog", () => {
     await user.click(
       within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
     );
+    await selectCloneTargets(user, ["WorkBuddy"]);
 
     // Step 1: Missing previewId -> error shown, confirm button absent, no auto-resend
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
@@ -1528,6 +1558,7 @@ describe("ModelHealthDialog", () => {
   it("handles preview_stale receipt and source switches without reusing previewId or auto-confirming", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
     ports.providers.getModelHealthOverview = vi.fn(async () =>
       createSampleOverview(),
     );
@@ -1592,6 +1623,7 @@ describe("ModelHealthDialog", () => {
     );
 
     // 1. Preview from Claude (#1), then switch source to Codex -> preview #1 MUST be discarded
+    await selectCloneTargets(user, ["WorkBuddy"]);
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
     await screen.findByText("即将改动的配置文件");
     await user.click(screen.getByRole("button", { name: "返回总览" }));
@@ -1604,6 +1636,7 @@ describe("ModelHealthDialog", () => {
     ).not.toBeInTheDocument();
 
     // 2. Preview from Codex (#2) -> apply returns preview_stale -> NO auto-repreview, NO auto-apply
+    await selectCloneTargets(user, ["WorkBuddy"]);
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
     await screen.findByText("即将改动的配置文件");
     await user.click(

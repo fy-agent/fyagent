@@ -1,10 +1,11 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   BATCH_CONFIGURABLE_TARGETS,
   type SaveCustomGatewayTemplateRequest,
 } from "../../domain/configuration/presets/desktopPresetTemplates";
+import type { AgentInstallReadiness } from "../../shared/features/agent-install-readiness";
 import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import {
   computeHeaderProjectionDigest,
@@ -41,7 +42,18 @@ import {
   sanitizeUrlForDisplay,
 } from "./cloneFieldPlan";
 import { ModelClonePreview } from "./ModelClonePreview";
+import {
+  filterEligibleCloneDestinations,
+  formatHealthOutcomeDisplay,
+  hasIneligibleCloneTargets,
+  isReadinessQueryStateEligible,
+} from "./ModelCloneReadiness";
 import { formatSavedProbeFailureMessage } from "./probePresentation";
+import {
+  BATCH_TARGET_AGENT_ID,
+  evaluateTargetInstallReadiness,
+  type TargetInstallReadinessView,
+} from "./SourceSetupDialog";
 import {
   describeBatchTargetOutcome,
   mergeBatchOutcomes,
@@ -195,10 +207,11 @@ interface LastAppliedPreview {
 function buildCloneSignature(
   source: BatchSetupTargetId | null,
   destinations: readonly BatchSetupTargetId[],
+  selectionRevision: number,
   modelOverride: string,
   claudeUrlOverride: string,
 ): string {
-  return `${source ?? ""}::${destinations.join(",")}::${modelOverride.trim()}::${claudeUrlOverride.trim()}`;
+  return `${source ?? ""}::${selectionRevision}::${destinations.join(",")}::${modelOverride.trim()}::${claudeUrlOverride.trim()}`;
 }
 
 function buildRotateSignature(
@@ -237,37 +250,6 @@ function isSafeRetryableOutcome(view: BatchTargetOutcomeView): boolean {
     view.effectiveOutcome === "not_written" ||
     view.effectiveOutcome === "rollback_verified"
   );
-}
-
-function formatHealthOutcomeDisplay(
-  outcome: BatchTargetOutcome,
-  view: BatchTargetOutcomeView,
-): {
-  readonly badgeTone: "accent" | "warning";
-  readonly badgeLabel: string;
-  readonly summary: string;
-} {
-  if (view.confirmed) {
-    if (outcome.receipt?.outcome === "confirmed") {
-      return {
-        badgeTone: "accent",
-        badgeLabel: "已写回（读回一致）",
-        summary:
-          "配置文件已写入且读回内容一致，尚不代表目标软件已真实采用；请重启或在目标软件中新建会话验证。",
-      };
-    }
-    return {
-      badgeTone: "warning",
-      badgeLabel: "已写入，仍需核对",
-      summary:
-        "写入后未能核对文件内容，也无法确认目标软件是否已采用。请核对配置文件并在目标软件中新建会话验证。",
-    };
-  }
-  return {
-    badgeTone: view.badgeTone,
-    badgeLabel: view.badgeLabel,
-    summary: view.summary,
-  };
 }
 
 function synthesizeUnknownOutcomes(
@@ -314,7 +296,39 @@ export function ModelHealthDialog({
     enabled: open,
   });
 
+  const readinessQueries = useQueries({
+    queries: BATCH_CONFIGURABLE_TARGETS.map((item) => {
+      const agentId = BATCH_TARGET_AGENT_ID[item.id];
+      return {
+        queryKey: featureKeys.agentInstallReadiness(agentId),
+        queryFn: () => ports.agentInstallReadiness.get(agentId),
+        enabled: open,
+        retry: false,
+      };
+    }),
+  });
+
+  const readinessByTarget = useMemo(() => {
+    const entries = BATCH_CONFIGURABLE_TARGETS.map((item, index) => {
+      const query = readinessQueries[index];
+      const agentId = BATCH_TARGET_AGENT_ID[item.id];
+      return [
+        item.id,
+        evaluateTargetInstallReadiness(agentId, {
+          isPending: query?.isPending ?? true,
+          isError: query?.isError ?? false,
+          data: query?.data,
+        }),
+      ] as const;
+    });
+    return Object.fromEntries(entries) as Record<
+      BatchSetupTargetId,
+      TargetInstallReadinessView
+    >;
+  }, [readinessQueries]);
+
   const [view, setView] = useState<DialogView>("overview");
+  const [previousOpen, setPreviousOpen] = useState(open);
   const [confirmingProbeAll, setConfirmingProbeAll] = useState(false);
   const [confirmedPreviewKey, setConfirmedPreviewKey] = useState<string | null>(
     null,
@@ -332,9 +346,11 @@ export function ModelHealthDialog({
   const [cloneSource, setCloneSource] = useState<BatchSetupTargetId | null>(
     null,
   );
+  // Never pre-check clone destinations; users must explicitly select confirmed installed targets.
   const [cloneDestinations, setCloneDestinations] = useState<
     BatchSetupTargetId[]
   >([]);
+  const [cloneSelectionRevision, setCloneSelectionRevision] = useState(0);
   const [cloneModelOverride, setCloneModelOverride] = useState("");
   const [cloneClaudeUrlOverride, setCloneClaudeUrlOverride] = useState("");
 
@@ -361,9 +377,36 @@ export function ModelHealthDialog({
   const activePreviewGenRef = useRef<number | null>(null);
   const sessionGenRef = useRef(0);
   const consumedClonePreviewIdsRef = useRef<Set<string>>(new Set());
+  const lastActiveClonePreviewIdRef = useRef<string | null>(null);
   const lastAppliedPreviewRef = useRef<LastAppliedPreview | null>(null);
   const writeLockRef = useRef(false);
   const mountedRef = useRef(true);
+
+  if (previousOpen !== open) {
+    setPreviousOpen(open);
+    if (!open) {
+      setCloneSource(null);
+      setCloneDestinations([]);
+      setCloneSelectionRevision((value) => value + 1);
+      setCloneModelOverride("");
+      setCloneClaudeUrlOverride("");
+      setRotateApiKey("");
+      setRotateKeyRevision((value) => value + 1);
+      setView("overview");
+      setPreviewBusy(false);
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setConfirmingProbeAll(false);
+      setError(null);
+      setOutcomes((prev) => {
+        if (!prev) return null;
+        const unresolved = prev.filter(
+          (item) => describeBatchTargetOutcome(item).blocksRetry,
+        );
+        return unresolved.length > 0 ? unresolved : null;
+      });
+    }
+  }
 
   const writing = applying || recheckBusy;
   const busy = previewBusy || writing;
@@ -434,9 +477,59 @@ export function ModelHealthDialog({
     [targets, cloneSource],
   );
 
+  // Readiness can change independently of disabled controls. A failed or
+  // delayed install check must drop affected selections and invalidate any
+  // in-flight or active preview ticket without restoring them on reinstall.
+  const eligibleSelectedDestinations = filterEligibleCloneDestinations(
+    cloneDestinations,
+    cloneSource,
+    readinessByTarget,
+  );
+  const hasIneligibleCloneSelection =
+    eligibleSelectedDestinations.length !== cloneDestinations.length;
+  const hasIneligibleClonePreview =
+    previewState?.view === "clone" &&
+    hasIneligibleCloneTargets(
+      previewState.targets,
+      cloneSource,
+      readinessByTarget,
+    );
+  if (hasIneligibleCloneSelection || hasIneligibleClonePreview) {
+    if (hasIneligibleCloneSelection) {
+      setCloneDestinations(eligibleSelectedDestinations);
+    }
+    setCloneSelectionRevision((value) => value + 1);
+    setPreviewBusy(false);
+    setPreviewState(null);
+    setConfirmedPreviewKey(null);
+  }
+
+  const cloneCandidateTargets = useMemo(
+    () => BATCH_CONFIGURABLE_TARGETS.filter((item) => item.id !== cloneSource),
+    [cloneSource],
+  );
+  const anyCloneTargetChecking = cloneCandidateTargets.some(
+    (item) => readinessByTarget[item.id].status === "checking",
+  );
+  const eligibleCloneTargetCount = cloneCandidateTargets.filter(
+    (item) =>
+      readinessByTarget[item.id].eligible && !effectiveBlockedTargets[item.id],
+  ).length;
+
   const activeCloneDestinations = useMemo(
-    () => cloneDestinations.filter((id) => !effectiveBlockedTargets[id]),
-    [cloneDestinations, effectiveBlockedTargets],
+    () =>
+      filterEligibleCloneDestinations(
+        cloneDestinations,
+        cloneSource,
+        readinessByTarget,
+        effectiveBlockedTargets,
+      ),
+    [
+      cloneDestinations,
+      cloneSource,
+      readinessByTarget,
+      effectiveBlockedTargets,
+    ],
   );
   const activeRotateTargets = useMemo(
     () => rotateTargets.filter((id) => !effectiveBlockedTargets[id]),
@@ -446,6 +539,7 @@ export function ModelHealthDialog({
   const cloneSignature = buildCloneSignature(
     cloneSource,
     activeCloneDestinations,
+    cloneSelectionRevision,
     cloneModelOverride,
     cloneClaudeUrlOverride,
   );
@@ -513,20 +607,66 @@ export function ModelHealthDialog({
   );
   const latestOutcomesRef = useRef<BatchTargetOutcome[] | null>(outcomes);
   const latestRotateKeyRevisionRef = useRef(rotateKeyRevision);
+  const latestCloneSourceRef = useRef<BatchSetupTargetId | null>(cloneSource);
+  const latestCloneSelectionRevisionRef = useRef(cloneSelectionRevision);
+  const latestReadinessByTargetRef = useRef(readinessByTarget);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     latestViewRef.current = view;
     latestOverviewFingerprintRef.current = overviewFingerprint;
     latestBlockedTargetsRef.current = effectiveBlockedTargets;
     latestOutcomesRef.current = outcomes;
     latestRotateKeyRevisionRef.current = rotateKeyRevision;
+    latestCloneSourceRef.current = cloneSource;
+    latestReadinessByTargetRef.current = readinessByTarget;
+
+    if (latestCloneSelectionRevisionRef.current !== cloneSelectionRevision) {
+      latestCloneSelectionRevisionRef.current = cloneSelectionRevision;
+      if (lastActiveClonePreviewIdRef.current !== null) {
+        consumedClonePreviewIdsRef.current.add(
+          lastActiveClonePreviewIdRef.current,
+        );
+        lastActiveClonePreviewIdRef.current = null;
+      }
+      previewGenRef.current += 1;
+      activePreviewGenRef.current = null;
+    }
+
+    if (!open) {
+      sessionGenRef.current += 1;
+      previewGenRef.current += 1;
+      activePreviewGenRef.current = null;
+      lastAppliedPreviewRef.current = null;
+      lastActiveClonePreviewIdRef.current = null;
+    } else if (activePreview?.view === "clone") {
+      lastActiveClonePreviewIdRef.current = activePreview.previewId;
+    } else if (previewState === null) {
+      lastActiveClonePreviewIdRef.current = null;
+    }
   }, [
+    open,
     view,
     overviewFingerprint,
     effectiveBlockedTargets,
     outcomes,
     rotateKeyRevision,
+    cloneSource,
+    cloneSelectionRevision,
+    readinessByTarget,
+    activePreview,
+    previewState,
   ]);
+
+  const isLiveTargetReadinessEligible = (target: BatchSetupTargetId) => {
+    const agentId = BATCH_TARGET_AGENT_ID[target];
+    const queryState = queryClient.getQueryState<AgentInstallReadiness>(
+      featureKeys.agentInstallReadiness(agentId),
+    );
+    return (
+      latestReadinessByTargetRef.current[target].eligible &&
+      isReadinessQueryStateEligible(agentId, queryState)
+    );
+  };
 
   const recordBlockedTargets = (records: readonly BlockedWriteRecord[]) => {
     if (records.length === 0) return;
@@ -686,26 +826,23 @@ export function ModelHealthDialog({
     }
   };
 
+  const clearCloneDraftSelection = (options?: { clearSource?: boolean }) => {
+    if (options?.clearSource) {
+      setCloneSource(null);
+    }
+    setCloneDestinations([]);
+    setCloneSelectionRevision((value) => value + 1);
+    setCloneModelOverride("");
+    setCloneClaudeUrlOverride("");
+  };
+
   const openCloneFlow = (source: TargetModelSnapshot) => {
     sessionGenRef.current += 1;
     resetActionState({ clearLastApplied: true });
     setCloneSource(source.target);
-    const unconfiguredOthers = targets
-      .filter(
-        (item) =>
-          item.target !== source.target &&
-          !item.configured &&
-          item.target !== "grokbuild",
-      )
-      .map((item) => item.target);
-    const fallbackOthers = BATCH_CONFIGURABLE_TARGETS.filter((item) => {
-      if (item.id === source.target || !item.defaultChecked) return false;
-      const snap = targets.find((t) => t.target === item.id);
-      return snap?.credentialSource !== "oauth";
-    }).map((item) => item.id);
-    setCloneDestinations(
-      unconfiguredOthers.length > 0 ? unconfiguredOthers : fallbackOthers,
-    );
+    // Never pre-check targets; require explicit selection of confirmed installed targets.
+    setCloneDestinations([]);
+    setCloneSelectionRevision((value) => value + 1);
     setCloneModelOverride("");
     setCloneClaudeUrlOverride("");
     setView("clone");
@@ -714,6 +851,7 @@ export function ModelHealthDialog({
   const openRotateFlow = (anchor?: TargetModelSnapshot) => {
     sessionGenRef.current += 1;
     resetActionState({ clearLastApplied: true });
+    clearCloneDraftSelection();
     setRotateApiKey("");
     setRotateKeyRevision((value) => value + 1);
     if (anchor?.endpointHost) {
@@ -815,7 +953,14 @@ export function ModelHealthDialog({
     const reqTargets = dedupTargetIds(
       overrideTargets ?? activeCloneDestinations,
     ).filter((id) => {
-      if (id === cloneSource || effectiveBlockedTargets[id]) return false;
+      if (
+        id === cloneSource ||
+        effectiveBlockedTargets[id] ||
+        !readinessByTarget[id].eligible ||
+        !isLiveTargetReadinessEligible(id)
+      ) {
+        return false;
+      }
       if (isRetry) {
         const outcomeView = outcomeViewByTarget.get(id);
         return Boolean(outcomeView && isSafeRetryableOutcome(outcomeView));
@@ -826,10 +971,10 @@ export function ModelHealthDialog({
     if (!payload || payload.destinationTargets.length === 0) {
       setError(
         hasBlockedTargets
-          ? "当前已选目标处于待核对状态，请先重新检查或选择其他目标。"
+          ? "当前已选目标处于待核对状态，请先重新检查或选择其他已确认安装的应用。"
           : isRetry
-            ? "当前没有可安全重试的失败项。"
-            : "请至少勾选 1 个目标应用",
+            ? "当前没有已确认安装且可安全重试的失败项。"
+            : "请至少勾选 1 个已确认安装且可配置的应用",
       );
       return;
     }
@@ -837,9 +982,11 @@ export function ModelHealthDialog({
       setCloneDestinations([...reqTargets]);
     }
     const reqGen = ++previewGenRef.current;
+    const reqSelectionRev = cloneSelectionRevision;
     const reqSig = buildCloneSignature(
       cloneSource,
       reqTargets,
+      reqSelectionRev,
       cloneModelOverride,
       cloneClaudeUrlOverride,
     );
@@ -854,7 +1001,13 @@ export function ModelHealthDialog({
       mountedRef.current &&
       previewGenRef.current === reqGen &&
       latestViewRef.current === "clone" &&
-      reqTargets.every((id) => !latestBlockedTargetsRef.current[id]);
+      latestCloneSourceRef.current === reqSource &&
+      latestCloneSelectionRevisionRef.current === reqSelectionRev &&
+      reqTargets.every(
+        (id) =>
+          !latestBlockedTargetsRef.current[id] &&
+          isLiveTargetReadinessEligible(id),
+      );
     try {
       const result = await ports.providers.previewCloneModelConfig(payload);
       if (!isCurrent()) return;
@@ -998,6 +1151,21 @@ export function ModelHealthDialog({
       setPreviewState(null);
       setConfirmedPreviewKey(null);
       setError("当前预览包含待核对阻断的应用，请先完成重新检查后重新预览。");
+      return;
+    }
+    if (
+      activePreview.targets.some(
+        (id) =>
+          id === cloneSource ||
+          !readinessByTarget[id].eligible ||
+          !isLiveTargetReadinessEligible(id),
+      )
+    ) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError(
+        "当前预览包含未确认安装或暂不可配置的应用，已拒绝写入，请重新预览。",
+      );
       return;
     }
     if (
@@ -1489,6 +1657,7 @@ export function ModelHealthDialog({
 
   const handleClose = () => {
     sessionGenRef.current += 1;
+    clearCloneDraftSelection({ clearSource: true });
     setRotateApiKey("");
     setRotateKeyRevision((value) => value + 1);
     setView("overview");
@@ -1514,7 +1683,10 @@ export function ModelHealthDialog({
       ?.filter(
         (entry) =>
           isSafeRetryableOutcome(entry.view) &&
-          !effectiveBlockedTargets[entry.outcome.target],
+          !effectiveBlockedTargets[entry.outcome.target] &&
+          (view !== "clone" ||
+            (entry.outcome.target !== cloneSource &&
+              readinessByTarget[entry.outcome.target].eligible)),
       )
       .map((entry) => entry.outcome.target) ?? [];
   const hasPreviewStaleOutcome = Boolean(
@@ -1545,6 +1717,7 @@ export function ModelHealthDialog({
       onOpenChange={(next) => {
         if (!next) {
           sessionGenRef.current += 1;
+          clearCloneDraftSelection({ clearSource: true });
           setRotateApiKey("");
           setRotateKeyRevision((value) => value + 1);
           setView("overview");
@@ -1570,6 +1743,9 @@ export function ModelHealthDialog({
                 probeGenRef.current += 1;
                 setProbeMap({});
                 void overviewQuery.refetch();
+                for (const query of readinessQueries) {
+                  void query.refetch();
+                }
               }}
             >
               刷新状态
@@ -1618,6 +1794,7 @@ export function ModelHealthDialog({
               disabled={writing}
               onClick={() => {
                 sessionGenRef.current += 1;
+                clearCloneDraftSelection();
                 setRotateApiKey("");
                 setRotateKeyRevision((value) => value + 1);
                 setView("overview");
@@ -1702,7 +1879,10 @@ export function ModelHealthDialog({
             ) : (
               <Button
                 className="fy-control-button-primary"
-                disabled={busy}
+                disabled={
+                  busy ||
+                  (view === "clone" && activeCloneDestinations.length === 0)
+                }
                 onClick={() =>
                   void (view === "clone"
                     ? handlePreviewClone()
@@ -1734,6 +1914,7 @@ export function ModelHealthDialog({
           disabled={writing || probingAll}
           onClick={() => {
             sessionGenRef.current += 1;
+            clearCloneDraftSelection();
             setRotateApiKey("");
             setRotateKeyRevision((value) => value + 1);
             setView("overview");
@@ -1970,19 +2151,26 @@ export function ModelHealthDialog({
           ) : null}
 
           <div className="fy-preset-batch-targets">
-            <strong>选择要克隆写入的目标软件</strong>
+            <strong>逐项勾选已确认安装的目标软件</strong>
+            {!anyCloneTargetChecking && eligibleCloneTargetCount === 0 ? (
+              <InlineNotice tone="info">
+                当前暂无已确认安装且可克隆写入的目标软件，已禁止勾选与写入（不会为未安装或状态未知的软件自动预配配置）。
+              </InlineNotice>
+            ) : null}
             <div className="fy-preset-batch-target-list">
-              {BATCH_CONFIGURABLE_TARGETS.filter(
-                (item) => item.id !== cloneSource,
-              ).map((item) => {
+              {cloneCandidateTargets.map((item) => {
                 const blocked = Boolean(effectiveBlockedTargets[item.id]);
+                const readiness = readinessByTarget[item.id];
+                const selectable = !blocked && readiness.eligible;
                 return (
                   <label key={item.id} className="fy-preset-batch-target-row">
                     <Checkbox
-                      checked={!blocked && cloneDestinations.includes(item.id)}
-                      disabled={blocked || writing}
+                      checked={
+                        selectable && activeCloneDestinations.includes(item.id)
+                      }
+                      disabled={!selectable || writing}
                       onCheckedChange={(checked) => {
-                        if (blocked) return;
+                        if (!selectable || writing) return;
                         resetActionState();
                         setCloneDestinations((prev) =>
                           checked
@@ -1998,7 +2186,21 @@ export function ModelHealthDialog({
                       {item.label}
                     </span>
                     {blocked ? (
-                      <Badge tone="warning">待核对，已暂停写入</Badge>
+                      <Badge tone="warning">
+                        {effectiveBlockedTargets[item.id]?.outcome ===
+                        "rollback_failed"
+                          ? "恢复失败，已暂停写入"
+                          : "结果待确认，已暂停写入"}
+                      </Badge>
+                    ) : (
+                      <Badge tone={readiness.badgeTone}>
+                        {readiness.badgeLabel}
+                      </Badge>
+                    )}
+                    {!blocked && readiness.hint ? (
+                      <span className="fy-preset-batch-paths">
+                        {readiness.hint}
+                      </span>
                     ) : null}
                   </label>
                 );
@@ -2020,7 +2222,7 @@ export function ModelHealthDialog({
               />
             </label>
             {cloneSource !== "claude" &&
-            cloneDestinations.includes("claude") ? (
+            activeCloneDestinations.includes("claude") ? (
               <label className="fy-models-field">
                 <span>Claude 专用地址（选填，留空则自动匹配）</span>
                 <Input

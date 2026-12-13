@@ -323,6 +323,14 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
   it("separates read-only health inspection from clone/rotate, gates batch probe with explicit confirmation, requires lossy clone confirmation, and invalidates preview on overview drift", async () => {
     const user = userEvent.setup();
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, {
+      "claude-code": "installed",
+      codex: "installed",
+      workbuddy: "installed",
+      opencode: "installed",
+      omp: "installed",
+      grokbuild: "installed",
+    });
     let overviewVersion = 1;
     ports.providers.getModelHealthOverview = vi.fn(async () =>
       sampleOverview(
@@ -414,6 +422,9 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
         name: "克隆到其他端",
       }),
     );
+    const workbuddyBox = screen.getByRole("checkbox", { name: "WorkBuddy" });
+    await waitFor(() => expect(workbuddyBox).toBeEnabled());
+    await user.click(workbuddyBox);
     await user.click(screen.getByRole("checkbox", { name: "Codex" }));
     await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
 
