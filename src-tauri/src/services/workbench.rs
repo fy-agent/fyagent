@@ -70,10 +70,6 @@ fn clipboard_sequence() -> Option<u64> {
     let count = unsafe { GetClipboardSequenceNumber() };
     (count != 0).then_some(u64::from(count))
 }
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn clipboard_sequence() -> Option<u64> {
-    None
-}
 
 pub(crate) fn focus(window: &tauri::Window, selection: bool) -> Result<Focus> {
     if window.label() != "main" {
