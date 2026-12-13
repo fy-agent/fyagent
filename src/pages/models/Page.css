@@ -79,7 +79,7 @@
   scroll-margin-top: var(--fy-space-md);
 }
 
-/* Keep the heading visible below WorkBuddy's sticky save bar. */
+/* Keep the heading visible below the sticky save bar. */
 @media (min-width: 541px) and (min-height: 421px) {
   @container fy-detail (min-width: 501px) {
     .fy-models-config-panel:has(> .fy-models-commit-heading)
