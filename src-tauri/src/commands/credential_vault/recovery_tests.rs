@@ -124,7 +124,7 @@ fn vault506_restored_business_database_cannot_offer_a_retired_binding_after_recr
 
 #[test]
 fn vault506_reopens_the_same_migration_before_and_after_switch_without_replacing_its_target() {
-    for interrupt in [2, 3] {
+    for (interrupt, restore) in [(3, true), (2, false), (3, false)] {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let backend = MemorySecretBackend::new();
@@ -137,6 +137,14 @@ fn vault506_reopens_the_same_migration_before_and_after_switch_without_replacing
             revision,
             provider_id: id.clone(),
         };
+        let before = dir.join("before.db");
+        if restore {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("VACUUM INTO ?1", [before.to_str().unwrap()])
+                .unwrap();
+        }
         backend.interrupt_after(interrupt);
         assert!(matches!(act(&db, migrate()), Err(E::NativeUnavailable)));
         let pending = db
@@ -147,7 +155,13 @@ fn vault506_reopens_the_same_migration_before_and_after_switch_without_replacing
             .unwrap();
         assert!(backend.contains(pending.target.secret_ref()));
         assert_eq!(db.credential_stores.local.status().unwrap().entries, 1);
+        if restore {
+            assert_eq!(connections(&db).unwrap()[0].0.storage, "native");
+        }
         drop(db);
+        if restore {
+            std::fs::copy(before, dir.join("business.db")).unwrap();
+        }
         let db = open(dir, &backend);
         let reopened = unlock(&db);
         let resume = reopened.pending_migration.as_ref().unwrap();
@@ -156,12 +170,20 @@ fn vault506_reopens_the_same_migration_before_and_after_switch_without_replacing
         assert_eq!(resume.revision, revision);
         assert_eq!(
             reopened.connections[0].storage,
-            if interrupt == 2 {
+            if interrupt == 2 || restore {
                 "localVault"
             } else {
                 "native"
             }
         );
+        if restore {
+            // An explicit resume must verify the existing destination first.
+            // A failed read cannot change either reference or delete the copy.
+            backend.interrupt_after(0);
+            assert_eq!(act(&db, migrate()).err(), Some(E::NativeUnavailable));
+            assert_eq!(connections(&db).unwrap()[0].0.storage, "localVault");
+            assert_eq!(db.credential_stores.local.status().unwrap().entries, 1);
+        }
         let verified = act(&db, migrate()).unwrap();
         assert!(verified.pending_migration.is_none());
         assert_eq!(verified.vault.entries, 0);
