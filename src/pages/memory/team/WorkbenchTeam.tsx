@@ -161,12 +161,21 @@ function WorkbenchTeamWorkspace({
       const epoch = requestEpochRef.current + 1;
       requestEpochRef.current = epoch;
       inFlightOpRef.current = "read";
+      closePreview(false);
+      closeRevoke(false);
       setBusyOp("read");
       setBusyLabel("正在读取本机团队状态…");
       setLoadError(null);
       if (manualRefresh) {
         setNotice(null);
       }
+
+      const failRead = (message: string) => {
+        setTeam(null);
+        setLoadError(message);
+        setNotice({ tone: "error", text: message });
+        if (manualRefresh) setVerificationRequired(true);
+      };
 
       let timedOut = false;
       const timer = window.setTimeout(() => {
@@ -176,7 +185,7 @@ function WorkbenchTeamWorkspace({
         inFlightOpRef.current = null;
         setBusyOp(null);
         setBusyLabel(null);
-        setLoadError("读取本机团队状态超时，请点击「刷新状态」重试。");
+        failRead("读取本机团队状态超时，请点击「刷新状态」重试。");
       }, REQUEST_TIMEOUT_MS);
 
       try {
@@ -184,28 +193,19 @@ function WorkbenchTeamWorkspace({
         if (requestEpochRef.current !== epoch || timedOut) return;
         const parsed = expireTeam(parseTeam(raw, scope));
         if (!parsed) {
-          const msg =
-            "返回的数据与当前项目不匹配或不完整，已拦截显示，请点击「刷新状态」重新核实。";
-          setLoadError(msg);
-          setNotice({ tone: "error", text: msg });
+          failRead(
+            "返回的数据与当前项目不匹配或不完整，已拦截显示，请点击「刷新状态」重新核实。",
+          );
           return;
         }
         setTeam(parsed);
         setVerificationRequired(false);
-        setLoadError(null);
-        setPreview(null);
-        setFingerprintDraft("");
-        setFingerprintError(null);
-        setRevokeOpen(false);
-        setRevokeConsent(false);
         if (manualRefresh) {
           setNotice({ tone: "info", text: "已刷新本机团队状态。" });
         }
       } catch (error) {
         if (requestEpochRef.current !== epoch || timedOut) return;
-        const described = describeTeamError(error, "read");
-        setLoadError(described.message);
-        setNotice({ tone: "error", text: described.message });
+        failRead(describeTeamError(error, "read").message);
       } finally {
         window.clearTimeout(timer);
         if (requestEpochRef.current === epoch && !timedOut) {
@@ -215,7 +215,7 @@ function WorkbenchTeamWorkspace({
         }
       }
     },
-    [port, scope],
+    [closePreview, closeRevoke, port, scope],
   );
 
   useEffect(() => {
@@ -644,7 +644,7 @@ function WorkbenchTeamWorkspace({
     );
   }
   const isBusy = busyOp !== null;
-  const writesLocked = isBusy || verificationRequired;
+  const writesLocked = isBusy || team === null;
   const stateMeta = team ? TEAM_STATE_META[team.state] : null;
   const driftMessage = team ? TEAM_DRIFT_MESSAGE[team.drift] : null;
   const canRevoke =
@@ -954,7 +954,9 @@ function WorkbenchTeamWorkspace({
               </div>
             ) : (
               <p className="fy-wt-muted">
-                已匹配本机已绑定公钥指纹，仍需你明确确认后才会在本机工作台应用。
+                {preview.proposed.state === "revoked"
+                  ? "本机工作台的所有项目都将停用该组织的规范与连接，无法再次启用该组织。"
+                  : "已匹配本机已绑定公钥指纹，仍需你明确确认后才会在本机工作台应用。"}
               </p>
             )}
 
@@ -1017,12 +1019,10 @@ function WorkbenchTeamWorkspace({
             <Checkbox
               checked={revokeConsent}
               disabled={isBusy}
-              aria-label="我已了解仅覆盖 FyAgent 本机工作台并确认主动撤权"
               onCheckedChange={(checked) => setRevokeConsent(Boolean(checked))}
             />
             <span>
-              我已了解仅覆盖 FyAgent
-              本机工作台，确认停用团队规范与连接权限，并知晓仍需管理员在上游撤销长期密钥。
+              我确认本机工作台的所有项目都将停用该组织，无法再次启用。仍需管理员在上游撤销长期密钥。
             </span>
           </label>
           <div className="fy-wt-form-actions">

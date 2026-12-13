@@ -356,6 +356,11 @@ describe("<WorkbenchTeam />", () => {
       name: "规范包变更预览",
     });
     expect(revokePreviewRegion).toHaveTextContent(/撤权包|停用/);
+    expect(
+      within(revokePreviewRegion)
+        .getByRole("button", { name: "确认停用团队规范" })
+        .closest("form"),
+    ).toHaveTextContent(/本机.*所有项目.*无法再次启用/);
     await user.click(
       within(revokePreviewRegion).getByRole("button", {
         name: /确认停用团队规范/,
@@ -387,6 +392,9 @@ describe("<WorkbenchTeam />", () => {
     const confirmRegion = screen.getByRole("region", { name: "确认主动撤权" });
     expect(confirmRegion).toHaveTextContent(/仅覆盖 FyAgent 本机工作台/);
     expect(confirmRegion).toHaveTextContent(/所有项目/);
+    expect(within(confirmRegion).getByRole("checkbox")).toHaveAccessibleName(
+      /本机.*所有项目.*无法再次启用/,
+    );
     expect(confirmRegion).toHaveTextContent(/停用.*团队规范.*连接权限/);
     expect(confirmRegion).toHaveTextContent(/不影响.*个人笔记.*指令/);
     expect(confirmRegion).toHaveTextContent(/管理员.*上游撤销长期密钥/);
@@ -686,4 +694,75 @@ it("hides the old policy while a lost revocation reply is being reconciled", asy
   expect(screen.queryByText("禁止外发敏感源码")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "刷新状态" })).toBeEnabled();
   expect(revoke).toHaveBeenCalledOnce();
+});
+
+it.each(["storage", "scope"] as const)(
+  "hides stale policy and cancels armed revocation after a failed refresh (%s)",
+  async (reason) => {
+    const user = userEvent.setup();
+    const { port, read, revoke } = createMockPort(makeActiveTeam());
+    render(<WorkbenchTeam scope={SCOPE_A} active port={port} />);
+    await user.click(await screen.findByRole("button", { name: "主动撤权" }));
+    await user.click(screen.getByRole("checkbox"));
+    expect(screen.getByRole("button", { name: "确认主动撤权" })).toBeEnabled();
+
+    if (reason === "scope") {
+      read.mockResolvedValueOnce(makeActiveTeam({ scope: SCOPE_B }));
+    } else {
+      read.mockRejectedValueOnce(new Error("storage"));
+    }
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    expect(screen.queryByText("已生效")).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(screen.queryByText("禁止外发敏感源码")).not.toBeInTheDocument();
+    expect(screen.getByText("结果待核对")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "选择团队规范包" }),
+    ).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    expect(await screen.findByText("已生效")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "主动撤权" }));
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(revoke).not.toHaveBeenCalled();
+  },
+);
+
+it("discards an open preview on refresh and ignores a late reply after timeout", async () => {
+  const { port, read, preview, accept } = createMockPort(makeActiveTeam());
+  preview.mockResolvedValueOnce({
+    scope: SCOPE_A,
+    token: TOKEN_1,
+    firstTrust: false,
+    proposed: makeActiveTeam({ generation: 3 }),
+  });
+  render(<WorkbenchTeam scope={SCOPE_A} active port={port} />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "选择新规范包" }),
+  );
+  expect(await screen.findByText("确认更新规范")).toBeEnabled();
+
+  const late = createDeferred<Team>();
+  read.mockReturnValueOnce(late.promise);
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_001);
+    });
+    expect(screen.queryByText("确认更新规范")).not.toBeInTheDocument();
+    expect(screen.queryByText("已生效")).not.toBeInTheDocument();
+    expect(screen.getByText(/读取本机团队状态超时/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "刷新状态" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "选择团队规范包" }),
+    ).toBeDisabled();
+    await act(async () => late.resolve(makeActiveTeam()));
+    expect(screen.getByText("结果待核对")).toBeInTheDocument();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(accept).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });
