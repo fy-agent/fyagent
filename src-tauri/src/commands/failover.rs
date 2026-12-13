@@ -219,7 +219,9 @@ async fn byok_state(
 }
 
 #[tauri::command]
-pub(crate) async fn get_byok_backup(state: tauri::State<'_, AppState>) -> Result<byok::Overview, String> {
+pub(crate) async fn get_byok_backup(
+    state: tauri::State<'_, AppState>,
+) -> Result<byok::Overview, String> {
     byok_state(&state, None).await
 }
 
