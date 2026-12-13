@@ -599,10 +599,10 @@ fn proxy_injected_oauth_cards_never_carry_the_official_login() {
                 "model_provider = \"custom\"\nmodel = \"grok-4.5\"\n\n[model_providers.custom]\nname = \"xAI\"\nbase_url = \"https://api.x.ai/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
             ),
             {
-let mut meta = ProviderMeta::default();
-meta.provider_type = Some(provider_type.to_string());
-meta
-},
+                let mut meta = ProviderMeta::default();
+                meta.provider_type = Some(provider_type.to_string());
+                meta
+            },
         );
         let state = setup(vec![card], true);
         let before = snapshot(&state, "oauth-card");
