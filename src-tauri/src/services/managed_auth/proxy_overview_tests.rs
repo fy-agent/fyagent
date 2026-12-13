@@ -52,7 +52,11 @@ fn seed(
         consumer: Some(ManagedAuthConsumer::FyagentProxy),
         legacy_account_id: legacy.into(),
         provider_subject: subject.into(),
-        provider_tenant: String::new(),
+        provider_tenant: if provider == ManagedAuthProvider::Openai {
+            format!("member-v2:{}", "a".repeat(64))
+        } else {
+            String::new()
+        },
         login: format!("{subject}@example.test"),
         display_name: None,
         avatar_url: None,

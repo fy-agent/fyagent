@@ -2107,6 +2107,8 @@ pub fn run() {
             commands::set_experimental_subscriptions_visible,
             commands::accept_experimental_subscription,
             commands::disconnect_experimental_subscription,
+            commands::list_experimental_subscription_bindings,
+            commands::pause_experimental_subscription,
             commands::list_change_snapshots,
             commands::preview_legacy_snapshot_cleanup,
             commands::confirm_legacy_snapshot_cleanup,

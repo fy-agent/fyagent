@@ -556,7 +556,9 @@ fn gate507_exit_distinguishes_an_originally_absent_file_from_later_removal() {
                 br#"{"models":[{"id":"ordinary","url":"https://example.test/v1"}]}"#,
             )
             .unwrap();
-            request.expected_revision = subscription::read_subscription_source(state).unwrap().revision;
+            request.expected_revision = subscription::read_subscription_source(state)
+                .unwrap()
+                .revision;
         }
         let plan = ChangePlanService::plan_workbuddy_subscription(state, request).unwrap();
         let _ = apply(state, &plan, plan.created_at);
@@ -570,4 +572,36 @@ fn gate507_exit_distinguishes_an_originally_absent_file_from_later_removal() {
             "do not report a missing original as restored"
         );
     }
+}
+
+#[test]
+#[serial]
+fn gate507_pausing_one_target_revokes_only_its_authority_without_touching_files() {
+    use crate::services::experimental_subscriptions as gate;
+    let fixture = subscription_plan_fixture();
+    let state = &fixture.state;
+    let request = fixture.request();
+    let account = request.account_id.clone();
+    let id = request.consent_id.clone().unwrap();
+    let plan = ChangePlanService::plan_workbuddy_subscription(state, request).unwrap();
+    let _ = apply(state, &plan, plan.created_at);
+    let other = gate::grant_for_test(&state.db, &account, "codex");
+    let path = fixture.home.path().join(".workbuddy/models.json");
+    let original = std::fs::read(&path).unwrap();
+    let rows = || serde_json::to_value(gate::bindings(state).unwrap()).unwrap();
+    assert_eq!(
+        rows(),
+        serde_json::json!([{"provider":"openai","target":"workbuddy","status":"active"}])
+    );
+    assert!(gate::pause(state, "gemini").is_err());
+    assert!(gate::pause(state, "workbuddy").unwrap().paused);
+    assert!(gate::require(&state.db, &account, "workbuddy", Some(&id)).is_err());
+    assert!(gate::require(&state.db, &account, "codex", Some(&other)).is_ok());
+    assert_eq!(rows()[0]["status"], "paused");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(tauri::async_runtime::block_on(
+        state.proxy_service.is_running()
+    ));
+    assert!(gate::disconnect(state, "workbuddy").unwrap().restored);
+    assert!(rows().as_array().unwrap().is_empty());
 }

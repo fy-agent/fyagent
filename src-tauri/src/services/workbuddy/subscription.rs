@@ -953,6 +953,38 @@ pub(crate) fn validate_subscription_draft(
     Ok(())
 }
 
+pub(crate) fn binding_state(
+    state: &AppState,
+) -> Result<Option<(&'static str, &'static str)>, WorkBuddySubscriptionError> {
+    let Some(record) = load_record(&state.db)? else {
+        return Ok(None);
+    };
+    if !record.desired {
+        return Ok(None);
+    }
+    let provider = match record.provider.as_str() {
+        "openai" => "openai",
+        "xai" => "xai",
+        _ => return Err(unavailable()),
+    };
+    let status = if !record.is_servable()
+        || !crate::services::experimental_subscriptions::workbuddy_allowed(
+            &state.db,
+            &record.account_id,
+            provider,
+        ) {
+        "paused"
+    } else if futures::executor::block_on(state.proxy_service.is_running())
+        && read_subscription_source(state)
+            .is_ok_and(|s| s.source.as_ref() == Some(&source_for(&record)))
+    {
+        "active"
+    } else {
+        "unknown"
+    };
+    Ok(Some((provider, status)))
+}
+
 pub(crate) fn read_subscription_source(
     state: &AppState,
 ) -> Result<super::types::WorkBuddySubscriptionSourceResult, WorkBuddySubscriptionError> {
@@ -1238,7 +1270,7 @@ pub(crate) mod plan_tests {
                     consumer: Some(ManagedAuthConsumer::FyagentProxy),
                     legacy_account_id: "subscription-plan".into(),
                     provider_subject: "subscription-plan".into(),
-                    provider_tenant: String::new(),
+                    provider_tenant: format!("member-v2:{}", "a".repeat(64)),
                     login: "fixture@example.test".into(),
                     display_name: None,
                     avatar_url: None,

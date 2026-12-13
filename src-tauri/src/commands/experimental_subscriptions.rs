@@ -1,7 +1,7 @@
 use crate::database::Database;
 use crate::services::experimental_subscriptions::{
-    accept, disconnect, set_visible, snapshot, Accept, Accepted, Disconnect, Result, Snapshot,
-    BLOCKED,
+    accept, bindings, disconnect, pause, set_visible, snapshot, Accept, Accepted, Binding,
+    Disconnect, Pause, Result, Snapshot, BLOCKED,
 };
 use tauri::{AppHandle, Manager};
 
@@ -47,4 +47,33 @@ pub(crate) async fn accept_experimental_subscription(
     request: Accept,
 ) -> Result<Accepted> {
     with_db(app_handle, move |db| accept(db, request)).await
+}
+
+#[tauri::command]
+pub(crate) async fn list_experimental_subscription_bindings(
+    app_handle: AppHandle,
+) -> Result<Vec<Binding>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle
+            .try_state::<crate::store::AppState>()
+            .ok_or(BLOCKED)?;
+        bindings(&state)
+    })
+    .await
+    .map_err(|_| BLOCKED)?
+}
+
+#[tauri::command]
+pub(crate) async fn pause_experimental_subscription(
+    app_handle: AppHandle,
+    target: String,
+) -> Result<Pause> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle
+            .try_state::<crate::store::AppState>()
+            .ok_or(BLOCKED)?;
+        pause(&state, &target)
+    })
+    .await
+    .map_err(|_| BLOCKED)?
 }

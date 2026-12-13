@@ -205,6 +205,8 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     read_only("list_pending_assignments"),
     write("acknowledge_assignment", WriteDomain::BatchSyncAndUndo, UndoTier::Inherit),
     read_only("get_experimental_subscriptions"),
+    read_only("list_experimental_subscription_bindings"),
+    write("pause_experimental_subscription", WriteDomain::SubscriptionAndAuth, UndoTier::AuditOnly),
     write("set_experimental_subscriptions_visible", WriteDomain::SubscriptionAndAuth, UndoTier::AuditOnly),
     write("accept_experimental_subscription", WriteDomain::SubscriptionAndAuth, UndoTier::AuditOnly),
     write("disconnect_experimental_subscription", WriteDomain::SubscriptionAndAuth, UndoTier::Guarded),

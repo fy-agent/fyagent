@@ -1,7 +1,7 @@
 //! Experimental subscription consent is scoped to a native account, consumer,
 //! adapter, permission set, risk disclosure and this installation. An API key or
 //! a vendor's own login never enters this path.
-use super::managed_auth::{CredentialPurpose, CredentialStatus, ManagedAuthConsumer, RefreshOwner};
+use super::managed_auth::{billing_identity, proxy_credential_ready};
 use crate::{database::Database, provider::Provider};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -179,10 +179,10 @@ fn subject(db: &Database, provider: &str, account: Account<'_>) -> Result<String
         .filter(|row| {
             let c = &row.credential;
             c.provider.as_str() == provider
-                && c.purpose == CredentialPurpose::ProxyUpstream
-                && c.consumer == Some(ManagedAuthConsumer::FyagentProxy)
-                && c.status == CredentialStatus::Ready
-                && c.refresh_owner == RefreshOwner::Fyagent
+                && row.identity.provider == c.provider
+                && row.identity.identity_id == c.identity_id
+                && proxy_credential_ready(c)
+                && billing_identity(&row.identity).is_some()
                 && match account {
                     Account::Identity(id) => id == row.identity.identity_id,
                     Account::Legacy(id) => id == c.legacy_account_id,
@@ -340,7 +340,7 @@ impl Disconnect {
 fn selected_subscription(
     db: &Database,
     app: &crate::app_config::AppType,
-) -> Result<Option<String>> {
+) -> Result<Option<Provider>> {
     let Some(id) = crate::settings::get_current_provider(app)
         .or(db.get_current_provider(app.as_str()).map_err(|_| BLOCKED)?)
     else {
@@ -349,11 +349,108 @@ fn selected_subscription(
     let provider = db
         .get_provider_by_id(&id, app.as_str())
         .map_err(|_| BLOCKED)?;
-    Ok(provider
-        .filter(|p| p.uses_subscription_proxy())
-        .map(|p| p.id))
+    Ok(provider.filter(|p| p.uses_subscription_proxy()))
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct Binding {
+    provider: &'static str,
+    target: String,
+    status: &'static str,
+}
+#[derive(Debug, Serialize)]
+pub(crate) struct Pause {
+    pub(crate) paused: bool,
+}
+
+fn cli_binding(
+    state: &crate::store::AppState,
+    app: &crate::app_config::AppType,
+) -> Result<Option<Binding>> {
+    let db = &state.db;
+    let target = app.as_str();
+    let Some(p) = selected_subscription(db, app)? else {
+        return Ok(None);
+    };
+    let enabled = db.get_proxy_flags_sync(target).0;
+    if !enabled
+        && db
+            .get_live_backup_sync(target)
+            .map_err(|_| BLOCKED)?
+            .is_none()
+        && !state
+            .proxy_service
+            .detect_takeover_in_live_config_for_app(app)
+    {
+        return Ok(None);
+    }
+    let provider = if p.is_xai_oauth() { "xai" } else { "openai" };
+    let status = if !allowed(db, target, &p) || !enabled {
+        "paused"
+    } else if futures::executor::block_on(state.proxy_service.managed_binding_is_current(app, &p))
+        .unwrap_or(false)
+    {
+        "active"
+    } else {
+        "unknown"
+    };
+    Ok(Some(Binding {
+        target: target.to_owned(),
+        provider,
+        status,
+    }))
+}
+
+/// Read only local evidence, without a login, upstream request or selecting
+/// a default account. A local listener alone cannot prove a projected route.
+pub(crate) fn bindings(state: &crate::store::AppState) -> Result<Vec<Binding>> {
+    use crate::app_config::AppType;
+    let _transaction = super::change_snapshot::transaction_lock().map_err(|_| BLOCKED)?;
+    let mut list = Vec::new();
+    for app in [
+        AppType::Claude,
+        AppType::Codex,
+        AppType::GrokBuild,
+        AppType::OpenCode,
+    ] {
+        let _guard = super::provider::ProviderService::lock_provider_mutation(state, &app);
+        let _activation =
+            futures::executor::block_on(state.proxy_service.lock_managed_activation(&app));
+        if let Some(row) = cli_binding(state, &app)? {
+            list.push(row);
+        }
+    }
+    if let Some((provider, status)) =
+        super::workbuddy::subscription::binding_state(state).map_err(|_| BLOCKED)?
+    {
+        list.push(Binding {
+            target: "workbuddy".into(),
+            provider,
+            status,
+        });
+    }
+    Ok(list)
+}
+
+pub(crate) fn pause(state: &crate::store::AppState, target: &str) -> Result<Pause> {
+    if !TARGETS.contains(&target) {
+        return Err(BLOCKED);
+    }
+    // Revoke admission even if we cannot inspect the live file. This also
+    // blocks a request which was queued before the user clicked Pause.
+    revoke_target(&state.db, target)?;
+    let bound = bindings(state)?.into_iter().any(|b| b.target == target);
+    if bound
+        && ledger(&state.db)?
+            .1
+            .records
+            .iter()
+            .any(|r| r.target == target && r.revoked_at.is_none())
+    {
+        revoke_target(&state.db, target)?;
+    }
+    Ok(Pause { paused: bound })
+}
 /// Close admission before waiting on any in-flight activation. Re-read the
 /// target under the same lock order used by bind. Never stop the shared server.
 pub(crate) fn disconnect(state: &crate::store::AppState, target: &str) -> Result<Disconnect> {
@@ -416,7 +513,7 @@ pub(crate) fn grant_for_test(db: &Database, account: &str, target: &str) -> Stri
         .unwrap()
         .into_iter()
         .find(|row| {
-            row.credential.purpose == CredentialPurpose::ProxyUpstream
+            row.credential.purpose == super::managed_auth::CredentialPurpose::ProxyUpstream
                 && row.identity.identity_id == account
         })
         .expect("fixture needs an enrolled proxy account");
