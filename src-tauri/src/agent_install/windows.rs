@@ -718,6 +718,10 @@ mod native {
     }
 
     fn validate_executable_path(path: PathBuf) -> Option<PathBuf> {
+        executable_path_for(path, false)
+    }
+
+    fn executable_path_for(path: PathBuf, _configuration: bool) -> Option<PathBuf> {
         if path.is_absolute()
             && path
                 .extension()
@@ -962,6 +966,12 @@ mod native {
         Ok(u16::from_le_bytes([header[4], header[5]]))
     }
 
+    fn trust_flags(
+        _configuration: bool,
+    ) -> windows::Win32::Security::WinTrust::WINTRUST_DATA_PROVIDER_FLAGS {
+        WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+    }
+
     fn verify_authenticode(wide_path: &[u16], expected_certificate: Option<&str>) -> bool {
         let mut file = WINTRUST_FILE_INFO {
             cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -980,7 +990,7 @@ mod native {
             dwStateAction: WTD_STATEACTION_VERIFY,
             hWVTStateData: HANDLE::default(),
             pwszURLReference: PWSTR::null(),
-            dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+            dwProvFlags: trust_flags(false),
             dwUIContext: WTD_UICONTEXT_EXECUTE,
             pSignatureSettings: ptr::null_mut(),
         };
@@ -1172,6 +1182,35 @@ mod native {
         }
         wide.push(0);
         Ok(wide)
+    }
+
+    #[test]
+    fn configuration_windows_trust_uses_only_cached_revocation_without_relaxing_policy() {
+        use windows::Win32::Security::WinTrust::{
+            WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_LIFETIME_SIGNING_FLAG,
+        };
+        assert_eq!(trust_flags(false), WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT);
+        let offline = trust_flags(true);
+        for flag in [
+            WTD_CACHE_ONLY_URL_RETRIEVAL,
+            WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+            WTD_LIFETIME_SIGNING_FLAG,
+        ] {
+            assert_eq!(offline.0 & flag.0, flag.0);
+        }
+    }
+
+    #[test]
+    fn configuration_windows_rejects_remote_or_ambiguous_path_before_opening() {
+        for untrusted in [
+            r"\\example.invalid\share\WorkBuddy.exe",
+            r"\\?\UNC\example.invalid\share\WorkBuddy.exe",
+            r"\\.\C:\WorkBuddy.exe",
+            r"C:\Programs\..\app.exe",
+            r"C:\Programs\app.exe:alias.exe",
+        ] {
+            assert!(executable_path_for(untrusted.into(), true).is_none());
+        }
     }
 
     fn wide_string(value: &str) -> Vec<u16> {

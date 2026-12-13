@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 mod claude;
+#[cfg(target_os = "windows")]
+mod configuration_windows;
 mod discovery;
 mod grok;
 pub(crate) mod grok_npm;
