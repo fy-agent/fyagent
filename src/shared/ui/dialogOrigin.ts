@@ -4,6 +4,8 @@ export interface DialogOriginRef {
   /** One-use opening geometry for an explicit transient or async-reflow action. */
   snapshot?: DialogOriginSnapshot;
   returnTarget?: HTMLElement | null;
+  /** A nested dialog may have scrolled its original trigger out of view. */
+  revealOnReturn?: boolean;
 }
 
 export const dialogRadiusProperties = [

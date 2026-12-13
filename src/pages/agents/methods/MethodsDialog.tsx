@@ -20,7 +20,10 @@ export function MethodsDialog({
   disabled: boolean;
   onApply: (run: WorkbenchMethodUseRun) => void;
 }) {
-  const formalPreviewRef = useRef<HTMLButtonElement>(null);
+  const [formalPreviewRef] = useState(() => ({
+    current: null as HTMLButtonElement | null,
+    revealOnReturn: true,
+  }));
   const origin = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -87,18 +90,7 @@ export function MethodsDialog({
         title="替换当前任务草稿？"
         description="现有正文会被刚才预览的内容替换。确认发送前，内容只留在本机。"
         confirmLabel="替换草稿"
-        onCancel={() => {
-          // The parent may have scrolled down to the generated draft. Only
-          // reveal the trigger if Dialog actually restores focus there.
-          const trigger = formalPreviewRef.current;
-          trigger?.addEventListener(
-            "focus",
-            () =>
-              trigger.scrollIntoView?.({ block: "nearest", inline: "nearest" }),
-            { once: true },
-          );
-          setReplacement(null);
-        }}
+        onCancel={() => setReplacement(null)}
         onConfirm={() => {
           if (replacement && draft === replacement.before)
             apply(replacement.run);

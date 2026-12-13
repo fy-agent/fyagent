@@ -462,6 +462,11 @@ function DialogLayer({
                 node.addEventListener("keydown", clear, { once: true });
               }
               node.focus({ preventScroll: true });
+              if (
+                requestedSource.current?.revealOnReturn &&
+                document.activeElement === node
+              )
+                node.scrollIntoView?.({ block: "nearest", inline: "nearest" });
             });
           }}
         >
