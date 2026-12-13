@@ -6,6 +6,13 @@ import {
   type SaveCustomGatewayTemplateRequest,
 } from "../../domain/configuration/presets/desktopPresetTemplates";
 import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
+import {
+  computeHeaderProjectionDigest,
+  describeHeaderProjection,
+  hasBlockingHeaderProjection,
+  isClonePreviewExpiredError,
+  isValidBatchPreviewId,
+} from "../../shared/features/models";
 import { useFeatures } from "../../shared/features/provider";
 import { featureKeys } from "../../shared/features/queries";
 import type {
@@ -150,18 +157,33 @@ function formatProbeSummary(entry: ProbeEntry | undefined): {
   };
 }
 
-interface BoundHealthPreview {
-  readonly view: "clone" | "rotate";
-  readonly confirmationKey: string;
-  readonly baseDraftSignature: string;
-  readonly overviewFingerprint: string;
-  readonly sourceTarget?: BatchSetupTargetId;
-  readonly targets: readonly BatchSetupTargetId[];
-  readonly items: readonly BatchProviderPreviewItem[];
-  readonly isRetry: boolean;
-  readonly retryChanges: readonly string[];
-  readonly hasUnready: boolean;
-}
+type BoundHealthPreview =
+  | {
+      readonly view: "clone";
+      readonly previewId: string;
+      readonly confirmationKey: string;
+      readonly baseDraftSignature: string;
+      readonly overviewFingerprint: string;
+      readonly sourceTarget: BatchSetupTargetId;
+      readonly targets: readonly BatchSetupTargetId[];
+      readonly items: readonly BatchProviderPreviewItem[];
+      readonly isRetry: boolean;
+      readonly retryChanges: readonly string[];
+      readonly hasUnready: boolean;
+      readonly hasHeaderBlock: boolean;
+    }
+  | {
+      readonly view: "rotate";
+      readonly confirmationKey: string;
+      readonly baseDraftSignature: string;
+      readonly overviewFingerprint: string;
+      readonly targets: readonly BatchSetupTargetId[];
+      readonly items: readonly BatchProviderPreviewItem[];
+      readonly isRetry: boolean;
+      readonly retryChanges: readonly string[];
+      readonly hasUnready: boolean;
+      readonly hasHeaderBlock: boolean;
+    };
 
 interface LastAppliedPreview {
   readonly view: "clone" | "rotate";
@@ -338,6 +360,7 @@ export function ModelHealthDialog({
   const previewGenRef = useRef(0);
   const activePreviewGenRef = useRef<number | null>(null);
   const sessionGenRef = useRef(0);
+  const consumedClonePreviewIdsRef = useRef<Set<string>>(new Set());
   const lastAppliedPreviewRef = useRef<LastAppliedPreview | null>(null);
   const writeLockRef = useRef(false);
   const mountedRef = useRef(true);
@@ -475,8 +498,7 @@ export function ModelHealthDialog({
     confirmedPreviewKey === activePreview.confirmationKey;
   const cloneRequiresExplicitConfirm = Boolean(
     activePreview?.view === "clone" &&
-      (Boolean(cloneFieldAnalysis?.hasLossyChanges) ||
-        (activePreview.isRetry && activePreview.retryChanges.length > 0)),
+      (Boolean(cloneFieldAnalysis?.hasLossyChanges) || activePreview.isRetry),
   );
   const rotateRequiresExplicitConfirm = Boolean(
     activePreview?.view === "rotate" &&
@@ -843,6 +865,17 @@ export function ModelHealthDialog({
         );
         return;
       }
+      if (
+        !isValidBatchPreviewId(result.previewId) ||
+        consumedClonePreviewIdsRef.current.has(result.previewId)
+      ) {
+        setPreviewState(null);
+        setConfirmedPreviewKey(null);
+        setError(
+          "克隆预览标识缺失或无效，无法继续写入，请重新点击「预览克隆范围」。",
+        );
+        return;
+      }
       if (!previewMatchesRequestedTargets(reqTargets, result.items)) {
         setPreviewState(null);
         setError(
@@ -864,16 +897,45 @@ export function ModelHealthDialog({
             prevApplied.overviewFingerprint !== reqFingerprint,
           )
         : [];
+      if (prevApplied) {
+        const prevByTarget = new Map(
+          prevApplied.items.map((item) => [item.target, item]),
+        );
+        for (const item of result.items) {
+          const prevItem = prevByTarget.get(item.target);
+          if (
+            prevItem &&
+            computeHeaderProjectionDigest(prevItem.headers) !==
+              computeHeaderProjectionDigest(item.headers)
+          ) {
+            retryChanges.push(
+              `${TARGET_LABEL_MAP[item.target]}：自定义请求头核对状态较上次预览已变化`,
+            );
+          }
+        }
+      }
+      const hasHeaderBlock = result.items.some((item) =>
+        hasBlockingHeaderProjection(item.headers),
+      );
+      const headerDigest = result.items
+        .map(
+          (item) =>
+            `${item.target}:${computeHeaderProjectionDigest(item.headers)}`,
+        )
+        .join(";");
       const confirmationKey = [
         "clone",
         String(reqGen),
+        result.previewId,
         reqSource,
         reqSig,
         reqFingerprint,
         computePreviewItemsDigest(result.items),
+        headerDigest,
       ].join("::");
       setPreviewState({
         view: "clone",
+        previewId: result.previewId,
         confirmationKey,
         baseDraftSignature: reqSig,
         overviewFingerprint: reqFingerprint,
@@ -882,7 +944,8 @@ export function ModelHealthDialog({
         items: result.items,
         isRetry,
         retryChanges,
-        hasUnready: result.items.some((item) => !item.ready),
+        hasUnready: hasHeaderBlock || result.items.some((item) => !item.ready),
+        hasHeaderBlock,
       });
     } catch {
       if (!isCurrent()) return;
@@ -908,6 +971,15 @@ export function ModelHealthDialog({
     }
     if (!activePreview || activePreview.view !== "clone") {
       setError("配置已变更或尚未预览，请先点击“预览克隆范围”。");
+      return;
+    }
+    if (
+      !isValidBatchPreviewId(activePreview.previewId) ||
+      consumedClonePreviewIdsRef.current.has(activePreview.previewId)
+    ) {
+      setPreviewState(null);
+      setConfirmedPreviewKey(null);
+      setError("克隆预览标识缺失或已失效，请重新点击「预览克隆范围」。");
       return;
     }
     if (
@@ -937,6 +1009,17 @@ export function ModelHealthDialog({
       setPreviewState(null);
       setConfirmedPreviewKey(null);
       setError("克隆预览与所选目标不一致，已拒绝写入，请重新预览。");
+      return;
+    }
+    if (
+      activePreview.hasHeaderBlock ||
+      activePreview.items.some((item) =>
+        hasBlockingHeaderProjection(item.headers),
+      )
+    ) {
+      setError(
+        "来源或目标存在需单独核对的自定义请求头，已禁止克隆写入，请取消勾选受影响目标或前往单端模型设置单独处理。",
+      );
       return;
     }
     if (
@@ -977,6 +1060,7 @@ export function ModelHealthDialog({
     }
 
     const submittedPreview = activePreview;
+    const submittedPreviewId = submittedPreview.previewId;
     const submittedTargets = [...submittedPreview.targets];
     const payload = buildClonePayload(submittedTargets);
     if (!payload || payload.destinationTargets.length === 0) {
@@ -991,7 +1075,8 @@ export function ModelHealthDialog({
       items: submittedPreview.items,
     };
 
-    // Consume preview and confirmation immediately before starting IPC write
+    // Consume previewId and confirmation immediately before starting IPC write
+    consumedClonePreviewIdsRef.current.add(submittedPreviewId);
     previewGenRef.current += 1;
     activePreviewGenRef.current = null;
     setPreviewBusy(false);
@@ -1003,7 +1088,10 @@ export function ModelHealthDialog({
     setApplying(true);
     setError(null);
     try {
-      const res = await ports.providers.applyCloneModelConfig(payload);
+      const res = await ports.providers.applyCloneModelConfig(
+        payload,
+        submittedPreviewId,
+      );
       const reconciled = reconcileBatchOutcomes(submittedTargets, res.outcomes);
       const merged = mergeBatchOutcomes(latestOutcomesRef.current, reconciled);
       const reconciledViews = reconciled.map((item) => ({
@@ -1046,7 +1134,15 @@ export function ModelHealthDialog({
         });
       }
       await invalidateModelQueries();
-    } catch {
+    } catch (err) {
+      if (isClonePreviewExpiredError(err)) {
+        if (mountedRef.current && sessionGenRef.current === applySessionGen) {
+          setError(
+            "当前克隆预览已过期或配置已变化，本次未写入，请重新点击「预览克隆范围」并核对后再确认写入。",
+          );
+        }
+        return;
+      }
       recordBlockedTargets(
         submittedTargets.map((target) => ({
           target,
@@ -1159,6 +1255,9 @@ export function ModelHealthDialog({
             prevApplied.overviewFingerprint !== reqFingerprint,
           )
         : [];
+      const hasHeaderBlock = result.items.some((item) =>
+        hasBlockingHeaderProjection(item.headers),
+      );
       const confirmationKey = [
         "rotate",
         String(reqGen),
@@ -1175,7 +1274,8 @@ export function ModelHealthDialog({
         items: result.items,
         isRetry,
         retryChanges,
-        hasUnready: result.items.some((item) => !item.ready),
+        hasUnready: hasHeaderBlock || result.items.some((item) => !item.ready),
+        hasHeaderBlock,
       });
     } catch {
       if (!isCurrent()) return;
@@ -1226,6 +1326,17 @@ export function ModelHealthDialog({
       setPreviewState(null);
       setConfirmedPreviewKey(null);
       setError("轮换预览与所选目标不一致，已拒绝写入，请重新预览。");
+      return;
+    }
+    if (
+      activePreview.hasHeaderBlock ||
+      activePreview.items.some((item) =>
+        hasBlockingHeaderProjection(item.headers),
+      )
+    ) {
+      setError(
+        "目标存在需单独核对的自定义请求头，已禁止直接写入，请取消勾选受影响应用或前往单端模型设置单独处理。",
+      );
       return;
     }
     if (
@@ -1406,6 +1517,9 @@ export function ModelHealthDialog({
           !effectiveBlockedTargets[entry.outcome.target],
       )
       .map((entry) => entry.outcome.target) ?? [];
+  const hasPreviewStaleOutcome = Boolean(
+    outcomes?.some((item) => item.receipt?.reason === "preview_stale"),
+  );
 
   const title =
     view === "clone"
@@ -1530,6 +1644,7 @@ export function ModelHealthDialog({
                   disabled={
                     busy ||
                     activePreview.hasUnready ||
+                    activePreview.hasHeaderBlock ||
                     (view === "clone" &&
                       cloneRequiresExplicitConfirm &&
                       !isPreviewConfirmed) ||
@@ -1571,7 +1686,9 @@ export function ModelHealthDialog({
                 >
                   {previewBusy
                     ? "正在检查…"
-                    : `重新预览失败项 (${retryableFailedTargets.length})`}
+                    : hasPreviewStaleOutcome
+                      ? `重新预览 (${retryableFailedTargets.length})`
+                      : `重新预览失败项 (${retryableFailedTargets.length})`}
                 </Button>
               </>
             ) : hasBlockedTargets ? (
@@ -1996,19 +2113,90 @@ export function ModelHealthDialog({
               ) : null}
               {activePreview.hasUnready ? (
                 <InlineNotice tone="warning">
-                  存在未就绪目标，请先处理预览中的提示或取消勾选后重新预览。
+                  {activePreview.hasHeaderBlock
+                    ? "来源或目标存在需单独核对的自定义请求头，为防止静默丢失或覆盖已禁止克隆写入；请先取消勾选受影响目标后重新预览，或前往单端模型设置单独核对。"
+                    : "存在未就绪目标，请先处理预览中的提示或取消勾选后重新预览。"}
                 </InlineNotice>
+              ) : null}
+              {activePreview.hasHeaderBlock ? (
+                <section
+                  className="fy-preset-batch-preview"
+                  aria-label="自定义请求头安全核对"
+                >
+                  <strong>自定义请求头安全核对</strong>
+                  <ul className="fy-clone-plan-list">
+                    {activePreview.items.map((item) => {
+                      const headerNotice = describeHeaderProjection(
+                        item.headers,
+                        {
+                          mode: "clone",
+                          targetLabel: TARGET_LABEL_MAP[item.target],
+                          sourceLabel:
+                            TARGET_LABEL_MAP[activePreview.sourceTarget],
+                        },
+                      );
+                      if (!headerNotice) return null;
+                      return (
+                        <li key={item.target} className="fy-clone-plan-card">
+                          <div className="fy-clone-plan-header">
+                            <strong>{TARGET_LABEL_MAP[item.target]}</strong>
+                            <Badge tone="warning">需单独核对，已禁止写入</Badge>
+                          </div>
+                          <InlineNotice tone="warning">
+                            <div>
+                              <strong>{headerNotice.title}</strong>
+                              <p className="fy-preset-batch-paths">
+                                {headerNotice.affectedScope}
+                              </p>
+                              <p>{headerNotice.summary}</p>
+                              {headerNotice.rows.length > 0 ? (
+                                <ul
+                                  aria-label={`${TARGET_LABEL_MAP[item.target]} 自定义请求头核对项`}
+                                >
+                                  {headerNotice.rows.map((row) => (
+                                    <li key={row.key}>
+                                      <span>{row.sideLabel}</span> ·{" "}
+                                      {row.redacted ? (
+                                        <span>{row.displayName}</span>
+                                      ) : (
+                                        <code>{row.displayName}</code>
+                                      )}{" "}
+                                      · {row.kindLabel}
+                                      {row.sensitive
+                                        ? " · 敏感项（不展示值）"
+                                        : ""}
+                                      {" · "}
+                                      {row.actionLabel}
+                                      {row.reasonLabel
+                                        ? `（${row.reasonLabel}）`
+                                        : ""}
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : null}
+                              <p className="fy-preset-batch-paths">
+                                {headerNotice.nextStep}
+                              </p>
+                            </div>
+                          </InlineNotice>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
               ) : null}
               <ModelClonePreview
                 plans={cloneFieldAnalysis.plans}
-                hasLossyChanges={cloneRequiresExplicitConfirm}
+                hasLossyChanges={
+                  cloneRequiresExplicitConfirm && !activePreview.hasHeaderBlock
+                }
                 lossyConfirmed={isPreviewConfirmed}
                 onLossyConfirmedChange={(checked) =>
                   setConfirmedPreviewKey(
                     checked ? activePreview.confirmationKey : null,
                   )
                 }
-                disabled={busy}
+                disabled={busy || activePreview.hasHeaderBlock}
               />
             </>
           ) : null}
@@ -2190,6 +2378,10 @@ export function ModelHealthDialog({
               <ul>
                 {activePreview.items.map((item) => {
                   const safeWarning = sanitizeDisplayWarning(item.warning);
+                  const headerNotice = describeHeaderProjection(item.headers, {
+                    mode: "batch",
+                    targetLabel: TARGET_LABEL_MAP[item.target],
+                  });
                   return (
                     <li key={item.target}>
                       <div>
@@ -2201,6 +2393,45 @@ export function ModelHealthDialog({
                         <div className="fy-preset-batch-paths">
                           文件：{item.paths.join(" , ")}
                         </div>
+                      ) : null}
+                      {headerNotice ? (
+                        <InlineNotice tone="warning">
+                          <div>
+                            <strong>{headerNotice.title}</strong>
+                            <p className="fy-preset-batch-paths">
+                              {headerNotice.affectedScope}
+                            </p>
+                            <p>{headerNotice.summary}</p>
+                            {headerNotice.rows.length > 0 ? (
+                              <ul
+                                aria-label={`${TARGET_LABEL_MAP[item.target]} 自定义请求头核对项`}
+                              >
+                                {headerNotice.rows.map((row) => (
+                                  <li key={row.key}>
+                                    <span>{row.sideLabel}</span> ·{" "}
+                                    {row.redacted ? (
+                                      <span>{row.displayName}</span>
+                                    ) : (
+                                      <code>{row.displayName}</code>
+                                    )}{" "}
+                                    · {row.kindLabel}
+                                    {row.sensitive
+                                      ? " · 敏感项（不展示值）"
+                                      : ""}
+                                    {" · "}
+                                    {row.actionLabel}
+                                    {row.reasonLabel
+                                      ? `（${row.reasonLabel}）`
+                                      : ""}
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : null}
+                            <p className="fy-preset-batch-paths">
+                              {headerNotice.nextStep}
+                            </p>
+                          </div>
+                        </InlineNotice>
                       ) : null}
                       {safeWarning ? (
                         <InlineNotice tone="warning">

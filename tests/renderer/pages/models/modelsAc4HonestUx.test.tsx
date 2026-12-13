@@ -342,6 +342,7 @@ describe("#501 AC-4: model dialogs, presets, chips, icons, and honest copy", () 
     );
     ports.providers.previewCloneModelConfig = vi.fn(
       async (req: CloneModelConfigRequest) => ({
+        previewId: "88888888-8888-4888-8888-888888888801",
         items: req.destinationTargets.map((target) => ({
           target,
           paths: [`~/.config/${target}/config`],

@@ -15,7 +15,12 @@ import {
 import type { ApiProtocol } from "../../domain/configuration/providerApi";
 import { getUndoEpochSnapshot } from "../../shared/features/change-snapshots-ui/invalidateAfterUndo";
 import { ExternalLinkButton } from "../../shared/features/controls/ExternalLinkButton";
-import { classifyBatchSetupCommandError } from "../../shared/features/models";
+import {
+  classifyBatchSetupCommandError,
+  describeHeaderProjection,
+  hasBlockingHeaderProjection,
+  isValidBatchPreviewId,
+} from "../../shared/features/models";
 import { useFeatures } from "../../shared/features/provider";
 import {
   featureKeys,
@@ -27,7 +32,10 @@ import type {
   BatchSetupTargetSpec,
   BatchTargetOutcome,
 } from "../../shared/features/types";
-import { isValidWriteMetadataValue } from "../../shared/features/write-receipts";
+import {
+  sanitizeDisplayWarning,
+  sanitizeUrlForDisplay,
+} from "./cloneFieldPlan";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import type { DialogOriginRef } from "../../shared/ui/dialogOrigin";
@@ -100,6 +108,7 @@ interface BoundBatchPreview {
   readonly specs: readonly BatchSetupTargetSpec[];
   readonly items: readonly BatchProviderPreviewItem[];
   readonly hasUnready: boolean;
+  readonly hasHeaderBlock: boolean;
 }
 
 function validatePreviewMatchesTargets(
@@ -640,7 +649,7 @@ export function PresetBatchDrawer({
         targets: specs,
       });
       if (!isCurrent()) return;
-      if (!isValidWriteMetadataValue(result.previewId)) {
+      if (!isValidBatchPreviewId(result.previewId)) {
         setPreviewState(null);
         setError("预览标识缺失或无效，无法继续写入，请重新预览。");
         return;
@@ -650,13 +659,17 @@ export function PresetBatchDrawer({
         setError("预览结果缺少部分所选目标，已拒绝继续写入，请重新预览。");
         return;
       }
+      const hasHeaderBlock = result.items.some((item) =>
+        hasBlockingHeaderProjection(item.headers),
+      );
       setPreviewState({
         previewId: result.previewId,
         draftSignature: reqSignature,
         targets: reqTargets,
         specs,
         items: result.items,
-        hasUnready: result.items.some((item) => !item.ready),
+        hasUnready: hasHeaderBlock || result.items.some((item) => !item.ready),
+        hasHeaderBlock,
       });
     } catch {
       if (!isCurrent()) return;
@@ -758,7 +771,7 @@ export function PresetBatchDrawer({
       setError("配置已变更或尚未预览，请先点击“预览改动范围”。");
       return;
     }
-    if (!isValidWriteMetadataValue(activePreview.previewId)) {
+    if (!isValidBatchPreviewId(activePreview.previewId)) {
       setPreviewState(null);
       setError("预览标识缺失或无效，请重新预览。");
       return;
@@ -779,6 +792,17 @@ export function PresetBatchDrawer({
     ) {
       setPreviewState(null);
       setError("当前预览包含未确认安装或不支持该模板的应用，请重新预览。");
+      return;
+    }
+    if (
+      activePreview.hasHeaderBlock ||
+      activePreview.items.some((item) =>
+        hasBlockingHeaderProjection(item.headers),
+      )
+    ) {
+      setError(
+        "所选目标存在需单独核对的自定义请求头，已禁止直接写入，请取消勾选受影响应用或前往单端模型设置单独核对。",
+      );
       return;
     }
     if (
@@ -1006,6 +1030,7 @@ export function PresetBatchDrawer({
                   writing ||
                   templateForm !== null ||
                   activePreview.hasUnready ||
+                  activePreview.hasHeaderBlock ||
                   !selectedPresetAvailable
                 }
                 onClick={() => void handleApply()}
@@ -1510,27 +1535,74 @@ export function PresetBatchDrawer({
             </p>
             {activePreview.hasUnready ? (
               <InlineNotice tone="warning">
-                存在未就绪目标，请先处理下方提示或取消勾选未就绪应用后再重新预览。
+                {activePreview.hasHeaderBlock
+                  ? "检测到自定义请求头需单独核对，为防止静默丢失或覆盖已禁止写入；请先取消勾选受影响应用后重新预览，或前往单端模型设置单独处理。"
+                  : "存在未就绪目标，请先处理下方提示或取消勾选未就绪应用后再重新预览。"}
               </InlineNotice>
             ) : null}
             <ul>
-              {activePreview.items.map((item) => (
-                <li key={item.target}>
-                  <div>
-                    <strong>{TARGET_LABEL_MAP[item.target]}</strong> · 模型{" "}
-                    <code>{item.modelId}</code> · 地址{" "}
-                    <code>{item.baseUrl}</code>
-                  </div>
-                  {item.paths.length > 0 ? (
-                    <div className="fy-preset-batch-paths">
-                      文件：{item.paths.join(" , ")}
+              {activePreview.items.map((item) => {
+                const safeBaseUrl = sanitizeUrlForDisplay(item.baseUrl);
+                const safeWarning = sanitizeDisplayWarning(item.warning);
+                const headerNotice = describeHeaderProjection(item.headers, {
+                  mode: "batch",
+                  targetLabel: TARGET_LABEL_MAP[item.target],
+                });
+                return (
+                  <li key={item.target}>
+                    <div>
+                      <strong>{TARGET_LABEL_MAP[item.target]}</strong> · 模型{" "}
+                      <code>{item.modelId}</code> · 地址{" "}
+                      <code>{safeBaseUrl}</code>
                     </div>
-                  ) : null}
-                  {item.warning ? (
-                    <InlineNotice tone="warning">{item.warning}</InlineNotice>
-                  ) : null}
-                </li>
-              ))}
+                    {item.paths.length > 0 ? (
+                      <div className="fy-preset-batch-paths">
+                        文件：{item.paths.join(" , ")}
+                      </div>
+                    ) : null}
+                    {headerNotice ? (
+                      <InlineNotice tone="warning">
+                        <div>
+                          <strong>{headerNotice.title}</strong>
+                          <p className="fy-preset-batch-paths">
+                            {headerNotice.affectedScope}
+                          </p>
+                          <p>{headerNotice.summary}</p>
+                          {headerNotice.rows.length > 0 ? (
+                            <ul
+                              aria-label={`${TARGET_LABEL_MAP[item.target]} 自定义请求头核对项`}
+                            >
+                              {headerNotice.rows.map((row) => (
+                                <li key={row.key}>
+                                  <span>{row.sideLabel}</span> ·{" "}
+                                  {row.redacted ? (
+                                    <span>{row.displayName}</span>
+                                  ) : (
+                                    <code>{row.displayName}</code>
+                                  )}{" "}
+                                  · {row.kindLabel}
+                                  {row.sensitive ? " · 敏感项（不展示值）" : ""}
+                                  {" · "}
+                                  {row.actionLabel}
+                                  {row.reasonLabel
+                                    ? `（${row.reasonLabel}）`
+                                    : ""}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
+                          <p className="fy-preset-batch-paths">
+                            {headerNotice.nextStep}
+                          </p>
+                        </div>
+                      </InlineNotice>
+                    ) : null}
+                    {safeWarning ? (
+                      <InlineNotice tone="warning">{safeWarning}</InlineNotice>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           </section>
         ) : null}

@@ -658,6 +658,518 @@ describe("#500 native write-receipt and export port contracts", () => {
         expect(String(err)).not.toContain("batch-secret-key");
       }
     });
+
+    it("validates optional HeaderProjectionSummary strictly per distribution.rs, strips empty optional fields, and rejects ready=true when headers block or have rows", async () => {
+      const { createModelFeaturePorts } = await import(
+        "@/shared/platform/tauri/feature-ports/models"
+      );
+      const port = createModelFeaturePorts().providers;
+      const previewUuid = "11111111-1111-4111-8111-111111111111";
+
+      // 1. Valid empty headers with ready=true succeeds and strips empty optional fields
+      invoke.mockResolvedValueOnce({
+        previewId: previewUuid,
+        items: [
+          {
+            target: "codex",
+            paths: ["~/.codex/config.toml"],
+            baseUrl: "https://example.invalid/v1",
+            modelId: "gpt-5.4",
+            ready: true,
+            warning: null,
+            headers: {
+              hasCustomHeaders: false,
+              hasManagedTargetHeaders: false,
+              rows: [],
+              blocker: null,
+            },
+          },
+        ],
+      });
+      const cleanPreview = await port.previewBatchSetup({
+        targets: [
+          {
+            ...batchReq.targets[0]!,
+            target: "codex",
+          },
+        ],
+      });
+      expect(cleanPreview.previewId).toBe(previewUuid);
+      expect(cleanPreview.items[0]).toEqual({
+        target: "codex",
+        paths: ["~/.codex/config.toml"],
+        baseUrl: "https://example.invalid/v1",
+        modelId: "gpt-5.4",
+        ready: true,
+        headers: {
+          hasCustomHeaders: false,
+          hasManagedTargetHeaders: false,
+          rows: [],
+        },
+      });
+      expect(
+        Object.prototype.hasOwnProperty.call(cleanPreview.items[0]!, "warning"),
+      ).toBe(false);
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          cleanPreview.items[0]!.headers!,
+          "blocker",
+        ),
+      ).toBe(false);
+
+      // 2. Valid blocking headers (ready=false) accepts public name & x-redacted and strips empty row.code
+      invoke.mockResolvedValueOnce({
+        previewId: "22222222-2222-4222-8222-222222222222",
+        items: [
+          {
+            target: "codex",
+            paths: ["~/.codex/config.toml"],
+            baseUrl: "https://example.invalid/v1",
+            modelId: "gpt-5.4",
+            ready: false,
+            headers: {
+              hasCustomHeaders: false,
+              hasManagedTargetHeaders: true,
+              blocker: "external_conflict",
+              rows: [
+                {
+                  side: "target",
+                  name: "x-team-id",
+                  kind: "literal",
+                  sensitive: false,
+                  action: "conflict",
+                  code: null,
+                },
+                {
+                  side: "target",
+                  name: "x-redacted",
+                  kind: "external",
+                  sensitive: true,
+                  action: "conflict",
+                  code: "external_conflict",
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const blockedPreview = await port.previewBatchSetup({
+        targets: [{ ...batchReq.targets[0]!, target: "codex" }],
+      });
+      expect(blockedPreview.items[0]?.ready).toBe(false);
+      expect(blockedPreview.items[0]?.headers?.blocker).toBe(
+        "external_conflict",
+      );
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          blockedPreview.items[0]!.headers!.rows[0]!,
+          "code",
+        ),
+      ).toBe(false);
+      expect(blockedPreview.items[0]?.headers?.rows[1]?.code).toBe(
+        "external_conflict",
+      );
+
+      // 3. Rejects ready=true when blocker is present
+      invoke.mockResolvedValueOnce({
+        previewId: previewUuid,
+        items: [
+          {
+            target: "codex",
+            paths: ["~/.codex/config.toml"],
+            baseUrl: "https://example.invalid/v1",
+            modelId: "gpt-5.4",
+            ready: true,
+            headers: {
+              hasCustomHeaders: false,
+              hasManagedTargetHeaders: false,
+              rows: [],
+              blocker: "storage",
+            },
+          },
+        ],
+      });
+      await expect(
+        port.previewBatchSetup({ targets: batchReq.targets }),
+      ).rejects.toThrow("Batch provider preview result is unavailable");
+
+      // 4. Rejects ready=true when any header row exists (even retain with no blocker)
+      invoke.mockResolvedValueOnce({
+        previewId: previewUuid,
+        items: [
+          {
+            target: "codex",
+            paths: ["~/.codex/config.toml"],
+            baseUrl: "https://example.invalid/v1",
+            modelId: "gpt-5.4",
+            ready: true,
+            headers: {
+              hasCustomHeaders: true,
+              hasManagedTargetHeaders: true,
+              rows: [
+                {
+                  side: "source",
+                  name: "x-team",
+                  kind: "literal",
+                  sensitive: false,
+                  action: "retain",
+                },
+              ],
+            },
+          },
+        ],
+      });
+      await expect(
+        port.previewBatchSetup({ targets: batchReq.targets }),
+      ).rejects.toThrow("Batch provider preview result is unavailable");
+
+      // 5. Rejects unsafe row.name (hc_*, sk-*, spaces, >64 chars), unknown HeaderCode, and contradictory hasCustomHeaders
+      for (const badHeaders of [
+        {
+          hasCustomHeaders: false,
+          hasManagedTargetHeaders: true,
+          blocker: "external_conflict",
+          rows: [
+            {
+              side: "target",
+              name: "hc_secret_ref",
+              kind: "credential",
+              sensitive: true,
+              action: "conflict",
+            },
+          ],
+        },
+        {
+          hasCustomHeaders: false,
+          hasManagedTargetHeaders: true,
+          blocker: "external_conflict",
+          rows: [
+            {
+              side: "target",
+              name: "sk-live-secret",
+              kind: "external",
+              sensitive: true,
+              action: "conflict",
+            },
+          ],
+        },
+        {
+          hasCustomHeaders: false,
+          hasManagedTargetHeaders: true,
+          blocker: "not_a_real_header_code",
+          rows: [],
+        },
+        {
+          hasCustomHeaders: true,
+          hasManagedTargetHeaders: false,
+          blocker: "unsupported_client",
+          rows: [],
+        },
+        {
+          hasCustomHeaders: false,
+          hasManagedTargetHeaders: true,
+          blocker: "external_conflict",
+          rows: [
+            {
+              side: "target",
+              name: "x-env-secret",
+              kind: "env",
+              sensitive: false,
+              action: "conflict",
+            },
+          ],
+        },
+      ]) {
+        invoke.mockResolvedValueOnce({
+          previewId: previewUuid,
+          items: [
+            {
+              target: "codex",
+              paths: ["~/.codex/config.toml"],
+              baseUrl: "https://example.invalid/v1",
+              modelId: "gpt-5.4",
+              ready: false,
+              headers: badHeaders,
+            },
+          ],
+        });
+        await expect(
+          port.previewBatchSetup({ targets: batchReq.targets }),
+        ).rejects.toThrow("Batch provider preview result is unavailable");
+      }
+
+      // 6. Strips null headers cleanly on BatchProviderPreviewItem
+      invoke.mockResolvedValueOnce({
+        previewId: previewUuid,
+        items: [
+          {
+            target: "omp",
+            paths: ["~/.omp/agent/models.yml"],
+            baseUrl: "https://example.invalid/v1",
+            modelId: "model-a",
+            ready: true,
+            headers: null,
+          },
+        ],
+      });
+      const nullHeadersRes = await port.previewBatchSetup({
+        targets: batchReq.targets,
+      });
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          nullHeadersRes.items[0]!,
+          "headers",
+        ),
+      ).toBe(false);
+    });
+  });
+
+  describe("preview_clone_model_config, apply_clone_model_config, and rotation preview", () => {
+    const cloneReq = {
+      sourceTarget: "codex" as const,
+      destinationTargets: ["claude" as const],
+    };
+
+    it("requires previewId on preview_clone_model_config (passing only {request}), forwards {request, previewId} on apply, rejects missing previewId, and keeps rotation previewId optional", async () => {
+      const { createModelFeaturePorts } = await import(
+        "@/shared/platform/tauri/feature-ports/models"
+      );
+      const port = createModelFeaturePorts().providers;
+      const clonePreviewId = "33333333-3333-4333-8333-333333333333";
+
+      // preview_clone_model_config without previewId, with null previewId, or whitespace previewId MUST reject
+      for (const badPreview of [
+        {
+          items: [
+            {
+              target: "claude",
+              paths: ["~/.claude/settings.json"],
+              baseUrl: "https://example.invalid/anthropic",
+              modelId: "gpt-5.4",
+              ready: true,
+            },
+          ],
+        },
+        {
+          previewId: null,
+          items: [
+            {
+              target: "claude",
+              paths: ["~/.claude/settings.json"],
+              baseUrl: "https://example.invalid/anthropic",
+              modelId: "gpt-5.4",
+              ready: true,
+            },
+          ],
+        },
+        {
+          previewId: "   ",
+          items: [
+            {
+              target: "claude",
+              paths: ["~/.claude/settings.json"],
+              baseUrl: "https://example.invalid/anthropic",
+              modelId: "gpt-5.4",
+              ready: true,
+            },
+          ],
+        },
+      ]) {
+        invoke.mockResolvedValueOnce(badPreview);
+        await expect(port.previewCloneModelConfig(cloneReq)).rejects.toThrow(
+          "Batch provider preview result is unavailable",
+        );
+      }
+      expect(invoke).toHaveBeenLastCalledWith("preview_clone_model_config", {
+        request: cloneReq,
+      });
+
+      // Valid clone preview with previewId and blocking headers
+      invoke.mockResolvedValueOnce({
+        previewId: clonePreviewId,
+        items: [
+          {
+            target: "claude",
+            paths: ["~/.claude/settings.json"],
+            baseUrl: "https://example.invalid/anthropic",
+            modelId: "gpt-5.4",
+            ready: false,
+            headers: {
+              hasCustomHeaders: true,
+              hasManagedTargetHeaders: false,
+              blocker: "unsupported_client",
+              rows: [
+                {
+                  side: "source",
+                  name: "x-tenant",
+                  kind: "literal",
+                  sensitive: false,
+                  action: "unsupported",
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const clonePreview = await port.previewCloneModelConfig(cloneReq);
+      expect(clonePreview.previewId).toBe(clonePreviewId);
+      expect(clonePreview.items[0]?.headers?.blocker).toBe(
+        "unsupported_client",
+      );
+
+      // applyCloneModelConfig MUST reject missing/empty/whitespace previewId before calling invoke
+      const callsBeforeBadApply = invoke.mock.calls.length;
+      await expect(port.applyCloneModelConfig(cloneReq, "")).rejects.toThrow();
+      await expect(
+        port.applyCloneModelConfig(cloneReq, "   "),
+      ).rejects.toThrow();
+      await expect(
+        port.applyCloneModelConfig(cloneReq, undefined as unknown as string),
+      ).rejects.toThrow();
+      expect(invoke).toHaveBeenCalledTimes(callsBeforeBadApply);
+
+      // applyCloneModelConfig forwards exact { request, previewId }
+      invoke.mockResolvedValueOnce({
+        outcomes: [
+          {
+            target: "claude",
+            status: "applied",
+            message: "ok",
+            paths: ["~/.claude/settings.json"],
+            receipt: {
+              targetId: "claude",
+              stage: "Readback",
+              reason: "confirmed",
+              outcome: "confirmed",
+              beforeRevision: "unversioned",
+            },
+          },
+        ],
+      });
+      await port.applyCloneModelConfig(cloneReq, clonePreviewId);
+      expect(invoke).toHaveBeenLastCalledWith("apply_clone_model_config", {
+        request: cloneReq,
+        previewId: clonePreviewId,
+      });
+
+      // previewApiKeyRotation STILL works WITHOUT previewId (both omitted and null)
+      invoke.mockResolvedValueOnce({
+        items: [
+          {
+            target: "codex",
+            paths: ["~/.codex/config.toml"],
+            baseUrl: "https://example.invalid/v1",
+            modelId: "gpt-5.4",
+            ready: true,
+          },
+        ],
+      });
+      const rotatePreview = await port.previewApiKeyRotation({
+        targets: ["codex"],
+      });
+      expect(rotatePreview.previewId).toBeUndefined();
+      expect(
+        Object.prototype.hasOwnProperty.call(rotatePreview, "previewId"),
+      ).toBe(false);
+      expect(rotatePreview.items).toHaveLength(1);
+
+      invoke.mockResolvedValueOnce({
+        previewId: null,
+        items: [
+          {
+            target: "codex",
+            paths: ["~/.codex/config.toml"],
+            baseUrl: "https://example.invalid/v1",
+            modelId: "gpt-5.4",
+            ready: true,
+          },
+        ],
+      });
+      const rotateNullPreview = await port.previewApiKeyRotation({
+        targets: ["codex"],
+      });
+      expect(
+        Object.prototype.hasOwnProperty.call(rotateNullPreview, "previewId"),
+      ).toBe(false);
+    });
+
+    it("accepts all 27 HeaderCode values in port parsing and maps every enum without leaking raw enum tokens", async () => {
+      const { createModelFeaturePorts } = await import(
+        "@/shared/platform/tauri/feature-ports/models"
+      );
+      const {
+        HEADER_PROJECTION_ACTIONS,
+        HEADER_PROJECTION_CODES,
+        HEADER_PROJECTION_KINDS,
+        HEADER_PROJECTION_SIDES,
+        describeHeaderProjection,
+      } = await import("@/shared/features/models");
+      const port = createModelFeaturePorts().providers;
+      const previewUuid = "99999999-9999-4999-8999-999999999999";
+
+      const forbiddenTokens = [
+        ...HEADER_PROJECTION_SIDES,
+        ...HEADER_PROJECTION_KINDS,
+        ...HEADER_PROJECTION_ACTIONS,
+        ...HEADER_PROJECTION_CODES,
+        "x-redacted",
+      ];
+
+      expect(HEADER_PROJECTION_CODES).toHaveLength(27);
+
+      for (const code of HEADER_PROJECTION_CODES) {
+        invoke.mockResolvedValueOnce({
+          previewId: previewUuid,
+          items: [
+            {
+              target: "codex",
+              paths: ["~/.codex/config.toml"],
+              baseUrl: "https://example.invalid/v1",
+              modelId: "gpt-5.4",
+              ready: false,
+              headers: {
+                hasCustomHeaders: false,
+                hasManagedTargetHeaders: false,
+                blocker: code,
+                rows: [
+                  {
+                    side: "target",
+                    name: "x-redacted",
+                    kind: "credential",
+                    sensitive: true,
+                    action: "conflict",
+                    code,
+                  },
+                ],
+              },
+            },
+          ],
+        });
+        const parsed = await port.previewCloneModelConfig(cloneReq);
+        const notice = describeHeaderProjection(parsed.items[0]?.headers, {
+          mode: "clone",
+          targetLabel: "Codex",
+          sourceLabel: "Claude Code",
+        });
+        expect(notice).not.toBeNull();
+        const rendered = [
+          notice!.title,
+          notice!.affectedScope,
+          notice!.summary,
+          notice!.nextStep,
+          ...notice!.rows.flatMap((row) => [
+            row.sideLabel,
+            row.displayName,
+            row.kindLabel,
+            row.actionLabel,
+            row.reasonLabel ?? "",
+          ]),
+        ].join(" ");
+        for (const token of forbiddenTokens) {
+          expect(rendered).not.toContain(token);
+        }
+      }
+    });
   });
 
   describe("workspaceTransfer export port", () => {

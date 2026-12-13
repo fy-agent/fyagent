@@ -13,6 +13,7 @@ import { FeatureProvider } from "@/shared/features/provider";
 import type {
   ApiKeyRotationApplyRequest,
   ApiKeyRotationPreviewRequest,
+  BatchProviderApplyResult,
   BatchProviderPreviewResult,
   CloneModelConfigRequest,
   ModelHealthOverview,
@@ -243,6 +244,7 @@ describe("ModelHealthDialog", () => {
       async (req: CloneModelConfigRequest) => {
         previewAttempt += 1;
         return {
+          previewId: `11111111-1111-4111-8111-11111111110${previewAttempt}`,
           items: req.destinationTargets.map((target) => ({
             target,
             paths: [`~/.config/${target}/config`],
@@ -354,9 +356,15 @@ describe("ModelHealthDialog", () => {
       expect(ports.providers.applyCloneModelConfig).toHaveBeenCalledTimes(2),
     );
     expect(
+      vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[0]?.[1],
+    ).toBe("11111111-1111-4111-8111-111111111101");
+    expect(
       vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[1][0]
         .destinationTargets,
     ).toEqual(["workbuddy"]);
+    expect(
+      vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[1]?.[1],
+    ).toBe("11111111-1111-4111-8111-111111111102");
   });
 
   it("pre-selects same-host targets for API key rotation, trims new key, applies, and distinguishes readback from software adoption", async () => {
@@ -774,6 +782,7 @@ describe("ModelHealthDialog", () => {
     );
     ports.providers.previewCloneModelConfig = vi.fn(
       async (req: CloneModelConfigRequest) => ({
+        previewId: "22222222-2222-4222-8222-222222222201",
         items: req.destinationTargets.map((target) => ({
           target,
           paths: [`~/.config/${target}/config`],
@@ -857,6 +866,7 @@ describe("ModelHealthDialog", () => {
           });
         }
         return Promise.resolve({
+          previewId: `33333333-3333-4333-8333-33333333330${clonePreviewCall}`,
           items: req.destinationTargets.map((target) => ({
             target,
             paths: [`~/.config/${target}/config`],
@@ -920,6 +930,7 @@ describe("ModelHealthDialog", () => {
     // Late Preview #1 arrives -> MUST be discarded and MUST NOT replace Preview #2
     await act(async () => {
       resolveLateClonePreview({
+        previewId: "33333333-3333-4333-8333-333333333301",
         items: [
           {
             target: "workbuddy",
@@ -1015,6 +1026,7 @@ describe("ModelHealthDialog", () => {
         if (previewCall === 3) {
           // Simulate backend returning extra unexpected target ("grokbuild") during workbuddy-only retry
           return Promise.resolve({
+            previewId: "44444444-4444-4444-8444-444444444403",
             items: [
               {
                 target: "workbuddy" as const,
@@ -1034,6 +1046,7 @@ describe("ModelHealthDialog", () => {
           });
         }
         return Promise.resolve({
+          previewId: `44444444-4444-4444-8444-44444444440${previewCall}`,
           items: req.destinationTargets.map((target) => ({
             target,
             paths: [`~/.config/${target}/config`],
@@ -1097,6 +1110,7 @@ describe("ModelHealthDialog", () => {
     );
     await act(async () => {
       resolveInFlightPreview({
+        previewId: "44444444-4444-4444-8444-444444444401",
         items: [
           {
             target: "workbuddy",
@@ -1155,6 +1169,7 @@ describe("ModelHealthDialog", () => {
     });
     ports.providers.previewCloneModelConfig = vi.fn(
       async (req: CloneModelConfigRequest) => ({
+        previewId: "55555555-5555-4555-8555-555555555501",
         items: req.destinationTargets.map((target) => ({
           target,
           paths: [`~/.config/${target}/config`],
@@ -1181,5 +1196,449 @@ describe("ModelHealthDialog", () => {
     expect(document.body.textContent).not.toContain(
       "sk-previewsecret9876543210",
     );
+  });
+
+  it("blocks clone write when preview has custom header blockers or rows, shows source/target review without raw enums or secrets, and keeps empty headers unchanged", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    let previewCall = 0;
+    ports.providers.previewCloneModelConfig = vi.fn(
+      async (req: CloneModelConfigRequest) => {
+        previewCall += 1;
+        if (previewCall === 1) {
+          return {
+            previewId: "66666666-6666-4666-8666-666666666601",
+            items: req.destinationTargets.map((target) => ({
+              target,
+              paths: [`~/.config/${target}/config`],
+              baseUrl: "https://api.deepseek.com/v1",
+              modelId: "deepseek-chat",
+              ready: false,
+              headers: {
+                hasCustomHeaders: true,
+                hasManagedTargetHeaders: false,
+                blocker: "unsupported_client" as const,
+                rows: [
+                  {
+                    side: "source" as const,
+                    name: "x-gateway-tenant",
+                    kind: "literal" as const,
+                    sensitive: false,
+                    action: "unsupported" as const,
+                  },
+                  {
+                    side: "source" as const,
+                    name: "x-redacted",
+                    kind: "credential" as const,
+                    sensitive: true,
+                    action: "unsupported" as const,
+                  },
+                ],
+              },
+            })),
+          };
+        }
+        if (previewCall === 2) {
+          // Blocker with 0 rows (e.g. storage read failure) MUST ALSO block write and never leak raw "storage"
+          return {
+            previewId: "66666666-6666-4666-8666-666666666602",
+            items: req.destinationTargets.map((target) => ({
+              target,
+              paths: [`~/.config/${target}/config`],
+              baseUrl: "https://api.deepseek.com/v1",
+              modelId: "deepseek-chat",
+              ready: false,
+              headers: {
+                hasCustomHeaders: false,
+                hasManagedTargetHeaders: false,
+                blocker: "storage" as const,
+                rows: [],
+              },
+            })),
+          };
+        }
+        return {
+          previewId: "66666666-6666-4666-8666-666666666603",
+          items: req.destinationTargets.map((target) => ({
+            target,
+            paths: [`~/.config/${target}/config`],
+            baseUrl: "https://api.deepseek.com/v1",
+            modelId: "deepseek-chat",
+            ready: true,
+            headers: {
+              hasCustomHeaders: false,
+              hasManagedTargetHeaders: false,
+              rows: [],
+            },
+          })),
+        };
+      },
+    );
+    ports.providers.applyCloneModelConfig = vi.fn();
+
+    renderDialog(ports);
+    const codexRow = await screen.findByTestId("health-row-codex");
+    await user.click(
+      within(codexRow).getByRole("button", { name: "克隆到其他端" }),
+    );
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+
+    const headerSection = await screen.findByRole("region", {
+      name: "自定义请求头安全核对",
+    });
+    expect(screen.getByRole("button", { name: "确认克隆写入" })).toBeDisabled();
+    expect(ports.providers.applyCloneModelConfig).not.toHaveBeenCalled();
+
+    expect(headerSection).toHaveTextContent("x-gateway-tenant");
+    expect(headerSection).toHaveTextContent("已脱敏请求头");
+    expect(headerSection).toHaveTextContent(/Codex/);
+    expect(headerSection).toHaveTextContent(/不支持/);
+    expect(headerSection).toHaveTextContent(/静默/);
+    expect(headerSection).toHaveTextContent(/下一步|取消勾选|单独核对/);
+
+    const bodyText = document.body.textContent ?? "";
+    for (const rawEnum of [
+      "unsupported_client",
+      "external_conflict",
+      "requires_plan",
+      "credential",
+      "x-redacted",
+    ]) {
+      expect(bodyText).not.toContain(rawEnum);
+    }
+
+    // Returning to edit via keyboard works cleanly; blocker with 0 rows also blocks without raw enum; clean empty headers keep existing visuals
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    try {
+      const backBtn = screen.getByRole("button", { name: "返回修改" });
+      backBtn.focus();
+      await user.keyboard("{Enter}");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    const storageHeaderSection = await screen.findByRole("region", {
+      name: "自定义请求头安全核对",
+    });
+    expect(screen.getByRole("button", { name: "确认克隆写入" })).toBeDisabled();
+    expect(storageHeaderSection).toHaveTextContent(/无法读取现有请求头配置/);
+    expect(document.body.textContent ?? "").not.toContain("storage");
+
+    await user.click(screen.getByRole("button", { name: "返回修改" }));
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    expect(
+      await screen.findByRole("region", { name: "克隆预览" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "自定义请求头安全核对" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("enforces clone previewId across missing id, expired preview, duplicate submit, and late response without reusing or auto-resending", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+
+    let previewStep = 0;
+    let resolveLatePreview!: (value: BatchProviderPreviewResult) => void;
+    ports.providers.previewCloneModelConfig = vi.fn(
+      (req: CloneModelConfigRequest) => {
+        previewStep += 1;
+        // 1: Missing previewId -> MUST reject and never allow apply
+        if (previewStep === 1) {
+          return Promise.resolve({
+            items: req.destinationTargets.map((target) => ({
+              target,
+              paths: [`~/.config/${target}/config`],
+              baseUrl: "https://api.deepseek.com/v1",
+              modelId: "deepseek-chat",
+              ready: true,
+            })),
+          });
+        }
+        // 2: Valid previewId that will expire on apply
+        if (previewStep === 2) {
+          return Promise.resolve({
+            previewId: "77777777-7777-4777-8777-777777777702",
+            items: req.destinationTargets.map((target) => ({
+              target,
+              paths: [`~/.config/${target}/config`],
+              baseUrl: "https://api.deepseek.com/v1",
+              modelId: "deepseek-chat",
+              ready: true,
+            })),
+          });
+        }
+        // 3: Slow preview that arrives late
+        if (previewStep === 3) {
+          return new Promise<BatchProviderPreviewResult>((resolve) => {
+            resolveLatePreview = resolve;
+          });
+        }
+        // 4: Fresh preview after user edits target while #3 is in flight
+        return Promise.resolve({
+          previewId: "77777777-7777-4777-8777-777777777704",
+          items: req.destinationTargets.map((target) => ({
+            target,
+            paths: [`~/.config/${target}/config`],
+            baseUrl: "https://api.deepseek.com/v1",
+            modelId: "deepseek-chat",
+            ready: true,
+          })),
+        });
+      },
+    );
+
+    let resolveSecondApply!: (value: BatchProviderApplyResult) => void;
+    let applyStep = 0;
+    ports.providers.applyCloneModelConfig = vi.fn(() => {
+      applyStep += 1;
+      if (applyStep === 1) {
+        return Promise.reject({ code: "preview_expired" });
+      }
+      return new Promise<BatchProviderApplyResult>((resolve) => {
+        resolveSecondApply = resolve;
+      });
+    });
+
+    renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(
+      within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
+    );
+
+    // Step 1: Missing previewId -> error shown, confirm button absent, no auto-resend
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    expect(await screen.findByText(/预览标识缺失或无效/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "确认克隆写入" }),
+    ).not.toBeInTheDocument();
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(1);
+    expect(ports.providers.applyCloneModelConfig).not.toHaveBeenCalled();
+
+    // Step 2: Valid preview -> confirm -> apply fails with preview_expired -> NO auto-repreview, NO auto-reapply, NO raw code
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    await screen.findByText("即将改动的配置文件");
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
+
+    expect(
+      await screen.findByText(/预览已过期或配置已变化，本次未写入/),
+    ).toBeVisible();
+    expect(document.body.textContent).not.toContain("preview_expired");
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(2);
+    expect(ports.providers.applyCloneModelConfig).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[0]?.[1],
+    ).toBe("77777777-7777-4777-8777-777777777702");
+    expect(
+      screen.queryByRole("button", { name: "确认克隆写入" }),
+    ).not.toBeInTheDocument();
+
+    // Step 3 & 4: Start slow preview #3, change target, start preview #4, resolve late #3 -> MUST use #4 previewId and block duplicate apply
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(3);
+
+    await user.click(screen.getByRole("checkbox", { name: "Grok Build" }));
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    await screen.findByText("即将改动的配置文件");
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
+      resolveLatePreview({
+        previewId: "77777777-7777-4777-8777-777777777703",
+        items: [
+          {
+            target: "workbuddy",
+            paths: ["~/.workbuddy/models.json"],
+            baseUrl: "https://late.example/v1",
+            modelId: "late-model",
+            ready: true,
+          },
+        ],
+      });
+    });
+
+    // Must not auto-confirm
+    const confirmBtn = screen.getByRole("button", { name: "确认克隆写入" });
+    expect(confirmBtn).toBeDisabled();
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
+    expect(confirmBtn).toBeEnabled();
+
+    // Double-click / rapid duplicate apply MUST only call apply once with preview #4's previewId
+    await user.dblClick(confirmBtn);
+    expect(ports.providers.applyCloneModelConfig).toHaveBeenCalledTimes(2);
+    expect(
+      vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[1]?.[1],
+    ).toBe("77777777-7777-4777-8777-777777777704");
+
+    await act(async () => {
+      resolveSecondApply({
+        outcomes: [
+          {
+            target: "workbuddy",
+            status: "applied",
+            message: "ok",
+            paths: ["~/.workbuddy/models.json"],
+            receipt: {
+              targetId: "workbuddy",
+              stage: "Readback",
+              reason: "confirmed",
+              outcome: "confirmed",
+              beforeRevision: "unversioned",
+            },
+          },
+          {
+            target: "grokbuild",
+            status: "applied",
+            message: "ok",
+            paths: ["~/.grok/config.toml"],
+            receipt: {
+              targetId: "grokbuild",
+              stage: "Readback",
+              reason: "confirmed",
+              outcome: "confirmed",
+              beforeRevision: "unversioned",
+            },
+          },
+        ],
+      });
+    });
+
+    expect(await screen.findAllByText("已写回（读回一致）")).toHaveLength(2);
+    expect(
+      screen.queryByRole("button", { name: "确认克隆写入" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("handles preview_stale receipt and source switches without reusing previewId or auto-confirming", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    ports.providers.getModelHealthOverview = vi.fn(async () =>
+      createSampleOverview(),
+    );
+    let previewSeq = 0;
+    ports.providers.previewCloneModelConfig = vi.fn(
+      async (req: CloneModelConfigRequest) => {
+        previewSeq += 1;
+        return {
+          previewId: `88888888-8888-4888-8888-88888888880${previewSeq}`,
+          items: req.destinationTargets.map((target) => ({
+            target,
+            paths: [`~/.config/${target}/config`],
+            baseUrl: "https://api.deepseek.com/v1",
+            modelId: "deepseek-chat",
+            ready: true,
+          })),
+        };
+      },
+    );
+    let applySeq = 0;
+    ports.providers.applyCloneModelConfig = vi.fn(
+      async (req: CloneModelConfigRequest) => {
+        applySeq += 1;
+        return {
+          outcomes: req.destinationTargets.map((target) =>
+            applySeq === 1
+              ? {
+                  target,
+                  status: "failed" as const,
+                  message: "preview_stale",
+                  paths: [`~/.config/${target}/config`],
+                  receipt: {
+                    targetId: target,
+                    stage: "Readback" as const,
+                    reason: "preview_stale",
+                    outcome: "not_written" as const,
+                    beforeRevision: "unversioned",
+                  },
+                }
+              : {
+                  target,
+                  status: "applied" as const,
+                  message: "ok",
+                  paths: [`~/.config/${target}/config`],
+                  receipt: {
+                    targetId: target,
+                    stage: "Readback" as const,
+                    reason: "confirmed",
+                    outcome: "confirmed" as const,
+                    beforeRevision: "unversioned",
+                  },
+                },
+          ),
+        };
+      },
+    );
+
+    renderDialog(ports);
+    const claudeRow = await screen.findByTestId("health-row-claude");
+    await user.click(
+      within(claudeRow).getByRole("button", { name: "克隆到其他端" }),
+    );
+
+    // 1. Preview from Claude (#1), then switch source to Codex -> preview #1 MUST be discarded
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    await screen.findByText("即将改动的配置文件");
+    await user.click(screen.getByRole("button", { name: "返回总览" }));
+    const codexRow = await screen.findByTestId("health-row-codex");
+    await user.click(
+      within(codexRow).getByRole("button", { name: "克隆到其他端" }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "确认克隆写入" }),
+    ).not.toBeInTheDocument();
+
+    // 2. Preview from Codex (#2) -> apply returns preview_stale -> NO auto-repreview, NO auto-apply
+    await user.click(screen.getByRole("button", { name: "预览克隆范围" }));
+    await screen.findByText("即将改动的配置文件");
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
+    expect(
+      await screen.findByText(/配置或预览已变化，本次未写入/),
+    ).toBeVisible();
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(2);
+    expect(ports.providers.applyCloneModelConfig).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[0]?.[1],
+    ).toBe("88888888-8888-4888-8888-888888888802");
+
+    // 3. Manual click "重新预览 (1)" -> gets #3, requires fresh user confirmation, then sends #3 (never #2)
+    await user.click(screen.getByRole("button", { name: "重新预览 (1)" }));
+    await screen.findByText("即将改动的配置文件");
+    expect(ports.providers.previewCloneModelConfig).toHaveBeenCalledTimes(3);
+    expect(ports.providers.applyCloneModelConfig).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "确认克隆写入" })).toBeDisabled();
+
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /我已知晓上述字段转换、丢弃与覆盖范围/,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "确认克隆写入" }));
+    await waitFor(() =>
+      expect(ports.providers.applyCloneModelConfig).toHaveBeenCalledTimes(2),
+    );
+    expect(
+      vi.mocked(ports.providers.applyCloneModelConfig).mock.calls[1]?.[1],
+    ).toBe("88888888-8888-4888-8888-888888888803");
   });
 });

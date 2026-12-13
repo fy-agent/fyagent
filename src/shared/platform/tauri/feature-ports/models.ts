@@ -2,9 +2,20 @@ import { parseBackupOverview } from "../../../features/byok-backup";
 import { isChangeSnapshotId } from "../../../features/change-snapshots";
 import {
   BatchSetupCommandError,
+  HEADER_PROJECTION_ACTIONS,
+  HEADER_PROJECTION_CODES,
+  HEADER_PROJECTION_KINDS,
+  HEADER_PROJECTION_SIDES,
+  MAX_HEADER_PROJECTION_ROWS_PER_SIDE,
   classifyBatchSetupCommandError,
+  hasBlockingHeaderProjection,
+  isSafeHeaderProjectionName,
+  isValidBatchPreviewId,
   type CodexDraftProbeRequest,
   type FetchModelsOptions,
+  type HeaderProjectionCode,
+  type HeaderProjectionRow,
+  type HeaderProjectionSummary,
   type OpenCodeSaveModelsResult,
   type ProviderMutationResult,
   type ProviderQuickSetupFailureCode,
@@ -18,7 +29,6 @@ import {
 } from "../../../features/provider-headers";
 import {
   WriteReceiptCommandError,
-  isValidWriteMetadataValue,
   type WriteRequest,
 } from "../../../features/write-receipts";
 import { providerAggregationPorts } from "./providerAggregation";
@@ -1068,6 +1078,170 @@ function parseCustomGatewayTemplates(value: unknown): CustomGatewayTemplate[] {
   return value.map(parseCustomGatewayTemplate);
 }
 
+function assertCloneModelConfigRequest(
+  request: CloneModelConfigRequest,
+): CloneModelConfigRequest {
+  if (
+    !isRecord(request) ||
+    !hasRequiredAndOptionalKeys(
+      request,
+      ["sourceTarget", "destinationTargets"],
+      ["modelIdOverride", "baseUrlOverrides"],
+    ) ||
+    !isOneOf(request.sourceTarget, BATCH_SETUP_TARGET_IDS) ||
+    !Array.isArray(request.destinationTargets) ||
+    request.destinationTargets.length === 0 ||
+    !request.destinationTargets.every((target) =>
+      isOneOf(target, BATCH_SETUP_TARGET_IDS),
+    ) ||
+    (request.modelIdOverride !== undefined &&
+      typeof request.modelIdOverride !== "string")
+  ) {
+    throw new Error("Clone model config request is invalid");
+  }
+  if (request.baseUrlOverrides !== undefined) {
+    if (!isRecord(request.baseUrlOverrides)) {
+      throw new Error("Clone model config request is invalid");
+    }
+    for (const [key, override] of Object.entries(request.baseUrlOverrides)) {
+      if (
+        !isOneOf(key, BATCH_SETUP_TARGET_IDS) ||
+        (override !== undefined && typeof override !== "string")
+      ) {
+        throw new Error("Clone model config request is invalid");
+      }
+    }
+  }
+  return request;
+}
+
+function assertClonePreviewId(previewId: unknown): string {
+  if (!isValidBatchPreviewId(previewId)) {
+    throw new Error("Clone model config request is invalid");
+  }
+  return previewId;
+}
+
+function parseHeaderProjectionSummary(value: unknown): HeaderProjectionSummary {
+  const fail = () => new Error("Batch provider preview result is unavailable");
+  if (
+    !isRecord(value) ||
+    !hasRequiredAndOptionalKeys(
+      value,
+      ["hasCustomHeaders", "hasManagedTargetHeaders", "rows"],
+      ["blocker"],
+    ) ||
+    typeof value.hasCustomHeaders !== "boolean" ||
+    typeof value.hasManagedTargetHeaders !== "boolean" ||
+    !Array.isArray(value.rows) ||
+    value.rows.length > MAX_HEADER_PROJECTION_ROWS_PER_SIDE * 2
+  ) {
+    throw fail();
+  }
+
+  let blocker: HeaderProjectionCode | undefined;
+  if (value.blocker !== undefined && value.blocker !== null) {
+    if (!isOneOf(value.blocker, HEADER_PROJECTION_CODES)) {
+      throw fail();
+    }
+    blocker = value.blocker;
+  }
+
+  let sourceCount = 0;
+  let targetCount = 0;
+  const rows: HeaderProjectionRow[] = value.rows.map((entry) => {
+    if (
+      !isRecord(entry) ||
+      !hasRequiredAndOptionalKeys(
+        entry,
+        ["side", "name", "kind", "sensitive", "action"],
+        ["code"],
+      ) ||
+      !isOneOf(entry.side, HEADER_PROJECTION_SIDES) ||
+      !isSafeHeaderProjectionName(entry.name) ||
+      !isOneOf(entry.kind, HEADER_PROJECTION_KINDS) ||
+      typeof entry.sensitive !== "boolean" ||
+      !isOneOf(entry.action, HEADER_PROJECTION_ACTIONS)
+    ) {
+      throw fail();
+    }
+
+    if (entry.side === "source") {
+      sourceCount += 1;
+      if (sourceCount > MAX_HEADER_PROJECTION_ROWS_PER_SIDE) throw fail();
+    } else {
+      targetCount += 1;
+      if (targetCount > MAX_HEADER_PROJECTION_ROWS_PER_SIDE) throw fail();
+    }
+
+    let code: HeaderProjectionCode | undefined;
+    if (entry.code !== undefined && entry.code !== null) {
+      if (!isOneOf(entry.code, HEADER_PROJECTION_CODES)) {
+        throw fail();
+      }
+      code = entry.code;
+    }
+
+    // Enforce distribution.rs invariants on sensitivity, action, and blocker
+    if ((entry.kind !== "literal" || code !== undefined) && !entry.sensitive) {
+      throw fail();
+    }
+    if (
+      code !== undefined &&
+      (blocker === undefined || entry.action !== "conflict")
+    ) {
+      throw fail();
+    }
+    if (
+      entry.action === "retain" &&
+      (!value.hasManagedTargetHeaders ||
+        blocker !== undefined ||
+        entry.kind === "credential" ||
+        entry.kind === "external")
+    ) {
+      throw fail();
+    }
+    if (
+      entry.kind === "external" &&
+      (entry.action !== "conflict" || blocker === undefined || !entry.sensitive)
+    ) {
+      throw fail();
+    }
+    if (
+      entry.action === "unsupported" &&
+      (entry.side !== "source" || blocker === undefined)
+    ) {
+      throw fail();
+    }
+    if (
+      (entry.action === "requires_plan" || entry.action === "conflict") &&
+      blocker === undefined
+    ) {
+      throw fail();
+    }
+
+    return {
+      side: entry.side,
+      name: entry.name,
+      kind: entry.kind,
+      sensitive: entry.sensitive,
+      action: entry.action,
+      ...(code !== undefined ? { code } : {}),
+    };
+  });
+
+  if (value.hasCustomHeaders !== sourceCount > 0) {
+    throw fail();
+  }
+
+  return {
+    hasCustomHeaders: value.hasCustomHeaders,
+    hasManagedTargetHeaders: value.hasManagedTargetHeaders,
+    rows,
+    ...(blocker !== undefined ? { blocker } : {}),
+  };
+}
+
 function parseBatchPreviewResult(
   value: unknown,
   options?: { readonly requirePreviewId?: boolean },
@@ -1080,8 +1254,8 @@ function parseBatchPreviewResult(
     throw new Error("Batch provider preview result is unavailable");
   }
   let previewId: string | undefined;
-  if (value.previewId !== undefined) {
-    if (!isValidWriteMetadataValue(value.previewId)) {
+  if (value.previewId !== undefined && value.previewId !== null) {
+    if (!isValidBatchPreviewId(value.previewId)) {
       throw new Error("Batch provider preview result is unavailable");
     }
     previewId = value.previewId;
@@ -1094,7 +1268,7 @@ function parseBatchPreviewResult(
       !hasRequiredAndOptionalKeys(
         item,
         ["target", "paths", "baseUrl", "modelId", "ready"],
-        ["warning"],
+        ["warning", "headers"],
       ) ||
       !isOneOf(item.target, BATCH_SETUP_TARGET_IDS) ||
       !isStringArray(item.paths) ||
@@ -1107,13 +1281,29 @@ function parseBatchPreviewResult(
     ) {
       throw new Error("Batch provider preview result is unavailable");
     }
+    let headers: HeaderProjectionSummary | undefined;
+    if (item.headers !== undefined && item.headers !== null) {
+      headers = parseHeaderProjectionSummary(item.headers);
+    }
+    if (
+      headers !== undefined &&
+      hasBlockingHeaderProjection(headers) &&
+      item.ready
+    ) {
+      throw new Error("Batch provider preview result is unavailable");
+    }
+    const warning =
+      typeof item.warning === "string" && item.warning.trim().length > 0
+        ? item.warning
+        : undefined;
     return {
       target: item.target,
       paths: item.paths,
       baseUrl: item.baseUrl,
       modelId: item.modelId,
       ready: item.ready,
-      ...(typeof item.warning === "string" ? { warning: item.warning } : {}),
+      ...(warning !== undefined ? { warning } : {}),
+      ...(headers !== undefined ? { headers } : {}),
     };
   });
   return {
@@ -1392,13 +1582,25 @@ export function createModelFeaturePorts(): Pick<
         ),
       previewCloneModelConfig: async (request: CloneModelConfigRequest) =>
         parseBatchPreviewResult(
-          await invoke<unknown>("preview_clone_model_config", { request }),
+          await invoke<unknown>("preview_clone_model_config", {
+            request: assertCloneModelConfigRequest(request),
+          }),
+          { requirePreviewId: true },
         ),
-      applyCloneModelConfig: async (request: CloneModelConfigRequest) =>
-        parseBatchApplyResult(
-          await invoke<unknown>("apply_clone_model_config", { request }),
-          request.destinationTargets,
-        ),
+      applyCloneModelConfig: async (
+        request: CloneModelConfigRequest,
+        previewId: string,
+      ) => {
+        const checkedRequest = assertCloneModelConfigRequest(request);
+        const checkedPreviewId = assertClonePreviewId(previewId);
+        return parseBatchApplyResult(
+          await invoke<unknown>("apply_clone_model_config", {
+            request: checkedRequest,
+            previewId: checkedPreviewId,
+          }),
+          checkedRequest.destinationTargets,
+        );
+      },
       previewApiKeyRotation: async (request: ApiKeyRotationPreviewRequest) =>
         parseBatchPreviewResult(
           await invoke<unknown>("preview_api_key_rotation", { request }),

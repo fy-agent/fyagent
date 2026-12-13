@@ -241,6 +241,7 @@ export interface ProvidersPort {
   ): Promise<BatchProviderPreviewResult>;
   applyCloneModelConfig(
     request: CloneModelConfigRequest,
+    previewId: string,
   ): Promise<BatchProviderApplyResult>;
   previewApiKeyRotation(
     request: ApiKeyRotationPreviewRequest,

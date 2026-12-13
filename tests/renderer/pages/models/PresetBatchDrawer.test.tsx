@@ -1695,4 +1695,227 @@ describe("template session", () => {
     await user.keyboard("{Escape}");
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
+
+  it("blocks batch write and renders safe Chinese header review details without internal enums or secrets when headers block or have rows, while keeping clean empty headers visually unchanged", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
+
+    let previewCall = 0;
+    ports.providers.previewBatchSetup = vi.fn(
+      async (req: BatchProviderPreviewRequest) => {
+        previewCall += 1;
+        if (previewCall === 1) {
+          return {
+            previewId: "44444444-4444-4444-8444-444444444444",
+            items: req.targets.map((t) =>
+              t.target === "codex"
+                ? {
+                    target: t.target,
+                    paths: ["~/.codex/config.toml"],
+                    baseUrl: t.baseUrl,
+                    modelId: t.modelId,
+                    // Even if ready were erroneously true, UI defense-in-depth must still forbid write!
+                    ready: false,
+                    headers: {
+                      hasCustomHeaders: false,
+                      hasManagedTargetHeaders: true,
+                      blocker: "external_conflict" as const,
+                      rows: [
+                        {
+                          side: "target" as const,
+                          name: "x-team-id",
+                          kind: "literal" as const,
+                          sensitive: false,
+                          action: "conflict" as const,
+                        },
+                        {
+                          side: "target" as const,
+                          name: "x-redacted",
+                          kind: "external" as const,
+                          sensitive: true,
+                          action: "conflict" as const,
+                          code: "external_conflict" as const,
+                        },
+                      ],
+                    },
+                  }
+                : {
+                    target: t.target,
+                    paths: [`~/.config/${t.target}/config`],
+                    baseUrl: t.baseUrl,
+                    modelId: t.modelId,
+                    ready: true,
+                    headers: {
+                      hasCustomHeaders: false,
+                      hasManagedTargetHeaders: false,
+                      rows: [],
+                    },
+                  },
+            ),
+          };
+        }
+        return {
+          previewId: "55555555-5555-4555-8555-555555555555",
+          items: req.targets.map((t) => ({
+            target: t.target,
+            paths: [`~/.config/${t.target}/config`],
+            baseUrl: t.baseUrl,
+            modelId: t.modelId,
+            ready: true,
+            headers: {
+              hasCustomHeaders: false,
+              hasManagedTargetHeaders: false,
+              rows: [],
+            },
+          })),
+        };
+      },
+    );
+    ports.providers.applyBatchSetup = vi.fn(
+      async (req: BatchProviderApplyRequest) => ({
+        outcomes: req.targets.map((t) => ({
+          target: t.target,
+          status: "applied" as const,
+          message: "ok",
+          paths: [`~/.config/${t.target}/config`],
+          receipt: {
+            targetId: t.target,
+            stage: "Readback" as const,
+            reason: "confirmed",
+            outcome: "confirmed" as const,
+            beforeRevision: "unversioned",
+          },
+        })),
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer open onOpenChange={vi.fn()} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 .* API Key/),
+      "sk-batch-header-guard-secret",
+    );
+    await selectTargets(user, ["Claude Code", "Codex"]);
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+
+    const preview = await screen.findByRole("region", {
+      name: "即将改动的配置文件预览",
+    });
+    expect(screen.getByRole("button", { name: "确认一键写入" })).toBeDisabled();
+    expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
+
+    // Displays public header name, redacted placeholder, target context, no-silent-loss & clear next step
+    expect(preview).toHaveTextContent("x-team-id");
+    expect(preview).toHaveTextContent("已脱敏请求头");
+    expect(preview).toHaveTextContent(/目标/);
+    expect(preview).toHaveTextContent(/冲突|覆盖/);
+    expect(preview).toHaveTextContent(/静默/);
+    expect(preview).toHaveTextContent(/下一步|取消勾选|单独核对/);
+
+    // Must NEVER display raw internal enum strings or secret values
+    const text = document.body.textContent ?? "";
+    for (const forbidden of [
+      "external_conflict",
+      "unsupported_client",
+      "plaintext_confirmation_required",
+      "requires_plan",
+      "x-redacted",
+      "sk-batch-header-guard-secret",
+    ]) {
+      expect(text).not.toContain(forbidden);
+    }
+
+    // Unchecking the blocked Codex target via keyboard clears stale preview; re-previewing clean Claude keeps existing visuals and enables apply
+    const codexBox = screen.getByRole("checkbox", { name: "Codex" });
+    codexBox.focus();
+    await user.keyboard(" ");
+    expect(screen.queryByRole("button", { name: "确认一键写入" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+    const cleanPreview = await screen.findByRole("region", {
+      name: "即将改动的配置文件预览",
+    });
+    expect(cleanPreview).not.toHaveTextContent("自定义请求头");
+    expect(cleanPreview).not.toHaveTextContent("已脱敏请求头");
+    const applyBtn = screen.getByRole("button", { name: "确认一键写入" });
+    expect(applyBtn).toBeEnabled();
+    await user.click(applyBtn);
+
+    await waitFor(() =>
+      expect(ports.providers.applyBatchSetup).toHaveBeenCalledTimes(1),
+    );
+    const writeReq = vi.mocked(ports.providers.applyBatchSetup).mock
+      .calls[0]?.[1] as WriteRequest;
+    expect(writeReq.previewId).toBe("55555555-5555-4555-8555-555555555555");
+  });
+
+  it("also forbids batch write when header rows exist without a blocker (retain rows) or even if ready is mistakenly true", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    stubAllInstalledReadiness(ports);
+
+    ports.providers.previewBatchSetup = vi.fn(
+      async (req: BatchProviderPreviewRequest) => ({
+        previewId: "66666666-6666-4666-8666-666666666666",
+        items: req.targets.map((t) => ({
+          target: t.target,
+          paths: ["~/.codex/config.toml"],
+          baseUrl: t.baseUrl,
+          modelId: t.modelId,
+          ready: true,
+          headers: {
+            hasCustomHeaders: false,
+            hasManagedTargetHeaders: true,
+            rows: [
+              {
+                side: "target" as const,
+                name: "x-org-scope",
+                kind: "literal" as const,
+                sensitive: false,
+                action: "retain" as const,
+              },
+            ],
+          },
+        })),
+      }),
+    );
+    ports.providers.applyBatchSetup = vi.fn();
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer open onOpenChange={vi.fn()} />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await user.type(
+      screen.getByPlaceholderText(/粘贴 .* API Key/),
+      "sk-retain-block-test",
+    );
+    await selectTargets(user, ["Codex"]);
+    await user.click(screen.getByRole("button", { name: "预览改动范围" }));
+
+    expect(await screen.findByText("x-org-scope")).toBeVisible();
+    expect(screen.getByRole("button", { name: "确认一键写入" })).toBeDisabled();
+    expect(document.body.textContent).not.toContain("retain");
+    expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
+  });
 });
