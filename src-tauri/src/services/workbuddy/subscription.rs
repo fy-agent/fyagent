@@ -442,7 +442,7 @@ fn restore_offline(
                 overwrite_token: None,
             };
             let projected = Zeroizing::new(
-                super::config::project_subscription_file(&before, &request)
+                super::config::project_save_file(&before, &request)
                     .map_err(|_| conflict())?,
             );
             if format!("{:x}", Sha256::digest(&*projected)) != snapshot.post_hash {

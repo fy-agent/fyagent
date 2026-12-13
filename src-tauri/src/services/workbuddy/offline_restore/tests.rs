@@ -171,7 +171,7 @@ fn ambiguous_members_must_not_discard_an_external_edit() {
 #[test]
 fn real_writer_trajectory_preserves_later_model_and_unrelated_metadata() {
     use crate::services::workbuddy::{
-        config::{project_subscription_file, LoadedConfig},
+        config::{project_save_file, LoadedConfig},
         SaveWorkBuddyModelsRequest,
     };
     let before =
@@ -193,7 +193,7 @@ fn real_writer_trajectory_preserves_later_model_and_unrelated_metadata() {
         expected_revision: None,
         overwrite_token: None,
     };
-    let written = project_subscription_file(&loaded, &request).unwrap();
+    let written = project_save_file(&loaded, &request).unwrap();
     let mut current: Value = serde_json::from_slice(&written).unwrap();
     current["models"][0]["priority"] = json!(9);
     current["models"]
