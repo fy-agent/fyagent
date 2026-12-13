@@ -112,17 +112,35 @@ for (const state of ["pending", "dismissed"] as const) {
   });
 }
 
-test("production redirects retired Health bookmarks to Agents", async ({
+test("production redirects retired Health bookmarks to the workbench with a fallback notice", async ({
   page,
 }) => {
-  await installRichTauriFeatureFixture(page);
+  await installBootFixture(page, "dismissed");
   await page.goto("/#/health?agent=codex");
-  await expect(page).toHaveURL(/#\/agents$/u);
-  await expect(page.getByTestId("agents-page")).toBeVisible();
+  await expect(page).toHaveURL(/#\/workbench\?fallback=unknown-route$/u);
+  await expect(page.getByTestId("workbench-home")).toBeVisible();
+  const notice = page.getByTestId("route-fallback-notice");
+  await expect(notice).toBeVisible();
+  await expect(notice).toContainText(
+    "未找到对应的页面地址，已为你回到工作台。",
+  );
+  const navigation = page.getByRole("navigation", { name: "主导航" });
+  await expect(
+    navigation.getByRole("link", { name: "工作台", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
   await expect(
     page.getByRole("link", { name: "运行状态", exact: true }),
   ).toHaveCount(0);
   await expect(page.getByTestId("health-page")).toHaveCount(0);
+  await notice.getByRole("button", { name: "知道了" }).click();
+  await expect(notice).toHaveCount(0);
+  await expect(page).toHaveURL(/#\/workbench$/u);
+  await navigation
+    .getByRole("link", { name: "连接与能力", exact: true })
+    .click();
+  await expect(page).toHaveURL(/#\/connections\/software$/u);
+  await expect(page.getByTestId("agents-page")).toBeVisible();
+  await expect(page.locator(".fy-agent-directory-card")).toHaveCount(8);
   const calls = await featureFixtureCalls(page);
   expect(calls.some((call) => call.command === "get_agent_health")).toBe(false);
 });
