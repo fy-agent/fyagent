@@ -1457,3 +1457,94 @@ fn receipt508_pending_assignment_blocks_old_and_new_mcp_entries_until_review() {
 
 #[path = "mcp_assignment_restart_tests.rs"]
 mod assignment_restart_tests;
+
+#[test]
+#[serial_test::serial]
+fn receipt508_mcp_missing_row_cannot_release_active_writer() {
+    use crate::services::{
+        batch_toggle::recorded::{acknowledge, delivery_id, pending, Request},
+        change_snapshot::{assignment_lease, receipts::stop_after_reserving_assignment},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# prior\n");
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![operation(Codex, true, None)],
+        preconfigure_only: false,
+    };
+    let ticket = request.preview(&state).unwrap();
+    stop_after_reserving_assignment();
+    assert!(request.execute(&state, &ticket).is_err());
+    let writer = assignment_lease().unwrap();
+    state.db.delete_mcp_server("managed").unwrap();
+    let records = pending(&state, "mcp").unwrap();
+    let old = records
+        .iter()
+        .find(|r| r["operationId"] == request.operation_id)
+        .unwrap();
+    assert_eq!(old["state"], "pending_verification");
+    assert!(acknowledge(&state, &request.operation_id, Some(&delivery_id(old))).is_err());
+    drop(writer);
+    let records = pending(&state, "mcp").unwrap();
+    let released = records
+        .iter()
+        .find(|r| r["operationId"] == request.operation_id)
+        .unwrap();
+    assert_eq!(released["state"], "conflict");
+    acknowledge(&state, &request.operation_id, Some(&delivery_id(released))).unwrap();
+}
+
+#[test]
+#[serial_test::serial]
+fn receipt508_mcp_published_drift_is_a_conflict_and_rejects_old_delivery() {
+    use crate::services::{
+        batch_toggle::recorded::{acknowledge, delivery_id, pending, Request},
+        change_snapshot::receipts::lose_next_assignment_result,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# prior\n");
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    let request = Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.bulk".into(),
+        operations: vec![operation(Codex, true, None)],
+        preconfigure_only: false,
+    };
+    let ticket = request.preview(&state).unwrap();
+    lose_next_assignment_result();
+    assert!(request.execute(&state, &ticket).is_err());
+    let current = || {
+        pending(&state, "mcp")
+            .unwrap()
+            .into_iter()
+            .find(|r| r["operationId"] == request.operation_id)
+            .unwrap()
+    };
+    let delivered = current();
+    assert_eq!(delivered["state"], "confirmed");
+    let bytes = fs::read(&path).unwrap();
+    let history = snapshot_ids();
+    state
+        .db
+        .save_mcp_server(&server("updated", &[Codex]))
+        .unwrap();
+    let now = current();
+    assert_eq!(now["state"], "conflict");
+    assert!(acknowledge(
+        &state,
+        &request.operation_id,
+        Some(&delivery_id(&delivered))
+    )
+    .is_err());
+    acknowledge(&state, &request.operation_id, Some(&delivery_id(&now))).unwrap();
+    assert_eq!(snapshot_ids(), history);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
