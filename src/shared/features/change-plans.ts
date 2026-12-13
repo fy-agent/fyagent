@@ -27,6 +27,7 @@ export type ChangePlanErrorCode =
   | "expired"
   | "consumed"
   | "stale"
+  | "repreview_required"
   | "plan_not_found"
   | "job_not_found"
   | "internal";
@@ -748,6 +749,9 @@ const ERROR_CODES = [
   "expired",
   "consumed",
   "stale",
+  // Only a parsed rejection proves the file can be preserved. Do not infer
+  // this from a thrown message in changePlanErrorCode.
+  "repreview_required",
   "plan_not_found",
   "job_not_found",
   "internal",

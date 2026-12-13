@@ -977,6 +977,27 @@ function fallbackErrorPresentation(
   }
 }
 
+function codexPreviewDrift(plan: ChangePlan | null, code?: string) {
+  if (
+    !plan ||
+    plan.requestHeaderPreview ||
+    (plan.operation !== "codex_provider_switch" &&
+      plan.operation !== "codex_provider_upsert_and_switch")
+  )
+    return null;
+  if (code === "repreview_required")
+    return {
+      title: "配置文件已更新",
+      description: "本次未写入。可保留外部改动，请重新预览并确认。",
+    };
+  if (code === "stale")
+    return {
+      title: "当前配置有冲突",
+      description: "本次未写入。请先核对当前配置，再重新预览并确认。",
+    };
+  return null;
+}
+
 export function createApplyViewModel(
   plan: ChangePlan | null,
   job: ChangeJobSnapshot | null,
@@ -991,9 +1012,11 @@ export function createApplyViewModel(
   const authoritativeNoChange =
     !admissionUnknown && !job && isAuthoritativeNoChangeError(error);
   const expired = plan ? plan.expiresAt * 1000 <= nowMs : false;
+  const drift = codexPreviewDrift(plan, error?.code);
   const mustRegenerate =
     !authoritativeNoChange &&
-    (expired ||
+    (drift !== null ||
+      expired ||
       plan?.status === "consumed" ||
       (error ? REGENERATE_ERRORS.has(error.code) : false));
   const credentialError = authoritativeNoChange
@@ -1044,8 +1067,8 @@ export function createApplyViewModel(
             ? {
                 mode: "regenerate" as const,
                 tone: "warning" as const,
-                title: "预览已过期",
-                description: "请重新生成预览后再确认。",
+                title: drift?.title ?? "预览已过期",
+                description: drift?.description ?? "请重新生成预览后再确认。",
                 statusLabel: "需要更新预览",
               }
             : error
