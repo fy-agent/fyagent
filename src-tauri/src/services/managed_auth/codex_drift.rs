@@ -254,11 +254,15 @@ impl<B: SecretBackend> ManagedAuthService<B> {
                     r.identity.identity_id == *account
                         && r.credential.status == CredentialStatus::Ready
                         && r.credential.refresh_owner == RefreshOwner::Fyagent
-                        && !r.identity.provider_tenant.starts_with("unverified-v2:")
                 });
                 let row = matches.next().ok_or(STALE)?;
                 if matches.next().is_some() {
                     return Err(STALE);
+                }
+                // Refreshing the external file cannot identify a saved target
+                // that was created without verifiable membership.
+                if row.identity.provider_tenant.starts_with("unverified-v2:") {
+                    return Err(Reason::RequiresReauth);
                 }
                 Ok(row.clone())
             })
