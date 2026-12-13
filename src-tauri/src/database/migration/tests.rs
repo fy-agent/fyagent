@@ -54,7 +54,7 @@ fn migration504_distinct_prompts_and_snippets_survive_import() {
     for (app, n) in [
         ("opencode", "一"),
         ("claude-desktop", "三"),
-        ("grokbuild", "二"),
+        ("grokbuild", "两"),
         ("openclaw", "四"),
         ("hermes", "五"),
     ] {
@@ -127,17 +127,63 @@ fn migration504_aborted_import_leaves_no_live_database_that_blocks_retry() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let original = serde_json::to_vec(&extended()).unwrap();
     std::fs::write(&path, &original).unwrap();
-    // Reproduce startup through the commit boundary. Refuse the final settings write.
-    let cfg = MultiAppConfig::load().unwrap();
-    let db = Database::init_with_memory_secrets_for_test().unwrap();
-    db.conn.lock().unwrap().execute_batch(
-        "CREATE TRIGGER stop_import BEFORE INSERT ON providers BEGIN SELECT RAISE(ABORT,'stop'); END;"
-    ).unwrap();
-    assert!(db.migrate_from_json(&cfg).is_err());
-    drop(db);
+    let dir = path.parent().unwrap();
+    let failed = Database::stage_legacy(dir, |conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER stop_import BEFORE INSERT ON providers BEGIN SELECT RAISE(ABORT,'stop'); END;"
+        )?;
+        Ok(())
+    });
+    assert!(failed.is_err());
     assert!(
         !db_path.exists(),
         "an empty live file masks the pending import on restart"
     );
     assert!(std::fs::read(&path).unwrap() == original);
+    assert!(Database::import_on_first_open(dir).unwrap());
+    assert!(!path.exists());
+    assert!(std::fs::read(path.with_extension("json.migrated")).unwrap() == original);
+    let db = Database::init_with_memory_secrets_for_test().unwrap();
+    assert!(db.get_all_providers("codex").unwrap()["q"].in_failover_queue);
+    assert!(db.get_all_mcp_servers().unwrap()["tools"].apps.opencode);
+    drop(db);
+    assert!(!Database::import_on_first_open(dir).unwrap());
+}
+
+#[test]
+#[serial_test::serial]
+fn migration504_protects_source_archive_and_intervening_database() {
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let path = get_app_config_path();
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    let archive = path.with_extension("json.migrated");
+    std::fs::write(&archive, b"older archive").unwrap();
+    std::fs::write(&path, serde_json::to_vec(&extended()).unwrap()).unwrap();
+    let live = dir.join("fyagent.db");
+    let changed = serde_json::to_vec(&MultiAppConfig::default()).unwrap();
+    assert!(Database::stage_legacy(dir, |_| {
+        std::fs::write(&path, &changed).unwrap();
+        Ok(())
+    })
+    .is_err());
+    assert!(!live.exists());
+    assert!(std::fs::read(&path).unwrap() == changed);
+    let wal = dir.join("fyagent.db-wal");
+    std::fs::write(&wal, b"pending recovery").unwrap();
+    assert!(Database::import_on_first_open(dir).is_err());
+    assert!(!live.exists());
+    std::fs::remove_file(&wal).unwrap();
+    assert!(Database::stage_legacy(dir, |_| {
+        std::fs::write(&live, b"concurrent").unwrap();
+        Ok(())
+    })
+    .is_err());
+    assert_eq!(std::fs::read(&live).unwrap(), b"concurrent");
+    std::fs::remove_file(&live).unwrap();
+    assert!(Database::import_on_first_open(dir).unwrap());
+    assert_eq!(std::fs::read(&archive).unwrap(), b"older archive");
+    assert!(std::fs::read(&path).unwrap() == changed);
+    assert!(!Database::import_on_first_open(dir).unwrap());
 }

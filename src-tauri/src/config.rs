@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::AppError;
 
+pub(crate) mod legacy;
 mod recovery;
 mod trusted_path;
 pub(crate) use recovery::try_replace_rotating_auth;

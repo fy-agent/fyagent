@@ -1162,7 +1162,10 @@ impl Database {
         Ok((identity, digest.finalize().into()))
     }
 
-    fn verify_binary_snapshot(path: &Path, expected_version: i32) -> Result<(), AppError> {
+    pub(super) fn verify_binary_snapshot(
+        path: &Path,
+        expected_version: i32,
+    ) -> Result<(), AppError> {
         #[cfg(test)]
         recovery_test_fault(RecoveryTestFault::SafetyVerification)?;
         let verify = open_existing_database(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;

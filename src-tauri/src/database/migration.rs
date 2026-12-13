@@ -7,6 +7,8 @@ use crate::app_config::{AppType, MultiAppConfig};
 use crate::error::AppError;
 use rusqlite::{params, Connection};
 
+mod startup;
+
 impl Database {
     /// 从 MultiAppConfig 迁移数据到数据库
     pub fn migrate_from_json(&self, config: &MultiAppConfig) -> Result<(), AppError> {
