@@ -1385,3 +1385,63 @@ fn review_499_contended_assignment_has_a_durable_unwritten_receipt() {
         ItemState::Confirmed
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn receipt508_pending_assignment_blocks_old_and_new_mcp_entries_until_review() {
+    use crate::services::{
+        batch_toggle::recorded::{acknowledge, delivery_id, pending, Request},
+        change_snapshot::receipts::stop_after_reserving_assignment,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    state.db.ensure_route_incarnation().unwrap();
+    state.db.save_mcp_server(&server("echo", &[])).unwrap();
+    let path = crate::mcp::live_config_path(Codex).unwrap();
+    seed(&path, "# before\n");
+    let make = |target| Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "mcp.toggle".into(),
+        operations: vec![operation(target, true, None)],
+        preconfigure_only: false,
+    };
+    let original = make(Codex);
+    let ticket = original.preview(&state).unwrap();
+    let competing = make(Codex);
+    let second = competing.preview(&state).unwrap();
+    let before = snapshot_ids();
+    stop_after_reserving_assignment();
+    assert!(original.execute(&state, &ticket).is_err());
+    let reopened = AppState::new(state.db.clone());
+    assert!(make(Claude).preview(&reopened).is_ok());
+    let blocked = make(Codex).preview(&reopened).is_err();
+    let refused = competing.execute(&reopened, &second).is_err()
+        || crate::services::change_snapshot::receipts::lookup_operation(&competing.operation_id)
+            .unwrap()
+            .is_some_and(|r| r.confirmed_net_changed_count == 0);
+    let legacy = McpService::toggle_target(&reopened, "managed", Codex, true);
+    assert!(
+        blocked && refused && legacy.is_err(),
+        "preview blocked={blocked}, second write refused={refused}, old entry blocked={}",
+        legacy.is_err()
+    );
+    assert_eq!(snapshot_ids(), before);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# before\n");
+    let records = pending(&reopened, "mcp").unwrap();
+    let old = records
+        .iter()
+        .find(|r| r["operationId"] == original.operation_id)
+        .unwrap();
+    assert_eq!(old["state"], "failed");
+    acknowledge(&reopened, &original.operation_id, Some(&delivery_id(old))).unwrap();
+    let fresh = make(Codex);
+    let approved = fresh.preview(&reopened).unwrap();
+    assert_eq!(
+        fresh
+            .execute(&reopened, &approved)
+            .unwrap()
+            .confirmed_net_changed_count,
+        1
+    );
+}

@@ -191,3 +191,30 @@ fn recovery499_missing_observation_releases_only_the_conflicted_batch() {
     assert!(f.apps(&managed).codex);
     assert!(!existing.exists());
 }
+
+#[test]
+#[serial_test::serial]
+fn receipt508_pending_assignment_blocks_skill_toggle_and_reissued_preference() {
+    let f = Fixture::new();
+    let state = crate::store::AppState::new(f.db.clone());
+    let id = f.install("waiting");
+    let make = || Request {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        target_id: "skill.bulk".into(),
+        operations: vec![operation(&id, SkillTargetId::Codex, true)],
+        preconfigure_only: true,
+    };
+    let request = make();
+    let ticket = request.preview(&state).unwrap();
+    crate::services::change_snapshot::receipts::stop_after_reserving_assignment();
+    assert!(request.execute(&state, &ticket).is_err());
+    let reopened = crate::store::AppState::new(f.db.clone());
+    let blocked = make().preview(&reopened).is_err();
+    let legacy = SkillService::toggle_target(&f.db, &id, &SkillTargetId::Codex, true);
+    assert!(
+        blocked && legacy.is_err(),
+        "preview blocked={blocked}, old entry blocked={}",
+        legacy.is_err()
+    );
+    assert!(!f.apps(&id).codex);
+}
