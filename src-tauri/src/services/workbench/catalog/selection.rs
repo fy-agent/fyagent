@@ -40,9 +40,7 @@ impl Descriptions {
                 let schema = tool.to_string();
                 if schema.len() as u64 > LIMITS.project
                     || !safe(&schema)
-                    || tool["description"]
-                        .as_str()
-                        .is_some_and(|s| privacy::sensitive(s))
+                    || tool["description"].as_str().is_some_and(privacy::sensitive)
                 {
                     return None;
                 }
