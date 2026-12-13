@@ -8,8 +8,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import type { ProviderApiFormFill } from "../../shared/features/controls/ProviderApiFields";
 import { getAgentBrand, type AgentIconId } from "../../shared/assets/agents";
+import {
+  agentReturnDescriptorFromManagementSearch,
+  appendAgentReturnToPath,
+} from "../../shared/features/agent-navigation";
 import { useCompactFeatureLayout } from "../../shared/features/responsive";
 import { isOfficialOnlyModelTarget } from "../../shared/features/types";
 import { Button } from "../../shared/ui/Button";
@@ -43,6 +48,12 @@ import type {
   BlockedWriteMap,
   BlockedWriteRecord,
 } from "./writeReceipts";
+import {
+  SourceSetupDialog,
+  consumeSourceSetupHandoff,
+  enqueueSourceSetupHandoff,
+  readSourceSetupToken,
+} from "./SourceSetupDialog";
 import "./Page.css";
 
 const PresetBatchDrawer = lazy(() =>
@@ -162,13 +173,21 @@ export function ModelsPage() {
       pageMountedRef.current = false;
     };
   }, []);
+  const location = useLocation();
+  const navigate = useNavigate();
   const { visible, searchParams, setSearchParams } =
     usePersistentSearchParams();
   const [blockedWrites, setBlockedWrites] = useState<BlockedWriteMap>({});
+  const [sourceSetupOpen, setSourceSetupOpen] = useState(false);
+  const sourceSetupOriginRef = useRef<HTMLElement | null>(null);
+  const sourceSetupWideTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const sourceSetupCompactTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [batchDrawerOpen, setBatchDrawerOpen] = useState(false);
   const [batchDrawerSeed, setBatchDrawerSeed] = useState<{
     key: number;
     draft: Partial<SaveCustomGatewayTemplateRequest> | null;
+    openTemplateEditor?: boolean;
+    entryHint?: "api-key" | "gateway";
   }>({ key: 0, draft: null });
   const batchButtonOriginRef = useRef<HTMLElement | null>(null);
   const [healthDialogOpen, setHealthDialogOpen] = useState(false);
@@ -278,6 +297,9 @@ export function ModelsPage() {
   }
 
   useLayoutEffect(() => {
+    sourceSetupOriginRef.current = compactLayout
+      ? sourceSetupCompactTriggerRef.current
+      : sourceSetupWideTriggerRef.current;
     batchButtonOriginRef.current = compactLayout
       ? moreMenuTriggerRef.current
       : batchWideTriggerRef.current;
@@ -321,14 +343,47 @@ export function ModelsPage() {
     };
   }, [moreMenuOpen]);
 
-  const openBatchDrawer = (origin: HTMLElement | null) => {
-    batchButtonOriginRef.current = origin;
-    setBatchDrawerSeed((prev) => ({
-      key: prev.key + 1,
-      draft: null,
-    }));
-    setBatchDrawerOpen(true);
+  const openSourceSetup = (origin: HTMLElement | null) => {
+    sourceSetupOriginRef.current = origin;
+    setSourceSetupOpen(true);
   };
+
+  const openBatchDrawer = useCallback(
+    (
+      origin: HTMLElement | null,
+      options?: {
+        draft?: Partial<SaveCustomGatewayTemplateRequest> | null;
+        openTemplateEditor?: boolean;
+        entryHint?: "api-key" | "gateway";
+      },
+    ) => {
+      batchButtonOriginRef.current = origin;
+      setBatchDrawerSeed((prev) => ({
+        key: prev.key + 1,
+        draft: options?.draft ?? null,
+        openTemplateEditor: options?.openTemplateEditor ?? false,
+        entryHint: options?.entryHint,
+      }));
+      setBatchDrawerOpen(true);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!visible) return;
+    const token = readSourceSetupToken(location.state);
+    if (token === null) return;
+    const handoff = consumeSourceSetupHandoff(token, [
+      "api-key-batch",
+      "gateway-template",
+    ]);
+    if (!handoff) return;
+    openBatchDrawer(sourceSetupOriginRef.current, {
+      draft: null,
+      openTemplateEditor: handoff.kind === "gateway-template",
+      entryHint: handoff.kind === "gateway-template" ? "gateway" : "api-key",
+    });
+  }, [location.state, openBatchDrawer, visible]);
 
   const openHealthDialog = (origin: HTMLElement | null) => {
     healthButtonOriginRef.current = origin;
@@ -367,130 +422,145 @@ export function ModelsPage() {
       <header className="fy-models-page-heading">
         <h1>模型管理</h1>
         {compactLayout ? (
-          <div className="fy-models-more-menu-wrap" ref={moreMenuRef}>
+          <div className="fy-models-compact-actions">
             <Button
-              ref={moreMenuTriggerRef}
-              className="fy-models-more-trigger"
-              aria-haspopup="menu"
-              aria-expanded={moreMenuOpen}
-              aria-controls="models-more-actions-menu"
-              onClick={() => setMoreMenuOpen((prev) => !prev)}
-              onKeyDown={(event) => {
-                if (event.key === "ArrowDown") {
-                  event.preventDefault();
-                  setMoreMenuOpen(true);
-                  window.requestAnimationFrame(() => {
-                    moreMenuItemRefs.current[0]?.focus();
-                  });
-                }
-              }}
+              ref={sourceSetupCompactTriggerRef}
+              className="fy-control-button-primary fy-models-compact-primary"
+              onClick={(e) => openSourceSetup(e.currentTarget)}
             >
-              更多 ▾
+              新增来源
             </Button>
-            {moreMenuOpen ? (
-              <div
-                id="models-more-actions-menu"
-                role="menu"
-                aria-label="模型管理更多工具"
-                className="fy-models-more-menu"
+            <div className="fy-models-more-menu-wrap" ref={moreMenuRef}>
+              <Button
+                ref={moreMenuTriggerRef}
+                className="fy-models-more-trigger"
+                aria-haspopup="menu"
+                aria-expanded={moreMenuOpen}
+                aria-controls="models-more-actions-menu"
+                onClick={() => setMoreMenuOpen((prev) => !prev)}
                 onKeyDown={(event) => {
-                  const items = moreMenuItemRefs.current.filter(
-                    (node): node is HTMLButtonElement => node !== null,
-                  );
-                  if (items.length === 0) return;
-                  const currentIndex = items.indexOf(
-                    document.activeElement as HTMLButtonElement,
-                  );
                   if (event.key === "ArrowDown") {
                     event.preventDefault();
-                    items[
-                      (currentIndex + 1 + items.length) % items.length
-                    ]?.focus();
-                  } else if (event.key === "ArrowUp") {
-                    event.preventDefault();
-                    items[
-                      (currentIndex - 1 + items.length) % items.length
-                    ]?.focus();
-                  } else if (event.key === "Home") {
-                    event.preventDefault();
-                    items[0]?.focus();
-                  } else if (event.key === "End") {
-                    event.preventDefault();
-                    items[items.length - 1]?.focus();
-                  } else if (event.key === "Tab") {
-                    moreMenuTriggerRef.current?.focus();
-                    setMoreMenuOpen(false);
+                    setMoreMenuOpen(true);
+                    window.requestAnimationFrame(() => {
+                      moreMenuItemRefs.current[0]?.focus();
+                    });
                   }
                 }}
               >
-                <button
-                  ref={(node) => {
-                    moreMenuItemRefs.current[0] = node;
-                  }}
-                  type="button"
-                  role="menuitem"
-                  tabIndex={-1}
-                  className="fy-models-more-menu-item"
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    openBatchDrawer(moreMenuTriggerRef.current);
-                  }}
-                >
-                  一键配置主流大模型
-                </button>
-                <button
-                  ref={(node) => {
-                    moreMenuItemRefs.current[1] = node;
-                  }}
-                  type="button"
-                  role="menuitem"
-                  tabIndex={-1}
-                  className="fy-models-more-menu-item"
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    openHealthDialog(moreMenuTriggerRef.current);
-                  }}
-                >
-                  全端体检与克隆
-                </button>
-                <button
-                  ref={(node) => {
-                    moreMenuItemRefs.current[2] = node;
-                  }}
-                  type="button"
-                  role="menuitem"
-                  tabIndex={-1}
-                  className="fy-models-more-menu-item"
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    openConfigPack(moreMenuTriggerRef.current);
+                更多 ▾
+              </Button>
+              {moreMenuOpen ? (
+                <div
+                  id="models-more-actions-menu"
+                  role="menu"
+                  aria-label="模型管理更多工具"
+                  className="fy-models-more-menu"
+                  onKeyDown={(event) => {
+                    const items = moreMenuItemRefs.current.filter(
+                      (node): node is HTMLButtonElement => node !== null,
+                    );
+                    if (items.length === 0) return;
+                    const currentIndex = items.indexOf(
+                      document.activeElement as HTMLButtonElement,
+                    );
+                    if (event.key === "ArrowDown") {
+                      event.preventDefault();
+                      items[
+                        (currentIndex + 1 + items.length) % items.length
+                      ]?.focus();
+                    } else if (event.key === "ArrowUp") {
+                      event.preventDefault();
+                      items[
+                        (currentIndex - 1 + items.length) % items.length
+                      ]?.focus();
+                    } else if (event.key === "Home") {
+                      event.preventDefault();
+                      items[0]?.focus();
+                    } else if (event.key === "End") {
+                      event.preventDefault();
+                      items[items.length - 1]?.focus();
+                    } else if (event.key === "Tab") {
+                      moreMenuTriggerRef.current?.focus();
+                      setMoreMenuOpen(false);
+                    }
                   }}
                 >
-                  导入 / 导出连接
-                </button>
-                <button
-                  ref={(node) => {
-                    moreMenuItemRefs.current[3] = node;
-                  }}
-                  type="button"
-                  role="menuitem"
-                  tabIndex={-1}
-                  className="fy-models-more-menu-item"
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    openVaultDialog(moreMenuTriggerRef.current);
-                  }}
-                >
-                  加密凭据仓
-                </button>
-              </div>
-            ) : null}
+                  <button
+                    ref={(node) => {
+                      moreMenuItemRefs.current[0] = node;
+                    }}
+                    type="button"
+                    role="menuitem"
+                    tabIndex={-1}
+                    className="fy-models-more-menu-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      openBatchDrawer(moreMenuTriggerRef.current);
+                    }}
+                  >
+                    一键配置主流大模型
+                  </button>
+                  <button
+                    ref={(node) => {
+                      moreMenuItemRefs.current[1] = node;
+                    }}
+                    type="button"
+                    role="menuitem"
+                    tabIndex={-1}
+                    className="fy-models-more-menu-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      openHealthDialog(moreMenuTriggerRef.current);
+                    }}
+                  >
+                    全端体检与克隆
+                  </button>
+                  <button
+                    ref={(node) => {
+                      moreMenuItemRefs.current[2] = node;
+                    }}
+                    type="button"
+                    role="menuitem"
+                    tabIndex={-1}
+                    className="fy-models-more-menu-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      openConfigPack(moreMenuTriggerRef.current);
+                    }}
+                  >
+                    导入 / 导出连接
+                  </button>
+                  <button
+                    ref={(node) => {
+                      moreMenuItemRefs.current[3] = node;
+                    }}
+                    type="button"
+                    role="menuitem"
+                    tabIndex={-1}
+                    className="fy-models-more-menu-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      openVaultDialog(moreMenuTriggerRef.current);
+                    }}
+                  >
+                    加密凭据仓
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
         ) : (
           <div className="fy-models-heading-actions">
             <Button
-              ref={batchWideTriggerRef}
+              ref={sourceSetupWideTriggerRef}
               className="fy-control-button-primary"
+              onClick={(e) => openSourceSetup(e.currentTarget)}
+            >
+              新增来源
+            </Button>
+            <Button
+              ref={batchWideTriggerRef}
               onClick={(e) => openBatchDrawer(e.currentTarget)}
             >
               一键配置主流大模型
@@ -555,6 +625,56 @@ export function ModelsPage() {
           </select>
         </div>
       ) : null}
+      <SourceSetupDialog
+        open={sourceSetupOpen}
+        originRef={sourceSetupOriginRef}
+        onOpenChange={setSourceSetupOpen}
+        currentModelTarget={target}
+        onOpenOfficialLogin={({ consumer, provider }) => {
+          setSourceSetupOpen(false);
+          const token = enqueueSourceSetupHandoff({
+            kind: "official-login",
+            consumer,
+            provider,
+          });
+          const basePath = consumer
+            ? `/connections/sources/auth?consumer=${encodeURIComponent(consumer)}&view=connections`
+            : "/connections/sources/auth?view=accounts";
+          const descriptor = agentReturnDescriptorFromManagementSearch(
+            location.search,
+          );
+          navigate(
+            descriptor
+              ? appendAgentReturnToPath(basePath, descriptor)
+              : basePath,
+            { state: { sourceSetupToken: token } },
+          );
+        }}
+        onOpenApiKeyBatch={() => {
+          setSourceSetupOpen(false);
+          openBatchDrawer(sourceSetupOriginRef.current, {
+            draft: null,
+            openTemplateEditor: false,
+            entryHint: "api-key",
+          });
+        }}
+        onOpenCustomGatewayTemplate={() => {
+          setSourceSetupOpen(false);
+          openBatchDrawer(sourceSetupOriginRef.current, {
+            draft: null,
+            openTemplateEditor: true,
+            entryHint: "gateway",
+          });
+        }}
+        onOpenModelTarget={(nextTarget) => {
+          setSourceSetupOpen(false);
+          selectTarget(nextTarget);
+        }}
+        onOpenSoftwarePage={(destination) => {
+          setSourceSetupOpen(false);
+          navigate(destination);
+        }}
+      />
       {batchDrawerOpen ? (
         <Suspense fallback={null}>
           <PresetBatchDrawer
@@ -563,6 +683,8 @@ export function ModelsPage() {
             originRef={batchButtonOriginRef}
             onOpenChange={setBatchDrawerOpen}
             initialTemplateDraft={batchDrawerSeed.draft}
+            initialOpenTemplateEditor={batchDrawerSeed.openTemplateEditor}
+            sourceEntryHint={batchDrawerSeed.entryHint}
             blockedTargets={blockedWrites}
             onBlockTargets={blockTargets}
             onRecoverTargets={recoverTargets}

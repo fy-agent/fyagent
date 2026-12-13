@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 
 import {
   BATCH_CONFIGURABLE_TARGETS,
@@ -51,6 +52,11 @@ import {
   reconcileBlockedTargets,
   type TargetReconciliationResult,
 } from "./writeReconcile";
+import {
+  OFFICIAL_ONLY_DIRECTORY_TARGETS,
+  officialOnlyReasonCopy,
+  officialOnlySoftwareDestination,
+} from "./SourceSetupDialog";
 
 const TARGET_LABEL_MAP: Readonly<Record<BatchSetupTargetId, string>> =
   Object.fromEntries(
@@ -116,6 +122,8 @@ export function PresetBatchDrawer({
   originRef,
   onOpenChange,
   initialTemplateDraft,
+  initialOpenTemplateEditor = false,
+  sourceEntryHint,
   blockedTargets,
   onBlockTargets,
   onRecoverTargets,
@@ -124,10 +132,13 @@ export function PresetBatchDrawer({
   originRef?: DialogOriginRef;
   onOpenChange: (open: boolean) => void;
   initialTemplateDraft?: Partial<SaveCustomGatewayTemplateRequest> | null;
+  initialOpenTemplateEditor?: boolean;
+  sourceEntryHint?: "api-key" | "gateway";
   blockedTargets?: BlockedWriteMap;
   onBlockTargets?: (records: readonly BlockedWriteRecord[]) => void;
   onRecoverTargets?: (targets: readonly BlockedModelTargetId[]) => void;
 }) {
+  const navigate = useNavigate();
   const { ports } = useFeatures();
   const queryClient = useQueryClient();
 
@@ -191,7 +202,11 @@ export function PresetBatchDrawer({
   // Custom template editor state
   const [templateForm, setTemplateForm] = useState<TemplateFormState | null>(
     () =>
-      initialTemplateDraft ? emptyTemplateForm(initialTemplateDraft) : null,
+      initialTemplateDraft
+        ? emptyTemplateForm(initialTemplateDraft)
+        : initialOpenTemplateEditor
+          ? emptyTemplateForm()
+          : null,
   );
   const [templateSaving, setTemplateSaving] = useState(false);
   const [templateError, setTemplateError] = useState<string | null>(null);
@@ -666,6 +681,19 @@ export function PresetBatchDrawer({
     onOpenChange(false);
   };
 
+  const handleOpenOfficialOnlySoftware = (destination: string) => {
+    if (busy) return;
+    handleClose();
+    navigate(destination);
+  };
+
+  const dialogDescription =
+    sourceEntryHint === "gateway"
+      ? "先新建或选择自定义网关模板，再粘贴 API Key 预览改动范围；确认写入前不会改动本地配置。"
+      : sourceEntryHint === "api-key"
+        ? "选择主流模型服务商并粘贴 API Key，先预览改动范围再按需写入；确认前不会改动本地配置。"
+        : "选择服务商并粘贴 API Key，一次配好多个 AI 软件。";
+
   return (
     <Dialog
       open={open}
@@ -681,7 +709,7 @@ export function PresetBatchDrawer({
         onOpenChange(next);
       }}
       title="一键配置主流大模型"
-      description="选择服务商并粘贴 API Key，一次配好多个 AI 软件。"
+      description={dialogDescription}
       actions={
         <>
           <Button onClick={handleClose}>关闭</Button>
@@ -1037,6 +1065,43 @@ export function PresetBatchDrawer({
                 );
               })}
             </div>
+            {OFFICIAL_ONLY_DIRECTORY_TARGETS.length > 0 ? (
+              <section
+                className="fy-preset-batch-filtered"
+                aria-label="已按目录过滤的官方独享软件"
+              >
+                <span className="fy-preset-batch-filtered-heading">
+                  已按目录过滤（不支持自定义模型批量写入）
+                </span>
+                <ul className="fy-preset-batch-filtered-list">
+                  {OFFICIAL_ONLY_DIRECTORY_TARGETS.map((entry) => (
+                    <li
+                      key={entry.agentId}
+                      className="fy-preset-batch-filtered-row"
+                    >
+                      <div className="fy-preset-batch-filtered-copy">
+                        <div className="fy-preset-batch-filtered-title">
+                          <strong>{entry.displayName}</strong>
+                          <Badge tone="neutral">仅支持官方模型</Badge>
+                        </div>
+                        <span>{officialOnlyReasonCopy(entry)}</span>
+                      </div>
+                      <Button
+                        disabled={busy}
+                        aria-label={`前往软件页：${entry.displayName}`}
+                        onClick={() =>
+                          handleOpenOfficialOnlySoftware(
+                            officialOnlySoftwareDestination(entry),
+                          )
+                        }
+                      >
+                        前往软件页
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
           </div>
         </section>
 

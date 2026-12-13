@@ -3060,4 +3060,44 @@ describe("production API presets", () => {
       expect.objectContaining({ snapshotId, apps: ["claude"] }),
     ]);
   });
+
+  it("opens SourceSetupDialog from an official-only target without selecting official-only software for API key setup and links to TRAE read-only view", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    renderPage(ports, "qoderwork");
+
+    expect(
+      await screen.findByRole("region", { name: "QoderWork CN 模型设置" }),
+    ).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "新增来源" }));
+    const dialog = await screen.findByRole("dialog", { name: "新增来源" });
+    await user.click(
+      within(dialog).getByRole("radio", { name: /填自己的 API Key/ }),
+    );
+    await user.click(
+      within(dialog).getByRole("radio", { name: /为单款软件单独填写 API Key/ }),
+    );
+    const picker = within(dialog).getByRole("radiogroup", {
+      name: "选择要配置的软件",
+    });
+    expect(
+      within(picker).getByRole("radio", { name: "WorkBuddy" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(picker).queryByRole("radio", { name: "QoderWork CN" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      within(dialog).getByRole("button", {
+        name: "查看只读模型：TRAE Work CN",
+      }),
+    );
+    expect(
+      await screen.findByRole("region", { name: "TRAE Work CN 模型设置" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("dialog", { name: "新增来源" }),
+    ).not.toBeInTheDocument();
+  });
 });

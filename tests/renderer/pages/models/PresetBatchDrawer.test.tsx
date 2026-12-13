@@ -520,4 +520,47 @@ describe("PresetBatchDrawer", () => {
       ),
     );
   });
+
+  it("opens directly into the custom gateway template editor via sourceEntryHint and lists #504 official-only targets as filtered", async () => {
+    const ports = createBrowserFeaturePorts();
+    ports.providers.previewBatchSetup = vi.fn();
+    ports.providers.applyBatchSetup = vi.fn();
+    ports.providers.saveCustomGatewayTemplate = vi.fn();
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <FeatureProvider ports={ports}>
+            <PresetBatchDrawer
+              open
+              onOpenChange={vi.fn()}
+              initialOpenTemplateEditor
+              sourceEntryHint="gateway"
+            />
+          </FeatureProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("新建自定义网关模板")).toBeVisible();
+    expect(screen.getByRole("button", { name: "预览改动范围" })).toBeDisabled();
+    expect(
+      screen.getByRole("region", { name: "已按目录过滤的官方独享软件" }),
+    ).toBeVisible();
+    expect(screen.getByText("QoderWork CN")).toBeVisible();
+    expect(screen.getByText("TRAE Work CN")).toBeVisible();
+    expect(
+      screen.queryByRole("checkbox", { name: "QoderWork CN" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", { name: "TRAE Work CN" }),
+    ).not.toBeInTheDocument();
+    expect(ports.providers.previewBatchSetup).not.toHaveBeenCalled();
+    expect(ports.providers.applyBatchSetup).not.toHaveBeenCalled();
+    expect(ports.providers.saveCustomGatewayTemplate).not.toHaveBeenCalled();
+  });
 });

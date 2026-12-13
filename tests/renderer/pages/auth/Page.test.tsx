@@ -2424,4 +2424,63 @@ describe("AuthPage", () => {
     ).not.toBeInTheDocument();
     expect(applyConnectionAction).not.toHaveBeenCalled();
   });
+
+  it("opens SourceSetupDialog from AuthPage (even with zero accounts) to launch LoginDialog or route single-target API key setup cleanly", async () => {
+    const user = userEvent.setup();
+    const emptyOverview = managedAuthOverviewFixture();
+    emptyOverview.accounts = [];
+    const startLogin = vi.fn();
+    renderPage(
+      managedPorts({
+        getOverview: vi.fn(async () => emptyOverview),
+        startLogin,
+      }),
+      "/auth?agentReturn=codex&agentSection=models",
+    );
+
+    const trigger = await screen.findByRole("button", { name: "新增来源" });
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "新增来源" });
+    await user.click(
+      within(dialog).getByRole("button", { name: "打开官方登录引导" }),
+    );
+
+    const loginDialog = await screen.findByRole("dialog", {
+      name: "添加官方账号",
+    });
+    expect(loginDialog).toBeVisible();
+    expect(startLogin).not.toHaveBeenCalled();
+
+    await user.click(within(loginDialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "添加官方账号" }),
+      ).not.toBeInTheDocument();
+    });
+
+    await user.click(trigger);
+    const secondDialog = await screen.findByRole("dialog", {
+      name: "新增来源",
+    });
+    await user.click(
+      within(secondDialog).getByRole("radio", { name: /填自己的 API Key/ }),
+    );
+    await user.click(
+      within(secondDialog).getByRole("radio", {
+        name: /为单款软件单独填写 API Key/,
+      }),
+    );
+    await user.click(
+      within(secondDialog).getByRole("radio", { name: "Codex" }),
+    );
+    await user.click(
+      within(secondDialog).getByRole("button", {
+        name: "前往 Codex 填写 API Key",
+      }),
+    );
+
+    expect(screen.getByTestId("test-location").textContent).toBe(
+      "/connections/sources/models?target=codex&agentReturn=codex&agentSection=models",
+    );
+  });
 });

@@ -1,6 +1,11 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 
+import {
+  agentReturnDescriptorFromManagementSearch,
+  appendAgentReturnToPath,
+} from "../../shared/features/agent-navigation";
 import { errorMessage } from "../../shared/features/helpers";
 import {
   MANAGED_AUTH_CONSUMERS,
@@ -49,6 +54,12 @@ import {
 } from "./presentation";
 import { useManagedAuthLoginSession } from "./useManagedAuthLoginSession";
 import { summarizeAuthOverview } from "./summary";
+import {
+  SourceSetupDialog,
+  consumeSourceSetupHandoff,
+  enqueueSourceSetupHandoff,
+  readSourceSetupToken,
+} from "../models/SourceSetupDialog";
 import "./page.css";
 
 type AuthView = "accounts" | "connections";
@@ -119,7 +130,12 @@ function consumerForAgent(value: string | null): ManagedAuthConsumer | null {
 }
 
 export function AuthPage() {
+  const location = useLocation();
+  const navigate = useNavigate();
   const dialogOriginRef = useRef<HTMLElement | null>(null);
+  const sourceSetupOriginRef = useRef<HTMLElement | null>(null);
+  const sourceSetupTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [sourceSetupOpen, setSourceSetupOpen] = useState(false);
   const queryClient = useQueryClient();
   const { ports, notify } = useFeatures();
   const { visible, searchParams, setSearchParams } =
@@ -700,6 +716,20 @@ export function AuthPage() {
     setLoginProvider(provider);
     setLoginOpen(true);
   };
+  const openLoginRef = useRef(openLogin);
+  useEffect(() => {
+    openLoginRef.current = openLogin;
+  });
+  const hasOverview = overviewQuery.data !== undefined;
+  useEffect(() => {
+    if (!visible || !hasOverview || mutationBusy || sourceBusy) return;
+    const token = readSourceSetupToken(location.state);
+    if (token === null) return;
+    const handoff = consumeSourceSetupHandoff(token, ["official-login"]);
+    if (!handoff) return;
+    dialogOriginRef.current = sourceSetupTriggerRef.current;
+    openLoginRef.current(null, handoff.consumer, handoff.provider);
+  }, [hasOverview, location.state, mutationBusy, sourceBusy, visible]);
 
   const reopenActiveLoginDialog = () => {
     loginOpenNonceRef.current += 1;
@@ -930,8 +960,19 @@ export function AuthPage() {
         <div>
           <h1>账号与认证</h1>
         </div>
-        {!hideHeaderAddAccount ? (
-          <div className="fy-feature-actions">
+        <div className="fy-feature-actions">
+          <Button
+            ref={sourceSetupTriggerRef}
+            disabled={mutationBusy || loginController.busy || sourceBusy}
+            dialogOriginRef={sourceSetupOriginRef}
+            onClick={() => {
+              sourceSetupOriginRef.current = sourceSetupTriggerRef.current;
+              setSourceSetupOpen(true);
+            }}
+          >
+            新增来源
+          </Button>
+          {!hideHeaderAddAccount ? (
             <Button
               className="fy-control-button-primary"
               disabled={mutationBusy || loginController.busy || sourceBusy}
@@ -940,8 +981,8 @@ export function AuthPage() {
             >
               添加账号
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </header>
 
       <div className="fy-auth-overview-strip">
@@ -1187,6 +1228,55 @@ export function AuthPage() {
         />
       </FeatureTabPanel>
 
+      <SourceSetupDialog
+        open={sourceSetupOpen}
+        originRef={sourceSetupOriginRef}
+        onOpenChange={setSourceSetupOpen}
+        currentManagedConsumer={headerAddConsumer}
+        onOpenOfficialLogin={({ consumer, provider }) => {
+          setSourceSetupOpen(false);
+          dialogOriginRef.current = sourceSetupOriginRef.current;
+          openLogin(null, consumer, provider);
+        }}
+        onOpenApiKeyBatch={() => {
+          setSourceSetupOpen(false);
+          const token = enqueueSourceSetupHandoff({ kind: "api-key-batch" });
+          const descriptor = agentReturnDescriptorFromManagementSearch(
+            location.search,
+          );
+          const path = "/connections/sources/models";
+          navigate(
+            descriptor ? appendAgentReturnToPath(path, descriptor) : path,
+            { state: { sourceSetupToken: token } },
+          );
+        }}
+        onOpenCustomGatewayTemplate={() => {
+          setSourceSetupOpen(false);
+          const token = enqueueSourceSetupHandoff({ kind: "gateway-template" });
+          const descriptor = agentReturnDescriptorFromManagementSearch(
+            location.search,
+          );
+          const path = "/connections/sources/models";
+          navigate(
+            descriptor ? appendAgentReturnToPath(path, descriptor) : path,
+            { state: { sourceSetupToken: token } },
+          );
+        }}
+        onOpenModelTarget={(target) => {
+          setSourceSetupOpen(false);
+          const descriptor = agentReturnDescriptorFromManagementSearch(
+            location.search,
+          );
+          const path = `/connections/sources/models?target=${encodeURIComponent(target)}`;
+          navigate(
+            descriptor ? appendAgentReturnToPath(path, descriptor) : path,
+          );
+        }}
+        onOpenSoftwarePage={(destination) => {
+          setSourceSetupOpen(false);
+          navigate(destination);
+        }}
+      />
       <LoginDialog
         originRef={dialogOriginRef}
         open={loginOpen}
