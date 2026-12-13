@@ -134,3 +134,108 @@ pub fn remove_server_from_gemini(id: &str) -> Result<(), AppError> {
     // 写回
     crate::gemini_mcp::set_mcp_servers_map(&current)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_config::McpTargetId::Gemini;
+    use crate::{database::Database, services::McpService, store::AppState};
+    use serde_json::json;
+    use std::{fs, path::Path, sync::Arc};
+
+    fn with_fixture(seed: &Value, run: impl FnOnce(&Path)) {
+        struct Settings(crate::settings::AppSettings);
+        impl Drop for Settings {
+            fn drop(&mut self) {
+                crate::settings::replace_settings_in_memory_for_test(std::mem::take(&mut self.0));
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::config::TestHomeGuard::set(home.path());
+        let _settings = Settings(crate::settings::get_settings());
+        crate::settings::replace_settings_in_memory_for_test(Default::default());
+        let path = home.path().join(".gemini/settings.json");
+        assert_eq!(crate::gemini_config::get_gemini_settings_path(), path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(seed).unwrap()).unwrap();
+        run(&path);
+    }
+
+    fn read(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gemini_toggle_projects_and_imports_only_the_selected_server() {
+        let seed = json!({"model":{"name":"keep"},"mcpServers":{
+            "B":{"command":"b","timeout":12345},
+            "C":{"httpUrl":"https://example.test","enabled":false,"source":"external","extra":{"type":"keep"}}
+        }});
+        with_fixture(&seed, |path| {
+            let state = AppState::new(Arc::new(Database::memory().unwrap()));
+            let server: McpServer = serde_json::from_value(json!({
+                "id":"A","name":"A","server":{"type":"stdio","command":"a"},"apps":{"gemini":false}
+            }))
+            .unwrap();
+            state.db.save_mcp_server(&server).unwrap();
+            McpService::toggle_target(&state, "A", Gemini, true).unwrap();
+            let enabled = read(path);
+            let mut imported = MultiAppConfig::default();
+            import_from_gemini(&mut imported).unwrap();
+            let live = &imported.mcp.servers.as_ref().unwrap()["A"];
+            assert_eq!(
+                live.server,
+                json!({"type":"stdio","command":"a","timeout":60000})
+            );
+            assert!(state.db.get_mcp_server("A").unwrap().unwrap().apps.gemini);
+            McpService::toggle_target(&state, "A", Gemini, false).unwrap();
+            assert!(!state.db.get_mcp_server("A").unwrap().unwrap().apps.gemini);
+            assert_eq!(
+                enabled["mcpServers"]["A"],
+                json!({"command":"a","timeout":60000})
+            );
+            assert_eq!(enabled["mcpServers"]["B"], seed["mcpServers"]["B"]);
+            assert_eq!(enabled["mcpServers"]["C"], seed["mcpServers"]["C"]);
+            assert_eq!(read(path), seed);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gemini_remove_preserves_other_servers_and_missing_removal_is_byte_noop() {
+        let seed = json!({"mcpServers":{"A":{"command":"a"},"B":{"command":"b","timeout":12345,"tags":["keep"]}}});
+        with_fixture(&seed, |path| {
+            remove_server_from_gemini("A").unwrap();
+            let mut expected = seed.clone();
+            expected["mcpServers"].as_object_mut().unwrap().remove("A");
+            assert_eq!(read(path), expected);
+            let bytes = serde_json::to_vec(&expected).unwrap();
+            fs::write(path, &bytes).unwrap();
+            remove_server_from_gemini("missing").unwrap();
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gemini_projection_preserves_explicit_native_timeout() {
+        let seed = json!({"mcpServers":{"A":{"httpUrl":"https://example.test","timeout":12345}}});
+        with_fixture(&seed, |path| {
+            let map = crate::gemini_mcp::read_mcp_servers_map().unwrap();
+            sync_single_server_to_gemini("A", &map["A"]).unwrap();
+            assert_eq!(read(path), seed);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gemini_invalid_server_map_is_never_replaced() {
+        with_fixture(&json!({"mcpServers":["unexpected"]}), |path| {
+            let original = fs::read(path).unwrap();
+            assert!(sync_single_server_to_gemini("A", &json!({"command":"a"})).is_err());
+            assert!(remove_server_from_gemini("A").is_err());
+            assert_eq!(fs::read(path).unwrap(), original);
+        });
+    }
+}
