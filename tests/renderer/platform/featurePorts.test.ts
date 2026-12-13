@@ -605,6 +605,17 @@ describe("Renderer feature ports", () => {
     await expect(ports.changePlans.listRecoverableChangeJobs()).rejects.toThrow(
       NATIVE_ONLY_ERROR,
     );
+    await expect(
+      ports.changePlans.readChangePlanReceipts({
+        operation: "codex_provider_switch",
+      }),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
+    await expect(
+      ports.changePlans.readChangePlanReceipts({
+        operation: "workbuddy_models_save",
+        planId: "plan-1",
+      }),
+    ).rejects.toThrow(NATIVE_ONLY_ERROR);
     await expect(ports.externalAgents.getStatus("qoderwork")).resolves.toEqual({
       agentId: "qoderwork",
       detected: null,

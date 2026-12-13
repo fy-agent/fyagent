@@ -2499,6 +2499,65 @@ export async function installRichTauriFeatureFixture(
               job: structuredClone(changeJob),
             };
           }
+          case "read_change_plan_receipts": {
+            const input = payload.input as Record<string, unknown> | undefined;
+            if (
+              Object.keys(payload).length !== 1 ||
+              !input ||
+              typeof input !== "object" ||
+              Array.isArray(input)
+            )
+              throw new Error("Invalid receipt query");
+            const { operation, planId, beforePlanId } = input;
+            const cursor = planId ?? beforePlanId;
+            const fields = Object.keys(input).sort().join(",");
+            if (
+              typeof operation !== "string" ||
+              ![
+                "codex_provider_switch",
+                "codex_provider_upsert_and_switch",
+                "workbuddy_models_save",
+                "workbuddy_subscription_save",
+              ].includes(operation) ||
+              (fields !== "operation" &&
+                ((fields !== "operation,planId" &&
+                  fields !== "beforePlanId,operation") ||
+                  typeof cursor !== "string" ||
+                  !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u.test(cursor)))
+            )
+              throw new Error("Invalid receipt query");
+
+            // This fixture keeps one job and reuses plan IDs. A fresh preview
+            // must never inherit the previous admission for the same ID.
+            const plan = [switchPlan, upsertPlan, workBuddyPlan].find(
+              (candidate) => candidate?.operation === operation,
+            );
+            if (
+              beforePlanId ||
+              !changeJob ||
+              plan?.status !== "consumed" ||
+              changeJob.planId !== plan.planId ||
+              changeJob.targetProviderId !== plan.targetProviderId ||
+              (planId && planId !== plan.planId)
+            )
+              return { items: [], nextBeforePlanId: null };
+
+            const name = String(plan.targetProviderName).trim();
+            const targetProviderName =
+              !name || /[/\\\p{Cc}]|^(?:[A-Za-z]:|file:)/iu.test(name)
+                ? "Provider"
+                : Array.from(name).slice(0, 80).join("");
+            return {
+              items: [
+                {
+                  operation,
+                  targetProviderName,
+                  job: structuredClone(changeJob),
+                },
+              ],
+              nextBeforePlanId: null,
+            };
+          }
           case "get_change_job":
             if (!changeJob || payload.jobId !== changeJob.jobId) {
               throw new Error("fixture Change Job not found");
