@@ -274,6 +274,15 @@ pub(crate) async fn restore_workbuddy_subscription<B: SecretBackend>(
         save_record(&state.db, &record)?;
         return Ok(Some(record.snapshot()));
     }
+    if !crate::services::experimental_subscriptions::workbuddy_allowed(
+        &state.db,
+        &record.account_id,
+        &record.provider,
+    ) {
+        record.connected = false;
+        save_record(&state.db, &record)?;
+        return Ok(Some(record.snapshot()));
+    }
     let admitted = match admit(auth, &record.account_id) {
         Ok(admitted) => admitted,
         Err(error) => {

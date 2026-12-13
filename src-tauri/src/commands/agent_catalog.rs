@@ -1741,6 +1741,7 @@ mod tests {
             include_str!("../../permissions/change-snapshots.toml"),
             include_str!("../../permissions/batch-assignment.toml"),
             include_str!("../../permissions/mcp-runtime-check.toml"),
+            include_str!("../../permissions/experimental-subscriptions.toml"),
             include_str!("../../permissions/config-pack.toml"),
             include_str!("../../permissions/session-migration.toml"),
             include_str!("../../permissions/model-management-loop.toml"),
