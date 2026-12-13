@@ -209,3 +209,130 @@ fn team516_manual_revoke_requires_current_generation_and_consent() {
     assert!(revoke(5, true).is_err());
     assert!(w.team_policy().unwrap().lease().is_none());
 }
+#[test]
+#[serial_test::serial]
+fn team516_new_organization_requires_fresh_trust_and_never_reopens_an_old_lease() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let package = |seed, org, n| signed(seed, org, n, now() + 60000, false, false);
+    let revoke = |organization_id| {
+        w.revoke_team(
+            main_focus(),
+            Revoke {
+                organization_id,
+                generation: 1,
+                explicit_consent: true,
+            },
+        )
+    };
+    apply(&w, &host, &package(1, a, 1)).unwrap();
+    assert!(review(&w, &host, &package(2, b, 1)).is_err());
+    revoke(a).unwrap();
+    let next = package(2, b, 1);
+    let preview = w.preview_bytes(&host, &main_focus(), &next, now()).unwrap();
+    assert_eq!(preview["firstTrust"], true);
+    apply(&w, &host, &next).unwrap();
+    revoke(b).unwrap();
+    assert!(review(&w, &host, &package(1, a, 3)).is_err());
+    assert!(review(&w, &host, &package(3, a, 4)).is_err());
+}
+#[test]
+#[serial_test::serial]
+fn team516_missing_publication_is_disabled_and_has_an_explicit_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let org = Uuid::new_v4();
+    apply(
+        &w,
+        &Host::default(),
+        &signed(1, org, 1, now() + 60000, false, false),
+    )
+    .unwrap();
+    let head = w.authority().unwrap().value.unwrap();
+    let path = head.path(&w);
+    let previous = store::read::<Option<Envelope>>(&path).unwrap();
+    store::write(&path, previous.stamp, &None::<Envelope>, || true).unwrap();
+    assert!(w.team_policy().is_err());
+    let view = w.read_team().unwrap();
+    assert_eq!(view["state"], "pending");
+    assert_ne!(view["drift"], "none");
+    let done = w
+        .revoke_team(
+            main_focus(),
+            Revoke {
+                organization_id: org,
+                generation: 1,
+                explicit_consent: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(done["state"], "revoked");
+}
+#[test]
+#[serial_test::serial]
+fn team516_observed_expiry_survives_a_clock_reversal_without_opening_the_team_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let host = Host::default();
+    let expires = now() + 60000;
+    apply(
+        &w,
+        &host,
+        &signed(6, Uuid::new_v4(), 1, expires, false, false),
+    )
+    .unwrap();
+    with_clock(expires + 1, || assert!(w.source().is_err()));
+    assert!(Workspace::open(w.db.clone())
+        .unwrap()
+        .team_policy()
+        .is_err());
+    assert_eq!(w.read_team().unwrap()["state"], "expired");
+}
+#[test]
+#[serial_test::serial]
+fn team516_missing_authority_is_not_an_unmanaged_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let sealed = serde_json::from_slice::<Envelope>(&signed(
+        5,
+        Uuid::new_v4(),
+        1,
+        now() + 60000,
+        false,
+        true,
+    ))
+    .unwrap();
+    let h = Head::new(&sealed, &sealed.verify().unwrap()).unwrap();
+    store::write(&h.path(&w), None, &Some(sealed), || true).unwrap();
+    assert!(w.team_policy().is_err());
+    assert!(w.read_team().is_err());
+}
+#[test]
+#[serial_test::serial]
+fn team516_published_rule_ids_do_not_alias_personal_memory_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(tmp.path());
+    let w = workspace("https://primary.invalid");
+    let item = memory::tests::add(&w, "personal", "请使用简洁的语言")["items"][0]["id"].clone();
+    let mut env: Envelope =
+        serde_json::from_slice(&signed(2, Uuid::new_v4(), 1, now() + 60000, false, false)).unwrap();
+    let mut p: Value = serde_json::from_str(&env.content).unwrap();
+    p["rules"][0]["id"] = item;
+    env.content = p.to_string();
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();
+    env.signature = hex(pair
+        .sign(&[verified::DOMAIN, env.content.as_bytes()].concat())
+        .as_ref());
+    apply(&w, &Host::default(), &serde_json::to_vec(&env).unwrap()).unwrap();
+    let source = w.source().unwrap().unwrap().revision;
+    let ctx=w.inspect_context(serde_json::from_value(json!({"promptText":"整理","sourceRevision":source,"excludedIds":[],"preferProject":[]})).unwrap()).unwrap();
+    assert_eq!(ctx["memories"].as_array().unwrap().len(), 2);
+    assert_ne!(ctx["memories"][0]["id"], ctx["memories"][1]["id"]);
+}

@@ -51,6 +51,23 @@ pub(crate) fn read<T: DeserializeOwned + Default>(key: &str) -> Result<Document<
     })
 }
 
+/// A partial restore must not turn an existing organization (including
+/// retired publications) into a profile that never had a policy.
+pub(crate) fn has_organization(tenant: Uuid) -> Result<bool, AppError> {
+    as_user(|| {
+        let Some(db) = storage::reader(&storage::directory())? else {
+            return Ok(false);
+        };
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_workbench')",[],|r|r.get::<_,bool>(0))? {return Ok(false);}
+        let prefix = format!("{tenant}/org/");
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM private_workbench WHERE substr(item,1,length(?1))=?1)",
+            [prefix],
+            |r| r.get(0),
+        )?)
+    })
+}
+
 /// Enumerate only records in a native project namespace. All rows come
 /// from one read snapshot. A malformed item cannot silently become a
 /// different project's result or disappear from an export.

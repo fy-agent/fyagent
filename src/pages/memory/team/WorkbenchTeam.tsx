@@ -41,6 +41,16 @@ import {
 } from "./helpers";
 import "./workbench-team.css";
 
+function expireTeam(team: Team | null): Team | null {
+  if (
+    team?.state !== "active" ||
+    !team.expiresAtMs ||
+    Date.now() < team.expiresAtMs
+  )
+    return team;
+  return { ...team, state: "expired", rules: [], bans: [] };
+}
+
 export interface WorkbenchTeamProps {
   readonly scope: string;
   readonly active: boolean;
@@ -172,7 +182,7 @@ function WorkbenchTeamWorkspace({
       try {
         const raw = await port.read(scope);
         if (requestEpochRef.current !== epoch || timedOut) return;
-        const parsed = parseTeam(raw, scope);
+        const parsed = expireTeam(parseTeam(raw, scope));
         if (!parsed) {
           const msg =
             "返回的数据与当前项目不匹配或不完整，已拦截显示，请点击「刷新状态」重新核实。";
@@ -333,6 +343,32 @@ function WorkbenchTeamWorkspace({
     }
   }, [port, scope, verificationRequired]);
 
+  useEffect(() => {
+    if (!visible || team?.state !== "active" || !team.expiresAtMs) return;
+    const expiry = team.expiresAtMs;
+    let timer: number;
+    const update = () => {
+      window.clearTimeout(timer);
+      const remaining = expiry - Date.now();
+      if (remaining > 0) {
+        timer = window.setTimeout(update, Math.min(remaining, 2_147_483_647));
+        return;
+      }
+      setTeam(expireTeam);
+      setPreview(null);
+      setFingerprintDraft("");
+      setNotice(null);
+    };
+    timer = window.setTimeout(update, 0);
+    window.addEventListener("focus", update);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", update);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [visible, team]);
+
   const subsequentFingerprintConflict = useMemo(() => {
     if (!preview || preview.firstTrust) return false;
     return (
@@ -412,11 +448,18 @@ function WorkbenchTeamWorkspace({
           fingerprint: submittedFingerprint,
         });
         if (requestEpochRef.current !== epoch || timedOut) return;
-        const parsed = parseTeam(raw, scope);
+        const parsed = expireTeam(parseTeam(raw, scope));
         if (
           !parsed ||
           parsed.state === "none" ||
-          parsed.fingerprint !== submittedFingerprint
+          parsed.fingerprint !== submittedFingerprint ||
+          parsed.organizationId !== preview.proposed.organizationId ||
+          parsed.generation !== preview.proposed.generation ||
+          (parsed.state !== "pending" &&
+            parsed.state !== preview.proposed.state &&
+            !(
+              preview.proposed.state === "active" && parsed.state === "expired"
+            ))
         ) {
           setPreview(null);
           setFingerprintDraft("");
@@ -438,7 +481,9 @@ function WorkbenchTeamWorkspace({
               ? "已在本机工作台应用团队撤权包并停用旧规范；个人笔记与指令不受影响，仍需管理员在上游撤销长期密钥。"
               : parsed.state === "pending"
                 ? "已提交规范包变更，本机清理仍待核对，请点击「刷新状态」核实本机状态。"
-                : "团队规范包已在 FyAgent 本机工作台生效。",
+                : parsed.state === "expired"
+                  ? "这份规范包已到期，请向管理员获取新版本。"
+                  : "团队规范包已在 FyAgent 本机工作台生效。",
         });
       } catch (error) {
         if (requestEpochRef.current !== epoch || timedOut) return;
@@ -512,7 +557,7 @@ function WorkbenchTeamWorkspace({
     try {
       const raw = await port.revoke(scope, request);
       if (requestEpochRef.current !== epoch || timedOut) return;
-      const parsed = parseTeam(raw, scope);
+      const parsed = expireTeam(parseTeam(raw, scope));
       if (
         !parsed ||
         (parsed.state !== "revoked" && parsed.state !== "pending") ||
@@ -588,7 +633,9 @@ function WorkbenchTeamWorkspace({
   const driftMessage = team ? TEAM_DRIFT_MESSAGE[team.drift] : null;
   const canRevoke =
     team !== null &&
-    (team.state === "active" || team.state === "expired") &&
+    (team.state === "active" ||
+      team.state === "expired" ||
+      team.state === "pending") &&
     team.organizationId !== null &&
     team.generation >= 1;
   const hasMetadata =
@@ -728,7 +775,7 @@ function WorkbenchTeamWorkspace({
 
           {subsequentFingerprintConflict ? (
             <InlineNotice tone="error">
-              待导入规范包的公钥指纹与当前本机已绑定组织不一致，已阻止直接更新。请先刷新核实或主动撤权后再导入。
+              待导入规范包的公钥指纹与当前本机已绑定组织不一致，已阻止直接更新。请联系管理员核实。切换到其他组织前，请先撤销当前组织的权限。
             </InlineNotice>
           ) : null}
 
@@ -939,7 +986,7 @@ function WorkbenchTeamWorkspace({
               本机工作台，不代表远端服务或整台设备上的其他软件已同步撤权。
             </li>
             <li>
-              确认后将立即停用本项目的团队规范与连接权限，不再展示或应用旧团队规则（仍保留组织标识、代次、公钥指纹与原过期时间供核对）。
+              确认后，本机工作台的所有项目都会停用该组织的团队规范与连接权限。旧规则将被清除，此组织的规范包无法再次启用。加入其他组织时，请重新核对签名指纹。
             </li>
             <li>
               不影响你的个人笔记、个人工作方法和指令，这些个人资料仍保留在本机。

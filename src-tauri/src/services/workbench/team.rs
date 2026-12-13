@@ -100,7 +100,10 @@ impl Workspace {
     }
     fn authority(&self) -> Result<Authority> {
         let r = store::read::<Option<Head>>(&self.team_key()).map_err(storage)?;
-        if r.stamp.is_some() != r.value.is_some() || !self.active() {
+        if r.stamp.is_some() != r.value.is_some()
+            || (r.stamp.is_none() && store::has_organization(self.tenant).map_err(storage)?)
+            || !self.active()
+        {
             return Err(Storage);
         }
         Ok(r)
@@ -131,14 +134,26 @@ impl Workspace {
         let proposed = Head::new(e, &p)?;
         let auth = self.authority()?;
         let doc = store::read::<Option<Envelope>>(&proposed.path(self)).map_err(storage)?;
-        if let Some(head) = auth.value.as_ref() {
+        // An erased organization still owns a stamped tombstone. A different
+        // organization must pass first trust and cannot reuse such a slot.
+        if let Some(head) = auth
+            .value
+            .as_ref()
+            .filter(|old| old.state != State::Revoked)
+        {
             if !head.accepts(&proposed) {
                 return Err(Stale);
             }
             if head.state == State::Active && !p.revoked && at < head.expires {
                 self.verified_team(head, at)?;
             }
-        } else if p.revoked || doc.stamp.is_some() {
+        } else if p.revoked
+            || doc.stamp.is_some()
+            || auth
+                .value
+                .as_ref()
+                .is_some_and(|old| old.org == proposed.org)
+        {
             return Err(Stale);
         }
         Ok((proposed, p, auth, doc.stamp))
@@ -179,7 +194,7 @@ impl Workspace {
             envelope,
         });
         Ok(
-            json!({"scope":self.scope,"token":token,"firstTrust":auth.value.is_none(),"proposed":head.summary(self,Some(&p),"none")}),
+            json!({"scope":self.scope,"token":token,"firstTrust":auth.value.as_ref().is_none_or(|old|old.state==State::Revoked),"proposed":head.summary(self,Some(&p),"none")}),
         )
     }
     pub(crate) fn accept_team(&self, host: &Host, f: Focus, req: Accept) -> Result<Value> {
@@ -206,12 +221,17 @@ impl Workspace {
         }
         self.anchor()?;
         if p.revoked {
-            return self.disable(auth.stamp, next, Some(&f));
+            return self.disable(
+                auth.stamp,
+                next,
+                Some(&f),
+                Some((p.issued_at_ms, p.expires_at_ms)),
+            );
         }
         let rev = store::write_pair(
             (&self.team_key(), auth.stamp, &Some(&next)),
             (&next.path(self), stamp, &Some(ticket.envelope)),
-            || current(&f) && self.active() && now() < next.expires,
+            || current(&f) && self.active() && (p.issued_at_ms..next.expires).contains(&now()),
         )
         .map_err(storage)?;
         if self.authority()?.stamp != Some(rev) {
@@ -241,12 +261,20 @@ impl Workspace {
             .checked_add(1)
             .filter(|v| *v <= verified::MAX_VERSION)
             .ok_or(Stale)?;
-        self.disable(auth.stamp, h, Some(&f))
+        self.disable(auth.stamp, h, Some(&f), None)
     }
-    fn disable(&self, stamp: Option<Uuid>, mut h: Head, f: Option<&Focus>) -> Result<Value> {
+    fn disable(
+        &self,
+        stamp: Option<Uuid>,
+        mut h: Head,
+        f: Option<&Focus>,
+        signed_window: Option<(u64, u64)>,
+    ) -> Result<Value> {
         h.state = State::Pending;
         let rev = store::write(&self.team_key(), stamp, &Some(&h), || {
-            self.active() && f.is_none_or(current)
+            self.active()
+                && f.is_none_or(current)
+                && signed_window.is_none_or(|(start, end)| (start..end).contains(&now()))
         })
         .map_err(storage)?;
         self.finish_cleanup(h, Some(rev))
@@ -265,7 +293,7 @@ impl Workspace {
         };
         // Use the pending record as a CAS guard. Cleanup is idempotent across
         // process death both before the erase and before verified retirement.
-        let mark = if old.value.is_some() {
+        let mark = if old.value.is_some() || old.stamp.is_none() {
             let Ok(mark) = store::write_pair(
                 (&self.team_key(), stamp, &Some(&h)),
                 (&path, old.stamp, &None::<Envelope>),
@@ -311,7 +339,7 @@ impl Workspace {
             State::Pending => self.finish_cleanup(h, auth.stamp),
             State::Active if at >= h.expires => {
                 h.expired = true;
-                self.disable(auth.stamp, h, None)
+                self.disable(auth.stamp, h, None, None)
             }
             State::Active => match self.verified_team(&h, at) {
                 Ok(p) => Ok(h.summary(self, Some(&p), "none")),

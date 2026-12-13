@@ -193,6 +193,8 @@ describe("<WorkbenchTeam />", () => {
       expect(screen.getByText("第 2 代")).toBeInTheDocument();
       expect(screen.getByText(FP_1)).toBeInTheDocument();
       expect(screen.getByText(/原过期时间|原有效期/)).toBeInTheDocument();
+      if (state === "pending")
+        expect(screen.getByRole("button", { name: "主动撤权" })).toBeEnabled();
       expect(screen.queryByText("旧规范不应显示")).not.toBeInTheDocument();
       expect(
         screen.queryByText("停权后绝不可继续展示这条旧规范正文。"),
@@ -384,6 +386,7 @@ describe("<WorkbenchTeam />", () => {
 
     const confirmRegion = screen.getByRole("region", { name: "确认主动撤权" });
     expect(confirmRegion).toHaveTextContent(/仅覆盖 FyAgent 本机工作台/);
+    expect(confirmRegion).toHaveTextContent(/所有项目/);
     expect(confirmRegion).toHaveTextContent(/停用.*团队规范.*连接权限/);
     expect(confirmRegion).toHaveTextContent(/不影响.*个人笔记.*指令/);
     expect(confirmRegion).toHaveTextContent(/管理员.*上游撤销长期密钥/);
@@ -643,4 +646,25 @@ describe("<WorkbenchTeam />", () => {
     );
     expect(screen.queryByText("禁止外发敏感源码")).not.toBeInTheDocument();
   });
+});
+
+it("expires a displayed publication without requiring a refresh", async () => {
+  vi.useFakeTimers();
+  try {
+    const { port } = createMockPort(
+      makeActiveTeam({ expiresAtMs: Date.now() + 1_000 }),
+    );
+    render(<WorkbenchTeam scope={SCOPE_A} active port={port} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByText("已生效")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_001);
+    });
+    expect(screen.queryByText("已生效")).not.toBeInTheDocument();
+    expect(screen.getByText(/已超过有效期/)).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
 });

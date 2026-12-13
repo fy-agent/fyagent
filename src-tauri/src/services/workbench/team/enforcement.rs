@@ -30,7 +30,16 @@ impl Workspace {
                 State::Revoked => return Ok(plan),
                 State::Active => {}
             }
-            let p = self.verified_team(&head, now())?;
+            let at = now();
+            if at >= head.expires {
+                // Expiry must also become durable when first observed in an
+                // execution path, even if the team page was never opened.
+                let mut expired = head;
+                expired.expired = true;
+                self.disable(auth.stamp, expired, None, None)?;
+                return Err(Expired);
+            }
+            let p = self.verified_team(&head, at)?;
             plan.org = p.organization_id.to_string();
             plan.expires = p.expires_at_ms;
             plan.bans = p.bans;
@@ -38,7 +47,7 @@ impl Workspace {
                 .rules
                 .into_iter()
                 .map(|r| policy::MemoryItem {
-                    id: r.id.to_string(),
+                    id: Self::scope_id(p.organization_id, Some(r.id)).to_string(),
                     revision: p.generation,
                     text: r.text,
                     rule_key: Some(r.key),
