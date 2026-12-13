@@ -12,6 +12,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+mod distribution;
+pub(crate) use distribution::{
+    plan_distribution_target, DistributionBlocker, DistributionTargetPlan,
+};
+
 use super::{
     claude_write_projection::ClaudeOverall, ClaudeQuickSetupApplyRequest, ProviderService,
 };
@@ -364,20 +369,58 @@ pub fn preview_batch_provider_setup(
 
 const INSTALL_WARNING: &str = "未确认目标软件已安装，请检查安装状态后重新预览";
 
+// A preset specifies the user's final per-client selection. It cannot authorize
+// an additional protocol change or accept a partial list on their behalf.
+fn selection_warning(spec: &BatchSetupTargetSpec) -> Option<&'static str> {
+    let Some(protocol) = spec
+        .protocol
+        .or_else(|| distribution::default_protocol(spec.target))
+    else {
+        return Some("无法确认目标软件支持的协议，请重新选择");
+    };
+    let requested = std::iter::once(&spec.model_id)
+        .chain(&spec.extra_model_ids)
+        .cloned()
+        .collect::<Vec<_>>();
+    let plan: DistributionTargetPlan =
+        plan_distribution_target(spec.target, protocol, &requested, false);
+    if plan.ready() {
+        return None;
+    }
+    Some(match plan.blockers.first() {
+        Some(DistributionBlocker::InvalidModels) => "模型标识无效，请重新选择模型",
+        Some(DistributionBlocker::UnsupportedProtocol) if plan.conversion.is_some() => {
+            "所选协议不适用，请确认服务商提供对应协议的地址后重新选择"
+        }
+        Some(DistributionBlocker::UnsupportedProtocol) => {
+            "目标软件不支持所选协议，请更换服务或目标软件"
+        }
+        Some(DistributionBlocker::UnsupportedHeaders) => {
+            "目标软件无法保留自定义请求头，请更换目标软件"
+        }
+        None => "此处只能设置一个模型，请选定一个模型后重新预览",
+    })
+}
+
 fn preview_single_target(
     state: &AppState,
     spec: &BatchSetupTargetSpec,
 ) -> BatchProviderPreviewItem {
     let base_url = spec.base_url.trim().to_string();
     let model_id = spec.model_id.trim().to_string();
-    if !spec.target.installed(state) {
+    let warning = if spec.target.installed(state) {
+        selection_warning(spec)
+    } else {
+        Some(INSTALL_WARNING)
+    };
+    if let Some(warning) = warning {
         return BatchProviderPreviewItem {
             target: spec.target,
             paths: Vec::new(),
             base_url,
             model_id,
             ready: false,
-            warning: Some(INSTALL_WARNING.into()),
+            warning: Some(warning.into()),
         };
     }
     match spec.target {
@@ -682,6 +725,20 @@ fn apply_single_target(
         return BatchTargetOutcome {
             message: INSTALL_WARNING.into(),
             ..stale_target(spec)
+        };
+    }
+    if let Some(warning) = selection_warning(spec) {
+        return BatchTargetOutcome {
+            target: spec.target,
+            status: BatchTargetStatus::Failed,
+            receipt: TargetReceipt::failure(
+                spec.target.as_str(),
+                Stage::PathPolicy,
+                "invalid_request",
+                Outcome::NotWritten,
+            ),
+            message: warning.into(),
+            paths: Vec::new(),
         };
     }
     if expected.is_some() && baseline(spec).as_ref() != expected {
@@ -1236,6 +1293,7 @@ fn apply_omp_checked(
 mod tests {
     use super::*;
 
+    mod distribution_preview;
     mod targets;
 
     fn review_spec() -> BatchSetupTargetSpec {
