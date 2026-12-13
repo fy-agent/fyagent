@@ -148,7 +148,7 @@ pub async fn handle_chat_completions(
         );
     };
     let client_stream = chat.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let forwarder = build_forwarder(&state, &provider.id);
+    let forwarder = build_forwarder(&state, &provider.id).for_workbuddy();
     let forwarded = forwarder
         .forward_with_retry(
             &AppType::Codex,

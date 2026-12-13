@@ -310,6 +310,8 @@ impl Drop for ActiveConnectionGuard {
 }
 
 pub struct RequestForwarder {
+    // WorkBuddy speaks the Codex wire protocol, but has a distinct consent scope.
+    workbuddy_subscription: bool,
     header_context: Option<(
         Arc<crate::database::Database>,
         crate::services::provider::headers::HeaderContext,
@@ -446,6 +448,7 @@ impl RequestForwarder {
         // saturating_add 防止 u32::MAX + 1 溢出。
         let max_attempts = (max_retries as usize).saturating_add(1);
         Self {
+            workbuddy_subscription: false,
             header_context: None,
             router,
             status,
@@ -467,6 +470,11 @@ impl RequestForwarder {
             max_attempts,
             stack_request: false,
         }
+    }
+
+    pub(super) fn for_workbuddy(mut self) -> Self {
+        self.workbuddy_subscription = true;
+        self
     }
 
     pub(crate) fn with_header_context(
@@ -2056,7 +2064,12 @@ impl RequestForwarder {
             }
 
             // Codex OAuth 特殊处理：从 CodexOAuthManager 获取真实 access_token
-            if !self.router.allows_source(app_type.as_str(), provider) {
+            let consent_target = if self.workbuddy_subscription {
+                "workbuddy"
+            } else {
+                app_type.as_str()
+            };
+            if !self.router.allows_source(consent_target, provider) {
                 return Err(ProxyError::AuthError(
                     crate::services::experimental_subscriptions::BLOCKED.into(),
                 ));
@@ -4710,6 +4723,7 @@ mod tests {
         let db = Arc::new(Database::memory().expect("memory db"));
 
         RequestForwarder {
+            workbuddy_subscription: false,
             header_context: None,
             router: Arc::new(ProviderRouter::new(db.clone())),
             status: Arc::new(RwLock::new(ProxyStatus::default())),

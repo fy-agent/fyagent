@@ -1337,6 +1337,11 @@ describe("MCP management", () => {
       server: { type: "stdio", command: "npx" },
     };
     const ports = createBrowserFeaturePorts();
+    mockReadiness(ports, { workbuddy: "installed" });
+    ports.changeSnapshots.verifyAssignment = vi.fn(async () => true);
+    ports.changeSnapshots.assign = vi.fn(async (_kind, args) =>
+      confirmedAssignReceipt(args),
+    );
     ports.mcp.getAll = vi.fn(async () => ({ docs: server }));
     ports.mcp.toggleApp = vi.fn(async () => undefined);
 
@@ -1359,11 +1364,13 @@ describe("MCP management", () => {
         within(bulkDialog).getByRole("button", { name: "确认执行 · 0" }),
       ).toBeDisabled();
       expect(
-        within(bulkDialog).getByText("已保存的配置相同，无需更改"),
+        await within(bulkDialog).findByText("已保存的配置相同，无需更改"),
       ).toBeVisible();
       await user.click(
         within(bulkDialog).getByRole("button", { name: "关闭" }),
       );
+      expect(ports.changeSnapshots.verifyAssignment).toHaveBeenCalledTimes(1);
+      expect(ports.changeSnapshots.assign).not.toHaveBeenCalled();
       expect(ports.mcp.toggleApp).not.toHaveBeenCalled();
       expect(
         screen.queryByRole("status", {
