@@ -1553,3 +1553,68 @@ fn receipt508_mcp_published_drift_is_a_conflict_and_rejects_old_delivery() {
     assert_eq!(snapshot_ids(), history);
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
+
+#[test]
+#[serial_test::serial]
+fn audit514_mixed_revoke_preserves_unselected_bindings_and_undo_restores_both_files() {
+    use super::bulk_assignment::{apply_operations, McpAssignmentDomain};
+    use crate::app_config::McpTargetId::{Gemini, Hermes};
+    use crate::services::change_snapshot::{list, undo};
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = HomeGuard::new(home.path());
+    let state = state();
+    let gemini = crate::mcp::live_config_path(Gemini).unwrap();
+    let hermes = crate::mcp::live_config_path(Hermes).unwrap();
+    let claude = crate::mcp::live_config_path(Claude).unwrap();
+    for path in [&gemini, &hermes, &claude] {
+        assert!(path.starts_with(home.path()));
+    }
+    let json = r#"{ "theme": "dark", "mcpServers": {"managed":{"command":"echo"}, "other":{"command":"keep"}} }"#;
+    let yaml =
+        "theme: dark\nmcp_servers:\n  managed:\n    command: echo\n  other:\n    command: keep\n";
+    seed(&gemini, json);
+    seed(&hermes, yaml);
+    seed(&claude, MANAGED_CLAUDE);
+    let item = server("echo", &[Claude, Gemini, Hermes]);
+    state.db.save_mcp_server(&item).unwrap();
+    let original = catalogue(&state);
+    let ops = [
+        operation(Hermes, false, None),
+        operation(Gemini, false, None),
+        operation(Codex, false, None),
+    ];
+    let before = snapshot_ids();
+    let id = apply_operations(&state, &ops).unwrap().unwrap();
+    let mut expected = original.clone();
+    for key in ["gemini", "hermes"] {
+        expected["managed"]["apps"][key] = false.into();
+    }
+    assert_eq!(catalogue(&state), expected);
+    let g: Value = serde_json::from_slice(&fs::read(&gemini).unwrap()).unwrap();
+    let h: Value = serde_yaml::from_slice(&fs::read(&hermes).unwrap()).unwrap();
+    for (doc, key) in [(&g, "mcpServers"), (&h, "mcp_servers")] {
+        assert_eq!(doc["theme"], "dark");
+        assert_eq!(doc[key]["other"]["command"], "keep");
+        assert!(doc[key].get("managed").is_none());
+    }
+    assert_eq!(fs::read_to_string(&claude).unwrap(), MANAGED_CLAUDE);
+    assert!(apply_operations(&state, &ops).unwrap().is_none());
+    let snapshots: Vec<_> = list(None)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| !before.contains(&entry.snapshot_id))
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].apps, ["gemini", "hermes"]);
+    assert_eq!(
+        undo(&id, false, None, &McpAssignmentDomain(&state))
+            .unwrap()
+            .status,
+        "undone"
+    );
+    assert_eq!(catalogue(&state), original);
+    assert_eq!(fs::read_to_string(gemini).unwrap(), json);
+    assert_eq!(fs::read_to_string(hermes).unwrap(), yaml);
+    assert_eq!(fs::read_to_string(claude).unwrap(), MANAGED_CLAUDE);
+}
