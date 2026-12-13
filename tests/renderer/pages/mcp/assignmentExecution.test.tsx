@@ -1,0 +1,833 @@
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { McpPage } from "@/pages/mcp/Page";
+import {
+  AGENT_INSTALL_READINESS_CONTRACT_VERSION,
+  type AgentInstallReadiness,
+  type AgentInstallState,
+} from "@/shared/features/agent-install-readiness";
+import {
+  resetBulkAssignmentPendingLocks,
+  type BatchAssignmentMutationArgs,
+  type BatchAssignmentMutationResponse,
+} from "@/shared/features/bulk-assignment";
+import {
+  getUndoToastsSnapshot,
+  resetUndoToastStore,
+} from "@/shared/features/change-snapshots-ui/undoToastStore";
+import { FeatureProvider } from "@/shared/features/provider";
+import {
+  createMcpAssignments,
+  type AgentCatalogId,
+  type McpServer,
+} from "@/shared/features/types";
+import { createBrowserFeaturePorts } from "@/shared/platform/browser/features";
+
+const UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+afterEach(() => {
+  cleanup();
+  resetUndoToastStore();
+  resetBulkAssignmentPendingLocks();
+});
+
+function readinessFixture(
+  agentId: AgentCatalogId,
+  installState: AgentInstallState,
+): AgentInstallReadiness {
+  return {
+    contractVersion: AGENT_INSTALL_READINESS_CONTRACT_VERSION,
+    agentId,
+    reviewedAt: "2026-08-29",
+    installState,
+    configurationEligibility:
+      installState === "installed"
+        ? { state: "eligible", evidence: "installation_detected" }
+        : { state: "not_detected", evidence: "none" },
+    inventoryState: installState === "installed" ? "single" : "not_observed",
+    requiresTargetSelection: false,
+    updateState: "unknown",
+    releaseId: null,
+    localVersion: installState === "installed" ? "1.0.0" : null,
+    remoteVersion: null,
+    authOwnership: "agent_owned",
+    authState: "unknown",
+    sourceKind: "managed_desktop",
+    allowedActions: [],
+    reasonCodes: [],
+  };
+}
+
+function mcpFixture(
+  id: string,
+  name: string,
+  apps: Parameters<typeof createMcpAssignments>[0],
+  command = "npx",
+): McpServer {
+  return {
+    id,
+    name,
+    apps: createMcpAssignments(apps),
+    server: { type: "stdio", command, args: ["-y", `@demo/${id}`] },
+  };
+}
+
+function mockReadiness(
+  ports: ReturnType<typeof createBrowserFeaturePorts>,
+  map: Partial<Record<AgentCatalogId, AgentInstallState>>,
+) {
+  ports.agentInstallReadiness.get = vi.fn(async (agentId: AgentCatalogId) =>
+    readinessFixture(agentId, map[agentId] ?? "not_installed"),
+  );
+}
+
+describe("McpPage bulk & single assignment execution and reconciliation (#499 AC-1..4)", () => {
+  it("routes single MCP toggle through assign('mcp.toggle') with UUID operationId & config identity, emits one named Undo Toast without duplicate success toast", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const SNAPSHOT_ID = "44444444-4444-4444-8444-444444444444";
+
+    let servers: Record<string, McpServer> = {
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+    };
+
+    mockReadiness(ports, { codex: "installed" });
+    ports.mcp.getAll = vi.fn(async () =>
+      Object.fromEntries(
+        Object.entries(servers).map(([key, server]) => [
+          key,
+          { ...server, apps: { ...server.apps } },
+        ]),
+      ),
+    );
+    const legacyToggle = vi.spyOn(ports.mcp, "toggleApp");
+    const assign = vi.fn(
+      async (
+        _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
+        args: BatchAssignmentMutationArgs,
+      ): Promise<BatchAssignmentMutationResponse> => {
+        for (const id of args.ids) {
+          servers = {
+            ...servers,
+            [id]: {
+              ...servers[id],
+              apps: { ...servers[id].apps, [args.target]: args.enabled },
+            },
+          };
+        }
+        return {
+          snapshotId: SNAPSHOT_ID,
+          contractVersion: 2,
+          operationId: args.operationId,
+          submittedCount: 1,
+          confirmedNetChangedCount: 1,
+          pendingVerificationCount: 0,
+          conflictCount: 0,
+          failedCount: 0,
+          items: [{ id: "memory-demo", status: "confirmed" }],
+        };
+      },
+    );
+    ports.changeSnapshots.assign = assign;
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    const codexSwitch = screen.getByRole("switch", {
+      name: "Codex MCP 分配",
+    });
+    await user.click(codexSwitch);
+
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(legacyToggle).not.toHaveBeenCalled();
+
+    const [kind, args] = assign.mock.calls[0];
+    expect(kind).toBe("mcp.toggle");
+    expect(args.ids).toEqual(["memory-demo"]);
+    expect(args.target).toBe("codex");
+    expect(args.enabled).toBe(true);
+    expect(args.operationId).toMatch(UUID_V4_RE);
+    expect(args.preconfigureOnly).toBeUndefined();
+    expect(args.expectedIdentities?.["memory-demo"]).toEqual(
+      expect.objectContaining({
+        id: "memory-demo",
+        name: "memory-demo",
+        server: expect.objectContaining({ command: "npx" }),
+      }),
+    );
+    expect(args.expectedIdentities?.["memory-demo"]).not.toHaveProperty("apps");
+
+    await waitFor(() => expect(getUndoToastsSnapshot()).toHaveLength(1));
+    expect(getUndoToastsSnapshot()[0]?.snapshotId).toBe(SNAPSHOT_ID);
+    expect(getUndoToastsSnapshot()[0]?.summary).toBe(
+      "已为 Codex 启用 memory-demo",
+    );
+    expect(getUndoToastsSnapshot()[0]?.apps).toEqual(["codex"]);
+    // Must not emit duplicate generic "分配已更新" toast.
+    expect(screen.queryByText("分配已更新")).not.toBeInTheDocument();
+  });
+
+  it("does not emit named Undo Toast when single MCP toggle confirms without a valid snapshotId", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    let servers: Record<string, McpServer> = {
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+    };
+
+    mockReadiness(ports, { codex: "installed" });
+    ports.mcp.getAll = vi.fn(async () =>
+      Object.fromEntries(
+        Object.entries(servers).map(([key, server]) => [
+          key,
+          { ...server, apps: { ...server.apps } },
+        ]),
+      ),
+    );
+    ports.changeSnapshots.assign = vi.fn(async (_kind, args) => {
+      servers = {
+        ...servers,
+        "memory-demo": {
+          ...servers["memory-demo"],
+          apps: { ...servers["memory-demo"].apps, [args.target]: args.enabled },
+        },
+      };
+      return {
+        snapshotId: "not-a-valid-uuid",
+        contractVersion: 2,
+        operationId: args.operationId,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        pendingVerificationCount: 0,
+        conflictCount: 0,
+        failedCount: 0,
+        items: [{ id: "memory-demo", status: "confirmed" as const }],
+      };
+    });
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
+
+    await waitFor(() =>
+      expect(ports.changeSnapshots.assign).toHaveBeenCalledTimes(1),
+    );
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(screen.queryByText("分配已更新")).not.toBeInTheDocument();
+  });
+
+  it("blocks single MCP toggle when target install state is unknown and never treats unknown as installed", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      readinessFixture(agentId, "unknown"),
+    );
+    ports.mcp.getAll = vi.fn(async () => ({
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+    }));
+    const assign = vi.fn();
+    const legacyToggle = vi.spyOn(ports.mcp, "toggleApp");
+    ports.changeSnapshots.assign = assign;
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
+
+    expect(await screen.findByText(/安装状态未知/)).toBeVisible();
+    expect(assign).not.toHaveBeenCalled();
+    expect(legacyToggle).not.toHaveBeenCalled();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+  });
+
+  it("requires explicit preconfigure opt-in for single MCP toggle on an uninstalled app, sends preconfigureOnly=true, shows saved-only UI, and skips Undo Toast & WorkBuddy trust", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const SNAPSHOT_ID = "55555555-5555-4555-8555-555555555555";
+
+    let servers: Record<string, McpServer> = {
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+    };
+
+    mockReadiness(ports, {
+      codex: "installed",
+      workbuddy: "not_installed",
+    });
+    ports.mcp.getAll = vi.fn(async () =>
+      Object.fromEntries(
+        Object.entries(servers).map(([key, server]) => [
+          key,
+          { ...server, apps: { ...server.apps } },
+        ]),
+      ),
+    );
+    const assign = vi.fn(
+      async (
+        _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
+        args: BatchAssignmentMutationArgs,
+      ): Promise<BatchAssignmentMutationResponse> => {
+        servers = {
+          ...servers,
+          "memory-demo": {
+            ...servers["memory-demo"],
+            apps: {
+              ...servers["memory-demo"].apps,
+              [args.target]: args.enabled,
+            },
+          },
+        };
+        return {
+          snapshotId: SNAPSHOT_ID,
+          contractVersion: 2,
+          operationId: args.operationId,
+          submittedCount: 1,
+          confirmedNetChangedCount: 1,
+          pendingVerificationCount: 0,
+          conflictCount: 0,
+          failedCount: 0,
+          items: [{ id: "memory-demo", status: "confirmed" }],
+        };
+      },
+    );
+    ports.changeSnapshots.assign = assign;
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    await user.click(
+      screen.getByRole("switch", { name: "WorkBuddy MCP 分配" }),
+    );
+
+    // Must open explicit preconfigure confirmation with NO default consent.
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "为未安装软件预配置 MCP" }),
+    );
+    const confirmBtn = dialog.getByRole("button", { name: "确认保存预配置" });
+    expect(confirmBtn).toBeDisabled();
+    expect(assign).not.toHaveBeenCalled();
+
+    await user.click(dialog.getByRole("checkbox", { name: "仅保存预配置" }));
+    expect(confirmBtn).toBeEnabled();
+    await user.click(confirmBtn);
+
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(assign.mock.calls[0]?.[0]).toBe("mcp.toggle");
+    expect(assign.mock.calls[0]?.[1].preconfigureOnly).toBe(true);
+    expect(assign.mock.calls[0]?.[1].operationId).toMatch(UUID_V4_RE);
+
+    expect(await screen.findByText(/已保存预配置（未安装）/)).toBeVisible();
+    // Uninstalled preconfigure must NOT claim active effect, emit Undo Toast, or show WorkBuddy active trust banner.
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(
+      screen.queryByRole("status", { name: "WorkBuddy 信任提示" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("retains pending single MCP toggle lock on lost response, refuses blind rewrite, keeps lock on lookupAssignment throw, and reconciles read-only once receipt resolves", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const SNAPSHOT_ID = "66666666-6666-4666-8666-666666666666";
+
+    let servers: Record<string, McpServer> = {
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+    };
+    let capturedOpId = "";
+
+    mockReadiness(ports, { codex: "installed" });
+    ports.mcp.getAll = vi.fn(async () =>
+      Object.fromEntries(
+        Object.entries(servers).map(([key, server]) => [
+          key,
+          { ...server, apps: { ...server.apps } },
+        ]),
+      ),
+    );
+    const assign = vi.fn(
+      async (
+        _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
+        args: BatchAssignmentMutationArgs,
+      ): Promise<BatchAssignmentMutationResponse> => {
+        capturedOpId = args.operationId ?? "";
+        servers = {
+          ...servers,
+          "memory-demo": {
+            ...servers["memory-demo"],
+            apps: { ...servers["memory-demo"].apps, codex: true },
+          },
+        };
+        throw new Error("response dropped");
+      },
+    );
+    ports.changeSnapshots.assign = assign;
+
+    let lookupAttempts = 0;
+    const lookupAssignment = vi.fn(async (operationId: string) => {
+      lookupAttempts += 1;
+      if (lookupAttempts === 1) {
+        throw new Error("unknown status");
+      }
+      return {
+        operationId,
+        snapshotId: SNAPSHOT_ID,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        pendingVerificationCount: 0,
+        conflictCount: 0,
+        failedCount: 0,
+        items: [{ id: "memory-demo", status: "confirmed" as const }],
+      };
+    });
+    ports.changeSnapshots.lookupAssignment = lookupAssignment;
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
+
+    // Pending lock banner appears with read-only "刷新核对", zero Undo Toast.
+    const verifyBtn = await screen.findByRole("button", { name: "刷新核对" });
+    expect(verifyBtn).toBeVisible();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(capturedOpId).toMatch(UUID_V4_RE);
+
+    // Clicking the switch again while pending must NOT trigger another write.
+    await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
+    expect(assign).toHaveBeenCalledTimes(1);
+
+    // First lookup throws -> must NOT unlock or treat as uncommitted!
+    await user.click(verifyBtn);
+    await waitFor(() => expect(lookupAssignment).toHaveBeenCalledTimes(1));
+    expect(lookupAssignment).toHaveBeenCalledWith(capturedOpId);
+    expect(
+      await screen.findByText(/只读核对失败，暂未确认提交状态/),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "刷新核对" })).toBeVisible();
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+
+    // Second lookup resolves -> unlocks pending state, emits single named Undo Toast, still only 1 assign call.
+    await user.click(screen.getByRole("button", { name: "刷新核对" }));
+    await waitFor(() => expect(getUndoToastsSnapshot()).toHaveLength(1));
+    expect(getUndoToastsSnapshot()[0]?.snapshotId).toBe(SNAPSHOT_ID);
+    expect(getUndoToastsSnapshot()[0]?.summary).toBe(
+      "已为 Codex 启用 memory-demo",
+    );
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByRole("button", { name: "刷新核对" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("executes MCP bulk dialog via assign('mcp.bulk'), handles mixed unchanged/net-change items, and shows WorkBuddy trust only on active confirmed enable", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const SNAPSHOT_ID = "77777777-7777-4777-8777-777777777777";
+
+    let servers: Record<string, McpServer> = {
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+      filesystem: mcpFixture("filesystem", "filesystem", ["workbuddy"]),
+    };
+
+    mockReadiness(ports, {
+      workbuddy: "installed",
+      codex: "not_installed",
+    });
+    ports.mcp.getAll = vi.fn(async () =>
+      Object.fromEntries(
+        Object.entries(servers).map(([key, server]) => [
+          key,
+          { ...server, apps: { ...server.apps } },
+        ]),
+      ),
+    );
+    const assign = vi.fn(
+      async (
+        _kind: "mcp.bulk" | "mcp.toggle" | "skill.bulk",
+        args: BatchAssignmentMutationArgs,
+      ): Promise<BatchAssignmentMutationResponse> => {
+        for (const id of args.ids) {
+          servers = {
+            ...servers,
+            [id]: {
+              ...servers[id],
+              apps: { ...servers[id].apps, [args.target]: args.enabled },
+            },
+          };
+        }
+        return {
+          snapshotId: SNAPSHOT_ID,
+          contractVersion: 2,
+          operationId: args.operationId,
+          submittedCount: args.ids.length,
+          confirmedNetChangedCount: args.ids.length,
+          pendingVerificationCount: 0,
+          conflictCount: 0,
+          failedCount: 0,
+          items: args.ids.map((id) => ({ id, status: "confirmed" as const })),
+        };
+      },
+    );
+    ports.changeSnapshots.assign = assign;
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    await user.click(screen.getByRole("button", { name: "批量分配" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "MCP 批量分配" }),
+    );
+
+    // Installed target workbuddy selected first; uninstalled targets collapsed.
+    await waitFor(() =>
+      expect(dialog.getByRole("combobox", { name: "目标软件" })).toHaveValue(
+        "workbuddy",
+      ),
+    );
+    expect(
+      dialog.getByRole("button", { name: /展开未安装软件/ }),
+    ).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(dialog.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(dialog.getByRole("button", { name: "预览所选 · 2" }));
+    await user.click(dialog.getByRole("button", { name: "确认执行 · 1" }));
+
+    await waitFor(() =>
+      expect(dialog.getByRole("button", { name: "完成" })).toBeVisible(),
+    );
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(assign.mock.calls[0]?.[0]).toBe("mcp.bulk");
+    expect(assign.mock.calls[0]?.[1].ids).toEqual(["memory-demo"]);
+    expect(getUndoToastsSnapshot()).toHaveLength(1);
+    expect(getUndoToastsSnapshot()[0]?.summary).toBe(
+      "已为 WorkBuddy 启用 memory-demo",
+    );
+
+    await user.click(dialog.getByRole("button", { name: "完成" }));
+    expect(
+      await screen.findByRole("status", { name: "WorkBuddy 信任提示" }),
+    ).toBeVisible();
+  });
+
+  it("distinguishes submitted_readback_failed on single MCP toggle, withholds Undo Toast until read-only verification succeeds", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const SNAPSHOT_ID = "88888888-8888-4888-8888-888888888888";
+
+    let servers: Record<string, McpServer> = {
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+    };
+    let failReads = false;
+    let capturedOpId = "";
+
+    mockReadiness(ports, { codex: "installed" });
+    ports.mcp.getAll = vi.fn(async () => {
+      if (failReads) {
+        throw new Error("transient readback failure");
+      }
+      return Object.fromEntries(
+        Object.entries(servers).map(([key, server]) => [
+          key,
+          { ...server, apps: { ...server.apps } },
+        ]),
+      );
+    });
+    ports.changeSnapshots.assign = vi.fn(async (_kind, args) => {
+      capturedOpId = args.operationId ?? "";
+      servers = {
+        ...servers,
+        "memory-demo": {
+          ...servers["memory-demo"],
+          apps: { ...servers["memory-demo"].apps, codex: true },
+        },
+      };
+      failReads = true;
+      return {
+        snapshotId: SNAPSHOT_ID,
+        contractVersion: 2,
+        operationId: args.operationId,
+        submittedCount: 1,
+        confirmedNetChangedCount: 1,
+        pendingVerificationCount: 0,
+        conflictCount: 0,
+        failedCount: 0,
+        items: [{ id: "memory-demo", status: "confirmed" as const }],
+      };
+    });
+    ports.changeSnapshots.lookupAssignment = vi.fn(async (operationId) => ({
+      operationId,
+      snapshotId: SNAPSHOT_ID,
+      submittedCount: 1,
+      confirmedNetChangedCount: 1,
+      pendingVerificationCount: 0,
+      conflictCount: 0,
+      failedCount: 0,
+      items: [{ id: "memory-demo", status: "confirmed" as const }],
+    }));
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
+
+    expect(await screen.findByText(/已提交，待核对/)).toBeVisible();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+
+    // Recover reads and perform read-only verification -> confirms & emits Undo Toast once.
+    failReads = false;
+    await user.click(screen.getByRole("button", { name: "刷新核对" }));
+
+    await waitFor(() => expect(getUndoToastsSnapshot()).toHaveLength(1));
+    expect(ports.changeSnapshots.lookupAssignment).toHaveBeenCalledWith(
+      capturedOpId,
+    );
+    expect(ports.changeSnapshots.assign).toHaveBeenCalledTimes(1);
+    expect(getUndoToastsSnapshot()[0]?.summary).toBe(
+      "已为 Codex 启用 memory-demo",
+    );
+  });
+
+  it("handles null lookupAssignment receipt (confirmed uncommitted vs external drift) and blocks drifted single MCP toggle before write", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    let servers: Record<string, McpServer> = {
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", [], "npx"),
+    };
+    mockReadiness(ports, { codex: "installed" });
+    ports.mcp.getAll = vi.fn(async () =>
+      Object.fromEntries(
+        Object.entries(servers).map(([key, server]) => [
+          key,
+          { ...server, apps: { ...server.apps } },
+        ]),
+      ),
+    );
+    const assign = vi.fn(async () => {
+      throw new Error("connection lost before reply");
+    });
+    ports.changeSnapshots.assign = assign;
+    ports.changeSnapshots.lookupAssignment = vi.fn(async () => null);
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
+    const verifyBtn = await screen.findByRole("button", { name: "刷新核对" });
+
+    // Backend explicitly says null (never ran) & baseline untouched -> unlocks cleanly as uncommitted, zero Undo Toast.
+    await user.click(verifyBtn);
+    expect(
+      await screen.findByText(
+        "核对完成：尚未写入更改，已解除锁定，可重新操作。",
+      ),
+    ).toBeVisible();
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+    expect(assign).toHaveBeenCalledTimes(1);
+
+    // Now mutate server command externally before clicking switch again -> pre-read detects drift, ZERO extra writes.
+    servers = {
+      "memory-demo": mcpFixture(
+        "memory-demo",
+        "memory-demo",
+        [],
+        "/usr/local/bin/replaced",
+      ),
+    };
+    await user.click(screen.getByRole("switch", { name: "Codex MCP 分配" }));
+    expect(await screen.findByText(/配置已变化，未覆盖写入/)).toBeVisible();
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(getUndoToastsSnapshot()).toHaveLength(0);
+  });
+
+  it("resets preconfigure checkbox on cancel and invalidates stale preconfigure confirmation if install state changes", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+
+    let claudeState: AgentInstallState = "not_installed";
+    ports.agentInstallReadiness.get = vi.fn(async (agentId) =>
+      readinessFixture(
+        agentId,
+        agentId === "claude-code" ? claudeState : "installed",
+      ),
+    );
+    ports.mcp.getAll = vi.fn(async () => ({
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+    }));
+    const assign = vi.fn();
+    ports.changeSnapshots.assign = assign;
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    await user.click(
+      screen.getByRole("switch", { name: "Claude Code MCP 分配" }),
+    );
+    let dialog = within(
+      await screen.findByRole("dialog", { name: "为未安装软件预配置 MCP" }),
+    );
+    await user.click(dialog.getByRole("checkbox", { name: "仅保存预配置" }));
+    await user.click(dialog.getByRole("button", { name: "取消" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "为未安装软件预配置 MCP" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(assign).not.toHaveBeenCalled();
+
+    // Reopen -> checkbox MUST be unchecked again (no retained consent).
+    await user.click(
+      screen.getByRole("switch", { name: "Claude Code MCP 分配" }),
+    );
+    dialog = within(
+      await screen.findByRole("dialog", { name: "为未安装软件预配置 MCP" }),
+    );
+    expect(
+      dialog.getByRole("checkbox", { name: "仅保存预配置" }),
+    ).not.toBeChecked();
+    await user.click(dialog.getByRole("checkbox", { name: "仅保存预配置" }));
+
+    // Before confirming, claude install state changes to unknown -> must abort with ZERO writes.
+    claudeState = "unknown";
+    await user.click(dialog.getByRole("button", { name: "确认保存预配置" }));
+    expect(
+      await screen.findByText(/当前预配置确认已失效，未写入任何配置/),
+    ).toBeVisible();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("reconciles multi-item bulk pending locks from detail view without false receipt contradiction", async () => {
+    const user = userEvent.setup();
+    const ports = createBrowserFeaturePorts();
+    const SNAPSHOT_ID = "99999999-9999-4999-8999-999999999999";
+
+    let servers: Record<string, McpServer> = {
+      "memory-demo": mcpFixture("memory-demo", "memory-demo", []),
+      filesystem: mcpFixture("filesystem", "filesystem", []),
+    };
+
+    mockReadiness(ports, { codex: "installed" });
+    ports.mcp.getAll = vi.fn(async () =>
+      Object.fromEntries(
+        Object.entries(servers).map(([key, server]) => [
+          key,
+          { ...server, apps: { ...server.apps } },
+        ]),
+      ),
+    );
+    ports.changeSnapshots.assign = vi.fn(async (_kind, args) => {
+      for (const id of args.ids) {
+        servers = {
+          ...servers,
+          [id]: {
+            ...servers[id],
+            apps: { ...servers[id].apps, [args.target]: args.enabled },
+          },
+        };
+      }
+      throw new Error("response dropped after commit");
+    });
+    ports.changeSnapshots.lookupAssignment = vi.fn(async (operationId) => ({
+      operationId,
+      snapshotId: SNAPSHOT_ID,
+      submittedCount: 2,
+      confirmedNetChangedCount: 2,
+      pendingVerificationCount: 0,
+      conflictCount: 0,
+      failedCount: 0,
+      items: [
+        { id: "memory-demo", status: "confirmed" as const },
+        { id: "filesystem", status: "confirmed" as const },
+      ],
+    }));
+
+    render(
+      <FeatureProvider ports={ports}>
+        <McpPage />
+      </FeatureProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "memory-demo" });
+    await user.click(screen.getByRole("button", { name: "批量分配" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "MCP 批量分配" }),
+    );
+    await waitFor(() =>
+      expect(dialog.getByRole("combobox", { name: "目标软件" })).toHaveValue(
+        "codex",
+      ),
+    );
+    await user.click(dialog.getByRole("button", { name: "选择筛选结果" }));
+    await user.click(dialog.getByRole("button", { name: "预览所选 · 2" }));
+    await user.click(dialog.getByRole("button", { name: "确认执行 · 2" }));
+
+    await waitFor(() =>
+      expect(dialog.getByRole("button", { name: "刷新核对" })).toBeVisible(),
+    );
+    await user.click(dialog.getByRole("button", { name: "关闭" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "MCP 批量分配" }),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Detail view shows pending lock banner and reconciles both sibling items cleanly in one lookup.
+    const verifyBtn = await screen.findByRole("button", { name: "刷新核对" });
+    await user.click(verifyBtn);
+
+    await waitFor(() => expect(getUndoToastsSnapshot()).toHaveLength(1));
+    expect(getUndoToastsSnapshot()[0]?.snapshotId).toBe(SNAPSHOT_ID);
+    expect(getUndoToastsSnapshot()[0]?.summary).toBe(
+      "已为 Codex 启用 2 个 MCP",
+    );
+    expect(
+      screen.queryByRole("button", { name: "刷新核对" }),
+    ).not.toBeInTheDocument();
+  });
+});
