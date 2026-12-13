@@ -666,6 +666,41 @@ mod tests {
     }
 
     #[test]
+    fn session506_lock_between_click_and_first_command_poll_rejects_old_request() {
+        let mut db = Database::memory().unwrap();
+        let native = MemorySecretBackend::new();
+        native.set_mode(MemoryFailureMode::Unavailable);
+        db.provider_secrets = SecretService::new(Box::new(native));
+        let read = || serde_json::to_value(overview(&db, None).unwrap()).unwrap();
+        let capture = |status: &serde_json::Value| {
+            let mut payload = serde_json::json!({
+                "kind":"sessionOnly","operationId":uuid::Uuid::new_v4().to_string(),
+                "baseUrl":"https://example.invalid/v1","apiKey":"fixture-only"
+            });
+            if let Some(rev) = status.get("trialRevision") {
+                payload["expectedTrialRevision"] = rev.clone();
+            }
+            serde_json::from_value(payload).unwrap()
+        };
+        for lock in [false, true] {
+            let before = read();
+            let queued = capture(&before);
+            // No handler, including admit(), has executed yet.
+            if lock {
+                db.credential_stores.lock_all();
+            } else {
+                db.credential_stores.clear_session();
+            }
+            assert!(matches!(act(&db, queued), Err(E::Stale)));
+            assert!(!db.credential_stores.has_session());
+            let current = read();
+            assert_ne!(before["trialRevision"], current["trialRevision"]);
+            assert!(act(&db, capture(&current)).unwrap().has_session);
+            assert_eq!(current["trialRevision"], read()["trialRevision"]);
+        }
+    }
+
+    #[test]
     fn manager_rejects_untyped_or_ambiguous_destinations() {
         for bad in [
             r#"{"kind":"sessionOnly","apiKey":"fixture","baseUrl":"https://example.invalid","requiresDisk":true}"#,
