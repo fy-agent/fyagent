@@ -356,13 +356,14 @@ export function useAssignmentRecovery<
         trackOnFailure?: boolean;
         allowUnrecorded?: boolean;
         deferDelivery?: boolean;
+        scanGeneration?: number;
       } = {},
     ): Promise<AssignmentAckOutcome> => {
-      const generation = revision.current;
-      // A newer read can settle the same operation while this acknowledgement
-      // is in flight. Its locks and feedback belong to that newer read.
+      // Only scans replace other scans. A direct write owns its operation
+      // while acknowledgement is in flight, so inbox scans skip it.
       const superseded = () =>
-        options.deferDelivery && revision.current !== generation;
+        options.scanGeneration !== undefined &&
+        revision.current !== options.scanGeneration;
       const prior = expected ?? tracked.current.get(operationId);
       const remember = options.trackOnFailure && expected;
       if (remember) awaiting.set(operationId, remember);
@@ -418,8 +419,7 @@ export function useAssignmentRecovery<
             ok: true,
             record: reply,
             present(feedback) {
-              if (!activePage.current || revision.current !== generation)
-                return;
+              if (!activePage.current || superseded()) return;
               // The detail pane may have closed during refresh. Its page-level
               // notice stays mounted even if the resource disappeared.
               setReport(feedback());
@@ -564,6 +564,7 @@ export function useAssignmentRecovery<
             !reference.matrixResponse.changedIndices;
           const ackResult = await ack(operationId, reference, {
             deferDelivery: true,
+            scanGeneration: generation,
             allowUnrecorded,
           });
           if (!current()) return settled;
