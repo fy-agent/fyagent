@@ -242,6 +242,7 @@ function SystemSafetyInner({
               <div className="fy-system-safety-row">
                 {(["codex", "opencode"] as const).map((id) => (
                   <Button
+                    tabIndex={0}
                     key={id}
                     aria-pressed={diagnostics === id}
                     onClick={() =>

@@ -348,6 +348,20 @@ describe("<WorkbenchMemory />", () => {
       revision: REV_1,
       items: [singleExpiredItem],
       cleanupPending: 3,
+      cleanupTargets: [
+        {
+          targetId: ITEM_1,
+          folder: "项目甲",
+          filename: "AGENTS.md",
+          status: "offline",
+        },
+        {
+          targetId: CAPTURE_1,
+          folder: "项目乙",
+          filename: "CLAUDE.md",
+          status: "cleared",
+        },
+      ],
     });
     const afterCleanup = makeSnapshot(SCOPE_A, {
       revision: REV_2,
@@ -439,7 +453,9 @@ describe("<WorkbenchMemory />", () => {
     });
 
     // Retry pending cleanup
-    expect(screen.getByText(/3 项本地清理待完成/)).toBeInTheDocument();
+    expect(screen.getByText(/3 项清理还没完成/)).toBeInTheDocument();
+    expect(screen.getByText(/项目甲.*AGENTS.*接回目录/)).toBeVisible();
+    expect(screen.getByText(/项目乙.*CLAUDE.*已清理/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "重试清理" }));
     await waitFor(() => {
       expect(update).toHaveBeenNthCalledWith(4, SCOPE_A, {

@@ -880,8 +880,26 @@ function WorkbenchMemoryWorkspace({
           <div className="fy-wm-notice-row">
             <span>
               有 {snapshot.cleanupPending}{" "}
-              项本地清理待完成（包含已断开或被手改的规则文件受管区段），不影响已撤回或暂停记忆的停用状态。
+              项清理还没完成。工作台已停用相关记忆，外部软件可能仍会读取未清理的文件。
             </span>
+            {snapshot.cleanupTargets && (
+              <ul aria-label="规则文件清理进度">
+                {snapshot.cleanupTargets.map((target, index) => (
+                  <li key={target.targetId + index}>
+                    {target.folder} / {target.filename}（
+                    {target.targetId.slice(0, 8)}） ·{" "}
+                    {
+                      {
+                        cleared: "已清理",
+                        offline: "暂时无法读取，请接回目录",
+                        changed: "未能核对，请检查文件是否被修改",
+                        unverified: "等待核对",
+                      }[target.status]
+                    }
+                  </li>
+                ))}
+              </ul>
+            )}
             <Button disabled={writesLocked} onClick={handleRetryCleanup}>
               重试清理
             </Button>

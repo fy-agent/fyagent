@@ -107,6 +107,12 @@ export interface WorkbenchMemorySnapshot {
   captures: Capture[];
   items: Item[];
   cleanupPending: number;
+  cleanupTargets?: {
+    targetId: string;
+    filename: "AGENTS.md" | "CLAUDE.md";
+    folder: string;
+    status: "offline" | "changed" | "unverified" | "cleared";
+  }[];
 }
 
 export interface WorkbenchMemoryPort {
@@ -665,7 +671,12 @@ export function parseWorkbenchMemorySnapshot(
 ): MemoryParseOutcome<WorkbenchMemorySnapshot, "invalid_result"> {
   if (
     !isPlainRecord(value) ||
-    !hasExactOwnKeys(value, SNAPSHOT_KEYS) ||
+    !hasExactOwnKeys(
+      value,
+      value.cleanupTargets === undefined
+        ? SNAPSHOT_KEYS
+        : [...SNAPSHOT_KEYS, "cleanupTargets"],
+    ) ||
     !isLowercaseUuid(value.scope) ||
     value.scope !== expectedScope ||
     !Array.isArray(value.captures) ||
@@ -675,6 +686,44 @@ export function parseWorkbenchMemorySnapshot(
     return { ok: false, error: "invalid_result" };
   }
 
+  const details: NonNullable<WorkbenchMemorySnapshot["cleanupTargets"]> = [];
+  if (value.cleanupTargets !== undefined) {
+    if (
+      !Array.isArray(value.cleanupTargets) ||
+      value.cleanupPending === 0 ||
+      !value.cleanupTargets.length
+    )
+      return { ok: false, error: "invalid_result" };
+    for (const row of value.cleanupTargets as unknown[]) {
+      if (
+        !isPlainRecord(row) ||
+        !hasExactOwnKeys(row, ["targetId", "filename", "folder", "status"]) ||
+        !isLowercaseUuid(row.targetId) ||
+        !isOneOf(row.filename, ["AGENTS.md", "CLAUDE.md"] as const) ||
+        !isOneOf(row.status, [
+          "offline",
+          "changed",
+          "unverified",
+          "cleared",
+        ] as const) ||
+        typeof row.folder !== "string" ||
+        !row.folder.trim() ||
+        row.folder.length > 512 ||
+        hasUnsafeStringScalar(row.folder) ||
+        row.folder.includes("/") ||
+        row.folder.includes("\\") ||
+        containsSuspectedSensitiveContent(row.folder)
+      ) {
+        return { ok: false, error: "invalid_result" };
+      }
+      details.push({
+        targetId: row.targetId,
+        filename: row.filename,
+        folder: row.folder,
+        status: row.status,
+      });
+    }
+  }
   let revision: string | null;
   if (value.revision === null) {
     if (
@@ -721,6 +770,7 @@ export function parseWorkbenchMemorySnapshot(
       captures,
       items,
       cleanupPending: value.cleanupPending,
+      ...(details.length ? { cleanupTargets: details } : {}),
     },
   };
 }

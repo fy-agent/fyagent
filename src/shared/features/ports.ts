@@ -1,4 +1,5 @@
 import type { StateDiagnosticsPort } from "./state-diagnostics";
+import type { WorkbenchRulesPort } from "./workbench-rules";
 import type { WorkbenchMemoryPort } from "./workbench-memory";
 import type { WorkbenchContextPort } from "./workbench-context";
 import type { Provider } from "../../domain/configuration/types";
@@ -456,6 +457,7 @@ export interface FeaturePorts {
   tooling: GrokToolingPort;
   workbenchContext: WorkbenchContextPort;
   stateDiagnostics: StateDiagnosticsPort;
+  workbenchRules: WorkbenchRulesPort;
   workbenchMemory: WorkbenchMemoryPort;
   projectHome: ProjectHomePort;
   workbenchTask: WorkbenchTaskPort;

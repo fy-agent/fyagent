@@ -252,6 +252,7 @@ export function MemoryPage() {
           ) : (
             <WorkbenchMemory
               port={ports.workbenchMemory}
+              rules={ports.workbenchRules}
               active={visible}
               scope={project.data.scope}
               onDirtyChange={setDirty}

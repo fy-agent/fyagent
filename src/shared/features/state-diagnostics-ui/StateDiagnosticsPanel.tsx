@@ -174,11 +174,16 @@ function StateDiagnosticsWorkspace({
         </div>
 
         <div className="fy-sd-actions">
-          <Button disabled={phase === "loading"} onClick={handleRecheck}>
+          <Button
+            tabIndex={0}
+            disabled={phase === "loading"}
+            onClick={handleRecheck}
+          >
             重新检查
           </Button>
           {showRepairPreview && onPlanRepair && activeSnapshot ? (
             <Button
+              tabIndex={0}
               className="fy-control-button-primary"
               onClick={() => onPlanRepair(activeSnapshot.agentId)}
             >

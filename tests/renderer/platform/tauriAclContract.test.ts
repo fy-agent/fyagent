@@ -94,7 +94,7 @@ describe("Native ACL contract", () => {
     const allowed = activeAclCommands();
 
     expect(renderer.dynamicInvokes).toEqual([]);
-    expect(renderer.commands.size).toBe(256);
+    expect(renderer.commands.size).toBe(265);
     for (const retiredCommand of [
       "get_global_proxy_config",
       "update_global_proxy_config",
@@ -144,6 +144,8 @@ describe("Native ACL contract", () => {
       "apply_ssh_config_push",
       "probe_saved_model",
       "read_workbench_project",
+      "read_workbench_history_page",
+      "read_state_diagnostics",
       "create_workbench_project",
       "select_workbench_project",
       "remove_workbench_index",
@@ -152,6 +154,13 @@ describe("Native ACL contract", () => {
       "export_workbench_history",
       "get_workbench_source",
       "submit_workbench_task",
+      "read_workbench_memory",
+      "update_workbench_memory",
+      "preview_workbench_rules",
+      "confirm_workbench_rules",
+      "inspect_workbench_context",
+      "read_workbench_review",
+      "acknowledge_workbench_review",
       "get_workbench_result",
       "get_workbench_draft",
       "save_workbench_draft",
@@ -266,6 +275,7 @@ describe("Native ACL contract", () => {
     expect(permissions.get("allow-workbench-project")).toEqual(
       new Set([
         "read_workbench_project",
+        "read_workbench_history_page",
         "create_workbench_project",
         "select_workbench_project",
         "remove_workbench_index",
@@ -278,6 +288,13 @@ describe("Native ACL contract", () => {
       new Set([
         "get_workbench_source",
         "submit_workbench_task",
+        "read_workbench_memory",
+        "update_workbench_memory",
+        "preview_workbench_rules",
+        "confirm_workbench_rules",
+        "inspect_workbench_context",
+        "read_workbench_review",
+        "acknowledge_workbench_review",
         "get_workbench_result",
         "get_workbench_draft",
         "save_workbench_draft",
