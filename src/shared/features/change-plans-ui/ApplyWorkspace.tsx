@@ -17,6 +17,7 @@ import {
   buildChangePlanThreeLineSummary,
   createApplyViewModel,
   isAuthoritativeNoChangeError,
+  sanitizeDisplayLabel,
   type ApplyStepPresentation,
   type ApplyWorkspaceError,
   type CredentialErrorActionKind,
@@ -90,8 +91,21 @@ export function ApplyWorkspace({
   });
   const authoritativeNoChange =
     !admissionUnknown && !job && isAuthoritativeNoChangeError(error);
+  const codexPlan =
+    plan?.operation === "codex_provider_switch" ||
+    plan?.operation === "codex_provider_upsert_and_switch";
+  const rejected =
+    !job &&
+    !admissionUnknown &&
+    codexPlan &&
+    !plan.requestHeaderPreview &&
+    view.mode === "regenerate" &&
+    (error?.code === "stale" || error?.code === "repreview_required");
+  const target =
+    rejected && plan ? sanitizeDisplayLabel(plan.targetProviderName) : null;
+  const showPreview = view.preview && !job && !rejected;
   const threeLineSummary =
-    plan && view.preview && !job && !authoritativeNoChange
+    plan && showPreview && !authoritativeNoChange
       ? buildChangePlanThreeLineSummary(plan)
       : null;
 
@@ -103,8 +117,9 @@ export function ApplyWorkspace({
     job.resultCode === "interrupted_before_write" &&
     view.mode === "failed" &&
     !error;
+  const showResult = rejected || (interruptedSave && confirmLocked);
   const focusId =
-    !saveButtonRef || busy || (job && !(interruptedSave && confirmLocked))
+    busy || (!showResult && (!saveButtonRef || job))
       ? null
       : error || !threeLineSummary
         ? id + "-title"
@@ -112,7 +127,7 @@ export function ApplyWorkspace({
   // The Codex save button follows the preview in DOM order. Its forwarded
   // ref is attached by a sibling layout effect in this same commit.
   useEffect(() => {
-    if (!focusId) return;
+    if (!focusId || workspace.current?.closest("[inert], [hidden]")) return;
     const active = document.activeElement;
     if (interruptedSave && active !== document.body) return;
     // A preview may arrive after the user has moved on to a different field.
@@ -124,9 +139,19 @@ export function ApplyWorkspace({
       return;
     const heading = document.getElementById(focusId);
     heading?.focus({ preventScroll: true });
-    const anchor = interruptedSave ? heading?.closest("header") : heading;
-    anchor?.scrollIntoView?.({ block: "start", inline: "nearest" });
-  }, [focusId, interruptedSave, planKey, saveButtonRef]);
+    const anchor = showResult ? heading?.closest("header") : heading;
+    const reveal = () =>
+      anchor?.scrollIntoView?.({ block: "start", inline: "nearest" });
+    if (!rejected) return reveal();
+    // Releasing the switch lock also changes the controls above this result.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        if (heading?.isConnected && document.activeElement === heading)
+          reveal();
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusId, interruptedSave, planKey, rejected, saveButtonRef, showResult]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (
@@ -172,11 +197,11 @@ export function ApplyWorkspace({
     >
       <header className="fy-apply-header">
         <div>
-          <p className="fy-apply-eyebrow">配置确认</p>
+          {!rejected ? <p className="fy-apply-eyebrow">配置确认</p> : null}
           <h2
             id={`${id}-title`}
-            tabIndex={saveButtonRef ? -1 : undefined}
-            aria-describedby={interruptedSave ? `${id}-description` : undefined}
+            tabIndex={saveButtonRef || showResult ? -1 : undefined}
+            aria-describedby={showResult ? `${id}-description` : undefined}
           >
             {view.title}
           </h2>
@@ -188,12 +213,15 @@ export function ApplyWorkspace({
                 : undefined
             }
           >
+            {target ? <span>目标配置为「{target}」。</span> : null}
             {view.description}
           </p>
         </div>
-        <span className="fy-apply-status" data-tone={view.tone}>
-          {view.statusLabel}
-        </span>
+        {!rejected ? (
+          <span className="fy-apply-status" data-tone={view.tone}>
+            {view.statusLabel}
+          </span>
+        ) : null}
       </header>
       {offerReceiptLookup && plan ? (
         <div className="fy-source-switch-notice-actions">
@@ -213,13 +241,13 @@ export function ApplyWorkspace({
         />
       ) : null}
 
-      {view.preview && !job && writeTargets ? (
+      {showPreview && writeTargets ? (
         <section className="fy-apply-pane" aria-label="文件与备份">
           <h3>文件与备份</h3>
           <FileWriteDisclosure targets={writeTargets} />
         </section>
       ) : null}
-      {view.preview && !job ? (
+      {showPreview ? (
         <div className="fy-apply-preview" aria-label="配置更改预览">
           <section className="fy-apply-pane" aria-labelledby={`${id}-semantic`}>
             <h3 id={`${id}-semantic`}>将要更改</h3>
@@ -283,7 +311,7 @@ export function ApplyWorkspace({
         <p className="fy-apply-empty fy-apply-no-change" role="status">
           当前配置已与目标一致，没有需要写入的净变化。
         </p>
-      ) : !job ? (
+      ) : !job && !rejected ? (
         <p className="fy-apply-empty">还没有可确认的配置预览。</p>
       ) : null}
 
@@ -388,7 +416,11 @@ export function ApplyWorkspace({
             {view.regenerateLabel}
           </Button>
         ) : null}
-        {!job && !view.canRegenerate && !authoritativeNoChange && plan ? (
+        {!job &&
+        !rejected &&
+        !view.canRegenerate &&
+        !authoritativeNoChange &&
+        plan ? (
           <Button
             className="fy-control-button-primary"
             onClick={handleConfirm}

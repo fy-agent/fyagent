@@ -334,7 +334,7 @@ function hasPathSignature(value: string): boolean {
   );
 }
 
-function sanitizeDisplayLabel(value: string): string | null {
+export function sanitizeDisplayLabel(value: string): string | null {
   const trimmed = value.trim();
   if (
     !trimmed ||

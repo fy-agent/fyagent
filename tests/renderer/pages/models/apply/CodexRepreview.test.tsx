@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
@@ -96,7 +97,19 @@ describe.each(["switch", "save"])("Codex %s repreview", (action) => {
       fireEvent.click(await screen.findByRole("button", { name: "应用更改" }));
       const safe = errorCode === "repreview_required";
       const title = safe ? "配置文件已更新" : "当前配置有冲突";
-      expect(await screen.findByRole("heading", { name: title })).toBeVisible();
+      const result = await screen.findByRole("heading", { name: title });
+      expect(result).toBeVisible();
+      expect.soft(result).toHaveFocus();
+      expect
+        .soft(result)
+        .toHaveAccessibleDescription(/本次未写入.*重新预览并确认/);
+      expect
+        .soft(result.closest("header"))
+        .toHaveTextContent(first.targetProviderName);
+      expect
+        .soft(screen.queryByTestId("change-plan-three-line-summary"))
+        .toBeNull();
+      expect.soft(screen.queryByText("将要更改")).toBeNull();
       expect(
         screen.getByText(
           safe
@@ -113,9 +126,18 @@ describe.each(["switch", "save"])("Codex %s repreview", (action) => {
         planDigest: first.planDigest,
       });
 
-      fireEvent.click(screen.getByRole("button", { name: "重新生成预览" }));
+      const user = userEvent.setup();
+      await user.tab();
+      expect(screen.getByRole("button", { name: "关闭" })).toHaveFocus();
+      await user.tab();
+      const refresh = screen.getByRole("button", { name: "重新生成预览" });
+      expect(refresh).toHaveFocus();
+      fireEvent.click(refresh);
       const confirm = await screen.findByRole("button", { name: "应用更改" });
       expect(confirm).toBeEnabled();
+      expect(
+        screen.getByTestId("change-plan-three-line-summary"),
+      ).toBeVisible();
       expect(create).toHaveBeenCalledTimes(switching ? 2 : 1);
       expect(create).toHaveBeenLastCalledWith(
         switching ? first.targetProviderId : request,
