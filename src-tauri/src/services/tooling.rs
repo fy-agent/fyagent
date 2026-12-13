@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 mod claude;
 #[cfg(target_os = "windows")]
-mod configuration_windows;
+pub(crate) mod configuration_windows;
 mod discovery;
 mod grok;
 pub(crate) mod grok_npm;
@@ -276,11 +276,11 @@ pub(crate) async fn configuration_cli_installed(
         AgentCatalogId::GrokBuild => {
             #[cfg(target_os = "windows")]
             {
-                grok::observe_windows_grok_via_helper()
-                    .await
-                    .is_ok_and(|observed| observed.detected)
+                configuration_windows::installed(agent)
             }
         }
+        #[cfg(target_os = "windows")]
+        AgentCatalogId::Omp => configuration_windows::installed(agent),
         _ => false,
     }
 }
