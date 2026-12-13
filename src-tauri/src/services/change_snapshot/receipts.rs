@@ -604,7 +604,23 @@ pub(crate) fn execute_with_proof<I: Serialize>(
     );
     let digest: [u8; 32] = Sha256::digest(&*encoded).into();
     drop(encoded);
-    let mut pending = OperationResult::uniform(count, PendingVerification)
+    let exclusive = assignment
+        .as_ref()
+        .map(|_| super::storage::assignment_lease())
+        .transpose();
+    let contended = matches!(&exclusive, Err(AppError::Io { source, .. }) if super::storage::lease_busy(source));
+    if exclusive.is_err() && !contended {
+        return Err(unknown());
+    }
+    // Publish a terminal, unwritten receipt in the reservation transaction
+    // when another process owns the writer. A retry with this ID can only
+    // read that result. Never replace an existing receipt for a competing ID.
+    let initial = if contended {
+        Failed
+    } else {
+        PendingVerification
+    };
+    let mut pending = OperationResult::uniform(count, initial)
         .checked(write, count)
         .ok_or_else(unknown)?;
     pending.assignment = assignment.clone();
@@ -613,16 +629,12 @@ pub(crate) fn execute_with_proof<I: Serialize>(
             .map_err(|_| unknown())?
             .ok_or_else(unknown)
     };
-    let _exclusive = assignment
-        .as_ref()
-        .map(|_| super::storage::assignment_lease())
-        .transpose()
-        .map_err(|_| unknown())?;
     match operation_journal::reserve_with_record(&write.operation_id, &digest, Some(&pending))
         .map_err(|_| unknown())?
     {
         Admission::Conflict => return Err(reject("operation_conflict")),
         Admission::Reconcile => return lookup(),
+        Admission::Accepted if contended => return lookup(),
         Admission::Accepted => (),
     }
     #[cfg(test)]
