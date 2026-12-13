@@ -133,12 +133,38 @@ pub(crate) async fn clear_workbench_draft(
 }
 
 #[tauri::command]
+pub(crate) async fn observe_workbench_first_use(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+    request: FirstUseObservation,
+) -> Result<()> {
+    run(window, scope, move |_, host, ctx| {
+        let _guard = host.first_use_gate.lock().map_err(|_| Storage)?;
+        request.check_session(host)?;
+        ctx.observe_first_use(request, crate::settings::get_first_use_guide_state())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn read_workbench_first_use_sample(
+    window: Window,
+    scope: Option<uuid::Uuid>,
+) -> Result<Option<FirstUseSample>> {
+    run(window, scope, move |_, _, ctx| ctx.read_first_use_sample()).await
+}
+
+#[tauri::command]
 pub(crate) async fn record_workbench_metric(
     window: Window,
     scope: Option<uuid::Uuid>,
     request: Metric,
 ) -> Result<()> {
-    run(window, scope, move |_, _, ctx| ctx.confirm(request)).await
+    run(window, scope, move |_, host, ctx| {
+        let _guard = host.first_use_gate.lock().map_err(|_| Storage)?;
+        ctx.confirm(request)
+    })
+    .await
 }
 
 #[tauri::command]

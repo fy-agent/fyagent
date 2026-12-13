@@ -4,6 +4,7 @@ pub(crate) mod catalog;
 pub(crate) mod context;
 mod delivery;
 mod draft;
+mod first_use;
 pub(crate) mod handoff;
 pub(crate) mod memory;
 pub(crate) mod methods;
@@ -31,6 +32,7 @@ pub(crate) use delivery::{Acknowledge, Acknowledged, Completed, Metric, ReviewSt
 #[cfg(test)]
 use draft::FirstDraft;
 pub(crate) use draft::{ClearDraft, DraftView, SaveDraft};
+pub(crate) use first_use::{FirstUseObservation, FirstUseSample};
 pub(crate) use source::Summary;
 pub(crate) type Result<T> = std::result::Result<T, RewriteError>;
 static EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -216,6 +218,8 @@ pub(crate) struct Host {
     pub(crate) project_gate: std::sync::RwLock<()>,
     editor: Mutex<Option<Editor>>,
     pub(crate) review_gate: Mutex<()>,
+    pub(crate) first_use_gate: Mutex<()>,
+    session_start: first_use::SessionStart,
     handoff: Mutex<Option<handoff::host::Ticket>>,
     team_preview: Mutex<Option<team::Ticket>>,
     method_tickets: Mutex<methods::host::Tickets>,

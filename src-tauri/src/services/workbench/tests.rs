@@ -813,6 +813,12 @@ async fn methods516_only_an_exact_pinned_run_counts_even_after_rollback() {
         .unwrap()
     };
     assert!(preview(true)["runToken"].is_null());
+    assert!(ctx.read_first_use_sample().unwrap().is_none());
+    ctx.observe_first_use(
+        serde_json::from_value(json!({"environment":"ready","interactiveAtMs":now()})).unwrap(),
+        crate::settings::FirstUseGuideState::Pending,
+    )
+    .unwrap();
     let source = ctx.source().unwrap().unwrap().selection().revision;
     let t = now();
     let request_id = Uuid::new_v4();
@@ -847,6 +853,9 @@ async fn methods516_only_an_exact_pinned_run_counts_even_after_rollback() {
         reopened.confirm(serde_json::from_value(json!({"requestId":request_id,"type":"real_task_confirmed","interactiveAtMs":t,"confirmedAtMs":now(),"environment":"ready"})).unwrap()).unwrap();
     }
     let v = reopened.methods_view().unwrap();
+    let sample = serde_json::to_value(reopened.read_first_use_sample().unwrap()).unwrap();
+    assert_eq!(sample["completed"], true);
+    assert!(sample["reusedWithin7Days"].is_null());
     assert_eq!(v["items"][0]["currentRevision"], 4);
     assert_eq!(v["items"][0]["revisions"][2]["completedRuns"], 1);
     assert_eq!(v["items"][0]["revisions"][3]["completedRuns"], 0);
@@ -892,3 +901,92 @@ fn methods516_export_matches_preview_is_one_use_and_import_always_forks() {
 }
 
 mod method_bindings;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn task510_real_attempt_survives_restart_and_waits_for_a_verified_confirmation() {
+    use crate::settings::FirstUseGuideState::{Dismissed, Pending};
+    let root = tempfile::tempdir().unwrap();
+    let _home = TestHomeGuard::set(root.path());
+    let (url, mut seen) = server().await;
+    let ctx = workspace(&url);
+    let interactive = now() - 45_000;
+    let attempt = |environment: &str, at| {
+        serde_json::from_value::<FirstUseObservation>(
+            json!({"environment":environment, "interactiveAtMs":at}),
+        )
+        .unwrap()
+    };
+    assert!(ctx.read_first_use_sample().unwrap().is_none());
+    assert!(ctx
+        .observe_first_use(attempt("ready", interactive), Dismissed)
+        .is_err());
+    for invalid in [
+        json!({"environment":"probing","interactiveAtMs":interactive}),
+        json!({"environment":"ready","interactiveAtMs":interactive,"prompt":"never saved"}),
+        json!({"environment":"sample_demo","interactiveAtMs":interactive}),
+    ] {
+        assert!(serde_json::from_value::<FirstUseObservation>(invalid).is_err());
+    }
+    assert!(ctx.observe_first_use(attempt("ready", 0), Pending).is_err());
+    assert!(ctx
+        .observe_first_use(attempt("ready", now() + 60_000), Pending)
+        .is_err());
+    assert!(ctx.read_first_use_sample().unwrap().is_none());
+    ctx.observe_first_use(attempt("missing_account", interactive), Pending)
+        .unwrap();
+    let view = ctx
+        .project(projects::Read {
+            project_id: Some(ctx.id),
+        })
+        .unwrap();
+    ctx.create(projects::Create {
+        name: "新项目".into(),
+        request_id: Uuid::new_v4(),
+        scope: ctx.scope,
+        revision: view["current"]["revision"].as_str().unwrap().into(),
+    })
+    .unwrap();
+    let recovered = Workspace::open(ctx.db.clone()).unwrap();
+    assert_ne!(ctx.id, recovered.id);
+    assert!(recovered.verify_scope(ctx.scope).is_err());
+    let ctx = recovered.clone();
+    recovered
+        .observe_first_use(attempt("ready", now()), Pending)
+        .unwrap();
+    let sample = || serde_json::to_value(recovered.read_first_use_sample().unwrap()).unwrap();
+    let pending = json!({"kind":"real","environment":"missing_account","completed":false,"elapsedMs":null,"reusedWithin7Days":null});
+    assert_eq!(sample(), pending);
+    assert!(seen.try_recv().is_err());
+    let source = serde_json::to_value(ctx.source().unwrap().unwrap()).unwrap();
+    let id = Uuid::new_v4();
+    let resumed = now();
+    let metric = |at| {
+        serde_json::from_value::<Metric>(json!({"requestId":id,"type":"real_task_confirmed","interactiveAtMs":resumed,"confirmedAtMs":at,"environment":"ready"})).unwrap()
+    };
+    assert!(ctx.confirm(metric(now())).is_err());
+    ctx.submit(
+        main_focus(),
+        Submission {
+            request_id: id,
+            prompt_text: "真实任务测试".into(),
+            source_revision: source["revision"].as_str().unwrap().into(),
+            explicit_user_dispatch: true,
+            environment: delivery::Environment::Ready,
+            context: None,
+            interactive_at_ms: resumed,
+        },
+    )
+    .unwrap();
+    assert_eq!(sample(), pending);
+    let confirmed = now();
+    ctx.confirm(metric(confirmed)).unwrap();
+    ctx.confirm(metric(confirmed + 1)).unwrap();
+    assert_eq!(
+        sample(),
+        json!({"kind":"real","environment":"missing_account","completed":true,
+        "elapsedMs":confirmed-interactive,"reusedWithin7Days":null})
+    );
+    assert!(seen.try_recv().is_ok());
+    assert!(seen.try_recv().is_err());
+}

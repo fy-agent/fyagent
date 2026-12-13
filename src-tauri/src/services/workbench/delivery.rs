@@ -553,17 +553,31 @@ impl Workspace {
         {
             return Ok(());
         }
-        let stamp = if let Some(pin) = record.method {
+        let book = if let Some(pin) = record.method {
             let mut book = self.book()?;
             pin.record(&mut book.value, id, metric.confirmed_at_ms)?;
-            store::write_pair(
-                (&key, None, &Some(metric)),
-                (&self.methods_key(), book.stamp, &book.value),
-                || self.active(),
-            )
+            Some(book)
         } else {
-            store::write(&key, None, &Some(metric), || self.active())
-        }
+            None
+        };
+        // Pre-upgrade records without an original task start still keep their
+        // normal receipt, but cannot establish a first-use observation.
+        let first_use = if record.started_from.is_some() {
+            self.first_use_confirmation(record.started, metric.confirmed_at_ms)?
+        } else {
+            None
+        };
+        let methods_key = self.methods_key();
+        let sample_key = self.first_use_key();
+        let stamp = store::write_with_related(
+            (&key, None, &Some(metric)),
+            book.as_ref()
+                .map(|b| (methods_key.as_str(), b.stamp, &b.value)),
+            first_use
+                .as_ref()
+                .map(|s| (sample_key.as_str(), s.stamp, &s.value)),
+            || self.active(),
+        )
         .map_err(storage)?;
         let saved = store::read::<Option<Metric>>(&key).map_err(|_| PendingVerification)?;
         if saved.stamp != Some(stamp) || saved.value.is_none_or(|m| m.request_id != id) {

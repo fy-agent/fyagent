@@ -2449,6 +2449,8 @@ pub fn run() {
             commands::get_workbench_draft,
             commands::save_workbench_draft,
             commands::clear_workbench_draft,
+            commands::observe_workbench_first_use,
+            commands::read_workbench_first_use_sample,
             commands::record_workbench_metric,
             commands::get_selection_rewrite,
             commands::save_selection_rewrite,

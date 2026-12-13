@@ -553,6 +553,8 @@ pub(crate) const COMMAND_REGISTRY: &[CommandRegistryEntry] = &[
     read_only("get_workbench_draft"),
     write("save_workbench_draft", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
     write("clear_workbench_draft", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),
+    write("observe_workbench_first_use", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
+    read_only("read_workbench_first_use_sample"),
     write("record_workbench_metric", WriteDomain::CredentialAuditAndUsage, UndoTier::AuditOnly),
     read_only("get_selection_rewrite"),
     write("save_selection_rewrite", WriteDomain::SettingsPathsAndConnections, UndoTier::AuditOnly),

@@ -138,6 +138,26 @@ pub(crate) fn write_pair<A: Serialize, B: Serialize>(
     })
 }
 
+/// Commit a receipt and its optional projections under one lease. A stale
+/// projection rolls back the receipt and every other affected document.
+pub(crate) fn write_with_related<A: Serialize, B: Serialize, C: Serialize>(
+    primary: (&str, Option<Uuid>, &A),
+    second: Option<(&str, Option<Uuid>, &B)>,
+    third: Option<(&str, Option<Uuid>, &C)>,
+    still_valid: impl Fn() -> bool,
+) -> Result<Uuid, AppError> {
+    transaction(still_valid, |db, cipher| {
+        let stamp = replace(db, cipher, primary.0, primary.1, primary.2)?;
+        if let Some((key, expected, value)) = second {
+            replace(db, cipher, key, expected, value)?;
+        }
+        if let Some((key, expected, value)) = third {
+            replace(db, cipher, key, expected, value)?;
+        }
+        Ok(stamp)
+    })
+}
+
 fn transaction<T>(
     still_valid: impl Fn() -> bool,
     apply: impl FnOnce(&Connection, &Cipher) -> Result<T, AppError>,
@@ -189,6 +209,31 @@ fn replace<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[serial_test::serial]
+    fn task510_stale_first_use_rolls_back_receipt_and_method() {
+        let receipt = Uuid::new_v4().to_string();
+        let method = Uuid::new_v4().to_string();
+        let sample = Uuid::new_v4().to_string();
+        let stamp = write(&sample, None, &1_u64, || true).unwrap();
+        let save = |rev| {
+            write_with_related(
+                (&receipt, None, &true),
+                Some((&method, None, &2_u64)),
+                Some((&sample, rev, &3_u64)),
+                || true,
+            )
+        };
+        assert!(save(None).is_err());
+        assert!(read::<bool>(&receipt).unwrap().stamp.is_none());
+        assert!(read::<u64>(&method).unwrap().stamp.is_none());
+        assert_eq!(read::<u64>(&sample).unwrap().value, 1);
+        save(Some(stamp)).unwrap();
+        assert!(read::<bool>(&receipt).unwrap().value);
+        assert_eq!(read::<u64>(&method).unwrap().value, 2);
+        assert_eq!(read::<u64>(&sample).unwrap().value, 3);
+    }
+
     #[test]
     #[serial_test::serial]
     fn task510_stale_review_rolls_back_the_related_task() {

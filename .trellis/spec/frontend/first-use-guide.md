@@ -274,9 +274,18 @@ simulating persistence.
 - `summarizeFirstUseKpi` excludes 100 percent of `sample_demo` records from
   completion rate, `sevenDayReuseRate`, median, P90, and `ready` target
   compliance (30 s median and 120 s P90), reporting `null` rates and booleans
-  when zero real sessions exist. `FirstUseGuide.tsx` records single-task
-  confirmations only and does not itself track or upload longitudinal 7-day
-  retention cohorts.
+  when zero real sessions exist. Count an incomplete real attempt only in
+  the completion denominator. Reuse requires a completed, mature sample.
+- `useFirstUseObservation` joins the first settled environment with a real
+  nonblank edit or deliberate send. Input during probing waits for a confirmed
+  phase. Ignore late probes from a hidden or replaced view. A later probe
+  must preserve the initial environment. Submitting a task never waits for
+  an observation. A subsequent real action may retry a rejected observation.
+- `readLocalFirstUseKpi` reads the scoped port and uses the shared sample
+  parser. Null means no eligible attempt. Missing capability, malformed data
+  and read failures must remain distinguishable from an empty sample.
+  See [device-local measurements](../backend/first-use-guide.md) for the
+  native response, atomic receipt updates and seven-day window.
 
 ### Dismissal, focus and visual tokens
 
