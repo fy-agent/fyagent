@@ -315,7 +315,7 @@
     ],
     [
       "src-tauri/src/services/change_plan/service.rs",
-      "39db04ab43eec624d153f2091512bea4de15c027d61df049fe0c469a20656098"
+      "e132428881bbc888687a378e46446a73f12ac28ecccd504490323cb4f83ee28e"
     ],
     [
       "src-tauri/src/services/change_snapshot.rs",
@@ -399,7 +399,7 @@
     ],
     [
       "src-tauri/src/services/provider/mod.rs",
-      "476acf1fd09bf043bc30a821e8656241e3482628e5f662cd07099ab34fa37b58"
+      "ed08dceb27077e3f9727c4737d018bb2551972e78b36a786f43223ac2a71bcf9"
     ],
     [
       "src-tauri/src/services/provider/opencode_tests.rs",
