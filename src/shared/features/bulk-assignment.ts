@@ -1,6 +1,8 @@
 import { assignmentRequest } from "./assignment-request";
 import {
-  MCP_TARGET_IDS,
+  MCP_AUDIT_TARGET_IDS,
+  MCP_AUDIT_TARGET_ID_SET,
+  type McpAuditTargetId,
   SKILL_TARGET_IDS,
   type SkillTargetId,
 } from "./directory";
@@ -381,14 +383,7 @@ export interface BulkAssignmentUndoToastPayload<
   readonly confirmedCount: number;
 }
 
-// Temporary isolated 7+2 MCP audit targets; switch to MCP_AUDIT_TARGETS /
-// MCP_AUDIT_TARGET_IDS / MCP_EXTENDED_TARGETS from ./directory on merge.
-const MCP_EXTENDED_TARGET_IDS = ["gemini", "hermes"] as const;
-const MCP_AUDIT_TARGET_IDS = [
-  ...MCP_TARGET_IDS,
-  ...MCP_EXTENDED_TARGET_IDS,
-] as const;
-export type McpAuditTargetId = (typeof MCP_AUDIT_TARGET_IDS)[number];
+export type { McpAuditTargetId } from "./directory";
 
 const TARGET_LABEL_FALLBACK: Readonly<Record<McpAuditTargetId, string>> = {
   qoderwork: "QoderWork CN",
@@ -404,9 +399,6 @@ const TARGET_LABEL_FALLBACK: Readonly<Record<McpAuditTargetId, string>> = {
 
 const SKILL_TARGET_ID_SET: ReadonlySet<string> = new Set<string>(
   SKILL_TARGET_IDS,
-);
-const MCP_AUDIT_TARGET_ID_SET: ReadonlySet<string> = new Set<string>(
-  MCP_AUDIT_TARGET_IDS,
 );
 
 function allowedTargetsForKind(

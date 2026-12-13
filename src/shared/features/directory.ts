@@ -94,6 +94,9 @@ export type McpExtendedTargetId = (typeof MCP_EXTENDED_TARGET_IDS)[number];
 
 export const MCP_AUDIT_TARGETS = [...MCP_TARGETS, ...MCP_EXTENDED_TARGETS];
 export const MCP_AUDIT_TARGET_IDS = MCP_AUDIT_TARGETS.map(({ id }) => id);
+export const MCP_AUDIT_TARGET_ID_SET: ReadonlySet<string> = new Set(
+  MCP_AUDIT_TARGET_IDS,
+);
 export type McpAuditTargetId = (typeof MCP_AUDIT_TARGET_IDS)[number];
 
 export const SUPPORTED_APPS = MCP_TARGETS;

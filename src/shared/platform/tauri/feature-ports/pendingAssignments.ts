@@ -1,19 +1,15 @@
 import * as z from "zod/mini";
 import { invoke } from "@tauri-apps/api/core";
-import { MCP_TARGET_IDS, SKILL_TARGET_IDS } from "../../../features/directory";
+import {
+  MCP_AUDIT_TARGET_ID_SET,
+  SKILL_TARGET_IDS,
+} from "../../../features/directory";
 import {
   isChangeSnapshotId,
   type PendingAssignment,
 } from "../../../features/change-snapshots";
 
 const MAX_OPERATIONS = 512;
-// Temporary isolated 7+2 MCP audit targets; switch to MCP_AUDIT_TARGET_IDS from ../../../features/directory on merge.
-const MCP_EXTENDED_TARGET_IDS = ["gemini", "hermes"] as const;
-const MCP_AUDIT_TARGET_IDS = [
-  ...MCP_TARGET_IDS,
-  ...MCP_EXTENDED_TARGET_IDS,
-] as const;
-const MCP_AUDIT_TARGETS_SET = new Set<string>(MCP_AUDIT_TARGET_IDS);
 const SKILL_TARGETS_SET = new Set<string>(SKILL_TARGET_IDS);
 const uuid = z.string().check(z.refine(isChangeSnapshotId));
 const indexInt = z.int().check(z.minimum(0), z.maximum(MAX_OPERATIONS - 1));
@@ -75,7 +71,7 @@ function parseRow(
   } else if (row.changedIndices.length !== 0) {
     invalid();
   }
-  const targets = isSkill ? SKILL_TARGETS_SET : MCP_AUDIT_TARGETS_SET;
+  const targets = isSkill ? SKILL_TARGETS_SET : MCP_AUDIT_TARGET_ID_SET;
   const cells = new Set<string>();
   const operations = row.operations.map(({ id, target, enabled }) => {
     const cell = JSON.stringify([id, target]);

@@ -31,8 +31,9 @@ import {
 } from "../change-snapshots";
 import { notifyUndoableChange } from "../change-snapshots-ui/undoToastStore";
 import {
-  MCP_TARGET_IDS,
-  MCP_TARGETS,
+  MCP_AUDIT_TARGET_ID_SET,
+  MCP_AUDIT_TARGET_IDS,
+  MCP_AUDIT_TARGETS,
   SKILL_TARGET_IDS,
   SKILL_TARGETS,
 } from "../directory";
@@ -42,18 +43,6 @@ import { InlineNotice } from "../../ui/primitives";
 
 type ReadPage = () => Promise<BulkAssignmentItem[]>;
 const pending = "pending_verification" as const;
-
-// Temporary isolated 7+2 MCP audit targets; switch to MCP_AUDIT_TARGETS /
-// MCP_AUDIT_TARGET_IDS / MCP_EXTENDED_TARGETS from ../directory on merge.
-const MCP_EXTENDED_TARGETS = [
-  { id: "gemini", label: "Gemini" },
-  { id: "hermes", label: "Hermes" },
-] as const;
-const MCP_AUDIT_TARGETS = [...MCP_TARGETS, ...MCP_EXTENDED_TARGETS] as const;
-const MCP_AUDIT_TARGET_IDS = [...MCP_TARGET_IDS, "gemini", "hermes"] as const;
-const MCP_AUDIT_TARGET_ID_SET: ReadonlySet<string> = new Set(
-  MCP_AUDIT_TARGET_IDS,
-);
 
 function allowedTargetsForKind(
   kind: BulkAssignmentKind,

@@ -3,7 +3,7 @@ import type {
   BatchAssignmentMutationArgs,
   BatchAssignmentMutationResponse,
 } from "./bulk-assignment";
-import { MCP_TARGET_IDS, SKILL_TARGET_IDS } from "./directory";
+import { MCP_AUDIT_TARGET_ID_SET, SKILL_TARGET_IDS } from "./directory";
 
 export interface ChangeSnapshotSummary {
   snapshotId: string;
@@ -170,13 +170,6 @@ const PENDING_ASSIGNMENT_STATES = new Set<string>([
   "failed",
   "unchanged",
 ]);
-// Temporary isolated 7+2 MCP audit targets; switch to MCP_AUDIT_TARGET_IDS from ./directory on merge.
-const MCP_EXTENDED_TARGET_IDS = ["gemini", "hermes"] as const;
-const MCP_AUDIT_TARGET_IDS = [
-  ...MCP_TARGET_IDS,
-  ...MCP_EXTENDED_TARGET_IDS,
-] as const;
-const MCP_AUDIT_TARGETS_SET = new Set<string>(MCP_AUDIT_TARGET_IDS);
 const SKILL_TARGETS_SET = new Set<string>(SKILL_TARGET_IDS);
 
 export function isValidPendingAssignment(
@@ -223,7 +216,7 @@ export function isValidPendingAssignment(
   if (total < 1 || total > MAX_PENDING_ASSIGNMENT_OPERATIONS) return false;
   if (row.targetId === "mcp.toggle" && total !== 1) return false;
 
-  const allowedTargets = isSkill ? SKILL_TARGETS_SET : MCP_AUDIT_TARGETS_SET;
+  const allowedTargets = isSkill ? SKILL_TARGETS_SET : MCP_AUDIT_TARGET_ID_SET;
   const cells = new Set<string>();
   for (const op of row.operations) {
     if (!op || typeof op !== "object" || Array.isArray(op)) return false;
